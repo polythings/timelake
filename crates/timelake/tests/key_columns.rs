@@ -503,6 +503,7 @@ async fn compaction_after_a_rename_leaves_what_stays_for_a_rollup() {
     });
 
     let (lake, mut table) = reopened(&dir).await;
+    common::away_from_midnight().await;
     let minutes_a_day = 24 * 60;
     let days = (chrono::Utc::now().timestamp_micros() - T0) / 60_000_000 / minutes_a_day;
     let today = i32::try_from(days * minutes_a_day).unwrap();

@@ -27,12 +27,6 @@ impl Target {
         self.schema == table.schema() && rules(&self.contract) == rules(table.contract())
     }
 
-    /// Whether the copy of a row that is committed last is the one that stays, since no column says
-    /// which was the last to arrive.
-    pub(crate) fn last_commit_wins(&self) -> bool {
-        self.contract.dedup && self.contract.ingest_time_column.is_none()
-    }
-
     /// The table's columns as records have to fill them: without an insertion time, which the
     /// pipeline adds, and with the time that puts a row in its partition.
     pub(crate) fn record_schema(&self) -> SchemaRef {

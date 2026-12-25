@@ -3,15 +3,15 @@ number: 36
 title: Ingestion and rules
 area: Services
 status: in-progress
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [unreleased]
 related: [2, 11, 14, 37, 42]
-issues: [48, 109, 110, 270, 426]
+issues: [48, 109, 110, 270, 426, 446, 450]
 ---
 
 # 36. Ingestion and rules
 
-**In progress** · updated 2026-12-24 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-25 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 11](0011-appends.md), [spec 14](0014-hot-tier.md), [spec 37](0037-data-to-events.md), [spec 42](0042-edge-gateway.md)
 
 ## Summary
@@ -75,14 +75,21 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - **Redelivery:** a client's batch id, with the names of the pipeline and the input, is recorded in the snapshot
   summary ([spec 2](0002-commits.md)), looked up on every commit attempt, and forgotten when the snapshot expires (#48).
   So each batch with an id is an append of its own; batches without one share an append under a new id, which makes the
-  pipeline's own retries safe. Where the last commit wins, on a table with dedup and without an insertion time, only
-  neighbours share one, so that commits keep the order of arrival. A batch sent again while the first is still in the
-  pipeline shares its receipt. Instances that share the work need the same pipeline name, and different pipelines on one
-  table different names. The table knows a batch by `<pipeline>/<input>/batch/<id>`. The names can't have a slash, so two
-  batches never share a key. If the form ever changes, the new one has to begin with a character that names can't have.
+  pipeline's own retries safe. Only neighbours share one, so that commits keep the order of arrival (below). A batch
+  sent again while the first is still in the pipeline shares its receipt. Instances that share the work need the same
+  pipeline name, and different pipelines on one table different names. The table knows a batch by
+  `<pipeline>/<input>/batch/<id>`. The names can't have a slash, so two batches never share a key. If the form ever
+  changes, the new one has to begin with a character that names can't have.
   Measured on local S3 with 20 ms per request (2026-12-23): 50 batches of 1,000 records in one flush took 481 requests
   with ids and 27 without, setup included, so about nine requests per batch with an id. An id is remembered for about
   the last 100 commits to the table by any writer (`max-snapshots`).
+- **Of two copies of a row, the one accepted later counts**, and in one batch the later record. Batches are decoded a
+  few at a time and taken over in the order they arrived, each gets a later insertion time than the one before, and
+  commits follow that order too: it decides on a table without an insertion time, and when records bring the same one.
+  Processors are SQL, which promises no order, and a hash join gives its rows in that of the lake table. So each
+  record's number goes through the query as a column that the query doesn't see, and the result is sorted by it where the
+  plan lost the order. That works for rows made of one record each. For others, as after a `GROUP BY`, the query
+  decides: refusing two rows for one reading would reject the whole batch over a copy that may not matter.
 - **`commit_per_batch_id: false`** makes a flush one commit without ids, on tables with dedup only. The sender isn't told
   of duplicates, and since the copy that arrived last wins ([spec 12](0012-late-data-and-dedup.md)), a batch sent again
   after a correction undoes it. The default stays exact.
@@ -108,7 +115,7 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - **HTTP** (`http.rs`, feature `http`): a request costs its token check first, then room in the pipeline, its body,
   decompression, and decoding, each only if the one before passed (#54). It is answered after the commit, or with 503
   before the client's own timeout; an `Idempotency-Key` makes the retry safe. It listens on localhost unless told
-  otherwise, and beyond that needs a token or `allow_anonymous`. Connections (`server.rs`) have a limit in number, in
+  otherwise, and beyond that needs a token or `allow_anonymous`. Connections (`timelake-service`) have a limit in number, in
   how long they may take for a request, and in how long they may read nothing of an answer: a gateway that lost its
   network would otherwise keep one open for good, and each takes a file handle that the pipeline may need for its
   storage. An answer that needs no token ends its connection. A body takes room in the pipeline as it arrives, not when
@@ -121,6 +128,12 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   series key and microseconds, so that two points aren't mixed. If one of them doesn't fit, all are rejected: the
   corrected line, sent alone, would replace the row of the others. Lines in different requests aren't joined
   ([#426](https://github.com/polythings/timelake/issues/426)).
+- **As a service** (`service.rs`, `main.rs`, feature `service`): the program `timelake-ingest FILE` opens the inputs
+  and answers `/health`, `/ready`, and `/metrics` at an address of its own, whose connections have limits too
+  (`timelake-service`). On SIGTERM it takes no more requests, commits, answers those that wait, and exits. A second signal, or
+  one while it opens the table, ends it at once. It exits with the reason if the pipeline stops by itself. It is a
+  binary of its own, not a command of `timelake`: nothing published may depend on this crate yet, and whether it joins
+  the CLI is decided at release time.
 - **The place for the hot tier** ([spec 14](0014-hot-tier.md)) is between the buffer and the commit: a write-ahead log
   there would acknowledge batches earlier.
 
@@ -165,6 +178,8 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - [#48](https://github.com/polythings/timelake/issues/48) Batch ids are forgotten when their snapshot expires
 - [#426](https://github.com/polythings/timelake/issues/426) Line protocol: fields of one point in different requests replace each other
 - [#270](https://github.com/polythings/timelake/issues/270) Question: which defaults and settings `timelake-ingest` should have
+- [#446](https://github.com/polythings/timelake/issues/446) Acknowledge after the commit, not after the compaction that follows it
+- [#450](https://github.com/polythings/timelake/issues/450) Question: where the Kinesis input keeps how far it has read
 - [#109](https://github.com/polythings/timelake/issues/109) Question: rule engine scope, a rules DSL or YAML presets with a SQL escape hatch
 - [#110](https://github.com/polythings/timelake/issues/110) Question: rule state on Lambda, and the sweep cadence for heartbeat rules
 
@@ -181,3 +196,6 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - 2026-12-24: at which points a batch is counted against the memory limits (review of #348)
 - 2026-12-24: the HTTP input, with InfluxDB line protocol; #54 done
 - 2026-12-24: the lines of one point are one row (#424)
+- 2026-12-24: the program `timelake-ingest`, with health, metrics, and a stop that commits
+- 2026-12-24: the later of two copies of a row counts, also after a join and with an insertion time that records bring
+- 2026-12-25: serving HTTP is the crate `timelake-service`, shared with the REST catalog (spec 32)

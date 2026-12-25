@@ -1,0 +1,181 @@
+"""PyIceberg on a Timelake warehouse, through the catalog."""
+
+from __future__ import annotations
+
+import datetime as dt
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from typing import TYPE_CHECKING
+
+import pyarrow as pa
+import pytest
+from conftest import TOKEN
+from pyiceberg.catalog.rest import RestCatalog
+from pyiceberg.exceptions import BadRequestError, CommitFailedException, NoSuchTableError, UnauthorizedError
+from pyiceberg.types import StringType
+
+if TYPE_CHECKING:
+    from conftest import Warehouse
+
+COUNTS = "SELECT device, count(*) AS n, sum(value) AS total FROM iot.readings GROUP BY device ORDER BY device"
+SCHEMA = pa.schema(
+    [
+        pa.field("time", pa.timestamp("us", tz="UTC"), nullable=False),
+        pa.field("device", pa.int64()),
+        pa.field("value", pa.float64()),
+    ]
+)
+
+
+def readings(*rows: tuple[int, int, float]) -> pa.Table:
+    """Rows of `(minutes after 2026-01-01, device, value)`."""
+    start = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+    columns = zip(*[(start + dt.timedelta(minutes=m), device, value) for m, device, value in rows], strict=True)
+    return pa.table(dict(zip(SCHEMA.names, columns, strict=True)), schema=SCHEMA)
+
+
+@pytest.fixture
+def client(catalog: str) -> RestCatalog:
+    return RestCatalog("timelake", uri=catalog)
+
+
+def test_reads_what_timelake_reads(client: RestCatalog, warehouse: Warehouse) -> None:
+    assert client.list_namespaces() == [("iot",)]
+    assert client.list_tables("iot") == [("iot", "readings")]
+    assert client.table_exists("iot.readings")
+    with pytest.raises(NoSuchTableError):
+        client.load_table("iot.nope")
+
+    table = client.load_table("iot.readings")
+    assert table.properties["timelake.time-column"] == "time"
+    rows = table.scan().to_arrow().sort_by([("device", "ascending"), ("time", "ascending")])
+    expected = warehouse.rows("SELECT device, value FROM iot.readings ORDER BY device, time")
+    assert [(str(r["device"]), str(r["value"])) for r in rows.to_pylist()] == expected
+    # Partitions are pruned: one of the two files is for the second day.
+    assert len(list(table.scan(row_filter="time >= '2026-01-02T00:00:00+00:00'").plan_files())) == 1
+
+    warehouse.append("iot.readings", "time,device,value\n2026-01-01T00:00:00Z,4,1.0\n")
+    assert table.refresh().scan().to_arrow().num_rows == 5
+
+
+def test_sends_the_token(guarded: str) -> None:
+    assert RestCatalog("timelake", uri=guarded, token=TOKEN).load_table("iot.readings").scan().to_arrow().num_rows == 4
+    for wrong in ({}, {"token": "another"}):
+        with pytest.raises(UnauthorizedError):
+            RestCatalog("timelake", uri=guarded, **wrong)
+
+
+def test_appends_between_timelakes_own(client: RestCatalog, warehouse: Warehouse) -> None:
+    table = client.load_table("iot.readings")
+    table.append(readings((2, 1, 4.0), (0, 3, 7.0)))
+    assert warehouse.rows(COUNTS) == [("1", "3", "8.0"), ("2", "2", "21.0"), ("3", "1", "7.0")]
+    assert warehouse.timelake("latest", "iot.readings", "--format", "json").count("\n") == 3
+    warehouse.append("iot.readings", "time,device,value\n2026-01-01T00:00:00Z,4,1.0\n")
+    assert table.refresh().scan().to_arrow().num_rows == 7
+    # A later version of a row wins, whoever wrote it.
+    table.append(readings((0, 4, 2.0)))
+    assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 4") == [("2.0",)]
+    warehouse.timelake("maintain", "iot.readings")
+    assert warehouse.rows("SELECT count(*) AS n FROM iot.readings") == [("7",)]
+    assert table.refresh().scan(row_filter="device = 4").to_arrow()["value"].to_pylist() == [2.0]
+
+
+def test_insertion_times_are_the_clients_to_write(client: RestCatalog, warehouse: Warehouse) -> None:
+    """Timelake's tables have `_ingest_ts` unless told otherwise. The latest insertion wins, not the latest commit."""
+    layout = ["--time-column", "time", "--series-key", "device"]
+    warehouse.timelake("create", "iot.inserted", "--schema", "time:timestamptz,device:long,value:double", *layout)
+    table = client.load_table("iot.inserted")
+    with pytest.raises(ValueError, match="_ingest_ts"):
+        table.append(readings((0, 1, 1.0)))
+    inserted = pa.field("_ingest_ts", pa.timestamp("us", tz="UTC"), nullable=False)
+    for minute, value in ((10, 1.0), (5, 2.0)):
+        at = pa.array([dt.datetime(2026, 1, 1, 0, minute, tzinfo=dt.UTC)], inserted.type)
+        table.append(readings((0, 1, value)).append_column(inserted, at))
+    assert warehouse.rows("SELECT value FROM iot.inserted") == [("1.0",)]
+    warehouse.append("iot.inserted", "time,device,value\n2026-01-01T00:00:00Z,1,3.0\n")
+    warehouse.timelake("maintain", "iot.inserted")
+    assert warehouse.rows("SELECT value FROM iot.inserted") == [("3.0",)]
+
+
+def test_a_lost_race_is_made_again(client: RestCatalog, warehouse: Warehouse) -> None:
+    stale = client.load_table("iot.readings")
+    warehouse.append("iot.readings", "time,device,value\n2026-01-01T00:00:00Z,4,1.0\n")
+    # Refused, since the table has moved on. PyIceberg takes that as a lost race, and appends to the newest version.
+    stale.append(readings((0, 5, 1.0)))
+    assert warehouse.rows("SELECT device FROM iot.readings WHERE device > 2 ORDER BY device") == [("4",), ("5",)]
+    # Without another try it is an error, and the rows aren't there.
+    stale = client.load_table("iot.readings")
+    with stale.transaction() as change:
+        change.set_properties({"commit.retry.num-retries": "0"})
+    warehouse.append("iot.readings", "time,device,value\n2026-01-01T00:00:00Z,6,1.0\n")
+    with pytest.raises(CommitFailedException):
+        stale.append(readings((0, 7, 1.0)))
+    assert warehouse.rows("SELECT max(device) AS last FROM iot.readings") == [("6",)]
+
+
+def test_appends_while_timelake_appends_and_maintains(client: RestCatalog, warehouse: Warehouse) -> None:
+    """Every commit that was confirmed is there, once, whoever made it, and both read the same rows."""
+    commits = 12
+
+    def append_through_the_catalog() -> None:
+        table, done = client.load_table("iot.readings"), 0
+        while done < commits:
+            # Refused after PyIceberg's own tries: the rows aren't there, and are sent again.
+            with suppress(CommitFailedException):
+                table.append(readings(*[(done, device, float(done)) for device in (10, 11)]))
+                done += 1
+            table.refresh()
+
+    def append_directly() -> None:
+        for minute in range(commits):
+            time = f"2026-01-01T00:{minute:02}:00Z"
+            warehouse.append("iot.readings", f"time,device,value\n{time},20,{minute}.0\n{time},21,{minute}.0\n")
+
+    def maintain() -> None:
+        for _ in range(4):
+            warehouse.timelake("maintain", "iot.readings")
+
+    with ThreadPoolExecutor() as threads:
+        for done in [threads.submit(work) for work in (append_through_the_catalog, append_directly, maintain)]:
+            done.result()
+    expected = [(str(d), str(m), f"{m}.0") for d in (10, 11, 20, 21) for m in range(commits)]
+    columns = "device, date_part('minute', time) AS minute, value"
+    query = f"SELECT {columns} FROM iot.readings WHERE device >= 10 ORDER BY device, time"  # noqa: S608  # no input
+    assert warehouse.rows(query) == expected
+    warehouse.timelake("maintain", "iot.readings")
+    assert warehouse.rows(query) == expected
+    rows = client.load_table("iot.readings").scan(row_filter="device >= 10").to_arrow()
+    rows = rows.sort_by([("device", "ascending"), ("time", "ascending")]).to_pylist()
+    assert [(str(r["device"]), str(r["time"].minute), str(r["value"])) for r in rows] == expected
+
+
+def test_deletes_by_rewriting_files(client: RestCatalog, warehouse: Warehouse) -> None:
+    table = client.load_table("iot.readings")
+    table.delete("device = 1")
+    assert warehouse.rows(COUNTS) == [("2", "2", "21.0")]
+    # Of a row with two versions the older one would be written again, as the newer.
+    table.append(readings((0, 2, 12.0), (0, 1, 1.0)))
+    with pytest.raises(BadRequestError, match="timelake maintain"):
+        table.delete("device = 1")
+    assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 2 ORDER BY time") == [("12.0",), ("11.0",)]
+
+
+def test_what_timelake_relies_on_stays(client: RestCatalog, warehouse: Warehouse) -> None:
+    table = client.load_table("iot.readings")
+    with table.transaction() as change:
+        change.set_properties({"timelake.retention": "3650d", "owner": "ada"})
+    assert "3650d" in warehouse.timelake("settings", "iot.readings")
+    with pytest.raises(BadRequestError, match="fixed when the table is created"), table.transaction() as change:
+        change.set_properties({"timelake.series-key": "value"})
+    with pytest.raises(BadRequestError, match="partitioning follows"), table.update_spec() as change:
+        change.add_identity("device")
+    # What Timelake follows is no harm.
+    with table.update_schema() as change:
+        change.rename_column("value", "reading")
+        change.add_column("note", StringType())
+    warehouse.append("iot.readings", "time,device,reading,note\n2026-01-01T00:05:00Z,1,9.0,new\n")
+    assert warehouse.rows("SELECT reading, note FROM iot.readings WHERE device = 1 ORDER BY time") == [
+        ("1.5", ""),
+        ("2.5", ""),
+        ("9.0", "new"),
+    ]

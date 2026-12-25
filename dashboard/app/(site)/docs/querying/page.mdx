@@ -1,8 +1,16 @@
+import { Until } from "@/components/docs/release"
+
 export const metadata = { title: "Querying" }
 
 # Querying
 
 The Timelake reader is Apache DataFusion with a Timelake table provider. You write standard SQL (DataFusion’s dialect); tables are addressed as `namespace.table` and always read at their latest committed version.
+
+<Until version="0.8.0">
+
+Of the functions on this page that Timelake adds to DataFusion’s, 0.7.0 has only `time_bucket`, `time_weighted_mean`, and `m4`. The others, and `ASOF JOIN`, come with 0.8.0.
+
+</Until>
 
 ## Time buckets
 
@@ -136,6 +144,11 @@ found first. The right side is held in memory, sorted by time per key, and each 
 industrial benchmark's one-second readings (8.6 M rows) with their machines' states took 0.23 s, against 78 s as a
 range join.
 
+- **The right side** can be a table, a subquery, a CTE, `VALUES`, a table function, or another join in parentheses. A statement can have several ASOF joins, also inside each other.
+- **Without keys**, as in `ASOF JOIN s ON p.time >= s.time`, all rows are one series.
+- **Nulls and ties:** a row whose key or time is null has no match. If several right rows have the nearest time, one of them is taken, and which one isn’t defined.
+- **What gives an error:** `USING`, `RIGHT`, `FULL`, `SEMI`, and `ANTI`, conditions in `ON` other than equalities and the one comparison, and anything else that Timelake doesn’t understand. An ASOF join is never run as an ordinary join.
+
 ## Changes, rolling windows and statistics
 
 Window functions over the window's order, named as in pandas:
@@ -268,7 +281,7 @@ SELECT * FROM iot.readings WHERE device_id = 'pump-7' ORDER BY time DESC LIMIT 1
 
 Rewritten to the index when the table has a series key, the filters (if any) reference only series key columns, and the limit is 1. Without a filter it returns the newest row of the whole table. A filter on any other column (for example `temp > 80`) keeps the normal scan, because the latest matching row may not be the latest row.
 
-Both rewrites need a last-value index, which every append maintains (a table whose first rows were written by another tool has none, and these queries scan). Check with `EXPLAIN`: a rewritten query reads an in-memory source instead of Parquet files:
+Both rewrites need a last-value index, which every append maintains. After another engine commits to a table, it has none, and Timelake’s own appends don’t start one. These queries, and `latest`, stay right then, but read the data files, which takes longer, until `timelake upgrade` builds an index again ([#481](https://github.com/polythings/timelake/issues/481)). Check with `EXPLAIN`: a rewritten query reads an in-memory source instead of Parquet files:
 
 ```console
 $ timelake sql "EXPLAIN SELECT * FROM iot.readings WHERE device_id = 'pump-1' ORDER BY time DESC LIMIT 1"
