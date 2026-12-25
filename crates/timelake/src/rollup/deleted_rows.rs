@@ -489,29 +489,32 @@ async fn late_readings_that_a_drop_leaves_are_no_deletion() {
     }
 }
 
-/// Retention keeps the partitions that a rollup has to be computed again from, until a refresh has done it.
+/// Retention keeps the partitions that a rollup has to be computed again from, until a refresh has done it. After five
+/// hours of readings are gone, a new file has the rest of them. After all 24 are, the day only has an old file.
 #[tokio::test]
 async fn retention_waits_for_the_buckets_of_deleted_rows() {
-    let store = refreshed(&[12, 11, 0]).await;
-    change_rows(&store, |t, d| d == 1 && of_day(t, 12) && t < days_ago(12) + 5 * HOUR, &[]).await;
-    let mut want = vec![];
-    for (name, _) in WIDTHS {
-        want.push(created_now(&store, name).await);
+    for hours in [5, 24] {
+        let store = refreshed(&[12, 11, 0]).await;
+        change_rows(&store, |t, d| d == 1 && of_day(t, 12) && t < days_ago(12) + hours * HOUR, &[]).await;
+        let mut want = vec![];
+        for (name, _) in WIDTHS {
+            want.push(created_now(&store, name).await);
+        }
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        t.set_properties(&[("retention", Some("8d"))]).await.unwrap();
+        crate::flush().await;
+        store.fail(Op::Put, "iot/r_day/metadata/v");
+        match maintain(&store).await {
+            Err(Error::RollupNotRefreshed { report, .. }) => assert_eq!(report.partitions_dropped, 0, "{hours} hours"),
+            other => panic!("{hours} hours: {other:?}"),
+        }
+        store.heal();
+        assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 2, "{hours} hours");
+        for ((name, _), want) in WIDTHS.iter().zip(want) {
+            assert_eq!(stored(&store, name).await, want, "{name}, {hours} hours");
+        }
+        check_answers(&store, "after retention").await;
     }
-    let t = reopen(&store).table("iot.r").await.unwrap();
-    t.set_properties(&[("retention", Some("8d"))]).await.unwrap();
-    crate::flush().await;
-    store.fail(Op::Put, "iot/r_day/metadata/v");
-    match maintain(&store).await {
-        Err(Error::RollupNotRefreshed { report, .. }) => assert_eq!(report.partitions_dropped, 0),
-        other => panic!("{other:?}"),
-    }
-    store.heal();
-    assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 2);
-    for ((name, _), want) in WIDTHS.iter().zip(want) {
-        assert_eq!(stored(&store, name).await, want, "{name}");
-    }
-    check_answers(&store, "after retention").await;
 }
 
 /// A change can concern a time between two readings of one file, for which the rollup has no file, since its own
