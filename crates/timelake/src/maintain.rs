@@ -14,6 +14,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::async_reader::AsyncFileReader;
+use parquet::basic::Compression;
 use timelake_format::columns::TableColumns;
 use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::error::WriteResult;
@@ -26,7 +27,7 @@ use timelake_format::maintain::{
 pub use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::merge::{Merge, MergeOptions, Step};
 use timelake_format::rows::align_batch;
-use timelake_format::sort::{Hold, OrderCheck, RunSize, RunSorter, SortedRows, key_columns};
+use timelake_format::sort::{Hold, OrderCheck, RunSorter, Runs, SortedRows, key_columns};
 use timelake_format::windows::{Reading, RowGroupReader, WindowSize, Windows};
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tokio::task::JoinSet;
@@ -51,10 +52,10 @@ const WINDOW: Reading = Reading {
 const READ_AHEAD: usize = 1;
 /// Rows per batch the merge hands the writer.
 const MERGED_BATCH_ROWS: usize = 64 * 1024;
-/// How much of a file that isn't in order is sorted at once. The next run is read while one is sorted.
-const RUN: RunSize = RunSize { bytes: 64 << 20, open: 2 << 20 };
+/// How a file that isn't in order is sorted. The next run is read while one is sorted.
+const RUNS: Runs = Runs { bytes: 64 << 20, batch_rows: 4096, codec: Compression::LZ4_RAW, open: 2 << 20 };
 /// How many bytes of runs are sorted at once if there is room for the rows of all files of a merge.
-const SORTING_BYTES: usize = 4 * RUN.bytes;
+const SORTING_BYTES: usize = 4 * RUNS.bytes;
 /// Groups compaction rewrites at once, at most: each holds the row group it is writing.
 const CONCURRENT_REWRITES: usize = 4;
 /// How many manifest lists or manifests expiry reads at once.
@@ -515,7 +516,7 @@ async fn rewrite_partition<'a>(
                 let rows = if let Some(rows) = sorted[file].take() {
                     Some(rows).filter(|rows| rows.held <= room)
                 } else {
-                    let sorter = RunSorter::new(table.schema(), order.clone(), hold, RUN, room);
+                    let sorter = RunSorter::new(table.schema(), order.clone(), hold, RUNS, room);
                     in_task(sort(opened[file].rows(table.schema()), sorter, None)).await?
                 };
                 pieces.sorted(rows.as_ref().map(|rows| rows.held));
@@ -564,13 +565,13 @@ async fn sort_at_once(
     let room = room.saturating_sub(others);
     let together = Arc::new(Together { room, held: AtomicUsize::new(0) });
     let to_sort = || files.iter().zip(checked).enumerate().filter(|(_, (_, checked))| checked.to_sort);
-    let run = |file: &PieceFile| file.rows.map_or(RUN.bytes, |rows| rows.clamp(1, RUN.bytes));
+    let run = |file: &PieceFile| file.rows.map_or(RUNS.bytes, |rows| rows.clamp(1, RUNS.bytes));
     let largest = to_sort().map(|(_, (_, checked))| run(checked)).max().unwrap_or(1);
     let order = table.contract().write_order();
     // The futures are created up front so the returned future stays `Send`.
     let sorts: Vec<_> = to_sort()
         .map(|(i, (file, _))| {
-            let sorter = RunSorter::new(table.schema(), order.clone(), Hold::Rows, RUN, room);
+            let sorter = RunSorter::new(table.schema(), order.clone(), Hold::Rows, RUNS, room);
             let sort = sort(file.rows(table.schema()), sorter, Some(Arc::clone(&together)));
             async move { Ok::<_, Error>((i, in_task(sort).await?)) }
         })
