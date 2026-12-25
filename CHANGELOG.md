@@ -593,6 +593,23 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - The engine (and so the CLI and Python) read the delete files of a table another engine had written row-level deletes
   to as data, so deleted rows came back, and its commits and compaction would carry them on. Reads and writes of such
   a table are now an error naming the delete file, as in the TypeScript client.
+- **`timelake import` and `append` lost corrections, and rows of a load that was started again**
+  ([#456](https://github.com/polythings/timelake/issues/456)). A file over 10 MB, and the files of a folder, were read in
+  pieces at once, and appended as they came. Of two rows with the same series and time, the older one could win. A load
+  cut short and started again under its `--batch-id` skipped commits that had other rows than its own. Files are now
+  read in the order in which they're given, those of a folder or a pattern by name, and each from start to end. Every
+  commit with a `--batch-id` says which rows of the load it has, and if they aren't the same, the load stops with an
+  error. That includes a load that an older version began: start it again under a new id. A folder's subfolders aren't
+  loaded, as before, but the command now says so.
+- **CSV files: values that `timelake import` and `append` changed without an error**
+  ([#454](https://github.com/polythings/timelake/issues/454)). Each column's type was guessed from the first 1,000 rows,
+  also if the table or `--schema` had it: `0012` became 12, fractions of a second were cut off if the first rows had
+  none, and `1200.5` failed after 1,000 whole numbers. The columns of the table now count, and are found by the header of
+  each file; a pattern read all files with the first one's. A value that would change is an error with the file, the row,
+  and the column. If `import` creates the table, numbers that begin with a zero are text, as is each column of the
+  series key that has anything but whole numbers (`12E4` became 120000). The table is created with the first commit, so
+  that a file with an error leaves none behind. Rust API: `Lake::new_table` returns the columns and
+  the contract that a new table would have.
 - `timelake import` and `append` failed on a file whose extension isn't lower case (`data.CSV`). Any case works.
 - `timelake sql` printed nothing for an empty result with `--format csv` and `++` as a table; both now show the
   result's columns. A statement without columns (`SET`) prints nothing.
