@@ -32,8 +32,8 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
 use timelake::storage::Storage;
 use timelake::{
-    AppendOptions, Lake, MaintainOptions, MaintainReport, Session, Table, TableOptions, UpgradeOptions, UpgradeStep,
-    property,
+    AppendOptions, BatchId, BatchNumber, Lake, MaintainOptions, MaintainReport, Session, Table, TableOptions,
+    UpgradeOptions, UpgradeStep, property,
 };
 use timelake_format::Contract;
 use timelake_format::append::{AppendOptions as SharedAppend, append};
@@ -655,7 +655,7 @@ async fn retention_keeps_recent_rows_in_an_old_partition() {
         let files = write_files(&&host, &state, Some(old), &split[0].1).await.unwrap();
         let files = files.into_iter().map(|(file, _)| file).collect();
         let none = std::collections::HashMap::<String, String>::new();
-        commit(&&host, state, &Change::Append { files, latest }, &none).await.unwrap();
+        commit(&&host, state, &Change::Append { files, latest, batch_ids: vec![] }, &none).await.unwrap();
 
         let t = reopen(&dir).table("iot.r").await.unwrap();
         t.set_properties(&[("retention", Some("30d"))]).await.unwrap();
@@ -2217,7 +2217,7 @@ async fn files_outside_the_store_expire_with_their_snapshot() {
         let (mut file, _) = files.remove(0);
         lake.storage().delete(&file.path).await.unwrap();
         file.path = "s3://elsewhere/data/x.parquet".into();
-        let added = Change::Append { files: vec![file], latest: None };
+        let added = Change::Append { files: vec![file], latest: None, batch_ids: vec![] };
         commit(&&host, state, &added, &std::collections::HashMap::<String, String>::new()).await.unwrap();
         let t = reopen(&dir).table("iot.r").await.unwrap().rollback(first).await.unwrap();
         t.append(&[batch(T0 + 2, 1, 1, 2, |_, _| 1.0)], no_maintenance()).await.unwrap();
@@ -3778,7 +3778,7 @@ async fn add_file(dir: &tempfile::TempDir, change: fn(&RecordBatch) -> RecordBat
     (file.path, file.file_size) = (format!("{location}/data/added.parquet"), bytes.len() as u64);
     lake.storage().write(&file.path, bytes.into()).await.unwrap();
     let path = file.path.clone();
-    let change = Change::Append { files: vec![file], latest: None };
+    let change = Change::Append { files: vec![file], latest: None, batch_ids: vec![] };
     commit(&&host, state, &change, &HashMap::<String, String>::new()).await.unwrap();
     path
 }
@@ -5432,6 +5432,440 @@ async fn shared_writer_reports_an_unreadable_file() {
     std::fs::remove_file(&file).unwrap();
     shared_append(&host, &state, 301).await.unwrap();
     assert_eq!(values(dir.path()).await, expected((0..3).chain(300..302)));
+}
+
+// --- Batch ids (spec 2, #48) ---
+
+/// The rows and the ids of the batches `ids`: each is the row of its number.
+fn batches(ids: &[i32]) -> (Vec<RecordBatch>, Vec<BatchId>) {
+    (ids.iter().map(|i| value(*i)).collect(), ids.iter().map(|id| id.to_string().into()).collect())
+}
+
+/// The engine appends the batches `ids`, as a process of its own. Whether they were known, or which of them.
+async fn engine_sends(dir: &Path, ids: &[i32]) -> Result<bool, Vec<String>> {
+    let table = open(dir).table("iot.r").await.unwrap();
+    let (rows, batch_ids) = batches(ids);
+    let sent = table.append(&rows, AppendOptions { batch_ids, ..no_maintenance() }).await;
+    timelake::flush().await;
+    match sent {
+        Ok((_, report)) => Ok(report.commit.duplicate),
+        Err(timelake::Error::BatchesKnown(ids)) => Err(ids),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// The same with the shared writer, on top of `state`.
+async fn shared_sends(host: &EngineHost, state: TableState, ids: &[i32]) -> Result<(TableState, bool), Vec<String>> {
+    let (rows, batch_ids) = batches(ids);
+    match append(&host, state, &rows, &SharedAppend { batch_ids, ..shared_no_maintenance() }).await {
+        Ok((state, report)) => Ok((state, report.commit.duplicate)),
+        Err(WriteError::BatchesKnown(ids)) => Err(ids),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// A shared writer has a version with the batches, and another process has taken them out of the table since, or the table
+/// is gone. The writer doesn't say that they are in it.
+#[tokio::test]
+async fn shared_writer_knows_only_the_batches_of_the_newest_version() {
+    for ids in [&[1, 2][..], &[1, 5]] {
+        let (dir, lake) = temp_lake();
+        let t = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..1).await;
+        let to = t.current_snapshot().unwrap().snapshot_id();
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let (old, _) = shared_sends(&host, state, &[1, 2]).await.unwrap();
+        assert!(shared_sends(&host, old.clone(), &[1, 2]).await.unwrap().1);
+
+        open(dir.path()).table("iot.r").await.unwrap().rollback(to).await.unwrap();
+        timelake::flush().await;
+        let (old, duplicate) = shared_sends(&host, old, ids).await.unwrap();
+        assert!(!duplicate, "{ids:?}");
+        assert_eq!(values(dir.path()).await, expected(std::iter::once(0).chain(ids.iter().copied())));
+
+        open(dir.path()).drop_table("iot.r").await.unwrap();
+        let (rows, batch_ids) = batches(ids);
+        let options = SharedAppend { batch_ids, ..shared_no_maintenance() };
+        let e = append(&&host, old.clone(), &rows, &options).await.unwrap_err();
+        assert!(matches!(e, WriteError::NotFound(_)), "{ids:?}: {e}");
+        open(dir.path()).create_table("iot.r", &schema(), opts()).await.unwrap();
+        let e = append(&&host, old, &rows, &options).await.unwrap_err();
+        assert!(e.to_string().contains("created again"), "{ids:?}: {e}");
+    }
+}
+
+/// How often something is in the metadata directory whose name has `part`.
+fn count_metadata(dir: &Path, part: &str) -> usize {
+    files_under(&dir.join("iot/r/metadata")).iter().filter(|p| p.to_string_lossy().contains(part)).count()
+}
+
+/// Each knows the batches of the other: from the snapshots, and from the record after either of them expired those.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_writers_know_each_others_batches() {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    for engine_expires in [true, false] {
+        let (dir, lake) = temp_lake();
+        let mut o = opts();
+        o.properties.insert(timelake::property::SNAPSHOT_RETENTION.into(), "0s".into());
+        o.properties.insert(timelake::property::EXPIRED_FILE_RETENTION.into(), "off".into());
+        o.properties.insert(timelake::property::MIN_SNAPSHOTS.into(), "1".into());
+        let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        let host = EngineHost::new(&lake);
+        let load = async || TableState::load(&&host, t.location()).await;
+        for round in 0..3 {
+            let first = 10 * round;
+            assert_eq!(engine_sends(dir.path(), &[first, first + 1]).await, Ok(false));
+            let (state, duplicate) = shared_sends(&host, load().await.unwrap(), &[first + 2, first + 3]).await.unwrap();
+            assert!(!duplicate);
+            // The writer's own next append, on the state that it has.
+            let (state, duplicate) = shared_sends(&host, state, &[first + 4]).await.unwrap();
+            assert!(!duplicate);
+            let expected: Vec<i32> = (0..=round).flat_map(|r| 10 * r..10 * r + 5).collect();
+            for expired in [false, true] {
+                if expired && engine_expires {
+                    let table = open(dir.path()).table("iot.r").await.unwrap();
+                    table.maintain(MaintainOptions::default()).await.unwrap();
+                    timelake::flush().await;
+                } else if expired {
+                    maintain(&&host, load().await.unwrap(), &SharedMaintain::default()).await.unwrap();
+                }
+                let fresh = load().await.unwrap();
+                if expired {
+                    assert_eq!(count_metadata(dir.path(), "/batch-ids-"), 1, "the record alone");
+                }
+                for known in [&expected[..], &[first, first + 2], &[first + 1, first + 4], &[first + 3]] {
+                    assert_eq!(engine_sends(dir.path(), known).await, Ok(true), "{known:?}, expired {expired}");
+                    for state in [&fresh, &state] {
+                        let (_, duplicate) = shared_sends(&host, state.clone(), known).await.unwrap();
+                        assert!(duplicate, "{known:?}, expired {expired}");
+                    }
+                }
+                let some = Err(vec![(first + 2).to_string(), first.to_string()]);
+                assert_eq!(engine_sends(dir.path(), &[99, first + 2, first]).await, some);
+                assert_eq!(shared_sends(&host, state.clone(), &[99, first + 2, first]).await.map(|_| true), some);
+            }
+        }
+        let rows: Vec<f64> = (0..3).flat_map(|r| 10 * r..10 * r + 5).map(f64::from).collect();
+        assert_eq!(values(dir.path()).await, rows);
+    }
+}
+
+/// The engine commits all, some, or none of the batches between the shared writer's look and its commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_writer_looks_for_its_batches_after_a_lost_race() {
+    for (theirs, expected) in [(&[1, 2][..], "all"), (&[2, 3], "some"), (&[3, 4], "none")] {
+        let (dir, lake) = temp_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let path = dir.path().to_path_buf();
+        host.faults.before_metadata_put.set(async move {
+            assert_eq!(engine_sends(&path, theirs).await, Ok(false));
+        });
+        let ours = shared_sends(&host, state, &[1, 2]).await.map(|(state, duplicate)| (state.version, duplicate));
+        let (outcome, more, files) = match expected {
+            "all" => (Ok((2, true)), &[][..], 1),
+            "some" => (Err(vec!["2".to_string()]), &[][..], 1),
+            _ => (Ok((3, false)), &[1, 2][..], 2),
+        };
+        assert_eq!(ours, outcome, "{expected}");
+        let mut rows: Vec<i32> = theirs.iter().chain(more).copied().collect();
+        rows.sort_unstable();
+        assert_eq!(values(dir.path()).await, crate::expected(rows.into_iter()), "{expected}");
+        // What the lost attempt had written is gone.
+        assert_eq!(count_metadata(dir.path(), "/batch-ids-"), files, "{expected}");
+        assert_eq!(count_metadata(dir.path(), "/snap-"), files, "{expected}");
+    }
+}
+
+/// The store got the writer's version twice, and refused the second. Until the writer reads it back, the version and its
+/// snapshot have expired, and another writer has put its own under the number. The record has the batches, but doesn't
+/// say whose they were: the outcome is unknown, and the data files stay, which the table uses. Sent again, they are known.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_batches_that_only_the_record_has_after_an_attempt_are_an_unknown_outcome() {
+    for ids in [&[4][..], &[4, 5]] {
+        let (dir, lake) = temp_lake();
+        let t = expiring_table(&lake, 1, 4).await;
+        let t = t.set_properties(&[("write.metadata.previous-versions-max", Some("1"))]).await.unwrap();
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        host.faults.metadata_put.store(METADATA_LANDS_THEN_LOSES, Ordering::Relaxed);
+        let ours = dir.path().join(format!("iot/r/metadata/v{}.metadata.json", state.version + 1));
+        let (path, late) = (ours.clone(), ours.with_file_name("late"));
+        std::fs::copy(ours.with_file_name(format!("v{}.metadata.json", state.version)), &late).unwrap();
+        let more = thirty_more(dir.path().into());
+        host.faults.after_metadata_put.set(async move {
+            more.await;
+            assert!(!path.exists(), "it has expired");
+            std::fs::rename(late, path).unwrap();
+        });
+        let (rows, batch_ids) = batches(ids);
+        let options = SharedAppend { batch_ids, ..shared_no_maintenance() };
+        let sent = append(&&host, state, &rows, &options).await.map(|(state, _)| state.version);
+        assert!(matches!(sent, Err(WriteError::CommitUnknown(_))), "{ids:?}: {sent:?}");
+        std::fs::remove_file(ours).unwrap();
+        let there = || expected((0..4).chain(ids.iter().copied()).chain(100..130));
+        assert_eq!(values(dir.path()).await, there(), "{ids:?}");
+
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let (_, report) = append(&&host, state, &rows, &options).await.unwrap();
+        assert!(report.commit.duplicate, "{ids:?}");
+        assert_eq!(values(dir.path()).await, there(), "{ids:?}, sent again");
+    }
+}
+
+/// Another engine goes back to a tag. The batches since aren't in the table any more, although the record has those whose
+/// snapshots had expired. Both writers write them again, also after an expiry by either.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_writers_forget_batches_that_another_engine_rolled_back() {
+    for expiry in ["none", "by the engine", "by the shared writer"] {
+        let (dir, lake) = temp_lake();
+        let t = expiring_table(&lake, 1, 0).await;
+        let host = EngineHost::new(&lake);
+        let load = async || TableState::load(&&host, t.location()).await.unwrap();
+        let newest = async || open(dir.path()).table("iot.r").await.unwrap();
+        for id in 1..5 {
+            assert_eq!(engine_sends(dir.path(), &[id]).await, Ok(false));
+            if id == 1 {
+                change_metadata(&dir, &newest().await, |metadata| {
+                    let snapshot = metadata["current-snapshot-id"].clone();
+                    metadata["refs"]["backup"] = json!({"snapshot-id": snapshot, "type": "tag"});
+                });
+            }
+        }
+        newest().await.maintain(expire_only()).await.unwrap();
+        timelake::flush().await;
+        let before = newest().await;
+        assert_eq!(before.metadata().snapshots().count(), 2, "the tag's and the last one");
+        change_metadata(&dir, &before, |metadata| {
+            let snapshot = metadata["refs"]["backup"]["snapshot-id"].clone();
+            metadata["refs"]["main"]["snapshot-id"] = snapshot.clone();
+            metadata["current-snapshot-id"] = snapshot.clone();
+            let log = json!({"snapshot-id": snapshot, "timestamp-ms": metadata["last-updated-ms"]});
+            metadata["snapshot-log"].as_array_mut().unwrap().push(log);
+        });
+        if expiry != "none" {
+            let after = append_values(newest().await, 10..11).await;
+            change_metadata(&dir, &after, |metadata| {
+                metadata["refs"].as_object_mut().unwrap().remove("backup");
+            });
+        }
+        match expiry {
+            "none" => {}
+            "by the engine" => {
+                newest().await.maintain(expire_only()).await.unwrap();
+                timelake::flush().await;
+            }
+            _ => {
+                timelake_format::maintain::maintain(&&host, load().await, &expire_only()).await.unwrap();
+            }
+        }
+        assert_eq!(newest().await.metadata().snapshots().count(), if expiry == "none" { 2 } else { 1 });
+        for id in 1..5 {
+            // Each writer sends two of them first.
+            let new = Ok(id == 1);
+            let ours = async || shared_sends(&host, load().await, &[id]).await.map(|(_, duplicate)| duplicate);
+            let (first, second) = if id % 2 == 0 {
+                (ours().await, engine_sends(dir.path(), &[id]).await)
+            } else {
+                (engine_sends(dir.path(), &[id]).await, ours().await)
+            };
+            assert_eq!((first, second), (new, Ok(true)), "{id}, expiry: {expiry}");
+        }
+        let more = if expiry == "none" { 0..0 } else { 10..11 };
+        assert_eq!(values(dir.path()).await, expected((1..5).chain(more)), "expiry: {expiry}");
+    }
+}
+
+/// Another program deletes a file of batch ids. Neither writer can tell then whether the table has a batch, but by its
+/// number, until maintenance by either has put an empty file in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_writers_replace_a_lost_file_of_batch_ids() {
+    for by_engine in [true, false] {
+        for the_record in [true, false] {
+            let case = format!("maintained by the engine: {by_engine}, the record: {the_record}");
+            let (dir, lake) = temp_lake();
+            let t = expiring_table(&lake, 1, 0).await;
+            let t = t.set_properties(&[(timelake::property::EXPIRED_FILE_RETENTION, Some("off"))]).await.unwrap();
+            timelake::flush().await;
+            let host = EngineHost::new(&lake);
+            let load = async || TableState::load(&&host, t.location()).await.unwrap();
+            let batch_ids = |number| {
+                let of = BatchNumber { of: "line 1".into(), number };
+                vec![BatchId { id: format!("n{number}"), number: Some(of) }]
+            };
+            let numbered = async |number: u64| {
+                let options = SharedAppend { batch_ids: batch_ids(number), ..shared_no_maintenance() };
+                let row = value(20 + i32::try_from(number).unwrap());
+                append(&&host, load().await, &[row], &options).await.map(|(_, report)| report.commit.duplicate)
+            };
+            assert!(!numbered(1).await.unwrap());
+            assert_eq!(engine_sends(dir.path(), &[1, 2]).await, Ok(false));
+            if the_record {
+                assert_eq!(engine_sends(dir.path(), &[3]).await, Ok(false));
+                open(dir.path()).table("iot.r").await.unwrap().maintain(expire_only()).await.unwrap();
+                timelake::flush().await;
+            }
+            let files = files_under(dir.path());
+            let [lost] = files.iter().filter(|p| p.to_string_lossy().contains("/batch-ids-")).collect::<Vec<_>>()[..]
+            else {
+                panic!("{files:?}")
+            };
+            std::fs::remove_file(lost).unwrap();
+
+            let (rows, ids) = batches(&[9]);
+            let options = SharedAppend { batch_ids: ids.clone(), ..shared_no_maintenance() };
+            let e = append(&&host, load().await, &rows, &options).await.unwrap_err();
+            let WriteError::BatchIdsLost(uri) = &e else { panic!("{case}: {e}") };
+            assert!(lost.ends_with(uri.rsplit('/').next().unwrap()) && e.to_string().contains(uri), "{case}: {e}");
+            let table = open(dir.path()).table("iot.r").await.unwrap();
+            let e = table.append(&rows, AppendOptions { batch_ids: ids, ..no_maintenance() }).await.unwrap_err();
+            assert!(matches!(e, timelake::Error::BatchIdsLost(_)), "{case}: {e}");
+            assert!(!numbered(2).await.unwrap() && numbered(2).await.unwrap() && numbered(1).await.unwrap(), "{case}");
+
+            let mut replaced = vec![];
+            for _ in 0..2 {
+                let report = if by_engine {
+                    open(dir.path()).table("iot.r").await.unwrap().maintain(expire_only()).await.unwrap().1
+                } else {
+                    timelake_format::maintain::maintain(&&host, load().await, &expire_only()).await.unwrap().1
+                };
+                timelake::flush().await;
+                replaced.push(report.batch_id_files_lost);
+            }
+            assert_eq!(replaced, [1, 0], "{case}");
+            assert_eq!(engine_sends(dir.path(), &[9]).await, Ok(false), "{case}");
+            assert_eq!(shared_sends(&host, load().await, &[8]).await.map(|(_, duplicate)| duplicate), Ok(false));
+            // The batches of that file count as new now, and those of others don't.
+            assert_eq!(shared_sends(&host, load().await, &[1, 2]).await.map(|(_, duplicate)| duplicate), Ok(false));
+            assert!(numbered(1).await.unwrap(), "{case}");
+        }
+    }
+}
+
+/// While the shared writer's maintenance looks for a lost file, an expiry takes it out of use. None is left in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_maintenance_leaves_no_file_of_batch_ids_that_expired_meanwhile() {
+    let (dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 1, 0).await;
+    t.set_properties(&[(timelake::property::EXPIRED_FILE_RETENTION, Some("off"))]).await.unwrap();
+    assert_eq!(engine_sends(dir.path(), &[1, 2]).await, Ok(false));
+    assert_eq!(engine_sends(dir.path(), &[3]).await, Ok(false));
+    let files = files_under(dir.path());
+    let lost = files.iter().find(|p| p.to_string_lossy().contains("/batch-ids-")).unwrap();
+    std::fs::remove_file(lost).unwrap();
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    let path = dir.path().to_path_buf();
+    host.faults.before_listing.set(async move {
+        open(&path).table("iot.r").await.unwrap().maintain(expire_only()).await.unwrap();
+        timelake::flush().await;
+    });
+    let (state, report) = timelake_format::maintain::maintain(&&host, state, &expire_only()).await.unwrap();
+    assert_eq!((report.batch_id_files_lost, count_metadata(dir.path(), "/batch-ids-")), (0, 0));
+    assert_eq!(shared_sends(&host, state, &[1, 2]).await.map(|(_, duplicate)| duplicate), Ok(false));
+}
+
+/// What an ingestion keeps in the summary goes from writer to writer.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_writers_carry_an_ingestions_state_on() {
+    let (dir, lake) = temp_lake();
+    let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    let host = EngineHost::new(&lake);
+    let set = |shard: &str, offset: &str| {
+        [(format!("timelake.ingest.offset.{shard}"), offset.to_string())].into_iter().collect()
+    };
+    let o = AppendOptions { properties: set("a", "1"), ..no_maintenance() };
+    t.append(&[value(1)], o).await.unwrap();
+    timelake::flush().await;
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    let o = SharedAppend { properties: set("b", "2"), ..shared_no_maintenance() };
+    let state = append(&&host, state, &[value(2)], &o).await.unwrap().0;
+    shared_append(&host, &state, 3).await.unwrap();
+    assert_eq!(engine_sends(dir.path(), &[4]).await, Ok(false));
+    let newest = open(dir.path()).table("iot.r").await.unwrap();
+    let mut snapshots: Vec<_> = newest.metadata().snapshots().cloned().collect();
+    snapshots.sort_by_key(|s| s.sequence_number());
+    let offsets = snapshots.iter().map(|s| {
+        ["a", "b"].map(|shard| {
+            s.summary().additional_properties.get(&format!("timelake.ingest.offset.{shard}")).map_or("", String::as_str)
+        })
+    });
+    assert_eq!(offsets.collect::<Vec<_>>(), [["1", ""], ["1", "2"], ["1", "2"], ["1", "2"]]);
+}
+
+/// The number of a batch is known to both writers when nothing else of the batch is left, also after other engines
+/// committed: their snapshots don't have it, and the last one that did has expired.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_writers_know_a_batch_by_its_number() {
+    let numbered = |number: u64| {
+        vec![BatchId { id: format!("b{number}"), number: Some(BatchNumber { of: "plant/line 1".into(), number }) }]
+    };
+    for engine_expires in [true, false] {
+        let (dir, lake) = temp_lake();
+        let mut o = opts();
+        for (key, value) in [
+            (timelake::property::SNAPSHOT_RETENTION, "0s"),
+            (timelake::property::MIN_SNAPSHOTS, "1"),
+            (timelake::property::BATCH_ID_RETENTION, "off"),
+        ] {
+            o.properties.insert(key.into(), value.into());
+        }
+        let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        let host = EngineHost::new(&lake);
+        let load = async || TableState::load(&&host, t.location()).await.unwrap();
+        let shared = async |number: u64| {
+            let options = SharedAppend { batch_ids: numbered(number), ..shared_no_maintenance() };
+            let sent = append(&&host, load().await, &[value(i32::try_from(number).unwrap())], &options).await;
+            sent.unwrap().1.commit.duplicate
+        };
+        let engine = async |number: u64| {
+            let options = AppendOptions { batch_ids: numbered(number), ..no_maintenance() };
+            let table = open(dir.path()).table("iot.r").await.unwrap();
+            let sent = table.append(&[value(i32::try_from(number).unwrap())], options).await.unwrap();
+            timelake::flush().await;
+            sent.1.commit.duplicate
+        };
+        assert!(!engine(1).await && !shared(2).await);
+        // Two snapshots without the state, as another engine leaves them, and the property as it was before.
+        let before = open(dir.path()).table("iot.r").await.unwrap();
+        let state = before.metadata().properties()[timelake::property::INGEST_STATE].clone();
+        let newest = append_values(before, 10..12).await;
+        change_metadata(&dir, &newest, |metadata| {
+            for snapshot in metadata["snapshots"].as_array_mut().unwrap() {
+                if snapshot["sequence-number"].as_i64() > Some(2) {
+                    let summary = snapshot["summary"].as_object_mut().unwrap();
+                    summary.retain(|key, _| !key.starts_with("timelake."));
+                }
+            }
+            metadata["properties"][timelake::property::INGEST_STATE] = state.into();
+        });
+        let expire = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+        if engine_expires {
+            open(dir.path()).table("iot.r").await.unwrap().maintain(expire).await.unwrap();
+            timelake::flush().await;
+        } else {
+            timelake_format::maintain::maintain(&&host, load().await, &expire).await.unwrap();
+        }
+        // Only the property has it now.
+        let expired = open(dir.path()).table("iot.r").await.unwrap();
+        let [last] = expired.metadata().snapshots().collect::<Vec<_>>()[..] else { panic!("one snapshot is kept") };
+        assert!(last.summary().additional_properties.keys().all(|key| !key.starts_with("timelake.ingest.")));
+        for number in [1, 2] {
+            assert!(engine(number).await && shared(number).await, "{number}, engine: {engine_expires}");
+        }
+        assert!(!shared(3).await && engine(3).await && !engine(4).await && shared(4).await);
+        assert_eq!(values(dir.path()).await, expected((1..5).chain(10..12)), "engine: {engine_expires}");
+        // A rollback takes the last two out, also for a writer that holds the version that has them.
+        let held = load().await;
+        open(dir.path()).table("iot.r").await.unwrap().rollback(last.snapshot_id()).await.unwrap();
+        timelake::flush().await;
+        let options = SharedAppend { batch_ids: numbered(4), ..shared_no_maintenance() };
+        let sent = append(&&host, held, &[value(4)], &options).await.unwrap().1;
+        assert!(!sent.commit.duplicate);
+        assert_eq!(values(dir.path()).await, expected([1, 2, 4, 10, 11].into_iter()), "engine: {engine_expires}");
+    }
 }
 
 /// Where the two copies of a reading are.

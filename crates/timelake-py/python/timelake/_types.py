@@ -53,7 +53,8 @@ class MaintainReport(TypedDict):
     that were due for deletion but stay because the newest version uses them: listed by an expiry that was cut short or
     gave up before it published, or by a writer with an outdated version.
     ``objects_outside`` counts files no snapshot uses any more that are in another store than the table: they are left
-    alone. ``seconds`` is the time the run took.
+    alone. ``batch_id_files_lost`` counts files with batch ids that another program had deleted, now replaced by empty
+    ones: the batches that were in them count as new. ``seconds`` is the time the run took.
     """
 
     partitions_compacted: int
@@ -76,6 +77,7 @@ class MaintainReport(TypedDict):
     objects_waiting: int
     objects_kept: int
     objects_outside: int
+    batch_id_files_lost: int
     seconds: float
 
 

@@ -165,7 +165,8 @@ async fn refreshed_by_an_earlier_release(store: &Arc<FaultyStore>, name: &str, w
     let files = new_files(&rollup, &rows, days_ago(0) + DAY, &uploads).await;
     let newest = raw.current_snapshot().unwrap();
     let record = Reflects::Snapshot { id: newest.snapshot_id(), sequence: newest.sequence_number() }.record();
-    let (rollup, _) = commit(&rollup, Change::Append { files, latest: None }, record, uploads).await.unwrap();
+    let (rollup, _) =
+        commit(&rollup, Change::Append { files, latest: None, batch_ids: vec![] }, record, uploads).await.unwrap();
     without_field_ids(&rollup).await;
 }
 
@@ -202,8 +203,13 @@ async fn counted_before(store: &Arc<FaultyStore>, name: &str, end: i64) -> BTree
 
 /// Maintenance of `iot.r`, by the engine or the shared writer, which doesn't refresh rollups.
 pub(super) async fn run(store: Arc<FaultyStore>, shared: bool) -> Result<()> {
+    run_with(store, shared, MaintainOptions::default()).await
+}
+
+/// The steps that `options` says.
+pub(super) async fn run_with(store: Arc<FaultyStore>, shared: bool, options: MaintainOptions) -> Result<()> {
     if !shared {
-        return maintain(&store).await.map(|_| ());
+        return maintain_with(&store, options).await.map(|_| ());
     }
     // On a thread of its own: the shared writer's futures stay on theirs.
     let work = move || {
@@ -211,7 +217,7 @@ pub(super) async fn run(store: Arc<FaultyStore>, shared: bool) -> Result<()> {
             let raw = raw(&store).await;
             let host = SharedHost(raw.lake().storage().clone());
             let state = TableState::load(&host, raw.location()).await.unwrap();
-            timelake_format::maintain::maintain(&host, state, &MaintainOptions::default()).await.unwrap();
+            timelake_format::maintain::maintain(&host, state, &options).await.unwrap();
         });
     };
     tokio::task::spawn_blocking(work).await.unwrap();

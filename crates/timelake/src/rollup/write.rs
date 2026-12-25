@@ -192,7 +192,10 @@ impl New {
         if removed.is_empty() {
             let latest = self.computed.latest.clone();
             let nothing = Change::Delete { removed, lvi_cutoff: None, dropped_before: None };
-            return Ok((if added.is_empty() { nothing } else { Change::Append { files: added, latest } }, false));
+            return Ok((
+                if added.is_empty() { nothing } else { Change::Append { files: added, latest, batch_ids: vec![] } },
+                false,
+            ));
         }
 
         let hulls = merge(removed.iter().map(|f| bucket_starts(rollup, f)).collect());

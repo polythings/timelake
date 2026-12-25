@@ -19,8 +19,8 @@ use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::layout::{expired_files_prefix, metadata_uri};
 use timelake_format::maintain::{
     CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_FAILED_LISTS, MAX_MERGE_INPUTS, MAX_PLANS, METADATA_READS,
-    Missing, PRUNED_AT_ONCE, PlanFile, Pruning, RetentionPlan, RunLists, SnapshotTime, compaction_plan as plan,
-    due_lists, expired_snapshots, replaced_at, retention_plan, split_expired,
+    Missing, PRUNED_AT_ONCE, PlanFile, Pruning, Replaced, RetentionPlan, RunLists, SnapshotTime,
+    compaction_plan as plan, due_lists, expired_snapshots, replaced_at, retention_plan, split_expired,
 };
 pub use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::merge::{Merge, MergeOptions, Step};
@@ -28,7 +28,7 @@ use timelake_format::rows::{align_batch, stable_sort};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::TableName;
-use crate::commit::{BaseFile, Change, Next, commit, find, look, publish_retrying, rebase, rows_writable};
+use crate::commit::{BaseFile, Change, Next, batch_ids, commit, find, look, publish_retrying, rebase, rows_writable};
 use crate::error::{Error, Result};
 use crate::rollup::{
     FirstRecord, RollupRefresh, begin_record, lacking, record_of_changes, refresh_all, rolled_back, rows_rollups_lack,
@@ -60,13 +60,20 @@ impl Table {
     /// If a rollup can't be refreshed, the rest is done, and the error is [`Error::RollupNotRefreshed`]
     /// with the report. Retention then keeps the partitions with rows that the rollup lacks.
     pub async fn maintain(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
-        rebase(self, None).await?.maintain_this(opts).await
+        let table = rebase(self, None).await?;
+        let batch_id_files_lost = if opts.expire { batch_ids::replace_lost(&table).await? } else { 0 };
+        table.run(opts, MaintainReport { batch_id_files_lost, ..MaintainReport::default() }).await
     }
 
-    /// Like [`Table::maintain`], on this version: for one that was just committed.
+    /// Like [`Table::maintain`], on this version, for one that was just committed: without a look at files that nothing
+    /// but another program deletes.
     pub(crate) async fn maintain_this(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
+        self.run(opts, MaintainReport::default()).await
+    }
+
+    /// All steps of a run that has done what `report` says.
+    async fn run(&self, opts: MaintainOptions, mut report: MaintainReport) -> Result<(Table, MaintainReport)> {
         let started = Instant::now();
-        let mut report = MaintainReport::default();
         let (mut table, mut behind) = (self.clone(), Behind::default());
         // Boxed, or the future of every caller has their size.
         let rows = Box::pin(maintain_rows(&mut table, &opts, &mut report, &mut behind)).await;
@@ -658,7 +665,7 @@ async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option
         snapshots.into_iter().partition(|s| ids.contains(&s.snapshot_id()));
     // What the kept snapshots use, read in full before anything changes: a file left out would be
     // deleted.
-    let kept = reachable(base, &remaining, Missing::Error).await?;
+    let mut kept = reachable(base, &remaining, Missing::Error).await?;
     let (due, waiting): (Vec<_>, Vec<_>) = expired.into_iter().partition(|s| split.due.contains(&s.snapshot_id()));
     let storage = base.lake().storage();
     let mut outside = 0;
@@ -670,17 +677,25 @@ async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option
     let waiting = &reachable(base, &waiting, Missing::Skip).await? - &kept;
     let due = &(&reachable(base, &due, Missing::Skip).await? - &kept) - &waiting;
     let (due, waiting) = (in_store(due), in_store(waiting));
+    let record = batch_ids::after_expiry(base, &ids, now_ms).await?;
+    let changes = record_of_changes(base, &ids).await?;
+    let mut replaced =
+        Replaced { due, waiting, delete_after_ms: split.delete_after_ms, written: record.uri().map(str::to_string) };
+    let current = batch_ids::record_uri(base).cloned();
+    kept.extend(if record.replaces() { record.uri().map(str::to_string) } else { current.clone() });
+    replaced.record(current.filter(|_| record.replaces()));
     // Reading all that can take a while, and lists are due some time after they are written.
     let (written_ms, unique) = (chrono::Utc::now().timestamp_millis(), || uuid::Uuid::new_v4().to_string());
-    let new = lock(lists).add([due, waiting], split.delete_after_ms, written_ms, unique)?;
+    let new = lock(lists).add(replaced, written_ms, unique)?;
     for (uri, bytes) in new {
         storage.write(&uri, bytes.into()).await?;
     }
+    batch_ids::write(base, &record).await?;
     // The snapshots to expire may be all that shows a rollback, or that another program changed rows.
     let mut properties = rolled_back(base, base.metadata().current_snapshot_id());
-    properties.extend(record_of_changes(base, &ids).await?);
+    properties.extend(changes);
     let next = base.next_metadata().remove_snapshots(&ids).set_properties(properties)?;
-    let metadata = next.build()?.metadata;
+    let metadata = batch_ids::point_to(&record, next)?.build()?.metadata;
     // Expiry keeps the current snapshot, so its files stay the same.
     Ok(Some((metadata, base.known_files().cloned(), Expired { snapshots: ids.len(), outside, kept })))
 }
@@ -823,7 +838,10 @@ async fn in_use(table: &Table, committed: Option<HashSet<String>>) -> Result<(In
         }
         let snapshots: Vec<SnapshotRef> = newest.metadata().snapshots().cloned().collect();
         match reachable(&newest, &snapshots, Missing::Error).await {
-            Ok(newest) => return Ok((InUse { newest, committed: committed.unwrap_or_default() }, listed)),
+            Ok(mut used) => {
+                used.extend(batch_ids::record_uri(&newest).cloned());
+                return Ok((InUse { newest: used, committed: committed.unwrap_or_default() }, listed));
+            }
             // Another run expired those snapshots meanwhile: a newer version doesn't have them.
             Err(e @ Error::NotFound(_)) if newest.version() > last => (last, error) = (newest.version(), Some(e)),
             Err(e) => return Err(e),
@@ -868,9 +886,10 @@ async fn reachable(table: &Table, snapshots: &[SnapshotRef], missing: Missing) -
     let mut out = HashSet::new();
     for s in snapshots {
         out.insert(s.manifest_list().to_string());
-        if let Some(index) = s.summary().additional_properties.get(summary::LAST_VALUE_INDEX) {
-            out.insert(index.clone());
-        }
+        let summary = &s.summary().additional_properties;
+        out.extend(
+            [summary::LAST_VALUE_INDEX, summary::BATCH_IDS].iter().filter_map(|name| summary.get(*name).cloned()),
+        );
     }
     let version = table.metadata().format_version();
     let absent = |snapshot: i64, uri: &str| -> Result<()> {

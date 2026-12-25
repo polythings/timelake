@@ -12,6 +12,7 @@
 //! <warehouse>/<namespace>/<table>/metadata/<uuid>-<kind>-m.avro     manifest
 //! <warehouse>/<namespace>/<table>/metadata/lvi-<id>-<uuid>.parquet  last-value index of snapshot <id>
 //! <warehouse>/<namespace>/<table>/metadata/timelake-expired-<ms>-<uuid>.json  files to delete after <ms> (spec 20)
+//! <warehouse>/<namespace>/<table>/metadata/batch-ids-<uuid>.parquet the batch ids of an append, or of expired snapshots
 //! <warehouse>/<namespace>/<table>/data/<time>_<chunk>=<label>/<uuid>.parquet
 //! ```
 
@@ -105,6 +106,16 @@ pub fn in_store(location: &str, uri: &str) -> bool {
     let authority = location.find("://").map_or(0, |i| i + 3);
     let end = location[authority..].find('/').map_or(location.len(), |i| authority + i);
     uri.strip_prefix(&location[..end]).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// A new file of batch ids: an append's, or a table's record of those of expired snapshots.
+pub fn batch_ids_uri(location: &str, unique: impl Display) -> String {
+    format!("{}{unique}.parquet", batch_ids_prefix(location))
+}
+
+/// What the URIs of all files of batch ids start with.
+pub fn batch_ids_prefix(location: &str) -> String {
+    format!("{location}/metadata/batch-ids-")
 }
 
 /// The directory of a partition's data files: `<location>/data/<time>_<chunk>=<label>`
@@ -233,6 +244,7 @@ mod tests {
         assert_eq!(manifest_list_uri(&t, 7, "u"), "s3://b/lake/iot/readings/metadata/snap-7-u.avro");
         assert_eq!(manifest_uri(&t, "u", "added"), "s3://b/lake/iot/readings/metadata/u-added-m.avro");
         assert_eq!(last_value_index_uri(&t, 7, "u"), "s3://b/lake/iot/readings/metadata/lvi-7-u.parquet");
+        assert_eq!(batch_ids_uri(&t, "u"), "s3://b/lake/iot/readings/metadata/batch-ids-u.parquet");
     }
 
     #[test]

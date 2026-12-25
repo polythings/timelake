@@ -45,6 +45,7 @@ impl fmt::Display for Text<'_> {
             }
         } else {
             writeln!(f, "kind       plain table (no time column)")?;
+            writeln!(f, "           without partitions by time, dedup, retention, rollups, and the last-value index")?;
         }
         let columns: Vec<String> = info.schema.iter().map(|c| format!("{} {}", c.name, c.data_type)).collect();
         writeln!(f, "schema     {}", columns.join(", "))?;

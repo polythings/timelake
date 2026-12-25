@@ -325,6 +325,30 @@
   },
   {
     "default": {
+      "value": "7d"
+    },
+    "description": "How long a batch id is known after its snapshot has expired, counted from its commit: an append with a known id writes nothing. `off` forgets it with the snapshot.",
+    "kind": "duration or off",
+    "levels": ["table"],
+    "name": "batch-id-retention",
+    "property": "timelake.batch-id-retention",
+    "since": "0.8.0",
+    "sql": "timelake.batch_id_retention"
+  },
+  {
+    "default": {
+      "value": "100000"
+    },
+    "description": "Batch ids of expired snapshots kept at most (and at most 4 MiB of them); the oldest go first. Each process that appends with batch ids loads them.",
+    "kind": "count",
+    "levels": ["table"],
+    "name": "max-batch-ids",
+    "property": "timelake.max-batch-ids",
+    "since": "0.8.0",
+    "sql": "timelake.max_batch_ids"
+  },
+  {
+    "default": {
       "value": "arrow"
     },
     "description": "Format of the head object (`metadata/timelake-head`): `arrow`, `json`, a registered codec, or `none` for no head.",
@@ -562,6 +586,30 @@
     "property": "timelake.key-field-ids",
     "since": "0.8.0",
     "sql": "timelake.key_field_ids"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "The file with the batch ids of expired snapshots. Expiry writes it.",
+    "kind": "file location",
+    "levels": [],
+    "name": "batch-id-record",
+    "property": "timelake.batch-id-record",
+    "since": "0.8.0",
+    "sql": "timelake.batch_id_record"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "What an ingestion keeps in the table, such as the numbers of its batches, and the sequence number of the snapshot that has it, too. Every commit writes it. It is for when that snapshot has expired, and later commits were made by another engine.",
+    "kind": "JSON",
+    "levels": [],
+    "name": "ingest-state",
+    "property": "timelake.ingest-state",
+    "since": "0.8.0",
+    "sql": "timelake.ingest_state"
   },
   {
     "default": {
