@@ -842,7 +842,9 @@ async fn a_put_below_the_marker_is_no_commit() {
             let case = format!("created again: {created_again}, {behind} versions behind");
             let (lake, store) = faulty_lake();
             let mut t = table_with(&lake, opts(), 0..3).await;
-            let held = t.clone();
+            crate::flush().await;
+            // In another process: this one would go on from the newest version that it has made.
+            let held = reopen(&store).table("iot.r").await.unwrap();
             for i in 3..3 + behind {
                 t = append(&t, i).await.unwrap();
             }
