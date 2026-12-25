@@ -22,6 +22,8 @@ use timelake::arrow::util::pretty::pretty_format_batches;
 use super::*;
 use crate::config::EpochUnit;
 
+mod nested;
+
 const SCHEMA: &str = "time:timestamptz, device:string, value:double, count:int";
 
 /// What a payload may take in memory here.
@@ -29,15 +31,27 @@ const LIMIT: usize = 16 << 20;
 
 fn decoder(yaml: &str) -> Decoder {
     let config: DecodeConfig = yaml_serde::from_str(yaml).unwrap();
-    Decoder::new("test", &config, timelake::parse_schema(SCHEMA).unwrap(), 1_000).unwrap()
+    Decoder::new("test", &config, timelake::parse_schema(SCHEMA).unwrap(), &LimitsConfig::default()).unwrap()
 }
 
-/// What comes of a payload, also if it is rejected as a whole.
+/// Limits with so many bad records.
+fn bad(max_bad_records: usize) -> LimitsConfig {
+    LimitsConfig { max_bad_records, ..LimitsConfig::default() }
+}
+
+/// What comes of messages, received at the time 0.
+fn read(decoder: &Decoder, messages: &[Message]) -> Decoded {
+    decoder.decode(messages, 0, &mut Budget::new(LIMIT)).unwrap()
+}
+
+/// What comes of one message.
 fn decode(decoder: &Decoder, payload: &Payload) -> Decoded {
-    decoder.decode(payload, 0, &mut Budget::new(LIMIT)).unwrap_or_else(|Whole { records, reason }| {
-        let rejected = vec![Rejected::new(None, records, &reason, payload.whole(LIMIT))];
-        Decoded { rejected, ..Decoded::default() }
-    })
+    read(decoder, &[Message::new(payload.clone())])
+}
+
+/// The positions of the records that became rows.
+fn positions(decoded: &Decoded) -> Vec<usize> {
+    decoded.records.iter().map(|place| place.record).collect()
 }
 
 fn json(decoder: &Decoder, text: &str) -> Decoded {
@@ -131,10 +145,31 @@ fn numbers_keep_their_value() {
     assert_eq!(one(&d, "d", "\"NaN\"").unwrap(), "NaN");
     assert_eq!(one(&d, "s", "1.10").unwrap(), "1.10");
     assert_eq!(one(&d, "s", r#"{"a": [1,  2]}"#).unwrap(), r#"{"a": [1,  2]}"#);
-    assert_eq!(one(&d, "s", r#""caf\u00e9 \n""#).unwrap().chars().next(), Some('c'));
     assert_eq!(one(&d, "b", "\"true\"").unwrap(), "true");
     assert!(one(&d, "b", "1").unwrap_err().ends_with("1 isn't true or false"));
     assert_eq!(one(&d, "i", "null").unwrap(), "");
+}
+
+#[test]
+fn a_text_can_have_escapes() {
+    let d = decoder("{}");
+    for (written, text) in [
+        (r#""""#, ""),
+        (r#""café""#, "café"),
+        (r#""caf\u00e9""#, "café"),
+        (r#""a \"b\"""#, r#"a "b""#),
+        (r#""a\\""#, r"a\"),
+        (r#""{\"a\": 1}""#, r#"{"a": 1}"#),
+    ] {
+        assert_eq!(one(&d, "device", written).unwrap(), text, "{written}");
+    }
+    assert!(one(&d, "device", r#""\ud800""#).unwrap_err().contains("not JSON text"));
+    // Without an escape, a text isn't checked again: whoever found it has to refuse these.
+    for text in ["\"a\tb\"", "\"a\nb\""] {
+        let out = json(&d, &format!("{{\"device\": {text}}}"));
+        assert_eq!((rows(&out), out.rejected.len()), (0, 1), "{text:?}");
+        assert!(out.rejected[0].reason.contains("control character"), "{:?}", out.rejected);
+    }
 }
 
 /// A whole number that the column can't hold isn't the nearest one that it can. A fraction is
@@ -219,7 +254,9 @@ fn fields_are_renamed_filled_and_ignored_as_configured() {
     assert_eq!(out.rejected[0].reason, "column \"value\" has two values in the record");
     let config = |yaml: &str| {
         let config: DecodeConfig = yaml_serde::from_str(yaml).unwrap();
-        Decoder::new("in", &config, timelake::parse_schema(SCHEMA).unwrap(), 1_000).unwrap_err().to_string()
+        Decoder::new("in", &config, timelake::parse_schema(SCHEMA).unwrap(), &LimitsConfig::default())
+            .unwrap_err()
+            .to_string()
     };
     assert!(config("{rename: {temp: valeu}}").contains("\"valeu\""));
     assert!(config("{rename: {count: value}}").contains("is a column itself"));
@@ -246,7 +283,7 @@ fn rows_take_the_memory_they_need() {
 fn required_columns_need_a_value() {
     let table =
         Schema::new(vec![Field::new("device", DataType::Utf8, false), Field::new("count", DataType::Int64, true)]);
-    let d = Decoder::new("test", &DecodeConfig::default(), Arc::new(table), 1_000).unwrap();
+    let d = Decoder::new("test", &DecodeConfig::default(), Arc::new(table), &LimitsConfig::default()).unwrap();
     let out = json(&d, r#"[{"count": 1}, {"device": null}, {"device": "a"}, {"device": "a", "device": "b"}]"#);
     let reasons: Vec<_> = out.rejected.iter().map(|r| r.reason.as_str()).collect();
     assert_eq!(
@@ -282,7 +319,7 @@ fn arrow_rows_that_do_not_fit_are_rejected_alone() {
     assert!(out.rows.iter().all(|b| b.column(2).null_count() == 0));
     assert_eq!(out.rows.len(), 2, "the pieces of a batch are put together again");
     assert_eq!(out.rejected.iter().map(|r| r.record).collect::<Vec<_>>(), [Some(1), Some(3), Some(5), Some(7)]);
-    assert_eq!(out.records, [0, 2, 4, 6]);
+    assert_eq!(positions(&out), [0, 2, 4, 6]);
     let letter = std::str::from_utf8(&out.rejected[0].payload).unwrap();
     assert_eq!(letter.trim_end(), format!(r#"{{"device":"b","count":{}}}"#, i64::MAX));
 }
@@ -317,12 +354,12 @@ fn line_protocol_becomes_rows() {
                  # a comment\nweather,site=x value=1 5";
     let payload = Payload::LineProtocol { lines: lines.into(), unit: EpochUnit::Millis };
     let d = decoder(&format!("{{time_unit: s, schema: '{SCHEMA}, measurement:string'}}"));
-    let out = d.decode(&payload, 1_767_225_601_000_000, &mut Budget::new(LIMIT)).unwrap();
+    let out = d.decode(&[Message::new(payload)], 1_767_225_601_000_000, &mut Budget::new(LIMIT)).unwrap();
     let times = out.rows[0].column(0).as_primitive::<TimestampMicrosecondType>().values().to_vec();
     assert_eq!(times, [1_767_225_600_000_000, 1_767_225_601_000_000]);
     assert_eq!(out.rows[0].column(3).as_primitive::<Int32Type>().iter().collect::<Vec<_>>(), [Some(2), None]);
     assert_eq!(out.rows[0].column(4).as_string::<i32>().iter().collect::<Vec<_>>(), [Some("weather"); 2]);
-    assert_eq!(out.records, [0, 1]);
+    assert_eq!(positions(&out), [0, 1]);
     let found: Vec<_> = out.rejected.iter().map(|r| (r.record.unwrap(), &r.payload[..])).collect();
     assert_eq!(found, [(2, &b"weather value=high 5"[..]), (4, &b"weather,site=x value=1 5"[..])]);
     assert!(out.rejected[1].reason.contains("\"site\" has no column"), "{:?}", out.rejected);
@@ -352,7 +389,7 @@ fn a_line_without_a_field_that_has_a_column_makes_no_row() {
     let lines = "m,device=a value=1 5\nm,device=a nope=2 5\nm,device=a,count=1 nope=2,no=3 5\nm,x=y nope=2,count=3i 5";
     let payload = Payload::LineProtocol { lines: lines.into(), unit: EpochUnit::Nanos };
     let out = decode(&decoder("{unknown_fields: ignore}"), &payload);
-    assert_eq!((&out.records[..], out.ignored, &out.rejected[..]), (&[0, 3][..], 2, &[][..]));
+    assert_eq!((&positions(&out)[..], out.ignored, &out.rejected[..]), (&[0, 3][..], 2, &[][..]));
     // It is a mistake otherwise, of the first two lines together: they are one point.
     let out = decode(&decoder("{rename: {measurement: device}}"), &payload);
     let rejected: Vec<_> = out.rejected.iter().map(|r| r.records).collect();
@@ -373,14 +410,15 @@ fn lines_of_one_point_are_one_row() {
         let table = pretty_format_batches(&[columns]).unwrap().to_string();
         let cells = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
         let rows: Vec<_> = table.lines().skip(3).map(cells).filter(|line| line.starts_with('|')).collect();
-        (rows, out.records, out.joined)
+        let joined: Vec<_> = out.joined.values().flatten().map(|place| place.record).collect();
+        (rows, positions(&out), joined)
     };
     let (rows, records, joined) = shown("");
     assert_eq!(rows, ["| v | | 5 | |", "| w | 3.72 | 1249632 | 14 days, 11:07 |"]);
-    assert_eq!((records, joined), (vec![1, 0], BTreeMap::from([(1, vec![2, 3])])));
+    assert_eq!((records, joined), (vec![1, 0], vec![2, 3]));
     let (rows, records, joined) = shown(", join_lines: false");
     assert_eq!(rows, ["| w | 3.72 | | |", "| v | | 5 | |", "| w | | 1249632 | |", "| w | | | 14 days, 11:07 |"]);
-    assert_eq!((records, joined), (vec![0, 1, 2, 3], BTreeMap::new()));
+    assert_eq!((records, joined), (vec![0, 1, 2, 3], vec![]));
 }
 
 /// The lines that are sent again would replace the row of the others.
@@ -463,6 +501,97 @@ fn points_have_the_last_value_of_each_field() {
     assert!(joined > 1_000 && ignored > 500, "{joined} joined, {ignored} ignored");
 }
 
+/// What a message says of all its records is a field of each, whatever form they have. A record's own
+/// field wins, and `set` is what is left.
+#[test]
+fn fields_of_a_message_are_in_every_record() {
+    let settings = "rename: {site: device}, set: {device: none, count: 7}";
+    let d = decoder(&format!("{{{settings}}}"));
+    // The measurement has no column.
+    let ignoring = decoder(&format!("{{{settings}, unknown_fields: ignore}}"));
+    let devices = |out: &Decoded| -> Vec<String> {
+        let texts = out.rows.iter().flat_map(|b| b.column(1).as_string::<i32>().iter().flatten().map(Into::into));
+        texts.collect()
+    };
+    let counts = |out: &Decoded| -> Vec<i32> {
+        out.rows.iter().flat_map(|b| b.column(3).as_primitive::<Int32Type>().values().to_vec()).collect()
+    };
+    let arrow = RecordBatch::try_from_iter([("value", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef)]).unwrap();
+    for payload in [
+        Payload::Ndjson("{\"value\": 1}\n{\"value\": 2}\n".into()),
+        Payload::LineProtocol { lines: "m value=1 1\nm value=2 2".into(), unit: EpochUnit::Nanos },
+        Payload::Arrow(vec![arrow]),
+    ] {
+        let message = Message::new(payload).with_field("site", "a").with_field("count", "3");
+        // The next one has none of them.
+        let out = read(&ignoring, &[message, Message::new(Payload::Json("{}".into()))]);
+        assert_eq!(out.rejected, []);
+        assert_eq!((devices(&out), counts(&out)), (["a", "a", "none"].map(Into::into).to_vec(), vec![3, 3, 7]));
+    }
+    let own = Message::new(Payload::Json(r#"[{"device": "b"}, {}]"#.into())).with_field("site", "a");
+    assert_eq!(devices(&read(&d, &[own])), ["b", "a"]);
+
+    let one = |name: &str, value: &str| {
+        let message = Message::new(Payload::Json("{}".into())).with_field(name, value);
+        read(&d, &[message]).rejected.remove(0).reason
+    };
+    assert!(one("plant", "a").contains("\"plant\""));
+    assert!(one("count", "many").contains("many"));
+}
+
+/// Messages of any form make one set of rows. What is wrong with one doesn't touch the others, and
+/// every record is known by its place.
+#[test]
+fn messages_are_read_together() {
+    let d = decoder("{}");
+    let json = |text: &'static str| Message::new(Payload::Json(text.into()));
+    let messages = [
+        json(r#"{"count": 0}"#),
+        // Its first record is fine, but there is no telling where the others end.
+        json(r#"[{"count": 10}, {"count": "x"}, {"count": 1"#),
+        json(r#"[{"count": "x"}, {"count": 21}]"#),
+        json("[{},"),
+        Message::new(Payload::Arrow(vec![arrow_batch(), arrow_batch()])),
+        Message::new(Payload::ArrowIpc(Bytes::from_static(b"garbage"))),
+        json(r#"{"count": 60}"#),
+    ];
+    let out = read(&d, &messages);
+    let counts: Vec<i32> =
+        out.rows.iter().flat_map(|b| b.column(3).as_primitive::<Int32Type>().values().to_vec()).collect();
+    assert_eq!(counts, [0, 21, 1, 3, 1, 3, 60]);
+    let places: Vec<_> = out.records.iter().map(|p| (p.message, p.record)).collect();
+    assert_eq!(places, [(0, 0), (2, 1), (4, 0), (4, 2), (4, 4), (4, 6), (6, 0)]);
+    let rejected: Vec<_> = out.rejected.iter().map(|r| (r.message, r.record)).collect();
+    let expected =
+        [(1, None), (2, Some(0)), (3, None), (4, Some(1)), (4, Some(3)), (4, Some(5)), (4, Some(7)), (5, None)];
+    assert_eq!(rejected, expected);
+    assert_eq!(&out.rejected[0].payload[..], br#"[{"count": 10}, {"count": "x"}, {"count": 1"#);
+    assert_eq!(count(&messages), 1 + 1 + 2 + 1 + 8 + 1 + 1);
+
+    // The same places give the records back.
+    let groups = [0..1, 1..2, 2..4, 6..7].map(|rows| out.records_of(rows));
+    let texts = d.records_at(&messages, &groups, &mut Budget::new(LIMIT)).unwrap();
+    let texts: Vec<_> = texts.iter().map(|t| std::str::from_utf8(t).unwrap().trim_end()).collect();
+    let arrow = "{\"device\":\"a\",\"count\":1}\n{\"device\":\"c\",\"count\":3}";
+    assert_eq!(texts, ["{\"count\": 0}", "{\"count\": 21}", arrow, "{\"count\": 60}"]);
+}
+
+/// Which messages come together is a matter of time, so it can't decide what is a point.
+#[test]
+fn lines_are_joined_within_a_message() {
+    let d = decoder("{rename: {measurement: device}, unknown_fields: ignore}");
+    let messages = ["m value=1 5\nn value=2 5\nm count=3 5\nn count=4 5", "m value=5 5\nm none=6 5\nm count=7 5"];
+    let messages = messages.map(|lines| Message::new(line_protocol(lines)));
+    let out = read(&d, &messages);
+    assert_eq!((rows(&out), out.ignored, out.count()), (3, 1, 7));
+    // The lines of the points are mixed, and each point gets its own back.
+    let points = [0..1, 1..2, 2..3].map(|rows| out.records_of(rows));
+    let texts = d.records_at(&messages, &points, &mut Budget::new(LIMIT)).unwrap();
+    assert_eq!(texts, ["m value=1 5\nm count=3 5", "n value=2 5\nn count=4 5", "m value=5 5\nm count=7 5"]);
+    let both = d.records_at(&messages, &[out.records_of(0..2)], &mut Budget::new(LIMIT)).unwrap();
+    assert_eq!(both, ["m value=1 5\nn value=2 5\nm count=3 5\nn count=4 5"]);
+}
+
 /// Records found at fault later are taken from the payload again, whatever form it has.
 #[test]
 fn a_payload_gives_its_records_back() {
@@ -470,6 +599,7 @@ fn a_payload_gives_its_records_back() {
     ipc.write(&arrow_batch()).unwrap();
     ipc.write(&arrow_batch()).unwrap();
     let ipc = ipc.into_inner().unwrap();
+    let d = decoder("{}");
     let (b, c) =
         (format!(r#"{{"device":"b","count":{}}}"#, i64::MAX) + "\n", r#"{"device":"c","count":3}"#.to_string() + "\n");
     for (payload, positions, expected) in [
@@ -485,12 +615,14 @@ fn a_payload_gives_its_records_back() {
         (Payload::Arrow(vec![arrow_batch(), arrow_batch()]), vec![1, 6], vec![&b, &c]),
         (Payload::ArrowIpc(ipc.into()), vec![2, 5], vec![&c, &b]),
     ] {
-        let alone: Vec<_> = positions.iter().map(|p| vec![*p]).collect();
-        assert_eq!(payload.records_at(&alone, LIMIT).unwrap(), expected, "{payload:?}");
+        let message = [Message::new(payload)];
+        let places: Vec<_> = positions.into_iter().map(|record| Place { message: 0, record }).collect();
+        let alone: Vec<_> = places.iter().map(|p| vec![*p]).collect();
+        assert_eq!(d.records_at(&message, &alone, &mut Budget::new(LIMIT)).unwrap(), expected, "{message:?}");
         // Records that weren't told apart are one text, with a line for each.
         let text = expected.iter().map(|r| r.trim_end()).collect::<Vec<_>>().join("\n");
-        let together = payload.records_at(&[positions], LIMIT).unwrap();
-        assert_eq!(together.iter().map(|t| t.trim_ascii_end()).collect::<Vec<_>>(), [text.as_bytes()], "{payload:?}");
+        let together = d.records_at(&message, &[places], &mut Budget::new(LIMIT)).unwrap();
+        assert_eq!(together.iter().map(|t| t.trim_ascii_end()).collect::<Vec<_>>(), [text.as_bytes()], "{message:?}");
     }
 }
 
@@ -514,11 +646,15 @@ fn a_batch_that_takes_too_much_memory_is_rejected_whole() {
         (Payload::Arrow(vec![RecordBatch::try_from_iter(repeated).unwrap()]), 1_000),
     ] {
         assert!(payload.size() < 2_000_000, "{} bytes", payload.size());
-        let whole = wide.decode(&payload, 0, &mut Budget::new(LIMIT)).unwrap_err();
+        let whole = wide.decode(&[Message::new(payload.clone())], 0, &mut Budget::new(LIMIT)).unwrap_err();
         assert_eq!(whole.records, records);
         assert!(whole.reason.contains("limits.max_held_bytes"), "{}", whole.reason);
         // Kept as it came: written out it would take as much.
-        assert!(payload.whole(LIMIT).len() < 2_000_000, "{} bytes", payload.whole(LIMIT).len());
+        assert!(
+            payload.whole(&mut Budget::new(LIMIT)).len() < 2_000_000,
+            "{} bytes",
+            payload.whole(&mut Budget::new(LIMIT)).len()
+        );
     }
 }
 
@@ -533,7 +669,7 @@ fn arrow_rows_count_with_their_defaults_and_without_ignored_columns() {
     let ignored = |array: ArrayRef| ("nope", array);
     let runs = cast(&StringArray::from(vec!["y"; 1_000]), &run_ends()).unwrap();
     let batch = |columns: Vec<(&str, ArrayRef)>| Payload::Arrow(vec![RecordBatch::try_from_iter(columns).unwrap()]);
-    let decode = |columns| d.decode(&batch(columns), 0, &mut Budget::new(LIMIT));
+    let decode = |columns| d.decode(&[Message::new(batch(columns))], 0, &mut Budget::new(LIMIT));
     let too_much = |whole: Whole| assert!(whole.reason.contains("limits.max_held_bytes"), "{}", whole.reason);
     too_much(decode(vec![count.clone()]).unwrap_err());
     too_much(decode(vec![device(&long), ignored(runs.clone())]).unwrap_err());
@@ -554,12 +690,12 @@ fn run_ends() -> DataType {
 #[test]
 fn rows_that_were_not_told_apart_are_rejected_together() {
     let config: DecodeConfig = yaml_serde::from_str("{}").unwrap();
-    let d = Decoder::new("test", &config, timelake::parse_schema(SCHEMA).unwrap(), 1).unwrap();
+    let d = Decoder::new("test", &config, timelake::parse_schema(SCHEMA).unwrap(), &bad(1)).unwrap();
     // Once 4..6 and 6..8 both failed there are two bad rows, one more than are looked for.
     let counts = Int64Array::from(vec![0, 1, 2, 3, i64::MAX, 5, 6, i64::MAX]);
     let batch = RecordBatch::try_from_iter([("count", Arc::new(counts) as ArrayRef)]).unwrap();
     let out = decode(&d, &Payload::Arrow(vec![batch]));
-    assert_eq!(out.records, [0, 1, 2, 3, 5]);
+    assert_eq!(positions(&out), [0, 1, 2, 3, 5]);
     let found: Vec<_> = out.rejected.iter().map(|r| (r.record, r.records)).collect();
     assert_eq!(found, [(Some(4), 1), (Some(6), 2)]);
     assert!(out.rejected[1].reason.starts_with("at least one of these 2 records: "), "{:?}", out.rejected);
@@ -570,7 +706,7 @@ fn rows_that_were_not_told_apart_are_rejected_together() {
 #[test]
 fn bad_rows_are_counted_over_all_record_batches() {
     let config: DecodeConfig = yaml_serde::from_str("{}").unwrap();
-    let d = Decoder::new("test", &config, timelake::parse_schema(SCHEMA).unwrap(), 2).unwrap();
+    let d = Decoder::new("test", &config, timelake::parse_schema(SCHEMA).unwrap(), &bad(2)).unwrap();
     // One bad row in each. The third one fails as a whole, and the last one has none.
     let batches: Vec<_> = [i64::MAX, i64::MAX, i64::MAX, 4]
         .map(|last| {
@@ -581,7 +717,7 @@ fn bad_rows_are_counted_over_all_record_batches() {
     let out = decode(&d, &Payload::Arrow(batches));
     let found: Vec<_> = out.rejected.iter().map(|r| (r.record, r.records)).collect();
     assert_eq!(found, [(Some(1), 1), (Some(3), 1), (Some(4), 2)]);
-    assert_eq!(out.records, [0, 2, 6, 7]);
+    assert_eq!(positions(&out), [0, 2, 6, 7]);
 }
 
 /// A union, for which JSON has no form.
@@ -611,7 +747,7 @@ fn a_payload_kept_as_arrow_has_each_batch_with_its_own_columns() {
         batch([("device", text("b")), ("v", text("2")), ("nope", union(vec![2]))]),
         batch([("v", text("3")), ("device", text("c")), ("nope", union(vec![3]))]),
     ];
-    let whole = Payload::Arrow(batches.to_vec()).whole(LIMIT);
+    let whole = Payload::Arrow(batches.to_vec()).whole(&mut Budget::new(LIMIT));
     let (mut rest, mut kept) = (whole.as_ref(), vec![]);
     while !rest.is_empty() {
         kept.extend(StreamReader::try_new(&mut rest, None).unwrap().map(Result::unwrap));

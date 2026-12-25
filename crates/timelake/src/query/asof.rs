@@ -866,13 +866,31 @@ mod tests {
     use datafusion::sql::sqlparser::dialect::GenericDialect;
     use datafusion::sql::sqlparser::tokenizer::Tokenizer;
 
-    use super::with_match_conditions;
-    use crate::testing::{self, answer_on_empty_lake, faulty_lake};
+    use super::*;
+    use crate::testing::{self, answer_on_empty_lake, assert_rows_once, faulty_lake, in_partitions, readings};
 
     /// A query's rows, without the header.
     async fn answer(sql: &str) -> crate::Result<Vec<String>> {
         let text = answer_on_empty_lake(sql).await?;
         Ok(text.lines().filter(|l| l.starts_with("| ")).skip(1).map(str::to_owned).collect())
+    }
+
+    #[tokio::test]
+    async fn rows_come_once_from_inputs_with_other_partitions() {
+        let rows = readings(200);
+        let column = |name| datafusion::physical_expr::expressions::col(name, &rows.schema()).unwrap();
+        let matching = Matching {
+            left_keys: vec![column("value")],
+            right_keys: vec![column("value")],
+            left_time: column("time"),
+            right_time: column("time"),
+            direction: Direction::Before { inclusive: true },
+            keep_unmatched: true,
+        };
+        let fields: Vec<_> = rows.schema().fields().iter().cloned().collect();
+        let schema = Arc::new(arrow::datatypes::Schema::new([fields.clone(), fields].concat()));
+        let operator = AsofJoinExec::new(in_partitions(&rows, 3), in_partitions(&rows, 2), matching, schema);
+        assert_rows_once(Arc::new(operator), &rows).await;
     }
 
     /// Every partition of the left side gets the error of the right one, which can be read only once.

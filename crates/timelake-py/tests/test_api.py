@@ -92,6 +92,21 @@ def test_drop_table_removes_it(lake: timelake.Lake, table: timelake.Table) -> No
     assert lake.tables() == []
 
 
+def test_drop_table_can_keep_the_files(lake: timelake.Lake, table: timelake.Table, tmp_path: Path) -> None:
+    table.append(readings())
+    folder = tmp_path / "warehouse" / "iot" / "readings"
+    files = {file: file.read_bytes() for file in folder.rglob("*.parquet")}
+    lake.drop_table(table.name, keep_files=True)
+    assert lake.tables() == []
+    lake.drop_table(table.name, keep_files=True)  # there is none any more
+    new = lake.create_table(table.name, SCHEMA, time_column="time", series_key=["device"])
+    assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 0}]
+    assert files
+    assert {file: file.read_bytes() for file in files} == files
+    lake.drop_table(new.name)
+    assert not list(folder.rglob("*.parquet"))
+
+
 def test_files_of_another_program_are_not_dropped(lake: timelake.Lake, tmp_path: Path) -> None:
     file = tmp_path / "warehouse" / "iot" / "exports" / "readings.parquet"
     file.parent.mkdir(parents=True)
@@ -140,6 +155,48 @@ def test_duplicate_append_writes_nothing(lake: timelake.Lake, table: timelake.Ta
     table.append(readings(), batch_id="b1")
     table.append(readings(), batch_id="b1")
     assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 300}]
+
+
+def test_append_of_several_batches(lake: timelake.Lake, table: timelake.Table) -> None:
+    assert table.append(readings(), batch_ids=["b1", "b2"])["duplicate"] is False
+    for known in (["b2"], ["b2", "b1"]):
+        assert table.append(readings(), batch_ids=known)["duplicate"] is True
+    version = table.version
+    with pytest.raises(timelake.BatchesKnownError, match="b2") as error:
+        table.append(readings(), batch_ids=["b2", "b3"])
+    assert error.value.known == ["b2"]
+    assert table.version == version
+    assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 300}]
+    assert table.append(readings(), batch_id="b3")["duplicate"] is False
+
+
+def test_a_batch_is_known_by_its_number(lake: timelake.Lake) -> None:
+    settings = {"max-snapshots": "1", "min-snapshots": "1", "batch-id-retention": "off"}
+    properties = {f"timelake.{name}": value for name, value in settings.items()}
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", properties=properties)
+    assert table.batch_number("line 1") is None
+    for number in (1, 3):
+        table.append(readings(), batch_id=f"b{number}", batch_number=("line 1", number), maintain=False)
+    table.append(readings(), maintain=False)
+    assert table.maintain()["snapshots_expired"] > 0
+    assert table.append(readings(), batch_id="b1")["duplicate"] is False, "the id alone is forgotten"
+    table = timelake.Lake(lake.location).table("iot.readings")
+    for number, duplicate in ((1, True), (2, True), (3, True), (4, False)):
+        result = table.append(readings(), batch_id="again", batch_number=("line 1", number))
+        assert result["duplicate"] is duplicate
+        assert table.batch_number("line 1") == max(number, 3)
+    with pytest.raises(ValueError, match="batch_id"):
+        table.append(readings(), batch_number=("line 1", 5))
+
+
+def test_a_batch_is_known_after_its_snapshot_expired(lake: timelake.Lake) -> None:
+    settings = {"timelake.max-snapshots": "1", "timelake.min-snapshots": "1"}
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", properties=settings)
+    table.append(readings(), batch_ids=["b1", "b2"], maintain=False)
+    table.append(readings(), batch_id="b3", maintain=False)
+    assert table.maintain()["snapshots_expired"] > 0
+    for ids in (["b1"], ["b2", "b3"]):
+        assert timelake.Lake(lake.location).table("iot.readings").append(readings(), batch_ids=ids)["duplicate"] is True
 
 
 def test_append_accepts_polars(lake: timelake.Lake, table: timelake.Table) -> None:

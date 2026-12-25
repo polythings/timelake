@@ -17,7 +17,9 @@ use timelake_format::rows::{align_batch, latest_per_series, merge_latest};
 use timelake_format::{FORMAT_VERSION, FormatVersion, duration_millis};
 
 use crate::alter::update_properties;
-use crate::commit::{Outcome, back_off, commit_index, gave_up, operations_since, publish_retrying, rows_writable};
+use crate::commit::{
+    Outcome, back_off, batch_ids, commit_index, gave_up, operations_since, publish_retrying, rows_writable,
+};
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, compaction_plan};
 use crate::ranges::FAR;
@@ -169,13 +171,17 @@ impl Table {
     pub async fn rollback(&self, snapshot_id: i64) -> Result<Table> {
         Ok(publish_retrying(&self.refresh().await?, |base| {
             Box::pin(async move {
-                if base.metadata().snapshot_by_id(snapshot_id).is_none() {
-                    return Err(Error::NotFound(format!("{}: snapshot {snapshot_id}", base.name())));
-                }
+                let snapshot = base.metadata().snapshot_by_id(snapshot_id);
+                let snapshot =
+                    snapshot.ok_or_else(|| Error::NotFound(format!("{}: snapshot {snapshot_id}", base.name())))?;
+                // The batches committed since leave the table, and may be sent again.
+                let record = batch_ids::after_rollback(base, snapshot).await?;
+                batch_ids::replace(base, &record).await?;
                 let reference = SnapshotReference::new(snapshot_id, SnapshotRetention::branch(None, None, None));
                 let next = base.next_metadata().set_ref(MAIN_BRANCH, reference)?;
-                let metadata = next.set_properties(rolled_back(base, Some(snapshot_id)))?.build()?.metadata;
-                Ok(Some((metadata, None, ())))
+                let next = next.set_properties(rolled_back(base, Some(snapshot_id)))?;
+                let next = batch_ids::roll_back_state(base, next, snapshot)?;
+                Ok(Some((batch_ids::point_to(&record, next)?.build()?.metadata, None, ())))
             })
         })
         .await?

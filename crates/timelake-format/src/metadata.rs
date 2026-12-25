@@ -10,7 +10,7 @@ use std::sync::Arc;
 use arrow_schema::SchemaRef;
 
 use lakekit_iceberg::arrow::{data_type, schema_to_arrow};
-pub use lakekit_iceberg::metadata::{Metadata, NewSnapshot};
+pub use lakekit_iceberg::metadata::{Metadata, NewSnapshot, Snapshot};
 use serde_json::{Map, Value};
 
 use crate::commit::{PastSnapshot, by_field_id_after};
@@ -89,9 +89,8 @@ pub trait TimelakeMetadata {
     fn contract(&self) -> WriteResult<Contract>;
     /// The columns, now and in earlier schemas.
     fn column_history(&self) -> WriteResult<ColumnHistory>;
-    /// Whether the current snapshot or one of its ancestors committed batch `batch_id`
-    /// (`timelake.batch-id`).
-    fn history_has_batch(&self, batch_id: &str) -> bool;
+    /// The metadata with the property `name` set, or without it.
+    fn with_property(&self, name: &str, value: Option<&str>) -> WriteResult<Metadata>;
     /// The sequence number after which all commits went by field ids ([`by_field_id_after`]).
     fn by_field_id_after(&self) -> i64;
     /// The current schema's top-level columns.
@@ -106,8 +105,6 @@ pub trait TimelakeMetadata {
     fn snapshot_list(&self) -> Vec<SnapshotRef>;
     /// The snapshots a branch or tag points at (`main` among them).
     fn referenced_snapshots(&self) -> HashSet<i64>;
-    /// This metadata with table property `key` set to `value`.
-    fn with_property(&self, key: &str, value: &str) -> WriteResult<Metadata>;
     /// Which snapshot became the current one when (ms since the epoch), oldest first.
     fn snapshot_log(&self) -> Vec<(i64, i64)>;
     /// The record `known` of what rollbacks took out of the history, with what this metadata shows.
@@ -144,8 +141,16 @@ impl TimelakeMetadata for Metadata {
         })
     }
 
-    fn history_has_batch(&self, batch_id: &str) -> bool {
-        self.ancestors().iter().any(|s| s.summary.get(summary::BATCH_ID).map(String::as_str) == Some(batch_id))
+    fn with_property(&self, name: &str, value: Option<&str>) -> WriteResult<Metadata> {
+        let mut json = self.as_json().clone();
+        let properties =
+            json.as_object_mut().map(|m| m.entry("properties").or_insert_with(|| Value::Object(Map::new())));
+        let properties = properties.and_then(Value::as_object_mut).ok_or_else(|| corrupt("table properties"))?;
+        match value {
+            Some(value) => properties.insert(name.into(), value.into()),
+            None => properties.remove(name),
+        };
+        Ok(Metadata::from_json(json)?)
     }
 
     fn by_field_id_after(&self) -> i64 {
@@ -232,15 +237,6 @@ impl TimelakeMetadata for Metadata {
     fn referenced_snapshots(&self) -> HashSet<i64> {
         let Some(Value::Object(refs)) = self.as_json().get("refs") else { return HashSet::new() };
         refs.values().filter_map(|r| r.get("snapshot-id")?.as_i64()).collect()
-    }
-
-    fn with_property(&self, key: &str, value: &str) -> WriteResult<Metadata> {
-        let mut json = self.as_json().clone();
-        let object = json.as_object_mut().ok_or_else(|| corrupt("not an object"))?;
-        let properties = object.entry("properties").or_insert_with(|| Value::Object(Map::new()));
-        let properties = properties.as_object_mut().ok_or_else(|| corrupt("properties"))?;
-        properties.insert(key.into(), value.into());
-        Ok(Metadata::from_json(json)?)
     }
 
     fn snapshot_log(&self) -> Vec<(i64, i64)> {

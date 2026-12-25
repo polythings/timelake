@@ -13,15 +13,15 @@ use timelake::{Lake, TableName};
 
 use self::answer::{Answer, NoContent, Read, json};
 use self::types::{
-    CommitTable, CommitTransaction, Config, ConfigQuery, ErrorBody, ListNamespaces, ListTables, LoadQuery, LoadTable,
-    Namespace, NamespaceProperties, NamespacesQuery, table_name,
+    CommitTable, CommitTransaction, Config, ConfigQuery, DropQuery, ErrorBody, ListNamespaces, ListTables, LoadQuery,
+    LoadTable, Namespace, NamespaceProperties, NamespacesQuery, table_name,
 };
 use crate::catalog::Catalog;
 use crate::error::Error;
 
 /// What a client is told that it can call (`GET /v1/config`): the rest of the API isn't there, and a client that reads
 /// this won't try it.
-const ENDPOINTS: [&str; 8] = [
+const ENDPOINTS: [&str; 9] = [
     "GET /v1/{prefix}/namespaces",
     "GET /v1/{prefix}/namespaces/{namespace}",
     "HEAD /v1/{prefix}/namespaces/{namespace}",
@@ -29,6 +29,7 @@ const ENDPOINTS: [&str; 8] = [
     "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
     "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
     "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+    "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}",
     "POST /v1/{prefix}/transactions/commit",
 ];
 
@@ -47,7 +48,10 @@ pub fn router(catalog: Catalog) -> Router {
         .route("/v1/namespaces", get(list_namespaces))
         .route("/v1/namespaces/{namespace}", get(load_namespace).head(namespace_exists))
         .route("/v1/namespaces/{namespace}/tables", get(list_tables))
-        .route("/v1/namespaces/{namespace}/tables/{table}", get(load_table).head(table_exists).post(commit))
+        .route(
+            "/v1/namespaces/{namespace}/tables/{table}",
+            get(load_table).head(table_exists).post(commit).delete(drop_table),
+        )
         .route("/v1/transactions/commit", post(commit_transaction))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .fallback(unsupported)
@@ -118,6 +122,15 @@ async fn load_table(
 
 async fn table_exists(State(catalog): State<Catalog>, path: InPath) -> NoContent {
     catalog.table(&in_path(path)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn drop_table(
+    State(catalog): State<Catalog>,
+    path: InPath,
+    Read(Query(query)): Read<Query<DropQuery>>,
+) -> NoContent {
+    catalog.drop_table(&in_path(path)?, query.purge_requested).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

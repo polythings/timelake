@@ -183,4 +183,4 @@ func azure functionapp publish $APP
 
 Timelake gets the managed identity's credentials from the function host. Run `func azure functionapp publish $APP` again after any change to the code or `host.json`.
 
-**Retries and concurrency.** Every source here delivers at least once. Where a batch has a stable name (a blob name), it is the batch id, and a repeat is skipped. Batch ids are remembered while their commits are kept: by default the last hour, and at most 100 commits. Beyond that, and for Event Hubs and Service Bus, deduplication keeps one row per device and time. Commits to one table happen one at a time: when two instances commit together, one retries. `--maximum-instance-count 4` keeps those retries rare.
+**Retries and concurrency.** Every source here delivers at least once. Where a batch has a stable name (a blob name), it is the batch id, and a repeat is skipped. Batch ids are remembered for 7 days by default. Beyond that, and for Event Hubs and Service Bus, deduplication keeps one row per device and time. Commits to one table happen one at a time: when two instances commit together, one retries. `--maximum-instance-count 4` keeps those retries rare.

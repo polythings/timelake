@@ -34,6 +34,20 @@ impl RolledBack {
         self.0.iter().any(|r| r.contains(&sequence))
     }
 
+    /// Whether the snapshot with the number `sequence` is in the history of a table, or was until it expired. `history`
+    /// is the current snapshot and its ancestors, newest first, as far as the table still has them.
+    pub fn keeps(&self, history: impl IntoIterator<Item = Commit>, sequence: i64) -> bool {
+        let mut had_more = false;
+        for commit in history {
+            if commit.sequence <= sequence {
+                return commit.sequence == sequence;
+            }
+            had_more = commit.parent.is_some();
+        }
+        // Nothing was before the first snapshot. Below one whose parent has expired, only the record tells.
+        had_more && !self.contains(sequence)
+    }
+
     /// This record with what a table's metadata shows, where `current` is the current snapshot from now on, and the
     /// snapshots `once_current` were at some time. Numbers up to `last` are in use.
     ///
@@ -166,6 +180,21 @@ mod tests {
         assert_eq!(updated("", &tagged, 11, &[9, 10, 3, 11]), "4-10");
         // All snapshots replaced by a new first one.
         assert_eq!(updated("", &[(1, 0), (2, 1), (3, 0), (4, 3)], 4, &[1, 2, 3, 4]), "0-2");
+    }
+
+    #[test]
+    fn a_snapshot_stays_in_the_history_when_it_expires() {
+        let keeps = |known: &str, list: &[(i64, i64)], n| {
+            let known = if known.is_empty() { RolledBack::default() } else { known.parse().unwrap() };
+            known.keeps(commits(list), n)
+        };
+        let expired = [(10, 9), (8, 7), (7, 6)];
+        for (n, expected) in [(11, false), (10, true), (9, false), (8, true), (6, true), (1, true)] {
+            assert_eq!(keeps("", &expired, n), expected, "{n}");
+        }
+        assert!(!keeps("5-6", &expired, 6) && keeps("5-6", &expired, 4));
+        assert!(!keeps("", &[(10, 9), (7, 0)], 6), "7 is the first one");
+        assert!(!keeps("", &[], 6));
     }
 
     #[test]

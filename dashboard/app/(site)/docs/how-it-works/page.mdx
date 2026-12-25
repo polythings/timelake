@@ -62,7 +62,7 @@ The `metadata/` folder is standard Iceberg. Reading a table means following a ch
 
 There is no server to coordinate writers, so the commit itself has to be safe. Every commit creates the next metadata file, say `v3.metadata.json`, with a _conditional write_: "create this file only if it doesn't exist yet". Object stores do this check atomically. If two writers try at once, exactly one succeeds. The other sees that `v3` exists, reloads the table, and tries again as `v4`. Its data files are already written, so the retry is cheap.
 
-A writer can also attach a **batch id** to an append. If the same id was already committed, and that commit's snapshot is still kept (an hour by default), the append does nothing. That makes retries safe, for example when a network call timed out but the commit actually went through:
+A writer can also attach a **batch id** to an append. If the same id was already committed in the last 7 days (a [setting](/docs/settings)), the append does nothing. That makes retries safe, for example when a network call timed out but the commit actually went through:
 
 ```console
 $ timelake append iot.readings fix.csv --batch-id gateway-7-000001

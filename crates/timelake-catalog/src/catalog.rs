@@ -57,6 +57,25 @@ impl Catalog {
     pub async fn table(&self, name: &TableName) -> Result<Table> {
         Ok(self.lake.table(name.clone()).await?)
     }
+
+    /// Drops a table, as a commit of the engine ([`Lake::drop_table`]).
+    ///
+    /// Without `purge`, its files stay in its directory, and only they do: the name is free for another table. With
+    /// `purge`, everything in the directory is deleted, also what was left there by tables that had the name before. So
+    /// a table that was dropped without it can still be purged. [`Error::NoSuchTable`] if there is nothing to drop.
+    pub async fn drop_table(&self, name: &TableName, purge: bool) -> Result<()> {
+        let (lake, table) = (self.lake.clone(), name.clone());
+        // In its own task: a client that hangs up doesn't stop a drop halfway.
+        let dropping = tokio::spawn(async move {
+            if purge { lake.drop_table(table).await } else { lake.drop_table_keeping_files(table).await.map(|()| true) }
+        });
+        match dropping.await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(Error::NoSuchTable(name.to_string())),
+            Ok(Err(e)) => Err(Error::of_commit(e)),
+            Err(e) => Err(Error::CommitStateUnknown(format!("{name}: {e}"))),
+        }
+    }
 }
 
 /// Whether a table's name can have this namespace.

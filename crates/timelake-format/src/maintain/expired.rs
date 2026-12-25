@@ -64,11 +64,35 @@ pub struct RunLists {
     /// Files to delete once a version without them is published, and the lists that have them.
     due: HashSet<String>,
     due_lists: Vec<String>,
+    /// Those of `due` that an attempt wrote for the version it was about to publish.
+    written: HashSet<String>,
     /// Files listed for a later run, and from when it may delete them, and the lists that have them.
     listed: HashMap<String, i64>,
     later_lists: Vec<String>,
     /// Those of the last attempt.
     waiting: HashSet<String>,
+}
+
+/// What an attempt of an expiry run takes out of use, and what it puts in place of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Replaced {
+    /// Files to delete as soon as the version is published.
+    pub due: HashSet<String>,
+    /// Files to delete later.
+    pub waiting: HashSet<String>,
+    /// When (ms since the epoch).
+    pub delete_after_ms: i64,
+    /// A file that only this attempt's version uses. The other attempts' are deleted.
+    pub written: Option<String>,
+}
+
+impl Replaced {
+    /// Adds the record of batch ids `before` this version's, if there is one. Another writer may be reading it,
+    /// so it goes with the files that queries read, if there are some.
+    pub fn record(&mut self, before: Option<String>) {
+        let files = if self.waiting.is_empty() { &mut self.due } else { &mut self.waiting };
+        files.extend(before);
+    }
 }
 
 impl RunLists {
@@ -85,16 +109,18 @@ impl RunLists {
         expired
     }
 
-    /// What to write (URI and bytes) before an attempt publishes a version that stops using `due`,
-    /// files this run then deletes, and `waiting`, for a run after `delete_after_ms`. Files that an
-    /// attempt before this one listed aren't listed again.
+    /// What to write (URI and bytes) before an attempt publishes a version that stops using `replaced`'s
+    /// files, and before the file that it writes. Files that an attempt before this one listed aren't
+    /// listed again.
     pub fn add(
         &mut self,
-        [due, waiting]: [HashSet<String>; 2],
-        delete_after_ms: i64,
+        replaced: Replaced,
         now_ms: i64,
         mut unique: impl FnMut() -> String,
     ) -> WriteResult<Vec<(String, Vec<u8>)>> {
+        let Replaced { mut due, waiting, delete_after_ms, written } = replaced;
+        due.extend(written.clone());
+        self.written.extend(written);
         let earliest = now_ms.saturating_add(LIST_DUE_AFTER_MS);
         let mut list = |files: Vec<String>, delete_after_ms: i64| -> WriteResult<Option<(String, Vec<u8>)>> {
             if files.is_empty() {
@@ -124,15 +150,17 @@ impl RunLists {
     }
 
     /// The lists to delete when an attempt finds nothing to expire any more. Other runs expired the
-    /// first attempt's snapshots, and their lists have the files, or the snapshots stay after all.
+    /// first attempt's snapshots, and their lists have the files, or the snapshots stay after all. The
+    /// files written for the attempts go, too.
     pub fn superseded(self) -> Vec<String> {
-        [self.due_lists, self.later_lists].concat()
+        self.written.into_iter().chain(self.due_lists).chain(self.later_lists).collect()
     }
 
     /// Once a version is published: the files to delete now, and the lists to delete after them.
     /// Files that wait for a later run are added to those `in_use`, for the lists of other runs.
     pub fn published(self, in_use: &mut InUse) -> (Vec<String>, Vec<String>) {
-        let due = self.due.difference(&self.waiting).cloned().collect();
+        let used = |f: &String| self.waiting.contains(f) || (self.written.contains(f) && in_use.newest.contains(f));
+        let due = self.due.iter().filter(|f| !used(f)).cloned().collect();
         in_use.newest.extend(self.waiting);
         (due, self.due_lists)
     }
@@ -353,7 +381,9 @@ mod tests {
                 n += 1;
                 n.to_string()
             };
-            let new = lists.add([files(due), files(waiting)], delete_after, now, unique).unwrap();
+            let replaced =
+                Replaced { due: files(due), waiting: files(waiting), delete_after_ms: delete_after, written: None };
+            let new = lists.add(replaced, now, unique).unwrap();
             let read = |(uri, bytes): (String, Vec<u8>)| {
                 let list = ExpiredFiles::from_json(&uri, &bytes).unwrap();
                 assert!(uri.starts_with("s3://b/t/metadata/"), "{uri}");
@@ -377,6 +407,21 @@ mod tests {
         let mut in_use = InUse::default();
         let (due, due_lists) = lists.published(&mut in_use);
         assert_eq!((due, due_lists.len(), in_use.newest), (vec!["b".to_string()], 2, files(&["a"])));
+    }
+
+    /// A file written for a version is on a list before it is there, and stays only if that version was published.
+    #[test]
+    fn files_of_lost_attempts_are_deleted() {
+        let mut lists = RunLists::new("s3://b/t", "aaaa");
+        for name in ["first", "second"] {
+            let replaced = Replaced { written: Some(name.into()), ..Replaced::default() };
+            let new = lists.add(replaced, NOW, || name.into()).unwrap();
+            assert_eq!(ExpiredFiles::from_json("u", &new[0].1).unwrap().files, [name]);
+        }
+        assert_eq!(lists.clone().superseded().into_iter().filter(|f| !f.contains("/timelake-expired-")).count(), 2);
+        let mut in_use = InUse { newest: files(&["second"]), ..InUse::default() };
+        let (due, due_lists) = lists.published(&mut in_use);
+        assert_eq!((due, due_lists.len()), (vec!["first".to_string()], 2));
     }
 
     #[test]

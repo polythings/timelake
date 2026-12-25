@@ -4,12 +4,15 @@
 use std::collections::BTreeSet;
 
 use bytes::Bytes;
-use timelake_format::commit::{Check, NewVersion, Outcome, Put, Step, Verdict, VersionId, other_table};
+use timelake_format::commit::{
+    COMMITTED_AND_KEPT, Check, NewVersion, Outcome, Put, Step, Verdict, VersionId, other_table,
+};
 use timelake_format::layout::metadata_uri;
 
 use super::PutResult;
 use crate::TableName;
 use crate::error::{Error, Result};
+use crate::maintain::is_not_found;
 use crate::storage::{ETag, Storage};
 use crate::table::Table;
 
@@ -105,6 +108,7 @@ pub(super) async fn confirm(
         Verdict::Outdated => Ok(Confirmed::Lost { newest }),
         Verdict::Replaced => Err(replaced(base, newest.as_ref())),
         Verdict::Dropped => Err(dropped(base.name())),
+        Verdict::Kept => Err(unknown(COMMITTED_AND_KEPT.into())),
         Verdict::Unknown(doubt) => {
             let failure = failure.map_or_default(|e| format!(" ({e})"));
             let other = newest
@@ -135,7 +139,7 @@ pub(crate) async fn find(base: &Table) -> Result<(VersionId, BTreeSet<u64>)> {
 /// hasn't arrived yet, or failed, or with settings that keep metadata files longer than snapshots. A load
 /// can then take `base` for the newest version, as the next one is gone. Any other `e` is returned.
 pub(super) async fn has_expired(base: &Table, e: Error) -> Result<Option<VersionId>> {
-    if !matches!(e, Error::ObjectStore(object_store::Error::NotFound { .. })) {
+    if !is_not_found(&e) {
         return Err(e);
     }
     let (newest, _) = find(base).await?;

@@ -141,6 +141,7 @@ fn render(stats: &Stats) -> String {
     let gauge = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     let metrics = [
         ("batches_total", "counter", "Batches accepted.", stats.batches),
+        ("messages_total", "counter", "Messages in the accepted batches.", stats.messages),
         ("refused_batches_total", "counter", "Batches refused because the pipeline was full.", stats.refused),
         ("rows_total", "counter", "Rows committed to the output table.", stats.rows),
         ("rejected_records_total", "counter", "Records written to the dead-letter table.", stats.rejected),

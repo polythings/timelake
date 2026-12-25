@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 import duckdb
 import pytest
 from conftest import TOKEN
+from pyiceberg.catalog.rest import RestCatalog
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -79,3 +80,36 @@ def test_row_level_deletes_are_refused(duck: duckdb.DuckDBPyConnection, catalog:
     with pytest.raises(duckdb.Error, match="marks rows as deleted"):
         duck.execute("DELETE FROM lake.iot.readings WHERE value = 1.5")
     assert warehouse.rows(COUNTS) == before
+
+
+def test_the_next_table_reads_none_of_the_files_that_a_drop_keeps(
+    duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Warehouse
+) -> None:
+    attach(duck, catalog)
+    before = warehouse.files()
+    duck.execute("DROP TABLE lake.iot.readings")
+    kept = warehouse.files()
+    assert before < kept
+    with pytest.raises(duckdb.Error, match="does not exist"):
+        duck.execute("SELECT * FROM lake.iot.readings")
+
+    warehouse.create_readings()
+    warehouse.append("iot.readings", "time,device,value\n2026-01-01T00:00:00Z,7,7.5\n")
+    warehouse.append("iot.readings", "time,device,value\n2026-01-01T00:01:00Z,7,8.5\n")
+    warehouse.timelake("maintain", "iot.readings")
+    expected = [("7", "2", "16.0")]
+    assert warehouse.rows(COUNTS) == expected
+    folder = f"iceberg_scan('{warehouse.path / 'iot' / 'readings'}')"
+    for table in ("lake.iot.readings", folder):
+        assert text(duck.execute(COUNTS.replace("iot.readings", table)).fetchall()) == expected, table
+    assert RestCatalog("timelake", uri=catalog).load_table("iot.readings").scan().to_arrow()["value"].to_pylist() == [
+        7.5,
+        8.5,
+    ]
+    assert kept < warehouse.files()
+
+    # With this option DuckDB asks for the files to be deleted: all that are there.
+    options = f"TYPE iceberg, ENDPOINT '{catalog}', AUTHORIZATION_TYPE 'none', PURGE_REQUESTED true"
+    duck.execute(f"ATTACH '' AS purging ({options})")
+    duck.execute("DROP TABLE purging.iot.readings")
+    assert len(warehouse.files()) == 1

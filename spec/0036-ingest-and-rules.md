@@ -40,11 +40,20 @@ All forms share a single config file (`inputs → processors → rules → outpu
 `crates/timelake-ingest` ([docs](https://timelake.dev/docs/ingestion)): `Pipeline::open(config)`, `push(batch)`, and a
 receipt that resolves once the batch is settled. One pipeline writes one table.
 
-- **Steps:** queue → decode, processors (SQL over `batch`), fit to the table (four batches at a time, results in order)
-  → buffer → dead letters → rows → acknowledgements. One flush commits at a time while the next buffer fills.
+- **Steps:** queue → decode, processors (SQL over `batch`), fit to the table (`limits.max_decoding_batches` at a time,
+  results in order) → buffer → dead letters → rows → acknowledgements. One flush commits at a time while the next buffer fills.
 - **Decoding** is per record: the JSON reader builds typed columns itself, because arrow-json fails a whole batch for
   one bad record and stores `3.7` in an int column as 3. Values a column can't hold are rejected, whole numbers in
   floats included; only fractions are rounded, and times cut to microseconds.
+- **Records inside a message** (`nested.rs`): `decode.envelope` names the field of a JSON object that has the message,
+  as base64 or text, and compressed if need be, and `decode.records` the field with an array of records. The fields
+  around a record become defaults of its row, so they cost no more than `set` does, and the nearest one counts. A dead
+  letter is the same objects with only this record in them, and is read the same way again. Both are settings and not a
+  processor's work, since the columns that records are read as have no nested types. A format that the pipeline doesn't
+  know is stored as bytes, or decoded before it.
+- **A batch can have several messages** (`payload.rs`), each with its source and fields of its own: a broker's messages
+  are small, and each batch has a cost. They are decoded together. If that fails, the halves are tried until the
+  messages at fault are alone, since they only came at the same time.
 - **Bodies are checked before they are read.** arrow-ipc trusts the lengths a stream claims, and allocates them. So
   every length in it (metadata, body, buffers, uncompressed size) is compared with the bytes that are there and with
   the memory a batch may take, `limits.max_held_bytes`, before the reader sees the stream. Decoding counts against the
@@ -58,7 +67,8 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   batch is rejected, also for a record that can't be decoded: a total without some records would be wrong without
   anyone knowing. The halving goes level by level, and ends once a batch is known to have more bad records than
   `limits.max_bad_records`, since each part costs a query plan, and later batches wait. What still fails is rejected in
-  groups. A batch within the limit loses no good record.
+  groups, each with the records of one message, since a dead letter names where its message is from. A batch within the
+  limit loses no good record.
 - **Dead letters have the record as it was sent**, whichever step it failed at. Because the halving works on the
   client's records, a rejected row never has to be traced back through a query.
 - **Acknowledged** means committed to the table, and rejected records to the dead-letter table. Nothing is acknowledged
@@ -72,17 +82,17 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   ids, and the senders still have what wasn't acknowledged, so stopping loses nothing.
   `outputs.table.when_replaced: continue` goes on with it, if the rows fit and the configuration works with the new
   table (#296).
-- **Redelivery:** a client's batch id, with the names of the pipeline and the input, is recorded in the snapshot
-  summary ([spec 2](0002-commits.md)), looked up on every commit attempt, and forgotten when the snapshot expires (#48).
-  So each batch with an id is an append of its own; batches without one share an append under a new id, which makes the
-  pipeline's own retries safe. Only neighbours share one, so that commits keep the order of arrival (below). A batch
-  sent again while the first is still in the pipeline shares its receipt. Instances that share the work need the same
-  pipeline name, and different pipelines on one table different names. The table knows a batch by
+- **Redelivery:** a client's batch id, with the names of the pipeline and the input, is committed with the batch's rows
+  ([spec 2](0002-commits.md)), looked up on every commit attempt, and known for `batch-id-retention` after that (#48).
+  The batches of a flush are one append with all their ids, 1,000 at most. Those without one share a new id, which makes
+  the pipeline's own retries safe; only neighbours share one, so that the append has the rows in the order of arrival
+  (below). A batch sent again while the first is still in the pipeline shares its receipt. Instances that share the work
+  need the same pipeline name, and different pipelines on one table different names. The table knows a batch by
   `<pipeline>/<input>/batch/<id>`. The names can't have a slash, so two batches never share a key. If the form ever
   changes, the new one has to begin with a character that names can't have.
   Measured on local S3 with 20 ms per request (2026-12-23): 50 batches of 1,000 records in one flush took 481 requests
-  with ids and 27 without, setup included, so about nine requests per batch with an id. An id is remembered for about
-  the last 100 commits to the table by any writer (`max-snapshots`).
+  with ids, one commit each, and 27 without, setup included. In Python (2026-12-25), 50 appends of 1,000 rows with an
+  id each take 576 requests, one append of all rows with the 50 ids 11, and one without ids 10.
 - **Of two copies of a row, the one accepted later counts**, and in one batch the later record. Batches are decoded a
   few at a time and taken over in the order they arrived, each gets a later insertion time than the one before, and
   commits follow that order too: it decides on a table without an insertion time, and when records bring the same one.
@@ -90,12 +100,11 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   record's number goes through the query as a column that the query doesn't see, and the result is sorted by it where the
   plan lost the order. That works for rows made of one record each. For others, as after a `GROUP BY`, the query
   decides: refusing two rows for one reading would reject the whole batch over a copy that may not matter.
-- **`commit_per_batch_id: false`** makes a flush one commit without ids, on tables with dedup only. The sender isn't told
-  of duplicates, and since the copy that arrived last wins ([spec 12](0012-late-data-and-dedup.md)), a batch sent again
-  after a correction undoes it. The default stays exact.
+- **Without an id** a batch sent again is written again, and since the copy that arrived last wins
+  ([spec 12](0012-late-data-and-dedup.md)), it can undo a correction. A setting that made one commit of a flush by not
+  recording ids (`commit_per_batch_id`) is gone, since the ids no longer cost a commit each.
 - **One interface for that check** (`destination.rs`): an append of several batches answers *written*, *all known* or
-  *some known*, and in the last case the flush is sent again without the known ones. When the engine takes several ids
-  per commit and keeps them beyond snapshot expiry, only this file changes.
+  *some known*, and in the last case the flush is sent again without the known ones.
 - **Memory:** every accepted batch counts against `limits` until it is committed, with its rejected records; over the
   limit `push` refuses before decoding (#54), and what is buffered is committed. Writes that fail are tried again
   without end, so a store that is down fills the pipeline. A batch is counted at three points:
@@ -103,15 +112,32 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     that doesn't fit is refused. A few Arrow rows of a large batch are then copied, so that they don't keep all of it.
   - While it is decoded, before each step that makes something of what the client sent: a record's row, the values of an
     Arrow batch written out with the defaults of its other columns, a dead letter's text. One batch may take as much as
-    all of them together, and at most 1 GiB. A batch over that is one dead letter, as it was received.
+    all of them together, and at most 1 GiB. If it takes more, its messages are read apart, and each that doesn't fit is
+    a dead letter, as it was received. What is around the records of a JSON message may take as much again while they
+    are read: the decompressed message, and each field next to them. An Arrow message has no text of its own, so the
+    texts of all that fail in a batch share the limit, and one without room is stored as Arrow.
   - When it is ready to be committed, with what its rows and dead letters keep in memory. This can go over the limit,
     and then keeps later batches out.
 
-  Two things aren't limited beforehand. Up to four batches are decoded at the same time, each against the limit for one,
-  so together they can take more than `max_held_bytes` for a while. And what a processor makes of a batch can only be
-  counted once it is there, since nothing says how large the result of a query will be. The query is the operator's own.
-  If it makes rows by a number in the record, as `unnest(range(0, n))` does, whoever sends the records decides how many;
-  the docs say so.
+  Several batches are decoded at the same time (`limits.max_decoding_batches`), and the limit is for all of them
+  (`room.rs`). Each may take an equal part of it. One that needs more waits in the middle of its records, until what
+  arrived before it is committed, and then has the whole limit. Those behind it keep their parts, so while it is read,
+  all of them can take nearly twice the limit. They can't be dropped or committed first without changing the order.
+  - So it is decoded once. Starting again would need its bytes a second time, and give it other times of arrival.
+  - What is buffered is committed at once then, not after `max_age`, since the batch waits for it. The first in line is
+    the only one that asks, so two batches can't wait for each other.
+  - It has to be this way for a stream. A message that is small as it is sent and huge as rows comes again after a
+    restart, with the same ones beside it. If the process ran out of memory over it, it would do so each time.
+
+  One thing isn't limited beforehand: what a processor makes of a batch can only be counted once it is there, since
+  nothing says how large the result of a query will be. The query is the operator's own. If it makes rows by a number
+  in the record, as `unnest(range(0, n))` does, whoever sends the records decides how many; the docs say so. Rows that
+  grow are copied to a place of twice the size, so for a moment they take three times what is counted.
+
+  The process needs more than the limit: the engine's metadata cache, sorting and encoding a commit, compaction, and
+  what the allocator keeps. That last part is the largest on Linux with glibc
+  ([#526](https://github.com/polythings/timelake/issues/526)). The commit of a dead letter takes about nine times its
+  text ([#539](https://github.com/polythings/timelake/issues/539)). The page names the measured peaks.
 - **HTTP** (`http.rs`, feature `http`): a request costs its token check first, then room in the pipeline, its body,
   decompression, and decoding, each only if the one before passed (#54). It is answered after the commit, or with 503
   before the client's own timeout; an `Idempotency-Key` makes the retry safe. It listens on localhost unless told
@@ -162,7 +188,8 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   id (`Table::rows_of_batch`), in the order in which they were sent: files are sorted by time. Rows that aren't among
   those sent this time come before the first later one of their series.
   - They come from the files that the commit wrote, not from the table as it is now. Those are there as long as the
-    commit's snapshot, also after a compaction, and have no rows of other batches.
+    commit's snapshot, also after a compaction, and have no rows of other batches: if the rules look at rows, each batch
+    with an id is an append of its own.
   - Only the table can tell whether the rules have seen a batch: neither the rows that are made of it now nor the state
     say what was stored. So a process reads each batch that comes again, but only once: it keeps the ids of the last
     10,000 that it has shown to the rules. A source that sends thousands of batches again after a restart costs a few
@@ -174,10 +201,9 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   - If the snapshot has expired, or its files are gone, nobody can tell the batch's rows from others. The rules then
     look at the rows that were sent, without those that have the time of their arrival, because nobody can tell any
     more which time these have in the table. They have a counter of their own, since an event may be missing. Leaving
-    out the whole batch would lose events, if it comes again long after a process ended. Today this takes a snapshot
-    that expires between two steps of a commit, since a batch that the history doesn't have is written again. With ids
-    that are kept for longer than snapshots ([#48](https://github.com/polythings/timelake/issues/48)), it can happen
-    to every batch that comes late.
+    out the whole batch would lose events, if it comes again long after a process ended. The table knows ids for
+    longer than it keeps snapshots ([#48](https://github.com/polythings/timelake/issues/48)), so this can happen to
+    every batch that comes late.
   - A read that fails is repeated until it works, as an append is, and the batch isn't acknowledged before.
 - **Every incident is raised once and cleared once,** also with several processes on one state, of which any can end or be
   held up at any step (`journal.rs`; `rules/tests.rs` tries it out).
@@ -580,7 +606,6 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 
 ## Open questions and issues
 
-- [#48](https://github.com/polythings/timelake/issues/48) Batch ids are forgotten when their snapshot expires
 - [#426](https://github.com/polythings/timelake/issues/426) Line protocol: fields of one point in different requests replace each other
 - [#270](https://github.com/polythings/timelake/issues/270) Question: which defaults and settings `timelake-ingest` should have
 - [#446](https://github.com/polythings/timelake/issues/446) Acknowledge after the commit, not after the compaction that follows it
@@ -615,6 +640,7 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-24: the later of two copies of a row counts, also after a join and with an insertion time that records bring
 - 2026-12-24: rules: range, rate of change, flatline, missing data, and conditions in SQL; events table and state
 - 2026-12-25: serving HTTP is the crate `timelake-service`, shared with the REST catalog (spec 32)
+- 2026-12-25: records in an envelope and in an array, and batches of several messages
 - 2026-12-25: the quick start's Lambda handler ran end to end on AWS with main (after #276 and #294): all 1,200,000
   readings are there once, with the lake opened in each call and with it kept open.
 - 2026-12-25: D34 and D35 accepted
@@ -622,6 +648,7 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
   with what the review of #473 left for it (R1 to R8)
 - 2026-12-25: a sweep goes by the table's newest version, and not by rows from the future; a batch sent again is looked
   at as the table has it; the events table is created at the start (review of #473)
+- 2026-12-25: the batches of a flush are one commit with their ids, and ids are known for 7 days (#48)
 - 2026-12-25: a batch that is sent again is read from the table also if its processors make other rows of it, or none
   (#521)
 - 2026-12-25: a rule whose column is gone is left out, and the events table follows a wider series key (#522)

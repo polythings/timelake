@@ -294,3 +294,25 @@ impl ExecutionPlan for InTimeOrderExec {
         FilterDescription::from_children(parent_filters, &self.children())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use datafusion::physical_expr::expressions::col;
+
+    use super::*;
+    use crate::testing::{assert_rows_once, in_partitions, readings};
+
+    #[tokio::test]
+    async fn rows_come_once_from_an_input_with_other_partitions() {
+        let rows = readings(200);
+        let column = |name| col(name, &rows.schema()).unwrap();
+        let needs = Needs {
+            time: column("time"),
+            groups: vec![column("value")],
+            series: vec![],
+            over_scan: false,
+            partitions: 4,
+        };
+        assert_rows_once(Arc::new(InTimeOrderExec::new(in_partitions(&rows, 3), needs)), &rows).await;
+    }
+}

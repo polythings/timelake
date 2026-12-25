@@ -18,12 +18,6 @@ pub(super) struct Record<'a> {
     pub point: Option<PointId>,
 }
 
-impl<'a> Record<'a> {
-    pub(super) fn new(position: usize, text: &'a [u8]) -> Self {
-        Self { position, text, point: None }
-    }
-}
-
 /// Stands for a point's measurement, tags, and time, which can be long, among the lines of one body. Two
 /// points have the same one about as rarely as two random UUIDs are equal, whatever a sender does:
 /// the keys of the hashes are random.
@@ -82,7 +76,7 @@ pub(super) fn grouped<'l, 'a>(lines: &'l mut [Record<'a>]) -> Vec<&'l [Record<'a
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::DecodeConfig;
+    use crate::config::{DecodeConfig, LimitsConfig};
     use crate::decode::Decoder;
 
     #[test]
@@ -90,7 +84,7 @@ mod tests {
         let schema = timelake::parse_schema("time:timestamptz, m:string, v:double").unwrap();
         let config = |yaml: &str| yaml_serde::from_str::<DecodeConfig>(yaml).unwrap();
         let id = |yaml: &str, lines: [&str; 2]| {
-            let decoder = Decoder::new("i", &config(yaml), schema.clone(), 0).unwrap();
+            let decoder = Decoder::new("i", &config(yaml), schema.clone(), &LimitsConfig::default()).unwrap();
             let points = Points::new(&decoder.layout, EpochUnit::Millis, 5_000);
             lines.map(|line| points.of(line.as_bytes()))
         };
@@ -121,7 +115,7 @@ mod tests {
     #[test]
     fn points_come_when_their_last_line_does() {
         let points = [Some([1, 1]), None, Some([0, 7]), None, Some([1, 1]), Some([0, 8]), Some([1, 1])];
-        let line = |(position, point)| Record { point, ..Record::new(position, b"") };
+        let line = |(position, point)| Record { position, text: b"", point };
         let mut lines: Vec<_> = points.into_iter().enumerate().map(line).collect();
         let positions = |lines: &[Record<'_>]| lines.iter().map(|l| l.position).collect::<Vec<_>>();
         let found: Vec<_> = grouped(&mut lines).into_iter().map(positions).collect();

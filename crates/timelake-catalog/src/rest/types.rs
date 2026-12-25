@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use axum::http::Method;
 use iceberg::{TableRequirement, TableUpdate};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use timelake::{Table, TableName};
 use timelake_format::layout::metadata_uri;
@@ -167,6 +168,24 @@ impl LoadTable {
         }
         let metadata_location = metadata_uri(table.location(), table.version());
         Ok(Self { metadata_location, metadata, config: BTreeMap::new() })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DropQuery {
+    /// Whether the table's files are to be deleted. The specification has no default: `false`, as they can't be brought
+    /// back.
+    #[serde(default, rename = "purgeRequested", deserialize_with = "bool_in_any_case")]
+    pub(super) purge_requested: bool,
+}
+
+/// `true` or `false`, also as `True` or `False`, which `PyIceberg` sends. Anything else is an error: it may mean either.
+fn bool_in_any_case<'de, D: Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    let text = String::deserialize(value)?;
+    match text.to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(D::Error::custom(format!("purgeRequested is true or false, and not {text:?}"))),
     }
 }
 

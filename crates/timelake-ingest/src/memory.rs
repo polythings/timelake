@@ -15,29 +15,52 @@ use timelake::arrow::compute::take_record_batch;
 use timelake::arrow::datatypes::{ArrowNativeType, ByteArrayType, ByteViewType, DataType, Fields};
 use timelake::arrow::downcast_dictionary_array;
 
+use crate::room::Room;
+
 /// The memory a batch may take while it is decoded. Its size as received says little: a few bytes
 /// of JSON make a row of every column, and Arrow can compress values or refer to one many times.
 #[derive(Clone, Debug)]
 pub(crate) struct Budget {
-    limit: usize,
-    left: usize,
+    room: Arc<Room>,
+    /// How much of it other messages of the batch have taken.
+    held: usize,
+    used: usize,
 }
 
 impl Budget {
+    /// `limit` bytes, without having to share them.
+    #[cfg(test)]
     pub(crate) fn new(limit: usize) -> Self {
-        Self { limit, left: limit }
+        Self::after(0, Arc::new(Room::one_of(1, limit).0))
     }
 
-    /// Counts `bytes`, or says that the batch takes too much.
+    /// All of `room`, for messages of a batch of which others are read already, and take `held` bytes.
+    pub(crate) fn after(held: usize, room: Arc<Room>) -> Self {
+        Self { room, held, used: held }
+    }
+
+    /// The whole room again, for what takes the place of something, or is only there for a moment.
+    pub(crate) fn anew(&self) -> Self {
+        Self::after(0, self.room.clone())
+    }
+
+    /// Counts `bytes`, or says that the batch takes too much. Waits for the batch's turn if it takes more
+    /// than its share.
     pub(crate) fn take(&mut self, bytes: usize) -> Result<(), String> {
-        let left = self.left.checked_sub(bytes);
-        self.left = left.ok_or_else(|| {
-            format!("it takes more than {} bytes in memory (limits.max_held_bytes); send smaller batches", self.limit)
-        })?;
+        let used = self.used.saturating_add(bytes);
+        if used > self.room.limit {
+            let others = if self.held > 0 { " together with other messages of its batch" } else { "" };
+            return Err(format!(
+                "it takes more than {} bytes in memory{others} (limits.max_held_bytes); send smaller batches",
+                self.room.limit
+            ));
+        }
+        self.room.wait_for(used)?;
+        self.used = used;
         Ok(())
     }
 
-    /// Whether `bytes` more would be too much, without counting them.
+    /// Errs if `bytes` more would be too much, without counting them.
     pub(crate) fn check(&self, bytes: usize) -> Result<(), String> {
         self.clone().take(bytes)
     }
