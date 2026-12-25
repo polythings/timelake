@@ -46,6 +46,9 @@ pub struct Stats {
     /// Batches whose records made the pipeline panic. They are dead letters, and each is a bug to
     /// report.
     pub panics: u64,
+    /// The rules that nothing is compared with now, each with the reason: the table has lost a column that the rule
+    /// reads, or that column has a type now that the rule can't use.
+    pub failing_rules: BTreeMap<String, String>,
     /// The failure being retried now, or what stopped the pipeline, if there is one.
     pub failing: Option<String>,
     /// Batches accepted and not committed yet.
@@ -73,6 +76,7 @@ pub(crate) struct Counters {
     pub rule_errors: AtomicU64,
     failures: AtomicU64,
     /// What is being tried again, in the order it was started.
+    failing_rules: Mutex<BTreeMap<String, String>>,
     failing: Mutex<BTreeMap<u64, String>>,
     retries: AtomicU64,
     stopped: OnceLock<String>,
@@ -105,6 +109,18 @@ impl Counters {
         let _ = self.stopped.set(why.into());
     }
 
+    /// The rules that can't work with the table's columns now, and why.
+    pub(crate) fn failing_rules(&self, now: BTreeMap<String, String>) {
+        let mut before = self.failing_rules.lock().unwrap_or_else(PoisonError::into_inner);
+        for (rule, why) in now.iter().filter(|(rule, why)| before.get(*rule) != Some(why)) {
+            tracing::error!(pipeline = %self.pipeline, %rule, "nothing is compared with a rule: {why}");
+        }
+        for rule in before.keys().filter(|rule| !now.contains_key(*rule)) {
+            tracing::info!(pipeline = %self.pipeline, %rule, "the rule works with the table's columns again");
+        }
+        *before = now;
+    }
+
     pub(crate) fn snapshot(&self) -> Stats {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
         Stats {
@@ -122,6 +138,7 @@ impl Counters {
             rule_skips: get(&self.rule_skips),
             rule_unknown_times: get(&self.rule_unknown_times),
             rule_errors: get(&self.rule_errors),
+            failing_rules: self.failing_rules.lock().unwrap_or_else(PoisonError::into_inner).clone(),
             failing: self.stopped.get().cloned().or_else(|| self.failing().values().next().cloned()),
             ..Stats::default()
         }

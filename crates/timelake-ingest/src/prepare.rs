@@ -20,6 +20,7 @@ use crate::commit::{Origin, Ready};
 use crate::config::{Config, InputConfig, PushConfig};
 use crate::dead_letter::Letter;
 use crate::decode::{self, Decoder, Rejected, Whole, joined, together};
+use crate::destination::AppendError;
 use crate::error::{Error, Result, panic_message};
 use crate::gauge::Share;
 use crate::halves::Halves;
@@ -63,6 +64,15 @@ impl Steps {
 
     pub(crate) fn current(&self) -> Arc<Preparer> {
         self.current.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The rules for the schema `table` has, while batches are still read into the one that it had.
+    pub(crate) async fn rules_on(&self, table: &Table) -> Result<Option<Arc<Rules>>, AppendError> {
+        let rules = Rules::new(&self.lake, &self.config, &self.counters, table).await;
+        rules.map(|rules| rules.map(Arc::new)).map_err(|e| match e {
+            Error::Engine(e) => AppendError::Retry(e),
+            e => AppendError::Never(e.to_string()),
+        })
     }
 
     /// Reads batches into the schema `table` has from now on. Errs if the configuration doesn't

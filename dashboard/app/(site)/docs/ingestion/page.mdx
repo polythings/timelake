@@ -262,7 +262,7 @@ At `service.listen`, `127.0.0.1:9464` by default, it answers:
 
 - **`/health`** with 200 while the process runs
 - **`/ready`** with 200 while the pipeline can commit, and with 503 while a table can’t be read or written, or the service is stopping
-- **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, events of [rules](#rules), failures, and what the pipeline holds
+- **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, events of [rules](#rules), rules that lack a column, failures, and what the pipeline holds
 
 These paths need no token, and show no data and nothing of the configuration.
 
@@ -285,6 +285,11 @@ The pipeline stops, instead of trying again, when what it holds can’t be commi
 A pipeline that stopped refuses new batches, `committed` and `close` return an error, and `stats().failing` has the reason. The batches it held aren’t acknowledged, so their senders send them again. One of them can be in the table all the same, if the answer to its commit was lost. Opened again, it reads the table as it is then, and creates it if it is missing and `outputs.table.create` is set.
 
 With `when_replaced: continue` under `outputs.table`, the pipeline goes on when its table was dropped and created again: the rows it holds and all later ones go into the new table, if they fit it and the configuration works with it. The default is `stop`, because somebody made the new table, perhaps for other data. With `continue`, nothing that is in the new table is lost, but it also gets the rows that were meant for the old one. A batch that was written to the old table and is sent again is written to the new one too. While there is no table at all, the pipeline still stops.
+
+[Rules](#rules) don’t stop the pipeline:
+
+- **A rule reads a column that was dropped or renamed.** The records are stored, and the other rules go on. Nothing is compared with this one until the column is back or the configuration is changed. `stats().failing_rules` and the log have the reason, and `/metrics` has their number, `timelake_ingest_failing_rules`. A pipeline that is opened again does the same. A rule with a column that the table never had is an error when the pipeline opens.
+- **A column of the series key gets a wider type**, such as `long` instead of `int`. The same column of the [events table](#the-events-table) gets it too.
 
 ## Limits
 
@@ -485,7 +490,7 @@ Only rows of the same series make a row late. So what a device that was offline 
 
 A batch that is sent again is looked at as the table has it, since the process that stored it may have ended before the rules got to it. For example, a record without a time keeps the time at which it first arrived. If a processor makes other rows of the batch this time, or none, because it goes by the clock or by a table that has changed, the rows of the first time count. Rows that the rules have already looked at are late, so they change nothing.
 
-Its rows can’t be told from others once its commit is no longer in [the table’s history](#where-the-guarantee-ends). The rules then look at the records that have a time of their own. Those without one are left out, because nobody can tell any more which time they have in the table. If the rules hadn’t seen them the first time, an event is missing. So they have a count of their own, `stats().rule_unknown_times`, and a warning in the log.
+Its rows can’t be told from others once its commit is no longer in [the table’s history](#where-the-guarantee-ends). The rules then look at the records that have a time of their own. Those without one are left out, because nobody can tell any more which time they have in the table. If the rules hadn’t seen them the first time, an event is missing. So they have a count of their own, `stats().rule_unknown_times`, and a warning in the log. A batch of which the processors leave no rows any more is acknowledged then as if it had never had some, and nothing counts it.
 
 ### The events table
 
