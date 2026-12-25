@@ -538,6 +538,34 @@ async fn a_deletion_during_a_refresh_is_not_missed() {
     }
 }
 
+/// The raw table is rolled back while a refresh runs, and another process refreshes the rollup first. The one that lost
+/// begins again with the raw table as it is now, and brings no reading back.
+#[tokio::test]
+async fn a_refresh_that_begins_again_looks_at_the_raw_table_again() {
+    let store = refreshed(&[12, 11, 10, 0]).await;
+    let raw = async || reopen(&store).table("iot.r").await.unwrap();
+    let before = raw().await.metadata().current_snapshot_id().unwrap();
+    for age in [11, 10] {
+        refresh_only(&store).await;
+        raw().await.append(&[batch(&[(days_ago(age) + HOUR / 2, 1, 1.0)])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+    }
+    let mut commit = store.hold(Op::Put, "iot/r_day/metadata/v");
+    let run = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { refresh_only(&store).await }
+    });
+    commit.arrived().await;
+    raw().await.rollback(before).await.unwrap();
+    crate::flush().await;
+    refresh_only(&store).await;
+    commit.release();
+    run.await.unwrap();
+    crate::flush().await;
+    assert_eq!(stored(&store, "r_day").await, created_now(&store, "r_day").await);
+    check_answers(&store, "after both").await;
+}
+
 /// Two processes replace the same buckets. The later one finds other files there, and computes them again. If the other
 /// process writes to another partition, it doesn't.
 #[tokio::test]
@@ -670,12 +698,18 @@ async fn the_index_keeps_the_newest_bucket_of_each_series() {
 }
 
 /// Retention keeps the partitions that a rollup has to be computed again from, until a refresh has done it. After five
-/// hours of readings are gone, a new file has the rest of them. After all 24 are, the day only has an old file.
+/// hours of readings are gone, a new file has the rest of them. After all 24 are, the day only has an old file. If 0.7.0
+/// has expired the snapshot that tells of it, only the numbers of readings do.
 #[tokio::test]
 async fn retention_waits_for_the_buckets_of_deleted_rows() {
-    for hours in [5, 24] {
+    for (age, hours, expired) in [(12, 5, false), (12, 24, false), (11, 5, true)] {
+        let case = format!("{hours} hours, {age} days ago, expired: {expired}");
         let store = refreshed(&[12, 11, 0]).await;
-        change_rows(&store, |t, d| d == 1 && of_day(t, 12) && t < days_ago(12) + hours * HOUR, &[]).await;
+        change_rows(&store, |t, d| d == 1 && of_day(t, age) && t < days_ago(age) + hours * HOUR, &[]).await;
+        if expired {
+            append_one(&store).await;
+            expired_by_others(&store, Parent::Named).await;
+        }
         let mut want = vec![];
         for (name, _) in WIDTHS {
             want.push(created_now(&store, name).await);
@@ -685,13 +719,16 @@ async fn retention_waits_for_the_buckets_of_deleted_rows() {
         crate::flush().await;
         store.fail(Op::Put, "iot/r_day/metadata/v");
         match maintain(&store).await {
-            Err(Error::RollupNotRefreshed { report, .. }) => assert_eq!(report.partitions_dropped, 0, "{hours} hours"),
-            other => panic!("{hours} hours: {other:?}"),
+            Err(Error::RollupNotRefreshed { report, .. }) => assert_eq!(report.partitions_dropped, 0, "{case}"),
+            other => panic!("{case}: {other:?}"),
         }
         store.heal();
-        assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 2, "{hours} hours");
-        for ((name, _), want) in WIDTHS.iter().zip(want) {
-            assert_eq!(stored(&store, name).await, want, "{name}, {hours} hours");
+        assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 2, "{case}");
+        // Without the snapshots, 0.7.0 can also have dropped the days before the first one. The week began with them, so
+        // its bucket stays.
+        let widths = if expired { &WIDTHS[..2] } else { &WIDTHS[..] };
+        for ((name, _), want) in widths.iter().zip(want) {
+            assert_eq!(stored(&store, name).await, want, "{name}, {case}");
         }
         check_answers(&store, "after retention").await;
     }

@@ -560,6 +560,14 @@ mod tests {
         some.changes[0].time = None;
         let next = expire(Some(&some), &commits(22, 21, &[21]), 21).unwrap();
         assert_eq!((next.changes.len(), &next.changes[0].time), (MAX_CHANGES, &None));
+        // It counts for whatever one of them counted for.
+        for (first, second, both) in
+            [(Some(3), Some(2), Some(2)), (Some(2), Some(3), Some(2)), (Some(3), None, None), (None, Some(3), None)]
+        {
+            (some.changes[0].after, some.changes[1].after) = (first, second);
+            let next = expire(Some(&some), &commits(22, 21, &[21]), 21).unwrap();
+            assert_eq!((next.changes.len(), next.changes[0].after), (MAX_CHANGES, both));
+        }
     }
 
     #[test]
