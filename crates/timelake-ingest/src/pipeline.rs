@@ -13,17 +13,21 @@ use tokio::time::Instant;
 use crate::commit::Committer;
 use crate::config::{Config, TableConfig};
 use crate::dead_letter::DeadLetters;
-use crate::destination::{Destination, LakeTable};
+use crate::destination::{AppendError, Destination, LakeTable};
 use crate::error::{Error, PushError, Result, WaitError, panic_message};
 use crate::gauge::{Gauge, Share};
 use crate::payload::Batch;
 use crate::prepare::{Accepted, Steps};
 use crate::receipt::{InFlight, Key, Receipt};
 use crate::stats::{Counters, Stats, add};
+use crate::sweeps::{sweep, work_without_rows};
 use crate::worker::{Message, Worker};
 
 /// The longest batch id, in bytes: the table's history keeps one per commit.
 pub(crate) const MAX_ID: usize = 256;
+
+/// The longest name of a partition, in bytes: it is part of a file's name.
+const MAX_PARTITION: usize = 128;
 
 /// A running pipeline. Cheap to clone; clones feed the same one.
 ///
@@ -37,6 +41,7 @@ pub struct Pipeline {
 #[derive(Debug)]
 struct Shared {
     inputs: Vec<Arc<str>>,
+    steps: Arc<Steps>,
     /// `None` once the pipeline is closing.
     queue: Mutex<Option<Queue>>,
     /// Tells the worker that a batch was refused because the pipeline is full.
@@ -62,6 +67,14 @@ struct Queue {
 /// arrived later wins, so a clock that is set back doesn't set this back.
 fn next_time(last: i64, now: i64) -> i64 {
     now.max(last.saturating_add(1))
+}
+
+/// Whether `name` can be the name of a file, and none that the rules give theirs.
+fn names_a_partition(name: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    name.len() <= MAX_PARTITION
+        && name.bytes().all(plain)
+        && name.bytes().next().is_some_and(|first| first.is_ascii_alphanumeric())
 }
 
 /// Why the worker ended before the pipeline was closed.
@@ -114,7 +127,7 @@ impl Pipeline {
         config.validate()?;
         let counters = Arc::new(Counters::new(config.name.clone()));
         let steps = Arc::new(Steps::new(lake.clone(), config.clone(), counters.clone(), table).await?);
-        let dead_letters = DeadLetters::new(lake.clone(), config.dead_letter_table()?, config.name.clone());
+        let dead_letters = DeadLetters::new(lake.clone(), config.dead_letter_table()?, config.name.clone())?;
         dead_letters.check().await?;
         let (sender, queue) = mpsc::unbounded_channel();
         let wanted = Arc::new(Notify::new());
@@ -135,12 +148,22 @@ impl Pipeline {
             wanted: wanted.clone(),
         };
         let worker = tokio::spawn(worker.run());
+        let stop = worker.abort_handle();
+        let ended = ended(worker);
+        let (sweeps, worker_ended) = (work_without_rows(steps.clone(), counters.clone()), ended.clone());
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = worker_ended => {}
+                () = sweeps => {}
+            }
+        });
         let shared = Shared {
             inputs: steps.current().inputs().collect(),
+            steps,
             queue: Mutex::new(Some(Queue { sender, last_received: 0 })),
             wanted,
-            worker: worker.abort_handle(),
-            ended: ended(worker),
+            worker: stop,
+            ended,
             abandoned: OnceLock::new(),
             gauge: Gauge::new(config.limits),
             in_flight: Arc::default(),
@@ -165,6 +188,16 @@ impl Pipeline {
         let (sender, done) = oneshot::channel();
         self.send(|_| Message::Flush(sender)).map_err(|_| WaitError::Stopped)?;
         done.await.map_err(|_| WaitError::Stopped)
+    }
+
+    /// Looks for missing data now, as the pipeline does by itself while it runs: for a process that a
+    /// schedule starts for this. Every series counts whose newest row is too old, however long no
+    /// pipeline ran.
+    pub async fn sweep(&self) -> Result<()> {
+        sweep(&self.shared.steps, i64::MIN).await.map_err(|e| match e {
+            AppendError::Retry(e) => Error::Engine(e),
+            AppendError::Never(why) => Error::Config(why),
+        })
     }
 
     /// Counts since the pipeline was opened, and what it holds now.
@@ -216,6 +249,9 @@ impl Pipeline {
     }
 
     fn accept(&self, input: usize, batch: Batch) -> Result<Receipt, PushError> {
+        if batch.partition.as_deref().is_some_and(|name| !names_a_partition(name)) {
+            return Err(PushError::BadPartition);
+        }
         let key = key(input, batch.id.as_deref())?;
         if let Some(receipt) = key.as_ref().and_then(|key| self.shared.in_flight.receipt(key)) {
             return Ok(receipt);
@@ -242,13 +278,15 @@ impl Pipeline {
     }
 
     fn enqueue(&self, input: usize, batch: Batch, share: Share) -> Result<Receipt, PushError> {
-        let Batch { payload, id } = batch;
+        let Batch { payload, id, partition } = batch;
         let (receipt, reply) = match self.shared.in_flight.enter(key(input, id.as_deref())?) {
             Ok(entered) => entered,
             Err(first) => return Ok(first),
         };
         let (arrived, payload) = (Instant::now(), payload.compact());
-        self.send(|received_at| Message::Batch(Accepted { input, id, payload, received_at, arrived, share, reply }))?;
+        self.send(|received_at| {
+            Message::Batch(Accepted { input, id, partition, payload, received_at, arrived, share, reply })
+        })?;
         self.shared.counters.batches.fetch_add(1, Ordering::Relaxed);
         Ok(receipt)
     }

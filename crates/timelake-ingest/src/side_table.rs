@@ -1,0 +1,118 @@
+//! A table that the pipeline writes beside the output table: the dead letters, and the rules'
+//! events. It is created with its first rows, and one that is there already has to have its columns.
+
+use std::sync::{Mutex, PoisonError};
+
+use timelake::arrow::array::RecordBatch;
+use timelake::arrow::datatypes::SchemaRef;
+use timelake::{AppendOptions, Lake, Table, TableName, TableOptions};
+
+use crate::destination::AppendError;
+use crate::error::{Error, Result};
+
+#[derive(Debug)]
+pub(crate) struct SideTable {
+    lake: Lake,
+    name: TableName,
+    needs: Needs,
+    /// The newest version this process knows.
+    table: Mutex<Option<Table>>,
+}
+
+/// What a side table is like.
+#[derive(Debug)]
+pub(crate) struct Needs {
+    /// Where the configuration names the table, for errors.
+    pub key: &'static str,
+    /// The columns its rows have.
+    pub schema: SchemaRef,
+    /// Those of them that a row may have no value for.
+    pub optional: Vec<String>,
+    /// How the table is created. `dedup` and the series key matter for one that is there too.
+    pub options: TableOptions,
+    /// What goes wrong if `dedup` is the other way round.
+    pub dedup: &'static str,
+}
+
+impl SideTable {
+    pub(crate) fn new(lake: Lake, name: TableName, needs: Needs) -> Self {
+        Self { lake, name, needs, table: Mutex::default() }
+    }
+
+    /// Errs if the table exists and wouldn't keep every row: nobody looks at it before something has
+    /// happened.
+    pub(crate) async fn check(&self) -> Result<()> {
+        match self.lake.table(&self.name).await {
+            Err(timelake::Error::NotFound(_)) => Ok(()),
+            found => self.needs.met_by(&found?).map_err(Error::Config),
+        }
+    }
+
+    /// Appends `rows` as one commit. The same `id` again writes nothing, and returns `false`.
+    pub(crate) async fn append(&self, id: &str, rows: &[RecordBatch]) -> Result<bool, AppendError> {
+        // Put back once it has worked. After a failure the table is looked up again: it may have
+        // been changed or dropped.
+        let known = self.table.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let table = match known {
+            Some(table) => table,
+            None => self.open().await?,
+        };
+        let options = AppendOptions { batch_id: Some(id.into()), ..AppendOptions::default() };
+        let (table, appended) = table.append(rows, options).await?;
+        *self.table.lock().unwrap_or_else(PoisonError::into_inner) = Some(table);
+        Ok(!appended.commit.duplicate)
+    }
+
+    async fn open(&self) -> Result<Table, AppendError> {
+        let table = match self.lake.table(&self.name).await {
+            Err(timelake::Error::NotFound(_)) => self.create().await?,
+            found => found?,
+        };
+        self.needs.met_by(&table).map_err(AppendError::Never)?;
+        Ok(table)
+    }
+
+    async fn create(&self) -> timelake::Result<Table> {
+        match self.lake.create_table(&self.name, &self.needs.schema, self.needs.options.clone()).await {
+            // Another instance of the pipeline created it first.
+            Err(timelake::Error::AlreadyExists(_)) => self.lake.table(&self.name).await,
+            created => created,
+        }
+    }
+}
+
+impl Needs {
+    /// Errs if `table` wouldn't keep every row.
+    fn met_by(&self, table: &Table) -> Result<(), String> {
+        let refuse = |why: String| Err(format!("{}: {} {why}", self.key, table.name()));
+        let (schema, contract) = (table.schema(), table.contract());
+        let wanted = self.options.dedup != Some(false);
+        if contract.dedup != wanted {
+            let has = if wanted { "off" } else { "on" };
+            return refuse(format!("has dedup {has}, so {}; name another table", self.dedup));
+        }
+        for column in self.schema.fields() {
+            if !schema.field_with_name(column.name()).is_ok_and(|f| f.data_type() == column.data_type()) {
+                return refuse(format!("has no column {:?} of type {}", column.name(), column.data_type()));
+            }
+        }
+        if wanted && let Some(missing) = self.options.series_key.iter().find(|key| !contract.series_key.contains(key)) {
+            return refuse(format!(
+                "doesn't have {missing:?} in its series key, so {}; name another table",
+                self.dedup
+            ));
+        }
+        if let Some(name) = self.optional.iter().find(|n| schema.field_with_name(n).is_ok_and(|f| !f.is_nullable())) {
+            return refuse(format!("needs a value for its column {name:?}, which not every row has"));
+        }
+        let known = |name: &String| {
+            self.schema.field_with_name(name).is_ok() || Some(name) == contract.ingest_time_column.as_ref()
+        };
+        match schema.fields().iter().find(|f| !f.is_nullable() && !known(f.name())) {
+            Some(extra) => {
+                refuse(format!("needs a value for its column {:?}, which the pipeline doesn't have", extra.name()))
+            }
+            None => Ok(()),
+        }
+    }
+}

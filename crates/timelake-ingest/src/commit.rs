@@ -1,6 +1,8 @@
-//! Committing a flush: dead letters first, then the rows, then the acknowledgements. A crash
-//! between any two of these leaves batches unacknowledged, never acknowledged and missing.
+//! Committing a flush: dead letters first, then the rows, then what the rules find in them, then the
+//! acknowledgements. A crash between any two of these leaves batches unacknowledged, never
+//! acknowledged and missing.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -14,6 +16,7 @@ use crate::destination::{AppendError, Appended, Destination, Part};
 use crate::gauge::Share;
 use crate::prepare::{Prepared, Steps};
 use crate::receipt::{Committed, Rejection, Reply};
+use crate::rules::WHOLE;
 use crate::stats::{Counters, add};
 
 /// How many reasons an acknowledgement carries; the dead-letter table has all of them.
@@ -22,13 +25,21 @@ const REJECTIONS_LISTED: usize = 20;
 /// About how many bytes of dead letters go into one append.
 const LETTERS_PER_APPEND: usize = 512 << 20;
 
+/// Where a batch came from.
+#[derive(Clone, Debug)]
+pub(crate) struct Origin {
+    pub input: Arc<str>,
+    pub id: Option<String>,
+    /// The part of the source, if it has parts.
+    pub partition: Option<String>,
+    pub received_at: i64,
+}
+
 /// A batch that is decoded and fits the table. Its rows stay apart from other batches' until they
 /// are committed, so that a batch found to be in the table already can be left out.
 #[derive(Debug)]
 pub(crate) struct Ready {
-    id: Option<String>,
-    input: Arc<str>,
-    received_at: i64,
+    origin: Origin,
     rows: Vec<RecordBatch>,
     /// Empty once they are dead letters.
     rejected: Vec<Rejected>,
@@ -40,9 +51,7 @@ pub(crate) struct Ready {
 
 impl Ready {
     pub(crate) fn new(
-        id: Option<String>,
-        input: Arc<str>,
-        received_at: i64,
+        origin: Origin,
         Prepared { rows, rejected, ignored }: Prepared,
         share: Share,
         reply: Reply,
@@ -55,7 +64,7 @@ impl Ready {
             ignored,
             duplicate: false,
         };
-        Self { id, input, received_at, rows, rejected, outcome, share, reply }
+        Self { origin, rows, rejected, outcome, share, reply }
     }
 
     /// Rows and rejected records.
@@ -64,7 +73,7 @@ impl Ready {
     }
 
     fn take_letters(&mut self) -> impl Iterator<Item = Letter> + use<> {
-        let (received_at, input, batch_id) = (self.received_at, self.input.clone(), self.id.clone());
+        let Origin { input, id: batch_id, received_at, .. } = self.origin.clone();
         let rejected = std::mem::take(&mut self.rejected).into_iter();
         rejected.map(move |rejected| Letter { received_at, input: input.clone(), batch_id: batch_id.clone(), rejected })
     }
@@ -103,11 +112,54 @@ impl Committer {
         for batch in without {
             batch.settle(false);
         }
-        let mut groups = self.groups(&flush, with_rows);
+        let mut committed = vec![];
+        let appended = self.append_all(self.groups(&flush, with_rows), &mut committed).await;
+        // What is in the table is looked at and acknowledged, also if nothing can follow it.
+        self.watch(committed).await?;
+        appended
+    }
+
+    /// Appends `groups`. Adds the batches to `committed` that are in the table then and have to wait
+    /// for the rules; the others are acknowledged.
+    async fn append_all(&self, mut groups: Vec<Group>, committed: &mut Vec<(Ready, bool)>) -> Result<(), String> {
         while !groups.is_empty() {
             let rest = groups.split_off(groups.len().min(self.destination.parts_per_append()));
-            self.append(groups).await?;
+            self.append(groups, committed).await?;
             groups = rest;
+        }
+        Ok(())
+    }
+
+    /// Looks for what the rules are about in `committed`, and then acknowledges it. That includes
+    /// batches that were in the table already: the process that committed them may have ended before
+    /// it got to this.
+    async fn watch(&self, mut committed: Vec<(Ready, bool)>) -> Result<(), String> {
+        let rules = self.steps.current().rules.clone();
+        if let Some(rules) = rules.filter(|_| !committed.is_empty()) {
+            committed.sort_by_key(|(batch, _)| batch.origin.received_at);
+            let mut parts: BTreeMap<String, Vec<RecordBatch>> = BTreeMap::new();
+            for (batch, _) in &committed {
+                let part = batch.origin.partition.as_deref().unwrap_or(WHOLE);
+                parts.entry(part.into()).or_default().extend(batch.rows.iter().cloned());
+            }
+            for (part, rows) in parts {
+                let (part, rows) = (Arc::<str>::from(part), Arc::<[RecordBatch]>::from(rows));
+                let watched = self.persist("store what the rules found", || {
+                    let (rules, part, rows) = (rules.clone(), part.clone(), rows.clone());
+                    async move { rules.watch(&part, &rows).await }
+                });
+                let (has_events, _) = watched.await?;
+                if has_events {
+                    self.persist("write events", || {
+                        let (rules, part) = (rules.clone(), part.clone());
+                        async move { rules.publish(&part).await }
+                    })
+                    .await?;
+                }
+            }
+        }
+        for (batch, duplicate) in committed {
+            batch.settle(duplicate);
         }
         Ok(())
     }
@@ -115,9 +167,9 @@ impl Committer {
     /// `batches` by the id they are appended under: each batch the client named under its own, and
     /// the others together, in as few commits as possible.
     fn groups(&self, flush: &str, batches: Vec<Ready>) -> Vec<Group> {
-        let is_named = |b: &Ready| self.commit_per_batch_id && b.id.is_some();
+        let is_named = |b: &Ready| self.commit_per_batch_id && b.origin.id.is_some();
         let named = |b: Ready| {
-            let key = batch_key(&self.pipeline, &b.input, b.id.as_deref().unwrap_or_default());
+            let key = batch_key(&self.pipeline, &b.origin.input, b.origin.id.as_deref().unwrap_or_default());
             Group::new(key, vec![b])
         };
         if !self.steps.current().target.last_commit_wins() {
@@ -144,7 +196,7 @@ impl Committer {
     }
 
     /// Appends `groups` in one commit, leaving out those already in the table.
-    async fn append(&self, mut groups: Vec<Group>) -> Result<(), String> {
+    async fn append(&self, mut groups: Vec<Group>, committed: &mut Vec<(Ready, bool)>) -> Result<(), String> {
         while !groups.is_empty() {
             let parts: Arc<[Part]> = groups.iter().map(|g| g.part.clone()).collect();
             let appended = self.persist("append rows", || {
@@ -158,21 +210,21 @@ impl Committer {
             match appended {
                 (Appended::Written(_), _) => {
                     add(&self.counters.commits, 1);
-                    groups.drain(..).for_each(|g| self.settle(g, false));
+                    groups.drain(..).for_each(|g| self.is_in(g, false, committed));
                 }
                 // An earlier attempt of ours whose outcome wasn't known had landed.
                 (Appended::AllKnown(_), true) => {
                     add(&self.counters.commits, 1);
-                    groups.drain(..).for_each(|g| self.settle(g, false));
+                    groups.drain(..).for_each(|g| self.is_in(g, false, committed));
                 }
-                (Appended::AllKnown(_), false) => groups.drain(..).for_each(|g| self.settle(g, true)),
+                (Appended::AllKnown(_), false) => groups.drain(..).for_each(|g| self.is_in(g, true, committed)),
                 (Appended::SomeKnown(ids), _) => {
                     let (known, new): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| ids.contains(&g.part.id));
                     if known.is_empty() {
                         return Err(self.stop(format!("the table knows {ids:?}, none of which were in the append")));
                     }
                     for group in known {
-                        self.settle(group, true);
+                        self.is_in(group, true, committed);
                     }
                     groups = new;
                 }
@@ -182,14 +234,20 @@ impl Committer {
         Ok(())
     }
 
-    fn settle(&self, group: Group, duplicate: bool) {
+    /// `group` is in the table. Without rules, that is all its senders wait for.
+    fn is_in(&self, group: Group, duplicate: bool, committed: &mut Vec<(Ready, bool)>) {
+        let has_rules = self.steps.current().rules.is_some();
         for batch in group.batches {
             if duplicate {
                 add(&self.counters.duplicates, 1);
             } else {
                 add(&self.counters.rows, batch.outcome.rows);
             }
-            batch.settle(duplicate);
+            if has_rules {
+                committed.push((batch, duplicate));
+            } else {
+                batch.settle(duplicate);
+            }
         }
     }
 

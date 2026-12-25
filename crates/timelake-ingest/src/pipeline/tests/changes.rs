@@ -279,7 +279,7 @@ async fn records_wait_for_a_table_a_processor_cant_read() {
     };
     for harm in [&hide as &dyn Fn(PathBuf), &cut] {
         let dir = TempDir::new().unwrap();
-        let pipeline = open_with_broken_join(&dir, harm).await;
+        let pipeline = Box::pin(open_with_broken_join(&dir, harm)).await;
         let receipt = pipeline.push(ndjson(&[record("a", 2)])).unwrap();
         begins_to_fail(&pipeline).await;
         assert!(pipeline.stats().failures > 0);

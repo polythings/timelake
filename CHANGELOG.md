@@ -64,6 +64,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   request with the same measurement, tags, and time make one row, as in InfluxDB.
 - `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
   told to stop, it commits what it holds and answers the requests that wait for it.
+- Rules in `timelake-ingest` ([docs](https://timelake.dev/docs/ingestion#rules)): a value over or under a limit with
+  hysteresis, one that changes too fast or not at all, a series without new rows, or any condition in SQL on a row. When
+  it begins and when it ends, an event goes to the table `<table>_events`, before the batch is acknowledged. Several
+  processes can take the rows of one source: each incident is raised once and cleared once, also if one of them ends.
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
