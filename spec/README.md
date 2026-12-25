@@ -122,8 +122,8 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 36 | [Ingestion and rules](0036-ingest-and-rules.md) | In progress | unreleased | 2026-12-24 |
-| 37 | [Data to events](0037-data-to-events.md) | In progress | unreleased | 2026-12-24 |
+| 36 | [Ingestion and rules](0036-ingest-and-rules.md) | In progress | unreleased | 2026-12-25 |
+| 37 | [Data to events](0037-data-to-events.md) | In progress | unreleased | 2026-12-25 |
 | 38 | [Static read models](0038-read-models.md) | Planned | – | 2026-10-13 |
 | 39 | [Computed metrics](0039-computed-metrics.md) | Planned | – | 2026-11-30 |
 | 40 | [Agent access with permission sets](0040-agent-access.md) | Planned | – | 2026-11-30 |
