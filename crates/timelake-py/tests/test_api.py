@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 import duckdb
 import polars as pl
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from conftest import SCHEMA, START, readings
 
@@ -67,6 +68,17 @@ def test_tables_lists_qualified_names(lake: timelake.Lake) -> None:
 def test_drop_table_removes_it(lake: timelake.Lake, table: timelake.Table) -> None:
     lake.drop_table(table.name)
     assert lake.tables() == []
+
+
+def test_files_of_another_program_are_not_dropped(lake: timelake.Lake, tmp_path: Path) -> None:
+    file = tmp_path / "warehouse" / "iot" / "exports" / "readings.parquet"
+    file.parent.mkdir(parents=True)
+    pq.write_table(readings(), file)
+    with pytest.raises(ValueError, match=r"files of another program, which stay, such as .*readings\.parquet"):
+        lake.drop_table("iot.exports")
+    with pytest.raises(ValueError, match="another program's files are where the table would be"):
+        lake.create_table("iot.exports", SCHEMA)
+    assert pq.read_table(file) == readings()
 
 
 def test_table_opens_latest_version(lake: timelake.Lake, table: timelake.Table) -> None:
