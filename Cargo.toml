@@ -84,11 +84,14 @@ debug = "line-tables-only"
 # What users download (wheels, CLI binaries; .github/workflows/release.yml). Without debug info: line tables alone
 # made the Linux builds 160 MB, over PyPI's 100 MB limit. Symbol names stay, so panics still name functions,
 # except in the wheels, which are built with `--strip`: 55 MB less, and serverless platforms limit the size.
+# One code generation unit: with the 16 of a release build, each unit has its own copy of the generic functions that it
+# uses, which made the Linux library for x86_64 160 MB instead of 108 (#552).
 [profile.dist]
 inherits = "release"
 debug = false
 strip = "debuginfo"
 lto = "thin"
+codegen-units = 1
 
 # Dependencies (DataFusion, Arrow, …) are huge with full debug info; keep it for our own crates only.
 [profile.dev.package."*"]
