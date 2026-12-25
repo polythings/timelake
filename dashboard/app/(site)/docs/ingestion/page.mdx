@@ -79,6 +79,14 @@ What a crash leaves behind depends on when it happens. In each case the sender h
 
 After the acknowledgement a crash of the pipeline loses nothing.
 
+### Two values for one reading
+
+With `dedup` on, queries return one row for each `(series key, time)`: the one the pipeline accepted last. It doesn’t matter how long a batch takes to decode, or whether both are in one flush. Within a batch, the later record counts. [Processors](#processors) keep that order where each row is made of one record.
+
+- If records bring the insertion time themselves, in the column `_ingest_ts`, the row with the latest one counts, and among equal ones the row that was accepted last.
+- If several instances share the work, each fills the insertion time from its own clock. For a value and its correction to be told apart, send both to the same instance, or keep the clocks closer together than the two are.
+- A batch that is sent again and isn’t recognized counts as a new one: see [below](#where-the-guarantee-ends).
+
 ### Batch ids
 
 An id has 1 to 256 bytes. It belongs to one input of one pipeline, so two inputs, or two pipelines that write to the same table, can use the same ids for different batches. The names of the pipeline and the input are part of what the table records. **Renaming a pipeline or an input forgets its ids**, and a batch that was written under the old name is written again if it is sent again.
@@ -332,6 +340,12 @@ processors:
 ```
 
 Processors run in order, with the functions of [Timelake’s SQL](/docs/querying). They can join the lake’s tables as `timelake.<namespace>.<table>`. `batch` has all the rows a client sent together, in however many Arrow record batches, and none of other batches. So an aggregate covers one client batch, not a minute or a commit.
+
+If a batch has two records for one reading, the later one counts after a processor too, as long as each row is made of one record: with expressions, `WHERE`, `unnest`, joins with other tables, window functions, and `UNION ALL`. Otherwise the query has to decide:
+
+- With `GROUP BY` or `DISTINCT`, return one row for each reading. If there are more, it isn’t defined which one counts.
+- If a join finds several rows for one record, and they are for the same reading, it isn’t defined either.
+- At the end of a processor’s query, `ORDER BY` changes the order: of two rows for one reading, the last one counts. Rows that are equal in it stay in the order of their records.
 
 ### When a query fails on a value
 

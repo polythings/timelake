@@ -56,8 +56,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
   and commits them by age, size or row count. Batches sent again to an input with the same id are written once while
   the table's history has their commit; records that can't be read or don't fit go to a dead-letter table as they were
-  sent, with the reason; a full pipeline refuses new batches at once, and a batch can take only so much memory. In the
-  repository, not on crates.io yet.
+  sent, with the reason; a full pipeline refuses new batches at once, and a batch can take only so much memory. Of two
+  values for one reading, the one accepted later counts, also after a join. In the repository, not on crates.io yet.
 - `timelake-ingest` takes batches by HTTP too: JSON, newline-delimited JSON, Arrow IPC, and InfluxDB line protocol, with
   gzip or zstd. A request is answered once its rows are committed, with 429 when the pipeline is full, and with 503 when
   the commit takes too long. It listens on localhost by default, and other addresses need a bearer token. Lines of one
