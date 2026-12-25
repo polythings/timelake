@@ -188,6 +188,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun test
         working-directory: packages/timelake-client
+      - name: Memory and requests of a Worker's appends
+        run: bun run --cwd packages/timelake-client footprint
 
   go:
     name: Go (s3proxy)

@@ -154,6 +154,21 @@ Queries must take exactly the baseline's requests; other counts may be 2% off, o
 In four CI runs of one commit, the requests of ingest differed by 0.3%. Fewer than that fails too: commit the new baseline with the change that explains it. The run
 file and the counts are in the CI job's log and artifact, so a baseline can be updated without running it here.
 
+### Memory and requests of a Worker's appends (`footprint`)
+A Worker has 128 MB for WebAssembly and JavaScript together, and a limit on requests: 1,000 operations on R2 on the Free
+plan, 10,000 by default on the paid one ([limits](https://developers.cloudflare.com/workers/platform/limits/), read
+2026-12-25). What a merge takes grows with files × columns, so ordinary tables can pass both (#448). CI makes tables of
+six shapes with the TypeScript writer, one append after another, until files of merges are merged again:
+```bash
+cargo build -p timelake-cli                         # creates the tables
+bun run --cwd packages/timelake-client footprint    # fails if a number differs; --update writes the baseline
+```
+It prints the most that a request took that only appends, and one that merges: WebAssembly's memory, reads, and writes.
+They are compared with `packages/timelake-client/test/footprint.json`: operations exactly, and memory within 5% or 1 MiB.
+No baseline may be over 100 MiB or 1,000 operations. Each request runs in a new process, as in a new isolate, except in
+one case: an isolate that stays keeps its memory, and needs more than any request alone. The bucket is a folder, and the
+memory of JavaScript isn't counted.
+
 ### Results
 `results/runs/<started>-<workload>-<scale>-<target>.jsonl`, one per run: a `run` record (commit, uncommitted changes,
 machine, versions, builds, settings), `ingest` and `maintain` records per system, a `query` record per query and reader,

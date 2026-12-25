@@ -134,6 +134,10 @@ cargo build -p timelake-cli && (cd packages/timelake-client && bun test)    # Ty
 After changing `crates/timelake-wasm` or `crates/timelake-format`, rebuild the embedded WASM with
 `(cd packages/timelake-client && bun run build:wasm)`. CI runs all of the above on every push and pull request.
 
+CI also compares two sets of counts with baselines: the requests and bytes of a small benchmark run, and the memory and
+requests of appends from a Worker. A change that moves them brings the new baseline
+([bench/README.md](bench/README.md#request-and-byte-counts-gate)).
+
 CI also runs `crates/timelake/tests/s3_compatible.rs`, writers that race on RustFS. To run it, start an S3-compatible
 server with an empty bucket and set the variables its first lines name.
 

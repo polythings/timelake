@@ -3,15 +3,15 @@ number: 13
 title: Writes from WebAssembly
 area: Writing
 status: done
-updated: 2026-12-01
+updated: 2026-12-25
 versions: [0.6.0, unreleased]
 related: [2, 7, 19]
-issues: [37]
+issues: [37, 448]
 ---
 
 # 13. Writes from WebAssembly
 
-**Done** · updated 2026-12-01 · versions 0.6.0, unreleased · milestone: [Writes from JavaScript](milestones/javascript-writes.md)
+**Done** · updated 2026-12-25 · versions 0.6.0, unreleased · milestone: [Writes from JavaScript](milestones/javascript-writes.md)
 · related: [spec 2](0002-commits.md), [spec 7](0007-table-head.md), [spec 19](0019-compaction.md)
 
 ## Summary
@@ -62,3 +62,5 @@ Append to and maintain tables from Cloudflare Workers and other JavaScript runti
   schema as Arrow and a data file's statistics; both writers commit with `timelake_format::commit`. Entries without
   sequence numbers inherit the manifest's only if their snapshot added them, as in iceberg-rust. The decision is D30
   (it was numbered D24, which the engine's spec already used).
+- 2026-12-25: CI compares the memory and requests of appends from a Worker with a baseline, for six shapes of tables,
+  and with what a Worker has (#448).
