@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use crate::commit::Ready;
 use crate::config::{Config, InputConfig, PushConfig};
-use crate::decode::{Decoded, Decoder, Rejected, Whole, joined, together};
+use crate::decode::{Decoder, Rejected, Whole, joined, together};
 use crate::error::{Error, Result, panic_message};
 use crate::gauge::Share;
 use crate::halves::Halves;
@@ -108,7 +108,7 @@ pub(crate) struct Preparer {
 pub(crate) struct Prepared {
     pub rows: Vec<RecordBatch>,
     pub rejected: Vec<Rejected>,
-    /// [`Decoded::ignored`].
+    /// [`Decoded::ignored`](crate::decode::Decoded::ignored).
     pub ignored: usize,
 }
 
@@ -199,19 +199,20 @@ impl Preparer {
 
     async fn read(&self, source: &Source, payload: &Payload, received_at: i64) -> Result<Prepared, Whole> {
         let mut budget = Budget::new(self.max_batch_bytes);
-        let Decoded { rows, records, mut rejected, ignored } =
-            source.decoder.decode(payload, received_at, &mut budget)?;
-        let count = records.len() + rejected.iter().map(|r| r.records).sum::<usize>();
-        if count == 0 {
+        let mut decoded = source.decoder.decode(payload, received_at, &mut budget)?;
+        let (count, ignored) = (decoded.count(), decoded.ignored);
+        if count == ignored {
             return Ok(Prepared { ignored, ..Prepared::default() });
         }
         let whole = |reason| Whole { records: count, reason };
+        let (rows, mut rejected) = (std::mem::take(&mut decoded.rows), std::mem::take(&mut decoded.rejected));
         let rows = if source.by_record {
             let (rows, failed) = self.each(source, &rows, received_at).await;
-            let groups: Vec<&[usize]> = failed.iter().map(|(range, _)| &records[range.clone()]).collect();
+            let groups: Vec<_> = failed.iter().map(|(range, _)| decoded.records_of(range.clone())).collect();
             let sent = payload.records_at(&groups, self.max_batch_bytes).map_err(whole)?;
-            for ((group, (_, reason)), payload) in groups.into_iter().zip(failed).zip(sent) {
-                let reason = together(group.len(), reason);
+            for ((group, (range, reason)), payload) in groups.into_iter().zip(failed).zip(sent) {
+                // The lines of one point were told apart from the others.
+                let reason = if range.len() == 1 { reason } else { together(group.len(), reason) };
                 rejected.push(Rejected::new(group.first().copied(), group.len(), &reason, payload));
             }
             rows

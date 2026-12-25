@@ -58,7 +58,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   repository, not on crates.io yet.
 - `timelake-ingest` takes batches by HTTP too: JSON, newline-delimited JSON, Arrow IPC, and InfluxDB line protocol, with
   gzip or zstd. A request is answered once its rows are committed, with 429 when the pipeline is full, and with 503 when
-  the commit takes too long. It listens on localhost by default, and other addresses need a bearer token.
+  the commit takes too long. It listens on localhost by default, and other addresses need a bearer token. Lines of one
+  request with the same measurement, tags, and time make one row, as in InfluxDB.
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
@@ -126,6 +127,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- On the local disk, opening a table looked at every file in its `metadata/` directory, which took longer the more files
+  there were. Only the files of its versions are looked at now
+  ([#433](https://github.com/polythings/timelake/issues/433)).
 - On the local disk, the head of an older version could replace that of a newer one if a process committed twice in a
   short time. No answer was wrong, but each load of the table read the manifests until the next commit. On object stores,
   that could happen if more than five writers wrote their heads at the same time.

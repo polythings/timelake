@@ -197,6 +197,8 @@ Clients that write to InfluxDB, such as Telegraf, can write to an HTTP input at 
 
 Each tag and field goes to the column of its name, the measurement to the column `measurement`, and the time to the column `time` (`rename` changes these names). A line without a time gets the time it arrived.
 
+Lines of one request with the same measurement, tags, and time are one point, and make one row with the fields of all of them. Telegraf writes some points this way, for example those of its inputs `system` and `cpu`. If two of the lines have the same field, the later value counts. `join_lines: false` under `decode` makes a row of each line instead, for a table with `dedup` off that should keep all values.
+
 **Put the measurement, and every tag that tells series apart, into the series key.** A table with `dedup` on, the default with a series key, keeps one row for each series key and time:
 
 ```yaml
@@ -215,12 +217,14 @@ A line is rejected if
 - it has two values for a column, such as a tag and a field of the same name, or a tag called `time`;
 - its time would go into a column that isn’t a timestamp, where nothing would say in which unit it is.
 
+The other lines of the same point are rejected with it, as one dead letter, since a line that is corrected and sent alone would replace the row of the others. Only a line that isn’t line protocol is rejected alone: nothing says which point it belongs to.
+
 A text can have newlines in it, so one without its end quote takes the lines after it with it, and they are rejected as one.
 
 This differs from InfluxDB:
 
-- **All fields of a point have to be in one line.** InfluxDB adds the fields of a second line with the same measurement, tags, and time to the point. Here the last line replaces the whole row, and the fields it doesn’t have are null ([#424](https://github.com/polythings/timelake/issues/424)). Telegraf writes some points in several lines, for example those of its inputs `system` and `cpu`. Its [`merge` aggregator](https://github.com/influxdata/telegraf/tree/master/plugins/aggregators/merge) joins them before they are sent.
-- **Times closer than a microsecond are the same time** in a `timestamptz` column. Of two points that are a nanosecond apart, only the last is kept.
+- **All fields of a point have to be in one request.** InfluxDB adds the fields of a later request to the point. Here a row from a later request replaces the whole row, and the fields it doesn’t have are null ([#426](https://github.com/polythings/timelake/issues/426)). Telegraf sends up to `metric_batch_size` lines per request, so now and then the lines of a point are in two requests. Its [`merge` aggregator](https://github.com/influxdata/telegraf/tree/master/plugins/aggregators/merge) joins them into one line before they are sent.
+- **Times closer than a microsecond are the same time** in a `timestamptz` column. Two points that are a nanosecond apart are two points, and only the last is kept.
 - **With `unknown_fields: ignore`**, a measurement or a tag without a column is left out, and lines that differ in nothing else replace each other. A line none of whose fields has a column makes no row. `stats().ignored` counts such lines, and so does `ignored` in the answer at the input’s own path.
 
 **Set the client’s timeout above `buffer.max_age`.** An answer comes after the commit, 10 s later by default, and Telegraf gives up after 5 s unless its `timeout` says otherwise. It then sends the lines again. These clients give no batch id, so the lines are also written again, and only a table with `dedup` on returns them once ([above](#where-the-guarantee-ends)).
@@ -270,6 +274,7 @@ By default records have the table’s columns. `decode` changes how an input rea
 | `rename` | `field: column` for fields named differently in the records |
 | `set` | `column: value` for columns a record doesn’t have |
 | `unknown_fields` | `reject` (default) or `ignore` fields without a column |
+| `join_lines` | `true` (default) or `false`: whether lines of [line protocol](#influxdb-line-protocol) with the same measurement, tags, and time become one row |
 | `time_unit` | `s`, `ms`, `us` or `ns`: the unit of times given as numbers. Without it they are rejected |
 
 A value that a column can’t hold is rejected instead of being changed. `3.0` fits an `int` column and `3.7` doesn’t; `1.005` doesn’t fit a `decimal(6,2)`. Text is read as a number, a time (RFC 3339, UTC unless it says otherwise), a date, a UUID, or base64 bytes, as the column needs. A date is only a date: `2026-01-01T23:00:00-05:00` doesn’t fit a `date` column, since the day depends on the time zone. A time of day needs a colon, so `1345` isn’t one. Objects and arrays fit only string columns, as their JSON text.
