@@ -118,6 +118,27 @@ The engine and the WebAssembly writer follow one set of rules for all of this, d
 
 Timelake writes its own commits rather than using iceberg-rust’s transaction API, which only supports fast appends. Three operations exist: **append**, **replace** (compaction: remove files, add files with the same rows), and **delete** (retention: remove files). Once a table has more than eight manifests, an append merges the existing ones into one, so planning a scan stays a few reads however many commits the table has seen.
 
+### Several writers in one process
+
+Commits that one lake object makes to the same table don’t race. They wait in a queue, first come, first served, and each starts from the version that the one before it made, so none of them loses an attempt to another. So open one lake for all threads or tasks of a process: if a program opens the same warehouse twice, the commits of the two lake objects race, as those of two processes do. Commits to different tables never wait for each other.
+
+- Only the commit itself waits: reading, sorting, and encoding the rows, uploading files of 1 MiB and more, and the maintenance after an append go on beside it. Smaller data files are uploaded while the commit waits.
+- The wait counts for [`commit-timeout`](/docs/settings). When that time is up, the commit makes one attempt outside the queue. If that loses to another process, the error says how long it waited.
+- A commit that fails or is cancelled leaves the queue. If the queue doesn’t move for 5 seconds, because a commit is slow or keeps losing to other processes, the ones behind it go on without it.
+- Expiry, and changes of settings and columns, don’t wait in the queue. They race as before.
+- [`timelake_commit_queue=off`](/docs/storage) turns the queue off. The commits then race, and the ones that lose try again.
+
+What the queue does was measured on S3 with a table of 1,000 files, for one process (times in ms, without the queue → with it):
+
+| Writers | Half of the appends took more than | One in twenty | One in a hundred | Requests per append |
+|---|---|---|---|---|
+| 1 | 79 → 78 | 244 → 220 | 618 → 612 | 14 → 14 |
+| 8, one append a second each | 391 → 264 | 2,391 → 719 | 3,919 → 1,340 | 36 → 14 |
+| 8, without a pause | 85 → 676 | 2,420 → 1,588 | 12,195 → 2,630 | 34 → 15 |
+| 32, one append a second each | 923 → 2,700 | 11,316 → 5,595 | 21,696 → 7,952 | 114 → 15 |
+
+So the slowest appends are faster, and **with more commits than the table takes, about 9 a second here, the median is higher**: each append then waits for its turn, while without the queue some get through at once and others wait far longer. If a process has that many appends, put the rows of several into one with the [ids](#batch-ids) of all of their batches.
+
 ## Head object
 
 Following the Iceberg chain (hint, metadata, manifest list, manifests) takes four requests one after another, and a scan then reads each file’s footer. After each commit, Timelake also writes `metadata/timelake-head`: the table metadata, the live data files with their column statistics, and, while they fit in `timelake.head-inline-bytes` (1 MiB), the last-value index and the Parquet footers of the newest files. A cold reader gets all of it in one request.
