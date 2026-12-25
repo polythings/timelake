@@ -31,6 +31,7 @@ mod cache;
 mod commit;
 mod error;
 mod external;
+mod flights;
 mod footer;
 pub mod head;
 mod info;

@@ -17,13 +17,13 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use iceberg::TableCreation;
 use iceberg::arrow::{arrow_schema_to_schema_auto_assign_ids, schema_to_arrow_schema};
 use iceberg::spec::{
-    FormatVersion, Manifest, ManifestFile, ManifestList, ManifestStatus, NullOrder, Schema, SortDirection, SortField,
-    SortOrder, TableMetadata, TableMetadataBuilder, Transform, UnboundPartitionSpec,
+    FormatVersion, Manifest, ManifestEntry, ManifestFile, ManifestList, ManifestStatus, NullOrder, Schema,
+    SortDirection, SortField, SortOrder, TableMetadata, TableMetadataBuilder, Transform, UnboundPartitionSpec,
 };
 
 use crate::TableName;
 use crate::alter::property_key;
-use crate::cache::{Caches, MetadataCacheStats, MetadataFile};
+use crate::cache::{Caches, MetadataCacheStats, MetadataFile, Seen};
 use crate::commit::{BaseFile, dropped, look};
 use crate::contract::{Chunk, Contract, TableOptions, format_duration};
 use crate::error::{Error, Result};
@@ -277,9 +277,10 @@ impl Lake {
         // Beside the tables, where neither a listing nor a drop takes it for one's file.
         let probe = format!("{}/{}/{}.probe", self.inner.root, name.namespace(), uuid::Uuid::now_v7());
         storage.test_conditional_writes(&probe).await?;
+        let asked = Instant::now();
         let table = self.put_first(&name, &location, metadata).await?;
         self.raise_hint(&location, table.version()).await?;
-        self.remember(&table);
+        self.remember(&table, asked);
         head::update(&table);
         if storage.can_list() {
             // The index only serves readers that can't list; a stale one is repaired by the next
@@ -312,13 +313,14 @@ impl Lake {
     /// requests at once ([`freshness`]); otherwise the table comes from its head when that is
     /// current (see [`Lake::start_load`]), or through the metadata chain.
     pub(crate) async fn load(&self, name: &TableName) -> Result<Table> {
+        let asked = Instant::now();
         // What an earlier check found no longer matters.
         if let Some(mut known) = self.known(name).map(|(_, known)| known.without_check())
             && freshness(&mut known).await? == Freshness::Newest
         {
-            return Ok(self.reuse(known));
+            return Ok(self.reuse(known, asked));
         }
-        Ok(self.reuse(self.load_cold(name).await?))
+        Ok(self.reuse(self.load_cold(name).await?, asked))
     }
 
     /// Loads the current version of a table this process doesn't know, or not any more.
@@ -350,30 +352,31 @@ impl Lake {
     /// at once: the check runs while the query is planned, and the scan waits for it (and reloads
     /// if the version was outdated).
     async fn load_for_query(&self, name: &TableName) -> Result<Table> {
+        let asked = Instant::now();
         if let Some((_, table)) = self.known(name) {
-            return Ok(self.reuse(Self::with_freshness_check(table)));
+            return Ok(self.reuse(Self::with_freshness_check(table), asked));
         }
         match self.start_load(name).await? {
-            Start::Unchecked(table) => Ok(self.reuse(Self::with_freshness_check(*table))),
-            start => Ok(self.reuse(self.finish_load(name, start).await?)),
+            Start::Unchecked(table) => Ok(self.reuse(Self::with_freshness_check(*table), asked)),
+            start => Ok(self.reuse(self.finish_load(name, start).await?, asked)),
         }
     }
 
-    /// Records `table` as seen now, and returns it.
-    fn reuse(&self, table: Table) -> Table {
-        self.remember(&table);
+    /// Records `table` as seen now, by a load or a check that began at `asked`, and returns it.
+    fn reuse(&self, table: Table, asked: Instant) -> Table {
+        self.remember(&table, asked);
         table
     }
 
     /// `table` with a check for a newer version, started now.
     fn with_freshness_check(table: Table) -> Table {
         let table = table.without_check();
-        let mut checked = table.clone();
+        let (mut checked, asked) = (table.clone(), Instant::now());
         let check: FreshnessCheck = tokio::spawn(async move {
             let confirmed = checked.metadata_file().confirmed;
             let newest = freshness(&mut checked).await? == Freshness::Newest;
             if newest && !confirmed {
-                checked.lake().remember(&checked);
+                checked.lake().remember(&checked, asked);
             }
             Ok(!newest)
         })
@@ -561,12 +564,27 @@ impl Lake {
         interval: Option<Duration>,
         at_least: Duration,
     ) -> Result<Table> {
-        let Some((at, table)) = self.known(name) else { return self.load_for_query(name).await };
+        let Some((at, table)) = self.known(name) else { return self.first_load(name, interval).await };
         let interval = interval.unwrap_or(table.contract().version_check_interval).max(at_least);
         if at.elapsed() <= if table.check_failed() { at_least } else { interval } {
             return Ok(table);
         }
         self.load_for_query(name).await
+    }
+
+    /// Loads a table that this process hasn't seen, once for all the queries that need it at the same time.
+    async fn first_load(&self, name: &TableName, interval: Option<Duration>) -> Result<Table> {
+        let asked = Instant::now();
+        let load = || {
+            let (lake, name) = (self.clone(), name.clone());
+            async move { lake.load_for_query(&name).await }
+        };
+        let (started, table) = self.caches().loading.tables.load(name, load).await?;
+        // A load that started before the query asked can miss what was committed in between.
+        if asked.saturating_duration_since(started) > interval.unwrap_or(table.contract().version_check_interval) {
+            return self.load_for_query(name).await;
+        }
+        Ok(table)
     }
 
     /// Whether one of `tables` has a newer version than this, which a query is planned with that began at `started`. The
@@ -581,8 +599,9 @@ impl Lake {
         let name = planned.name();
         let known = match self.known(name) {
             Some((_, known)) if known.version() != planned.version() || !known.same_table(planned) => return Ok(true),
-            Some((at, known)) if at >= started => known,
-            _ => self.reuse(Self::with_freshness_check(planned.clone())),
+            // Not one that another query's load came to: that can have asked before this query began.
+            Some((_, known)) if self.asked_since(name, started) => known,
+            _ => self.reuse(Self::with_freshness_check(planned.clone()), Instant::now()),
         };
         if matches!(known.is_stale().await, Ok(false)) {
             return Ok(false);
@@ -594,36 +613,50 @@ impl Lake {
 
     /// The newest version of `name` this process has loaded or committed, and when.
     pub(crate) fn known(&self, name: &TableName) -> Option<(Instant, Table)> {
-        let (at, version) = self.caches().tables.get(name)?;
+        let Seen { at, version, .. } = self.caches().tables.get(name)?;
         Some((at, Table::cached(self.clone(), version)))
+    }
+
+    /// Whether this process has asked the store for the newest version of `name` since `started`.
+    fn asked_since(&self, name: &TableName, started: Instant) -> bool {
+        self.caches().tables.get(name).is_some_and(|seen| seen.asked >= started)
     }
 
     /// Whether this process has seen a version of `name` newer than `version`.
     pub(crate) fn has_newer(&self, name: &TableName, version: u64) -> bool {
-        self.caches().tables.get(name).is_some_and(|(_, t)| t.number() > version)
+        self.caches().tables.get(name).is_some_and(|seen| seen.version.number() > version)
     }
 
     /// Records a table version as recently seen, unless a newer one of the same table (not of one
-    /// dropped since) is already recorded.
-    pub(crate) fn remember(&self, table: &Table) {
-        let entry = (Instant::now(), table.without_lake());
-        self.caches().tables.insert_unless(table.name().clone(), entry, |(_, old)| old.is_newer(table));
+    /// dropped since) is already recorded. The load, check, or commit that found it to be the newest began at `asked`.
+    pub(crate) fn remember(&self, table: &Table, asked: Instant) {
+        let seen = Seen { at: Instant::now(), asked, version: table.without_lake() };
+        self.caches().tables.insert_unless(table.name().clone(), seen, |old| old.version.is_newer(table));
+        // One that is still running can come to an older version. If this one leaves the cache, nobody joins that.
+        self.caches().loading.tables.forget(table.name());
     }
 
     /// Forgets the version of `name` this process has seen, so the next load is a cold one.
     pub(crate) fn forget(&self, name: &TableName) {
         self.caches().tables.remove(name);
+        self.caches().loading.tables.forget(name);
     }
 
     pub(crate) async fn manifest_list(&self, uri: &str, version: FormatVersion) -> Result<Arc<Vec<ManifestFile>>> {
         if let Some(MetadataFile::ManifestList(list)) = self.caches().metadata.get(uri) {
             return Ok(list);
         }
-        let bytes = self.storage().read(uri).await?;
-        let list: Arc<Vec<ManifestFile>> =
-            Arc::new(ManifestList::parse_with_version(&bytes, version)?.consume_entries().into_iter().collect());
-        self.caches().metadata.insert(uri.to_string(), MetadataFile::ManifestList(list.clone()));
-        Ok(list)
+        let load = || {
+            let (lake, uri) = (self.clone(), uri.to_string());
+            async move {
+                let bytes = lake.storage().read(&uri).await?;
+                let list = ManifestList::parse_with_version(&bytes, version)?.consume_entries();
+                let list: Arc<Vec<ManifestFile>> = Arc::new(list.into_iter().collect());
+                lake.caches().metadata.insert(uri, MetadataFile::ManifestList(list.clone()));
+                Ok(list)
+            }
+        };
+        Ok(self.caches().loading.manifest_lists.load(&uri.to_string(), load).await?.1)
     }
 
     /// Entries of one manifest with inherited snapshot ids and sequence numbers filled in.
@@ -631,26 +664,31 @@ impl Lake {
         if let Some(MetadataFile::Manifest(entries)) = self.caches().metadata.get(&mf.manifest_path) {
             return Ok(entries);
         }
-        let bytes = self.storage().read(&mf.manifest_path).await?;
-        let (entries, _) = Manifest::parse_avro(&bytes)?.into_parts();
-        let entries: Arc<Vec<LiveEntry>> = Arc::new(
-            entries
-                .iter()
-                .map(|e| {
-                    let status = if e.status == ManifestStatus::Added { Status::Added } else { Status::Existing };
-                    let inherit = |v: Option<i64>| inherit_sequence(status, v, mf.sequence_number);
-                    LiveEntry {
-                        status: e.status,
-                        data_file: Arc::new(e.data_file.clone()),
-                        snapshot_id: e.snapshot_id.unwrap_or(mf.added_snapshot_id),
-                        sequence_number: inherit(e.sequence_number),
-                        file_sequence_number: inherit(e.file_sequence_number),
-                    }
-                })
-                .collect(),
-        );
-        self.caches().metadata.insert(mf.manifest_path.clone(), MetadataFile::Manifest(entries.clone()));
-        Ok(entries)
+        let load = || {
+            let (lake, uri) = (self.clone(), mf.manifest_path.clone());
+            let (added_by, sequence) = (mf.added_snapshot_id, mf.sequence_number);
+            async move {
+                let (entries, _) = Manifest::parse_avro(&lake.storage().read(&uri).await?)?.into_parts();
+                let entries = entries.iter().map(|e| live_entry(e, added_by, sequence));
+                let entries: Arc<Vec<LiveEntry>> = Arc::new(entries.collect());
+                lake.caches().metadata.insert(uri, MetadataFile::Manifest(entries.clone()));
+                Ok(entries)
+            }
+        };
+        Ok(self.caches().loading.manifests.load(&mf.manifest_path, load).await?.1)
+    }
+}
+
+/// An entry of a manifest that snapshot `added_by` added with `sequence`: it inherits what it lacks from these.
+fn live_entry(e: &ManifestEntry, added_by: i64, sequence: i64) -> LiveEntry {
+    let status = if e.status == ManifestStatus::Added { Status::Added } else { Status::Existing };
+    let inherit = |v: Option<i64>| inherit_sequence(status, v, sequence);
+    LiveEntry {
+        status: e.status,
+        data_file: Arc::new(e.data_file.clone()),
+        snapshot_id: e.snapshot_id.unwrap_or(added_by),
+        sequence_number: inherit(e.sequence_number),
+        file_sequence_number: inherit(e.file_sequence_number),
     }
 }
 

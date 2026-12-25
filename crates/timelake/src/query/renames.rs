@@ -3,6 +3,7 @@
 //! by bounds.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, Float32Array, Float64Array, Int32Array, ListArray, MapArray, RecordBatch,
@@ -238,6 +239,62 @@ async fn an_outdated_query_is_planned_again() {
                 let rows = planned.sql(query).await.unwrap().collect().await.map_err(crate::Error::from);
                 assert!(matches!(&rows, Err(crate::Error::Outdated(_))), "{what}: {rows:?}");
             }
+        }
+    }
+}
+
+/// The two plans of such a query share one `query-timeout`.
+#[tokio::test(start_paused = true)]
+async fn a_query_that_is_planned_again_has_one_timeout() {
+    // How long the query takes, or its error.
+    let run = async |timeout: Duration, change: bool| {
+        let (_lake, store, table) = table(None).await;
+        let running = Session::new(reopen(&store));
+        running.sql("SET timelake.version_check_interval = '0s'").await.unwrap();
+        let query = "SELECT count(low) FROM iot.r WHERE low < 1000";
+        running.sql_with_stats(query).await.unwrap();
+        if change {
+            change_fields(&table, |f| swap(f, 3, 4)).await;
+        }
+        running.sql(&format!("SET timelake.query_timeout = '{}s'", timeout.as_secs())).await.unwrap();
+        store.set_latency(Duration::from_secs(10));
+        let started = tokio::time::Instant::now();
+        let result = running.sql_with_stats(query).await;
+        result.map(|_| started.elapsed()).map_err(|e| e.to_string())
+    };
+    let (hour, little) = (Duration::from_hours(1), Duration::from_secs(5));
+    let (once, twice) = (run(hour, false).await.unwrap(), run(hour, true).await.unwrap());
+    assert!(twice > once, "{twice:?}, {once:?}");
+    assert!(run(twice + little, true).await.is_ok());
+    let error = run(twice.checked_sub(little).unwrap(), true).await.unwrap_err();
+    assert!(error.contains("timelake.query_timeout"), "{error}");
+}
+
+/// Queries that start together, with a name that only the newest version has, all get an answer, also while another
+/// one loads the table.
+#[tokio::test(start_paused = true)]
+async fn many_queries_with_a_new_name_all_find_it() {
+    for (known, interval) in [(true, "0s"), (true, "1h"), (false, "0s"), (false, "1h")] {
+        let what = format!("known {known}, version-check-interval {interval}");
+        let (_lake, store, table) = table(None).await;
+        let running = Session::new(reopen(&store));
+        running.sql(&format!("SET timelake.version_check_interval = '{interval}'")).await.unwrap();
+        if known {
+            answer(&running, "SELECT count(low) FROM iot.r").await.unwrap();
+        }
+        store.set_latency(Duration::from_millis(100));
+        let many = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            store.set_latency(Duration::ZERO);
+            change_fields(&table, |f| f[3]["name"] = json!("lower")).await;
+            store.set_latency(Duration::from_millis(100));
+            let query = "SELECT count(lower) FROM iot.r";
+            futures::future::join_all((0..20).map(|_| answer(&running, query))).await
+        };
+        let (_, answers) = tokio::join!(answer(&running, "SELECT count(high) FROM iot.r"), many);
+        let expected = answer(&Session::new(reopen(&store)), "SELECT count(lower) FROM iot.r").await.unwrap();
+        for result in answers {
+            assert_eq!(result.unwrap_or_else(|e| panic!("{what}: {e}")), expected, "{what}");
         }
     }
 }

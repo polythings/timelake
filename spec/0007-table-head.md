@@ -63,6 +63,8 @@ commits at once. `0s` checks on every query (one query's lookups share one check
 query has the error, and the next one checks again. If a query can't be planned with the version at hand, for example
 because it names a column that isn't there, the reader checks as well, and plans again if there is a newer version: only
 scans wait for the check otherwise, and such a query has none ([#369](https://github.com/polythings/timelake/issues/369)).
+A load that another query started, and that this one waited for (#56), doesn't count as its check if it began before the
+query. Once the process has seen a version, no query joins a load that began earlier.
 If a scan finds a newer version with another schema, it reads that one, as long as every column of the query is still
 the same one there, by name, field id, and type. If not, it stops (`Error::Outdated`), since the query can mean another
 column. Then the whole query is planned again, once, where the session has its text: Python, the CLI, and Rust's
