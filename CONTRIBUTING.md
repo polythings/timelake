@@ -31,6 +31,8 @@ Found a security problem? Don't open an issue: report it privately as [SECURITY.
 - **Comments explain why, not what.** Don't restate the code. Do explain a non-obvious choice, a workaround, or a
   number that came from a measurement.
 - **No long comments.** If an explanation needs a page, it belongs in a spec or the docs. Link to it from the code.
+- **The docs describe `main`,** and say so above every page. A sentence that is only true until the next release goes
+  into `<Until version="0.8.0">` (`dashboard/components/docs/release.tsx`), and disappears with that release.
 
 ```rust
 // Bad: restates the code.
@@ -129,6 +131,8 @@ prek run --all-files --hook-stage pre-push                                  # ev
 cargo test --workspace                                                      # Rust
 uv run pytest crates/timelake-py/tests && uv run pytest bench/tests         # Python
 cargo build -p timelake-cli && (cd packages/timelake-client && bun test)    # TypeScript client vs the engine
+cargo build -p timelake-cli -p timelake-catalog \
+  && uv run pytest crates/timelake-catalog/tests/clients                    # REST catalog with PyIceberg and DuckDB
 ```
 
 After changing `crates/timelake-wasm` or `crates/timelake-format`, rebuild the embedded WASM with

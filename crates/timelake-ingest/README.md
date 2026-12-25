@@ -17,6 +17,13 @@ pipeline.close(Duration::from_secs(30)).await?;
 Other processes can commit to the same table, unless they use Timelake 0.7.0 or older
 ([#256](https://github.com/polythings/timelake/issues/256)).
 
+As a service of its own, with HTTP inputs, a health check, and metrics:
+
+```bash
+cargo install --git https://github.com/polythings/timelake timelake-ingest
+timelake-ingest pipeline.yaml
+```
+
 - Docs: [timelake.dev/docs/ingestion](https://timelake.dev/docs/ingestion)
 - Design: [spec 36](https://timelake.dev/spec/0036-ingest-and-rules)
 - Source: [github.com/polythings/timelake](https://github.com/polythings/timelake)

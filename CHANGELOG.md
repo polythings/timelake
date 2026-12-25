@@ -62,13 +62,22 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   gzip or zstd. A request is answered once its rows are committed, with 429 when the pipeline is full, and with 503 when
   the commit takes too long. It listens on localhost by default, and other addresses need a bearer token. Lines of one
   request with the same measurement, tags, and time make one row, as in InfluxDB.
+- `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
+  told to stop, it commits what it holds and answers the requests that wait for it.
+- `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog. It
+  keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request. So
+  far it serves what readers ask for: the configuration, namespaces, and tables. The program listens on this machine only
+  unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where
+  other machines reach it. In the repository, not on crates.io yet
+  ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
   dark.
 - `ASOF [LEFT] JOIN r ON l.key = r.key AND l.time >= r.time` (DuckDB's form) and `ASOF JOIN r MATCH_CONDITION
-  (l.time >= r.time) ON l.key = r.key` (Snowflake's): each left row with the right row nearest in time. A day of 8.6 M
-  IIoT readings matched with machine states: 0.23 s, against 78 s as a range join.
+  (l.time >= r.time) ON l.key = r.key` (Snowflake's): each left row with the right row nearest in time. The right side
+  can be a table, a subquery, or another join, and without keys all rows are one series. A form that isn't supported is
+  an error. A day of 8.6 M IIoT readings matched with machine states: 0.23 s, against 78 s as a range join.
 - Aggregates `ohlc(time, price)`, a group's open, high, low and close; `lttb(time, value, n)`, a series downsampled
   to `n` points for a chart (Largest-Triangle-Three-Buckets); and `histogram(x, low, high, bins)`, counts per bin as
   numpy's.
@@ -612,6 +621,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   say. The per-system storage column divided by 1,024, so it showed the same bytes as about 5% fewer MB than elsewhere.
 - The website shows a time just under a second as "1.00 s" instead of "1000 ms", and likewise at the other unit
   boundaries.
+- S3 directory buckets (S3 Express One Zone): appends, queries, and maintenance failed there, because these buckets only
+  list whole directories, and Timelake asked for the files whose names start with `metadata/v`. It now lists all of
+  `metadata/` in buckets whose names end in `--x-s3` or `--xa-s3`, which takes one request per 1,000 files. The storage
+  option `timelake_list_prefix` (`name` or `directory`) chooses it for other stores. Tested by hand on S3 Express One
+  Zone, with six writers at once ([#451](https://github.com/polythings/timelake/issues/451)).
 - The website draws a system it has no color for in gray, listed after the known ones, instead of in S3 Tables' color
   and first.
 - On the website's benchmark pages, closing a query's results on a narrow screen and then widening the window no longer
@@ -719,6 +733,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   naming the column; it used to be written as NULL or truncated without a word. Conversions that are never exact, such
   as a boolean or a timestamp to an integer, are an error too. The same goes for values inside structs, lists of any
   kind, and maps, and for two keys of a map that would become the same one. The architecture page lists what converts.
+- The docs on the website say above every page which release is the latest, and that they describe the development
+  version, as long as something is unreleased. Settings that no release has yet are marked, and the Querying page says
+  which of its functions 0.7.0 has.
 - The website's Spec section opens on the first spec, with every spec in the sidebar (and in the menu on phones),
   instead of a list page. Spec pages are wider, and table cells break long words only when they don't fit.
 - The website's roadmap is a board with a column per status and a small card per milestone; a milestone's page has no
