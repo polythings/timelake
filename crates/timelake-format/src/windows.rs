@@ -9,7 +9,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, RecordBatchReader};
 use arrow_schema::{ArrowError, Schema};
 use arrow_select::concat::concat;
 use bytes::Bytes;
@@ -76,8 +76,18 @@ impl Windows {
 
     fn row_bytes_of(&self, group: usize) -> usize {
         let rows = self.group(group).num_rows().unsigned_abs().max(1);
-        let bytes: u64 = self.chunks(group).map(|chunk| arrow_bytes(chunk, rows)).sum();
-        usize::try_from(bytes.div_ceil(rows)).unwrap_or(usize::MAX)
+        usize::try_from(self.arrow_bytes(group).div_ceil(rows)).unwrap_or(usize::MAX)
+    }
+
+    /// About how much all rows take in Arrow's format.
+    pub fn all_rows(&self) -> usize {
+        let bytes = (0..self.row_groups()).map(|group| self.arrow_bytes(group)).sum::<u64>();
+        usize::try_from(bytes).unwrap_or(usize::MAX)
+    }
+
+    fn arrow_bytes(&self, group: usize) -> u64 {
+        let rows = self.group(group).num_rows().unsigned_abs();
+        self.chunks(group).map(|chunk| arrow_bytes(chunk, rows)).sum()
     }
 
     /// How many row groups the file has.
@@ -242,7 +252,7 @@ impl ChunkReader for Part {
 mod tests {
     use arrow_array::types::Float64Type;
     use arrow_array::{Array, BooleanArray, Float64Array, Int32Array, ListArray, StringArray, StructArray};
-    use arrow_schema::{DataType, Field};
+    use arrow_schema::Field;
     use parquet::arrow::ArrowWriter;
     use parquet::file::properties::WriterProperties;
 

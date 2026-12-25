@@ -26,7 +26,7 @@ use timelake_format::maintain::{
 pub use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::merge::{Merge, MergeOptions, Step};
 use timelake_format::rows::align_batch;
-use timelake_format::sort::{OrderCheck, RunSorter, SortedRows, key_columns};
+use timelake_format::sort::{Hold, OrderCheck, RunSorter, SortedRows, key_columns};
 use timelake_format::windows::{RowGroupReader, WindowSize, Windows};
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tokio::task::JoinSet;
@@ -49,6 +49,8 @@ const MERGED_BATCH_ROWS: usize = 64 * 1024;
 /// How much of a file that isn't in order is sorted at once, in bytes of Arrow's format. The next run is read while one is
 /// sorted.
 const RUN_BYTES: usize = 64 << 20;
+/// How many bytes of runs are sorted at once if there is room for the rows of all files of a merge.
+const SORTING_BYTES: usize = 4 * RUN_BYTES;
 /// Groups compaction rewrites at once, at most: each holds the row group it is writing.
 const CONCURRENT_REWRITES: usize = 4;
 /// How many manifest lists or manifests expiry reads at once.
@@ -334,7 +336,7 @@ impl Attempt {
             self.report.more_to_compact = true;
             return Ok((None, true));
         }
-        let memory = Memory::new(opts.sort_memory(base.contract()));
+        let memory = Memory::new(opts.memory_limit(base.contract()));
         let (merged, unmatched) = merge_groups(base, plan.groups, &memory, self).await?;
         self.report.partitions_compacted = self.partitions.len();
         let matched = unmatched.is_empty();
@@ -483,14 +485,21 @@ async fn rewrite_partition<'a>(
     let checked: Vec<_> = files.iter().zip(&opened).map(|(e, file)| check_order(table, &order, e, file)).collect();
     let checked = futures::future::try_join_all(checked).await?;
     let _room = memory.room_for(&checked).await;
-    let mut pieces = Pieces::new(contract, checked, memory.bytes);
-    let mut sorted: Vec<Option<SortedRows>> = files.iter().map(|_| None).collect();
+    let mut pieces = Pieces::new(contract, checked.clone(), memory.bytes);
+    let mut sorted: Vec<Option<SortedRows>> = if pieces.have_room() {
+        sort_at_once(table, &opened, &checked, memory.bytes).await?
+    } else {
+        files.iter().map(|_| None).collect()
+    };
     let mut merged = vec![];
     loop {
         match pieces.next_step() {
-            PieceStep::Sort { file, room } => {
+            PieceStep::Sort { file, room, hold } => {
                 sorted[..pieces.done()].fill_with(|| None);
-                let rows = in_task(sort(opened[file].clone(), table.schema(), order.clone(), room)).await?;
+                let rows = match sorted[file].take() {
+                    Some(rows) => Some(rows).filter(|rows| rows.held <= room),
+                    None => in_task(sort(opened[file].clone(), table.schema(), order.clone(), (room, hold))).await?,
+                };
                 pieces.sorted(rows.as_ref().map(|rows| rows.held));
                 sorted[file] = rows;
             }
@@ -510,6 +519,35 @@ async fn rewrite_partition<'a>(
     Ok(Rewrite::Done(Rewritten { merged, files_too_large, more_to_compact: pieces.more_to_compact() }))
 }
 
+/// The rows of those of `files` that have to be sorted, held in Arrow's format. `None` for the others, and for a file
+/// whose rows take more than `room` bytes.
+async fn sort_at_once(
+    table: &Table,
+    files: &[Opened],
+    checked: &[PieceFile],
+    room: usize,
+) -> Result<Vec<Option<SortedRows>>> {
+    let run = |file: &PieceFile| if file.to_sort { file.rows.clamp(1, RUN_BYTES) } else { 1 };
+    let largest = checked.iter().map(run).max().unwrap_or(1);
+    let order = table.contract().write_order();
+    // The futures are created up front so the returned future stays `Send`.
+    let sorted: Vec<_> = files
+        .iter()
+        .zip(checked)
+        .map(|(file, checked)| {
+            let sort = checked.to_sort.then(|| sort(file.clone(), table.schema(), order.clone(), (room, Hold::Rows)));
+            async move {
+                match sort {
+                    Some(sort) => in_task(sort).await,
+                    None => Ok(None),
+                }
+            }
+        })
+        .collect();
+    let at_once = (SORTING_BYTES / largest).clamp(1, MAX_MERGE_INPUTS);
+    futures::stream::iter(sorted).buffered(at_once).try_collect().await
+}
+
 /// A file that is about to be merged. If its footer doesn't say that it's in the order of the columns `order`, this reads
 /// them.
 async fn check_order(table: &Table, order: &[String], e: &LiveEntry, file: &Opened) -> Result<PieceFile> {
@@ -521,7 +559,14 @@ async fn check_order(table: &Table, order: &[String], e: &LiveEntry, file: &Open
         !in_task(async move { file.is_in_order(&schema, &order).await }).await?
     };
     let size = e.data_file.file_size_in_bytes();
-    Ok(PieceFile { sequence_number: e.sequence_number, size, memory: file.windows.memory(), to_sort, known_sorted })
+    Ok(PieceFile {
+        sequence_number: e.sequence_number,
+        size,
+        memory: file.windows.memory(),
+        rows: file.windows.all_rows(),
+        to_sort,
+        known_sorted,
+    })
 }
 
 /// Merges `inputs`, the rows of files in commit order (oldest first), each sorted, into deduplicated new files, as
@@ -729,10 +774,16 @@ fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
     }
 }
 
-/// Sorts the rows of `file` by the columns `order`. `None` if they take more than `room` bytes. `schema` is the table's.
-async fn sort(file: Opened, schema: SchemaRef, order: Vec<String>, room: usize) -> Result<Option<SortedRows>> {
+/// Sorts the rows of `file` by the columns `order`. `None` if they take more than `room` bytes, held like this. `schema`
+/// is the table's.
+async fn sort(
+    file: Opened,
+    schema: SchemaRef,
+    order: Vec<String>,
+    (room, hold): (usize, Hold),
+) -> Result<Option<SortedRows>> {
     let mut rows = file.rows(schema.clone());
-    let mut sorter = RunSorter::new(schema, order, RUN_BYTES, room);
+    let mut sorter = RunSorter::new(schema, order, hold, RUN_BYTES, room);
     // The next run is read while this one is sorted.
     let mut sorting = JoinSet::new();
     while let Some(batch) = rows.next().await? {

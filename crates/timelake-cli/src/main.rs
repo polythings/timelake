@@ -414,7 +414,7 @@ fn maintained(r: &MaintainReport) -> String {
     };
     let unsorted = match r.files_too_large.len() {
         0 => String::new(),
-        n => format!("; left {n} files that take too much memory to sort (compact-memory)"),
+        n => format!("; left {n} files that take too much memory to merge (compact-memory)"),
     };
     let skipped = match r.rollup_rows_skipped {
         0 => String::new(),
@@ -539,7 +539,7 @@ mod tests {
         let line = maintained(&MaintainReport { files_unmatched: vec!["a".into(), "b".into()], ..Default::default() });
         assert!(line.contains("0.0 MB read; left 2 files whose columns can't be matched"), "{line}");
         let line = maintained(&MaintainReport { files_too_large: vec!["a".into()], ..Default::default() });
-        assert!(line.contains("0.0 MB read; left 1 files that take too much memory to sort"), "{line}");
+        assert!(line.contains("0.0 MB read; left 1 files that take too much memory to merge"), "{line}");
     }
 
     /// A cause the message before it ends with is left out; one that only appears inside it is kept.

@@ -20,7 +20,7 @@ use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{KeyValue, ParquetMetaData, SortingColumn};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesPtr};
-use parquet::file::writer::{SerializedFileWriter, SerializedRowGroupWriter};
+use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::{BasicTypeInfo, ColumnPath, TypePtr};
 
 use crate::error::WriteResult;
@@ -414,7 +414,10 @@ impl FileWriter {
     fn encode_waiting(&mut self) -> Result<(), ParquetError> {
         let mut group = self.writer.next_row_group()?;
         for (i, field) in self.schema.fields().iter().enumerate() {
-            encode_column(&mut group, &self.props, field, self.waiting.iter().map(|rows| Ok(rows.column(i).clone())))?;
+            let parts = self.waiting.iter().map(|rows| Ok(rows.column(i).clone()));
+            for chunk in encode_column(&self.props, field, parts)? {
+                chunk.append_to_row_group(&mut group)?;
+            }
         }
         group.close()?;
         self.ended_bytes += std::mem::take(&mut self.waiting_bytes);
@@ -458,14 +461,13 @@ impl FileWriter {
     }
 }
 
-/// Encodes the next column of a row group, a top-level one with all its `parts`. It has a file writer of its own that only
-/// ever has this column, so that there are no encoders for the others beside it: its chunk goes into the row group.
-pub(crate) fn encode_column<W: Write + Send>(
-    group: &mut SerializedRowGroupWriter<'_, W>,
+/// Encodes a top-level column of a row group, with all its `parts`, into a chunk for each of its leaves. It has a file
+/// writer of its own that only ever has this column, so that there are no encoders for the others beside it.
+pub(crate) fn encode_column(
     props: &WriterPropertiesPtr,
     field: &FieldRef,
     parts: impl IntoIterator<Item = Result<ArrayRef, ParquetError>>,
-) -> Result<(), ParquetError> {
+) -> Result<Vec<ArrowColumnChunk>, ParquetError> {
     let schema: SchemaRef = Arc::new(Schema::new(vec![field.clone()]));
     let parquet_schema = ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()).convert(&schema)?;
     let alone = SerializedFileWriter::new(std::io::sink(), parquet_schema.root_schema_ptr(), props.clone())?;
@@ -475,11 +477,11 @@ pub(crate) fn encode_column<W: Write + Send>(
             writer.write(&leaf)?;
         }
     }
-    leaves.into_iter().try_for_each(|writer| writer.close()?.append_to_row_group(group))
+    leaves.into_iter().map(ArrowColumnWriter::close).collect()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn panicked() -> ParquetError {
+pub(crate) fn panicked() -> ParquetError {
     ParquetError::General("a column encoder panicked".into())
 }
 

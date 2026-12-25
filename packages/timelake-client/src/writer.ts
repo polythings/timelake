@@ -82,9 +82,9 @@ export interface MaintainOptions {
   /** Stop compacting once this many bytes of files were read (at least one group is compacted); the next run continues. */
   maxBytes?: number
   /**
-   * Bytes that compaction may use for the rows of files that aren't in the order of the series key and the time, such as
-   * other engines' files. If a merge has more of them, it is done in parts; a file that doesn't fit on its own stays as it
-   * is (`filesTooLarge`). Default: the table's `compact-memory`, but at most 16 MiB, which fits into a Worker.
+   * Bytes that a merge may hold of its files. If they need more, it is done in parts, and files that don't fit stay as
+   * they are (`filesTooLarge`). What it writes comes on top. Default: the table's `compact-memory`, but at most @MIB@ MiB,
+   * which fits into a Worker.
    */
   compactMemory?: number
 }
@@ -104,7 +104,7 @@ export interface MaintainReport {
   moreToCompact: boolean
   /** Files compaction left alone, because it can't match their columns with the table's for certain. */
   filesUnmatched: string[]
-  /** Files compaction left alone, because sorting one of them takes more memory than `compactMemory`. */
+  /** Files compaction left alone, because merging them takes more memory than `compactMemory`. */
   filesTooLarge: string[]
   partitionsDropped: number
   filesDropped: number

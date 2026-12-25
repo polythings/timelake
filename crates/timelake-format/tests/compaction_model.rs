@@ -118,9 +118,9 @@ impl Table {
     /// The options of an inline run or a full one, with or without limits.
     fn options(&mut self, tiered: bool) -> MaintainOptions {
         let max_bytes = self.random.one_in(3).then(|| self.random.below(3 * TARGET));
-        let sort_memory = self.random.one_in(3).then(|| self.random.below(3 * TARGET));
+        let memory = self.random.one_in(3).then(|| self.random.below(3 * TARGET));
         let min_small_files = if tiered { 2 + self.random.index(9) } else { 2 };
-        MaintainOptions { tiered, min_small_files, max_bytes, sort_memory, ..MaintainOptions::default() }
+        MaintainOptions { tiered, min_small_files, max_bytes, memory, ..MaintainOptions::default() }
     }
 
     /// The files that a run would merge now, those of each merge.
@@ -146,20 +146,21 @@ impl Table {
     fn pieces(&mut self, group: &[File], opts: &MaintainOptions) -> Vec<Vec<File>> {
         let files = group.iter().map(|f| PieceFile {
             sequence_number: f.sequence_number,
-            memory: usize::try_from(f.size).unwrap() * (1 + self.random.below(3)),
+            memory: usize::try_from(f.size * (1 + self.random.below(3))).unwrap(),
+            rows: usize::try_from(f.size * (1 + self.random.below(5))).unwrap(),
             size: f.size,
             // Without a sort order by the key, no footer counts, but most files are in order.
             to_sort: !f.sorted,
             known_sorted: f.sorted && !self.contract.key_sort_orders.is_empty(),
         });
         let files: Vec<PieceFile> = files.collect();
-        let memory = opts.sort_memory(&self.contract);
+        let memory = opts.memory_limit(&self.contract);
         let mut held: Vec<usize> = files.iter().map(|f| if f.to_sort { 0 } else { f.memory }).collect();
         let mut pieces = Pieces::new(&self.contract, files, memory);
         let mut merged = vec![];
         loop {
             match pieces.next_step() {
-                PieceStep::Sort { file, room } => {
+                PieceStep::Sort { file, room, .. } => {
                     let bytes = usize::try_from(group[file].size * (4 + self.random.below(9)) / 4).unwrap();
                     held[file] = bytes;
                     assert!(held[pieces.done()..file].iter().sum::<usize>() + room <= memory);
@@ -245,7 +246,7 @@ impl Table {
     fn finish(&mut self) {
         let opts = self.options(false);
         self.run_until_done(&opts);
-        self.run_until_done(&MaintainOptions { sort_memory: Some(u64::MAX), ..MaintainOptions::default() });
+        self.run_until_done(&MaintainOptions { memory: Some(u64::MAX), ..MaintainOptions::default() });
         if !self.contract.key_sort_orders.is_empty() {
             assert!(self.files.iter().all(|f| f.sorted || !f.matches));
         }

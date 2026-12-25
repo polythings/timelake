@@ -395,10 +395,10 @@ pub static SETTINGS: &[Setting] = &[
         default: DefaultValue::Derived("three times target-file-size-bytes"),
         levels: &[Level::Table, Level::Call],
         since: "0.8.0",
-        description: "How much memory a compaction may use to sort files that aren't in the order of the series key and \
-                      the time, such as other engines' files. Their rows are held compressed. If a merge has more of them, \
-                      it is done in parts. A file that doesn't fit on its own stays as it is, and maintenance names it. `0` \
-                      leaves all such files alone. The TypeScript writer has a lower default of its own.",
+        description: "How much memory the files of a merge may take in compaction. Of a file in the order of the series key \
+                      and the time, that is a compressed row group and some rows. Of any other, such as other engines' files, \
+                      it is all rows, compressed. A merge that needs more is done in parts. Files that don't fit stay as they \
+                      are, and maintenance names them. The TypeScript writer has a lower default of its own.",
     },
     Setting {
         name: "read-dedup",

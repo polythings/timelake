@@ -13,7 +13,7 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataR
 use crate::error::WriteResult;
 use crate::footer;
 use crate::rows::align_batch;
-use crate::sort::{OrderCheck, RunSorter, SortedRows, key_columns};
+use crate::sort::{Hold, OrderCheck, RunSorter, SortedRows, key_columns};
 use crate::store::Host;
 use crate::table::TableState;
 use crate::windows::{RowGroupReader, WindowSize, Windows};
@@ -53,6 +53,11 @@ impl Input {
         self.windows.memory()
     }
 
+    /// About how much all rows take in Arrow's format.
+    pub(super) fn all_rows(&self) -> usize {
+        self.windows.all_rows()
+    }
+
     /// About how much a row takes in Arrow's format.
     pub(super) fn row_bytes(&self) -> usize {
         self.windows.row_bytes()
@@ -66,16 +71,16 @@ impl Input {
         }
     }
 
-    /// Reads all rows and sorts them by the columns `order`. `None` if they take more than `room` bytes.
+    /// Reads all rows and sorts them by the columns `order`. `None` if they take more than `room` bytes, held like this.
     pub(super) async fn sort<H: Host>(
         &self,
         host: &H,
         table: &TableState,
         order: &[String],
-        room: usize,
+        (room, hold): (usize, Hold),
     ) -> WriteResult<Option<SortedRows>> {
         let mut rows = self.again(self.windows.clone());
-        let mut sorter = RunSorter::new(table.schema.clone(), order.to_vec(), RUN_BYTES, room);
+        let mut sorter = RunSorter::new(table.schema.clone(), order.to_vec(), hold, RUN_BYTES, room);
         while let Some(batch) = rows.next_in_file(host, &table.schema).await? {
             if let Some(run) = sorter.push(batch)
                 && !sorter.add(run.sort()?)

@@ -8,8 +8,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
@@ -249,7 +247,7 @@ impl Attempt {
             return Ok((None, true));
         }
         // On the heap: the futures of all callers would have its size.
-        let memory = opts.sort_memory(&base.contract);
+        let memory = opts.memory_limit(&base.contract);
         let (merged, unmatched) = Box::pin(merge_groups(host, base.clone(), plan.groups, memory, self)).await?;
         self.report.partitions_compacted = self.partitions.len();
         let matched = unmatched.is_empty();
@@ -282,13 +280,13 @@ impl Merged {
     }
 }
 
-/// Merges the files of each group and commits the result, if there is any. A merge may hold `sort_memory` bytes of sorted
-/// rows. Also returns the paths of files whose columns can't be matched with the table's: their groups stay as they are.
+/// Merges the files of each group and commits the result, if there is any. A merge may hold `memory` bytes of its
+/// files. Also returns the paths of files whose columns can't be matched with the table's: their groups stay as they are.
 async fn merge_groups<H: Host>(
     host: &H,
     mut table: TableState,
     groups: Vec<MergeGroup>,
-    sort_memory: usize,
+    memory: usize,
     attempt: &mut Attempt,
 ) -> WriteResult<(Option<TableState>, Vec<String>)> {
     let files = table.live_files(host).await?.to_vec();
@@ -297,7 +295,7 @@ async fn merge_groups<H: Host>(
     for group in groups {
         let files: Vec<Entry> = group.files.iter().map(|&i| files[i].clone()).collect();
         let before = merged.removed.len();
-        match rewrite(host, &table, (group.partition, &files), sort_memory, &mut merged, report).await {
+        match rewrite(host, &table, (group.partition, &files), memory, &mut merged, report).await {
             Ok(paths) => unmatched.extend(paths),
             Err(e) => {
                 // At most, but the limit of a run may count too much, not too little.
@@ -417,13 +415,13 @@ fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
 }
 
 /// Merges the files of a partition (oldest commit first) into sorted, deduplicated new files, in as many [`Pieces`] as
-/// `sort_memory` takes. Returns the paths of files whose columns can't be matched with the table's: with one of them,
+/// `memory` takes. Returns the paths of files whose columns can't be matched with the table's: with one of them,
 /// all stay as they are.
 async fn rewrite<H: Host>(
     host: &H,
     table: &TableState,
     (partition, files): (Option<i32>, &[Entry]),
-    sort_memory: usize,
+    memory: usize,
     merged: &mut Merged,
     report: &mut MaintainReport,
 ) -> WriteResult<Vec<String>> {
@@ -448,14 +446,15 @@ async fn rewrite<H: Host>(
         let known_sorted = c.in_key_order(e.file.sort_order_id, input.footer());
         let to_sort = !order.is_empty() && !known_sorted && !input.is_in_order(host, table, &order).await?;
         let (sequence_number, size) = (e.sequence_number, e.file.file_size);
-        pieces.push(PieceFile { sequence_number, size, memory: input.memory(), to_sort, known_sorted });
+        let (memory, rows) = (input.memory(), input.all_rows());
+        pieces.push(PieceFile { sequence_number, size, memory, rows, to_sort, known_sorted });
     }
-    let mut pieces = Pieces::new(c, pieces, sort_memory);
+    let mut pieces = Pieces::new(c, pieces, memory);
     loop {
         match pieces.next_step() {
-            PieceStep::Sort { file, room } => {
+            PieceStep::Sort { file, room, hold } => {
                 inputs[..pieces.done()].iter_mut().for_each(|input| input.sorted = None);
-                let rows = inputs[file].sort(host, table, &order, room).await?;
+                let rows = inputs[file].sort(host, table, &order, (room, hold)).await?;
                 pieces.sorted(rows.as_ref().map(|rows| rows.held));
                 inputs[file].sorted = rows;
             }

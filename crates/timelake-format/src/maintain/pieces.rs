@@ -1,21 +1,23 @@
-//! How both writers merge a group of files in pieces if sorting all of its unsorted files would take more memory than
-//! a merge may use (spec 19). Nobody knows how much a file takes before it's sorted, so this decides as they go.
+//! How both writers merge a group of files in pieces if all of it would take more memory than a merge may use (spec 19).
+//! The footer of a file says how much reading it takes. Nobody knows how much sorted rows take before they are sorted, so
+//! this decides as they go.
 
 use std::collections::VecDeque;
 use std::ops::Range;
 
 use super::plan::{MaintainOptions, is_small};
 use crate::Contract;
+use crate::sort::Hold;
 
-/// The most memory that a merge uses for sorted rows, in target file sizes, unless `compact-memory` says otherwise.
+/// The most memory that a merge uses for its files, in target file sizes, unless `compact-memory` says otherwise.
 /// Sorted, a file takes up to two and a half times its size, so one of the target size fits.
-const SORT_MEMORY_TARGETS: u64 = 3;
+const MEMORY_TARGETS: u64 = 3;
 
 impl MaintainOptions {
-    /// How many bytes of sorted rows a merge may hold.
-    pub fn sort_memory(&self, contract: &Contract) -> usize {
-        let default = || contract.target_file_size.saturating_mul(SORT_MEMORY_TARGETS);
-        let bytes = self.sort_memory.or(contract.compact_memory).unwrap_or_else(default);
+    /// How many bytes a merge may hold of its files.
+    pub fn memory_limit(&self, contract: &Contract) -> usize {
+        let default = || contract.target_file_size.saturating_mul(MEMORY_TARGETS);
+        let bytes = self.memory.or(contract.compact_memory).unwrap_or_else(default);
         usize::try_from(bytes).unwrap_or(usize::MAX)
     }
 }
@@ -29,6 +31,8 @@ pub struct PieceFile {
     pub size: u64,
     /// The bytes that a merge holds of it if it's read as it is.
     pub memory: usize,
+    /// About how many bytes all its rows take in Arrow's format.
+    pub rows: usize,
     /// Whether its rows have to be sorted before they are merged.
     pub to_sort: bool,
     /// Whether its footer says that the rows are in the order of the key. Then it isn't worth rewriting on its own.
@@ -44,6 +48,8 @@ pub enum PieceStep {
         file: usize,
         /// The bytes that are left for it.
         room: usize,
+        /// How to hold the rows.
+        hold: Hold,
     },
     /// Merge these files.
     Merge(Range<usize>),
@@ -57,8 +63,10 @@ pub enum PieceStep {
 pub struct Pieces<'a> {
     contract: &'a Contract,
     files: Vec<PieceFile>,
-    /// How many bytes of sorted rows a merge may hold.
+    /// How many bytes a merge may hold of its files.
     memory: usize,
+    /// How sorted rows are held: compressing them takes longer than sorting them, so only if it's needed.
+    hold: Hold,
     /// The first file that is neither merged nor stays.
     start: usize,
     /// How many bytes each of the files from `start` on holds that are ready to be merged: 0 if it's read as it is.
@@ -67,7 +75,7 @@ pub struct Pieces<'a> {
     room: usize,
     /// The file after those that are ready needs more room than this.
     needs_more_than: Option<usize>,
-    /// Files that aren't sorted, because one alone takes more than `memory`.
+    /// Files that aren't merged, because one alone takes more than `memory`, or no two next to each other fit.
     too_large: Vec<usize>,
     /// Where the last piece ended.
     last_end: Option<usize>,
@@ -77,12 +85,16 @@ pub struct Pieces<'a> {
 }
 
 impl<'a> Pieces<'a> {
-    /// For `files` in commit order, in a table with `contract`. A merge may hold `memory` bytes of sorted rows.
+    /// For `files` in commit order, in a table with `contract`. A merge may hold `memory` bytes of them.
     pub fn new(contract: &'a Contract, files: Vec<PieceFile>, memory: usize) -> Self {
+        let as_rows = |file: &PieceFile| if file.to_sort { file.rows } else { file.memory };
+        let as_rows = files.iter().map(as_rows).fold(0, usize::saturating_add);
+        let hold = if as_rows <= memory { Hold::Rows } else { Hold::Compressed };
         Self {
             contract,
             files,
             memory,
+            hold,
             start: 0,
             ready: VecDeque::new(),
             room: 0,
@@ -106,7 +118,7 @@ impl<'a> Pieces<'a> {
                 }
                 Some(file) if self.is_worth_a_try(file, room) => {
                     self.room = room;
-                    return PieceStep::Sort { file: next, room };
+                    return PieceStep::Sort { file: next, room, hold: self.hold };
                 }
                 Some(_) if self.ready.is_empty() => {
                     self.too_large.push(next);
@@ -134,11 +146,25 @@ impl<'a> Pieces<'a> {
     /// The file of the last [`PieceStep::Sort`] is sorted and holds that many bytes, or it would take more than it had
     /// room for (`None`).
     pub fn sorted(&mut self, held: Option<usize>) {
-        self.needs_more_than = held.is_none().then_some(self.room);
         self.ready.extend(held);
+        self.needs_more_than = match (held, self.hold) {
+            (None, Hold::Compressed) => Some(self.room),
+            // Its rows take more than its footer said. Compressed, they may fit.
+            (None, Hold::Rows) => {
+                self.hold = Hold::Compressed;
+                None
+            }
+            (Some(_), _) => None,
+        };
     }
 
-    /// The files that stay as they are because sorting one of them alone would take too much memory.
+    /// Whether there is room for all files, as far as their footers tell. Then their rows can be sorted at once, before
+    /// they are asked for.
+    pub fn have_room(&self) -> bool {
+        self.hold == Hold::Rows
+    }
+
+    /// The files that stay as they are because merging them would take too much memory.
     pub fn too_large(&self) -> &[usize] {
         &self.too_large
     }
@@ -195,12 +221,12 @@ mod tests {
 
     /// A file to sort.
     fn unsorted(sequence_number: i64, size: u64) -> PieceFile {
-        PieceFile { sequence_number, size, memory: 0, to_sort: true, known_sorted: false }
+        PieceFile { sequence_number, size, memory: 0, rows: usize::MAX, to_sort: true, known_sorted: false }
     }
 
     /// A file in the order of the key that takes next to nothing to read.
     fn sorted(sequence_number: i64, size: u64) -> PieceFile {
-        PieceFile { sequence_number, size, memory: 0, to_sort: false, known_sorted: true }
+        PieceFile { sequence_number, size, memory: 0, rows: usize::MAX, to_sort: false, known_sorted: true }
     }
 
     /// One that takes `memory`.
@@ -225,7 +251,8 @@ mod tests {
         let (mut merged, mut sorts) = (vec![], 0);
         loop {
             match pieces.next_step() {
-                PieceStep::Sort { file, room } => {
+                PieceStep::Sort { file, room, hold } => {
+                    assert_eq!(hold, Hold::Compressed);
                     let held = usize::try_from(files[file].size).unwrap() * times;
                     sorts += 1;
                     pieces.sorted((held <= room).then_some(held));
@@ -307,6 +334,27 @@ mod tests {
         assert_eq!(pieces(&c, &files, 40, 2), done(vec![(0, 3), (3, 5)], 1, vec![], true));
     }
 
+    /// If all files fit as they are, none is compressed. Their footers can be wrong about that.
+    #[test]
+    fn rows_are_compressed_if_there_is_no_room_for_them() {
+        let c = contract();
+        let files = [PieceFile { rows: 50, ..unsorted(1, 10) }, read(2, 20), PieceFile { rows: 30, ..unsorted(3, 10) }];
+        let sort = |file, room, hold| PieceStep::Sort { file, room, hold };
+        let mut fit = Pieces::new(&c, files.to_vec(), 100);
+        assert!(fit.have_room());
+        assert_eq!(fit.next_step(), sort(0, 100, Hold::Rows));
+        fit.sorted(Some(60));
+        // There are 20 left of the 100, and that isn't enough.
+        assert_eq!(fit.next_step(), sort(2, 20, Hold::Rows));
+        fit.sorted(None);
+        assert_eq!(fit.next_step(), sort(2, 20, Hold::Compressed));
+        fit.sorted(Some(15));
+        assert_eq!((fit.next_step(), fit.next_step()), (PieceStep::Merge(0..3), PieceStep::Done));
+        let mut too_many = Pieces::new(&c, files.to_vec(), 99);
+        assert!(!too_many.have_room());
+        assert_eq!(too_many.next_step(), sort(0, 99, Hold::Compressed));
+    }
+
     /// If no two files fit, nothing is written, and no later run is asked for: it would find the same.
     #[test]
     fn files_of_which_no_two_fit_stay() {
@@ -333,9 +381,9 @@ mod tests {
     fn the_memory_goes_by_the_call_then_the_table_then_the_target_size() {
         let mut contract = contract();
         contract.target_file_size = 100;
-        let call = |sort_memory| MaintainOptions { sort_memory, ..MaintainOptions::default() };
-        assert_eq!(call(None).sort_memory(&contract), 300);
+        let call = |memory| MaintainOptions { memory, ..MaintainOptions::default() };
+        assert_eq!(call(None).memory_limit(&contract), 300);
         contract.compact_memory = Some(7);
-        assert_eq!((call(None).sort_memory(&contract), call(Some(0)).sort_memory(&contract)), (7, 0));
+        assert_eq!((call(None).memory_limit(&contract), call(Some(0)).memory_limit(&contract)), (7, 0));
     }
 }

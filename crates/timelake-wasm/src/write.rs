@@ -285,9 +285,9 @@ fn options_from_js<T: DeserializeOwned + Default>(options: JsValue) -> Result<T,
     serde_wasm_bindgen::from_value(options).map_err(|e| JsValue::from_str(&format!("bad options: {e}")))
 }
 
-/// How many bytes of sorted rows a compaction of `table` may hold. The table's setting is for the engine, which mostly
+/// How many bytes a merge may hold of the files of `table`. The table's setting is for the engine, which mostly
 /// has more memory, but a lower one counts here too.
-fn sort_memory(table: &TableState, option: Option<f64>) -> Option<u64> {
+fn memory_limit(table: &TableState, option: Option<f64>) -> Option<u64> {
     let default = || table.contract.compact_memory.unwrap_or(u64::MAX).min(DEFAULT_COMPACT_MEMORY);
     Some(option.map_or_else(default, byte_count))
 }
@@ -370,8 +370,8 @@ impl Writer {
             // Maintenance works on the newest version.
             let table = TableState::load(&host, &location).await.map_err(|e| to_js_err(&e))?;
             let max_bytes = o.max_bytes.map(byte_count);
-            let sort_memory = sort_memory(&table, o.compact_memory);
-            let opts = MaintainOptions { max_bytes, sort_memory, ..steps.into() };
+            let memory = memory_limit(&table, o.compact_memory);
+            let opts = MaintainOptions { max_bytes, memory, ..steps.into() };
             let (table, report) = maintain(&host, table, &opts).await.map_err(|e| {
                 *state.borrow_mut() = None;
                 to_js_err(&e)
@@ -412,7 +412,7 @@ impl Writer {
                 properties: options.properties,
                 maintain: options.maintain,
                 max_compact_bytes: Some(options.max_compact_bytes.map_or(DEFAULT_MAX_COMPACT_BYTES, byte_count)),
-                compact_memory: sort_memory(&table, options.compact_memory),
+                compact_memory: memory_limit(&table, options.compact_memory),
             };
             let result = append(&host, table, batches, &opts).await;
             let (table, report) = match result {
