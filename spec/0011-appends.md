@@ -27,8 +27,8 @@ rows and commit every few seconds or megabytes; batch IDs make retries safe.
   writer. They are buffered and committed to Iceberg every *T* seconds or *S* MB (`timelake-ingest` defaults:
   10 s / 128 MiB).
 - **Batch / backfill:** Bulk loads of historical data go through the backfill path ([spec 15](0015-backfill.md)).
-- **Idempotency:** Each batch carries an ID that is recorded in the snapshot summary, so retried commits are no-ops
-  ([spec 2](0002-commits.md)).
+- **Idempotency:** An append carries the IDs of the batches that its rows are, which are committed with them, so
+  repeated batches are no-ops ([spec 2](0002-commits.md)).
 - **Seconds-fresh reads** before a commit need the hot tier ([spec 14](0014-hot-tier.md)).
 
 ### The write path
