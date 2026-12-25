@@ -48,7 +48,7 @@
     "versions": ["0.1.0", "0.5.0", "unreleased"],
     "summary": "Users define their own schema; a table becomes a Timelake table by declaring a time column and, optionally, a series key, dedup and a chunk interval, stored as `timelake.*` table properties. The contract drives the layout, dedup, retention and rollups. Creating tables with a contract is built; adopting existing Iceberg tables is planned.",
     "related": [5, 9, 10, 12],
-    "issues": [130, 291, 295, 318, 528],
+    "issues": [130, 291, 295, 318],
     "milestones": ["v0", "data-lifecycle", "technical-preview"]
   },
   {
