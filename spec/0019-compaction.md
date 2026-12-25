@@ -165,6 +165,18 @@ a third of the memory. The codec of the runs decides both how much CPU that take
 ZSTD it is, since more files fit into a merge, and a file that fits doesn't stay behind. ZSTD with runs of 64 MiB took 1.4
 times the CPU and 1.8 GB, and with 192 MiB 1.3 times and 1.4 GB.
 
+A lower limit lowers the peak by less than the difference, since the limit is only the files' share. Most of what is left
+is memory that the process has freed: glibc keeps it for each thread. Measured with 2 cores of an m8gd.8xlarge, 24 files
+of 160,000 × 102, not in order and in order, CPU time and peak:
+
+| | Not in order | Not in order, `MALLOC_ARENA_MAX=1` | In order | In order, `MALLOC_ARENA_MAX=1` |
+|---|---|---|---|---|
+| Before | 12.7 s, 5.0 GB | 12.1 s, 2.6 GB | 9.4 s, 1.3 GB | 10.2 s, 1.1 GB |
+| Now, 768 MiB (default) | 15.6 s, 1.6 GB | 16.7 s, 0.9 GB | 10.0 s, 1.1 GB | 10.9 s, 1.0 GB |
+| Now, 128 MiB | 17.5 s, 1.4 GB | 17.8 s, 0.6 GB | 9.6 s, 1.0 GB | 10.1 s, 0.7 GB |
+
+Row groups of 131,072 instead of 1,048,576 rows made no difference.
+
 With `0`, nothing is merged. The TypeScript writer has a limit of its own, 24 MiB, since a Worker has 128 MB for
 everything.
 

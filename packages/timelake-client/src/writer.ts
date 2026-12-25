@@ -345,7 +345,9 @@ export class TableWriter {
   /**
    * Runs maintenance on the newest version: retention, compaction of small files (up to
    * `maxBytes` read), and snapshot expiry, as the table's settings say. Appends already run it
-   * inline; call this from a scheduled Worker to catch up.
+   * inline; call this from a scheduled Worker to catch up. What a merge holds of its files stays
+   * within `compactMemory`. The file it writes comes on top: parts of 8 MiB with a store that has
+   * `upload`, or else the whole file.
    */
   async maintain(options: MaintainOptions = {}): Promise<MaintainReport> {
     return (await this.#writer.maintain(options)) as MaintainReport
