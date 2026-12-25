@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 
 use arrow::array::{Float64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use arrow::util::display::array_value_to_string;
-use common::{files_under, rows};
+use common::{files_under, rows, session};
 use serde_json::{Map, Value};
-use timelake::{AppendOptions, Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
+use timelake::{AppendOptions, Lake, MaintainOptions, Table, UpgradeOptions, property};
 use timelake_format::keys::KeyIds;
 use timelake_format::{FORMAT_VERSION, FormatVersion};
 
@@ -73,7 +73,7 @@ fn json(batches: &[RecordBatch]) -> Value {
 
 /// Checks the fixture's queries, latest rows, and row counts.
 async fn check(f: &Fixture, when: &str) {
-    let session = Session::new(f.lake.clone());
+    let session = session(f.lake.clone());
     for q in f.expect["queries"].as_array().unwrap() {
         let sql = q["sql"].as_str().unwrap();
         assert_eq!(json(&rows(&session, sql).await), q["rows"], "{} {when}: {sql}", f.version);
@@ -179,7 +179,7 @@ async fn remembers_the_batches_of_every_release() {
 #[tokio::test(flavor = "multi_thread")]
 async fn refuses_a_table_of_a_newer_format() {
     let (_dir, lake) = open("future", "http://127.0.0.1/lake");
-    let session = Session::new(lake.clone());
+    let session = session(lake.clone());
     let sql = "SELECT count(*) FROM iot.compacted";
     let read = async { session.sql(sql).await?.collect().await.map_err(timelake::Error::from) };
     let error = read.await.unwrap_err().to_string();

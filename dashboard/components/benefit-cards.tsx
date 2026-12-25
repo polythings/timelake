@@ -2,7 +2,7 @@ import { Activity, ArrowRight, Cloud, Gauge, Layers, PiggyBank, ServerOff, type 
 import Link from "next/link"
 
 import { type ArtKind, UseCaseArt } from "@/components/use-case-art"
-import { loadRuns, newestRun, queriesRankingId, rankings } from "@/lib/benchmarks"
+import { fasterOnFreshData, loadRuns, newestRun, queriesRankingId, rankings } from "@/lib/benchmarks"
 
 type Card = {
   icon: LucideIcon
@@ -15,19 +15,15 @@ type Card = {
 /** Timelake's query times in the newest weekly S3 run, against the other systems in it. */
 async function speed(): Promise<string> {
   const run = newestRun(await loadRuns(), "tsbs-iot", "aws-s3")
-  const ranked = run ? rankings(run) : []
-  const rows = (checkpoint: string) => ranked.find((r) => r.id === queriesRankingId(checkpoint))?.rows ?? []
-  const maintained = rows("maintained").find((r) => r.timelake)
-  const ingested = rows("ingested")
-  const own = ingested.find((r) => r.timelake)
-  // Each other system's best reader, as the benchmark cards show them.
-  const others = ingested
-    .filter((r, i, all) => r.system !== "timelake" && all.findIndex((x) => x.system === r.system) === i)
-    .map((r) => r.value)
-  if (!maintained || !own || others.length === 0) return "Measured every week against other lakes on S3."
-  const x = (v: number) => Math.round(v / own.value)
-  const range = `${x(Math.min(...others))}⁠–⁠${x(Math.max(...others))}×`
-  return `Queries on S3 return in ${Math.round(maintained.value * 1000)} ms, and are ${range} faster than other lakes on fresh data.`
+  const maintained = run
+    ? rankings(run)
+        .find((r) => r.id === queriesRankingId("maintained"))
+        ?.rows.find((r) => r.timelake)
+    : undefined
+  if (!run || !maintained) return "Measured every week against other lakes on S3."
+  const time = `Queries on S3 return in ${Math.round(maintained.value * 1000)} ms`
+  const faster = fasterOnFreshData(run)
+  return faster ? `${time}, and are ${faster[0]}⁠–⁠${faster[1]}× faster than other lakes on fresh data.` : `${time}.`
 }
 
 /** Columns in a card's picture: as many 4 px squares as fit a third of the page. */

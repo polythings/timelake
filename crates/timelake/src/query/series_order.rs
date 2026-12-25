@@ -508,12 +508,10 @@ mod tests {
         assert_eq!(answers[0], answers[1]);
     }
 
-    /// A session of `lake` with this many partitions, whatever the machine has. Each reads the files that the plan gives it.
-    /// By default, partitions take files from each other, and in a test, whose reads don't wait, the first one has them all.
+    /// A session of `lake` with this many partitions.
     async fn with_partitions(lake: &Lake, partitions: usize) -> Session {
         let s = Session::new(lake.clone());
         s.sql(&format!("SET datafusion.execution.target_partitions = {partitions}")).await.unwrap();
-        s.sql("SET datafusion.execution.enable_file_stream_work_stealing = false").await.unwrap();
         s
     }
 
@@ -639,7 +637,6 @@ mod tests {
                 let mut answers = vec![];
                 for partitions in PARTITIONS {
                     let s = with_partitions(&lake, partitions).await;
-                    s.sql("SET datafusion.optimizer.repartition_file_min_size = 1").await.unwrap();
                     for time in times {
                         let sql =
                             format!("SELECT {groups}, integral({time}, value) AS area FROM iot.r GROUP BY {groups}");

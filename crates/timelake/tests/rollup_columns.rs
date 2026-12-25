@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
-use common::{Change, DAY, T0, change_fields, files_under, opts, rows, scalar_i64, temp_lake};
+use common::{Change, DAY, T0, change_fields, files_under, opts, rows, scalar_i64, session, temp_lake};
 use serde_json::{Value, json};
 use timelake::{AppendOptions, Lake, MaintainOptions, RollupRefresh, Session, Table};
 
@@ -49,7 +49,7 @@ async fn lake_with_rollup() -> tempfile::TempDir {
     let first = readings(T0, 300);
     let t = lake.create_table("iot.r", &first.schema(), opts()).await.unwrap();
     t.append(&[first], AppendOptions::default()).await.unwrap();
-    rows(&Session::new(lake), CREATE).await;
+    rows(&session(lake), CREATE).await;
     timelake::flush().await;
     dir
 }
@@ -91,7 +91,7 @@ async fn routed(dir: &Path, aggregate: &str) -> bool {
     let sql = format!(
         "SELECT device, time_bucket(INTERVAL '1 hour', time) AS h, {aggregate} FROM iot.r GROUP BY 1, 2 ORDER BY 1, 2"
     );
-    let (with, without) = (Session::new(open(dir)), Session::new(open(dir)));
+    let (with, without) = (session(open(dir)), session(open(dir)));
     without.sql("SET timelake.rollup_routing = false").await.unwrap();
     let text =
         async |s: &Session| arrow::util::pretty::pretty_format_batches(&rows(s, &sql).await).unwrap().to_string();
@@ -101,7 +101,7 @@ async fn routed(dir: &Path, aggregate: &str) -> bool {
 }
 
 async fn refresh(dir: &Path) -> Result<(), String> {
-    let s = Session::new(open(dir));
+    let s = session(open(dir));
     let refreshed = s.sql("REFRESH MATERIALIZED ROLLUP iot.r_1h").await.map_err(|e| e.to_string())?;
     let done = refreshed.collect().await.map(|_| ()).map_err(|e| e.to_string());
     timelake::flush().await;
@@ -252,7 +252,7 @@ async fn other_changes_of_columns_leave_a_rollup_alone() {
 
     let dir = lake_with_rollup().await;
     change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
-    let s = Session::new(open(dir.path()));
+    let s = session(open(dir.path()));
     rows(&s, "DROP MATERIALIZED ROLLUP iot.r_1h").await;
     rows(&s, CREATE).await;
     timelake::flush().await;
@@ -340,7 +340,7 @@ async fn names_that_were_changed_back_count_if_an_older_release_wrote() {
                 assert!(error.contains(&why) && error.contains("create it again"), "{case}: {error}");
             }
 
-            let s = Session::new(open(path));
+            let s = session(open(path));
             rows(&s, "DROP MATERIALIZED ROLLUP iot.r_1h").await;
             rows(&s, CREATE).await;
             timelake::flush().await;
@@ -419,17 +419,17 @@ async fn retention_waits_for_the_rollup_that_is_created_again() {
     let error = raw.maintain(MaintainOptions::default()).await.unwrap_err().to_string();
     assert!(error.contains("had another name before") && error.contains("retention"), "{error}");
     let count = "SELECT count(*) FROM iot.r";
-    assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 360);
+    assert_eq!(scalar_i64(&session(open(path)), count).await, 360);
 
-    let s = Session::new(open(path));
+    let s = session(open(path));
     rows(&s, "DROP MATERIALIZED ROLLUP iot.r_1h").await;
     rows(&s, CREATE).await;
     timelake::flush().await;
     let raw = open(path).table("iot.r").await.unwrap();
     assert_eq!(raw.maintain(MaintainOptions::default()).await.unwrap().1.partitions_dropped, 1);
     timelake::flush().await;
-    assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 60);
-    assert_eq!(scalar_i64(&Session::new(open(path)), "SELECT CAST(sum(n) AS BIGINT) FROM iot.r_1h").await, 360);
+    assert_eq!(scalar_i64(&session(open(path)), count).await, 60);
+    assert_eq!(scalar_i64(&session(open(path)), "SELECT CAST(sum(n) AS BIGINT) FROM iot.r_1h").await, 360);
 }
 
 /// The raw table goes back to before rows that the rollup has, and two of its columns have swapped names. The rollup
@@ -445,7 +445,7 @@ async fn a_rollback_and_other_names_come_together() {
         append(path, readings(T0 + DAY, 60)).await;
         refresh(path).await.unwrap();
         let count = "SELECT CAST(sum(n) AS BIGINT) FROM iot.r_1h";
-        assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 360);
+        assert_eq!(scalar_i64(&session(open(path)), count).await, 360);
         open(path).table("iot.r").await.unwrap().rollback(before).await.unwrap();
         timelake::flush().await;
         change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
@@ -460,13 +460,13 @@ async fn a_rollback_and_other_names_come_together() {
         assert!(!routed(path, "max(value)").await);
         let error = refresh(path).await.unwrap_err();
         assert!(error.contains("column value of iot.r was renamed to extra"), "{error}");
-        assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 360);
+        assert_eq!(scalar_i64(&session(open(path)), count).await, 360);
 
         change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
         assert!(problem(path).await.unwrap().ends_with("Its next refresh computes it again"));
         assert!(!routed(path, "max(value)").await);
         refresh(path).await.unwrap();
         assert!(routed(path, "max(value)").await);
-        assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 420);
+        assert_eq!(scalar_i64(&session(open(path)), count).await, 420);
     }
 }
