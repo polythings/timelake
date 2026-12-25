@@ -7,7 +7,7 @@
 
 pub mod common;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -74,8 +74,9 @@ struct Faults {
     /// it fails too (the run is cut short).
     takes_effect: AtomicBool,
     stays_down: AtomicBool,
-    /// Every object read whole.
+    /// Every object read whole, and every part that was read of one.
     read: Mutex<Vec<String>>,
+    read_part_of: Mutex<Vec<String>>,
     /// What others do before each of the next metadata PUTs takes effect.
     before_publish: Mutex<VecDeque<BoxFuture<'static, ()>>>,
     /// Refuses every delete, and counts them.
@@ -225,6 +226,7 @@ impl Store for &EngineHost {
     }
 
     async fn get_range(&self, uri: &str, start: u64, len: u64) -> StoreResult<Vec<u8>> {
+        self.faults.read_part_of.lock().unwrap().push(uri.to_string());
         let bytes = self.storage.read(uri).await.map_err(|e| err(&e))?;
         let start = usize::try_from(start).unwrap().min(bytes.len());
         let end = start.saturating_add(usize::try_from(len).unwrap()).min(bytes.len());
@@ -3684,6 +3686,47 @@ async fn compaction_sorts_as_much_as_it_may_hold() {
             (vec![(5, 1, false)], vec![sorted, sorted, sorted]),
         ];
         assert_eq!(outcomes, expected, "engine: {engine}");
+    }
+}
+
+/// An append counts even if the merge after it would take more memory than `compact-memory` allows: the merge is left out,
+/// and the report names its files. The next append reads their footers and none of their rows. Where there is more memory,
+/// they are merged.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_is_answered_if_its_merge_takes_too_much_memory() {
+    const APPENDS: i64 = 12;
+    for engine in [true, false] {
+        let (dir, lake) = temp_lake();
+        let mut o = opts();
+        o.properties.insert(property::COMPACT_MEMORY.into(), "1000".into());
+        let mut table = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        let host = EngineHost::new(&lake);
+        let mut state = TableState::load(&&host, table.location()).await.unwrap();
+        for n in 1..=APPENDS {
+            let new = [batch(T0 + n * 60_000_000, 50, 1_000_000, 10, |_, _| 1.0)];
+            let maintenance = if engine {
+                let (newer, report) = table.append(&new, AppendOptions::default()).await.unwrap();
+                table = newer;
+                report.maintenance.map(Result::unwrap)
+            } else {
+                let (newer, report) = append(&&host, state, &new, &SharedAppend::default()).await.unwrap();
+                state = newer;
+                report.maintenance.map(Result::unwrap)
+            };
+            let left = maintenance.map_or_else(Vec::new, |report| report.files_too_large);
+            // Eight files are enough for a merge.
+            let what = format!("engine: {engine}, append {n}");
+            assert_eq!(left.len(), if n < 8 { 0 } else { usize::try_from(n).unwrap() }, "{what}");
+            let read = std::mem::take(&mut *host.faults.read_part_of.lock().unwrap());
+            let files: HashSet<_> = read.iter().filter(|uri| uri.contains("/data/")).collect();
+            assert!(read.len() == files.len() && files.len() <= left.len(), "{what}: {read:?}");
+        }
+        timelake::flush().await;
+        let enough = MaintainOptions { memory: Some(1 << 30), ..MaintainOptions::default() };
+        let (_, report) = compacted(&dir, engine, &enough).await;
+        assert_eq!((report.files_rewritten, report.files_written, report.files_too_large), (12, 1, vec![]));
+        let count = rows(&Session::new(reopen(&dir)), "SELECT value FROM iot.r").await;
+        assert_eq!(common::f64_values(&count).len(), 500 * usize::try_from(APPENDS).unwrap());
     }
 }
 

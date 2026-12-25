@@ -237,7 +237,8 @@ fn seconds<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
 }
 
 impl MaintainReport {
-    /// Whether there is nothing to report: nothing changed, and no rollup left rows out for good.
+    /// Whether there is nothing to report: nothing changed, no rollup left rows out for good, and no merge took too much
+    /// memory.
     pub fn is_noop(&self) -> bool {
         self.files_rewritten == 0
             && self.files_dropped == 0
@@ -246,6 +247,7 @@ impl MaintainReport {
             && self.objects_kept == 0
             && self.objects_outside == 0
             && self.partitions_taken_for_dropped.is_empty()
+            && self.files_too_large.is_empty()
             && self.rollups_refreshed == 0
             && self.rollup_rows_skipped == 0
     }

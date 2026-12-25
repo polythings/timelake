@@ -98,7 +98,7 @@ impl Windows {
     /// The part of the file to fetch for a row group: from the first to the last of the columns to read. `None` if there
     /// is nothing to read.
     pub fn range(&self, group: usize) -> Option<Range<u64>> {
-        let ranges = self.chunks(group).map(|chunk| chunk.byte_range()).map(|(start, len)| start..start + len);
+        let ranges = self.chunks(group).map(ColumnChunkMetaData::byte_range).map(|(start, len)| start..start + len);
         ranges.reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
     }
 
@@ -254,6 +254,7 @@ mod tests {
     use arrow_array::{Array, BooleanArray, Float64Array, Int32Array, ListArray, StringArray, StructArray};
     use arrow_schema::Field;
     use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_reader::ArrowReaderOptions;
     use parquet::file::properties::WriterProperties;
 
     use super::*;
@@ -298,7 +299,7 @@ mod tests {
 
     /// The `columns` of `file` in windows of `rows`.
     fn windows(file: &Bytes, columns: &[&str], rows: usize) -> Windows {
-        let metadata = ArrowReaderMetadata::load(file, Default::default()).unwrap();
+        let metadata = ArrowReaderMetadata::load(file, ArrowReaderOptions::default()).unwrap();
         let roots: Vec<_> = columns.iter().map(|name| metadata.schema().index_of(name).unwrap()).collect();
         let mask = ProjectionMask::roots(metadata.parquet_schema(), roots);
         Windows::new(metadata, &mask, WindowSize { rows, bytes: usize::MAX })

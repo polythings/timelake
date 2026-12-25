@@ -352,7 +352,7 @@ impl FileWriter {
     /// About the size that the waiting rows will have in the file: they compress as those before them did.
     fn waiting_size(&self) -> u64 {
         let (waiting, ended) = (self.waiting_bytes as u64, self.ended_bytes as u64);
-        if ended == 0 { waiting } else { waiting.saturating_mul(self.writer.bytes_written() as u64) / ended }
+        waiting.saturating_mul(self.writer.bytes_written() as u64).checked_div(ended).unwrap_or(waiting)
     }
 
     /// Ends the open row group. After that, [`Self::size`] is exact, and a better estimate for what comes next.
@@ -526,6 +526,7 @@ mod tests {
     use arrow_array::{Int32Array, StringArray, StructArray, TimestampMicrosecondArray};
     use arrow_schema::{Field, Schema, TimeUnit};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::file::metadata::RowGroupMetaData;
     use parquet::file::properties::WriterPropertiesBuilder;
 
     use super::*;
@@ -625,7 +626,7 @@ mod tests {
         assert!(waiting > 0 && writer.rows_in_group == 0);
         assert!(writer.size().abs_diff(estimate) < estimate / 4, "{estimate} was close to {}", writer.size());
         let (_, stats) = writer.finish().unwrap();
-        let rows: Vec<_> = stats.metadata.row_groups().iter().map(|group| group.num_rows()).collect();
+        let rows: Vec<_> = stats.metadata.row_groups().iter().map(RowGroupMetaData::num_rows).collect();
         assert!(rows.len() > 1 && rows.iter().all(|rows| (1..=24_576).contains(rows)), "{rows:?}");
         assert_eq!(rows.iter().sum::<i64>(), 50_000);
     }

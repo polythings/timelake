@@ -77,6 +77,8 @@ pub struct Pieces<'a> {
     needs_more_than: Option<usize>,
     /// Files that aren't merged, because one alone takes more than `memory`, or no two next to each other fit.
     too_large: Vec<usize>,
+    /// Small files of the last piece, if it wasn't merged. They are too large if another piece goes on after it.
+    left_alone: Vec<usize>,
     /// Where the last piece ended.
     last_end: Option<usize>,
     /// Whether a piece was merged, and whether one goes on where another ended.
@@ -100,6 +102,7 @@ impl<'a> Pieces<'a> {
             room: 0,
             needs_more_than: None,
             too_large: vec![],
+            left_alone: vec![],
             last_end: None,
             merged: false,
             cut: false,
@@ -132,14 +135,20 @@ impl<'a> Pieces<'a> {
             self.start = piece.end;
             self.ready.drain(..piece.len());
             // After a file that is too large, the next piece doesn't go on where the last one ended.
-            self.cut |= self.last_end == Some(piece.start);
+            let goes_on = self.last_end == Some(piece.start);
+            self.cut |= goes_on;
             self.last_end = Some(piece.end);
+            let left_alone = std::mem::take(&mut self.left_alone);
+            if goes_on {
+                self.too_large.extend(left_alone);
+            }
             if self.is_worth_it(&piece) {
                 self.merged = true;
                 return PieceStep::Merge(piece);
             }
-            // Beside more files it would have been.
-            self.too_large.extend(piece.filter(|&i| is_small(self.contract, self.files[i].size)));
+            // With the files of the piece before, these would have been merged.
+            let small = piece.filter(|&i| is_small(self.contract, self.files[i].size));
+            if goes_on { self.too_large.extend(small) } else { self.left_alone = small.collect() }
         }
     }
 

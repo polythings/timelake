@@ -112,29 +112,43 @@ duplicates on its own ([spec 12](0012-late-data-and-dedup.md)). Compaction becom
   write order. Inputs are taken in commit order. Among rows with the same `(series…, time)`, the one with the
   later insertion time wins, then the later commit, as before.
 - Duplicates are dropped as they meet: the last row of each `(series…, time)` is kept when dedup is on.
-- Memory is one batch per input, the row group being written, and one upload part, whatever the partition's size.
-  Outputs larger than an upload part go up as multipart uploads.
+- Outputs larger than an upload part go up as multipart uploads.
 - An input that isn't known to be in the key's order (from another engine, or from an older version after a name moved)
   is read twice (`timelake_format::sort`, unreleased). First only its key columns: if they are in order, the file is
   streamed like any other. Most files of a table whose key was renamed are. If not, its rows are sorted in runs of
-  64 MiB in Arrow's format (16 MiB in WebAssembly), each kept as compressed Parquet in memory, and merged from there.
-  Before, such a file was sorted at once, which takes three times its size in Arrow's format.
-- What a merge holds of sorted rows is limited by `compact-memory` (unreleased): by default three times
-  `target-file-size-bytes`, because the runs of a file take one to two and a half times its size, so one file of the
-  target size fits. The bytes that count are those that are held: the compressed runs, and what the merge has of each of
-  them in Arrow's format. The run being filled and the one being sorted come on top. The engine has one merge at a time
-  that sorts. `0` leaves files that aren't in order alone. The TypeScript writer holds at most 16 MiB unless it's told
-  otherwise. With 24 files of 3 MiB that don't compress, WebAssembly's memory grew to 83 MiB then, to 132 MiB with a
-  limit of 24 MiB, and to 145 MiB with 32 MiB; a Worker has 128 MB. What a merge holds of files that are in order isn't
-  limited (#448).
-- **A merge in pieces** (`timelake_format::maintain::Pieces`, both writers): nobody knows how much a file takes before it
-  is sorted, so neither the plan nor the merge can tell in advance how many fit. The files of a group are sorted one after
-  the other in commit order. When the next one doesn't fit any more, the ones so far are merged, up to the last commit that
-  is complete, and the rest goes on in the next piece. The pieces are merged one after the other and committed together.
-  If there is more than one, `more_to_compact` is set: the next run merges them as streams. A file that doesn't fit
-  on its own stays, nothing is merged across it, and it's in the report (`files_too_large`). Each full run tries it again,
-  since its footer says that it isn't sorted.
-- The merge is a state machine with no I/O (it says which input needs its next batch, and takes batches as they come),
+  64 MiB in Arrow's format (16 MiB in WebAssembly), and the runs are merged. Before, such a file was sorted at once.
+
+**Memory (unreleased, #448).** What a merge holds of its files is counted, and limited by `compact-memory`: by default
+three times `target-file-size-bytes`. The merges of a run share the limit. What counts:
+- **Of a file in order: a compressed row group, and the rows of two windows** (`timelake_format::windows`). A window is
+  20,000 rows in the engine and 8,192 in WebAssembly, or a half, a quarter, or an eighth of that where rows are wide. The
+  footer tells the size of both. Before, each file had a Parquet reader of all its columns, and each of these holds a
+  decompressor, a page, and a dictionary, whatever the size of the file: with 24 files of 100 columns, that is 2,400 of
+  each, and far more than the rows. Now one column of one file is decoded at a time, a window of rows, and nothing stays
+  open. The shared writer also fetched each page with a request of its own, thousands for a merge of wide files; now it
+  fetches a row group with one.
+- **Of a file that has to be sorted: all its rows.** If the rows of all these files fit in Arrow's format, going by their
+  footers, they stay like that, and the engine sorts the files side by side. If not, the runs are held as compressed
+  Parquet, which takes one to two and a half times the size of the file, and files are sorted one after the other. That
+  is why the limit is three times the target size: one file of that size fits.
+
+What comes on top is the same for any number of files: the runs being sorted, and the row group being written. Its rows
+wait in Arrow's format, up to @GROUP@ MiB in WebAssembly, and are then encoded one column after the other, since each open
+encoder holds a compressor and a dictionary, too.
+
+`0` leaves files that aren't in order alone. The TypeScript writer has a limit of its own, @MIB@ MiB, since a Worker has
+128 MB for everything.
+
+**A merge in pieces** (`timelake_format::maintain::Pieces`, both writers). Nobody knows how much a compressed run takes
+before it is there, so the plan can't tell how many files fit. Files are taken in commit order. When the next one doesn't
+fit any more, the ones so far are merged, up to the last commit that is complete, and the rest goes on in the next piece.
+The pieces are merged one after the other and committed together. If there is more than one, `more_to_compact` is set: the
+next run merges them. A file stays if it doesn't fit on its own, or if no two files next to each other fit. Nothing is
+merged across it, and the report names it (`files_too_large`), so that somebody can merge it where there is more memory.
+An append is answered either way. The next append looks at the footers of these files again, and reads no rows of them if
+they are in order.
+
+The merge is a state machine with no I/O (it says which input needs its next batch, and takes batches as they come),
   so the engine (async, object store) and the WASM writer (JS store) run the same code.
 
 **Optimizations to try, kept if measured faster:**
@@ -186,6 +200,7 @@ them ignore them):
 - 2026-12-23: a file's columns are found by field id; a file that can't be matched stays (#291).
 - 2026-12-24: partitions past the retention are left as they are; a commit's files are merged with older ones all together
   or not at all (#362).
-- 2026-12-24: files that aren't in order are sorted in runs, within `compact-memory`.
+- 2026-12-24: what a merge holds of its files is limited by `compact-memory`. Files are read a row group at a time and
+  decoded column by column; those that aren't in order are sorted in runs (#448).
 - 2026-12-24: a file is sorted if the order it names is the key's, and, once a name of a key column has moved, if its
   footer has the key's field ids (#305).

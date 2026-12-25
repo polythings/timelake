@@ -412,7 +412,7 @@ fn maintained(r: &MaintainReport) -> String {
         0 => String::new(),
         n => format!("; left {n} files whose columns can't be matched with the table's"),
     };
-    let unsorted = match r.files_too_large.len() {
+    let too_large = match r.files_too_large.len() {
         0 => String::new(),
         n => format!("; left {n} files that take too much memory to merge (compact-memory)"),
     };
@@ -421,7 +421,7 @@ fn maintained(r: &MaintainReport) -> String {
         n => format!(", up to {n} rows not in them: dropped, or the rest of their bucket was"),
     };
     format!(
-        "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}{unsorted}), \
+        "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}{too_large}), \
          dropped {} partitions ({} files), refreshed {} rollups ({} rows{skipped}), expired {} snapshots, deleted {} \
          objects{waiting}{kept}{outside} in {:.2}s",
         r.partitions_compacted,
