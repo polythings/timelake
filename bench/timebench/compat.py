@@ -52,7 +52,8 @@ STEP = 2 * HOUR
 DEVICES = ("d0", "d1", "d2")
 OUT_OF_USE = "Drop the rollup and create it again"
 """What this version says when it maintains a table with a rollup that it can't refresh: another program has changed the
-columns. It doesn't answer from the rollup then, and does the rest of the maintenance."""
+columns, or has rewritten the rollup after a drop that nothing records. It doesn't answer from the rollup then. It does
+the rest of the maintenance, but drops no partitions if the rollup keeps their history."""
 INGESTED = "_ingest_ts"
 """The column in which Timelake notes when a row was written: the newer of two rows with the same key stays."""
 RETENTION_DAYS = 7300
@@ -888,7 +889,7 @@ def newest_rows(kind: Kind, name: Mapping[str, str], limit: int) -> Question:
 def newest_with(name: Mapping[str, str], column: str, value: str, limit: int) -> Question:
     """The newest rows with a value, which at most one row may have at any time.
 
-    The query sorts by nothing but the time: only then are the newest partitions read first.
+    The query sorts by nothing but the time: only then does Timelake 0.7.0 read the newest partitions first.
     """
     return Question(
         f"newest of {column} {value}",
@@ -1310,15 +1311,6 @@ KNOWN = (
         release=(0, 7, 0),
         lasting=True,
     ),
-    Known(292, "a rollup names columns", "main$", "swapped-rollup", "changed.*(days|rollup)", other_values),
-    Known(
-        409,
-        "a rewritten rollup loses what the table dropped",
-        "main$",
-        "rewritten-history-(week|half)",
-        "changed, rollup files after maintain",
-        as_many,
-    ),
     Known(369, "a running process misses new names", "main$", "", "changed", never, says=OUTDATED),
     Known(
         372,
@@ -1408,6 +1400,8 @@ class Case:
         """Files that were deleted too early."""
         self.refreshed = ""
         """Who has refreshed the rollup, if it has all of the table's rows."""
+        self.meant: dict[str, str] = {}
+        """Which first column each name in the rollup's definition stands for: that is settled by its first refresh."""
         self.names = {column: column for column in self.kind.columns}
         """The names the columns have now, by those they were created with."""
         self.held = dict.fromkeys(("main", "release"), self.names)
@@ -1417,6 +1411,8 @@ class Case:
         self.copies: list[Row] = []
         """The buckets that a rewrite has put into one file with newer copies of them, until the next refresh: nothing
         tells there which is newer."""
+        self.unrecorded = False
+        """Whether partitions can have been dropped by a version that doesn't record it: the last release."""
         self.cut = "long"
         """Up to where the retention drops partitions (``compat_retention.CUTS``)."""
         self.either: dict[tuple[Any, ...], list[Row]] = {}
@@ -1532,19 +1528,22 @@ class Case:
             if self.kind.change and self.kind.change.rolls_back:
                 self.appends.append((compat_changes.snapshot(*self.table), self.rows))
         elif step == "maintain":
+            self.unrecorded = self.unrecorded or who == "release"
             self.copies = []
             self.rows = [r for r in self.rows if r[self.kind.time or "temp"] != LONG_AGO]
             if self.history:
                 self.rows = self.history.maintain(self.rows, self.cut)
             if who == "main" or self.phase != "lost, ":  # it has the dropped table, and refreshes that one's rollup
                 self.refreshed = who
+                self.meant = self.meant or {now: column for column, now in self.names.items()}
         elif step == "recreate":
             self.refreshed = who
+            self.meant = {column: column for column in self.names}
         elif step == "create":
             versions = compat_changes.versions(self.cases.bucket, FOLDER)
             self.id = versions[max(versions)]
         elif step == "drop":
-            self.rows, self.refreshed, self.dropped = [], "", True
+            self.rows, self.refreshed, self.meant, self.dropped = [], "", {}, True
         elif step.startswith("cut:"):
             self.cut = step.partition(":")[2]
         elif step == "alter":
@@ -1582,7 +1581,10 @@ class Case:
             self.cases.process(who).do("open", TABLE)
             return True
         if who == "main" and step == "maintain" and self.kind.change and OUT_OF_USE in error:
-            self.done(who, step, [])  # everything but the refresh
+            if not self.history:
+                self.done(who, step, [])  # everything but the refresh
+            elif not self.unrecorded:
+                self.problem(who, step, f"out of use, although every drop is recorded: {error}")
             self.refreshed = ""
             self.check_files(who, step)
             return True
@@ -1785,7 +1787,8 @@ class Case:
             if self.history:
                 want = [*self.history.buckets.values()]
             else:
-                want = self.cases.process("main").do("unrouted", rollup_question(self.kind, self.names).sql)
+                meant = {name: self.names.get(column, column) for name, column in self.meant.items()}
+                want = self.cases.process("main").do("unrouted", rollup_question(self.kind, meant).sql)
                 want = [{c: row[c] for c in ("day", "device", *names)} for row in want]
             answer = process.call("sql", f"SELECT day, device, {', '.join(names)} FROM {ROLLUP}")
             if self.history:

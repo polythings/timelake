@@ -112,8 +112,8 @@ The fields of a struct inside a column follow the same rule, each struct by its 
 If only some of a struct's fields have ids, its column is unclear. The element of a list, and the key and value of a
 map, are known by their place, also in the older forms of lists in Parquet. A mapping that leaves out their level
 tells nothing about the fields below. Queries and the browser reader ([spec 21](0021-reader.md)) and compaction
-([spec 19](0019-compaction.md)) do so. **Not done yet:** a rollup's definition still has its raw table's columns by
-name (#292).
+([spec 19](0019-compaction.md)) do so. A rollup's definition names columns too; it goes with their field ids
+([spec 27](0027-rollups.md)).
 
 ### Documented schema templates (not mandatory)
 | Template | Example schema | Best for |
