@@ -70,6 +70,9 @@ pub enum Verdict {
     Replaced,
     /// The table was dropped.
     Dropped,
+    /// It is a version of the table, which was dropped since, and whose files are kept. What the version references
+    /// must stay.
+    Kept,
     /// It can't be told: what the version references must stay.
     Unknown(Doubt),
 }
@@ -112,7 +115,8 @@ pub struct Outcome {
     /// What became of the version.
     pub verdict: Verdict,
     /// The newest version when the metadata files were listed: one of the table, to go on from, or
-    /// the other table's ([`Verdict::Replaced`], [`Doubt::OtherTable`]).
+    /// another table's: with [`Verdict::Replaced`] and [`Doubt::OtherTable`], and if one was created since a drop that
+    /// kept the files of the writer's table.
     pub newest: Option<VersionId>,
 }
 
@@ -134,6 +138,10 @@ pub fn other_table(location: &str, base: &VersionId, newest: Option<&VersionId>)
         newest.table_uuid,
     )
 }
+
+/// What a writer reports for [`Verdict::Kept`]. It isn't "dropped": after that error, callers delete what they wrote.
+pub const COMMITTED_AND_KEPT: &str =
+    "the table was dropped since, and its files were kept. This version is one of them, with what it added";
 
 /// What a writer does next for its [`Check`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,6 +179,15 @@ pub struct Check {
     beside: BTreeSet<u64>,
     /// Whether a listing before had neither `base` nor a newer version.
     gone: bool,
+    /// Set once a marker says that the writer's table was dropped and its files kept.
+    kept: Option<Kept>,
+}
+
+/// The writer's table was dropped and its files kept: the versions in [`Check::listed`] are those below the marker.
+#[derive(Clone, Debug)]
+struct Kept {
+    /// The newest version, if it is another table's.
+    newest: Option<VersionId>,
 }
 
 /// What a [`Check`] asks a metadata file for.
@@ -179,11 +196,16 @@ enum Reading {
     /// The newest version, or the one the writer built on.
     Table,
     /// Whether the writer's table was dropped: this may be the marker. The newest version is this one, of
-    /// another table.
-    Marker(VersionId),
-    /// Whether the marker is right: the file is the first one above it. The newest version is this one, of
-    /// another table.
-    AfterMarker(VersionId),
+    /// another table, or a marker (`None`).
+    Marker(Option<VersionId>),
+    /// Whether the marker of version `marker` is right: the file is the first one above it.
+    AfterMarker {
+        marker: u64,
+        /// Whether it says that the files of the writer's table are kept.
+        keeps: bool,
+        /// As for `Marker`.
+        newest: Option<VersionId>,
+    },
     /// Which version the one after the writer's was built on. The newest version is this one, and doesn't tell.
     Next(VersionId),
 }
@@ -207,6 +229,7 @@ impl Check {
             base_unchanged: false,
             beside: BTreeSet::new(),
             gone: false,
+            kept: None,
         }
     }
 
@@ -240,25 +263,45 @@ impl Check {
         self.base_unchanged = base_unchanged;
         self.listed = versions.into_iter().collect();
         self.reading = Reading::Table;
-        self.next = self.look();
+        self.kept = None;
+        let next = self.look();
+        self.next = self.if_kept(next);
     }
 
     /// Takes the metadata file of the version asked for, `None` if it is gone.
     pub fn read(&mut self, metadata: Option<&[u8]>) {
         let Step::Read(version) = self.next else { return };
-        self.next = match (metadata, self.reading.clone()) {
+        let next = match (metadata, self.reading.clone()) {
             (None, Reading::Table) if self.gone && version == self.base.version => self.table_gone(),
             (None, Reading::Next(_)) => Self::unknown(Doubt::Expired),
             // Deleted since it was listed: others are committing that fast.
             (None, _) => self.list_again(),
             (Some(file), Reading::Table) => self.table(version, file),
-            (Some(file), Reading::Marker(theirs)) => self.marker(version, file, theirs),
+            (Some(file), Reading::Marker(newest)) => self.marker(version, file, newest),
             (Some(file), Reading::Next(newest)) => self.next_version(file, newest),
-            (Some(file), Reading::AfterMarker(theirs)) => {
-                let dropped = is_table(&self.base.table_uuid, file) == Some(false);
-                Self::another(dropped, theirs)
+            (Some(file), Reading::AfterMarker { marker, keeps, newest }) => {
+                if is_table(&self.base.table_uuid, file) == Some(false) {
+                    self.dropped(marker, keeps, newest)
+                } else {
+                    Self::other_table(newest)
+                }
             }
         };
+        self.next = self.if_kept(next);
+    }
+
+    /// What `step` means if the writer's table was dropped and its files kept: they are judged as if it was there.
+    fn if_kept(&self, step: Step) -> Step {
+        let (Some(Kept { newest }), Step::Done(Outcome { verdict, .. })) = (&self.kept, &step) else { return step };
+        let verdict = match verdict {
+            Verdict::Committed => Verdict::Kept,
+            Verdict::Outdated if newest.is_some() => Verdict::Replaced,
+            Verdict::Outdated => Verdict::Dropped,
+            // All of the table's versions are there, so its last one should be.
+            Verdict::Replaced | Verdict::Dropped => Verdict::Unknown(Doubt::Listings),
+            Verdict::Kept | Verdict::Unknown(_) => *verdict,
+        };
+        Step::Done(Outcome { verdict, newest: newest.clone() })
     }
 
     /// The newest version listed, other than those of another table beside it.
@@ -298,7 +341,7 @@ impl Check {
                 self.listed.remove(&version);
                 self.look()
             }
-            None => Step::Done(Outcome { verdict: Verdict::Dropped, newest: None }),
+            None => self.marker(version, file, None),
         }
     }
 
@@ -319,35 +362,60 @@ impl Check {
             return Self::done(Verdict::Replaced, theirs);
         }
         // The version put may be the table's all the same, unless the table was dropped.
-        let mut since = self.listed.range(own..version).rev();
-        let Some((&marker, _)) = since.find(|&(_, &bytes)| bytes <= Dropped::MAX_BYTES) else {
-            return Self::another(false, theirs);
-        };
-        self.reading = Reading::Marker(theirs);
-        Step::Read(marker)
+        self.marker_below(version, Some(&theirs)).unwrap_or_else(|| Self::other_table(Some(theirs)))
     }
 
-    /// Takes the metadata file of version `version`, which may be the marker of the writer's table, below the
-    /// newest version, `theirs`, of another table.
-    fn marker(&mut self, version: u64, file: &[u8], theirs: VersionId) -> Step {
-        if Dropped::read(file).is_none() {
-            return Self::another(false, theirs);
+    /// Asks for the newest file below `version` that can be a marker, down to the version put. The newest version is
+    /// `newest`, of another table, or a marker.
+    fn marker_below(&mut self, version: u64, newest: Option<&VersionId>) -> Option<Step> {
+        let mut below = self.listed.range(..version).rev().take_while(|&(&version, _)| version >= self.own());
+        let (&marker, _) = below.find(|&(_, &bytes)| bytes <= Dropped::MAX_BYTES)?;
+        self.reading = Reading::Marker(newest.cloned());
+        Some(Step::Read(marker))
+    }
+
+    /// Takes the metadata file of version `version`, which may be the marker of the writer's table. The newest version is
+    /// `newest`, of another table, or a marker, maybe this one.
+    fn marker(&mut self, version: u64, file: &[u8], newest: Option<VersionId>) -> Step {
+        let Some(marker) = Dropped::read(file) else { return Self::other_table(newest) };
+        let uuid = marker.table_uuid.as_deref();
+        let keeps = marker.files_kept && uuid.is_none_or(|uuid| uuid.eq_ignore_ascii_case(&self.base.table_uuid));
+        // A later table was dropped without its files, so those of the writer's may be there, too.
+        if marker.files_kept
+            && !keeps
+            && let Some(below) = self.marker_below(version, newest.as_ref())
+        {
+            return below;
         }
         // A drop that was slow can have put its marker below the newest version, and not removed it yet. The
         // versions above it are the table's then.
-        match self.listed.range(version.saturating_add(1)..theirs.version).next() {
-            Some((&after, _)) => {
-                self.reading = Reading::AfterMarker(theirs);
+        let after = self.listed.keys().copied().find(|&v| v > version && !self.beside.contains(&v));
+        match after.filter(|&after| newest.as_ref().is_none_or(|newest| newest.version != after)) {
+            Some(after) => {
+                self.reading = Reading::AfterMarker { marker: version, keeps, newest };
                 Step::Read(after)
             }
-            None => Self::another(true, theirs),
+            None => self.dropped(version, keeps, newest),
         }
     }
 
-    /// The outcome if the newest version is `theirs`, of another table, and the writer's table was `dropped`,
-    /// as far as can be told.
-    fn another(dropped: bool, theirs: VersionId) -> Step {
-        Self::done(if dropped { Verdict::Replaced } else { Verdict::Unknown(Doubt::OtherTable) }, theirs)
+    /// The writer's table was dropped with `marker`. If that `keeps` the files, the last version of the table is the
+    /// newest one below, and tells what became of the one put. Otherwise all files of the table go.
+    fn dropped(&mut self, marker: u64, keeps: bool, newest: Option<VersionId>) -> Step {
+        // Where the marker is, or below, the version put never was one of the table's.
+        if keeps && self.put.is_some() && marker > self.own() {
+            self.kept = Some(Kept { newest });
+            self.listed.retain(|&version, _| version < marker);
+            self.reading = Reading::Table;
+            return self.look();
+        }
+        let verdict = if newest.is_some() { Verdict::Replaced } else { Verdict::Dropped };
+        Step::Done(Outcome { verdict, newest })
+    }
+
+    /// The outcome if the newest version is another table's, and nothing says that the writer's was dropped.
+    fn other_table(newest: Option<VersionId>) -> Step {
+        Step::Done(Outcome { verdict: Verdict::Unknown(Doubt::OtherTable), newest })
     }
 
     /// Takes `facts`, the metadata listed or read under the number of the version the writer built on.
@@ -870,6 +938,89 @@ mod tests {
         let files = dropped(versions("cccc", 31..=33), "bbbb", 30);
         assert_eq!(verdict(Put::Landed, &and(files.clone(), "aaaa", [8])), Verdict::Replaced);
         assert_eq!(verdict(Put::Refused, &dropped(files, "aaaa", 9)), Verdict::Replaced);
+    }
+
+    /// If a drop kept the table's files, those of its last version have to stay. So whether the writer's is part of it is
+    /// judged by the versions below the marker, also if other tables had the name since.
+    #[test]
+    fn a_table_that_was_dropped_without_its_files() {
+        let kept = |mut files: Files, uuid: Option<&str>, version: u64| {
+            files.insert(version, Dropped::new(uuid.map(Into::into), 5).keeping_files().to_json().into_bytes());
+            files
+        };
+        // With version 10, which another writer has built on the writer's or on another one.
+        let built_on = |ms: i64| -> Files {
+            let next = [version("aaaa", 9, &[], &[(8, ms)]), version("aaaa", 10, &[], &[(8, ms), (9, 90)])];
+            versions("aaaa", 6..=8).into_iter().chain(next).collect()
+        };
+        let cases = |ms: i64| {
+            let ours = |uuid| kept(built_on(ms), uuid, 11);
+            let next = |files| kept(and(files, "bbbb", 12..=14), Some("bbbb"), 15);
+            [
+                (ours(Some("AAAA")), None, "list 11 10"),
+                (ours(None), None, "list 11 10"),
+                (and(ours(Some("aaaa")), "bbbb", 12..=14), Some(id("bbbb", 14)), "list 14 11 12 10"),
+                // The next table's first versions have expired.
+                (and(ours(Some("aaaa")), "bbbb", 30..=31), Some(id("bbbb", 31)), "list 31 11 30 10"),
+                (next(ours(Some("aaaa"))), None, "list 15 11 12 10"),
+                (and(next(ours(Some("aaaa"))), "cccc", [16]), Some(id("cccc", 16)), "list 16 15 11 12 10"),
+            ]
+        };
+        for put in [Put::Landed, Put::Refused, UNSURE] {
+            for (files, newest, asked) in cases(80) {
+                let check = |new| run(Check::new(base(), new, put.clone()), std::slice::from_ref(&files)).0;
+                let by_snapshot = and_version(files.clone(), 10, &[(8, 5)]);
+                let expected = (Outcome { verdict: Verdict::Kept, newest: newest.clone() }, asked.to_string());
+                assert_eq!(run(Check::new(base(), ours(), put.clone()), &[by_snapshot]), expected, "{put:?}");
+                if put == Put::Landed {
+                    assert_eq!(check(ours()), expected.0, "{asked}");
+                }
+                // To load the table, it is gone.
+                let verdict = if newest.is_some() { Verdict::Replaced } else { Verdict::Dropped };
+                let found = run(Check::find(base()), std::slice::from_ref(&files)).0;
+                assert_eq!(found, Outcome { verdict, newest }, "{asked}");
+            }
+        }
+        // Another writer's version 8 was the table's.
+        for (files, newest, asked) in cases(75) {
+            let verdict = if newest.is_some() { Verdict::Replaced } else { Verdict::Dropped };
+            let expected = (Outcome { verdict, newest }, asked.to_string());
+            assert_eq!(run(Check::new(base(), ours(), Put::Refused), &[files]), expected);
+        }
+
+        // The writer's version is the last one.
+        let last = kept(versions("aaaa", 6..=8), Some("aaaa"), 9);
+        assert_eq!(run(Check::new(base(), ours(), Put::Landed), &[last]), (gone(Verdict::Kept), "list 9".into()));
+        // It is one of many, and can have expired.
+        let far = || kept(versions("aaaa", 88..=89), Some("aaaa"), 90);
+        for (files, newest) in [(far(), None), (and(far(), "bbbb", [91]), Some(id("bbbb", 91)))] {
+            for put in [Put::Landed, Put::Refused, UNSURE] {
+                let outcome = verdict(put.clone(), &and(files.clone(), "aaaa", [8]));
+                assert_eq!(outcome, Verdict::Unknown(Doubt::Expired), "{put:?}, {newest:?}");
+            }
+        }
+        // It never was one: the marker has its number.
+        let before = kept(versions("aaaa", 6..=7), Some("aaaa"), 8);
+        assert_eq!(verdict(Put::Refused, &before), Verdict::Dropped);
+        assert_eq!(verdict(Put::Refused, &and(before, "bbbb", 9..=11)), Verdict::Replaced);
+        // The files are deleted after all: by another drop of the table, or of the next one.
+        let ours_kept = || kept(built_on(80), Some("aaaa"), 11);
+        assert_eq!(verdict(Put::Landed, &dropped(ours_kept(), "aaaa", 12)), Verdict::Dropped);
+        let next = dropped(and(ours_kept(), "bbbb", 12..=14), "bbbb", 15);
+        assert_eq!(verdict(Put::Landed, &next), Verdict::Dropped);
+        assert_eq!(verdict(Put::Landed, &and(next, "cccc", [16])), Verdict::Replaced);
+        // Another table's files were kept, and this one's not.
+        let theirs = kept(dropped(versions("aaaa", 6..=8), "aaaa", 9), Some("bbbb"), 15);
+        assert_eq!(verdict(Put::Landed, &and(theirs, "bbbb", 10..=14)), Verdict::Dropped);
+        // A version went missing.
+        let without = kept(versions("aaaa", [2, 8]), Some("aaaa"), 11);
+        assert_eq!(verdict(Put::Landed, &without), Verdict::Unknown(Doubt::Listings));
+    }
+
+    /// `files` with version `v` of the writer's table as the one with these snapshots.
+    fn and_version(mut files: Files, v: u64, snapshots: &[(i64, i64)]) -> Files {
+        files.extend([version("aaaa", v, snapshots, &[])]);
+        files
     }
 
     /// A drop that was slow puts its marker where a version of the table had expired. The table goes on above.

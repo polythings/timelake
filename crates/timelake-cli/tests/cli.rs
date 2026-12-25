@@ -77,8 +77,17 @@ fn create_import_query_maintain() {
     let hint = std::fs::read_to_string(warehouse.join("iot/readings/metadata/version-hint.text")).unwrap();
     assert_eq!(version, hint.trim(), "{out}");
 
+    let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().map(|entry| entry.unwrap().path());
+    let files = || entries(&warehouse.join("iot/readings/data")).flat_map(|partition| entries(&partition)).count();
+    let before = files();
+    let (out, _) = timelake(&warehouse, &["drop", "iot.readings", "--keep-files"]);
+    assert_eq!(out.trim(), "dropped iot.readings, and left its files");
+    assert_eq!((timelake(&warehouse, &["ls"]).0.trim(), files()), ("", before));
+    let (out, _) = timelake(&warehouse, &["drop", "iot.readings", "--keep-files"]);
+    assert_eq!(out.trim(), "there is no table iot.readings");
     let (out, _) = timelake(&warehouse, &["drop", "iot.readings"]);
-    assert_eq!(out.trim(), "dropped iot.readings");
+    assert_eq!((out.trim(), files()), ("dropped iot.readings", 0), "{before} files before");
+    assert_ne!(before, 0);
 }
 
 /// After another program swapped the names of two columns, Timelake 0.7.0 can have written the values of one as the

@@ -18,7 +18,7 @@ async fn config_lists_what_the_catalog_serves() {
         let (method, path) = endpoint.as_str().unwrap().split_once(' ').unwrap();
         let path = path.replace("/{prefix}", "").replace("{namespace}", "iot").replace("{table}", "r");
         // A change without a body.
-        let expected = BTreeMap::from([("GET", 200), ("HEAD", 204), ("POST", 400)])[method];
+        let expected = BTreeMap::from([("GET", 200), ("HEAD", 204), ("POST", 400), ("DELETE", 204)])[method];
         assert_eq!(client.call(method.parse().unwrap(), &path).await.0, expected, "{endpoint}");
     }
     // The warehouse is the catalog's own, by its location or the last part of it.
@@ -137,7 +137,6 @@ async fn the_rest_of_the_api_is_not_supported() {
         ("GET", &format!("{namespace}/functions")),
         ("GET", &format!("{namespace}/views")),
         ("GET", &format!("{namespace}/views/v")),
-        ("DELETE", table),
         ("POST", &format!("{table}/plan")),
         ("POST", &format!("{table}/tasks")),
         ("GET", &format!("{table}/credentials")),

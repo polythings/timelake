@@ -136,6 +136,14 @@ be read.
 A lost race removes the writer's metadata file, if it is there, and tries again on M. A dropped or replaced table
 removes it too, and the commit fails: a change is never rebased onto another table.
 
+**A table dropped without its files** ([spec 3](0003-object-store-catalog.md)) is dropped or replaced for a writer, too,
+but the version may be among the files that are to stay. All versions of the table are there, below its marker. So the
+last one of them is M, and tells as in the table above, whatever is above the marker. For that the writer goes down the
+markers until it is at its own table's, or at one that doesn't keep files, below which nothing is to stay. If the version
+was committed before the drop, or if M doesn't tell, all that the writer has written stays. The error is "commit outcome
+unknown" then, and in the first case it says that the version is one of the files kept. If the version was never the
+table's, its files go, as after any drop.
+
 - Why the metadata log proves it: expiry at version V, whose log has l entries, deletes only versions below V - (l+1).
   A log grows by at most one entry per version, so an entry in M's log that is older than V was in V's log too, and V
   didn't delete it. If M's log lists N+1, that name was never deleted, and the write that found it free is the commit.
@@ -277,3 +285,4 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   sequence numbers, or version N+2. Before, it always was one, also if the write had landed the first time and expired
   since. Its manifests were then deleted while the table used them, and an append wrote its rows twice (#518).
 - 2026-12-25: tests kill a process at every request of an append, a compaction, a retention, and an expiry (#26).
+- 2026-12-25: a writer whose table was dropped without its files leaves its version there if the drop kept it (#507).
