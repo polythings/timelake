@@ -419,7 +419,7 @@ impl<'a> Scan<'a> {
             filters.iter().filter(|e| e.column_refs().iter().all(|c| keys.contains(&c.name))).cloned().collect();
         let keep = self.prune(files, &on_keys)?;
         let files = kept(files, &keep);
-        let mut overlapping = overlapping_groups(table, &files)?;
+        let overlapping = overlapping_groups(table, &files)?;
         let mut grouped = vec![false; files.len()];
         for &i in overlapping.iter().flatten() {
             grouped[i] = true;
