@@ -315,6 +315,8 @@ test("appends compact small files inline, and maintain compacts the rest", async
     rollupsRefreshed: true,
     rollupRows: true,
     rollupRowsSkipped: true,
+    indexBuilt: true,
+    indexBytesRead: true,
     snapshotsExpired: true,
     objectsDeleted: true,
     objectsWaiting: true,

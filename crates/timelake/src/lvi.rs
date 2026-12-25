@@ -12,6 +12,7 @@ use timelake_format::lvi::{decode, fit, has_columns};
 use crate::cache::MetadataFile;
 use crate::error::Result;
 use crate::lake::Lake;
+use crate::maintain::is_not_found;
 use crate::table::Table;
 
 /// Reads an index (from the lake's cache when possible), with the columns `table` has. Versions of the table with other
@@ -39,6 +40,20 @@ pub(crate) async fn read(table: &Table, uri: &str) -> Result<RecordBatch> {
         table.lake().caches().loading.last_values.load(&uri.to_string(), load).await?.1
     };
     Ok(fit(&rows, &schema)?)
+}
+
+/// [`read`], for a query. `None` if the table has no index that counts, or if its file is gone: Iceberg's metadata
+/// doesn't name it, so a program that removes orphan files takes it (#555). Queries on this version then read the data
+/// files, which have the same rows.
+pub(crate) async fn for_query(table: &Table) -> Result<Option<RecordBatch>> {
+    let Some(uri) = table.index_by_series() else { return Ok(None) };
+    match read(table, &uri).await {
+        Err(e) if is_not_found(&e) => {
+            table.index_is_gone();
+            Ok(None)
+        }
+        rows => rows.map(Some),
+    }
 }
 
 /// Caches the index at `uri` as a head carries it, unless its file's own columns are there.

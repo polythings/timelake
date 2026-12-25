@@ -172,6 +172,7 @@ async fn commit_with(
                 attempts: attempts.made,
                 duration: attempts.started.elapsed(),
                 duplicate: true,
+                index_deleted: false,
             };
             return Ok(Outcome::Committed(base, info));
         }
@@ -185,6 +186,8 @@ async fn commit_with(
                     attempts: attempts.made,
                     duration: attempts.started.elapsed(),
                     duplicate: false,
+                    index_deleted: change
+                        .lost_index(base.last_value_index().as_deref(), table.last_value_index().as_deref()),
                 };
                 return Ok(Outcome::Committed(table, info));
             }

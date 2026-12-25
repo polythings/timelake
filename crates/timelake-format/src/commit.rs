@@ -200,6 +200,11 @@ impl<D, E> Change<D, E> {
             Self::Index { latest } => IndexAction::Set(latest),
         }
     }
+
+    /// Whether this append had to leave out the last-value index, since the file of the one `before` was gone.
+    pub fn lost_index(&self, before: Option<&str>, after: Option<&str>) -> bool {
+        matches!(self, Self::Append { latest: Some(_), .. }) && before.is_some() && after.is_none()
+    }
 }
 
 /// Files, rows and bytes of a set of data files.
@@ -483,6 +488,10 @@ pub fn rewrite_manifests<'a, E: ManifestEntry + 'a, S: BuildHasher>(
     Ok(out)
 }
 
+/// What to tell a user about [`CommitInfo::index_deleted`].
+pub const INDEX_DELETED: &str = "another program had deleted the table's last-value index, so queries for the newest \
+     rows read the data files until `timelake maintain` has built one";
+
 /// How a commit went.
 #[derive(Clone, Debug, Default)]
 pub struct CommitInfo {
@@ -496,6 +505,10 @@ pub struct CommitInfo {
     pub duration: Duration,
     /// True if the batch id was already committed and nothing was written.
     pub duplicate: bool,
+    /// Another program had deleted the table's last-value index, so the new version of an append has none. Queries for
+    /// the newest rows read the data files then, until maintenance or an upgrade has built one. Later appends don't
+    /// report it again.
+    pub index_deleted: bool,
 }
 
 // The shared write path's commit.
@@ -577,7 +590,9 @@ async fn commit_written<H: Host, S: BuildHasher>(
         let (ended, ()) = futures_util::future::join(attempt, delete_unused(host, &unused)).await;
         base = match ended? {
             Attempt::Committed(table, snapshot_id) => {
-                let info = attempts.ended(host, &table, snapshot_id, false);
+                let index_deleted =
+                    change.lost_index(base.last_value_index().as_deref(), table.last_value_index().as_deref());
+                let info = CommitInfo { index_deleted, ..attempts.ended(host, &table, snapshot_id, false) };
                 return Ok((*table, info));
             }
             Attempt::Lost(None) => attempts.lost(host, &base).await?,
