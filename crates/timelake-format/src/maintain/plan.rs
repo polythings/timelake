@@ -188,9 +188,9 @@ pub struct MaintainReport {
     pub bytes_rewritten: u64,
     /// Duplicate `(series, time)` rows compaction removed.
     pub duplicates_removed: u64,
-    /// Compaction left files that a later run merges: it stopped at `max_bytes`, or merged a group in parts, because it
-    /// has more than [`MAX_MERGE_INPUTS`] files or takes more than `compact-sort-memory` to sort. If this is `false`, a
-    /// later run usually has nothing to merge, but it can: how large the new files are is only known after the merge.
+    /// `true`: there is more to merge. This run stopped at `max_bytes`, or merged a group in parts, because it has more than
+    /// [`MAX_MERGE_INPUTS`] files or takes more than `compact-sort-memory` to sort. `false`: usually nothing, but another
+    /// run can find something, since how large the new files are is only known after the merge (#442).
     pub more_to_compact: bool,
     /// The data files that compaction would have merged but left alone, because their columns can't
     /// be matched with the table's for certain. Later runs leave them alone too.

@@ -39,9 +39,9 @@ class ArrowStreamExportable(Protocol):
 class MaintainReport(TypedDict):
     """What a maintenance run did: the fields of the Rust ``MaintainReport``, as in the TypeScript client.
 
-    ``more_to_compact`` says compaction left files a later run merges: a group of more files than one merge reads, or
-    can sort, was merged in parts. Without it, a later run usually has nothing to merge, but it can, since the sizes of
-    the new files are only known after the merge. ``files_unmatched`` has the files compaction left alone because it
+    ``more_to_compact`` is true if there is more to merge: a group of more files than one merge reads, or can sort, was
+    merged in parts. If it's false, there is usually nothing, but another run can find something, since the sizes of the
+    new files are only known after the merge. ``files_unmatched`` has the files compaction left alone because it
     can't match their columns with the table's for certain, and ``files_unsorted`` those that take more memory to sort
     than the setting ``compact-sort-memory`` allows. ``rollup_rows_skipped`` counts rows that rollups will never have,
     since retention dropped them or the rest of their bucket before a refresh saw them. It goes by the files, so rows
