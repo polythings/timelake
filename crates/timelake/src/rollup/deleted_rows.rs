@@ -458,19 +458,25 @@ async fn a_refresh_with_nothing_to_write_is_recorded() {
     let o = MaintainOptions { compact: false, expire: false, ..MaintainOptions::default() };
     assert_eq!(t.maintain(o).await.unwrap().1.partitions_dropped, 1);
     crate::flush().await;
-    // A commit without new rows, and a record that says one before it took the reading of 07:00.
-    let o = MaintainOptions { rollups: RollupRefresh::Never, expire: false, ..MaintainOptions::default() };
-    let (t, _) = reopen(&store).table("iot.r").await.unwrap().maintain(o).await.unwrap();
-    by_another_program(&t, |metadata| {
+    // A commit took the reading of 07:00, and has expired. The one after it changed nothing.
+    let mut t = reopen(&store).table("iot.r").await.unwrap();
+    for _ in 0..2 {
+        let nothing = Change::Delete { removed: vec![], lvi_cutoff: None, dropped_before: None };
+        t = commit(&t, nothing, HashMap::new(), Uploads::default()).await.unwrap().0;
+    }
+    change_metadata(&t, |metadata| {
         let id = metadata["current-snapshot-id"].clone();
-        let sequence = metadata["last-sequence-number"].clone();
+        let sequence = metadata["last-sequence-number"].as_i64().unwrap() - 1;
+        let snapshots = metadata["snapshots"].as_array_mut().unwrap();
+        snapshots.retain(|s| s["snapshot-id"] == id);
+        let before = snapshots[0]["parent-snapshot-id"].clone();
         let time = (days_ago(70) + 7 * HOUR) / 1000;
         let changes = json!([{ "commit": sequence, "time": { "start": time, "end": time + 1 } }]);
-        let record = json!({ "from": 0, "to": sequence, "snapshot": id, "changes": changes });
+        let record = json!({ "from": 0, "to": sequence, "snapshot": before, "changes": changes });
         metadata["properties"][property::CHANGED_ROWS] = json!(record.to_string());
-        metadata["snapshots"].as_array_mut().unwrap().retain(|s| s["snapshot-id"] == id);
     })
     .await;
+    crate::flush().await;
     assert_eq!(unused(&store).await.len(), 3);
     let before = stored(&store, "r_hour").await;
     refresh_only(&store).await;
