@@ -94,6 +94,11 @@ concurrent writers need nothing but the bucket.
   No file of the next table has the name of a kept one: they have UUIDs in their names, or a version number, and the
   numbers go on. The last version's metadata file stays with the rest, so the drop can be taken back
   ([#500](https://github.com/polythings/timelake/issues/500)).
+- **A place for a table that comes with its files (2026-12-25):** through the REST catalog, an engine can write a table's
+  first files before it creates the table ([spec 32](0032-rest-catalog.md)). Before that, a marker is put as version 1 if
+  nothing is there (`Lake::reserve_table`), without a `table-uuid`, and with the note that files are kept. It makes the
+  directory Timelake's: the table can be created although the files' names are another engine's, and if it never is, a
+  drop deletes them. With files of another program there already, it is an error, as creating a table is.
 - **Creating a table** puts version 1, or the one after the marker, and lists the versions before it says that the table
   exists, as a commit does: if the marker of a newer drop is there, it tries again above that one. A put that was refused
   or failed is read back. If there is a table without a hint, as after a create that crashed, `create_table` writes the
@@ -155,6 +160,8 @@ concurrent writers need nothing but the bucket.
 - 2026-12-25: a drop that finds a new table before it has deleted the old one's files fails and says that they are still
   there, or that it can't tell. Before, it returned as if they were gone. Considered: going by the time that the store
   gives each file. It has whole seconds on S3, and a table can be created in the second of the drop.
+- 2026-12-25: a marker also makes a place for a table whose files come first. A create whose hint can't be written says
+  that its outcome is unknown, since the table is there.
 - 2026-12-25: tables in S3 directory buckets, which list whole directories only (#451). Tested by hand in a real one,
   with one writer and with six: 280 appends, none failed, no rows missing.
 - 2026-12-25: a warehouse is in the folder that was named, whatever characters its path has (#323). Considered: refusing

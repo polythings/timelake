@@ -43,8 +43,8 @@ const AGAIN: &str = "if there is a table of this name now, make sure that it is 
 /// What the newest version under a table's name is.
 pub(super) enum There {
     Nothing,
-    /// The marker of a dropped table, of this version.
-    Marker(u64),
+    /// The marker of a dropped table, of this version, and that table's `table-uuid`, if known.
+    Marker(u64, Option<String>),
     /// This version of a table.
     Table(u64),
 }
@@ -83,8 +83,8 @@ impl Lake {
         let Some((version, file)) = self.newest_file(location, |_, size| size <= Dropped::MAX_BYTES).await? else {
             return Ok(There::Nothing);
         };
-        let dropped = file.is_some_and(|file| Dropped::read(&file).is_some());
-        Ok(if dropped { There::Marker(version) } else { There::Table(version) })
+        let marker = file.and_then(|file| Dropped::read(&file));
+        Ok(marker.map_or(There::Table(version), |marker| There::Marker(version, marker.table_uuid)))
     }
 
     /// The newest version at `location`, and its metadata file if `read` says so of the version and the size of
@@ -107,33 +107,63 @@ impl Lake {
         Err(Error::Conflict(format!("{location}: the metadata files are deleted before they can be read")))
     }
 
-    /// Puts the first version of a new table with `metadata`: version 1, or the one after the marker
-    /// of the table dropped before. An error if there is a table.
-    pub(super) async fn put_first(&self, name: &TableName, location: &str, metadata: TableMetadata) -> Result<Table> {
-        let bytes = Bytes::from(serde_json::to_vec(&metadata)?);
+    /// Puts a marker where there is neither a table nor one yet, which says that the files in the directory are of a
+    /// table: another engine is about to write some, and creates the table afterwards. An error if there is a table, or
+    /// if there are files of another program already.
+    pub(crate) async fn reserve(&self, name: &TableName, location: &str) -> Result<()> {
         for attempt in 1..=MAX_ATTEMPTS {
             if attempt > 1 {
                 back_off(attempt).await;
             }
-            let version = match self.there(location).await? {
-                There::Nothing => {
-                    let files = self.storage().list(location).await?;
-                    if let Some(file) = files.iter().find(|file| is_foreign(location, &file.uri)) {
-                        let what = "another program's files are where the table would be, such as";
-                        return Err(Error::invalid(format!("{name}: {what} {}", file.uri)));
-                    }
-                    1
+            let version = self.first_version(name, location, None).await?;
+            // Nothing but a drop with the files deletes what that engine wrote.
+            let marker = Dropped::new(None, chrono::Utc::now().timestamp_millis()).keeping_files();
+            let marker = Bytes::from(marker.to_json());
+            if version > 1 || self.put_marker_or_first(location, version, &marker).await?.is_some() {
+                return Ok(());
+            }
+        }
+        Err(gave_up(name))
+    }
+
+    /// The version that the next table at `location` starts with: 1, or the one after the marker of the table dropped
+    /// before. An error if there is a table, if the one with the `table-uuid` `new` was there and is dropped, or if
+    /// another program's files are where the table would be.
+    async fn first_version(&self, name: &TableName, location: &str, new: Option<&str>) -> Result<u64> {
+        match self.there(location).await? {
+            There::Nothing => {
+                let files = self.storage().list(location).await?;
+                if let Some(file) = files.iter().find(|file| is_foreign(location, &file.uri)) {
+                    let what = "another program's files are where the table would be, such as";
+                    return Err(Error::invalid(format!("{name}: {what} {}", file.uri)));
                 }
-                There::Marker(version) => version + 1,
-                There::Table(version) => {
-                    // Whoever created it may have stopped before its hint.
-                    self.raise_hint(location, version).await?;
-                    return Err(Error::AlreadyExists(name.to_string()));
-                }
-            };
+                Ok(1)
+            }
+            // Who created it asks again, after an answer that got lost.
+            There::Marker(_, Some(before)) if new == Some(before.as_str()) => Err(dropped(name)),
+            There::Marker(version, _) => Ok(version + 1),
+            There::Table(version) => {
+                // Whoever created it may have stopped before its hint.
+                self.raise_hint(location, version).await?;
+                Err(Error::AlreadyExists(name.to_string()))
+            }
+        }
+    }
+
+    /// Puts the first version of a new table with `metadata`: version 1, or the one after the marker
+    /// of the table dropped before. An error if there is a table.
+    pub(super) async fn put_first(&self, name: &TableName, location: &str, metadata: TableMetadata) -> Result<Table> {
+        let bytes = Bytes::from(serde_json::to_vec(&metadata)?);
+        let (uuid, is_empty) = (metadata.uuid().to_string(), metadata.current_snapshot_id().is_none());
+        for attempt in 1..=MAX_ATTEMPTS {
+            if attempt > 1 {
+                back_off(attempt).await;
+            }
+            let version = self.first_version(name, location, Some(&uuid)).await?;
             let table = Table::new(self.clone(), name.clone(), location.to_string(), version, metadata.clone())?;
             if let Placed::Newest(e_tag) = self.place(&table, &bytes).await? {
-                return Ok(table.with_files(Arc::default()).read_from(e_tag));
+                let table = table.read_from(e_tag);
+                return Ok(if is_empty { table.with_files(Arc::default()) } else { table });
             }
         }
         Err(gave_up(name))

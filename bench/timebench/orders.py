@@ -976,10 +976,13 @@ class Orders:
                     self.leave(result)
                 else:
                     self.gate.open()
-                    result.expect(process.answer(), STUCK, "the create that was held")
+                    answer = process.answer()
+                    # It has created the table, and says that this was dropped since.
+                    if not (result.committed and "was dropped" in answer.get("error", "")):
+                        result.expect(answer, STUCK, "the create that was held")
                     self.gate.settle()
                 self.compare_kept(result, kept, "when the create has ended")
-                # It is there again, if that create went on from the drop.
+                # It is there again, if that create had not put its version before the drop, and went on from there.
                 created = self.late.call("create", TABLE)
                 if not created.get("error", "").startswith("FileExistsError:"):
                     result.expect(created, STUCK, "create again")

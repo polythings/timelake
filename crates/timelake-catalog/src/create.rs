@@ -1,12 +1,21 @@
 //! Creating tables, as another engine describes them. With `timelake.*` settings among its properties, a table becomes a
 //! Timelake table, laid out as the engine lays out its own; without, it is a plain Iceberg table.
+//!
+//! An engine can create a table with its first rows in one step. It asks what the table will be
+//! ([`Catalog::stage_table`]), writes the files, and then commits the whole table: its definition, with the ids that it
+//! was given and that its files have, and the snapshot.
 
 use std::collections::HashMap;
 
-use iceberg::spec::{FormatVersion, Schema, SortOrder, TableMetadata, TableMetadataBuilder, UnboundPartitionSpec};
+use iceberg::spec::{
+    FormatVersion, PartitionField, Schema, SortOrder, TableMetadata, TableMetadataBuilder, UnboundPartitionField,
+    UnboundPartitionSpec,
+};
+use iceberg::{TableRequirement, TableUpdate};
 use timelake::{Lake, Table, TableName};
 
 use crate::catalog::Catalog;
+use crate::commit::Commit;
 use crate::error::{Error, Result};
 use crate::guard;
 
@@ -47,6 +56,143 @@ impl Catalog {
             .unwrap_or_else(|e| Err(timelake::Error::CommitUnknown(format!("{name}: {e}"))))
             .map_err(Error::of_commit)
     }
+
+    /// What a table will be that the client creates with its first commit ([`Catalog::commit`], with
+    /// `assert-create`). The table isn't there until then, and somebody else can create it first. The errors are those of
+    /// [`create_table`](Self::create_table).
+    ///
+    /// Where nothing was before, a small file is left that says that the files there are a table's
+    /// ([`Lake::reserve_table`]). If the client gives up, a drop with `purge` deletes what it wrote.
+    pub async fn stage_table(&self, name: &TableName, new: NewTable) -> Result<TableMetadata> {
+        self.namespace(name.namespace()).await?;
+        let metadata = metadata(self.lake(), name, new)?;
+        self.lake().reserve_table(name).await.map_err(Error::of_commit)?;
+        Ok(metadata)
+    }
+
+    /// Creates the table that `commit` describes, with the snapshots that it adds.
+    pub(crate) async fn create_with(&self, name: &TableName, commit: Commit) -> Result<Table> {
+        self.namespace(name.namespace()).await?;
+        match self.lake().table(name.clone()).await {
+            Err(timelake::Error::NotFound(_)) => {}
+            found => return created_before(&found?, &commit),
+        }
+        let metadata = defined(name, &self.lake().table_location(name), &commit)?;
+        let base = self.lake().table_to_be(name, metadata).map_err(Error::of_commit)?;
+        let first = commit.without_definition();
+        first.check(name, base.metadata())?;
+        guard::check_request(&base, &first)?;
+        let files = guard::new_files(&base, &first).await?;
+        let builder = TableMetadataBuilder::new_from_metadata(base.metadata().clone(), None);
+        let next = first.apply(name, builder)?.unwrap_or_else(|| base.metadata().clone());
+        guard::check(&base, &next, &files).await?.map_err(|why| Error::BadRequest(format!("{name}: {why}")))?;
+        match self.lake().create_table_from_metadata(name, next).await {
+            Err(timelake::Error::AlreadyExists(_)) => created_before(&self.table(name).await?, &commit),
+            created => created.map_err(Error::of_commit),
+        }
+    }
+}
+
+/// The answer to a commit that creates `table`, which is there: the client that created it may ask again, without having
+/// got the first answer.
+fn created_before(table: &Table, commit: &Commit) -> Result<Table> {
+    let (name, uuid) = (table.name(), table.metadata().uuid());
+    if !commit.updates.iter().any(|u| matches!(u, TableUpdate::AssignUuid { uuid: asked } if *asked == uuid)) {
+        return Err(Error::CommitFailed(format!("Table already exists: {name}")));
+    }
+    if commit.snapshots().next().is_none() || commit.is_done(table.metadata()) {
+        return Ok(table.clone());
+    }
+    // Nobody else has the UUID. Told that it failed, the client would delete files that the table can still have.
+    Err(Error::CommitStateUnknown(format!(
+        "{name} was created by this client, and doesn't have the commit's snapshots, or not any more"
+    )))
+}
+
+/// Whether an update says what a table is, and not what is in it.
+fn is_definition(update: &TableUpdate) -> bool {
+    use TableUpdate as U;
+    matches!(
+        update,
+        U::AssignUuid { .. }
+            | U::UpgradeFormatVersion { .. }
+            | U::AddSchema { .. }
+            | U::SetCurrentSchema { .. }
+            | U::AddSpec { .. }
+            | U::SetDefaultSpec { .. }
+            | U::AddSortOrder { .. }
+            | U::SetDefaultSortOrder { .. }
+            | U::SetLocation { .. }
+            | U::SetProperties { .. }
+            | U::RemoveProperties { .. }
+    )
+}
+
+impl Commit {
+    /// Whether it creates the table, which must not be there.
+    pub(crate) fn creates(&self) -> bool {
+        self.requirements.contains(&TableRequirement::NotExist)
+    }
+
+    /// What is left to do once the table is defined.
+    fn without_definition(&self) -> Self {
+        Self {
+            requirements: self.requirements.iter().filter(|r| **r != TableRequirement::NotExist).cloned().collect(),
+            updates: self.updates.iter().filter(|u| !is_definition(u)).cloned().collect(),
+        }
+    }
+}
+
+/// The metadata of the new table that a commit defines, without its snapshots.
+///
+/// The builder numbers what a new table has anew. The client's files have the numbers that it was given for the same
+/// definition, so they come out the same. If any doesn't, that is an error, as the files would be read wrongly.
+fn defined(name: &TableName, location: &str, commit: &Commit) -> Result<TableMetadata> {
+    let bad = |why: &str| Error::BadRequest(format!("{name}: {why}"));
+    let invalid = |e: iceberg::Error| bad(e.message());
+    let Some(schema) = commit.schemas().next() else {
+        return Err(bad("there is no such table, and a commit that creates it needs a schema (add-schema)"));
+    };
+    let specs =
+        || commit.updates.iter().filter_map(|u| if let TableUpdate::AddSpec { spec } = u { Some(spec) } else { None });
+    let orders = || {
+        commit.updates.iter().filter_map(|u| match u {
+            TableUpdate::AddSortOrder { sort_order } => Some(sort_order),
+            _ => None,
+        })
+    };
+    let spec = specs().next().cloned().unwrap_or_else(|| UnboundPartitionSpec::builder().build());
+    let order = orders().next().cloned().unwrap_or_else(SortOrder::unsorted_order);
+    let (at, version) = (location.to_string(), FormatVersion::V2);
+    let mut builder =
+        TableMetadataBuilder::new(schema.clone(), spec, order, at, version, HashMap::new()).map_err(invalid)?;
+    for update in commit.updates.iter().filter(|u| is_definition(u)) {
+        if let TableUpdate::SetLocation { location: given } = update {
+            check_location(location, given).map_err(|why| bad(&why))?;
+            continue;
+        }
+        builder = update.clone().apply(builder).map_err(invalid)?;
+    }
+    let metadata = builder.build().map_err(invalid)?.metadata;
+    if metadata.format_version() != FormatVersion::V2 {
+        return Err(bad(&other_format_version(metadata.format_version() as u8)));
+    }
+    let same_schema = |s: &Schema| metadata.schema_by_id(s.schema_id()).is_some_and(|found| **found == *s);
+    let same_order = |o: &SortOrder| metadata.sort_order_by_id(o.order_id).is_some_and(|found| **found == *o);
+    let same_spec = |s: &UnboundPartitionSpec| {
+        let found = s.spec_id().map_or(Some(metadata.default_partition_spec()), |id| metadata.partition_spec_by_id(id));
+        found.is_some_and(|found| {
+            let same = |(a, b): (&UnboundPartitionField, &PartitionField)| {
+                a.source_id == b.source_id && a.field_id.is_none_or(|id| id == b.field_id)
+            };
+            found.fields().len() == s.fields().len() && s.fields().iter().zip(found.fields()).all(same)
+        })
+    };
+    if commit.schemas().all(same_schema) && specs().all(same_spec) && orders().all(same_order) {
+        return Ok(metadata);
+    }
+    Err(bad("the ids of its columns, partitions, or sort order aren't those of a new table. Ask for them first \
+         (stage-create), and commit what that returns"))
 }
 
 /// Whether `spec`, of a request for a table with `schema`, partitions as `table` does. An engine that plans a statement
@@ -71,16 +217,28 @@ fn column(schema: &Schema, id: i32) -> Option<&str> {
     schema.name_by_field_id(id)
 }
 
+/// Errors with the reason if a table that belongs at `location` can't be at the place that a client gives.
+fn check_location(location: &str, given: &str) -> Result<(), String> {
+    if given.trim_end_matches('/') == location {
+        return Ok(());
+    }
+    Err(format!("a table here is where its name says, at {location}, and can't be at {given}"))
+}
+
+fn other_format_version(version: impl std::fmt::Display) -> String {
+    format!("tables here have Iceberg format version 2, and not {version}")
+}
+
 /// The first metadata of the table.
 fn metadata(lake: &Lake, name: &TableName, new: NewTable) -> Result<TableMetadata> {
     let bad = |why: String| Error::BadRequest(format!("{name}: {why}"));
     let location = lake.table_location(name);
-    if let Some(given) = new.location.filter(|given| given.trim_end_matches('/') != location) {
-        return Err(bad(format!("a table here is where its name says, at {location}, and can't be at {given}")));
+    if let Some(given) = new.location {
+        check_location(&location, &given).map_err(bad)?;
     }
     let mut properties = new.properties;
     if let Some(version) = properties.remove(FORMAT_VERSION).filter(|version| version.trim() != "2") {
-        return Err(bad(format!("tables here have Iceberg format version 2, and not {version}")));
+        return Err(bad(other_format_version(version)));
     }
     let partition_spec = new.partition_spec.filter(|spec| !spec.fields().is_empty());
     let sort_order = new.sort_order.filter(|order| !order.fields.is_empty());

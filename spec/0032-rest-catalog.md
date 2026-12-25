@@ -19,8 +19,8 @@ issues: [129]
 `timelake-catalog`, an Iceberg REST catalog that is optional and can scale to zero, so Snowflake, Trino, Athena and
 Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans
 with Timelake's indexes. Built: the part of the API for reading and changing tables, as a library and a program over the
-object-store catalog ([spec 3](0003-object-store-catalog.md)). To come: creating a table with its first commit, a
-metadata cache, commit queueing, scan planning, and commit events.
+object-store catalog ([spec 3](0003-object-store-catalog.md)). To come: a metadata cache, commit queueing, scan
+planning, and commit events.
 
 ## Design
 
@@ -103,7 +103,7 @@ any other Timelake process does.
 | | Paging of lists: `pageToken` is ignored, and the answer is always complete, as the API allows |
 | Commits to a table, also as a transaction over one | A transaction over several tables: 406. It would take one place that has every table's version |
 | | Idempotency keys: not offered. A repeated commit is recognized by its snapshots |
-| Creating a table | With its first commit (`stage-create`), as Spark's `CREATE TABLE … AS SELECT` and DuckDB do, unless DuckDB is told not to (`STAGE_CREATE_TABLES false`): to come. Until then 406 |
+| Creating a table, also with its first commit (`stage-create`) | |
 | Dropping a table, with its files or without | |
 | | Renaming, views, functions, scan planning, metrics reports, `oauth/tokens`: not listed, 406 |
 | | Credentials for clients (`X-Iceberg-Access-Delegation`): none are sent. A client brings its own ([spec 35](0035-multitenancy.md)) |
@@ -153,6 +153,26 @@ or not, and the other is told that it exists (409).
 - **An unknown outcome** is 500 `CommitStateUnknownException`. Nothing is lost by a second request: it is 409 if the
   first one went through.
 
+**With its first commit:** an engine that creates a table and fills it in one step first asks what the table will be
+(`stage-create`). It writes its files, and then commits all of the table, its definition and the snapshot, with the
+requirement that there is none (`assert-create`). DuckDB does so for every `CREATE TABLE` unless it is told not to, Spark
+for `CREATE TABLE … AS SELECT`, and PyIceberg for `create_table_transaction`.
+
+- **The answer to the first request** is the metadata that the table would get when it is created at once. It has no
+  `metadata-location`, and there is no table: 404, and not in the list.
+- **The place is marked** by that request, if nothing was there, with the marker that a drop leaves
+  ([spec 3](0003-object-store-catalog.md)). By the time of the commit the engine's files are there, and nothing else
+  would tell them from those of another program, among which no table is created. If the engine gives up, a purge
+  deletes them, and until then they are in nobody's way.
+- **The commit** builds the table from the client's definition, and checks the snapshot as in any other commit. The
+  field ids are the client's, since its files have them: if they aren't the ones that a new table gets, it is 400. A
+  column that the client added in the meantime is fine.
+- **A table with settings** has to be laid out as Timelake lays it out, with what the first request said. Otherwise it is
+  400. Properties that Timelake would have set, and that the client leaves out, are added.
+- **If there is a table by then**, the commit is 409 `CommitFailedException`. If it is the client's own, from the same
+  request before (it has the UUID that the client assigned), the answer is that table. If that no longer has the snapshot,
+  it is 500 `CommitStateUnknownException`, as newer snapshots can have the files. If it was dropped since, 404.
+
 ### Commits
 
 The catalog loads the table's newest version, checks the client's requirements, applies its updates with `iceberg-rust`,
@@ -170,7 +190,7 @@ as after any other commit.
   nothing was committed: 503 if object storage doesn't answer.
 - **A repeated commit** of a client whose answer was lost is answered as done if its snapshots, with the same files, are
   in the table.
-- **Moving `main`** takes `assert-ref-snapshot-id`, or a new snapshot whose parent is the current one. Without either, a
+- **Moving `main`** takes `assert-ref-snapshot-id`, or new snapshots that go on from the current one. Without either, a
   careless client could drop another writer's commit: 400 or 409.
 - **The table was dropped** meanwhile: 404. If there is another one under its name, that one isn't touched: 409.
 - A commit runs to its end when the client hangs up.
@@ -280,3 +300,6 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
 - 2026-12-25: commits, and what another engine can't do to a Timelake table.
 - 2026-12-25: dropping tables, with their files or without.
 - 2026-12-25: creating tables, and creating and dropping namespaces.
+- 2026-12-25: creating a table with its first commit. Considered: leaving the place alone, and taking the files that the
+  commit names for the table's own. Those of a second client that is about to create the table, or of one that gave up,
+  would then keep everybody from creating it.

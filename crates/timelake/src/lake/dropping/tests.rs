@@ -754,6 +754,81 @@ async fn the_files_of_a_pipeline_are_dropped_with_the_table() {
     assert_eq!(files(&store).await, [""; 0]);
 }
 
+/// Another engine is about to create the table, and writes its files first. There is no table yet, and the files aren't
+/// another program's: a table can be created beside them, and a drop deletes them.
+#[tokio::test]
+async fn files_at_a_reserved_place_are_a_tables() {
+    let name = crate::TableName::try_from("iot.r").unwrap();
+    for created in [false, true] {
+        let (lake, store) = faulty_lake();
+        lake.reserve_table(&name).await.unwrap();
+        lake.reserve_table(&name).await.unwrap();
+        assert_eq!(files(&store).await, ["metadata/v1.metadata.json"]);
+        nothing_there(&store).await;
+        let loaded = reopen(&store).table("iot.r").await.unwrap_err().to_string();
+        assert!(loaded.contains("iot.r: there is no table"), "{loaded}");
+        let left = put_files(&store, &["data/readings.parquet"]).await;
+        assert!(matches!(lake.drop_table_keeping_files("iot.r").await, Err(Error::NotFound(_))));
+        assert!(files(&store).await.contains(&left[0]));
+        if created {
+            assert_eq!(table_with(&lake, opts(), 0..2).await.version(), 4);
+            assert_eq!(devices(&store).await, rows(0..2));
+            crate::flush().await;
+        }
+        assert!(lake.drop_table("iot.r").await.unwrap());
+        assert!(!files(&store).await.contains(&left[0]), "{created}: {:?}", files(&store).await);
+        nothing_there(&store).await;
+    }
+}
+
+/// Neither a table nor another program's files are in a reserved place, whoever is there first.
+#[tokio::test]
+async fn a_place_that_is_taken_isnt_reserved() {
+    let name = crate::TableName::try_from("iot.r").unwrap();
+    let (lake, store) = faulty_lake();
+    let foreign = put_files(&store, &["data/readings.parquet"]).await;
+    let refused = lake.reserve_table(&name).await.unwrap_err().to_string();
+    assert!(refused.contains("another program's files are where the table would be"), "{refused}");
+    assert_eq!(files(&store).await, foreign);
+
+    let (lake, store) = faulty_lake();
+    let mut put = store.hold(Op::Put, "/v1.metadata.json");
+    let other = async {
+        put.arrived().await;
+        let table = table_with(&reopen(&store), opts(), 0..2).await;
+        put.release();
+        table
+    };
+    let (reserved, table) = tokio::join!(lake.reserve_table(&name), other);
+    assert!(matches!(reserved, Err(Error::AlreadyExists(_))), "{reserved:?}");
+    there(&store, &table, "the table came first").await;
+
+    let (lake, store) = faulty_lake();
+    let mut put = store.hold(Op::Put, "/v1.metadata.json");
+    let other = async {
+        put.arrived().await;
+        reopen(&store).reserve_table(&name).await.unwrap();
+        put.release();
+    };
+    let (table, ()) = tokio::join!(table_with(&lake, opts(), 0..2), other);
+    assert_eq!(table.version(), 4);
+    crate::flush().await;
+    there(&store, &table, "the reservation came first").await;
+}
+
+/// The table is there. Taken for a create that failed, the files of its first snapshot would be deleted.
+#[tokio::test]
+async fn a_create_without_its_hint_isnt_one_that_failed() {
+    let (lake, store) = faulty_lake();
+    store.fail(Op::Put, "version-hint.text");
+    let created = lake.create_table("iot.r", &schema(), opts()).await;
+    assert!(matches!(created, Err(Error::CommitUnknown(_))), "{created:?}");
+    store.heal();
+    let again = reopen(&store).create_table("iot.r", &schema(), opts()).await;
+    assert!(matches!(again, Err(Error::AlreadyExists(_))), "{again:?}");
+    assert_eq!(hint(&store).await, 1);
+}
+
 /// The files that a file manager leaves say nothing about a directory.
 #[tokio::test]
 async fn hidden_files_are_in_nobodys_way() {
