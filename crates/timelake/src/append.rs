@@ -120,6 +120,12 @@ impl Table {
         }
     }
 
+    /// Whether the table's history has the append with this [`batch_id`](AppendOptions::batch_id), as an append looks
+    /// for it.
+    pub fn has_batch(&self, batch_id: &str) -> bool {
+        snapshot_of_batch(self, batch_id).is_some()
+    }
+
     /// The rows that the append with this [`batch_id`](AppendOptions::batch_id) wrote, in the table's present schema and
     /// in no particular order: also those that were replaced by later ones, or dropped since. They come from the
     /// files that it wrote, which the table keeps as long as the append's snapshot, also after a compaction. `None`
@@ -415,7 +421,9 @@ mod tests {
         assert_eq!(report.files_rewritten, 2);
 
         let rows = async |t: &Table, id: &str| {
-            let rows = t.rows_of_batch(id).await.unwrap()?;
+            let rows = t.rows_of_batch(id).await.unwrap();
+            assert_eq!(t.has_batch(id), rows.is_some());
+            let rows = rows?;
             let rows = arrow::compute::concat_batches(&t.schema(), &rows).unwrap();
             let line = |row| {
                 let column = |i| arrow::util::display::array_value_to_string(rows.column(i), row).unwrap();
