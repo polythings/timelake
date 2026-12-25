@@ -32,7 +32,7 @@ use tokio::time::{Instant, Sleep};
 use super::fake::{FakeStream, Faults};
 use super::follow::{Claim, Follower, Output, Settings, Unsettled};
 use super::positions::{Clock, From, Journal};
-use super::reading::{Gap, Pace, Taken};
+use super::reading::{Arrived, Gap, Pace, Taken};
 use super::stream::{Description, Problem, Read, Shard, Stream};
 use crate::commit::Claim as _;
 use crate::numbered::Numbered;
@@ -257,14 +257,36 @@ struct Row {
     batch: String,
 }
 
-/// The records of a batch: their shards, sequence numbers, and insertion times. And its gaps.
-type Sent = (BTreeSet<(String, String, i64)>, Vec<Gap>);
+/// What a batch came with.
+#[derive(Debug)]
+struct Sent {
+    /// The shard, the sequence number, the time of arrival (ms), and the insertion time of each record.
+    records: BTreeSet<(String, String, i64, i64)>,
+    gaps: Vec<Gap>,
+}
+
+impl Sent {
+    fn new(taken: &Taken) -> Self {
+        let one = |Arrived { shard, record, inserted }: &Arrived| {
+            (shard.id.clone(), record.sequence_number.clone(), record.arrived_at, *inserted)
+        };
+        Self { records: taken.records.iter().map(one).collect(), gaps: taken.gaps.clone() }
+    }
+
+    /// Whether it says of all it lacks that it can be missing.
+    fn accounts_for(&self, other: &Self) -> bool {
+        other.records.difference(&self.records).all(|(shard, _, arrived_at, _)| {
+            let mut gaps = self.gaps.iter().filter(|gap| gap.shard == *shard);
+            gaps.any(|gap| (gap.times.0..=gap.times.1).contains(arrived_at))
+        })
+    }
+}
 
 /// A table that remembers ids for some time only.
 #[derive(Debug, Default)]
 struct Table {
     rows: Mutex<Vec<Row>>,
-    /// What came with each id at first.
+    /// What came with each id the last time.
     sent: Mutex<HashMap<String, Sent>>,
     known: Mutex<Vec<(String, Instant)>>,
     gaps: Mutex<Vec<Gap>>,
@@ -272,18 +294,16 @@ struct Table {
 
 impl Table {
     /// Adds the rows, unless it still knows the id. Whoever sends a batch has to send the same records each
-    /// time, or some would be lost, or there twice.
+    /// time, or some would be lost, or there twice. What the stream deletes meanwhile is a gap: for the one who
+    /// reads the batch again, which can come before the one who read it first, and stood still since.
     fn append(&self, id: &str, taken: &Taken) {
-        let now =
-            taken.records.iter().map(|one| (one.shard.id.clone(), one.record.sequence_number.clone(), one.inserted));
-        let (now, gaps): Sent = (now.collect(), taken.gaps.clone());
+        let now = Sent::new(taken);
         let mut sent = self.sent.lock().unwrap();
-        let (first, missed) = sent.entry(id.into()).or_insert_with(|| (now.clone(), gaps.clone()));
-        // What the stream has deleted since the first time is missing, and there is a gap.
-        let same = if gaps.is_empty() { now == *first } else { now.is_subset(first) };
-        assert!(same, "batch {id} came with {first:?} at first, and now with {now:?}, gaps {gaps:?}");
-        let told = missed.iter().all(|gap| gaps.iter().any(|now| now.covers(gap)));
-        assert!(told, "batch {id} came with the gaps {missed:?} at first, and now with {gaps:?}");
+        if let Some(before) = sent.get(id) {
+            let same = now.accounts_for(before) && before.accounts_for(&now);
+            assert!(same, "batch {id} came as {before:?} before, and now as {now:?}");
+        }
+        sent.insert(id.into(), now);
         let mut known = self.known.lock().unwrap();
         known.retain(|(_, since)| since.elapsed() < REMEMBERED);
         if known.iter().any(|(other, _)| other == id) {
@@ -726,8 +746,9 @@ async fn history(seed: u64) {
 
 /// Histories in which a mistake was found: a list without shards that counted, a batch that got the records of
 /// later shards when it was read again, a gap that began too late, shards after a closed one that were never
-/// found, and a gap that nobody told of because its batch was read again.
-const TAUGHT: [u64; 7] = [1017, 6043, 2019, 4046, 5026, 266, 1111];
+/// found, and a gap that nobody told of because its batch was read again. In the last one, a process that
+/// stood still comes with a record that the stream had deleted when the next process read the batch again.
+const TAUGHT: [u64; 8] = [1017, 6043, 2019, 4046, 5026, 266, 1111, 1547];
 
 #[tokio::test(start_paused = true)]
 async fn whatever_happens_every_record_is_stored_and_the_later_one_counts() {
