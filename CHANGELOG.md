@@ -62,6 +62,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   gzip or zstd. A request is answered once its rows are committed, with 429 when the pipeline is full, and with 503 when
   the commit takes too long. It listens on localhost by default, and other addresses need a bearer token. Lines of one
   request with the same measurement, tags, and time make one row, as in InfluxDB.
+- `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
+  told to stop, it commits what it holds and answers the requests that wait for it.
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
@@ -733,6 +735,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   naming the column; it used to be written as NULL or truncated without a word. Conversions that are never exact, such
   as a boolean or a timestamp to an integer, are an error too. The same goes for values inside structs, lists of any
   kind, and maps, and for two keys of a map that would become the same one. The architecture page lists what converts.
+- The docs on the website say above every page which release is the latest, and that they describe the development
+  version, as long as something is unreleased. Settings that no release has yet are marked, and the Querying page says
+  which of its functions 0.7.0 has.
 - The website's Spec section opens on the first spec, with every spec in the sidebar (and in the menu on phones),
   instead of a list page. Spec pages are wider, and table cells break long words only when they don't fit.
 - The website's roadmap is a board with a column per status and a small card per milestone; a milestone's page has no

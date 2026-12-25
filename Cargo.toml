@@ -59,6 +59,7 @@ hyper-util = { version = "0.1", features = ["http1", "server-graceful", "service
 subtle = "2"
 zstd = "0.14"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt"] }
 # serde_yaml, maintained by the YAML organization.
 yaml_serde = "0.10"
 serde_path_to_error = "0.1"
