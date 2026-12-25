@@ -371,12 +371,12 @@ change writes its rule set again, a program that changes many should have severa
 **How much each commit writes** (D49, [#490](https://github.com/polythings/timelake/issues/490)). Today it is all of
 the state: 0.4 to 1.8 MB for 100,000 series and three rules. At a commit every 10 s that is up to 16 GB a day, and at
 one a second up to 155 GB, also if few series sent something. The requests are the same whatever the size: a PUT and
-two listings, about $39 a month at one commit a second. The other form is a complete file now and then, and between
-two of them files with only the groups that changed. Each is still the next number, created only if it isn't there, so
-who may write and which file counts stay as they are. The complete form stays until the new kinds have added their
-columns, and both are measured then. At 10 s it is good enough: encoding it takes 0.06 to 0.08 s on a laptop, less than
-1% of the time. At one commit a second that is up to 8% of a core, and there the other form has to show what it saves.
-It saves nothing if every series is in every commit.
+two listings, about $39 a month at one commit a second. The other form is a complete file now and then, and between two
+of them files with only the groups that changed. Each is still the next number, created only if it isn't there, so who
+may write and which file counts stay as they are. The complete form stays until the new kinds have added their columns,
+and both are measured then. At 10 s it is good enough: encoding it takes 0.06 to 0.08 s on a laptop, less than 1% of
+the time. At one commit a second that is up to 8% of a core, and there the other form has to show what it saves. It
+saves nothing if every series is in every commit. How long the upload to S3 takes isn't measured yet for either form.
 
 **A table that is created again** under its old name is another table. Today both have the same files, so a process
 that still knows the old one can take the next number, and the new one then forgets its open incidents. The folder of
@@ -406,50 +406,50 @@ of the decisions below.
 | | Requirement | State | Issue |
 |---|---|---|---|
 | A1 | Enough new rows, over a time, from all of the named series | planned | [#483](https://github.com/polythings/timelake/issues/483) |
-| A2 | `max_delay` for fewer rows | planned | #483 |
-| A3 | A window is complete | planned | #483 |
+| A2 | `max_delay` for fewer rows | planned | [#483](https://github.com/polythings/timelake/issues/483) |
+| A3 | A window is complete | planned | [#483](https://github.com/polythings/timelake/issues/483) |
 | A4 | Nothing came: `after`, and cleared | built | |
-| A4a | … again every `repeat` | planned | #483 |
-| A4b | … series that never sent a row | planned | #483, [#484](https://github.com/polythings/timelake/issues/484) |
-| A4c | … counted from the arrival | planned | #483 |
-| A4d | … noticed within about a second | planned | #483 |
+| A4a | … again every `repeat` | planned | [#483](https://github.com/polythings/timelake/issues/483) |
+| A4b | … series that never sent a row | planned | [#483](https://github.com/polythings/timelake/issues/483), [#484](https://github.com/polythings/timelake/issues/484) |
+| A4c | … counted from the arrival | planned | [#483](https://github.com/polythings/timelake/issues/483) |
+| A4d | … noticed within about a second | planned | [#483](https://github.com/polythings/timelake/issues/483) |
 | A5 | An expected event did not follow | planned | [#482](https://github.com/polythings/timelake/issues/482) |
-| A6 | Too often | planned | #482 |
-| A7 | It is time (cron) | planned | #483 |
-| A8 | Several bad readings in a row | `for` is built, `count` planned | #482 |
-| A9 | Depends on another series of the group | planned | #484 |
-| B1 | A rule for a group | planned | #482 |
-| B2 | Series by exact value and pattern | `where` is built, settings planned | #484 |
-| B3 | Settings and `params` per series, several by key | planned | #484 |
-| B4 | One setting for several groups | planned | #484 |
-| B5 | Signals and occurrences | signals are built, occurrences planned | #482 |
+| A6 | Too often | planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| A7 | It is time (cron) | planned | [#483](https://github.com/polythings/timelake/issues/483) |
+| A8 | Several bad readings in a row | `for` is built, `count` planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| A9 | Depends on another series of the group | planned | [#484](https://github.com/polythings/timelake/issues/484) |
+| B1 | A rule for a group | planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| B2 | Series by exact value and pattern | `where` is built, settings planned | [#484](https://github.com/polythings/timelake/issues/484) |
+| B3 | Settings and `params` per series, several by key | planned | [#484](https://github.com/polythings/timelake/issues/484) |
+| B4 | One setting for several groups | planned | [#484](https://github.com/polythings/timelake/issues/484) |
+| B5 | Signals and occurrences | signals are built, occurrences planned | [#482](https://github.com/polythings/timelake/issues/482) |
 | B6 | Several tables, and rows of other writers | only `missing_data` sees them | [#486](https://github.com/polythings/timelake/issues/486) |
-| C1 | `min_interval` | planned | #482 |
-| C2 | An event has a span and a number of rows | planned | #482 |
-| D1 | Rule sets, replaced in one step | planned | #484 |
-| D2 | Changed without a restart, also one at a time | planned | #484 |
-| D3 | What can't be used is left out and reported | planned | #484 |
-| D4 | `on_change` | planned | #484 |
-| D5 | The newest row is judged after a change | planned | #484 |
-| D6 | `enabled`, and trials without a sink | planned | #484, [#487](https://github.com/polythings/timelake/issues/487) |
-| D7 | Known and retired series | planned | #484 |
-| E1 | SQS and webhooks, then more sinks ([spec 37](0037-data-to-events.md)) | planned | #487 |
-| E2 | At least once, after the events table | planned | #487 |
-| E3 | Refused for good: the dead-letter table | planned | #487 |
-| E4 | `target` is copied and never read | planned | #487 |
-| F1 | Nothing lost or raised twice over a restart | built for today's kinds | #482, #483 |
+| C1 | `min_interval` | planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| C2 | An event has a span and a number of rows | planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| D1 | Rule sets, replaced in one step | planned | [#484](https://github.com/polythings/timelake/issues/484) |
+| D2 | Changed without a restart, also one at a time | planned | [#484](https://github.com/polythings/timelake/issues/484) |
+| D3 | What can't be used is left out and reported | planned | [#484](https://github.com/polythings/timelake/issues/484) |
+| D4 | `on_change` | planned | [#484](https://github.com/polythings/timelake/issues/484) |
+| D5 | The newest row is judged after a change | planned | [#484](https://github.com/polythings/timelake/issues/484) |
+| D6 | `enabled`, and trials without a sink | planned | [#484](https://github.com/polythings/timelake/issues/484), [#487](https://github.com/polythings/timelake/issues/487) |
+| D7 | Known and retired series | planned | [#484](https://github.com/polythings/timelake/issues/484) |
+| E1 | SQS and webhooks, then more sinks ([spec 37](0037-data-to-events.md)) | planned | [#487](https://github.com/polythings/timelake/issues/487) |
+| E2 | At least once, after the events table | planned | [#487](https://github.com/polythings/timelake/issues/487) |
+| E3 | Refused for good: the dead-letter table | planned | [#487](https://github.com/polythings/timelake/issues/487) |
+| E4 | `target` is copied and never read | planned | [#487](https://github.com/polythings/timelake/issues/487) |
+| F1 | Nothing lost or raised twice over a restart | built for today's kinds | [#482](https://github.com/polythings/timelake/issues/482), [#483](https://github.com/polythings/timelake/issues/483) |
 | F2 | A standby takes over within seconds | planned with the Kinesis input | [#450](https://github.com/polythings/timelake/issues/450) |
 | F3 | The state goes along when a shard is split, for sources with named parts | planned | [#485](https://github.com/polythings/timelake/issues/485) |
-| F4 | One event for what was missed | planned | #483 |
+| F4 | One event for what was missed | planned | [#483](https://github.com/polythings/timelake/issues/483) |
 | G1 | Rules in force, and what they wait for | planned | [#488](https://github.com/polythings/timelake/issues/488) |
-| G2 | Metrics by rule and reason, and delays | planned | #488 |
+| G2 | Metrics by rule and reason, and delays | planned | [#488](https://github.com/polythings/timelake/issues/488) |
 | G3 | Health of each series ([spec 37](0037-data-to-events.md)) | planned | [#489](https://github.com/polythings/timelake/issues/489) |
-| R1 | A rule that can't run any more is set aside, and rows go on (review of #473) | planned | #484 |
-| R2 | Beyond the limit of series: nothing raised twice, and it shows | planned | #482 |
-| R3 | A rule that was away begins anew | planned | #484 |
-| R4 | A process of a dropped table leaves the new one's state alone | planned | #482 |
-| R5 | The events table takes a key column that got wider ([spec 37](0037-data-to-events.md)) | planned | #482 |
-| R6 | A commit that a rule failed on is recorded, and looked at again | planned | #482 |
+| R1 | A rule that can't run any more is set aside, and rows go on (review of [#473](https://github.com/polythings/timelake/issues/473)) | planned | [#484](https://github.com/polythings/timelake/issues/484) |
+| R2 | Beyond the limit of series: nothing raised twice, and it shows | planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| R3 | A rule that was away begins anew | planned | [#484](https://github.com/polythings/timelake/issues/484) |
+| R4 | A process of a dropped table leaves the new one's state alone | planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| R5 | The events table takes a key column that got wider ([spec 37](0037-data-to-events.md)) | planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| R6 | A commit that a rule failed on is recorded, and looked at again | planned | [#482](https://github.com/polythings/timelake/issues/482) |
 
 Planned for 100,000 series with three rules each in one process, a commit every 1 to 10 s, and 10,000 settings.
 
