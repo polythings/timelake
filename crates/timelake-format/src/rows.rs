@@ -9,6 +9,7 @@ use std::panic::resume_unwind;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
+use arrow_array::types::TimestampMicrosecondType;
 use arrow_array::{
     Array, ArrayRef, Int32Array, ListArray, MapArray, RecordBatch, StructArray, TimestampMicrosecondArray, UInt32Array,
     UInt64Array, new_null_array,
@@ -677,6 +678,14 @@ pub fn latest_of_sorted(
         .map(|rows| last_per_group(rows, &contract.series_key))
         .collect::<WriteResult<Vec<_>>>()?;
     latest_per_series(schema, contract, &lasts)
+}
+
+/// The newest time in an append (µs since the epoch), of which `latest` has the newest row per series.
+pub fn newest_time(contract: &Contract, latest: Option<&RecordBatch>) -> WriteResult<Option<i64>> {
+    let time = latest.zip(contract.time_column.as_ref()).and_then(|(rows, name)| rows.column_by_name(name));
+    let Some(time) = time else { return Ok(None) };
+    let times = cast(time, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
+    Ok(arrow_arith::aggregate::max(times.as_primitive::<TimestampMicrosecondType>()))
 }
 
 fn too_many_rows(rows: usize) -> WriteError {

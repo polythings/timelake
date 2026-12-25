@@ -214,7 +214,7 @@ pub(crate) struct FaultyStore {
     requests: Arc<Mutex<Requests>>,
     faults: Arc<Mutex<Vec<Fault>>>,
     gates: Arc<Mutex<Vec<Gate>>>,
-    latency: Arc<Mutex<Duration>>,
+    latency: Arc<Latency>,
     open_uploads: Arc<AtomicUsize>,
     deleted: Arc<Mutex<Vec<String>>>,
     read: Arc<Mutex<Vec<String>>>,
@@ -286,11 +286,23 @@ impl FaultyStore {
     /// paused, a test's elapsed time divided by `latency` is the number of requests made one after
     /// another.
     pub(crate) fn set_latency(&self, latency: Duration) {
-        *self.latency.lock().unwrap_or_else(PoisonError::into_inner) = latency;
+        *self.latency.each.lock().unwrap_or_else(PoisonError::into_inner) = latency;
+    }
+
+    /// Like [`Self::set_latency`], with between half and one and a half times `latency` for each request, and
+    /// with one round trip for a batch of deletes, as on S3.
+    pub(crate) fn set_uneven_latency(&self, latency: Duration) {
+        self.set_latency(latency);
+        self.latency.uneven.store(true, Ordering::SeqCst);
+    }
+
+    /// Requests so far, where a batch of deletes is one.
+    pub(crate) fn round_trips(&self) -> usize {
+        self.latency.round_trips.load(Ordering::SeqCst)
     }
 
     async fn round_trip(&self) {
-        round_trip(&self.latency).await;
+        self.latency.round_trip().await;
     }
 
     pub(crate) fn fail(&self, op: Op, pattern: &str) {
@@ -381,10 +393,31 @@ impl FaultyStore {
     }
 }
 
-async fn round_trip(latency: &Mutex<Duration>) {
-    let latency = *latency.lock().unwrap_or_else(PoisonError::into_inner);
-    if !latency.is_zero() {
-        tokio::time::sleep(latency).await;
+/// How long requests take.
+#[derive(Debug, Default)]
+struct Latency {
+    each: Mutex<Duration>,
+    uneven: AtomicBool,
+    round_trips: AtomicUsize,
+}
+
+impl Latency {
+    async fn round_trip(&self) {
+        self.round_trips.fetch_add(1, Ordering::SeqCst);
+        let mut latency = *self.each.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.uneven.load(Ordering::SeqCst) {
+            latency = latency.mul_f64(0.5 + rand::random::<f64>());
+        }
+        if !latency.is_zero() {
+            tokio::time::sleep(latency).await;
+        }
+    }
+
+    /// The round trip of a batch of deletes. Tests that count with an even latency leave it out.
+    async fn deletes(&self) {
+        if self.uneven.load(Ordering::SeqCst) {
+            self.round_trip().await;
+        }
     }
 }
 
@@ -412,7 +445,7 @@ struct FaultyUpload {
     inner: Box<dyn MultipartUpload>,
     path: Path,
     faults: Arc<Mutex<Vec<Fault>>>,
-    latency: Arc<Mutex<Duration>>,
+    latency: Arc<Latency>,
     open_uploads: Arc<AtomicUsize>,
     open: bool,
 }
@@ -435,7 +468,7 @@ impl MultipartUpload for FaultyUpload {
     }
 
     async fn complete(&mut self) -> object_store::Result<PutResult> {
-        round_trip(&self.latency).await;
+        self.latency.round_trip().await;
         check(&self.faults, Op::Complete, &self.path)?;
         let result = self.inner.complete().await?;
         self.close();
@@ -563,8 +596,10 @@ impl ObjectStore for FaultyStore {
                 if fate == Fate::Works { Ok(path) } else { Err(injected(path.as_ref())) }
             }
         };
+        let latency = Arc::clone(&self.latency);
+        let request = futures::stream::once(async move { latency.deletes().await });
         // As the `object_store` crate does it where each object takes a request of its own.
-        locations.map(delete).buffered(10).boxed()
+        request.filter_map(|()| async { None }).chain(locations.map(delete).buffered(10)).boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
@@ -575,7 +610,7 @@ impl ObjectStore for FaultyStore {
         let prefix = prefix.cloned().unwrap_or_default();
         // Lists when the request is through, not when it is made.
         futures::stream::once(async move {
-            round_trip(&latency).await;
+            latency.round_trip().await;
             pass(&gates, Op::List, prefix.as_ref()).await;
             if Requests::next(&requests, Op::List, prefix.as_ref()).await != Fate::Works {
                 return futures::stream::once(async { Err(injected("a listing")) }).boxed();
@@ -924,6 +959,12 @@ pub(crate) fn reopen(store: &Arc<FaultyStore>) -> Lake {
 /// Like [`reopen`], across a network: a put of a version that has no clear answer is sent again.
 pub(crate) fn reopen_remote(store: &Arc<FaultyStore>) -> Lake {
     Lake::with_storage(Storage::from_store(store.clone(), "memory://test").into_remote(), "memory://test/wh")
+}
+
+/// Like [`reopen`], with `timelake_commit_queue=off`.
+pub(crate) fn reopen_without_queue(store: &Arc<FaultyStore>) -> Lake {
+    let storage = Storage::from_store(store.clone(), "memory://test").without_commit_queue();
+    Lake::with_storage(storage, "memory://test/wh")
 }
 
 /// Like [`reopen`], with `timelake_metadata_cache_bytes=<bytes>`.

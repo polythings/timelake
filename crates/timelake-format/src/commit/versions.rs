@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde::de::{Deserializer as _, IgnoredAny, MapAccess, Visitor};
 
 use crate::layout::metadata_version;
+use crate::metadata::Metadata;
 
 /// The newest version of the table, by the metadata files listed at its location.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +158,8 @@ pub(super) struct SnapshotFacts {
     pub(super) snapshot_id: i64,
     #[serde(default)]
     pub(super) sequence_number: i64,
+    #[serde(default)]
+    pub(super) manifest_list: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -170,6 +173,11 @@ impl Facts {
     /// `None` if `metadata` can't be read, or has no `table-uuid`, as the marker of a dropped table.
     pub(super) fn read(metadata: &[u8]) -> Option<Self> {
         serde_json::from_slice(metadata).ok()
+    }
+
+    /// The same, of metadata that was read already.
+    pub(super) fn of(metadata: &Metadata) -> Option<Self> {
+        Self::deserialize(metadata.as_json()).ok()
     }
 
     pub(super) fn is_table(&self, table_uuid: &str) -> bool {
