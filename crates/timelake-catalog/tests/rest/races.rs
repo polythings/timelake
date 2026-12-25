@@ -228,10 +228,7 @@ async fn concurrent_writers_lose_nothing() {
             for i in 0..COMMITS {
                 let row = [(writer * 1000 + i, i32::try_from(writer).unwrap(), 1.0)];
                 if writer % 2 == 0 {
-                    // The engine gives up after ten lost races, which is no loss: it says so.
-                    while let Err(e) = append(&lake.table("iot.r").await.unwrap(), &row).await {
-                        assert!(matches!(e, timelake::Error::Conflict(_)), "{e}");
-                    }
+                    append(&lake.table("iot.r").await.unwrap(), &row).await.unwrap();
                     continue;
                 }
                 loop {

@@ -125,9 +125,9 @@ knows nothing of the catalog puts the same file, so exactly one of the two gets 
 as after any other commit.
 
 - **A lost race** is looked at again: requirements, updates, and the checks below are made anew on the newest version,
-  up to ten times. What still holds is committed there, such as a change of settings. What doesn't is 409
-  `CommitFailedException`, on which engines make the change again. So requirements always hold for the version that the
-  new one is built on.
+  until `commit-timeout` has passed, a minute by default ([spec 2](0002-commits.md)). What still holds is committed
+  there, such as a change of settings. What doesn't is 409 `CommitFailedException`, on which engines make the change
+  again. So requirements always hold for the version that the new one is built on.
 - **An unknown outcome is never 409**, since engines delete their files after that. If the store's answer is lost, the
   version is read back. If that fails too, the answer is 500 `CommitStateUnknownException`. Every other error means that
   nothing was committed: 503 if object storage doesn't answer.
