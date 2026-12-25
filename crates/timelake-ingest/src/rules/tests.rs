@@ -749,28 +749,29 @@ async fn the_events_table_has_every_incident_once() {
 async fn a_sweep_looks_at_the_table_after_it_has_read_the_state() {
     let fixture = Fixture::with("{name: silent, missing_data: {after: 2h}}").await;
     let now = (Utc::now().timestamp_micros() - START) / SECOND;
-    let minutes_ago = |minutes: i64| ("a", now - minutes * 60, false);
+    let minutes_ago = |device, minutes: i64| (device, now - minutes * 60, false);
     let (open, gate) = (Arc::<Gate>::default(), Arc::<Gate>::default());
     open.permits.store(1_000, Ordering::SeqCst);
-    fixture.append(minutes_ago(300)).await;
+    fixture.append(minutes_ago("a", 300)).await;
     let (one, two) = (fixture.of_process(&open).await, fixture.of_process(&gate).await);
     one.sweep(0).await.unwrap();
 
     // The second one is about to read the state while the first one learns that the device is back.
     let mut late = std::pin::pin!(two.sweep(0));
     held_up_after(0, late.as_mut(), &gate).await;
-    fixture.append(minutes_ago(60)).await;
+    fixture.append(minutes_ago("a", 60)).await;
     one.sweep(0).await.unwrap();
     gate.permits.store(1_000, Ordering::SeqCst);
     late.await.unwrap();
 
-    fixture.append(minutes_ago(30)).await;
+    // An event that is there already writes nothing if it comes alone, since the append has the same id again.
+    fixture.append(minutes_ago("a", 20)).await;
+    fixture.append(minutes_ago("b", 150)).await;
     one.sweep(0).await.unwrap();
-    let since = now - 300 * 60;
-    assert_eq!(
-        fixture.events().await,
-        [("a".into(), since + 7_200, true, since), ("a".into(), now - 3_600, false, since)]
-    );
+    let ago = |minutes: i64| now - minutes * 60;
+    let expected = [("a", ago(180), true, ago(300)), ("a", ago(60), false, ago(300)), ("b", ago(30), true, ago(150))];
+    let expected = expected.map(|(device, time, raised, since)| (device.to_string(), time, raised, since));
+    assert_eq!(fixture.events().await, expected);
 }
 
 /// Of two sweeps at the same time, the one that has seen less of the table stores its state first. The other one's
