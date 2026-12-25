@@ -392,6 +392,10 @@ And in a simulation (30 ms ± 50% per request, Tokio's paused clock, 20 s, inlin
 - Without a pause, the median is higher with the queue. Before, it was that of one lucky writer: one that has just
   committed is ahead of those that wait before they try again, and commits again. With 4 to 8 writers in one process,
   the writer with the fewest commits had 5 to 21 of them in 20 s, and has 14 to 26 with the queue.
+- With 32 writers that each want to append once a second, the median rises from 0.9 to 2.7 s, though nothing appends
+  without a pause: they ask for more commits than the table takes, about 9 a second, so nearly every append waits for
+  most of the others. Only more appends per commit would change that
+  ([#563](https://github.com/polythings/timelake/issues/563)).
 - With several processes that append without a pause, a commit whose turn it is can lose to another process many times,
   and those behind it wait as long. So the slowest 1% took longer with 2 processes of 4 writers in the simulation. On S3
   they didn't: 11.9 s instead of 12.5, from 9.8 to 14.0 in the four rounds instead of 11.5 to 15.3.
@@ -415,6 +419,7 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 ## Open questions and issues
 
 - [#39](https://github.com/polythings/timelake/issues/39) Commit: specify how each pair of concurrent operations resolves
+- [#563](https://github.com/polythings/timelake/issues/563) Commits: appends that wait in the queue could go into one commit
 
 ## History
 

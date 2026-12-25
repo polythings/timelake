@@ -126,7 +126,18 @@ Commits that one lake object makes to the same table don’t race. They wait in 
 - The wait counts for [`commit-timeout`](/docs/settings). When that time is up, the commit makes one attempt outside the queue. If that loses to another process, the error says how long it waited.
 - A commit that fails or is cancelled leaves the queue. If the queue doesn’t move for 5 seconds, because a commit is slow or keeps losing to other processes, the ones behind it go on without it.
 - Expiry, and changes of settings and columns, don’t wait in the queue. They race as before.
-- [`timelake_commit_queue=off`](/docs/storage) turns the queue off. The commits then race, and the ones that lose try again. On S3 with 8 writers in one process and an append a second each, half of the appends then took more than 0.4 seconds instead of 0.3, one in twenty more than 2.4 instead of 0.7, and each took 36 requests instead of 14. Without a pause between appends, the median is lower without the queue (0.1 seconds instead of 0.7), since most commits are those of one writer that is ahead of the others, and one in a hundred takes more than 12 seconds instead of 2.6.
+- [`timelake_commit_queue=off`](/docs/storage) turns the queue off. The commits then race, and the ones that lose try again.
+
+What the queue does was measured on S3 with a table of 1,000 files, for one process (times in ms, without the queue → with it):
+
+| Writers | Half of the appends took more than | One in twenty | One in a hundred | Requests per append |
+|---|---|---|---|---|
+| 1 | 79 → 78 | 244 → 220 | 618 → 612 | 14 → 14 |
+| 8, one append a second each | 391 → 264 | 2,391 → 719 | 3,919 → 1,340 | 36 → 14 |
+| 8, without a pause | 85 → 676 | 2,420 → 1,588 | 12,195 → 2,630 | 34 → 15 |
+| 32, one append a second each | 923 → 2,700 | 11,316 → 5,595 | 21,696 → 7,952 | 114 → 15 |
+
+So the slowest appends are faster, and **with more commits than the table takes, about 9 a second here, the median is higher**: each append then waits for its turn, while without the queue some get through at once and others wait far longer. If a process has that many appends, put the rows of several into one with the [ids](#batch-ids) of all of their batches.
 
 ## Head object
 
