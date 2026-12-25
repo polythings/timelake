@@ -208,6 +208,9 @@ fn report(e: &anyhow::Error) -> String {
 async fn run(cli: Cli) -> Result<()> {
     let started = Instant::now();
     let lake = Lake::open(&cli.warehouse, cli.options.into_iter().collect())?;
+    if let Some(warning) = lake.warning() {
+        eprintln!("Warning: {warning}");
+    }
     match cli.cmd {
         Cmd::Create { table, def } => create(&lake, &table, &def).await,
         Cmd::Append { table, files, load } => {

@@ -265,6 +265,23 @@ fn fails(warehouse: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn a_warehouse_is_in_the_folder_that_was_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("readings.csv");
+    std::fs::write(&csv, "time,device,value\n2026-01-01T00:00:00Z,1,1.5\n").unwrap();
+    let import = ["import", "iot.r", csv.to_str().unwrap(), "--time-column", "time", "--series-key", "device"];
+    let [folder, encoded] = ["my lake", "my%20lake"].map(|name| dir.path().join(name));
+    timelake(&folder, &import);
+    assert!(folder.join("iot/r/metadata").is_dir() && !encoded.exists());
+
+    // Timelake 0.7.0 would have written it to the other folder.
+    std::fs::rename(&folder, &encoded).unwrap();
+    let (out, err) = timelake(&folder, &["ls"]);
+    assert_eq!(out.trim(), "iot.r");
+    assert!(err.starts_with("Warning: the tables are in ") && err.lines().count() == 1, "{err}");
+}
+
+#[test]
 fn file_names_in_any_case() {
     let dir = tempfile::tempdir().unwrap();
     let warehouse = dir.path().join("warehouse");
