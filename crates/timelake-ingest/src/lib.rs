@@ -58,7 +58,7 @@ mod pipeline;
 mod prepare;
 mod receipt;
 #[cfg(feature = "http")]
-mod server;
+mod service;
 mod slices;
 mod stats;
 mod target;
@@ -72,4 +72,6 @@ pub use http::HttpServer;
 pub use payload::{Batch, Payload};
 pub use pipeline::{Input, Pipeline, Reservation};
 pub use receipt::{Committed, Receipt, Rejection};
+#[cfg(feature = "http")]
+pub use service::Service;
 pub use stats::Stats;

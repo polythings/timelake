@@ -123,6 +123,51 @@ pub fn data_file_uri(dir: &str, unique: impl Display) -> String {
     format!("{dir}/{unique}.parquet")
 }
 
+/// Whether the file at `uri` has a name that Timelake gives to a file of the table at `location`. Any other file
+/// there is another program's.
+pub fn is_timelakes(location: &str, uri: &str) -> bool {
+    let Some(path) = uri.strip_prefix(location).and_then(|path| path.strip_prefix('/')) else { return false };
+    if let Some(name) = path.strip_prefix("metadata/") {
+        return !name.contains('/') && is_metadata_name(name);
+    }
+    let Some(path) = path.strip_prefix("data/") else { return false };
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let id = name.strip_suffix(".parquet").filter(|id| is_uuid(id));
+    (dir.is_empty() || is_partition_name(dir)) && id.is_some_and(|id| id.as_bytes()[14] == b'7')
+}
+
+/// Whether a file in `metadata/` with this name is one of Timelake's.
+fn is_metadata_name(name: &str) -> bool {
+    let numbered = |start: &str, end: &str| {
+        let parts =
+            name.strip_prefix(start).and_then(|name| name.strip_suffix(end)).and_then(|name| name.split_once('-'));
+        parts.is_some_and(|(number, unique)| number.parse::<i64>().is_ok() && is_uuid(unique))
+    };
+    let manifest = || {
+        let parts = name.strip_suffix("-m.avro").and_then(|name| name.split_at_checked(36));
+        parts.is_some_and(|(unique, kind)| is_uuid(unique) && kind.starts_with('-'))
+    };
+    [HINT_FILE, HEAD_FILE].contains(&name)
+        || metadata_version(name).is_some()
+        || numbered("snap-", ".avro")
+        || numbered("lvi-", ".parquet")
+        || numbered(EXPIRED_FILES, ".json")
+        || manifest()
+}
+
+/// Whether `dir` is `<time>_<chunk>=<label>`.
+fn is_partition_name(dir: &str) -> bool {
+    let field = dir.rsplit_once('=').and_then(|(field, _)| field.rsplit_once('_'));
+    !dir.contains('/') && field.is_some_and(|(_, chunk)| chunk.parse::<Chunk>().is_ok())
+}
+
+/// Whether `s` is a UUID as Timelake writes it: in lowercase, with hyphens.
+fn is_uuid(s: &str) -> bool {
+    let digit = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { digit(b) })
+}
+
 /// The name of a time-series table's partition field, `<time>_<chunk>` as a valid Avro name:
 /// manifests record it as an Avro field, which readers reject otherwise.
 pub fn partition_field_name(time_column: &str, chunk: Chunk) -> String {
@@ -207,6 +252,52 @@ mod tests {
         assert_eq!(partition_dir("s3://b/t", &plain, Some(1)), "s3://b/t/data");
         assert_eq!(data_file_uri("s3://b/t/data", "u"), "s3://b/t/data/u.parquet");
         assert_eq!(partition_field_name("event-time", Chunk::Hour), "event_x2Dtime_hour");
+    }
+
+    /// Of the files at a table's location, those whose names say that Timelake wrote them.
+    #[test]
+    fn own_files() {
+        let t = "s3://b/lake/iot/readings";
+        let (v4, v7) = ("0b0a7f63-6d0e-4a0c-9a43-0b8f5f3d9c11", "01941f29-7c00-7000-8000-0123456789ab");
+        let day = Contract::from_properties(&HashMap::from([
+            (property::TIME_COLUMN.to_string(), "event-time".to_string()),
+            (property::CHUNK.to_string(), "day".to_string()),
+        ]))
+        .unwrap();
+        let own = [
+            metadata_uri(t, 12),
+            hint_uri(t),
+            head_uri(t),
+            manifest_list_uri(t, 7, v4),
+            manifest_uri(t, v4, "added"),
+            last_value_index_uri(t, 7, v4),
+            expired_files_uri(t, 1_766_000_000_000, v4),
+            data_file_uri(&partition_dir(t, &day, Some(20_454)), v7),
+            data_file_uri(&partition_dir(t, &day, None), v7),
+        ];
+        for uri in own {
+            assert!(is_timelakes(t, &uri), "{uri}");
+        }
+        let others = [
+            // Of a table in another Iceberg catalog.
+            format!("metadata/00005-{v4}.metadata.json"),
+            format!("metadata/snap-7-1-{v4}.avro"),
+            format!("metadata/{v4}-m0.avro"),
+            format!("data/time_day=2026-01-01/00000-0-{v4}.parquet"),
+            // Of no table.
+            format!("{v7}.parquet"),
+            format!("data/{v4}.parquet"),
+            format!("data/site=7/{v7}.parquet"),
+            format!("data/a/time_day=2026-01-01/{v7}.parquet"),
+            format!("metadata/old/{v4}-added-m.avro"),
+            "data/readings.parquet".to_string(),
+            "metadata/old/v1.metadata.json".to_string(),
+            "notes.txt".to_string(),
+        ];
+        for path in others {
+            assert!(!is_timelakes(t, &format!("{t}/{path}")), "{path}");
+        }
+        assert!(!is_timelakes(t, &hint_uri("s3://b/lake/iot/readings2")));
     }
 
     #[test]

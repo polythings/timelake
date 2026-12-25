@@ -11,11 +11,11 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
+use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use iceberg::TableCreation;
-use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
+use iceberg::arrow::{arrow_schema_to_schema_auto_assign_ids, schema_to_arrow_schema};
 use iceberg::spec::{
     FormatVersion, Manifest, ManifestEntry, ManifestFile, ManifestList, ManifestStatus, NullOrder, Schema,
     SortDirection, SortField, SortOrder, TableMetadata, TableMetadataBuilder, Transform, UnboundPartitionSpec,
@@ -31,8 +31,9 @@ use crate::head::{self, Codecs, HeadCodec};
 use crate::property;
 use crate::schema::{UTC, normalize_schema};
 use crate::settings::{self, Level};
-use crate::storage::{ETag, Listed, Storage, warehouse_url};
+use crate::storage::{ETag, Listed, Storage};
 use crate::table::{FreshnessCheck, LiveEntry, Table, column_history};
+use crate::warehouse::Warehouse;
 use timelake_format::commit::{Dropped, Newest as NewestVersion, newest_version, same_table};
 use timelake_format::iceberg::{Status, inherit_sequence};
 use timelake_format::layout::{
@@ -101,26 +102,33 @@ pub struct Lake {
 struct LakeInner {
     storage: Storage,
     root: String,
+    warning: Option<String>,
     caches: Caches,
     head_codecs: Codecs,
 }
 
 impl Lake {
     /// Opens (or initializes) a warehouse. `location` is a URL (`s3://bucket/prefix`, `gs://…`,
-    /// `file:///…`) or a local path; `options` are storage options (see [`Storage::open`]).
+    /// `file:///…`) or a local path; `options` are storage options (see [`Storage::open`]). A URL with `file` or `https`
+    /// can be percent-encoded. A prefix in a bucket is taken as it is.
     pub fn open(location: &str, options: HashMap<String, String>) -> Result<Self> {
-        let url = warehouse_url(location)?;
-        let storage = Storage::open(&url, options)?;
-        Ok(Self::with_storage(storage, url.as_str().trim_end_matches('/')))
+        let Warehouse { store, location, warning } = Warehouse::find(location)?;
+        Ok(Self::new(Storage::open(&store, options)?, &location, warning))
     }
 
     /// A lake rooted at `root` on an already opened store.
+    #[cfg(test)]
     pub(crate) fn with_storage(storage: Storage, root: &str) -> Self {
+        Self::new(storage, root, None)
+    }
+
+    fn new(storage: Storage, root: &str, warning: Option<String>) -> Self {
         Self {
             inner: Arc::new(LakeInner {
                 caches: Caches::new(storage.metadata_cache_bytes()),
                 storage,
                 root: root.to_string(),
+                warning,
                 head_codecs: Codecs::default(),
             }),
         }
@@ -131,9 +139,15 @@ impl Lake {
         &self.inner.storage
     }
 
-    /// The warehouse root URI.
+    /// The warehouse root: a URI whose path isn't percent-encoded, like the paths in the tables' metadata.
     pub fn location(&self) -> &str {
         &self.inner.root
+    }
+
+    /// Something about the warehouse that a user should know, to be shown once: that its tables aren't in the folder that
+    /// was named, but in the one that Timelake 0.7.0 and older used.
+    pub fn warning(&self) -> Option<&str> {
+        self.inner.warning.as_deref()
     }
 
     /// How often this process found the table metadata it needed in memory, since the lake was opened.
@@ -222,12 +236,26 @@ impl Lake {
 
     /// Creates a table from an Arrow schema. Arrow types are normalized to what Iceberg supports
     /// (e.g. any timestamp → microseconds, small ints → int, dictionaries → their value type).
+    /// An error if files of another program are where the table would be.
     pub async fn create_table<N>(&self, name: N, schema: &ArrowSchema, opts: TableOptions) -> Result<Table>
     where
         N: TryInto<TableName>,
         Error: From<N::Error>,
     {
         self.create_table_with(&name.try_into()?, schema, opts, HashMap::new()).await
+    }
+
+    /// The columns and the contract that a table has after [`create_table`](Self::create_table), without creating it.
+    /// Options that it refuses are errors here, too.
+    pub fn new_table<N>(&self, name: N, schema: &ArrowSchema, opts: &TableOptions) -> Result<(SchemaRef, Contract)>
+    where
+        N: TryInto<TableName>,
+        Error: From<N::Error>,
+    {
+        let name = name.try_into()?;
+        let metadata = new_table_metadata(&name, &self.table_location(&name), schema, opts, HashMap::new())?;
+        let contract = Contract::from_properties(metadata.properties())?;
+        Ok((Arc::new(schema_to_arrow_schema(metadata.current_schema())?), contract))
     }
 
     /// Creates a table with properties Timelake manages itself (`managed`, unchecked), such as a

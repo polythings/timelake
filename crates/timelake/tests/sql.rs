@@ -43,13 +43,18 @@ async fn queries_run_on_current_thread_runtime() {
     assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.readings").await, 30);
 }
 
-/// A warehouse can be in any folder, such as iCloud's `com~apple~CloudDocs`.
+/// A warehouse can be in any folder, such as iCloud's `com~apple~CloudDocs`, and is in the one that was named.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_warehouse_can_be_in_any_folder() {
     for name in ["a b", "a~b", "a%20b", "a#b", "a?b=c&d", "[a]{b}*", "ü"] {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join(name);
-        std::fs::create_dir(&folder).unwrap();
-        assert_usable(&Lake::open(folder.to_str().unwrap(), HashMap::new()).unwrap()).await;
+        let lake = Lake::open(folder.to_str().unwrap(), HashMap::new()).unwrap();
+        assert_usable(&lake).await;
+        let location = lake.table("iot.readings").await.unwrap().location().to_string();
+        assert_eq!(location, format!("file://{}/iot/readings", folder.canonicalize().unwrap().display()));
+        assert!(folder.join("iot/readings/metadata/v1.metadata.json").exists(), "{name}");
+        let folders: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(folders, [name]);
     }
 }

@@ -90,7 +90,7 @@ repos:
         types_or: [javascript, jsx, ts, tsx, json]
       - id: oxlint
         name: oxlint
-        entry: bunx oxlint --deny-warnings
+        entry: bunx oxlint --deny-warnings --no-error-on-unmatched-pattern  # a commit can have ignored files only
         language: system
         types_or: [javascript, jsx, ts, tsx]
       - id: tsc
