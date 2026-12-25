@@ -1,7 +1,8 @@
+import { FAILED_TITLE } from "@/components/bench-detail/failed-panel"
 import { RunDate, RunTabs, type RunView } from "@/components/bench-run"
 import { SectionHead } from "@/components/section-head"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { TUNING_LABELS, TUNING_NOTES, type Run, runLabel, tuningOf } from "@/lib/benchmarks"
+import { TUNING_LABELS, TUNING_NOTES, type Run, missing, runLabel, tuningOf } from "@/lib/benchmarks"
 import { slugify } from "@/lib/utils"
 
 /**
@@ -70,9 +71,10 @@ function StorageTabs({ views, tuning }: { views: RunView[]; tuning?: string }) {
 
 /**
  * A run's line above its results: its storage where there's no tab to say it, its tuning where there's no switch to
- * say it, its date, and its details behind ⓘ.
+ * say it, its date, its details behind ⓘ, and the systems it has no results for.
  */
 function RunLine({ run, storage, tuning }: { run: Run; storage?: boolean; tuning?: string }) {
+  const without = missing(run).map((m) => m.name)
   return (
     <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted-foreground">
       {storage && <span className="font-mono tracking-[0.06em] text-foreground uppercase">{runLabel(run)}</span>}
@@ -86,6 +88,14 @@ function RunLine({ run, storage, tuning }: { run: Run; storage?: boolean; tuning
         </>
       )}
       <RunDate run={run} />
+      {without.length > 0 && (
+        <a
+          href={`#${slugify(FAILED_TITLE)}`}
+          className="text-foreground underline decoration-dotted underline-offset-4"
+        >
+          No results from {new Intl.ListFormat("en").format(without)}
+        </a>
+      )}
     </p>
   )
 }

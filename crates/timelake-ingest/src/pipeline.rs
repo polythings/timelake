@@ -10,7 +10,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 
-use crate::commit::Committer;
+use crate::commit::{Committer, Seen};
 use crate::config::{Config, TableConfig};
 use crate::dead_letter::DeadLetters;
 use crate::destination::{AppendError, Destination, LakeTable};
@@ -141,6 +141,7 @@ impl Pipeline {
             dead_letters: Arc::new(dead_letters),
             steps: steps.clone(),
             counters: counters.clone(),
+            seen: Seen::default(),
         };
         let worker = Worker {
             limits: config.buffer,

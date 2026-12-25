@@ -79,6 +79,10 @@ impl Destination for Watched {
         self.table.append(parts).await
     }
 
+    async fn known(&self, ids: &[String]) -> Result<Vec<bool>, AppendError> {
+        self.table.known(ids).await
+    }
+
     async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
         self.table.rows(id).await
     }
