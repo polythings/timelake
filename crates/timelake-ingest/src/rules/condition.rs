@@ -109,8 +109,9 @@ mod tests {
 
     fn condition(sql: &str) -> Result<Condition, String> {
         let schema = DFSchema::try_from(rows().schema()).unwrap();
-        let session = Session::new(Lake::open("/nothing/is/read", HashMap::new()).unwrap());
-        Condition::new(&session, &schema, sql)
+        let folder = tempfile::tempdir().unwrap();
+        let lake = Lake::open(folder.path().to_str().unwrap(), HashMap::new()).unwrap();
+        Condition::new(&Session::new(lake), &schema, sql)
     }
 
     /// A row the condition fails on counts for nothing, and takes no other row with it.
