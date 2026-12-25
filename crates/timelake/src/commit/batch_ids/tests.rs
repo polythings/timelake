@@ -15,10 +15,12 @@ use crate::testing::commits::{append, devices, expire, expiring, make_lists_due,
 use crate::testing::{FaultyStore, Op, T0, batch, faulty_lake, no_maintenance, opts, reopen};
 use crate::{AppendOptions, Error, MaintainOptions, Table, summary};
 
+mod numbers;
+
 /// Appends the batches `ids` in one commit, each of which is the row of its number. Whether it was a duplicate.
 async fn send(table: &Table, ids: &[i32]) -> crate::Result<(Table, bool)> {
     let rows: Vec<_> = ids.iter().map(|i| batch(&[(T0 + i64::from(*i), *i, f64::from(*i))])).collect();
-    let batch_ids = ids.iter().map(ToString::to_string).collect();
+    let batch_ids = ids.iter().map(|id| id.to_string().into()).collect();
     let (table, report) = table.append(&rows, AppendOptions { batch_ids, ..no_maintenance() }).await?;
     Ok((table, report.commit.duplicate))
 }
@@ -76,7 +78,7 @@ async fn an_append_of_several_batches_is_written_once() {
     // One id by itself, as before, and beside others.
     let one = |id: &str, ids: &[&str]| AppendOptions {
         batch_id: Some(id.into()),
-        batch_ids: ids.iter().map(ToString::to_string).collect(),
+        batch_ids: ids.iter().map(|id| (*id).into()).collect(),
         ..no_maintenance()
     };
     let row = [batch(&[(T0 + 6, 6, 6.0)])];
@@ -163,7 +165,7 @@ async fn an_ingestions_state_is_carried_on() {
     };
     let with = |i: i32, props: &[(&str, &str)]| {
         let o = AppendOptions {
-            batch_ids: vec![i.to_string(), format!("{i}-2")],
+            batch_ids: vec![i.to_string().into(), format!("{i}-2").into()],
             properties: props.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
             ..no_maintenance()
         };

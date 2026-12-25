@@ -19,6 +19,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::history::RolledBack;
+use crate::ingest_state::Stored;
 use crate::keys::KeyIds;
 use crate::name::TableName;
 use crate::value::{
@@ -126,6 +127,8 @@ pub enum Kind {
     KeyIds,
     /// Ranges of sequence numbers ([`RolledBack`]).
     SequenceRanges,
+    /// The state of an ingestion, as JSON ([`crate::ingest_state`]).
+    IngestState,
 }
 
 impl Kind {
@@ -155,6 +158,7 @@ impl Kind {
             Self::Version => parses::<FormatVersion>(s),
             Self::KeyIds => parses::<KeyIds>(s),
             Self::SequenceRanges => parses::<RolledBack>(s),
+            Self::IngestState => parses::<Stored>(s),
         }
     }
 }
@@ -176,7 +180,7 @@ impl fmt::Display for Kind {
             Self::HeadFormat => "codec name or none",
             Self::Version => "semantic version",
             Self::Location => "file location",
-            Self::RollupAggregates | Self::KeyIds => "JSON",
+            Self::RollupAggregates | Self::KeyIds | Self::IngestState => "JSON",
             Self::SequenceRanges => "ranges",
         })
     }
@@ -784,6 +788,16 @@ pub static SETTINGS: &[Setting] = &[
         description: "The file with the batch ids of expired snapshots. Expiry writes it.",
     },
     Setting {
+        name: "ingest-state",
+        kind: Kind::IngestState,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "What an ingestion keeps in the table, such as the numbers of its batches, and the sequence number \
+                      of the snapshot that has it, too. Every commit writes it. It is for when that snapshot has \
+                      expired, and later commits were made by another engine.",
+    },
+    Setting {
         name: "format-version",
         kind: Kind::Version,
         default: DefaultValue::Derived("the current format for new tables; 0.1.0 if absent"),
@@ -869,6 +883,7 @@ mod tests {
             property::BATCH_ID_RETENTION,
             property::MAX_BATCH_IDS,
             property::BATCH_ID_RECORD,
+            property::INGEST_STATE,
             property::FORMAT_VERSION,
             property::KEY_FIELD_IDS,
             property::ROLLUPS,
@@ -891,7 +906,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 48, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 49, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

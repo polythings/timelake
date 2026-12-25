@@ -155,6 +155,25 @@ def test_append_of_several_batches(lake: timelake.Lake, table: timelake.Table) -
     assert table.append(readings(), batch_id="b3")["duplicate"] is False
 
 
+def test_a_batch_is_known_by_its_number(lake: timelake.Lake) -> None:
+    settings = {"max-snapshots": "1", "min-snapshots": "1", "batch-id-retention": "off"}
+    properties = {f"timelake.{name}": value for name, value in settings.items()}
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", properties=properties)
+    assert table.batch_number("line 1") is None
+    for number in (1, 3):
+        table.append(readings(), batch_id=f"b{number}", batch_number=("line 1", number), maintain=False)
+    table.append(readings(), maintain=False)
+    assert table.maintain()["snapshots_expired"] > 0
+    assert table.append(readings(), batch_id="b1")["duplicate"] is False, "the id alone is forgotten"
+    table = timelake.Lake(lake.location).table("iot.readings")
+    for number, duplicate in ((1, True), (2, True), (3, True), (4, False)):
+        result = table.append(readings(), batch_id="again", batch_number=("line 1", number))
+        assert result["duplicate"] is duplicate
+        assert table.batch_number("line 1") == max(number, 3)
+    with pytest.raises(ValueError, match="batch_id"):
+        table.append(readings(), batch_number=("line 1", 5))
+
+
 def test_a_batch_is_known_after_its_snapshot_expired(lake: timelake.Lake) -> None:
     settings = {"timelake.max-snapshots": "1", "timelake.min-snapshots": "1"}
     table = lake.create_table("iot.readings", SCHEMA, time_column="time", properties=settings)

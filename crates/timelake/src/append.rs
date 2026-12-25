@@ -14,7 +14,7 @@ use crate::maintain::{MaintainOptions, MaintainReport};
 use crate::query::all_rows;
 use crate::storage::Uploads;
 use crate::table::{LiveEntry, Table};
-use timelake_format::batch_ids::{Named, distinct};
+use timelake_format::batch_ids::{BatchId, Named, distinct};
 use timelake_format::rows::{PartitionRows, sort_and_split};
 
 use crate::write::{row_groups, write_partition, writer_properties};
@@ -31,7 +31,10 @@ pub struct AppendOptions {
     /// The ids of several batches, appended as one. They are committed with the rows, all or none. If the table
     /// knows them all, nothing is written; if it knows some of them only, that is an [`Error::BatchesKnown`], and
     /// nothing is written either.
-    pub batch_ids: Vec<String>,
+    ///
+    /// Batches can have numbers beside their ids ([`BatchId::number`]). The table knows those without a time limit, and
+    /// an input has to append its batches in the order of their numbers.
+    pub batch_ids: Vec<BatchId>,
     /// Override the table's `timelake.auto-maintain`.
     pub maintain: Option<bool>,
     /// Extra snapshot summary properties. Those whose names start with `timelake.ingest.` are the state of an
@@ -91,14 +94,13 @@ impl Table {
         let mut paths: Vec<String> = files.iter().map(|f| f.file_path().to_string()).collect();
 
         let mut props = opts.properties;
-        let batch_ids = distinct(opts.batch_id.into_iter().chain(opts.batch_ids));
-        if let Some(named) = Named::new(&batch_ids, self.location(), uuid::Uuid::new_v4())? {
-            props.extend([named.property]);
-            if let Some((uri, bytes)) = named.file {
-                uploads.put(self.lake().storage(), &uri, bytes.into())?;
-                batch_ids::remember(self, &uri, &batch_ids);
-                paths.push(uri);
-            }
+        let batch_ids = distinct(opts.batch_id.into_iter().map(BatchId::from).chain(opts.batch_ids));
+        let named = Named::new(&batch_ids, self.location(), uuid::Uuid::new_v4())?;
+        props.extend(named.properties);
+        if let Some((uri, bytes)) = named.file {
+            uploads.put(self.lake().storage(), &uri, bytes.into())?;
+            batch_ids::remember(self, &uri, &batch_ids);
+            paths.push(uri);
         }
         let committed = commit(self, Change::Append { files, latest, batch_ids }, props, uploads).await;
         if !matches!(&committed, Ok((_, info)) if !info.duplicate) && !matches!(committed, Err(Error::CommitUnknown(_)))
@@ -136,6 +138,14 @@ impl Table {
     /// that snapshot has expired.
     pub async fn find_batches(&self, ids: &[String]) -> Result<HashMap<String, Option<i64>>> {
         batch_ids::find(self, ids).await
+    }
+
+    /// The number of the last batch of the input `of` that this version of the table has
+    /// ([`timelake_format::batch_ids::BatchNumber`]), `None` if it has none. A batch with this number or a lower one is
+    /// a duplicate. After a rollback, the number is lower, as the rows are gone: they can be appended again. Another
+    /// writer may have committed since ([`Table::refresh`]).
+    pub fn batch_number(&self, of: &str) -> Option<u64> {
+        batch_ids::ingest_state(self).batch_number(of)
     }
 
     /// The rows that the append with the snapshot `snapshot_id` wrote, in the table's present schema and in no

@@ -17,7 +17,10 @@ use timelake::arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader
 use timelake::arrow::datatypes::{DataType, FieldRef, Fields, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
 use timelake::datafusion::prelude::SessionConfig;
-use timelake::{AppendOptions, Chunk, Error, MaintainSteps, QueryResult, Session, TableOptions, UpgradeOptions};
+use timelake::{
+    AppendOptions, BatchId, BatchNumber, Chunk, Error, MaintainSteps, QueryResult, Session, TableOptions,
+    UpgradeOptions,
+};
 
 create_exception!(
     timelake,
@@ -437,8 +440,13 @@ impl Table {
         Ok(Arc::unwrap_or_clone(schema).into_pyarrow(py)?.unbind())
     }
 
+    /// The number of the last batch of `input` that this version of the table has.
+    fn batch_number(&self, input: &str) -> Option<u64> {
+        lock(&self.inner).batch_number(input)
+    }
+
     /// Appends Arrow data as one commit and returns commit statistics.
-    #[pyo3(signature = (data, batch_id=None, maintain=None, batch_ids=None))]
+    #[pyo3(signature = (data, batch_id=None, maintain=None, batch_ids=None, batch_number=None))]
     fn append<'py>(
         &self,
         py: Python<'py>,
@@ -446,10 +454,16 @@ impl Table {
         batch_id: Option<String>,
         maintain: Option<bool>,
         batch_ids: Option<Vec<String>>,
+        batch_number: Option<(String, u64)>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let batches = read_batches(data)?;
-        let batch_ids = batch_ids.unwrap_or_default();
-        let options = AppendOptions { batch_id, batch_ids, maintain, ..AppendOptions::default() };
+        let number = batch_number.map(|(of, number)| BatchNumber { of, number });
+        let batch = match (batch_id, number) {
+            (None, Some(_)) => return Err(PyValueError::new_err("batch_number is the number of the batch batch_id")),
+            (id, number) => id.map(|id| BatchId { id, number }),
+        };
+        let batch_ids = batch.into_iter().chain(batch_ids.into_iter().flatten().map(BatchId::from)).collect();
+        let options = AppendOptions { batch_ids, maintain, ..AppendOptions::default() };
         let (version, result) = self.commit(py, |table| async move {
             let (table, result) = table.append(&batches, options).await?;
             let version = table.version();

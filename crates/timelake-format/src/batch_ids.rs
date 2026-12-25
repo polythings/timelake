@@ -6,6 +6,8 @@
 //! - Expiry removes snapshots. Before it does, it adds their ids to the table's [`BatchIdRecord`], a
 //!   file that a table property names (`timelake.batch-id-record`), so an id is known for longer than
 //!   its snapshot is kept. The record is bounded by [`Limits`]: the oldest ids go first.
+//! - A batch can have a number, too. The table keeps the last one of each input, without a limit, as part of the
+//!   ingestion's state ([`crate::ingest_state`]).
 //!
 //! Both files are Parquet, so `DuckDB` can say whether a batch is in a table.
 
@@ -23,6 +25,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::contract::duration_millis;
 use crate::error::{WriteError, WriteResult};
+use crate::ingest_state::{IngestState, batch_number_key};
 use crate::layout::batch_ids_uri;
 use crate::store::Store;
 use crate::{Contract, lvi, property, summary};
@@ -38,8 +41,42 @@ pub const READS_AT_ONCE: usize = 32;
 /// Bytes of ids a record keeps at most: what every process that appends with batch ids loads.
 const MAX_ID_BYTES: usize = 4 << 20;
 
+/// A batch, as a table recognises it when it is sent again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchId {
+    /// Its id. The table knows it for `batch-id-retention`.
+    pub id: String,
+    /// Its number, if its sender numbers the batches. The table knows it for good.
+    pub number: Option<BatchNumber>,
+}
+
+/// The number of a batch, for an input that numbers its batches and appends them in that order.
+///
+/// A table keeps the last number of each input. A batch with that number or a lower one counts as known, also if the
+/// table never had it. So one that is late must not be left behind: append it before those with higher numbers. Numbers
+/// may be left out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchNumber {
+    /// Whose batches they are: the name of the input.
+    pub of: String,
+    /// The number.
+    pub number: u64,
+}
+
+impl From<String> for BatchId {
+    fn from(id: String) -> Self {
+        Self { id, number: None }
+    }
+}
+
+impl From<&str> for BatchId {
+    fn from(id: &str) -> Self {
+        id.to_string().into()
+    }
+}
+
 /// Which of an append's batches a table has.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Known {
     /// Those that it has.
     ids: Vec<String>,
@@ -48,6 +85,26 @@ pub struct Known {
 }
 
 impl Known {
+    /// Of `batches`, those whose number the `state` has reached, and the ids of the others, to look for.
+    pub fn by_number(batches: &[BatchId], state: impl FnOnce() -> IngestState) -> (Self, Vec<String>) {
+        if batches.iter().all(|batch| batch.number.is_none()) {
+            return (Self::of(&[], |_| false), batches.iter().map(|batch| batch.id.clone()).collect());
+        }
+        let state = state();
+        let reached = |BatchNumber { of, number }: &BatchNumber| state.batch_number(of).is_some_and(|n| n >= *number);
+        let (known, others): (Vec<_>, Vec<_>) =
+            batches.iter().partition(|batch| batch.number.as_ref().is_some_and(reached));
+        let ids = |batches: Vec<&BatchId>| batches.into_iter().map(|batch| batch.id.clone()).collect();
+        (Self { ids: ids(known), all: true }, ids(others))
+    }
+
+    /// What is known of both appends, as one.
+    #[must_use]
+    pub fn and(mut self, other: Self) -> Self {
+        self.ids.extend(other.ids);
+        Self { ids: self.ids, all: self.all && other.all }
+    }
+
     /// Of `ids`, those that the table `has`.
     fn of(ids: &[String], has: impl Fn(&str) -> bool) -> Self {
         let known: Vec<String> = ids.iter().filter(|id| has(id)).cloned().collect();
@@ -69,33 +126,48 @@ impl Known {
     }
 }
 
-/// The ids of an append, each once.
-pub fn distinct(ids: impl IntoIterator<Item = String>) -> Vec<String> {
+/// The batches of an append, each once.
+pub fn distinct(batches: impl IntoIterator<Item = BatchId>) -> Vec<BatchId> {
     let mut seen = HashSet::new();
-    ids.into_iter().filter(|id| seen.insert(id.clone())).collect()
+    batches.into_iter().filter(|batch| seen.insert(batch.id.clone())).collect()
+}
+
+/// The last number of each input in `batches`, as the properties of the snapshot that has them.
+fn numbers(batches: &[BatchId]) -> impl Iterator<Item = (String, String)> {
+    let mut last: HashMap<&str, u64> = HashMap::new();
+    for BatchNumber { of, number } in batches.iter().filter_map(|batch| batch.number.as_ref()) {
+        let last = last.entry(of).or_default();
+        *last = (*last).max(*number);
+    }
+    last.into_iter().map(|(of, number)| (batch_number_key(of), number.to_string()))
 }
 
 /// How a snapshot says which batches it has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Named {
-    /// The summary's property.
-    pub property: (String, String),
-    /// The file that it names, to write with the data, if there is one.
+    /// The summary's properties.
+    pub properties: Vec<(String, String)>,
+    /// The file that they name, to write with the data, if there is one.
     pub file: Option<(String, Vec<u8>)>,
 }
 
 impl Named {
-    /// For an append with `ids` ([`distinct`]) to the table at `location`. `None` without an id.
-    pub fn new(ids: &[String], location: &str, unique: impl Display) -> WriteResult<Option<Self>> {
-        Ok(match ids {
+    /// For an append of `batches` ([`distinct`]) to the table at `location`.
+    pub fn new(batches: &[BatchId], location: &str, unique: impl Display) -> WriteResult<Self> {
+        let mut properties: Vec<_> = numbers(batches).collect();
+        let file = match batches {
             [] => None,
-            [id] => Some(Self { property: (summary::BATCH_ID.into(), id.clone()), file: None }),
-            ids => {
-                let uri = batch_ids_uri(location, unique);
-                let file = encode(ids.iter().map(String::as_str))?;
-                Some(Self { property: (summary::BATCH_IDS.into(), uri.clone()), file: Some((uri, file)) })
+            [batch] => {
+                properties.push((summary::BATCH_ID.into(), batch.id.clone()));
+                None
             }
-        })
+            batches => {
+                let uri = batch_ids_uri(location, unique);
+                properties.push((summary::BATCH_IDS.into(), uri.clone()));
+                Some((uri, encode(batches.iter().map(|batch| batch.id.as_str()))?))
+            }
+        };
+        Ok(Self { properties, file })
     }
 }
 
@@ -487,19 +559,48 @@ mod tests {
         assert_eq!(is_duplicate(["old1", "a", "old2"]), Err(owned(["old1", "old2"]).into()));
     }
 
+    /// The batch `id`, number `number` of the input `of`.
+    fn numbered(id: &str, of: &str, number: u64) -> BatchId {
+        BatchId { id: id.into(), number: Some(BatchNumber { of: of.into(), number }) }
+    }
+
+    /// The number tells it, whatever the id. Batches without a known number are looked for by their ids.
+    #[test]
+    fn a_number_that_was_reached_is_known() {
+        let state = || IngestState::in_summary(&map(&[("timelake.ingest.batch-number.a", "7")]));
+        let known = |batches: &[BatchId]| {
+            let (known, ids) = Known::by_number(batches, state);
+            (known.ids.clone(), ids.clone(), known.and(Known::of(&ids, |id| id.starts_with("old"))).is_duplicate().ok())
+        };
+        let ids = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+        for (batches, reached, others, duplicate) in [
+            (vec![numbered("x", "a", 7), numbered("y", "a", 1)], ids(&["x", "y"]), vec![], Some(true)),
+            (vec![numbered("x", "a", 8), numbered("y", "b", 1)], vec![], ids(&["x", "y"]), Some(false)),
+            (vec![numbered("old", "a", 8), "old2".into()], vec![], ids(&["old", "old2"]), Some(true)),
+            (vec![numbered("x", "a", 7), "old".into()], ids(&["x"]), ids(&["old"]), Some(true)),
+            (vec![numbered("x", "a", 7), numbered("y", "a", 8)], ids(&["x"]), ids(&["y"]), None),
+            (vec![], vec![], vec![], Some(false)),
+        ] {
+            assert_eq!(known(&batches), (reached, others, duplicate), "{batches:?}");
+        }
+        let (_, ids) = Known::by_number(&["x".into()], || panic!("nothing has a number"));
+        assert_eq!(ids, ["x"]);
+    }
+
     #[test]
     fn a_snapshot_names_its_batches() {
-        let named = |ids: &[String]| Named::new(ids, "s3://b/t", "u").unwrap();
-        assert_eq!(named(&[]), None);
-        let one = named(&distinct(owned(["a", "a"]))).unwrap();
-        assert_eq!(one, Named { property: (summary::BATCH_ID.into(), "a".into()), file: None });
-        let ids = distinct(owned(["b", "a", "b"]));
-        assert_eq!(ids, owned(["b", "a"]));
-        let several = named(&ids).unwrap();
+        let named = |batches: &[BatchId]| Named::new(batches, "s3://b/t", "u").unwrap();
+        assert_eq!(named(&[]), Named { properties: vec![], file: None });
+        let one = named(&distinct(["a".into(), "a".into()]));
+        assert_eq!(one, Named { properties: vec![(summary::BATCH_ID.into(), "a".into())], file: None });
+        let batches = distinct([numbered("b", "x", 9), "a".into(), "b".into(), numbered("c", "x", 8)]);
+        assert_eq!(batches.iter().map(|batch| batch.id.as_str()).collect::<Vec<_>>(), ["b", "a", "c"]);
+        let several = named(&batches);
         let (uri, bytes) = several.file.unwrap();
         assert_eq!(uri, "s3://b/t/metadata/batch-ids-u.parquet");
-        assert_eq!(several.property, (summary::BATCH_IDS.into(), uri));
-        assert_eq!(decode(bytes.into()).unwrap(), ids.into_iter().collect());
+        let last = ("timelake.ingest.batch-number.x".into(), "9".into());
+        assert_eq!(several.properties, [last, (summary::BATCH_IDS.into(), uri)]);
+        assert_eq!(decode(bytes.into()).unwrap(), owned(["a", "b", "c"]).into());
     }
 
     #[test]

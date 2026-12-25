@@ -32,8 +32,8 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
 use timelake::storage::Storage;
 use timelake::{
-    AppendOptions, Lake, MaintainOptions, MaintainReport, Session, Table, TableOptions, UpgradeOptions, UpgradeStep,
-    property,
+    AppendOptions, BatchId, BatchNumber, Lake, MaintainOptions, MaintainReport, Session, Table, TableOptions,
+    UpgradeOptions, UpgradeStep, property,
 };
 use timelake_format::Contract;
 use timelake_format::append::{AppendOptions as SharedAppend, append};
@@ -5268,8 +5268,8 @@ async fn shared_writer_reports_an_unreadable_file() {
 // --- Batch ids (spec 2, #48) ---
 
 /// The rows and the ids of the batches `ids`: each is the row of its number.
-fn batches(ids: &[i32]) -> (Vec<RecordBatch>, Vec<String>) {
-    (ids.iter().map(|i| value(*i)).collect(), ids.iter().map(ToString::to_string).collect())
+fn batches(ids: &[i32]) -> (Vec<RecordBatch>, Vec<BatchId>) {
+    (ids.iter().map(|i| value(*i)).collect(), ids.iter().map(|id| id.to_string().into()).collect())
 }
 
 /// The engine appends the batches `ids`, as a process of its own. Whether they were known, or which of them.
@@ -5472,6 +5472,72 @@ async fn both_writers_carry_an_ingestions_state_on() {
         })
     });
     assert_eq!(offsets.collect::<Vec<_>>(), [["1", ""], ["1", "2"], ["1", "2"], ["1", "2"]]);
+}
+
+/// The number of a batch is known to both writers when nothing else of the batch is left, also after other engines
+/// committed: their snapshots don't have it, and the last one that did has expired.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_writers_know_a_batch_by_its_number() {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    let numbered = |number: u64| {
+        vec![BatchId { id: format!("b{number}"), number: Some(BatchNumber { of: "plant/line 1".into(), number }) }]
+    };
+    for engine_expires in [true, false] {
+        let (dir, lake) = temp_lake();
+        let mut o = opts();
+        for (key, value) in [
+            (timelake::property::SNAPSHOT_RETENTION, "0s"),
+            (timelake::property::MIN_SNAPSHOTS, "1"),
+            (timelake::property::BATCH_ID_RETENTION, "off"),
+        ] {
+            o.properties.insert(key.into(), value.into());
+        }
+        let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        let host = EngineHost::new(&lake);
+        let load = async || TableState::load(&&host, t.location()).await.unwrap();
+        let shared = async |number: u64| {
+            let options = SharedAppend { batch_ids: numbered(number), ..shared_no_maintenance() };
+            let sent = append(&&host, load().await, &[value(i32::try_from(number).unwrap())], &options).await;
+            sent.unwrap().1.commit.duplicate
+        };
+        let engine = async |number: u64| {
+            let options = AppendOptions { batch_ids: numbered(number), ..no_maintenance() };
+            let table = open(dir.path()).table("iot.r").await.unwrap();
+            let sent = table.append(&[value(i32::try_from(number).unwrap())], options).await.unwrap();
+            timelake::flush().await;
+            sent.1.commit.duplicate
+        };
+        assert!(!engine(1).await && !shared(2).await);
+        // Two snapshots without the state, as another engine leaves them, and the property as it was before.
+        let before = open(dir.path()).table("iot.r").await.unwrap();
+        let state = before.metadata().properties()[timelake::property::INGEST_STATE].clone();
+        let newest = append_values(before, 10..12).await;
+        change_metadata(&dir, &newest, |metadata| {
+            for snapshot in metadata["snapshots"].as_array_mut().unwrap() {
+                if snapshot["sequence-number"].as_i64() > Some(2) {
+                    let summary = snapshot["summary"].as_object_mut().unwrap();
+                    summary.retain(|key, _| !key.starts_with("timelake."));
+                }
+            }
+            metadata["properties"][timelake::property::INGEST_STATE] = state.into();
+        });
+        if engine_expires {
+            open(dir.path()).table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
+            timelake::flush().await;
+        } else {
+            maintain(&&host, load().await, &SharedMaintain::default()).await.unwrap();
+        }
+        let summaries = open(dir.path()).table("iot.r").await.unwrap();
+        let has_state = |key: &String| key.starts_with("timelake.ingest.");
+        let compacted = summaries.current_snapshot().unwrap().summary().additional_properties.keys().any(has_state);
+        assert!(compacted && summaries.metadata().snapshots().count() == 1, "engine: {engine_expires}");
+        for number in [1, 2] {
+            assert!(engine(number).await && shared(number).await, "{number}, engine: {engine_expires}");
+        }
+        assert!(!shared(3).await && engine(3).await && !engine(4).await && shared(4).await);
+        assert_eq!(values(dir.path()).await, expected((1..5).chain(10..12)), "engine: {engine_expires}");
+    }
 }
 
 /// Where the two copies of a reading are.

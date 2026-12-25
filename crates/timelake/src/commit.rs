@@ -499,12 +499,13 @@ impl<'a> SnapshotWriter<'a> {
             .with_sequence_number(self.sequence_number)
             .with_timestamp_ms(chrono::Utc::now().timestamp_millis())
             .with_manifest_list(list_uri.clone())
-            .with_summary(Summary { operation: operation(self.change), additional_properties: summary })
+            .with_summary(Summary { operation: operation(self.change), additional_properties: summary.clone() })
             .with_schema_id(metadata.current_schema_id())
             .build();
         let property = self.change.property(self.base.contract()).into_iter().collect();
-        let metadata = self.base.next_metadata().set_branch_snapshot(snapshot, "main")?;
-        let metadata = metadata.set_properties(property)?.build()?.metadata;
+        let metadata = self.base.next_metadata().set_branch_snapshot(snapshot, "main")?.set_properties(property)?;
+        let metadata = batch_ids::store_ingest_state(self.base, metadata, &summary, self.sequence_number)?;
+        let metadata = metadata.build()?.metadata;
         Ok(Prepared { metadata, manifest_list: (list_uri, list), manifests: manifests.entries, index })
     }
 

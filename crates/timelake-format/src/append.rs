@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use arrow_array::RecordBatch;
 
 use crate::AutoMaintainBy;
-use crate::batch_ids::{self, Named};
+use crate::batch_ids::{self, BatchId, Named};
 use crate::commit::{Change, CommitInfo, commit};
 use crate::error::{WriteError, WriteResult};
 use crate::file::{FileStats, FileWriter, writer_properties};
@@ -32,7 +32,7 @@ pub struct AppendOptions {
     /// The ids of several batches, appended as one. They are committed with the rows, all or none. If the table
     /// knows them all, nothing is written; if it knows some of them only, that is a
     /// [`WriteError::BatchesKnown`], and nothing is written either.
-    pub batch_ids: Vec<String>,
+    pub batch_ids: Vec<BatchId>,
     /// Extra snapshot summary properties.
     pub properties: HashMap<String, String>,
     /// Override the table's `auto-maintain`.
@@ -70,9 +70,10 @@ pub async fn append<H: Host>(
     let rows: usize = partitions.iter().flat_map(|(_, b)| b).map(RecordBatch::num_rows).sum();
     let touched: HashSet<Option<i32>> = partitions.iter().map(|(p, _)| *p).collect();
     let latest = latest_of_sorted(&table.schema, &table.contract, &partitions)?;
-    let batch_ids = batch_ids::distinct(opts.batch_id.iter().chain(&opts.batch_ids).cloned());
-    let named = if rows == 0 { None } else { Named::new(&batch_ids, &table.location, uuid_v4(host))? };
-    let (named, ids_file) = named.map_or((None, None), |named| (Some(named.property), named.file));
+    let batch_id = opts.batch_id.iter().map(|id| id.as_str().into());
+    let batch_ids = batch_ids::distinct(batch_id.chain(opts.batch_ids.iter().cloned()));
+    let Named { properties: named, file: ids_file } = Named::new(&batch_ids, &table.location, uuid_v4(host))?;
+    let ids_file = ids_file.filter(|_| rows > 0);
     let mut files = vec![];
     let mut footers = vec![];
     let write_rows = async {

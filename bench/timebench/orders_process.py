@@ -65,10 +65,11 @@ class Client:
         """Drops a table."""
         self.lake.drop_table(table)
 
-    def append(self, name: str, first: int, batch_id: str | None = None) -> int:
-        """Appends one row; returns the version."""
+    def append(self, name: str, first: int, batch_id: str | None = None, number: int | None = None) -> int:
+        """Appends one row, as the batch ``number`` of an input if there is one; returns the version."""
         row = {"time": [START + dt.timedelta(seconds=first)], "name": [name], "value": [float(first)]}
-        return self.held.append(pa.table(row, schema=SCHEMA), batch_id=batch_id)["version"]
+        options = {} if number is None else {"batch_number": ("input", number)}  # older releases don't have it
+        return self.held.append(pa.table(row, schema=SCHEMA), batch_id=batch_id, **options)["version"]
 
     def many(self, name: str, first: int, commits: int) -> int:
         """Appends one row per commit; returns the last version."""

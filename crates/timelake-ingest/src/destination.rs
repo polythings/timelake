@@ -123,7 +123,7 @@ impl Destination for LakeTable {
 
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
         let table = self.lock().clone();
-        let batch_ids = parts.iter().map(|part| part.id.clone()).collect();
+        let batch_ids = parts.iter().map(|part| part.id.clone().into()).collect();
         let options = AppendOptions { batch_ids, ..AppendOptions::default() };
         let rows: Vec<RecordBatch> = parts.iter().flat_map(|part| part.rows.iter().cloned()).collect();
         let (table, result) = match table.append(&rows, options).await {

@@ -74,16 +74,17 @@ SCENARIOS = {
     "undeleted": "expiry has committed, but the metadata file of the writer's version is still there",
     "unclear": "the PUT that commits gets no clear answer, or arrives twice",
     "again": "a batch is sent again after many commits by others, when the table has forgotten its id",
+    "numbered": "a batch with a number is sent again under another id, after many commits by others",
     "takeback": "a writer deletes the version it wrote after the drop, and goes on when others have written more",
     "retention": "a process that drops old partitions is held, while others append a reading of a new series as old",
     "restart": "a rollup is refreshed after a rollback of its table, beside a refresh that began before the rollback",
 }
-LEAST = {"dropper": 40, "creator": 20, "cold": 4, "unclear": 4, "below": 4, "gap": 3}
+LEAST = {"dropper": 40, "creator": 20, "cold": 4, "unclear": 4, "below": 4, "gap": 3, "numbered": 6}
 """The fewest orders that these have; the others in ``SCENARIOS`` have 2. A group that runs fewer has failed: it has
 missed what it is about."""
-NOT_JS = ("dropper", "creator", "unread", "restart")
-"""What the JavaScript writer is never in: it creates and drops no tables, holds one only once it has appended, and
-refreshes no rollups."""
+NOT_JS = ("dropper", "creator", "unread", "numbered", "restart")
+"""What the JavaScript writer is never in: it creates and drops no tables, holds one only once it has appended, has no
+option for the number of a batch, and refreshes no rollups."""
 QUICK = (
     *(f"fresh/{e}" for e in ("many", "lose", "drop-0", "used-2")),
     *(f"behind/{e}" for e in ("one", "many", "kill", "drop", "drop-5")),
@@ -1132,6 +1133,71 @@ class Orders:
             want = state.rows | {"w": 1, "old": state.rows["old"] + self.life.many}
             self.go_on(result, want)
             yield result
+
+    def another_engine(self) -> None:
+        """Another engine commits a snapshot of the same rows, and expires all others: it has nothing of Timelake's."""
+        version, key = max(self.versions().items())
+        metadata = json.loads(self.objects()[key])
+        [now] = [s for s in metadata["snapshots"] if s["snapshot-id"] == metadata["current-snapshot-id"]]
+        sequence = metadata["last-sequence-number"] + 1
+        summary = {"operation": "append", "engine-name": "another"}
+        new = now | {"snapshot-id": now["snapshot-id"] + 1, "sequence-number": sequence, "summary": summary}
+        new["parent-snapshot-id"] = now["snapshot-id"]
+        metadata |= {
+            "last-sequence-number": sequence,
+            "current-snapshot-id": new["snapshot-id"],
+            "snapshots": [new],
+            "refs": {"main": {"snapshot-id": new["snapshot-id"], "type": "branch"}},
+            "snapshot-log": [{"snapshot-id": new["snapshot-id"], "timestamp-ms": new["timestamp-ms"]}],
+        }
+        with self.bucket.lock:
+            name = key.replace(f"v{version}.", f"v{version + 1}.")
+            self.require(name not in self.bucket.objects, "another engine's version is free")
+            self.bucket.objects[name] = json.dumps(metadata).encode()
+
+    def numbered(self) -> Iterator[Result]:
+        """A batch is sent again when only its number is known: under another id, as if the first was forgotten.
+
+        Also by a writer that was held at its commit, while another process wrote the batch. The snapshots of another
+        engine don't have the number, and with it the last one that does expires.
+        """
+        for by in ("the same process", "a new process", "a process held at its commit"):
+            for engine in (False, True):
+                result = Result("numbered", f"by {by}{', after another engine' if engine else ''}")
+                step = self.steps("fresh").commit
+                writer, state = self.start("fresh")
+                first = writer
+                if by == "a process held at its commit":
+                    self.gate.reset(held_from(step))
+                    writer.send("append", "w", 0, "again", 1)
+                    self.require(self.gate.reached.wait(PATIENCE), "the writer never came to its commit")
+                    result.request = str(self.gate.met)
+                    first = self.reader  # the other processes can be of a release without numbers
+                    first.do("open", TABLE)
+                first.do("append", "w", 0, BATCH, 1)
+                self.holder.do("open", TABLE)
+                self.holder.do("many", "old", 5000, self.life.many)
+                if engine:
+                    self.direct.gate.settle()
+                    self.another_engine()
+                    self.require(not self.remembers("timelake.ingest.batch-number.input"), "no snapshot has the number")
+                if by == "a process held at its commit":
+                    self.gate.open()
+                    sent = writer.answer()
+                else:
+                    if by == "a new process":
+                        writer = self.writer()
+                        writer.do("open", TABLE)
+                    sent = writer.call("append", "w", 0, "again", 1)
+                if "error" in sent:
+                    writer.call("refresh")
+                    result.expect(writer.call("append", "w", 0, "again", 1), STUCK, "sent again, after a refresh")
+                want = state.rows | {"w": 1, "old": state.rows["old"] + self.life.many}
+                result.compare(self.rows(), want, "after it was sent again")
+                if result.expect(writer.call("append", "next", 0, "next", 2), STUCK, "the next batch"):
+                    want["next"] = 1
+                self.go_on(result, want)
+                yield result
 
     def takeback(self) -> Iterator[Result]:
         """A writer finds its version below a drop, and the new table has gone on when the writer does.

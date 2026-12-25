@@ -20,11 +20,13 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use lakekit_core::StoreError;
 
+use crate::batch_ids::BatchId;
 use crate::error::{WriteError, WriteResult};
 use crate::iceberg::{
     DataFile, Entry, ManifestContext, ManifestFile, ManifestWrite, Status, manifest_file, read_manifest_list,
     write_manifest, write_manifest_list,
 };
+use crate::ingest_state::IngestState;
 use crate::layout::{
     last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri, metadata_version,
 };
@@ -77,7 +79,7 @@ pub enum Change<D, E> {
         /// Newest row per series in them; `None` drops the index (it can't be kept correct).
         latest: Option<RecordBatch>,
         /// The batches that the rows are, each once. If the table has them already, nothing is committed.
-        batch_ids: Vec<String>,
+        batch_ids: Vec<BatchId>,
     },
     /// Remove files and add files with the same rows (compaction). Each added file keeps the data
     /// sequence number in `sequence_numbers` (the newest of the files it replaces), so files
@@ -162,7 +164,7 @@ impl<D, E> Change<D, E> {
     }
 
     /// The batches it adds. Only appends have some.
-    pub fn batch_ids(&self) -> &[String] {
+    pub fn batch_ids(&self) -> &[BatchId] {
         match self {
             Self::Append { batch_ids, .. } => batch_ids,
             _ => &[],
@@ -225,23 +227,6 @@ impl FileTotals {
 pub fn is_carried(key: &str) -> bool {
     [summary::ROLLUP_SOURCE_SNAPSHOT, summary::ROLLUP_SOURCE_SEQUENCE, summary::ROLLUP_FIELD_IDS].contains(&key)
         || key.starts_with(summary::INGEST_STATE)
-}
-
-/// Puts an ingestion's state into the `current` snapshot's summary, which [`snapshot_summary`] builds on, if that has none:
-/// another engine's commit doesn't carry it on. It is that of the newest of `summaries` with some, those of the
-/// snapshot's ancestors, newest first.
-pub fn carry_ingest_state<'a, S: BuildHasher>(
-    current: &mut HashMap<String, String, S>,
-    summaries: impl IntoIterator<Item = &'a HashMap<String, String>>,
-) {
-    let of_ingest = |key: &String| key.starts_with(summary::INGEST_STATE);
-    if current.keys().any(of_ingest) {
-        return;
-    }
-    if let Some(newest) = summaries.into_iter().find(|s| s.keys().any(of_ingest)) {
-        let state = newest.iter().filter(|(k, _)| of_ingest(k));
-        current.extend(state.map(|(k, v)| (k.clone(), v.clone())));
-    }
 }
 
 /// The counters of a manifest, as its entry in the manifest list has them. One that isn't there is 0.
@@ -837,7 +822,7 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
     let manifests = write_manifests(host, base, change, snapshot_id, uploads).await?;
     let mut base_summary = base.summary(host).await?;
     if let Some(summary) = &mut base_summary {
-        carry_ingest_state(summary, base.metadata.ancestors().iter().map(|s| &s.summary));
+        base.ingest_state().add_to(summary);
     }
     let action = change.index_action(base_summary.as_ref(), base.contract.time_column.is_some());
     let index = new_index(host, base, action, snapshot_id, uploads).await?;
@@ -854,6 +839,7 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
     let by_field_id_after = base.metadata.by_field_id_after();
     let current = BaseSnapshot { summary: base_summary.as_ref(), by_field_id_after };
     let summary = snapshot_summary(props, &current, index.location.as_deref(), added, removed);
+    let state = IngestState::in_summary(&summary).property(sequence_number)?;
     // Snapshot and metadata logs must stay in time order, so a writer whose clock is behind the
     // last one's dates its commit at the table's last update.
     let now = host.now_ms().max(base.metadata.last_updated_ms());
@@ -872,6 +858,9 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
     let first_of_engine = base.contract.dropped_before.is_none() && !base.contract.rollups.is_empty();
     if let Some((key, value)) = change.property(&base.contract).filter(|_| !first_of_engine) {
         metadata = metadata.with_property(&key, Some(&value))?;
+    }
+    if state.is_some() || base.metadata.properties().contains_key(property::INGEST_STATE) {
+        metadata = metadata.with_property(property::INGEST_STATE, state.as_deref())?;
     }
     // Loaded first: metadata this Timelake can't load is never committed.
     let table = TableState::from_metadata(&base.location, base.version + 1, metadata)?;
@@ -1054,8 +1043,8 @@ mod tests {
 
     #[test]
     fn only_appends_are_checked_for_their_batch_id() {
-        let batch_ids = vec!["b1".to_string()];
-        assert_eq!(TestChange::Append { files: vec![], latest: None, batch_ids }.batch_ids(), ["b1"]);
+        let batch_ids = vec![BatchId::from("b1")];
+        assert_eq!(TestChange::Append { files: vec![], latest: None, batch_ids }.batch_ids(), [BatchId::from("b1")]);
         let delete = TestChange::Delete { removed: vec![], lvi_cutoff: None, dropped_before: None };
         assert_eq!(delete.batch_ids().len(), 0);
     }
@@ -1117,11 +1106,6 @@ mod tests {
         let (at_5, at_6) = (summary(&[(offset, "5"), ("timelake.ingest.epoch", "1")]), summary(&[(offset, "6")]));
         let s = snapshot_summary(&at_6, &base(&at_5), None, FileTotals::default(), FileTotals::default());
         assert_eq!((s[offset].as_str(), s["timelake.ingest.epoch"].as_str()), ("6", "1"));
-        let mut of_other_engine = summary(&[(summary::TOTAL_RECORDS, "3")]);
-        carry_ingest_state(&mut of_other_engine, [&summary(&[]), &at_6, &at_5]);
-        assert_eq!((of_other_engine[offset].as_str(), of_other_engine.len()), ("6", 2));
-        carry_ingest_state(&mut of_other_engine, [&at_5]);
-        assert_eq!(of_other_engine[offset], "6");
 
         // Nothing added or removed: no change counters, and totals saturate rather than wrap.
         let nothing = BaseSnapshot::<std::hash::RandomState> { summary: None, by_field_id_after: 0 };

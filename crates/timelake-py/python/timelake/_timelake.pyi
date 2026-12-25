@@ -201,6 +201,7 @@ class Table:
         batch_id: str | None = None,
         maintain: bool | None = None,
         batch_ids: Sequence[str] | None = None,
+        batch_number: tuple[str, int] | None = None,
     ) -> AppendResult:
         """Appends Arrow data as one commit.
 
@@ -214,14 +215,23 @@ class Table:
             maintain: Overrides the table's auto-maintenance setting for this append.
             batch_ids: The ids of several batches that ``data`` holds. They are committed together. If the table knows
                 them all, the append is a duplicate.
+            batch_number: The name of an input and the number of the batch ``batch_id`` there, for an input that numbers
+                its batches and appends them in that order. The table knows the last number of each input without a
+                time limit. A batch with that number or a lower one is a duplicate, also if the table never had it.
 
         Raises:
-            ValueError: The data doesn't fit the table schema.
+            ValueError: The data doesn't fit the table schema, or there is a ``batch_number`` without a ``batch_id``.
             BatchesKnownError: The table knows some of the ``batch_ids``, its ``known``, and not the others. Nothing was
                 written. Append the rows of the other batches.
             ConflictError: A concurrent commit could not be rebased.
             RuntimeError: "commit outcome unknown": the rows may be in the table or not. Append them again with the
                 same batch id.
+        """
+
+    def batch_number(self, input: str) -> int | None:
+        """The number of the last batch of ``input`` in this version of the table, or None if it has none.
+
+        A rollback lowers it, as it takes the rows out of the table. Call ``refresh()`` before for the newest version.
         """
 
     def maintain(

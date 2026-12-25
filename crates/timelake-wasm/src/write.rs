@@ -399,7 +399,7 @@ impl Writer {
             let batches = rows(table.schema.clone()).map_err(|e| to_js_err(&e))?;
             let opts = AppendOptions {
                 batch_id: options.batch_id,
-                batch_ids: options.batch_ids,
+                batch_ids: options.batch_ids.into_iter().map(Into::into).collect(),
                 properties: options.properties,
                 maintain: options.maintain,
                 max_compact_bytes: Some(options.max_compact_bytes.map_or(DEFAULT_MAX_COMPACT_BYTES, byte_count)),

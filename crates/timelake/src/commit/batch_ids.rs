@@ -1,5 +1,5 @@
 //! Which batches a table has ([`timelake_format::batch_ids`], spec 2), with the files that say so in the cache
-//! of metadata files.
+//! of metadata files, and the state of an ingestion ([`timelake_format::ingest_state`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -7,9 +7,10 @@ use std::sync::Arc;
 use futures::StreamExt;
 use iceberg::spec::{SnapshotRef, TableMetadataBuilder};
 use timelake_format::batch_ids::{
-    BatchIdRecord, Committed, Known, Leaving, Limits, NextRecord, READS_AT_ONCE, Sources, decode,
+    BatchId, BatchIdRecord, Committed, Known, Leaving, Limits, NextRecord, READS_AT_ONCE, Sources, decode,
 };
-use timelake_format::commit::carry_ingest_state;
+use timelake_format::history::Commit;
+use timelake_format::ingest_state::IngestState;
 use timelake_format::maintain::{Replaced, RunLists};
 
 use super::history;
@@ -26,9 +27,33 @@ mod tests;
 pub(super) async fn base_summary(table: &Table) -> Result<Option<HashMap<String, String>>> {
     let mut summary = table.summary().await?;
     if let Some(summary) = &mut summary {
-        carry_ingest_state(summary, history(table).map(|s| &s.summary().additional_properties));
+        ingest_state(table).add_to(summary);
     }
     Ok(summary)
+}
+
+/// The state that ingestions have in the table.
+pub(crate) fn ingest_state(table: &Table) -> IngestState {
+    let commit =
+        |s: &SnapshotRef| Commit { id: s.snapshot_id(), parent: s.parent_snapshot_id(), sequence: s.sequence_number() };
+    let history = history(table).map(|s| (commit(s), &s.summary().additional_properties));
+    IngestState::of(history, table.metadata().properties(), &table.contract().rolled_back)
+}
+
+/// Makes the metadata that `builder` builds from that of `table` have the state of its new snapshot, which has the
+/// number `sequence_number` and this `summary`.
+pub(super) fn store_ingest_state(
+    table: &Table,
+    builder: TableMetadataBuilder,
+    summary: &HashMap<String, String>,
+    sequence_number: i64,
+) -> Result<TableMetadataBuilder> {
+    let key = property::INGEST_STATE.to_string();
+    Ok(match IngestState::in_summary(summary).property(sequence_number)? {
+        Some(state) => builder.set_properties([(key, state)].into())?,
+        None if table.metadata().properties().contains_key(&key) => builder.remove_properties(&[key])?,
+        None => builder,
+    })
 }
 
 /// Where the record of the batch ids of expired snapshots is.
@@ -36,12 +61,15 @@ pub(crate) fn record_uri(table: &Table) -> Option<&String> {
     table.metadata().properties().get(property::BATCH_ID_RECORD)
 }
 
-/// Which of the batches `ids` the table has. An error if a file that says it is missing, as `table` can be an
-/// outdated version.
-pub(super) async fn known(table: &Table, ids: &[String]) -> Result<Known> {
-    if ids.is_empty() {
-        return Ok(Known::default());
-    }
+/// Which of `batches` the table has. An error if a file that says it is missing, as `table` can be an outdated
+/// version.
+pub(super) async fn known(table: &Table, batches: &[BatchId]) -> Result<Known> {
+    let (known, ids) = Known::by_number(batches, || ingest_state(table));
+    if ids.is_empty() { Ok(known) } else { Ok(known.and(known_ids(table, &ids).await?)) }
+}
+
+/// Which of the `ids` the table has.
+async fn known_ids(table: &Table, ids: &[String]) -> Result<Known> {
     let summaries = history(table).map(|s| &s.summary().additional_properties);
     let sources = Sources::of(summaries, table.metadata().properties());
     if sources.suffice(ids) {
@@ -95,8 +123,8 @@ pub(crate) async fn find(table: &Table, ids: &[String]) -> Result<HashMap<String
 }
 
 /// Keeps what this process writes to `uri`, a name that nobody has used: the next append doesn't read it.
-pub(crate) fn remember(table: &Table, uri: &str, ids: &[String]) {
-    let ids = MetadataFile::BatchIds(Arc::new(ids.iter().cloned().collect()));
+pub(crate) fn remember(table: &Table, uri: &str, batches: &[BatchId]) {
+    let ids = MetadataFile::BatchIds(Arc::new(batches.iter().map(|batch| batch.id.clone()).collect()));
     table.lake().caches().metadata.insert(uri.to_string(), ids);
 }
 
