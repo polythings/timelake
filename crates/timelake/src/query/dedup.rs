@@ -149,7 +149,8 @@ pub(super) struct Split {
 /// What [`DedupExec`] hashes to pick a row's slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SplitBy {
-    /// The series: each series whole in one slice, sorted by time.
+    /// The series: each series whole in one slice, sorted by time. Without a series key, all rows are one series, and
+    /// the other slices have none.
     Series,
     /// The whole key, series and time: every core busy when a query reads few series.
     Key,
@@ -257,7 +258,7 @@ impl DedupExec {
         // Copies share the series, so splitting by it alone is enough, and leaves each series whole
         // in one slice, sorted by time: what windows and groups by series need downstream. When a
         // query reads only a few series, splitting by the whole key keeps every core busy.
-        let by = if split.by == SplitBy::Series && keys.len() > 1 { &keys[..keys.len() - 1] } else { &keys[..] };
+        let by = if split.by == SplitBy::Series { &keys[..keys.len() - 1] } else { &keys[..] };
         let hash = by.iter().map(|&k| Arc::new(Column::new(schema.field(k).name(), k)) as Arc<dyn PhysicalExpr>);
         let partitioning = Partitioning::Hash(hash.collect(), split.slices.max(1));
         let order = order_of_groups(&schema, ordering.clone());
@@ -279,6 +280,11 @@ impl DedupExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    /// Whether each series' rows are all in one slice, in the order of their time.
+    pub(super) fn keeps_series_whole(&self) -> bool {
+        self.split_by == SplitBy::Series
     }
 }
 

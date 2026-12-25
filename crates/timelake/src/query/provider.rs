@@ -342,7 +342,7 @@ impl<'a> Scan<'a> {
                 READ_DEDUP_STRATEGY.of(self.state.config().options(), self.table.contract())
             };
             plans.push(match strategy {
-                ReadDedupStrategy::Merge => self.deduplicated(reads.deduplicated, key_filters)?,
+                ReadDedupStrategy::Merge => self.deduplicated(reads.deduplicated, key_filters, in_series_order)?,
                 ReadDedupStrategy::KeysFirst => self.keys_first(reads.deduplicated, key_filters)?,
             });
         }
@@ -392,11 +392,9 @@ impl<'a> Scan<'a> {
         let keys = table.contract().sort_columns();
         let key_positions = keys.iter().map(|k| read_schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
         let ordering = ranked.ordering(&read_schema, &order)?;
-        // Without a series key the whole table is one series: one slice.
-        let slices = if table.contract().series_key.is_empty() { 1 } else { state.config().target_partitions() };
         // The dedup operator's split and merge, keeping every row: declared, so the optimizer keeps
         // the order (a bare repartition it would drop and split the files again).
-        let split = Split { slices, by: SplitBy::Series };
+        let split = Split { slices: state.config().target_partitions(), by: SplitBy::Series };
         let merged = Arc::new(DedupExec::try_new(plan, key_positions, ordering, split, Keep::All)?);
         project(merged, requested.len())
     }
@@ -451,6 +449,12 @@ impl<'a> Scan<'a> {
         let sorted = files.iter().all(|f| self.in_key_order(f));
         let groups = self.file_groups(files, n_groups, spread)?;
         let one_file_per_group = groups.iter().all(|g| g.len() == 1);
+        let mut groups: Vec<FileGroup> = groups.into_iter().map(FileGroup::new).collect();
+        if spread == Spread::InTime {
+            // With fewer partitions than cores, DataFusion would deal the batches out to all of them in turns, and each
+            // would have pieces of every stretch.
+            groups.resize_with(target, FileGroup::default);
+        }
 
         let mut options = state.table_options().parquet.clone();
         let pushdown = self.filter_pushdown();
@@ -460,7 +464,7 @@ impl<'a> Scan<'a> {
         stats.num_rows = Precision::Exact(usize::try_from(total_rows).unwrap_or(usize::MAX));
         let mut builder = self
             .parquet(ParquetSource::new(schema.clone()), options)
-            .with_file_groups(groups.into_iter().map(FileGroup::new).collect())
+            .with_file_groups(groups)
             .with_statistics(stats)
             .with_projection_indices(projection.cloned())?
             .with_limit(if filters.is_empty() { limit } else { None })
@@ -546,8 +550,14 @@ impl<'a> Scan<'a> {
     /// Scans files that may share keys, strategy merge: each file's rows with its commit rank, split
     /// by a hash of the series so every copy of a key lands in the same slice, each slice merged by
     /// `(series…, time, rank)` on its own, and the newest write of each key kept. `key_filters` (on
-    /// key columns only) remove rows before the merge, and prune row groups and pages.
-    fn deduplicated(&self, files: Vec<LiveEntry>, key_filters: &[Expr]) -> DfResult<Arc<dyn ExecutionPlan>> {
+    /// key columns only) remove rows before the merge, and prune row groups and pages. `in_series_order`: each series
+    /// whole in one slice, also if that leaves others without rows.
+    fn deduplicated(
+        &self,
+        files: Vec<LiveEntry>,
+        key_filters: &[Expr],
+        in_series_order: bool,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let Scan { table, state, projection, .. } = *self;
         let schema = table.schema();
         let keys = table.contract().sort_columns();
@@ -558,10 +568,11 @@ impl<'a> Scan<'a> {
         let read_schema = plan.schema();
         let key_positions = keys.iter().map(|k| read_schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
         let ordering = ranked.ordering(&read_schema, &order)?;
-        let slices = state.config().target_partitions();
         let series = &keys[..keys.len().saturating_sub(usize::from(table.contract().time_column.is_some()))];
-        let by =
-            if series_values(key_filters, series).is_none_or(|n| n >= slices) { SplitBy::Series } else { SplitBy::Key };
+        let slices = state.config().target_partitions();
+        // One key column, the time or that of a table without a time column, isn't split by the others.
+        let few_series = keys.len() == 1 || series_values(key_filters, series).is_some_and(|n| n < slices);
+        let by = if few_series && !in_series_order { SplitBy::Key } else { SplitBy::Series };
         let plan = Arc::new(DedupExec::try_new(plan, key_positions, ordering, Split { slices, by }, Keep::Latest)?);
         project(plan, requested.len())
     }

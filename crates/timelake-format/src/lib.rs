@@ -65,6 +65,8 @@ pub mod sort;
 pub mod store;
 #[cfg(feature = "write")]
 pub mod table;
+#[cfg(feature = "write")]
+pub mod text;
 pub mod types;
 pub mod value;
 pub mod version;

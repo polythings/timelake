@@ -142,7 +142,28 @@ encoder holds a compressor and a dictionary, too.
 
 **Measured** (c8gd.2xlarge, 8 cores, local disk, one full `timelake maintain`, CPU time and peak of the process):
 
-@MEASURED@
+| Files, rows of each, and numbers in a row | Before | Now |
+|---|---|---|
+| 24 not in order, 160,000 × 102, 180 MB | 3.2 s, 12.9 s CPU, 5.5 GB | 4.6 s, 15.7 s CPU, 1.5 GB |
+| 24 not in order, 50,000 × 7, 5 MB | 0.18 s, 0.55 s CPU, 204 MB | 0.16 s, 0.51 s CPU, 170 MB |
+| 1 not in order, 400,000 × 102, 18 MB | 0.84 s, 1.47 s CPU, 1.1 GB | 0.79 s, 1.43 s CPU, 0.9 GB |
+| 1 not in order, 4,000,000 × 3, 4 MB | 1.43 s, 1.69 s CPU, 584 MB | 1.41 s, 1.67 s CPU, 452 MB |
+| 24 in order, 160,000 × 102, 206 MB | 2.4 s, 9.6 s CPU, 1.2 GB | 2.4 s, 10.0 s CPU, 1.0 GB |
+| 24 in order, 50,000 × 7, 16 MB | 0.14 s, 0.36 s CPU, 168 MB | 0.15 s, 0.38 s CPU, 187 MB |
+| 4 in order, 1,000,000 × 20, 60,000 different values, 164 MB | 1.02 s, 4.20 s CPU, 547 MB | 0.99 s, 4.16 s CPU, 583 MB |
+
+The first row is the case in which the rows don't fit into the limit as they are. It takes 1.2 times the CPU for less than
+a third of the memory. The codec of the runs decides both how much CPU that takes and how many files fit:
+
+| Runs of 128 MiB, first row | CPU | Peak | Size of a run, by the size of its file |
+|---|---|---|---|
+| ZSTD level 1, batches of 8,192 rows (chosen) | 1.23 × | 1.5 GB | 0.8 to 1.8 times, up to 4.8 if few texts repeat |
+| ZSTD level 1, batches of 4,096 rows | 1.32 × | 1.4 GB | the same |
+| LZ4, batches of 8,192 rows | 1.07 × | 1.4 GB | 1.0 to 3.5 times, up to 11.7 if few texts repeat |
+| LZ4, batches of 4,096 rows | 1.10 × | 1.3 GB | the same |
+
+ZSTD it is, since more files fit into a merge, and a file that fits doesn't stay behind. ZSTD with runs of 64 MiB took 1.4
+times the CPU and 1.8 GB, and with 192 MiB 1.3 times and 1.4 GB.
 
 With `0`, nothing is merged. The TypeScript writer has a limit of its own, 24 MiB, since a Worker has 128 MB for
 everything.

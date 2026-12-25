@@ -303,6 +303,13 @@ mod tests {
         assert_eq!(pieces(&c, &files, 30, 2), done((0..7).map(|n| (n, n + 1)).collect(), 7, vec![], true));
     }
 
+    /// A file that didn't fit beside others is tried once more, with all the room.
+    #[test]
+    fn a_file_that_did_not_fit_beside_others_is_tried_alone() {
+        let files = [unsorted(1, 10), unsorted(2, 10)];
+        assert_eq!(pieces(&contract(), &files, 55, 3), done(vec![(0, 1), (1, 2)], 3, vec![], true));
+    }
+
     #[test]
     fn a_piece_ends_with_a_commit() {
         let c = contract();

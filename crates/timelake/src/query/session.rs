@@ -80,8 +80,9 @@ impl Session {
             .with_default_features()
             .with_optimizer_rule(Arc::new(LatestRewrite))
             .with_optimizer_rule(Arc::new(super::newest::NewestFirst))
-            .with_optimizer_rule(Arc::new(super::series_order::SeriesOrder))
+            // Before the rule that sorts readings: rollups answer aggregates of a scan, not of rows that are sorted.
             .with_optimizer_rule(Arc::new(RollupRewrite { routes: routes.clone() }))
+            .with_optimizer_rule(Arc::new(super::series_order::SeriesOrder))
             .with_optimizer_rule(Arc::new(super::shared_state::SharedState))
             .with_optimizer_rule(Arc::new(super::asof::AsofFilterPushdown))
             .with_analyzer_rule(Arc::new(super::asof::AsofRule))
@@ -238,9 +239,10 @@ impl Session {
 
     /// Creates rollup `name` defined by `query` and computes it. Returns the rows written.
     async fn create_rollup(&self, name: &TableName, query: &str, options: Options) -> Result<u64> {
-        // Plan the definition as written, not routed to another rollup.
+        // Plan the definition as written: not routed to another rollup, and each function on its own.
         let mut config = self.ctx.copied_config();
         config.options_mut().set("timelake.rollup_routing", "false")?;
+        config.options_mut().set("timelake.shared_signal_state", "false")?;
         let planner = Session::with_config(self.lake.clone(), config);
         let Some(Statement::Sql(select)) = only(planner.parse(query)?) else {
             return Err(Error::invalid(format!("rollup {name}: AS must be followed by one SELECT")));
@@ -448,7 +450,10 @@ impl datafusion::execution::context::QueryPlanner for Planner {
         session: &dyn datafusion::catalog::Session,
     ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
-        let planner = DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(super::asof::AsofPlanner)]);
+        let planner = DefaultPhysicalPlanner::with_extension_planners(vec![
+            Arc::new(super::asof::AsofPlanner),
+            Arc::new(super::in_time_order::InTimeOrderPlanner),
+        ]);
         let plan = async {
             check_time_buckets(logical_plan, session.config_options()).await?;
             let plan = split_map_entries(logical_plan)?;
