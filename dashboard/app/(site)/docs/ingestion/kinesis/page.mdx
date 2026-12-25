@@ -133,7 +133,7 @@ With `start: oldest`, the default, the first process reads what the stream still
 
 One process reads the stream, and any others wait. So a rolling update can start the new process before the old one ends, and a second one can run as a standby. Several processes don’t read faster than one. One that waits says so in its log and in its [metrics](#metrics), and it is `/ready`, or an update would never end.
 
-- When the process that reads is told to stop, it commits what it has begun and lets the next one go on at once.
+- When the process that reads is told to stop, it commits what it has begun and gives up its place. The next one goes on within a third of `takeover_after`, which is 10 s by default.
 - When it ends otherwise, another one takes over after `takeover_after`. The clocks of the machines aren’t compared.
 
 With other inputs in the same pipeline, such as HTTP, only the Kinesis input waits, and the others go on in each process.
