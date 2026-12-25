@@ -3,10 +3,11 @@
 //! hasn't removed yet.
 //!
 //! Every file is sorted by the key and free of duplicates on its own (a write keeps the last of
-//! equal keys), so only files of one partition whose key bounds overlap can share a key (if other
-//! programs changed the table, see [`apart_in_time`]). Such files are read with their commit rank as a constant column, split by a hash of the series (every copy
-//! of a key lands in the same slice), each slice merged by `(series…, time, rank)`, and [`DedupExec`]
-//! keeps the last row of each key in each slice.
+//! equal keys), so only files of one partition whose key bounds overlap can share a key. If another
+//! program changed the table, the partition may not tell (see [`apart_in_time`]). Such files are read
+//! with their commit rank as a constant column, split by a hash of the series (every copy of a key
+//! lands in the same slice), each slice merged by `(series…, time, rank)`, and [`DedupExec`] keeps
+//! the last row of each key in each slice.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;

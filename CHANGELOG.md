@@ -158,8 +158,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Queries on such a table gave a row twice if it had been written again in the other partitioning, `latest` could return
   the old version, and rollups counted both, without an error
   ([#528](https://github.com/polythings/timelake/issues/528)). Queries now look for older versions by the files' time and
-  key bounds if the table's metadata has a partitioning that isn't Timelake's. A rollup that an
-  earlier release filled from such rows keeps the wrong sums: drop it and create it again.
+  key bounds if the table's metadata has a partitioning that isn't Timelake's. A rollup that an earlier release filled
+  from such rows keeps the wrong sums: drop it and create it again.
 - A warehouse is in the folder that you name ([#323](https://github.com/polythings/timelake/issues/323)). If the path had
   a space, `%`, `#`, `?`, `{`, `}`, or a letter such as `ü`, Timelake wrote to another folder beside it, whose name had
   the encoded character: `/data/my lake` became `/data/my%20lake`. The tables' metadata has the path as it is now, too,
