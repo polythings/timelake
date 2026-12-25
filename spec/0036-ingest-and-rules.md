@@ -3,7 +3,7 @@ number: 36
 title: Ingestion and rules
 area: Services
 status: in-progress
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [unreleased]
 related: [2, 11, 14, 37, 42]
 issues: [48, 109, 110, 270, 426, 446, 450]
@@ -11,7 +11,7 @@ issues: [48, 109, 110, 270, 426, 446, 450]
 
 # 36. Ingestion and rules
 
-**In progress** · updated 2026-12-24 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-25 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 11](0011-appends.md), [spec 14](0014-hot-tier.md), [spec 37](0037-data-to-events.md), [spec 42](0042-edge-gateway.md)
 
 ## Summary
@@ -115,7 +115,7 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - **HTTP** (`http.rs`, feature `http`): a request costs its token check first, then room in the pipeline, its body,
   decompression, and decoding, each only if the one before passed (#54). It is answered after the commit, or with 503
   before the client's own timeout; an `Idempotency-Key` makes the retry safe. It listens on localhost unless told
-  otherwise, and beyond that needs a token or `allow_anonymous`. Connections (`server.rs`) have a limit in number, in
+  otherwise, and beyond that needs a token or `allow_anonymous`. Connections (`timelake-service`) have a limit in number, in
   how long they may take for a request, and in how long they may read nothing of an answer: a gateway that lost its
   network would otherwise keep one open for good, and each takes a file handle that the pipeline may need for its
   storage. An answer that needs no token ends its connection. A body takes room in the pipeline as it arrives, not when
@@ -130,7 +130,7 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   ([#426](https://github.com/polythings/timelake/issues/426)).
 - **As a service** (`service.rs`, `main.rs`, feature `service`): the program `timelake-ingest FILE` opens the inputs
   and answers `/health`, `/ready`, and `/metrics` at an address of its own, whose connections have limits too
-  (`server.rs`). On SIGTERM it takes no more requests, commits, answers those that wait, and exits. A second signal, or
+  (`timelake-service`). On SIGTERM it takes no more requests, commits, answers those that wait, and exits. A second signal, or
   one while it opens the table, ends it at once. It exits with the reason if the pipeline stops by itself. It is a
   binary of its own, not a command of `timelake`: nothing published may depend on this crate yet, and whether it joins
   the CLI is decided at release time.
@@ -198,3 +198,4 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - 2026-12-24: the lines of one point are one row (#424)
 - 2026-12-24: the program `timelake-ingest`, with health, metrics, and a stop that commits
 - 2026-12-24: the later of two copies of a row counts, also after a join and with an insertion time that records bring
+- 2026-12-25: serving HTTP is the crate `timelake-service`, shared with the REST catalog (spec 32)

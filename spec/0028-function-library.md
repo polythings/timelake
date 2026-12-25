@@ -3,7 +3,7 @@ number: 28
 title: Function library
 area: SQL functions
 status: in-progress
-updated: 2026-10-20
+updated: 2026-12-25
 versions: [0.1.0, 0.7.0, unreleased]
 related: [29, 30, 31, 33]
 issues: [124, 125, 126, 127]
@@ -11,7 +11,7 @@ issues: [124, 125, 126, 127]
 
 # 28. Function library
 
-**In progress** · updated 2026-10-20 · versions 0.1.0, 0.7.0, unreleased · milestone: [Time-series SQL](milestones/time-series-sql.md)
+**In progress** · updated 2026-12-25 · versions 0.1.0, 0.7.0, unreleased · milestone: [Time-series SQL](milestones/time-series-sql.md)
 · related: [spec 29](0029-gap-filling.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md), [spec 33](0033-duckdb-extension.md)
 
 ## Summary
@@ -83,3 +83,7 @@ Every function has a plain, descriptive name. Where pandas uses a different name
 - 2026-10-20: ASOF JOIN in DuckDB's form too; #124 done.
 - 2026-10-20: ASOF JOIN is planned before the optimizer, so a `WHERE` on the right side's columns applies after
   each left row's match is found.
+- 2026-12-25: DuckDB's form with a subquery or parentheses on the right side ran as an ordinary join (#470): the parser
+  can't read that form, so the word `ASOF` was taken out of the text, and the join looked up again by its position. The
+  tokens get a `MATCH_CONDITION` instead now, which the parser reads. The word stays, so a join in a place that isn't
+  handled is an error. Without keys, all rows are one series; that was a panic.

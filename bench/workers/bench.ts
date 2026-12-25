@@ -163,5 +163,7 @@ for (const maxBytes of [64 << 20, undefined]) {
 }
 const expected = 1_000 + 10_000 + 100_000 + 60 * 1_000 + 24 * 50_000
 const counted = cli("sql", "--format", "json", "SELECT count(*) AS n FROM tsbs.readings").trim()
-log(`\nThe engine reads ${JSON.parse(counted).n} rows (expected ${expected}).`)
+const { n } = JSON.parse(counted)
+if (n !== expected) throw new Error(`the engine reads ${n} rows, not ${expected}; the table is in ${work}`)
+log(`\nThe engine reads all ${n} rows.`)
 rmSync(work, { recursive: true, force: true })

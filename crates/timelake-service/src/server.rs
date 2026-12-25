@@ -24,13 +24,13 @@ use tokio::task::JoinSet;
 use tokio::time::Sleep;
 
 /// The most bytes a request's headers have. A connection's buffer can be twice that, since it is
-/// checked after a read. It is memory outside the pipeline's limits, and a client needs no token to
+/// checked after a read. It is memory outside a service's own limits, and a client needs no token to
 /// fill it.
 const MAX_HEADERS: usize = 64 * 1024;
 
 /// What clients may take of a server.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Limits {
+pub struct Limits {
     /// How long a request's headers may take, and how long a client may take nothing of its answer.
     /// Also closes a connection without requests.
     pub client_timeout: Duration,
@@ -41,12 +41,7 @@ pub(crate) struct Limits {
 }
 
 /// Answers requests until `stop` resolves, then finishes those it has.
-pub(crate) async fn serve(
-    mut listener: TcpListener,
-    routes: Router,
-    limits: Limits,
-    stop: impl Future<Output = ()> + Send,
-) {
+pub async fn serve(mut listener: TcpListener, routes: Router, limits: Limits, stop: impl Future<Output = ()> + Send) {
     let routes = routes.layer(map_response(close_refused));
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
