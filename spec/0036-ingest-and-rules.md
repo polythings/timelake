@@ -224,7 +224,8 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   - **A gap covers too much rather than too little.** Where nobody saw when a loss began or ended, its report has the
     earliest beginning and the latest end that are possible, and says so. For a shard that was made of others, of which
     one came and went unseen, that is what was read for sure before any of them ended. A shard that was deleted before
-    anybody read it may be lost, and not surely, if the input begins at a time by which it can have been closed.
+    anybody read it may be lost, and not surely, if the input begins at a time by which it can have been closed. The
+    same goes for one that was read up to a time from which on the stream still has everything, by all that was seen.
   - **A list of shards can be out of date.** It can lack shards, also those that a process before has read. Those that
     have to be there are asked for again every 10 s: one with records to read, and what goes on with the keys of a closed
     one. A shard that isn't listed any more is only given up as deleted if the stream says so for that shard. A list can
@@ -367,7 +368,9 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   (`Table::widen_columns`). It can be wider than the key of a second table whose events it takes. The name of a series
   is the same in both types, so an open incident stays open.
 - **When a Kinesis shard is split**, nothing has to change for the rules if the state is about the whole stream. The
-  Kinesis input (#450) reads all shards in one process and has one part, `_all`. Who gives each shard a part of its own
+  Kinesis input (#450) reads all shards in one process and has one part, `_all`. A batch that it reads again has the
+  same records as the first time, and one without a time gets that of its arrival in the stream. So the rules miss none
+  of them, also if the batch shared its append with others. Who gives each shard a part of its own
   (`Batch::with_partition`) begins anew in the new shards, and an event that was open is raised again under a new
   `incident`. D41 changes that ([#485](https://github.com/polythings/timelake/issues/485)).
 - **Missing data** is found by a sweep in the pipeline, every `check_every`, or by `Pipeline::sweep()` in a process that a

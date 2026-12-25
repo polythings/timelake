@@ -1542,9 +1542,10 @@ const TAUGHT: [u64; 9] = [1017, 6043, 2019, 4046, 5026, 266, 1111, 1547, 6534];
 
 /// The same for those with changes. In the first one, a process looked at the stream, then at the files, and wrote what
 /// it had seen, though the reader before it had seen something newer. In 10648, only an old list has a shard that
-/// nobody had read. The others notice faults that were put in to try them: a file that doesn't say what is missing of
-/// the batch on its way (131, 2265), and a gap from which on a shard counts as read (101).
-const TAUGHT_BY_CHANGES: [u64; 5] = [53, 101, 131, 2265, 10648];
+/// nobody had read. In 2526, the stream deletes a shard after its loss was reported, up to a time long after it was
+/// closed. The others notice faults that were put in to try them: a file that doesn't say what is missing of the batch
+/// on its way (131, 2265), and a gap from which on a shard counts as read (101).
+const TAUGHT_BY_CHANGES: [u64; 6] = [53, 101, 131, 2265, 2526, 10648];
 
 /// The histories to go through: those that `taught` something and the first ones, or others by the environment.
 fn histories(taught: &[u64]) -> impl Iterator<Item = u64> {

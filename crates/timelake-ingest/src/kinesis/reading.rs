@@ -1199,6 +1199,40 @@ mod tests {
         assert!(gaps.iter().any(is_reported), "{gaps:?}");
     }
 
+    /// What a stream can have deleted of a shard was reported, and then the whole shard is deleted. That is no news,
+    /// and nothing is lost for certain by it.
+    #[tokio::test(start_paused = true)]
+    async fn a_shard_that_is_deleted_after_its_loss_was_reported_is_no_other_loss() {
+        let (stream, clock) = stream(1, 240 * SECOND);
+        stream.set_retention(2_400 * SECOND);
+        let (began, known) = (clock.now(), known(&stream, &clock));
+        let mut first = reading(&stream, &clock, &Shards::new());
+        until(&mut first, |reading| reading.shards.values().any(|open| open.empty_at.is_some())).await;
+        tokio::time::advance(880 * SECOND).await;
+        let (old, _) = stream.put("a", "1");
+        tokio::time::advance(20 * SECOND).await;
+        stream.split(&old);
+        tokio::time::advance(200 * SECOND).await;
+        stream.set_retention(240 * SECOND);
+        stream.set_retention(600 * SECOND);
+        tokio::time::advance(200 * SECOND).await;
+        let now = clock.now();
+        let look = Described { stream: stream.describe().unwrap(), between: (now, now) };
+        let known = Known { kept: known.kept.after(&look), stream: look.stream };
+        // The answers are empty, so nobody knows that the first record is still there.
+        stream.set(1_000, Faults { empty: 1.0, ..Faults::default() });
+        let pace = Pace { every: SECOND, ahead: 40 << 20 };
+        let mut second = Reading::new(stream.clone(), pace, clock.clone(), known, &positions(&first), &From::Oldest);
+        for seconds in [50, 100, 150, 202] {
+            until(&mut second, |_| clock.now() >= now + seconds * 1_000).await;
+        }
+        second.shards.get_mut(&old).unwrap().pointer = None;
+        until(&mut second, |reading| reading.shards.get(&old).is_none_or(|open| open.position.ended)).await;
+        let gaps = second.take().gaps.into_iter().filter(|gap| gap.shard.as_ref() == Some(&old));
+        let gaps: Vec<_> = gaps.map(|gap| (gap.times.0 - began, gap.times.1 - began, gap.certain)).collect();
+        assert_eq!(gaps.iter().map(|gap| gap.2).collect::<Vec<_>>(), [true, false], "{gaps:?}");
+    }
+
     /// The first process begins at a time at which a shard was closed already, or not: nobody has seen it. By the time
     /// that it is its turn, the stream has deleted it.
     #[tokio::test(start_paused = true)]

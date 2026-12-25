@@ -122,10 +122,12 @@ impl Known {
         now.saturating_sub(millis(self.stream.shortest_retention)).saturating_add(millis(CLOCKS_DIFFER))
     }
 
-    /// What is lost of a shard that the stream has deleted as a whole, and that was read until `time` (ms).
+    /// What is lost of a shard that the stream has deleted as a whole, and that was read until `time` (ms). It can have
+    /// been closed before that: only what the stream doesn't keep for certain is lost for certain.
     pub(super) fn whole_after(&self, time: i64, now: i64) -> Lost {
-        let latest = self.kept.lost_after(time).last().map_or_else(|| self.latest_deleted(now), |lost| lost.times.1);
-        Lost { times: (time, latest.max(time)), certain: true }
+        let lost = self.kept.lost_after(time);
+        let latest = lost.last().map_or_else(|| self.latest_deleted(now), |lost| lost.times.1);
+        Lost { times: (time, latest.max(time)), certain: lost.first().is_some_and(|lost| lost.certain) }
     }
 }
 
@@ -315,6 +317,8 @@ mod tests {
             let Lost { times, certain } = known(raised).whole_after(after * HOUR, 1_048 * HOUR);
             (times.0 / HOUR, times.1 / HOUR, certain)
         };
-        assert_eq!([hours(970), hours(1_000)], [(970, 1_024, true), (1_000, 1_024, true)]);
+        assert_eq!([hours(970), hours(975)], [(970, 1_024, true), (975, 1_024, true)]);
+        // The stream may have kept what came after that, and nobody knows whether the shard had anything then.
+        assert_eq!([hours(1_000), hours(1_030)], [(1_000, 1_024, false), (1_030, 1_030, false)]);
     }
 }
