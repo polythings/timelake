@@ -25,7 +25,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, override
 
 from pyiceberg.io.pyarrow import PyArrowFileIO
-from pyiceberg.table import TableProperties
 from pyiceberg.table.metadata import TableMetadataUtil
 
 from timebench import meta
@@ -396,19 +395,10 @@ FILE_IO = {
 }
 """PyIceberg's properties, and what Timelake calls them."""
 
-# What PyIceberg 0.12.0 takes for the codec of a file that names none, as those of the JavaScript writer (#540). Such a
-# file is uncompressed.
-TableProperties.WRITE_AVRO_COMPRESSION_DEFAULT = "null"
-
 
 def data_files(manifest: ManifestFile, files: FileIO) -> set[str]:
     """The locations of the data files in a manifest that are part of the table."""
-    try:
-        return {entry.data_file.file_path for entry in manifest.fetch_manifest_entry(files)}
-    except ValueError:
-        # PyIceberg can't read a manifest of the JavaScript writer (#540). All files in it are added, and as plain text.
-        with files.new_input(manifest.manifest_path).open() as file:
-            return {path.decode() for path in re.findall(rb"s3://[ -~]+?\.parquet", file.read())}
+    return {entry.data_file.file_path for entry in manifest.fetch_manifest_entry(files)}
 
 
 def used_by(metadata_file: bytes, files: FileIO, known: dict[str, set[str]]) -> set[str]:
