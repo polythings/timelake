@@ -472,6 +472,14 @@ impl Table {
         Some(self.version.metadata.current_schema().field_by_name(inserted)?.id)
     }
 
+    /// The schemas that the table had before the one it has now, the latest first.
+    pub fn earlier_schemas(&self) -> Result<Vec<SchemaRef>> {
+        let current = self.metadata().current_schema_id();
+        let mut earlier: Vec<_> = self.metadata().schemas_iter().filter(|s| s.schema_id() != current).collect();
+        earlier.sort_by_key(|s| std::cmp::Reverse(s.schema_id()));
+        earlier.into_iter().map(|s| Ok(Arc::new(schema_to_arrow_schema(s)?))).collect()
+    }
+
     /// Arrow schema of the table (fields carry Iceberg field ids as `PARQUET:field_id` metadata).
     pub fn schema(&self) -> SchemaRef {
         self.version.schema.clone()

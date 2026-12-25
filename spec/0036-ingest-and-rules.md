@@ -223,6 +223,17 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
     ([numbers](https://github.com/polythings/timelake/issues/110#issuecomment-8052536391)). With 100,000 series, the
     default of `max_rule_series`, and three rules, a file has 0.4 to 1.8 MB, depending on the values, and the rules add
     0.2 s to a commit with a row of each series, on a laptop's disk. With a million it is 5 to 15 MB and 2 s.
+- **A rule whose column is gone is left out, and says why** (#522). Another program can drop or rename a column that only
+  a rule reads. That is no reason to refuse readings, so they are stored, the other rules go on, and
+  `stats().failing_rules`, a metric, and the log name the rule and the reason. `/ready` stays as it is: a restart
+  wouldn't help. It is the same when the pipeline opens. What tells this from a mistake in the configuration is
+  whether the rule works with a schema that the table had before (`Table::earlier_schemas`): one that never worked is an
+  error. The rule goes on from its state when the column is back.
+  - A sweep for missing data makes its rules for the table's newest schema by itself, since the pipeline follows a new
+    one only with the next batch, and no batch may come.
+- **A series key with a wider type** (#522): the events table has the key's columns, so they get the wider type as well
+  (`Table::widen_columns`). It can be wider than the key of a second table whose events it takes. The name of a series
+  is the same in both types, so an open incident stays open.
 - **When a Kinesis shard is split**, nothing has to change for the rules if the state is about the whole stream. The
   Kinesis input (#450) reads all shards in one process and has one part, `_all`. Who gives each shard a part of its own
   (`Batch::with_partition`) begins anew in the new shards, and an event that was open is raised again under a new
@@ -303,3 +314,4 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   at as the table has it; the events table is created at the start (review of #473)
 - 2026-12-25: a batch that is sent again is read from the table also if its processors make other rows of it, or none
   (#521)
+- 2026-12-25: a rule whose column is gone is left out, and the events table follows a wider series key (#522)
