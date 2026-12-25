@@ -160,9 +160,9 @@ If the table is [rolled back](/docs/cli#rollback), the input goes on where it wa
 
 ### Records that were lost
 
-A stream deletes its records after 24 hours, unless it was told to keep them for longer. If the pipeline is behind by more than half of that time, it writes an error to the log every ten minutes. If the stream has deleted records before they were read, the pipeline goes on with the oldest record it has, and says which shard it was and between which times the records arrived: as an error in the log, as a row in the dead-letter table, and in the metric `timelake_ingest_stream_gaps_total`.
+A stream deletes its records after 24 hours, unless it was told to keep them for longer. If the pipeline is behind by more than half of that time, it writes an error to the log every ten minutes. If the stream has deleted records before they were read, the pipeline goes on with the oldest record it has, and says which shard it was and between which times the records arrived: as an error in the log, as a row in the dead-letter table, and in the metric `timelake_ingest_stream_gaps_total`. The range is the widest that is possible, so the table can have rows from its first and last seconds.
 
-The stream can be told to keep its records for longer, or for a shorter time, while the pipeline doesn’t run. Then nobody can know what it had deleted by then. If the last record that was read is still there, nothing is missing. If it isn’t, the pipeline reports that records *may* be lost, in the same places.
+A stream that keeps its records for longer than 24 hours can be told another time while the pipeline doesn’t run, also twice. Then nobody can know what it had deleted by then. If the stream still has a record that the pipeline read before, everything after that one is there, too, and nothing is missing. If it doesn’t, the pipeline reports in the same places that records *may* be lost, with all the time up to 24 hours ago that they can be from. This can also happen without a change, if the pipeline didn’t run for more than 24 hours, and all that it had read is older than the retention by then.
 
 What came before the first process began, or before `start`, isn’t lost in this sense, and isn’t reported. If `start` is a time of which the stream has deleted records by then, that is reported.
 

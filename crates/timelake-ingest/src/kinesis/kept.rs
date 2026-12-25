@@ -2,8 +2,9 @@
 //!
 //! How long it keeps them can be changed, and what it has deleted by then stays deleted. So what it says
 //! today doesn't tell what it had deleted yesterday. That is known from the looks at it, which add up and are
-//! stored with the positions. Where they leave it open, the stream is asked for the last record that was read:
-//! if that is still there, all that came after it is, too.
+//! stored with the positions. Where they leave it open, the stream is asked for a record that was read before: if
+//! that is still there, all that came after it is, too, in every shard. If nothing tells, all that it can have deleted
+//! counts as deleted, so that no loss is without a report.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -17,6 +18,9 @@ use super::stream::{Description, Problem, Stream, millis};
 /// How far the clock of a machine can be from the stream's. Records that the stream deletes this soon
 /// count as deleted, and how far a shard was read is known only up to this if the clock says it.
 pub(super) const CLOCKS_DIFFER: Duration = Duration::from_secs(10);
+/// How far two looks can be apart so that nobody can have told the stream to keep its records for a shorter time and
+/// for a longer one again in between: each of these takes it a while.
+const UNSEEN: Duration = Duration::from_secs(60);
 
 /// What a stream says of itself.
 #[derive(Clone, Debug)]
@@ -39,11 +43,13 @@ impl Described {
 pub(super) struct Kept {
     /// What arrived before this time (ms) is deleted.
     pub since: i64,
-    /// What arrived from `since` until this time (ms) can be deleted, too: the stream was told to keep its records for
-    /// longer, and nobody looked when.
+    /// What arrived from `since` until this time (ms) can be deleted, too: the stream can have kept its records for a
+    /// shorter time while nobody looked.
     pub perhaps_since: i64,
     /// How long it kept its records (ms) when somebody looked last.
     pub retention: i64,
+    /// When that was (ms).
+    pub looked_at: i64,
 }
 
 /// Records that the stream has deleted, if there were any.
@@ -60,7 +66,7 @@ impl Kept {
     pub(super) fn first(look: &Described) -> Self {
         let retention = millis(look.stream.retention);
         let since = look.between.0.saturating_sub(retention);
-        Self { since, perhaps_since: since, retention }
+        Self { since, perhaps_since: since, retention, looked_at: look.between.0 }
     }
 
     /// What is known after one more look.
@@ -69,14 +75,18 @@ impl Kept {
         let since = self.since.max(look.between.0.saturating_sub(retention));
         // Until it was told to keep its records for longer, it went on deleting them after the shorter time. That can
         // have been a moment ago.
-        let perhaps_since = if retention > self.retention { look.between.1 - self.retention } else { since };
-        Self { since, perhaps_since: self.perhaps_since.max(perhaps_since), retention }
+        let was_seen = look.between.0 - self.looked_at <= millis(UNSEEN);
+        let shortest = if was_seen { self.retention } else { millis(look.stream.shortest_retention) };
+        let perhaps_since = if retention > shortest { look.between.1 - shortest } else { since };
+        let perhaps_since = self.perhaps_since.max(perhaps_since);
+        Self { since, perhaps_since, retention, looked_at: look.between.0 }
     }
 
     /// What is known once the stream has a record that arrived at `time` (ms). It deletes by age, whatever the shard
     /// is.
     fn has(self, time: i64) -> Self {
-        Self { perhaps_since: self.perhaps_since.min(time).max(self.since), ..self }
+        let perhaps_since = self.perhaps_since.min(time - millis(CLOCKS_DIFFER)).max(self.since);
+        Self { perhaps_since, ..self }
     }
 
     /// What is deleted of a shard that was read until `time` (ms).
@@ -84,9 +94,8 @@ impl Kept {
         let [since, perhaps_since] =
             [self.since, self.perhaps_since].map(|since| since.saturating_add(millis(CLOCKS_DIFFER)));
         let certain = Lost { times: (time, since), certain: true };
-        let perhaps =
-            (self.perhaps_since > since).then(|| Lost { times: (time.max(since), perhaps_since), certain: false });
-        [Some(certain), perhaps].into_iter().flatten().filter(|lost| lost.times.0 < lost.times.1).collect()
+        let perhaps = Lost { times: (time.max(since), perhaps_since), certain: false };
+        [certain, perhaps].into_iter().filter(|lost| lost.times.0 < lost.times.1).collect()
     }
 }
 
@@ -122,6 +131,17 @@ pub(super) struct Place {
     pub read_until: i64,
     /// When the last record that was read had arrived (ms), if there was one.
     pub last_at: i64,
+    /// The last record that was read of another shard, and arrived before `read_until`.
+    pub other: Option<LastRead>,
+}
+
+/// The last record that was read of a shard.
+#[derive(Clone, Debug)]
+pub(super) struct LastRead {
+    pub shard: String,
+    pub sequence_number: String,
+    /// When it had arrived (ms).
+    pub at: i64,
 }
 
 /// Looks at a stream for all who have to know what it has deleted. An account has only some calls for that
@@ -193,6 +213,17 @@ impl<S: Stream> Looks<S> {
             let latest = known.latest_deleted(self.clock.now());
             lost.push(Lost { times: (place.read_until, latest.max(place.read_until)), certain: false });
         }
+        if let Some(LastRead { shard, sequence_number, at }) = place.other.as_ref().filter(|_| !lost.is_empty()) {
+            match self.stream.has(shard, sequence_number).await {
+                Ok(true) => {
+                    let mut known = self.lock();
+                    known.kept = known.kept.has(*at);
+                    lost.clear();
+                }
+                Ok(false) | Err(Problem::NoShard) => {}
+                Err(problem) => return Err(problem),
+            }
+        }
         Ok(lost)
     }
 
@@ -243,13 +274,16 @@ mod tests {
         // A record that is still there says that it was raised before this one was old enough.
         assert_eq!((lost(raised.has(990 * HOUR), 1_000), lost(raised.has(0), 977)), (vec![], vec![]));
         assert_eq!(lost(raised.has(990 * HOUR), 980), [(980, 990, false)]);
-        // Nothing more is deleted for days then.
-        assert_eq!(lost(raised.after(&look(1_100, 168)), 1_000), [(1_000, 1_024, false)]);
-        assert_eq!(lost(raised.after(&look(1_200, 168)), 1_000), [(1_000, 1_032, true)]);
+        // Somebody looks at once, and sees that nothing more was deleted.
+        assert_eq!(lost(raised.after(&look(1_048, 168)), 1_000), [(1_000, 1_024, false)]);
+        // Nobody looks for days. It can have been lowered and raised again.
+        assert_eq!(lost(raised.after(&look(1_100, 168)), 1_000), [(1_000, 1_076, false)]);
+        assert_eq!(lost(raised.after(&look(1_200, 168)), 1_000), [(1_000, 1_032, true), (1_032, 1_176, false)]);
         // It is lowered, which applies at once, and raised again.
-        let lowered = raised.after(&look(1_100, 48));
-        assert_eq!(lost(lowered, 1_000), [(1_000, 1_052, true)]);
-        assert_eq!(lost(lowered.after(&look(1_100, 168)), 1_000), [(1_000, 1_052, true)]);
+        let lowered = raised.after(&look(1_048, 48));
+        assert_eq!(lost(lowered, 990), [(990, 1_000, true), (1_000, 1_024, false)]);
+        let lowered = lowered.after(&look(1_048, 24));
+        assert_eq!(lost(lowered.after(&look(1_048, 168)), 1_000), [(1_000, 1_024, true), (1_024, 1_024, false)]);
     }
 
     #[test]

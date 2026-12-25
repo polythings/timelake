@@ -84,6 +84,11 @@ impl Position {
         Self { from, inserted: 0, complete_until, surely_until, ended: false, waits: true }
     }
 
+    /// When the last record that was read had arrived (ms), if there was one.
+    pub(super) fn last_at(&self) -> i64 {
+        self.inserted / 1_000
+    }
+
     /// The time (ms) up to which it was read whatever the clocks say.
     pub(super) fn read_until(&self) -> i64 {
         self.complete_until.saturating_sub(millis(CLOCKS_DIFFER)).max(self.surely_until)

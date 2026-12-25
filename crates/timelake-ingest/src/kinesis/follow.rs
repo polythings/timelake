@@ -298,6 +298,14 @@ impl<S: Stream, O: Output> Follower<S, O> {
         .boxed()
     }
 
+    /// Stores the batch that `state` has on its way, if there is one: whoever read before may not have got to it.
+    fn commit_again(&self, stream: &Known, state: &State, start: &From) -> BoxFuture<'static, Settled> {
+        let Some(batch) = state.batch.clone() else { return future::pending().boxed() };
+        let again = self.reading(stream, &state.shards, start);
+        let name = Name { id: batch.id.clone(), number: batch.number };
+        self.commit(name, again.again(self.settings.name.clone(), batch).map(Arc::new))
+    }
+
     /// Reads as long as this process is the one that does.
     async fn follow(&self, stream: &Known, mut held: Held, mut stop: Pin<&mut impl Future<Output = ()>>) -> Left {
         let journal = &self.holding.journal;
@@ -306,15 +314,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
         ahead.extend(state.batch.iter().flat_map(|batch| batch.shards.clone()));
         let mut reading = self.reading(stream, &ahead, held.start());
         let mut room = Room::new(&self.settings);
-        // Whoever read before may not have got to it.
-        let mut committing = match state.batch.clone() {
-            Some(batch) => {
-                let again = self.reading(stream, &state.shards, held.start());
-                let name = Name { id: batch.id.clone(), number: batch.number };
-                self.commit(name, again.again(self.settings.name.clone(), batch).map(Arc::new))
-            }
-            None => future::pending().boxed(),
-        };
+        let mut committing = self.commit_again(stream, &state, held.start());
         // The table has a higher number if somebody has deleted the files, or put old ones back.
         state.batches = state.batches.max(self.output.last_number().await);
         let mut reporter = Reporter::new(self.settings.clone(), self.clock.clone(), self.status.clone());

@@ -107,9 +107,10 @@ async fn a_batch_with_an_id_waits_for_maintenance_if_the_ids_are_lost() {
         receipt.committed().await.unwrap();
     }
     pipeline.close(LONG).await.unwrap();
-    let files = std::fs::read_dir(dir.path().join("iot/r/metadata")).unwrap().map(|file| file.unwrap());
-    let ids = files.filter(|file| file.file_name().to_string_lossy().starts_with("batch-ids-"));
-    assert_eq!(ids.map(|file| std::fs::remove_file(file.path()).unwrap()).count(), 1);
+    let files = std::fs::read_dir(dir.path().join("iot/r/metadata")).unwrap().map(|file| file.unwrap().path());
+    let ids: Vec<_> = files.filter(|path| path.display().to_string().contains("/batch-ids-")).collect();
+    let [file] = &ids[..] else { panic!("{ids:?}") };
+    std::fs::remove_file(file).unwrap();
 
     let pipeline = Pipeline::open(config(&dir, two)).await.unwrap();
     let other = pipeline.input("other").unwrap();
@@ -119,13 +120,16 @@ async fn a_batch_with_an_id_waits_for_maintenance_if_the_ids_are_lost() {
     assert_eq!((done.rows, done.duplicate), (1, false));
 
     let waiting = pipeline.push(Batch::from_iter(message(5)).with_id("5")).unwrap();
-    let flush = pipeline.flush();
+    let flush = tokio::spawn({
+        let pipeline = pipeline.clone();
+        async move { pipeline.flush().await }
+    });
     begins_to_fail(&pipeline).await;
     let stats = pipeline.stats();
     let failing = stats.failing.unwrap();
     assert!(stats.batch_ids_lost && failing.contains("timelake maintain"), "{failing}");
     lake(&dir).table("iot.r").await.unwrap().maintain(timelake::MaintainOptions::default()).await.unwrap();
-    flush.await.unwrap();
+    flush.await.unwrap().unwrap();
     assert_eq!(waiting.committed().await.unwrap().rows, 1);
     let stats = pipeline.stats();
     assert_eq!((stats.batch_ids_lost, stats.failing, stored(&dir).await), (false, None, 5));

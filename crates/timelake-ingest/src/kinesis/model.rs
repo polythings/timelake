@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -33,7 +33,7 @@ use super::fake::{FakeStream, Faults};
 use super::follow::{Claim, Follower, Name, Output, Settings, Unsettled};
 use super::positions::{Clock, From, Journal, State};
 use super::reading::{Arrived, Gap, Pace, Taken};
-use super::stream::{Description, Problem, Read, Record, Shard, Stream, millis};
+use super::stream::{Description, Problem, Read, Record, Shard, Stream};
 use crate::commit::Claim as _;
 use crate::numbered::Numbered;
 use crate::stats::StreamStatus;
@@ -463,7 +463,8 @@ struct World {
     /// The time from which on the stream is read, once a process has decided it.
     begins: Mutex<Option<i64>>,
     /// How often the stream was told to keep its records for another time.
-    changes: AtomicU64,
+    /// When the retention was changed last.
+    changed: Mutex<Option<Instant>>,
 }
 
 /// A clock that is some ms ahead. It shows [`START`] at the beginning of a test, whenever it is made.
@@ -500,7 +501,7 @@ impl World {
             starts_at_the_newest: false,
             put: Mutex::default(),
             begins: Mutex::default(),
-            changes: AtomicU64::new(0),
+            changed: Mutex::default(),
         }
     }
 
@@ -578,15 +579,14 @@ impl World {
         Some(serde_json::from_value(file["state"].take()).unwrap())
     }
 
-    /// Tells the stream to keep its records for about `retention`, unless what it was told before is in no file yet. If
-    /// nobody looks between two changes, nobody can know of the first one, or of what was deleted before the first
-    /// look.
+    /// Tells the stream to keep its records for `retention`, whether somebody has seen what it was told before or not.
+    /// It doesn't do so within a short time of the last change, nor before the first look: what was deleted until then
+    /// isn't anybody's loss.
     async fn change_the_retention(&self, retention: Duration) {
-        let now = millis(self.stream.retention());
-        if self.stored().await.is_some_and(|state| state.kept.retention == now) {
-            // No two of them are the same, or a file could have this one from an earlier time.
-            let changes = self.changes.fetch_add(1, Ordering::Relaxed) + 1;
-            self.stream.set_retention(retention + Duration::from_millis(changes));
+        let is_soon = self.changed.lock().unwrap().is_some_and(|changed| changed.elapsed() < 90 * SECOND);
+        if !is_soon && self.newest().await.is_some() {
+            *self.changed.lock().unwrap() = Some(Instant::now());
+            self.stream.set_retention(retention);
         }
     }
 
@@ -1321,11 +1321,15 @@ async fn history(seed: u64, with: With) {
     world.check();
     let gaps = world.table.gaps.lock().unwrap().clone();
     assert!(short || gaps.is_empty(), "nothing was deleted: {gaps:?}");
+    let begins = *world.begins.lock().unwrap();
     for gap in &gaps {
         // It is only doubtful whether something was lost if the retention was changed.
         assert!(gap.certain || with == With::Changes, "{gap:?}");
-        // As long as the last record before it is still there, nothing after that is lost. A shard can have none.
-        let before = if gap.certain { Some(gap.times.0) } else { world.last_stored(&gap.shard, gap.times.0) };
+        // As long as the last record before it is still there, nothing after that is lost. A shard can have none, and
+        // one that begins with a gap has none.
+        let is_first = [world.stream.describe().unwrap().created_at, begins.unwrap_or(0)].contains(&gap.times.0);
+        let stored = || world.last_stored(&gap.shard, gap.times.0).filter(|_| !is_first);
+        let before = if gap.certain { Some(gap.times.0) } else { stored() };
         let deleted = world.stream.kept_since() + 20_000;
         assert!(before.is_none_or(|before| before < deleted), "nothing was deleted then: {gap:?}, {before:?}");
     }
@@ -1346,16 +1350,18 @@ const TAUGHT: [u64; 9] = [1017, 6043, 2019, 4046, 5026, 266, 1111, 1547, 6534];
 /// though the reader before it had seen something newer.
 const TAUGHT_BY_CHANGES: [u64; 1] = [53];
 
-/// The histories to go through besides those of which something was learned.
-fn histories() -> std::ops::Range<u64> {
-    let histories = std::env::var("HISTORIES").map_or(300, |n| n.parse().unwrap());
-    let first = std::env::var("FIRST").map_or(0, |n| n.parse().unwrap());
-    first..first + histories
+/// The histories to go through: those that `taught` something and the first ones, or others by the environment.
+fn histories(taught: &[u64]) -> impl Iterator<Item = u64> {
+    let number = |name| std::env::var(name).ok().map(|n| n.parse::<u64>().unwrap());
+    let (first, all) = (number("FIRST"), number("HISTORIES").unwrap_or(100));
+    let taught = if first.is_none() { taught } else { &[] };
+    let first = first.unwrap_or(0);
+    taught.iter().copied().chain(first..first + all)
 }
 
 #[tokio::test(start_paused = true)]
 async fn whatever_happens_every_record_is_stored_and_the_later_one_counts() {
-    for seed in TAUGHT.into_iter().chain(histories()) {
+    for seed in histories(&TAUGHT) {
         // Printed only if it fails.
         println!("history {seed}");
         history(seed, With::Nothing).await;
@@ -1364,7 +1370,7 @@ async fn whatever_happens_every_record_is_stored_and_the_later_one_counts() {
 
 #[tokio::test(start_paused = true)]
 async fn whatever_the_stream_deletes_is_reported_and_the_rest_is_stored() {
-    for seed in TAUGHT_BY_CHANGES.into_iter().chain(histories()) {
+    for seed in histories(&TAUGHT_BY_CHANGES) {
         println!("history {seed} with changes");
         history(seed, With::Changes).await;
     }

@@ -207,13 +207,19 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     start, whatever was before it. One that the stream has deleted counts as read, with a gap if it wasn't. Lost
     records are a line in the log, a dead letter, and a metric; `on_gap: stop` ends the service instead.
   - **What the stream has deleted** (`kept.rs`) isn't what its retention says today, since somebody can have changed it.
-    The files say until when the stream has surely deleted, as the latest that anybody saw. Where the retention was
-    raised between two looks, nobody knows when: then the stream is asked for the last record that was read. If it still
-    has that one, nothing is missing. If it doesn't, records *may* be lost, which is a gap, too. One case can't be
-    seen: a shard in which nothing was read yet, while the retention was lowered and raised again between two looks.
+    The files say until when the stream has surely deleted, as the latest that anybody saw. Between two looks that are
+    more than a minute apart it can have been told a shorter time, and a longer one again, so it can have deleted all
+    that is older than 24 hours, the shortest time there is. Then it is asked for a record that was read before: the
+    last one of the shard, or of another one, since it deletes by age. If it still has that one, nothing after it is
+    missing. If it doesn't, records *may* be lost, which is a gap, too.
+  - **A gap covers too much rather than too little.** Where nobody saw when a loss began or ended, its report has the
+    earliest beginning and the latest end that are possible, and says so. For a shard that was made of others, of which
+    one came and went unseen, that is what was read for sure before any of them ended. A shard that was deleted before
+    anybody read it may be lost, and not surely, if the input begins at a time by which it can have been closed.
   - **A list of shards can be out of date.** It can lack shards, also those that a process before has read. Those that
     have to be there are asked for again every 10 s: one with records to read, and what goes on with the keys of a closed
-    one. A shard that isn't listed any more is only given up as deleted if the stream says so for that shard.
+    one. A shard that isn't listed any more is only given up as deleted if the stream says so for that shard. A list can
+    also have shards again that were read, deleted, and left out of the files. They are known by what was made of them.
   - **A reader that gets nowhere says so.** A shard of which nothing comes into the table for 10 minutes, although this
     process reads, is an error in the log with the reason, and in the metric `stream_stalled_shards`. A call that fails
     for a minute, for the list or for any shard, is in the log and in `stats().failing`, too, and `/ready` says no. A
@@ -224,7 +230,8 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     histories have splits, merges, refused calls, lists of shards that are late, records that expire, a retention that
     is raised and lowered, times without any process, and limits that a batch doesn't fit. Each record has to be in the
     table or in a reported gap, the later value has to count, and a batch that comes again has to be the same. Once
-    nothing goes wrong any more, every shard that the stream has is read to its end in bounded time.
+    nothing goes wrong any more, every shard that the stream has is read to its end in bounded time. CI runs a fixed set,
+    with all those that ever found a mistake, and a weekly job runs others each time.
   - Records that Amazon's producer library has packed together are taken apart (`packed.rs`). One whose key belongs to
     another shard is a dead letter: the library sends it again, but another program that packs records may not, and
     then it would be missing without a trace. A decoder of one's own gets the records of a key in order, which leaves

@@ -400,15 +400,23 @@ async fn lost_records_are_reported() {
 }
 
 /// Reads `<device> <difference>`, and refuses anything else. A value is the sum of the differences.
-struct Counts(HashMap<String, u32>);
+#[derive(Default)]
+struct Counts {
+    sums: HashMap<String, u32>,
+    /// How long the note is that it gives each record.
+    note: usize,
+}
 
 impl RecordDecoder for Counts {
     fn decode(&mut self, record: &StreamRecord<'_>) -> Result<Payload, String> {
         let text = std::str::from_utf8(record.data).map_err(|e| e.to_string())?;
         let (device, more) = text.split_once(' ').ok_or("no difference")?;
-        let value = self.0.entry(device.into()).or_default();
+        let value = self.sums.entry(device.into()).or_default();
         *value += more.parse::<u32>().map_err(|e| e.to_string())?;
-        let row = json!({"time": time(record.arrived_at), "device": device, "value": *value});
+        let mut row = json!({"time": time(record.arrived_at), "device": device, "value": *value});
+        if self.note > 0 {
+            row["note"] = "x".repeat(self.note).into();
+        }
         Ok(Payload::Json(row.to_string().into()))
     }
 }
@@ -429,7 +437,7 @@ async fn a_decoder_sees_the_records_of_a_key_in_order() {
     }
     served.stream.put("b", "b one");
     assert_eq!(open.len(), 3);
-    let process = Process::start(&served, config(&dir, "", ""), Some(Counts(HashMap::new()))).await;
+    let process = Process::start(&served, config(&dir, "", ""), Some(Counts::default())).await;
     process.until("all records", |stats| stats.rows == 80 && stats.rejected == 1).await;
     process.stop().await;
     let sql = "SELECT device, CAST(max(value) AS INT) FROM iot.r GROUP BY device ORDER BY device";
@@ -443,22 +451,21 @@ async fn a_decoder_sees_the_records_of_a_key_in_order() {
 #[tokio::test]
 async fn records_that_take_too_much_memory_together_are_stored() {
     let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
-    let wide: Vec<_> = (0..500).map(|n| format!("c{n}:double")).collect();
     let limits = "limits: {max_held_bytes: 32MiB}\nbuffer: {max_bytes: 16MiB}\n";
     let mut config = config(&dir, "", limits);
     let schema = &mut config.outputs.table.create.as_mut().unwrap().schema;
-    *schema = format!("{schema}, {}", wide.join(", "));
+    schema.push_str(", note:string");
     config.buffer.max_age = Duration::from_millis(100);
-    let ones = vec![("a", None, &b"a 1"[..]); 500];
+    let ones = vec![("a", None, &b"a 1"[..]); 100];
     for _ in 0..20 {
         served.stream.put("a", pack(&ones));
     }
-    let process = Process::start(&served, config, Some(Counts(HashMap::new()))).await;
-    process.until("all records", |stats| stats.rows + stats.rejected == 10_000).await;
+    let process = Process::start(&served, config, Some(Counts { note: 40_000, ..Counts::default() })).await;
+    process.until("all records", |stats| stats.rows + stats.rejected == 2_000).await;
     let stats = process.pipeline.stats();
-    assert_eq!((stats.rows, stats.duplicates), (10_000, 0));
+    assert_eq!((stats.rows, stats.duplicates), (2_000, 0));
     process.stop().await;
-    assert_eq!(rows(&dir, "SELECT CAST(max(value) AS INT) FROM iot.r").await, ["10000"]);
+    assert_eq!(rows(&dir, "SELECT CAST(max(value) AS INT) FROM iot.r").await, ["2000"]);
 }
 
 /// A packed record can have few bytes, and takes far more in memory. If there are too many in one record, that is a

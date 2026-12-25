@@ -126,10 +126,6 @@ impl FakeStream {
         self.lock().list_age = millis(age);
     }
 
-    pub(super) fn retention(&self) -> Duration {
-        self.lock().retention
-    }
-
     /// Keeps records for another time from now on. What is deleted by now doesn't come back.
     pub(super) fn set_retention(&self, retention: Duration) {
         let now = self.clock.now();

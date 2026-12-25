@@ -87,7 +87,7 @@ impl Steps {
             match Preparer::new(&self.lake, &self.config, &self.counters, table).await {
                 Ok(preparer) => break preparer,
                 Err(Error::Config(why)) => return Err(format!("the schema of {} changed: {why}", table.name())),
-                Err(e) => retry.after(e).await,
+                Err(e) => retry.after(e.to_string()).await,
             }
         };
         tracing::info!(pipeline = %self.counters.pipeline, table = %table.name(), "reading records into a new schema");
