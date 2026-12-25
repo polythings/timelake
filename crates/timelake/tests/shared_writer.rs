@@ -6476,24 +6476,130 @@ async fn both_writers_carry_an_ingestions_state_on() {
     assert_eq!(offsets.collect::<Vec<_>>(), [["1", ""], ["1", "2"], ["1", "2"], ["1", "2"]]);
 }
 
+fn numbered(number: u64) -> Vec<BatchId> {
+    vec![BatchId { id: format!("b{number}"), number: Some(BatchNumber { of: "plant/line 1".into(), number }) }]
+}
+
+/// A table that keeps nothing of a batch but its number once the next snapshot is there and an expiry has run.
+fn forgetful() -> timelake::TableOptions {
+    let mut o = opts();
+    for (key, value) in [
+        (timelake::property::SNAPSHOT_RETENTION, "0s"),
+        (timelake::property::MIN_SNAPSHOTS, "1"),
+        (timelake::property::BATCH_ID_RETENTION, "off"),
+    ] {
+        o.properties.insert(key.into(), value.into());
+    }
+    o
+}
+
+/// Appends `values` as another engine does: the new snapshots don't have the state of an ingestion, and the property
+/// stays as it was.
+async fn append_as_another_engine(dir: &tempfile::TempDir, values: std::ops::Range<i32>) {
+    let before = open(dir.path()).table("iot.r").await.unwrap();
+    let last = before.metadata().last_sequence_number();
+    let state = before.metadata().properties()[timelake::property::INGEST_STATE].clone();
+    let newest = append_values(before, values).await;
+    change_metadata(dir, &newest, |metadata| {
+        for snapshot in metadata["snapshots"].as_array_mut().unwrap() {
+            if snapshot["sequence-number"].as_i64() > Some(last) {
+                let summary = snapshot["summary"].as_object_mut().unwrap();
+                summary.retain(|key, _| !key.starts_with("timelake."));
+            }
+        }
+        metadata["properties"][timelake::property::INGEST_STATE] = state.into();
+    });
+}
+
+/// What the other writer does after a batch with a number.
+#[derive(Clone, Copy, Debug)]
+enum After {
+    Append,
+    Merge,
+    Expiry,
+    Maintain,
+}
+
+/// One writer commits a batch with a number. Whatever the other one does then, the number is still known, also once the
+/// snapshot of that batch has expired, and also if another engine has committed between the two.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_writer_carries_the_numbers_of_the_other_on() {
+    use After::{Append, Expiry, Maintain, Merge};
+    let steps = [vec![Append], vec![Append, Merge, Expiry, Append], vec![Merge], vec![Maintain], vec![Expiry, Append]];
+    for ((engine_first, another_engine), steps) in [(true, true), (true, false), (false, true), (false, false)]
+        .into_iter()
+        .flat_map(|c| steps.iter().map(move |s| (c, s)))
+    {
+        let case = format!("the engine first: {engine_first}, another engine: {another_engine}, then {steps:?}");
+        let (dir, lake) = temp_lake();
+        let t = lake.create_table("iot.r", &schema(), forgetful()).await.unwrap();
+        let host = EngineHost::new(&lake);
+        let newest = async || open(dir.path()).table("iot.r").await.unwrap();
+        let send = async |engine: bool, i: i32, batch_ids: Vec<BatchId>| {
+            let duplicate = if engine {
+                let options = AppendOptions { batch_ids, ..no_maintenance() };
+                newest().await.append(&[value(i)], options).await.unwrap().1.commit.duplicate
+            } else {
+                let options = SharedAppend { batch_ids, ..shared_no_maintenance() };
+                let state = TableState::load(&&host, t.location()).await.unwrap();
+                append(&&host, state, &[value(i)], &options).await.unwrap().1.commit.duplicate
+            };
+            timelake::flush().await;
+            duplicate
+        };
+        assert!(!send(engine_first, 1, numbered(1)).await && !send(engine_first, 2, vec![]).await, "{case}");
+        let mut rows = vec![1, 2];
+        if another_engine {
+            append_as_another_engine(&dir, 3..5).await;
+            rows.extend([3, 4]);
+        }
+        for (i, step) in (10..).zip(steps) {
+            let all = MaintainOptions::default();
+            let maintained = match step {
+                Append => {
+                    assert!(!send(!engine_first, i, vec![]).await, "{case}");
+                    rows.push(i);
+                    None
+                }
+                Merge => Some(MaintainOptions { retention: false, expire: false, ..all }),
+                Expiry => Some(MaintainOptions { compact: false, retention: false, ..all }),
+                Maintain => Some(all),
+            };
+            if let Some(options) = maintained {
+                if engine_first {
+                    let state = TableState::load(&&host, t.location()).await.unwrap();
+                    timelake_format::maintain::maintain(&&host, state, &options).await.unwrap();
+                } else {
+                    newest().await.maintain(options).await.unwrap();
+                    timelake::flush().await;
+                }
+            }
+            assert_eq!(newest().await.batch_number("plant/line 1"), Some(1), "{case}: after step {step:?}");
+        }
+        // Whoever expires it, the snapshot with the number goes.
+        for engine in [false, true] {
+            let options = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+            if engine {
+                newest().await.maintain(options).await.unwrap();
+                timelake::flush().await;
+            } else {
+                let state = TableState::load(&&host, t.location()).await.unwrap();
+                timelake_format::maintain::maintain(&&host, state, &options).await.unwrap();
+            }
+            assert_eq!(newest().await.metadata().snapshots().count(), 1, "{case}");
+            assert!(send(engine, 1, numbered(1)).await && send(!engine, 1, numbered(1)).await, "{case}: {engine}");
+        }
+        assert_eq!(values(dir.path()).await, expected(rows.into_iter()), "{case}");
+    }
+}
+
 /// The number of a batch is known to both writers when nothing else of the batch is left, also after other engines
 /// committed: their snapshots don't have it, and the last one that did has expired.
 #[tokio::test(flavor = "multi_thread")]
 async fn both_writers_know_a_batch_by_its_number() {
-    let numbered = |number: u64| {
-        vec![BatchId { id: format!("b{number}"), number: Some(BatchNumber { of: "plant/line 1".into(), number }) }]
-    };
     for engine_expires in [true, false] {
         let (dir, lake) = temp_lake();
-        let mut o = opts();
-        for (key, value) in [
-            (timelake::property::SNAPSHOT_RETENTION, "0s"),
-            (timelake::property::MIN_SNAPSHOTS, "1"),
-            (timelake::property::BATCH_ID_RETENTION, "off"),
-        ] {
-            o.properties.insert(key.into(), value.into());
-        }
-        let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        let t = lake.create_table("iot.r", &schema(), forgetful()).await.unwrap();
         let host = EngineHost::new(&lake);
         let load = async || TableState::load(&&host, t.location()).await.unwrap();
         let shared = async |number: u64| {
@@ -6509,19 +6615,7 @@ async fn both_writers_know_a_batch_by_its_number() {
             sent.1.commit.duplicate
         };
         assert!(!engine(1).await && !shared(2).await);
-        // Two snapshots without the state, as another engine leaves them, and the property as it was before.
-        let before = open(dir.path()).table("iot.r").await.unwrap();
-        let state = before.metadata().properties()[timelake::property::INGEST_STATE].clone();
-        let newest = append_values(before, 10..12).await;
-        change_metadata(&dir, &newest, |metadata| {
-            for snapshot in metadata["snapshots"].as_array_mut().unwrap() {
-                if snapshot["sequence-number"].as_i64() > Some(2) {
-                    let summary = snapshot["summary"].as_object_mut().unwrap();
-                    summary.retain(|key, _| !key.starts_with("timelake."));
-                }
-            }
-            metadata["properties"][timelake::property::INGEST_STATE] = state.into();
-        });
+        append_as_another_engine(&dir, 10..12).await;
         let expire = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
         if engine_expires {
             open(dir.path()).table("iot.r").await.unwrap().maintain(expire).await.unwrap();
