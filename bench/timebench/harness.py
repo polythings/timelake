@@ -12,14 +12,13 @@ import contextlib
 import datetime as dt
 import heapq
 import itertools
-import json
 import math
 import statistics
 import subprocess
 import time
 import urllib.request
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
@@ -45,7 +44,7 @@ from timebench.results import (
 from timebench.systems import System, systems
 from timebench.systems.reference import Reference
 from timebench.targets import Place, Tuning
-from timebench.worker import command, failure, job_for, request_kinds
+from timebench.worker import WorkerError, command, failure, job_for, measurements, request_kinds
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -213,7 +212,7 @@ def reuse_system(
 ) -> list[QueryRecord]:
     """One system's queries on the tables an earlier run left, at each checkpoint, then concurrent dashboards."""
     results: list[QueryRecord] = []
-    for checkpoint in spec.checkpoints or spec.every_checkpoint():
+    for checkpoint in spec.every_checkpoint() if spec.checkpoints is None else spec.checkpoints:
         results += query_pass(spec, path, [name], At(checkpoint, now), [*earlier, *results])
     run_dashboards(spec, path, name, now)
     return results
@@ -607,7 +606,7 @@ class Writer:
 
     def finish_probes(self) -> LiveRecord | None:
         """What the probes saw (None if there were none); stops them if a failure left them running."""
-        if self.prober and self.probes is None and self.prober.thread.is_alive():
+        if self.prober and self.probes is None:
             self.probes = self.prober.finish()
         return self.probes
 
@@ -765,10 +764,10 @@ def measure(spec: RunSpec, system: System, reader: str, query: Query, at: At) ->
         )
     except subprocess.TimeoutExpired:
         return {**out, "status": "timeout"}
-    if proc.returncode != 0:
-        return {**out, "status": "error", "error": failure(proc.stderr)[:300]}
-    measured: QueryRecord = json.loads(proc.stdout.strip().splitlines()[-1])
-    out.update(measured, status="ok")
+    try:
+        out.update(cast("QueryRecord", measurements(proc.returncode, proc.stdout, proc.stderr)), status="ok")
+    except WorkerError as e:
+        return {**out, "status": "error", "error": str(e)[:300]}
     # Requests by kind over all runs, for readers that don't report them per run (the Timelake CLI).
     if proxy and before and "kinds" not in out and (total := request_kinds(before, proxy.stats())):
         out["kinds_total"] = total
