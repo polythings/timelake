@@ -3713,8 +3713,9 @@ async fn an_append_is_answered_if_its_merge_takes_too_much_memory() {
             // Eight files are enough for a merge.
             let what = format!("engine: {engine}, append {n}");
             assert_eq!(left.len(), if n < 8 { 0 } else { usize::try_from(n).unwrap() }, "{what}");
-            let read = std::mem::take(&mut *host.faults.read_part_of.lock().unwrap());
-            let files: HashSet<_> = read.iter().filter(|uri| uri.contains("/data/")).collect();
+            let mut read = std::mem::take(&mut *host.faults.read_part_of.lock().unwrap());
+            read.retain(|uri| uri.contains("/data/"));
+            let files: HashSet<_> = read.iter().collect();
             assert!(read.len() == files.len() && files.len() <= left.len(), "{what}: {read:?}");
         }
         timelake::flush().await;
