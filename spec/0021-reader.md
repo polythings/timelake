@@ -3,7 +3,7 @@ number: 21
 title: Timelake reader
 area: Reading
 status: in-progress
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [0.1.0, unreleased]
 related: [1, 6, 12, 22, 27, 33]
 issues: [17, 32, 36, 56, 62, 285, 286, 291]
@@ -11,7 +11,7 @@ issues: [17, 32, 36, 56, 62, 285, 286, 291]
 
 # 21. Timelake reader
 
-**In progress** · updated 2026-12-24 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
+**In progress** · updated 2026-12-25 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 6](0006-last-value-index.md), [spec 12](0012-late-data-and-dedup.md), [spec 22](0022-block-cache.md), [spec 27](0027-rollups.md), [spec 33](0033-duckdb-extension.md)
 
 ## Summary
@@ -100,7 +100,8 @@ adapter.
 groups and filters take the two for equal. So a scan and the dedup merge declare their order only up to the first float
 column of the key: after it, time would start again inside a group, and an aggregation over sorted input would return
 the group twice. The merge itself still goes by the whole order, also where a filter (`level = 0`) makes DataFusion take
-the column for constant (#302). Queries by series on such a key therefore sort or hash.
+the column for constant (#302). So does the sort of a file that isn't in the order of the key: without the column, the
+copies of a reading wouldn't come one after the other (#343). Queries by series on such a key therefore sort or hash.
 
 **Counters:** a query counts what it read (`timelake sql --stats`, `Lake.sql_with_stats()`, `Session::sql_with_stats`):
 data files considered, pruned by the metadata's bounds, and opened, row groups read and pruned by statistics and bloom
@@ -183,5 +184,6 @@ Structs, also in lists and maps, get the fields the table has now, a missing one
 - 2026-12-24: copies are found in other partitions after the time column's name moved (#344).
 - 2026-12-24: concurrent queries load a table once (#56).
 - 2026-12-24: only files in the key's own sort order count as sorted (#305); the last copy in a file counts (#315).
+- 2026-12-25: files in no order are sorted by all of it, also past a float column (#343).
 - 2026-12-25: copies are found in other partitions if another program partitioned the table in another way (#528).
 - 2026-12-25: copies with a null in the series key are found whatever the other series of their files are.

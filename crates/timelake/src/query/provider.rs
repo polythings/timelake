@@ -39,7 +39,8 @@ use timelake_format::rows::ASCENDING;
 use timelake_format::{Contract, ReadDedupStrategy};
 
 use super::dedup::{
-    DedupExec, Keep, RANK, Split, SplitBy, apart_in_time, order_of_groups, overlapping_groups, series_values, time_span,
+    DedupExec, InOrder, Keep, RANK, Split, SplitBy, apart_in_time, order_of_groups, overlapping_groups, series_values,
+    time_span,
 };
 use super::in_list::{InList, SplitInLists, access_plan, long_in_lists};
 use super::nested::with_nested_casts;
@@ -892,6 +893,9 @@ impl Ranked {
         let read_schema = plan.schema();
         let mut ordering = rank_ordering(&read_schema, &order)?;
         ordering.push(PhysicalSortExpr::new(Arc::new(Column::new_with_schema(ROW, &read_schema)?), ASCENDING));
+        // A filter can fix a float in the order without telling its two zeros apart (#343).
+        let floats = order_of_groups(&read_schema, ordering.clone()) != ordering;
+        let plan = if floats { Arc::new(InOrder::new(plan, None)) } else { plan };
         let sorted = Arc::new(SortExec::new(ordering, plan).with_preserve_partitioning(true));
         project(sorted, read_schema.fields().len() - 1)
     }

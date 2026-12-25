@@ -660,14 +660,14 @@ async fn retention_keeps_recent_rows_in_an_old_partition() {
         let dropped = if shared {
             let state = TableState::load(&&host, t.location()).await.unwrap();
             let (_, report) = maintain(&&host, state, &SharedMaintain::default()).await.unwrap();
-            (report.files_dropped, report.partitions_dropped)
+            (report.files_dropped, report.rows_dropped, report.partitions_dropped)
         } else {
             let t = reopen(&dir).table("iot.r").await.unwrap();
             let (_, report) = t.maintain(MaintainOptions::default()).await.unwrap();
-            (report.files_dropped, report.partitions_dropped)
+            (report.files_dropped, report.rows_dropped, report.partitions_dropped)
         };
         timelake::flush().await;
-        assert_eq!(dropped, (1, 0), "shared: {shared}");
+        assert_eq!(dropped, (1, 5, 0), "shared: {shared}");
         let s = Session::new(reopen(&dir));
         assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r").await, 3, "shared: {shared}");
         let latest = s.latest("iot.r").await.unwrap().collect().await.unwrap();
