@@ -84,7 +84,7 @@ enum Cmd {
     },
     /// Bring tables to the current format: format version, last-value index, sorted and compacted
     /// files, head object. Each step is a commit; no snapshot expires for --keep-snapshots, so
-    /// `rollback` undoes it. All tables if none given.
+    /// `rollback` brings back the rows and files from before. All tables if none given.
     Upgrade {
         tables: Vec<String>,
         /// Only show what would change.
@@ -359,8 +359,15 @@ async fn upgrade(lake: &Lake, tables: Vec<String>, opts: &UpgradeOptions) -> Res
     Ok(())
 }
 
-/// The files that compaction left alone, the first [`LISTED_FILES`] of them.
-fn list_unmatched(r: &MaintainReport) {
+/// The partitions that count as dropped although they are there, and the files that compaction left alone, the first
+/// [`LISTED_FILES`] of them.
+fn list(r: &MaintainReport) {
+    for partition in &r.partitions_taken_for_dropped {
+        println!(
+            "  took partition {partition} for dropped: rollups count more rows there than the table has. Their buckets \
+             stay as they are"
+        );
+    }
     for file in r.files_unmatched.iter().take(LISTED_FILES) {
         println!("  left {file}");
     }
@@ -372,12 +379,12 @@ async fn maintain(lake: &Lake, tables: Vec<String>, opts: MaintainOptions) -> Re
         match lake.table(name).await?.maintain(opts.clone()).await {
             Ok((t, r)) => {
                 println!("{label}: {} → v{}", maintained(&r), t.version());
-                list_unmatched(&r);
+                list(&r);
             }
             // The rest of the run is done, and the other tables don't depend on it.
             Err(Error::RollupNotRefreshed { message, report, .. }) => {
                 println!("{label}: {}", maintained(&report));
-                list_unmatched(&report);
+                list(&report);
                 eprintln!("{label}: {message}");
                 failed += 1;
             }

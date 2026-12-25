@@ -240,6 +240,7 @@ test("appends compact small files inline, and maintain compacts the rest", async
     filesUnmatched: true,
     partitionsDropped: true,
     filesDropped: true,
+    partitionsTakenForDropped: true,
     rollupsRefreshed: true,
     rollupRows: true,
     rollupRowsSkipped: true,
