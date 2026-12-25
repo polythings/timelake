@@ -263,7 +263,7 @@ mod tests {
         let schema = parse_schema("time:timestamptz, device:int, ratio:float").unwrap();
         let t = lake.create_table("iot.r", &schema, opts()).await.unwrap();
         let session = Session::new(lake.clone());
-        let select = "SELECT time_bucket(INTERVAL '1 hour', time) AS bucket, device, max(ratio) AS top FROM iot.r \
+        let select = "SELECT time_bucket(INTERVAL '1 hour', time) AS bucket, device, max(ratio) AS highest FROM iot.r \
                       GROUP BY 1, device";
         answer(&session, &format!("CREATE MATERIALIZED ROLLUP iot.r_hour AS {select}")).await.unwrap();
         let row = |ratio: f64| {
@@ -274,16 +274,16 @@ mod tests {
         let t = t.append(&[row(0.5)], no_maintenance()).await.unwrap().0;
         answer(&session, "REFRESH MATERIALIZED ROLLUP iot.r_hour").await.unwrap();
         let t = t.widen_columns(&[("ratio", DataType::Float64)]).await.unwrap();
-        let grouped = format!("SELECT device, top FROM ({select})");
-        for (append, top) in [(None, "1 0.5"), (Some(0.7), "1 0.7")] {
+        let grouped = format!("SELECT device, highest FROM ({select})");
+        for (append, highest) in [(None, "1 0.5"), (Some(0.7), "1 0.7")] {
             if let Some(ratio) = append {
                 t.append(&[row(ratio)], no_maintenance()).await.unwrap();
                 answer(&session, "REFRESH MATERIALIZED ROLLUP iot.r_hour").await.unwrap();
             }
             crate::flush().await;
             for lake in [&lake, &reopen(&store)] {
-                assert_eq!(cells(lake, "SELECT device, top FROM iot.r_hour").await, [top]);
-                assert_eq!(cells(lake, &grouped).await, [top]);
+                assert_eq!(cells(lake, "SELECT device, highest FROM iot.r_hour").await, [highest]);
+                assert_eq!(cells(lake, &grouped).await, [highest]);
             }
         }
     }
