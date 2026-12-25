@@ -56,13 +56,20 @@ async fn a_new_column_is_filled_without_a_restart() {
     assert_eq!(count(&dir, "SELECT count(*) FROM iot.r WHERE note = 'new'").await, 1);
 }
 
-/// The lake's table. Each time it is asked for its schema after `receipt` was handed over, it notes
-/// whether the sender has been told of the batch by then.
+/// The lake's table, with one batch in each append. Each time it is asked for its schema after `receipt` was handed
+/// over, it notes whether the sender has been told of the batch by then.
 #[derive(Debug)]
 struct Watched {
     table: LakeTable,
     receipt: Mutex<Option<Receipt>>,
     told: Mutex<Vec<bool>>,
+}
+
+impl Watched {
+    fn new(table: &Table) -> Self {
+        let table = LakeTable::new(table.clone(), WhenReplaced::Stop);
+        Self { table, receipt: Mutex::default(), told: Mutex::default() }
+    }
 }
 
 #[async_trait]
@@ -98,11 +105,7 @@ async fn a_new_column_can_be_used_once_a_batch_is_acknowledged() {
     let dir = TempDir::new().unwrap();
     let (lake, config) = (lake(&dir), config(&dir, ""));
     let table = open_table(&lake, &config.outputs.table).await.unwrap();
-    let destination = Arc::new(Watched {
-        table: LakeTable::new(table.clone(), config.outputs.table.when_replaced),
-        receipt: Mutex::default(),
-        told: Mutex::default(),
-    });
+    let destination = Arc::new(Watched::new(&table));
     let pipeline = Pipeline::start(&lake, config, &table, destination.clone()).await.unwrap();
     alter_fields(&dir, |fields| {
         fields.push(json!({"id": 100, "name": "note", "required": false, "type": "string"}));
@@ -125,7 +128,10 @@ async fn a_new_column_can_be_used_once_a_batch_is_acknowledged() {
 #[tokio::test]
 async fn a_dropped_column_stops_the_pipeline_instead_of_stalling_it() {
     let dir = TempDir::new().unwrap();
-    let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
+    // One batch in each commit.
+    let (lake, config) = (lake(&dir), config(&dir, ""));
+    let table = open_table(&lake, &config.outputs.table).await.unwrap();
+    let pipeline = Pipeline::start(&lake, config.clone(), &table, Arc::new(Watched::new(&table))).await.unwrap();
     commit(&pipeline, ndjson(&[record("a", 1)])).await;
     alter_fields(&dir, |fields| fields.retain(|f| f["name"] != "value")).await;
     // The first commit learns of the new schema, and the second one's rows don't fit it.
@@ -141,7 +147,7 @@ async fn a_dropped_column_stops_the_pipeline_instead_of_stalling_it() {
     assert!(failing.contains("value") && closed.contains("value"), "{failing} / {closed}");
     assert_eq!((stored(&dir).await, pipeline.stats().held_batches), (2, 0));
 
-    let restarted = Pipeline::open(config(&dir, "")).await.unwrap();
+    let restarted = Pipeline::open(config).await.unwrap();
     let done = commit(&restarted, ndjson(&[record("a", 3), r#"{"time": "2026-01-01T00:00:03Z"}"#.into()])).await;
     assert_eq!((done.rows, done.rejected), (1, 1), "{done:?}");
 }
@@ -207,38 +213,20 @@ async fn a_pipeline_can_go_on_with_a_table_created_again() {
     assert_eq!(stored(&dir).await, 0);
 }
 
-/// The configuration has to work with the table as it is, not only as it was at the start.
+/// The configuration has to work with the table as it is, not only as it was at the start. What was
+/// committed before that shows is acknowledged.
 #[tokio::test]
-async fn a_table_without_dedup_stops_a_pipeline_that_needs_it() {
+async fn a_processor_that_makes_a_dropped_column_stops_the_pipeline() {
     let dir = TempDir::new().unwrap();
-    let pipeline = Pipeline::open(config(&dir, "buffer: {max_age: 1h, commit_per_batch_id: false}")).await.unwrap();
+    let query = "processors: [{sql: 'SELECT time, device, value FROM batch'}]";
+    let pipeline = Pipeline::open(config(&dir, query)).await.unwrap();
     commit(&pipeline, ndjson(&[record("a", 1)])).await;
-    alter(&dir, |metadata| metadata["properties"]["timelake.dedup"] = json!("false")).await;
+    alter_fields(&dir, |fields| fields.retain(|f| f["name"] != "value")).await;
     let last = pipeline.push(ndjson(&[record("a", 2)])).unwrap();
     assert_eq!(pipeline.flush().await, Err(WaitError::Stopped));
     assert_eq!(last.committed().await.unwrap().rows, 1);
-    assert!(pipeline.stats().failing.unwrap().contains("needs a table with dedup on"));
-}
-
-/// That goes for a table that took the place of the first one, too: nothing is written to it.
-#[tokio::test]
-async fn a_replacement_without_dedup_stops_a_pipeline_that_needs_it() {
-    let dir = TempDir::new().unwrap();
-    let mut going_on = config(&dir, "buffer: {max_age: 1h, commit_per_batch_id: false}");
-    going_on.outputs.table.when_replaced = WhenReplaced::Continue;
-    let pipeline = Pipeline::open(going_on).await.unwrap();
-    commit(&pipeline, ndjson(&[record("a", 1)])).await;
-    let lake = lake(&dir);
-    lake.drop_table("iot.r").await.unwrap();
-    let schema = timelake::parse_schema("time:timestamptz, device:string, value:double").unwrap();
-    let time_column = Some("time".into());
-    let options = TableOptions { time_column, dedup: Some(false), ..TableOptions::default() };
-    lake.create_table("iot.r", &schema, options).await.unwrap();
-    let receipt = pipeline.push(ndjson(&[record("a", 2)])).unwrap();
-    let flushed = tokio::time::timeout(SOON, pipeline.flush()).await.expect("the pipeline stalls");
-    assert_eq!((flushed, receipt.committed().await), (Err(WaitError::Stopped), Err(WaitError::Stopped)));
-    assert!(pipeline.stats().failing.unwrap().contains("needs a table with dedup on"));
-    assert_eq!(stored(&dir).await, 0);
+    let failing = pipeline.stats().failing.unwrap();
+    assert!(failing.contains("the schema of iot.r changed") && failing.contains("No field named value"), "{failing}");
 }
 
 /// Tables of other engines may allow a time to be null. No partition holds such a row, so the

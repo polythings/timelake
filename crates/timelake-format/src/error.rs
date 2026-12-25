@@ -22,11 +22,18 @@ pub enum WriteError {
     #[error("conflict: {0}")]
     Conflict(String),
     /// A commit whose outcome can't be told: its metadata may be in the table. Nothing it wrote
-    /// was deleted. An append can be tried again with the same batch id, which is found as long as
-    /// its snapshot is kept; without one, the rows may then be there twice. Maintenance and changes
+    /// was deleted. An append can be tried again with the same batch id, which is found if it was committed
+    /// (for `batch-id-retention`); without one, the rows may then be there twice. Maintenance and changes
     /// of settings can just be made again.
     #[error("commit outcome unknown: {0}. {retry}", retry = RETRY_UNKNOWN)]
     CommitUnknown(String),
+    /// Some batch ids of an append are known already, these, and others aren't. Nothing was written: which rows
+    /// belong to which batch, only the caller knows.
+    #[error("{}", batches_known(.0))]
+    BatchesKnown(Vec<String>),
+    /// Somebody deleted this file, which has ids of batches in the table.
+    #[error("{}", batch_ids_lost(.0))]
+    BatchIdsLost(String),
     /// An object the table needs is missing.
     #[error("not found: {0}")]
     NotFound(String),
@@ -45,6 +52,27 @@ pub enum WriteError {
     /// Parquet.
     #[error(transparent)]
     Parquet(#[from] ParquetError),
+}
+
+/// How many ids an error names.
+const IDS_SHOWN: usize = 5;
+
+/// What an append says that has some batches the table has already, `known`, and others.
+pub fn batches_known(known: &[String]) -> String {
+    let shown = known.iter().take(IDS_SHOWN).map(|id| format!("{id:?}")).collect::<Vec<_>>().join(", ");
+    let more = known.len().saturating_sub(IDS_SHOWN);
+    let more = if more == 0 { String::new() } else { format!(", and {more} more") };
+    format!("nothing was written: the table has some of these batches already: {shown}{more}. Append the others alone")
+}
+
+/// What an append with a batch id says if the table's file `uri` of such ids is missing.
+pub fn batch_ids_lost(uri: &str) -> String {
+    format!(
+        "can't tell whether the table has this batch, so nothing was written: somebody deleted {uri}, which has ids of \
+         batches in the table. (Another engine that removes orphan files does so, if it isn't told to leave out \
+         metadata/batch-ids-*.) Maintenance, such as `timelake maintain`, puts an empty file in its place. Then appends \
+         go on, and the batches that were in it count as new"
+    )
 }
 
 impl WriteError {

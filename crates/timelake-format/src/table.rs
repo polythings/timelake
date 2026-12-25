@@ -11,6 +11,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 
+use crate::batch_ids::{BatchId, IdFiles, Known, Sources};
 use crate::columns::{NAME_MAPPING, TableColumns};
 use crate::commit::{
     Dropped, ManifestCounts, Newest, VersionId, count_rows, dropped, is_table, newest_version, rows_uncounted,
@@ -19,10 +20,12 @@ use crate::commit::{
 use crate::error::{WriteError, WriteResult};
 use crate::head::content::{Contents, HeadBuilder, footer_order};
 use crate::head::{Header, MAX_HEADER, built_in};
+use crate::history::Commit;
 use crate::iceberg::{Entry, ManifestFile};
+use crate::ingest_state::IngestState;
 use crate::layout::{head_uri, hint_uri, metadata_prefix, metadata_uri, metadata_version};
 use crate::lvi;
-use crate::metadata::{Metadata, TimelakeMetadata};
+use crate::metadata::{Metadata, Snapshot, TimelakeMetadata};
 use crate::store::Store;
 use crate::{Contract, summary};
 
@@ -55,6 +58,8 @@ pub struct TableState {
     pub last_values: Option<RecordBatch>,
     /// Footers of data files (path → footer bytes), carried from head to head.
     pub footers: BTreeMap<String, Vec<u8>>,
+    /// Files of batch ids that this writer has read.
+    pub batch_ids: IdFiles,
     /// Whether the version was read from its metadata file or written to it, and not only read from
     /// the head.
     pub confirmed: bool,
@@ -120,8 +125,26 @@ impl TableState {
             manifest_list: OnceLock::new(),
             last_values: None,
             footers: BTreeMap::new(),
+            batch_ids: IdFiles::default(),
             confirmed: true,
         })
+    }
+
+    /// The state that ingestions have in the table ([`crate::ingest_state`]).
+    pub fn ingest_state(&self) -> IngestState {
+        let history = self.metadata.ancestors();
+        IngestState::of(commits(&history), &self.metadata.properties(), &self.contract.rolled_back)
+    }
+
+    /// Which of `batches` the table has.
+    pub(crate) async fn known_batches<S: Store>(&mut self, host: &S, batches: &[BatchId]) -> WriteResult<Known> {
+        let (known, others) = Known::by_number(batches, || self.ingest_state());
+        if others.is_empty() {
+            return Ok(known);
+        }
+        let (history, properties) = (self.metadata.ancestors(), self.metadata.properties());
+        let sources = Sources::of(commits(&history), &properties, &self.contract.rolled_back);
+        Ok(known.and(self.batch_ids.known(host, &sources, &others).await?))
     }
 
     /// The columns, to find them in data files whatever they were called when a file was written.
@@ -245,6 +268,13 @@ impl TableState {
         }
         Ok(host.get(&uri).await?.is_some_and(|file| is_table(&table_uuid, &file) == Some(true)))
     }
+}
+
+/// The snapshots `history`, each with its summary.
+pub(crate) fn commits(history: &[Snapshot]) -> impl Iterator<Item = (Commit, &HashMap<String, String>)> {
+    history
+        .iter()
+        .map(|s| (Commit { id: s.snapshot_id, parent: s.parent_snapshot_id, sequence: s.sequence_number }, &s.summary))
 }
 
 /// The newest version of the table at `location`, by a listing.

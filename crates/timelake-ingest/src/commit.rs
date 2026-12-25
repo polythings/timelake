@@ -130,8 +130,6 @@ impl Seen {
 #[derive(Debug)]
 pub(crate) struct Committer {
     pub pipeline: String,
-    /// `buffer.commit_per_batch_id`.
-    pub commit_per_batch_id: bool,
     pub destination: Arc<dyn Destination>,
     pub dead_letters: Arc<DeadLetters>,
     pub steps: Arc<Steps>,
@@ -160,7 +158,7 @@ impl Committer {
     /// left them in when the batch came the first time, and the rules may not have seen them.
     async fn with_rows_before(&self, batches: Vec<Ready>) -> Result<Vec<InTable>, String> {
         let rules = self.steps.current().rules.clone();
-        let look = self.commit_per_batch_id && rules.is_some_and(|rules| rules.look_at_rows());
+        let look = rules.is_some_and(|rules| rules.look_at_rows());
         let ids = batches.iter().map(|batch| self.key(batch).filter(|id| look && !self.seen.has(id)));
         let ids: Vec<_> = ids.collect();
         let asked: Arc<[String]> = ids.iter().flatten().map(ToString::to_string).collect();
@@ -193,7 +191,11 @@ impl Committer {
     /// for the rules; the others are acknowledged.
     async fn append_all(&self, mut groups: Vec<Group>, committed: &mut Vec<InTable>) -> Result<(), String> {
         while !groups.is_empty() {
-            let rest = groups.split_off(groups.len().min(self.destination.parts_per_append()));
+            // Rules can need the rows of one batch again, as the table has them ([`Self::as_stored`]), and the table
+            // doesn't tell the batches of one append apart.
+            let has_rules = self.steps.current().rules.as_ref().is_some_and(|rules| rules.look_at_rows());
+            let at_once = if has_rules { 1 } else { self.destination.parts_per_append() };
+            let rest = groups.split_off(groups.len().min(at_once));
             self.append(groups, committed).await?;
             groups = rest;
         }
@@ -273,11 +275,11 @@ impl Committer {
 
     /// `batches` by the id they are appended under: each batch the client named under its own, and
     /// neighbours without one together. They stay in the order of arrival. Where no insertion time
-    /// says which copy of a row is the last, or records brought the same one, the last commit does.
+    /// says which copy of a row is the last, or records brought the same one, the last in this order does.
     fn groups(&self, flush: &str, batches: Vec<Ready>) -> Vec<Group> {
         let (mut groups, mut together) = (vec![], vec![]);
         for batch in batches {
-            if let Some(key) = self.key(&batch).filter(|_| self.commit_per_batch_id) {
+            if let Some(key) = self.key(&batch) {
                 if !together.is_empty() {
                     groups.push(Group::new(format!("{flush}/{}", groups.len()), std::mem::take(&mut together)));
                 }
