@@ -49,7 +49,7 @@ pub(crate) struct TableVersion {
     location: String,
     number: u64,
     metadata: Arc<TableMetadata>,
-    contract: Contract,
+    contract: Arc<Contract>,
     schema: SchemaRef,
     /// The live files, when known without reading manifests (from the head, or derived by a commit).
     files: Option<Arc<Vec<LiveEntry>>>,
@@ -306,7 +306,7 @@ impl Table {
             location,
             number: version,
             metadata: Arc::new(metadata),
-            contract,
+            contract: Arc::new(contract),
             schema,
             files: None,
             check: None,
@@ -335,7 +335,7 @@ impl Table {
     /// This version for a read that gets each row once, the latest write of it, also if the table's settings say that
     /// queries see all copies.
     pub(crate) fn deduplicated(mut self) -> Self {
-        let contract = &mut self.version.contract;
+        let contract = Arc::make_mut(&mut self.version.contract);
         (contract.dedup, contract.read_dedup) = (true, true);
         self
     }
