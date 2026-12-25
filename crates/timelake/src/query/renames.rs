@@ -283,13 +283,23 @@ async fn many_queries_with_a_new_name_all_find_it() {
             answer(&running, "SELECT count(low) FROM iot.r").await.unwrap();
         }
         store.set_latency(Duration::from_millis(100));
+        // A load that has listed the versions before the change waits for the head.
+        let mut held = (!known).then(|| store.hold(Op::Get, "timelake-head"));
         let many = async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            store.set_latency(Duration::ZERO);
+            if let Some(held) = &mut held {
+                held.arrived().await;
+            }
             change_fields(&table, |f| f[3]["name"] = json!("lower")).await;
-            store.set_latency(Duration::from_millis(100));
-            let query = "SELECT count(lower) FROM iot.r";
-            futures::future::join_all((0..20).map(|_| answer(&running, query))).await
+            let queries = (0..20).map(|_| answer(&running, "SELECT count(lower) FROM iot.r"));
+            let release = async {
+                for _ in 0..1000 {
+                    tokio::task::yield_now().await;
+                }
+                if let Some(held) = held {
+                    held.release();
+                }
+            };
+            tokio::join!(futures::future::join_all(queries), release).0
         };
         let (_, answers) = tokio::join!(answer(&running, "SELECT count(high) FROM iot.r"), many);
         let expected = answer(&Session::new(reopen(&store)), "SELECT count(lower) FROM iot.r").await.unwrap();

@@ -202,9 +202,9 @@ mod tests {
         }
     }
 
-    /// Another program adds a column while a query's load of the table is running. A query that names it, and joins that
-    /// load since the interval allows it, still looks for a newer version, and finds the column.
-    #[tokio::test(start_paused = true)]
+    /// Another program adds a column after a query's load of the table has looked for the newest version. A query that
+    /// names it, and joins that load since the interval allows it, still looks for a newer version, and finds the column.
+    #[tokio::test]
     async fn a_query_that_joined_a_load_finds_a_column_added_since() {
         let (writer, store) = faulty_lake();
         let table = writer.create_table("iot.r", &schema(), opts()).await.unwrap();
@@ -212,18 +212,23 @@ mod tests {
         crate::flush().await;
         let session = Session::new(reopen(&store));
         session.sql("SET timelake.version_check_interval = '1h'").await.unwrap();
-        store.set_latency(Duration::from_millis(100));
+        // The load has listed the versions, and waits for the head.
+        let mut held = store.hold(Op::Get, "timelake-head");
         let later = async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            store.set_latency(Duration::ZERO);
+            held.arrived().await;
             change_fields(&table, |fields| {
                 fields.push(json!({"id": 9, "name": "added", "required": false, "type": "double"}));
             })
             .await;
-            store.set_latency(Duration::from_millis(100));
-            let name = "iot.r".parse().unwrap();
-            assert_eq!(session.lake().caches().loading.tables.waiting(&name), 1, "the first query's load is running");
-            answer(&session, "SELECT count(*) AS n, count(added) AS added FROM iot.r").await
+            let release = async {
+                let (name, loading) = ("iot.r".parse().unwrap(), &session.lake().caches().loading);
+                for _ in 0..1000 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(loading.tables.waiting(&name), 2, "the second query joined the first one's load");
+                held.release();
+            };
+            tokio::join!(answer(&session, "SELECT count(*) AS n, count(added) AS added FROM iot.r"), release).0
         };
         let (first, later) = tokio::join!(answer(&session, "SELECT max(value) FROM iot.r"), later);
         assert!(first.is_ok(), "{first:?}");
