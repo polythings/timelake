@@ -299,6 +299,9 @@ what it decided and begins from the newer state. Three rules keep the clock's pa
 - An event has the time of the deadline, not of when somebody noticed. So it is the same if it is found an hour later.
 - `settle` is how long a verdict waits for rows that are delivered late. The times of the rows then say what came
   first. It begins at the deadline, or when the row that began the wait arrived, if that was later.
+- A wait begins when the process does, at the earliest (D63). A source keeps rows while no pipeline runs, and they have
+  to come first. Otherwise each start after a stop would raise what the next rows show to be wrong. So an event can
+  come later by `settle` after a start. Other processes' waits, which a process looks after, aren't put off.
 - That later rows of the same group have arrived ends no wait, unless one of them can't be judged otherwise: a second
   `start` after the deadline of the first, or a new run of rows after the last one. Else a device that sends out of
   order would raise what a moment later is known to be wrong.
@@ -583,6 +586,7 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 | D54 | `settle` belongs to every rule for which the clock decides something, and is twice `buffer.max_age` by default. Alternative: a setting of `expected` alone, which leaves `too_often` and `min_interval` without one | Accepted |
 | D55 | A process goes through all waits after each write, and looks once a minute for parts that nobody works on. Alternatives: a queue of deadlines at once, which saves nothing while each commit writes the complete state; or looking at every part each second, which costs a listing a second | Accepted |
 | D56 | All occurrences of a part together are limited to ten for each series that may be remembered. Beyond that, the oldest are forgotten, and older rows don't count any more. Alternative: only the limit for each group, with which the state can outgrow the memory | Accepted |
+| D63 | What a process finds waiting when it starts gets `settle` from the start on, as `missing_data` counts from there. Alternative: go by the deadline alone, which raises for every row that waited for the pipeline to start | Accepted |
 
 - **Commit every 10 s by default**, not the 60 s first planned: a sender waits for the commit, and HTTP clients give up
   after about 30 s. It costs six times the commits; `buffer.max_age` changes it.

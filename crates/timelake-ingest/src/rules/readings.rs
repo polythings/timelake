@@ -24,6 +24,9 @@ use crate::decode::json_lines;
 /// otherwise keep the rules from looking at anything it sends until that time has come.
 pub(super) const AHEAD: i64 = 3_600_000_000;
 
+/// How long after a failure the clock's work is tried again (µs).
+pub(super) const AGAIN: i64 = 10_000_000;
+
 /// How often a rule looks at a commit before it is left out: a failure can pass, such as one for lack of memory.
 const TRIES: u32 = 3;
 
@@ -372,35 +375,41 @@ impl Rules {
         Ok(hashes)
     }
 
-    /// Adds to `found` what nobody can wait for any longer when the clock says `now`. Returns when it is time for the
-    /// next one.
-    pub(super) fn what_is_over(&self, state: &mut State, now: i64, found: &mut Found) -> Option<i64> {
+    /// Adds to `found` what nobody can wait for any longer when the clock says `now`. A wait begins at `from` at the
+    /// earliest. Returns when it is time for the next one.
+    pub(super) fn what_is_over(&self, state: &mut State, now: i64, from: i64, found: &mut Found) -> Option<i64> {
         let rules: BTreeMap<&str, &ReadingRule> = self.readings.iter().map(|rule| (&*rule.name, rule)).collect();
         let mut next = None::<i64>;
-        let (mut changes, mut told) = (vec![], vec![]);
         for (name, series) in state.series.iter_mut().chain(&mut state.groups) {
             for (rule, memory) in &mut series.rules {
                 if memory.waits.is_none() && memory.joined.is_none() {
                     continue;
                 }
                 let Some(rule) = rules.get(&**rule) else { continue };
-                while let Some((at, what)) = rule.next_wait(memory) {
-                    if at > now {
-                        next = Some(next.map_or(at, |next| next.min(at)));
-                        break;
-                    }
-                    found.changed = true;
-                    match what {
-                        Wait::OfCheck => {
-                            rule.check.over(memory, &mut changes);
-                            for change in changes.drain(..) {
-                                rule.telling.tell(memory, change, None, now, &mut told);
-                            }
-                        }
-                        Wait::OfTelling => rule.telling.over(memory, &mut told),
-                    }
+                found.changed |= memory.set_right(now);
+                let Some((at, _)) = rule.next_wait(memory, from) else { continue };
+                if at > now {
+                    next = Some(next.map_or(at, |next| next.min(at)));
+                    continue;
                 }
-                found.events.extend(told.drain(..).map(|told| rule.event(name, told)));
+                let before = memory.clone();
+                let at = match guarded(|| Ok(rule.what_is_over(memory, now, from))) {
+                    Ok((told, at)) => {
+                        found.changed = true;
+                        found.events.extend(told.into_iter().map(|told| rule.event(name, told)));
+                        at
+                    }
+                    Err(why) => {
+                        *memory = before;
+                        found.failed += 1;
+                        tracing::error!(
+                            pipeline = %self.counters.pipeline, rule = %rule.name, about = %name,
+                            "the rule can't do what it is time for, and tries it again: {why}"
+                        );
+                        Some(now.saturating_add(AGAIN))
+                    }
+                };
+                next = [next, at].into_iter().flatten().min();
             }
         }
         next
@@ -415,6 +424,22 @@ impl Rules {
     }
 }
 
+impl Memory {
+    /// Puts right what a clock wrote here that was ahead of the one that says `now`. Otherwise a wait would last for as
+    /// much longer. Returns whether there was such a thing.
+    fn set_right(&mut self, now: i64) -> bool {
+        let of_waits = self.waits.as_mut().map(|waits| &mut waits.arrived);
+        let of_held = self.joined.as_mut().and_then(|joined| joined.held.as_mut()).map(|held| &mut held.arrived);
+        let mut was_wrong = false;
+        for arrived in of_waits.into_iter().chain(of_held).filter(|arrived| **arrived > now) {
+            // Two clocks are never quite the same. If one was wrong, only the times of the rows are left to go by.
+            *arrived = if arrived.saturating_sub(now) > AHEAD { 0 } else { now };
+            was_wrong = true;
+        }
+        was_wrong
+    }
+}
+
 /// What a series or group waits for.
 enum Wait {
     /// For rows to come, or not to come.
@@ -424,9 +449,30 @@ enum Wait {
 }
 
 impl ReadingRule {
-    /// The next thing that `memory` waits for, and when the clock has to act on it.
-    fn next_wait(&self, memory: &Memory) -> Option<(i64, Wait)> {
-        let at = |(due, arrived): (i64, i64)| due.max(arrived).saturating_add(self.settle);
+    /// What goes out because nobody can wait for more in `memory` when the clock says `now`, and when it is time for the
+    /// next thing.
+    fn what_is_over(&self, memory: &mut Memory, now: i64, from: i64) -> (Vec<Told>, Option<i64>) {
+        let (mut changes, mut told) = (vec![], vec![]);
+        while let Some((at, what)) = self.next_wait(memory, from) {
+            if at > now {
+                return (told, Some(at));
+            }
+            match what {
+                Wait::OfCheck => {
+                    self.check.over(memory, &mut changes);
+                    for change in changes.drain(..) {
+                        self.telling.tell(memory, change, None, now, &mut told);
+                    }
+                }
+                Wait::OfTelling => self.telling.over(memory, &mut told),
+            }
+        }
+        (told, None)
+    }
+
+    /// The next thing that `memory` waits for, and when the clock has to act on it. No wait begins before `from`.
+    fn next_wait(&self, memory: &Memory, from: i64) -> Option<(i64, Wait)> {
+        let at = |(due, arrived): (i64, i64)| due.max(arrived).max(from).saturating_add(self.settle);
         let check = Check::due(memory).map(|due| (due.0, at(due), Wait::OfCheck));
         let telling = self.telling.due(memory).map(|due| (due.0, at(due), Wait::OfTelling));
         // In the order of the times that their events have.

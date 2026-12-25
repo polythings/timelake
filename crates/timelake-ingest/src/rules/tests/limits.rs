@@ -125,6 +125,7 @@ async fn a_deadline_that_a_process_left_is_found_by_looking_around() {
     let looked = kind.rules.look(&gone, "shard-1", &kind.batch(&[row(1, "a", 0.0)]), &[], START + SECOND).await;
     assert!(matches!(looked, Ok(Looked::Stored { events: 0 })));
     kind.rules.journal = kind.journal(&objects, &log);
+    kind.rules.looked_at = Mutex::default();
     // It could belong to a process that is there. If nobody has written it until the next time, it doesn't.
     kind.rules.look_around(true).await.unwrap();
     assert_eq!(log.lines(), [""; 0]);

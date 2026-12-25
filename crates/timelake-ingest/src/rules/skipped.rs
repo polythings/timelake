@@ -69,13 +69,13 @@ impl Rules {
             self.journal.keep(part, known);
             return Ok(Looked::Stored { events: 0 });
         }
-        let due = self.what_is_over(state, i64::MIN, &mut Found::default());
+        let due = self.what_is_over(state, i64::MIN, self.from(), &mut Found::default());
         let events = self.finish(part, state, events).map_err(timelake::Error::from)?;
         let (count, left) = (events.iter().map(RecordBatch::num_rows).sum(), state.whole.count_skipped());
         if !self.journal.write(part, known, events).await? {
             return Ok(Looked::Refused);
         }
-        self.note(part, due, left);
+        self.note(&self.journal, part, due, left);
         Ok(Looked::Stored { events: count })
     }
 

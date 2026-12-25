@@ -460,7 +460,7 @@ rules:
 
 The event is raised when 30 seconds have passed since `open`, by the times of the rows, and no `opened` came. It is raised at once by a row with `abort`, which can be left out. The next `opened` clears it. Another `open` before the time is over begins the 30 seconds again.
 
-**That nothing came is decided by the clock.** It gives rows that are still on their way the time `settle` to arrive: by default twice `buffer.max_age`, so 20 seconds. If devices send late, make it longer. The event has the time at which the row was due, whenever the pipeline notices. If the row arrives after that, it clears the event.
+**That nothing came is decided by the clock.** It gives rows that are still on their way the time `settle` to arrive: by default twice `buffer.max_age`, so 20 seconds. If devices send late, make it longer. After a start, the pipeline first gives the source that long to send what it kept meanwhile, so an event can come later by `settle` after a restart. The event has the time at which the row was due, whenever the pipeline notices. If the row arrives after that, it clears the event.
 
 The time also counts from the arrival of `start`. So a device that was offline and sends `open` and `opened` an hour late, one after the other, raises nothing.
 

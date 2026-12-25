@@ -60,6 +60,41 @@ async fn finding_6_two_incidents_of_a_group_have_one_id() {
     assert_ne!(events[0].1, events[2].1, "the docs' query for open incidents misses the second one");
 }
 
+/// In seconds.
+const YEAR: i64 = 31_536_000;
+
+#[tokio::test]
+async fn finding_7_a_clock_that_was_ahead_stops_a_wait_for_as_long() {
+    let rule = "{name: r, settle: 20s, expected: {start: kind = 'cmd', expect: kind = 'ok', within: 15s}}";
+    let kind = Kind::new(rule).await;
+    let (objects, log) = log();
+    let journal = kind.journal(&objects, &log);
+    // The clock of the process that took the row is a year ahead, and then right again.
+    kind.look(&journal, &[row(1, "a", "cmd", 0.0)], YEAR).await;
+    kind.look(&journal, &[], YEAR / 2).await;
+    journal.publish(WHOLE).await.unwrap();
+    assert_eq!(log.lines().len(), 1);
+}
+
+#[tokio::test]
+async fn finding_8_a_deadline_that_another_process_left_is_missed() {
+    let rules = "{name: high, range: {column: value, max: 80}}, \
+                 {name: r, settle: 1s, expected: {start: kind = 'cmd', expect: kind = 'ok', within: 15s}}";
+    let (mut one, other) = (Kind::new(rules).await, Kind::new(rules).await);
+    let (objects, log) = log();
+    one.rules.journal = one.journal(&objects, &log);
+    let of_other = one.journal(&objects, &log);
+    // The first process has stored an event, and the other one goes on from there and ends.
+    assert_eq!(one.look(&one.rules.journal, &[row(1, "a", "", 90.0)], 1).await, 1);
+    other.look(&of_other, &[row(2, "b", "cmd", 0.0)], 2).await;
+    one.rules.publish(WHOLE).await.unwrap();
+    for _ in 0..5 {
+        one.rules.look_around(true).await.unwrap();
+        one.rules.on_time(now()).await.unwrap();
+    }
+    assert!(log.lines().iter().any(|line| line.contains("overdue")), "{:?}", log.lines());
+}
+
 #[tokio::test]
 async fn finding_11_a_count_that_is_never_reached_is_an_error() {
     let open = |rule: &str| {
@@ -73,4 +108,17 @@ async fn finding_11_a_count_that_is_never_reached_is_an_error() {
     open("{name: r, late_rows: count, too_often: {count: 50, within: 1h}}").unwrap();
     // Only occurrences are limited for all series together.
     open("{name: r, too_often: {count: 51, within: 1h}}").unwrap();
+}
+
+/// The pipeline didn't run for longer than `within` and `settle`. The answer came meanwhile, and waits to be sent.
+#[tokio::test]
+async fn finding_14_a_pipeline_that_starts_gives_no_time_to_rows_that_waited_for_it() {
+    let rule = "{name: r, settle: 20s, expected: {start: kind = 'cmd', expect: kind = 'ok', within: 15s}}";
+    let mut kind = Kind::new(rule).await;
+    let (objects, log) = log();
+    kind.look(&kind.journal(&objects, &log), &[row(1, "a", "cmd", 0.0)], 1).await;
+    kind.rules.journal = kind.journal(&objects, &log);
+    kind.rules.publish_left().await.unwrap();
+    kind.commit("late", &[row(5, "a", "ok", 0.0)]).await;
+    assert_eq!(log.lines(), [""; 0]);
 }

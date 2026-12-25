@@ -122,9 +122,9 @@ impl Journal {
         Ok(parts)
     }
 
-    /// Whether `number` is that of the state of `part` that this process has read or written last.
-    pub(super) fn knows(&self, part: &str, number: u64) -> bool {
-        self.known().get(part).is_some_and(|known| known.version.number() == number)
+    /// The number of the state of `part` that this process has read or written last, or 0.
+    pub(super) fn number(&self, part: &str) -> u64 {
+        self.known().get(part).map_or(0, |known| known.version.number())
     }
 
     /// Gives back the memory of the state of `part`.

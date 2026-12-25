@@ -28,7 +28,7 @@ mod waits;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -89,6 +89,11 @@ pub(crate) struct Rules {
     all_occurrences: usize,
     /// For each part of the source that this process has looked at: when the clock changes something next (µs).
     due: Mutex<HashMap<String, i64>>,
+    /// For each of these parts, the number of the state that this is about.
+    looked_at: Mutex<HashMap<String, u64>>,
+    /// Since when this process has done what it is time for (µs). Rows that were waiting for that get some time to
+    /// arrive. `i64::MIN` before.
+    from: AtomicI64,
     /// For each part, the newest state that was there when somebody looked at all of them.
     seen: Mutex<BTreeMap<String, Seen>>,
     /// The parts whose failed commits this process has tried again.
@@ -176,6 +181,8 @@ impl Rules {
             most_occurrences: config.limits.max_occurrences,
             all_occurrences: config.limits.all_occurrences(),
             due: Mutex::default(),
+            looked_at: Mutex::default(),
+            from: AtomicI64::new(i64::MIN),
             seen: Mutex::default(),
             tried: Mutex::default(),
             counters: counters.clone(),
@@ -257,6 +264,23 @@ impl Rules {
         batches: &[Arc<str>],
         now: i64,
     ) -> Result<Looked, AppendError> {
+        self.look_from(journal, part, rows, batches, now, self.from()).await
+    }
+
+    fn from(&self) -> i64 {
+        self.from.load(Ordering::SeqCst)
+    }
+
+    /// As [`Self::look`]. A wait begins at `from` (µs) at the earliest.
+    async fn look_from(
+        &self,
+        journal: &Journal,
+        part: &str,
+        rows: &[RecordBatch],
+        batches: &[Arc<str>],
+        now: i64,
+        from: i64,
+    ) -> Result<Looked, AppendError> {
         let mut known = journal.read(part).await?;
         let state = &mut known.state;
         // Rules that are gone are no reason to store anything.
@@ -268,7 +292,7 @@ impl Rules {
             let looked = guarded(|| self.look_at(rows, batches, state, now));
             looked.unwrap_or_else(|reason| self.leave_out(rows, batches, state, reason))
         };
-        let due = self.what_is_over(state, now, &mut found);
+        let due = self.what_is_over(state, now, from, &mut found);
         let Found { events, skipped, failed, changed } = found;
         let mut count = events.len();
         let skipped_commits = if changed || state.whole != before {
@@ -284,7 +308,7 @@ impl Rules {
             journal.keep(part, known);
             skipped_commits
         };
-        self.note(part, due, skipped_commits);
+        self.note(journal, part, due, skipped_commits);
         add(&self.counters.rule_skips, skipped);
         add(&self.counters.rule_errors, failed);
         Ok(Looked::Stored { events: count })
@@ -355,8 +379,9 @@ impl Rules {
     }
 
     /// Remembers what this process has to know of the state of `part` while it does something else.
-    fn note(&self, part: &str, due: Option<i64>, skipped_commits: usize) {
+    fn note(&self, journal: &Journal, part: &str, due: Option<i64>, skipped_commits: usize) {
         self.counters.skipped_commits(part, skipped_commits);
+        lock(&self.looked_at).insert(part.into(), journal.number(part));
         let mut all = lock(&self.due);
         match due {
             Some(due) => all.insert(part.into(), due),
@@ -372,10 +397,16 @@ impl Rules {
     /// Writes the events that a process left which ended before it got to that, and learns when it is time for what.
     /// Those of a named part come with its next rows, which the source sends again, since they weren't
     /// acknowledged, or once somebody [looks around](Self::look_around).
+    ///
+    /// What this process finds open counts from now on at the earliest. A source that kept rows while no pipeline ran
+    /// has to send them first, or each start would tell of rows that didn't come in time.
     pub(crate) async fn publish_left(&self) -> Result<(), AppendError> {
+        let now = Utc::now().timestamp_micros();
+        // An error of this is tried again, and the time stays.
+        let _ = self.from.compare_exchange(i64::MIN, now, Ordering::SeqCst, Ordering::SeqCst);
         self.publish(WHOLE).await?;
         if self.look_at_rows() {
-            self.look_at_clock(WHOLE).await?;
+            self.look_at_clock(WHOLE, self.from()).await?;
         }
         self.publish(MISSING).await
     }
@@ -386,7 +417,7 @@ impl Rules {
         let due: Vec<_> =
             lock(&self.due).iter().filter(|(_, due)| **due <= now).map(|(part, _)| part.clone()).collect();
         for part in due {
-            self.look_at_clock(&part).await?;
+            self.look_at_clock(&part, self.from()).await?;
         }
         for part in self.counters.parts_with_skipped() {
             if !lock(&self.tried).contains(&part) {
@@ -397,9 +428,9 @@ impl Rules {
         Ok(())
     }
 
-    /// Does what it is time for in `part`, whoever has looked at it last.
-    async fn look_at_clock(&self, part: &str) -> Result<(), AppendError> {
-        let look = || self.look(&self.journal, part, &[], &[], Utc::now().timestamp_micros());
+    /// Does what it is time for in `part`, whoever has looked at it last. A wait begins at `from` (µs) at the earliest.
+    async fn look_at_clock(&self, part: &str, from: i64) -> Result<(), AppendError> {
+        let look = || self.look_from(&self.journal, part, &[], &[], Utc::now().timestamp_micros(), from);
         if self.until_stored(part, look).await? {
             self.publish_now(part).await?;
         }
@@ -424,16 +455,18 @@ impl Rules {
         for (part, newest) in parts {
             let before = lock(&self.seen).insert(part.clone(), Seen { newest, looked: false });
             let before = before.filter(|before| before.newest == newest);
-            let is_known = self.journal.knows(&part, newest);
+            // Not only read: whoever writes the events of a state doesn't look at what it waits for.
+            let is_known = lock(&self.looked_at).get(&part) == Some(&newest);
             if idle && (is_known || before.is_none_or(|before| before.looked)) {
                 lock(&self.seen).insert(part, before.unwrap_or(Seen { newest, looked: false }));
                 continue;
             }
-            self.look_at_clock(&part).await?;
+            self.look_at_clock(&part, if idle { self.from() } else { i64::MIN }).await?;
             lock(&self.seen).insert(part.clone(), Seen { newest, looked: true });
             if part != WHOLE && !is_known {
                 // It is another process's, or nobody's. This one only has to know when it is time.
                 self.journal.forget(&part);
+                lock(&self.looked_at).remove(&part);
             }
         }
         Ok(())
