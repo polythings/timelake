@@ -4,16 +4,16 @@ export const metadata = { title: "Object stores" }
 
 What a lake needs in each store: a bucket, credentials, an endpoint and a region, and [conditional writes](/docs/storage#conditional-writes-are-required). The table says what we have run ourselves. Everything else on this page comes from the store’s documentation, read on 25 December 2026, with links.
 
-| Store | URL | Conditional writes | Tested by us |
-| --- | --- | --- | --- |
-| [AWS S3](#aws-s3) | `s3://bucket/lake` | [Documented](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) | The weekly [benchmark](/benchmarks), with one writer per table |
-| [Tigris](#tigris) | `s3://bucket/lake` | [Documented](https://www.tigrisdata.com/docs/objects/conditionals/), with a limit that depends on the bucket’s location | By hand in October 2026, with one writer |
-| [RustFS](#rustfs) | `s3://bucket/lake` | Tested | By CI on every change, with several writers that commit at once |
-| [Cloudflare R2](#cloudflare-r2) | `s3://bucket/lake` | [Documented](https://developers.cloudflare.com/r2/api/s3/api/) | No |
-| [Google Cloud Storage](#google-cloud-storage) | `gs://bucket/lake` | [Documented](https://docs.cloud.google.com/storage/docs/request-preconditions) | No |
-| [Azure Blob Storage](#azure-blob-storage) | `az://container/lake` | [Documented](https://learn.microsoft.com/en-us/rest/api/storageservices/specifying-conditional-headers-for-blob-service-operations) | No |
-| [Wasabi](#wasabi) | `s3://bucket/lake` | Not mentioned in its documentation | No |
-| [Backblaze B2](#backblaze-b2) | `s3://bucket/lake` | Not mentioned in its documentation; others report that B2 refuses them | No |
+| Store | Conditional writes | Tested by us |
+| --- | --- | --- |
+| [AWS S3](#aws-s3) | [Documented](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) | The weekly [benchmark](/benchmarks), with one writer per table |
+| [Tigris](#tigris) | [Documented](https://www.tigrisdata.com/docs/objects/conditionals/), with a limit that depends on the bucket’s location | By hand in October 2026, with one writer |
+| [RustFS](#rustfs) | Tested | By CI on every change, with several writers that commit at once |
+| [Cloudflare R2](#cloudflare-r2) | [Documented](https://developers.cloudflare.com/r2/api/s3/api/) | No |
+| [Google Cloud Storage](#google-cloud-storage) | [Documented](https://docs.cloud.google.com/storage/docs/request-preconditions) | No |
+| [Azure Blob Storage](#azure-blob-storage) | [Documented](https://learn.microsoft.com/en-us/rest/api/storageservices/specifying-conditional-headers-for-blob-service-operations) | No |
+| [Wasabi](#wasabi) | Not mentioned in its documentation | No |
+| [Backblaze B2](#backblaze-b2) | Not mentioned in its documentation; others report that B2 refuses them | No |
 
 Two things are the same everywhere:
 
@@ -67,7 +67,7 @@ export TIMELAKE_WAREHOUSE=s3://my-lake/lake
 ```
 
 - **Conditional writes:** CI runs several writers against RustFS 1.1.0 on every change, and compares the rows with what was written.
-- **Other S3-compatible servers** are set up in the same way. MinIO [announced conditional writes](https://www.min.io/blog/leading-the-way-minios-conditional-write-feature-for-modern-data-workloads) in 2024; we haven’t tested it.
+- **Other S3-compatible servers** are set up in the same way. MinIO says that it has had [conditional writes](https://www.min.io/blog/leading-the-way-minios-conditional-write-feature-for-modern-data-workloads) since 2023; we haven’t tested it.
 - **Cost:** your machines and disks, no price per request.
 
 ## Cloudflare R2
