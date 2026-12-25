@@ -8,6 +8,7 @@ use std::ops::Range;
 use iceberg::spec::TableMetadata;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use timelake_format::commit::MAX_ATTEMPTS;
 use tokio::time::{Instant, Sleep};
 
 use super::*;
@@ -502,6 +503,35 @@ async fn a_table_that_is_dropped_before_its_engine_knows_that_it_was_there() {
     }
 }
 
+/// Another engine reserves the place at each attempt of a create, which has to take the next number. The last one lands,
+/// and the table is dropped without its files at once. There is no next attempt that would find this out.
+#[tokio::test]
+async fn the_last_attempt_of_a_create_says_that_the_files_were_kept() {
+    let engine = Engine::new(200..202).await;
+    let (lake, store) = faulty_lake();
+    engine.go(&lake, &STEPS[..2]).await.unwrap();
+    crate::flush().await;
+    let (own, other) = (reopen(&store), reopen(&store));
+    let mut put = store.hold(Op::Put, ".metadata.json");
+    let (created, ()) = tokio::join!(engine.create(&own), async {
+        for _ in 1..MAX_ATTEMPTS {
+            put.arrived().await;
+            other.reserve_table(&name(), uuid::Uuid::new_v4()).await.unwrap();
+            let next = store.hold(Op::Put, ".metadata.json");
+            std::mem::replace(&mut put, next).release();
+        }
+        put.arrived().await;
+        let mut look = store.hold(Op::List, "iot/r/metadata");
+        put.release();
+        look.arrived().await;
+        other.drop_table_keeping_files("iot.r").await.unwrap();
+        look.release();
+    });
+    let created = engine.told(&store, created.map(Some), "the last attempt").await;
+    assert!(matches!(&created, Err(Error::CommitUnknown(e)) if e.contains("its files were kept")), "{created:?}");
+    all_there(&store, &engine.files, "the last attempt").await;
+}
+
 /// While the marker of a reservation is on its way, others create a table, whose expiry deletes the version of that
 /// number. The marker lands below the table, and is in nobody's way.
 #[tokio::test]
@@ -693,7 +723,7 @@ async fn writers_beside_a_drop_that_keeps_the_files_in_any_order() {
         let (keep_at, purge_at) = (pause(1500), pause(6000));
         // In most orders, whoever drops the table and creates the next one is faster than the writers are.
         let fast = store.elsewhere();
-        fast.set_random_latency(Duration::from_millis(if random.random_bool(0.7) { 10 } else { 100 }), seed + SEEDS);
+        fast.set_random_latency(Duration::from_millis(if random.random_bool(0.9) { 10 } else { 100 }), seed + SEEDS);
         let next = async {
             let lake = reopen(&fast);
             for _ in 0..1000 {
@@ -750,7 +780,7 @@ async fn writers_beside_a_drop_that_keeps_the_files_in_any_order() {
 /// is.
 #[tokio::test]
 async fn everybody_at_once_in_any_order() {
-    const SEEDS: u64 = 400;
+    const SEEDS: u64 = 500;
     let engines = [Engine::new(200..202).await, Engine::new(300..303).await];
     let places = places().await;
     let mut seen = Seen::new();
@@ -765,7 +795,7 @@ async fn everybody_at_once_in_any_order() {
         let old = reopen(&store).table("iot.r").await.ok();
         store.set_random_latency(Duration::from_millis(100), seed);
         let purges = [random.random_bool(0.6), random.random_bool(0.6)];
-        let keeps_within = if random.random_bool(0.35) { 1500 } else { 12000 };
+        let keeps_within = if random.random_bool(0.3) { 1500 } else { 10000 };
         // Who waits longer finds more of what the others did.
         let mut pause = |most| tokio::time::sleep(Duration::from_millis(random.random_range(0..most)));
         let pauses = [(); 8].map(|()| pause(300));
