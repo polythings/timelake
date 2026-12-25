@@ -138,12 +138,23 @@ pub(crate) async fn find(base: &Table) -> Result<(VersionId, BTreeSet<u64>)> {
 /// gone on: a file that `base` uses expired. The metadata file of `base` can still be there, if its delete
 /// hasn't arrived yet, or failed, or with settings that keep metadata files longer than snapshots. A load
 /// can then take `base` for the newest version, as the next one is gone. Any other `e` is returned.
-pub(super) async fn has_expired(base: &Table, e: Error) -> Result<Option<VersionId>> {
+pub(crate) async fn has_expired(base: &Table, e: Error) -> Result<Option<VersionId>> {
     if !is_not_found(&e) && !matches!(e, Error::BatchIdsLost(_)) {
         return Err(e);
     }
     let (newest, _) = find(base).await?;
     if newest.version > base.version() { Ok(Some(newest)) } else { Err(e) }
+}
+
+/// What reading the last-value index of `base` gave, or `None` if its file is gone though `base` is the newest version.
+/// Iceberg's metadata doesn't name the file, so a program that removes orphan files takes it (#555). If the table has
+/// gone on, the file expired with `base`, and the error stays, for [`has_expired`].
+pub(super) async fn unless_deleted<T>(base: &Table, read: Result<T>) -> Result<Option<T>> {
+    match read {
+        Ok(index) => Ok(Some(index)),
+        Err(e) if is_not_found(&e) && find(base).await?.0.version <= base.version() => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Does what `check` asks for, until it is settled. `base_tag` is the `ETag` of `base`'s metadata

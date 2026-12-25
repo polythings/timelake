@@ -346,7 +346,9 @@ pub(super) mod tests {
             .await;
             crate::flush().await;
             if !restore {
-                maintain_with(store, MaintainOptions { compact: false, ..Default::default() }).await.unwrap();
+                maintain_with(store, MaintainOptions { compact: false, index: false, ..Default::default() })
+                    .await
+                    .unwrap();
             }
         }
     }

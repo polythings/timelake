@@ -225,7 +225,7 @@ impl New {
         // The index goes by the files that are there afterwards: a series can have lost its newest bucket.
         let mut parts = vec![];
         if !stay.is_empty() {
-            parts.push(newest_rows(&rollup.clone().with_files(Arc::new(stay))).await?);
+            parts.push(newest_rows(&rollup.clone().with_files(Arc::new(stay))).await?.0);
         }
         parts.extend(self.kept.latest.iter().chain(&self.computed.latest).cloned());
         let latest = merge_latest(&rollup.schema(), rollup.contract(), &parts)?;

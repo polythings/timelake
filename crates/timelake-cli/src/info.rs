@@ -51,6 +51,9 @@ impl fmt::Display for Text<'_> {
         writeln!(f, "schema     {}", columns.join(", "))?;
         writeln!(f, "data       {} rows in {} files, {:.1} MB", info.rows, info.files, megabytes(info.bytes))?;
         writeln!(f, "format     {} (timelake.format-version)", info.timelake_format_version)?;
+        for warning in &info.warnings {
+            writeln!(f, "warning    {warning}")?;
+        }
         writeln!(f, "snapshots  {} (manifests in current: {})", info.snapshot_count, info.manifests)?;
         for s in info.snapshots.iter().take(TEXT_SNAPSHOTS) {
             let when = chrono::DateTime::from_timestamp_millis(s.timestamp_ms).map(|t| t.format("%Y-%m-%dT%H:%M:%SZ"));

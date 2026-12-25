@@ -139,7 +139,7 @@ def test_append_advances_the_handle(table: timelake.Table) -> None:
 
 def test_append_result_has_documented_keys(table: timelake.Table) -> None:
     result = table.append(readings(), maintain=False)
-    assert set(result) == {"rows", "files", "bytes", "version", "commit_ms", "attempts", "duplicate"}
+    assert set(result) == {"rows", "files", "bytes", "version", "commit_ms", "attempts", "duplicate", "index_deleted"}
 
 
 def test_append_with_new_batch_id_is_not_duplicate(table: timelake.Table) -> None:
@@ -343,6 +343,25 @@ def test_maintain_starts_from_the_newest_version(lake: timelake.Lake, table: tim
 def test_maintain_report_has_documented_keys(table: timelake.Table) -> None:
     assert set(table.maintain()) == set(timelake.MaintainReport.__annotations__)
     assert "more_to_compact" in timelake.MaintainReport.__annotations__
+
+
+def test_a_deleted_index_is_reported_and_built(lake: timelake.Lake, table: timelake.Table, tmp_path: Path) -> None:
+    """Iceberg's metadata doesn't name the last-value index and the head, so programs that clean up delete them."""
+    assert table.append(readings())["index_deleted"] is False
+    assert table.info()["warnings"] == []
+    metadata = tmp_path / "warehouse" / "iot" / "readings" / "metadata"
+    for file in [*metadata.glob("lvi-*"), metadata / "timelake-head"]:
+        file.unlink()
+
+    table = timelake.Lake(lake.location).table("iot.readings")
+    assert table.append(readings(START + dt.timedelta(hours=1)))["index_deleted"] is True
+    assert len(table.info()["warnings"]) == 1
+    assert table.maintain(index=False)["index_built"] is False
+    report = table.maintain()
+    assert report["index_built"] is True
+    assert report["index_bytes_read"] > 0
+    assert table.info()["warnings"] == []
+    assert table.maintain()["index_built"] is False
 
 
 def as_written_by_timelake_0_2(lake: timelake.Lake, table: timelake.Table) -> timelake.Table:

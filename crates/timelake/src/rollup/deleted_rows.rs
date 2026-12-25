@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use arrow::array::{AsArray, BooleanArray};
 use arrow::datatypes::{Int32Type, TimestampMicrosecondType};
+use arrow::record_batch::RecordBatch;
 use datafusion::assert_batches_eq;
 use iceberg::spec::{DataContentType, DataFileBuilder, ManifestListWriter, ManifestWriterBuilder, PartitionSpec};
 use lakekit_core::{Rng, SeededRng};
@@ -747,18 +748,16 @@ async fn the_index_keeps_the_newest_bucket_of_each_series() {
         refresh_only(&store).await;
         assert_eq!(files().await != before, copied);
         for name in ["iot.r_half", "iot.r_day"] {
-            assert!(reopen(&store).table(name).await.unwrap().last_value_index().is_some());
-            let newest = async |s: Session| {
-                let rows = s.latest(name).await.unwrap().collect().await.unwrap();
-                let rows = arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string();
+            let rollup = reopen(&store).table(name).await.unwrap();
+            assert!(rollup.last_value_index().is_some());
+            let lines = |rows: &[RecordBatch]| {
+                let rows = arrow::util::pretty::pretty_format_batches(rows).unwrap().to_string();
                 rows.lines().map(String::from).collect::<BTreeSet<_>>()
             };
-            let by_index = newest(Session::new(reopen(&store))).await;
-            assert_eq!(
-                by_index,
-                newest(Session::new(reopen(&store)).without_index()).await,
-                "{name}, copied: {copied}"
-            );
+            let s = Session::new(reopen(&store));
+            let by_index = lines(&s.latest(name).await.unwrap().collect().await.unwrap());
+            let read = s.read_newest_rows(rollup.without_index(), "bucket").await.unwrap();
+            assert_eq!(by_index, lines(&read.batches), "{name}, copied: {copied}");
             assert_eq!(by_index.iter().filter(|l| l.starts_with("| 2")).count(), 3, "{name}: {by_index:?}");
         }
     }

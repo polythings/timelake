@@ -106,8 +106,9 @@ async fn one_expiry_writes_down_batches_and_changed_rows() {
                 }
             };
             let expire = || {
-                let rollups = RollupRefresh::Never;
-                let o = MaintainOptions { compact: false, retention: false, rollups, ..MaintainOptions::default() };
+                // An index would be a commit of its own, and this is about how many snapshots stay.
+                let (rollups, index) = (RollupRefresh::Never, false);
+                let o = MaintainOptions { compact: false, retention: false, index, rollups, ..Default::default() };
                 run_with(Arc::clone(&store), shared, o)
             };
             if meanwhile {

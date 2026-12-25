@@ -2,10 +2,11 @@
 //! the same conditional write as its own commits (spec 2). Timelake writers that don't know about the catalog compete
 //! for the same version numbers, so whoever creates `v<N+1>` first wins, and the other looks at the table again.
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use iceberg::spec::{MAIN_BRANCH, Schema, Snapshot, TableMetadata};
+use iceberg::spec::{MAIN_BRANCH, Schema, Snapshot, TableMetadata, TableMetadataBuilder};
 use iceberg::{TableRequirement, TableUpdate};
 use timelake::{Lake, Table, TableName};
 
@@ -25,15 +26,23 @@ pub struct Commit {
 impl Catalog {
     /// Commits a change to a table, and returns the table's new version.
     ///
+    /// With the requirement that there is no table (`assert-create`), it creates the table, which the client staged before
+    /// ([`stage_table`](Self::stage_table)).
+    ///
     /// A client that repeats a commit whose answer it never got finds it done: snapshots that are in the table already
     /// aren't added again. [`Error::CommitFailed`] means that the change isn't in the table, and
     /// [`Error::CommitStateUnknown`] that it may be.
     pub async fn commit(&self, name: &TableName, commit: Commit) -> Result<Table> {
-        let (lake, table) = (self.lake().clone(), name.clone());
+        let (catalog, table) = (self.clone(), name.clone());
+        let committing = async move {
+            if commit.creates() {
+                catalog.create_with(&table, commit).await
+            } else {
+                commit_to(catalog.lake(), &table, commit).await
+            }
+        };
         // In its own task: a client that hangs up doesn't stop a commit halfway.
-        tokio::spawn(async move { commit_to(&lake, &table, commit).await })
-            .await
-            .unwrap_or_else(|e| Err(Error::CommitStateUnknown(format!("{name}: {e}"))))
+        tokio::spawn(committing).await.unwrap_or_else(|e| Err(Error::CommitStateUnknown(format!("{name}: {e}"))))
     }
 }
 
@@ -76,7 +85,7 @@ async fn next(
         return Ok(ControlFlow::Break(Nothing::ToDo));
     }
     let checked = commit.check(base.name(), base.metadata()).and_then(|()| guard::check_request(base, commit));
-    let next = match checked.and_then(|()| commit.apply(base)) {
+    let next = match checked.and_then(|()| commit.apply(base.name(), base.metadata_builder())) {
         Ok(Some(next)) => next,
         Ok(None) => return Ok(ControlFlow::Break(Nothing::ToDo)),
         Err(e) => return Ok(ControlFlow::Break(Nothing::Refused(e))),
@@ -116,7 +125,7 @@ impl Commit {
     }
 
     /// Whether the table has every snapshot that it adds, with the same files.
-    fn is_done(&self, metadata: &TableMetadata) -> bool {
+    pub(crate) fn is_done(&self, metadata: &TableMetadata) -> bool {
         let is_there = |s: &Snapshot| {
             metadata.snapshot_by_id(s.snapshot_id()).is_some_and(|found| found.manifest_list() == s.manifest_list())
         };
@@ -124,7 +133,7 @@ impl Commit {
     }
 
     /// Errors unless the table is as the client saw it.
-    fn check(&self, name: &TableName, metadata: &TableMetadata) -> Result<()> {
+    pub(crate) fn check(&self, name: &TableName, metadata: &TableMetadata) -> Result<()> {
         for requirement in &self.requirements {
             requirement.check(Some(metadata)).map_err(|e| Error::CommitFailed(format!("{name}: {}", e.message())))?;
         }
@@ -143,7 +152,7 @@ impl Commit {
     }
 
     /// Errors if the commit would drop what another writer committed: moving `main` takes either
-    /// `assert-ref-snapshot-id`, checked before, or a new snapshot on top of the current one. That goes for each time it
+    /// `assert-ref-snapshot-id`, checked before, or new snapshots on top of the current one. That goes for each time it
     /// moves it. Nor can it remove the snapshot that `main` stays at.
     fn check_main(&self, name: &TableName, metadata: &TableMetadata) -> Result<()> {
         let asserted = self
@@ -164,29 +173,35 @@ impl Commit {
         if asserted {
             return Ok(());
         }
+        let parents: HashMap<i64, Option<i64>> =
+            self.snapshots().map(|s| (s.snapshot_id(), s.parent_snapshot_id())).collect();
         for target in targets {
-            match self.snapshots().find(|s| s.snapshot_id() == target) {
-                Some(new) if new.parent_snapshot_id() == current => {}
-                Some(_) => {
-                    let why = "the table has a newer snapshot than the commit's parent";
-                    return Err(Error::CommitFailed(format!("{name}: {why}")));
+            if !parents.contains_key(&target) && current != Some(target) {
+                return Err(Error::BadRequest(format!(
+                    "{name}: a commit that moves {MAIN_BRANCH} to another snapshot must say which one it replaces \
+                     (assert-ref-snapshot-id)"
+                )));
+            }
+            // A transaction with several inserts has a snapshot of each, one on top of the other. Where parents go round
+            // in a circle, this ends in it.
+            let mut from = Some(target);
+            for _ in 0..parents.len() {
+                match from.and_then(|id| parents.get(&id)) {
+                    Some(parent) => from = *parent,
+                    None => break,
                 }
-                None if current == Some(target) => {}
-                None => {
-                    return Err(Error::BadRequest(format!(
-                        "{name}: a commit that moves {MAIN_BRANCH} to another snapshot must say which one it replaces \
-                         (assert-ref-snapshot-id)"
-                    )));
-                }
+            }
+            if from != current {
+                let why = "the table has a newer snapshot than the commit's parent";
+                return Err(Error::CommitFailed(format!("{name}: {why}")));
             }
         }
         Ok(())
     }
 
-    /// The table's next metadata, or `None` if the commit changes nothing.
-    fn apply(&self, base: &Table) -> Result<Option<TableMetadata>> {
-        let invalid = |e: iceberg::Error| Error::BadRequest(format!("{}: {}", base.name(), e.message()));
-        let mut builder = base.metadata_builder();
+    /// The table's next metadata, or `None` if the commit changes nothing of what the builder has.
+    pub(crate) fn apply(&self, name: &TableName, mut builder: TableMetadataBuilder) -> Result<Option<TableMetadata>> {
+        let invalid = |e: iceberg::Error| Error::BadRequest(format!("{name}: {}", e.message()));
         for update in &self.updates {
             builder = update.clone().apply(builder).map_err(invalid)?;
         }

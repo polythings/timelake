@@ -148,6 +148,8 @@ pub mod property {
     pub const QUERY_TIMEOUT: &str = "timelake.query-timeout";
     /// The most time buckets a query may group by (0: no cap).
     pub const MAX_TIME_BUCKETS: &str = "timelake.max-time-buckets";
+    /// How many levels the text and the plan of a query may have (0: no limit).
+    pub const MAX_QUERY_DEPTH: &str = "timelake.max-query-depth";
     /// Format of the head object (`metadata/timelake-head`): `arrow` (default), `json`, another
     /// registered codec, or `none` to not write one.
     pub const HEAD_FORMAT: &str = "timelake.head-format";

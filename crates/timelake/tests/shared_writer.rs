@@ -22,7 +22,7 @@ use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema, Timestam
 use bytes::Bytes;
 use common::{
     Change, DAY, T0, batch, change_fields, change_metadata, files_under, no_maintenance, opts, rows, scalar_i64,
-    schema, temp_lake,
+    schema, session, temp_lake,
 };
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -32,8 +32,8 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
 use timelake::storage::Storage;
 use timelake::{
-    AppendOptions, BatchId, BatchNumber, Lake, MaintainOptions, MaintainReport, Session, Table, TableOptions,
-    UpgradeOptions, UpgradeStep, property,
+    AppendOptions, BatchId, BatchNumber, Lake, MaintainOptions, MaintainReport, Table, TableOptions, UpgradeOptions,
+    UpgradeStep, property,
 };
 use timelake_format::append::{AppendOptions as SharedAppend, append};
 use timelake_format::commit::{Change as Commit, commit};
@@ -430,7 +430,7 @@ async fn engine_and_shared_writer_take_turns() {
 
     // A new process reads it through the head the shared writer wrote, then through the chain.
     for lake in [reopen(&dir), reopen(&dir)] {
-        let s = Session::new(lake);
+        let s = session(lake);
         assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r").await, 480);
         let v = rows(&s, "SELECT value FROM iot.r WHERE device = 0 AND time = TIMESTAMP '2026-01-01T00:00:00Z'").await;
         assert_eq!(common::f64_values(&v), [-1.0], "the newer write wins");
@@ -460,12 +460,12 @@ async fn engine_and_shared_writer_take_turns() {
 
     let t = reopen(&dir).table("iot.r").await.unwrap();
     assert_eq!(t.version(), state.version);
-    let s = Session::new(reopen(&dir));
+    let s = session(reopen(&dir));
     assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r").await, 480 + 90);
     let (t, report) = t.maintain(MaintainOptions { expire: false, ..MaintainOptions::default() }).await.unwrap();
     assert_eq!(report.duplicates_removed, 1, "the engine's row the shared writer rewrote");
     assert_eq!(t.files().await.unwrap().len(), 3, "one file per day");
-    assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 570);
+    assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 570);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -501,7 +501,7 @@ async fn shared_maintenance_compacts_and_expires() {
     let full = SharedMaintain { expire: false, ..SharedMaintain::default() };
     let (state, report) = maintain(&&host, state, &full).await.unwrap();
     assert_eq!((report.files_rewritten, report.files_written, report.duplicates_removed), (4, 1, 1));
-    let s = Session::new(reopen(&dir));
+    let s = session(reopen(&dir));
     assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r").await, 180);
     let v = rows(&s, "SELECT value FROM iot.r WHERE device = 0 AND time = TIMESTAMP '2026-01-01T00:00:00Z'").await;
     assert_eq!(common::f64_values(&v), [-5.0]);
@@ -515,13 +515,13 @@ async fn shared_maintenance_compacts_and_expires() {
     assert!(report.snapshots_expired >= 7 && report.objects_deleted > 0, "{report:?}");
     let data = files_under(dir.path()).into_iter().filter(|p| p.to_string_lossy().contains("/data/")).count();
     assert_eq!(data, 1, "only the compacted data file is left");
-    let s = Session::new(reopen(&dir));
+    let s = session(reopen(&dir));
     assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r").await, 180);
     // The engine appends and maintains on top of what the shared writer left.
     let t = reopen(&dir).table("iot.r").await.unwrap();
     let (t, _) = t.append(&[batch(T0 + DAY, 1, 1, 5, |_, _| 1.0)], AppendOptions::default()).await.unwrap();
     t.maintain(MaintainOptions::default()).await.unwrap();
-    assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 185);
+    assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 185);
 }
 
 /// How many small files there are after each of `appends` that `writers` make in turn (`true`: the shared writer), if the
@@ -554,7 +554,7 @@ async fn small_files(writers: &[bool], appends: usize, cut: &[usize], by: &str) 
         timelake::flush().await;
         files.push(reopen(&dir).table("iot.r").await.unwrap().files().await.unwrap().len());
     }
-    let session = Session::new(reopen(&dir));
+    let session = session(reopen(&dir));
     assert_eq!(scalar_i64(&session, "SELECT count(*) FROM iot.r").await, i64::try_from(appends).unwrap());
     files
 }
@@ -713,7 +713,7 @@ async fn maps_and_lists_of_other_types_are_converted() {
                 timelake::flush().await;
                 assert_eq!((report.files_rewritten, report.files_written), (4, 1), "shared: {shared}, {report:?}");
             }
-            let session = Session::new(reopen(&dir));
+            let session = session(reopen(&dir));
             files.push(reopen(&dir).table("iot.r").await.unwrap().files().await.unwrap().len());
             let rows = rows(&session, sql).await;
             for column in 0..2 {
@@ -763,7 +763,7 @@ async fn shared_maintenance_leaves_files_to_the_one_that_came_first() {
         } else {
             assert_eq!((state.version, report.files_rewritten), (newest.version() + 1, 3), "{report:?}");
         }
-        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4 + more);
+        assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4 + more);
     }
 }
 
@@ -807,7 +807,7 @@ async fn retention_keeps_recent_rows_in_an_old_partition() {
         };
         timelake::flush().await;
         assert_eq!(dropped, (1, 5, 0), "shared: {shared}");
-        let s = Session::new(reopen(&dir));
+        let s = session(reopen(&dir));
         assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r").await, 3, "shared: {shared}");
         let latest = s.latest("iot.r").await.unwrap().collect().await.unwrap();
         assert_eq!(latest.iter().map(RecordBatch::num_rows).sum::<usize>(), 3, "shared: {shared}");
@@ -860,13 +860,13 @@ async fn windowed_compaction_reads_every_row_once() {
             batch(T0 + i, 6_000, 3_000_000, 10, |d, j| ((j * 7919 + i64::from(d) * 104_729) % 100_003) as f64 / 7.0);
         state = append(&&host, state, &[b], &shared_no_maintenance()).await.unwrap().0;
     }
-    let s = Session::new(reopen(&dir));
+    let s = session(reopen(&dir));
     let before =
         rows(&s, "SELECT count(*) AS n, sum(device) AS d, sum(CAST(round(value * 7) AS BIGINT)) AS v FROM iot.r").await;
     let (_, report) =
         maintain(&&host, state, &SharedMaintain { expire: false, ..SharedMaintain::default() }).await.unwrap();
     assert_eq!((report.files_rewritten, report.files_written, report.rows_rewritten), (3, 1, 180_000));
-    let s = Session::new(reopen(&dir));
+    let s = session(reopen(&dir));
     assert_eq!(
         rows(&s, "SELECT count(*) AS n, sum(device) AS d, sum(CAST(round(value * 7) AS BIGINT)) AS v FROM iot.r").await,
         before
@@ -921,7 +921,7 @@ async fn compact_a_commit_of_many_files(shared: bool) {
             t.maintain(MaintainOptions { max_bytes, ..MaintainOptions::default() }).await.unwrap();
         }
         let lake = reopen(&dir);
-        let s = Session::new(lake.clone());
+        let s = session(lake.clone());
         assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r WHERE value < 100").await, 0, "earlier rows came back");
         assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r").await, 140);
         assert_eq!(lake.table("iot.r").await.unwrap().files().await.unwrap().len(), files);
@@ -992,7 +992,7 @@ async fn a_shared_commit_whose_metadata_landed_or_was_sent_again_is_the_commit()
         let (_, report) = append(&&host, state, &[batch(T0, 2, 1, 2, |_, _| 1.0)], &o).await.unwrap();
         let c = report.commit;
         assert_eq!((c.version, c.attempts, c.duplicate), (t.version() + 1, 1, false), "fault {fault}");
-        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4, "fault {fault}");
+        assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4, "fault {fault}");
     }
 }
 
@@ -1080,7 +1080,7 @@ async fn a_shared_append_repairs_an_index_that_an_old_upgrade_built() {
     lake.storage().write(&t.last_value_index().unwrap(), index.into()).await.unwrap();
     lake.storage().delete(&timelake_format::layout::head_uri(t.location())).await.unwrap();
     let latest = async || {
-        let rows = Session::new(reopen(&dir)).latest("iot.r").await.unwrap().collect().await.unwrap();
+        let rows = session(reopen(&dir)).latest("iot.r").await.unwrap().collect().await.unwrap();
         let mut values = common::f64_values(&rows);
         values.sort_by(f64::total_cmp);
         values
@@ -1167,7 +1167,7 @@ async fn rows_that_no_total_counts_are_not_forgotten() {
         }
 
         let lake = reopen(&dir);
-        let latest = async || Session::new(lake.clone()).latest("iot.r").await.unwrap().count().await.unwrap();
+        let latest = async || session(lake.clone()).latest("iot.r").await.unwrap().count().await.unwrap();
         assert_eq!(latest().await, 5, "{what}");
         let table = lake.table("iot.r").await.unwrap();
         assert_eq!(table.last_value_index(), None, "{what}");
@@ -1367,7 +1367,7 @@ async fn the_shared_writer_refuses_tables_with_delete_files() {
     assert!(err.to_string().contains("delete files"), "{err}");
     let err = t.append(&[batch(T0, 1, 1, 2, |_, _| 2.0)], no_maintenance()).await.unwrap_err();
     assert!(err.to_string().contains("delete files"), "{err}");
-    let query = match Session::new(lake).sql("SELECT count(*) FROM iot.r").await {
+    let query = match session(lake).sql("SELECT count(*) FROM iot.r").await {
         Ok(df) => df.collect().await.map(|_| ()),
         Err(e) => Err(e.into()),
     };
@@ -1406,7 +1406,7 @@ async fn both_writers_refuse(options: TableOptions, change: impl FnOnce(&mut Val
     }
     timelake::flush().await;
     assert_eq!(files(), before, "something was written");
-    assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 3);
+    assert_eq!(scalar_i64(&session(lake), "SELECT count(*) FROM iot.r").await, 3);
 }
 
 /// Makes `fields` the table's partitioning, as another program does: `(source column's id, name, transform)`.
@@ -1529,11 +1529,11 @@ async fn a_time_column_named_outside_avro_names() {
         std::fs::remove_file(head).unwrap();
     }
     assert_eq!(reopen(&dir).table("iot.r").await.unwrap().files().await.unwrap().len(), 2);
-    assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4);
+    assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4);
     let t = reopen(&dir).table("iot.r").await.unwrap();
     let (t, _) = t.append(&[rename(batch(T0 + 2 * DAY, 1, 1, 2, |_, _| 3.0))], no_maintenance()).await.unwrap();
     t.maintain(MaintainOptions::default()).await.unwrap();
-    assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 6);
+    assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 6);
 }
 
 /// Both writers merge a partition of more files than one merge takes in parts, to the same
@@ -1564,7 +1564,7 @@ async fn both_writers_merge_large_groups_in_parts() {
             runs.push((report.files_rewritten, report.files_written, report.more_to_compact));
         }
         assert_eq!(t.files().await.unwrap().len(), 1, "shared: {shared}");
-        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 50);
+        assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 50);
         layouts.push(runs);
     }
     assert_eq!(layouts[0], [(MAX_MERGE_INPUTS + 1, 2, true), (2, 1, false)]);
@@ -1621,7 +1621,7 @@ async fn expiry_skips_what_an_interrupted_expiry_deleted() {
         };
         assert_eq!(report.snapshots_expired, 3, "shared: {shared}");
         let t = reopen(&dir).table("iot.r").await.unwrap();
-        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 6);
+        assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 6);
 
         // A kept snapshot's manifest is missing: an error naming it, and nothing expires.
         let (t, _) = t.append(&[batch(T0 + DAY, 1, 1, 2, |_, _| 1.0)], no_maintenance()).await.unwrap();
@@ -1666,7 +1666,7 @@ async fn a_shared_append_goes_in_after_many_lost_races() {
     let lake = reopen(&dir);
     let t = lake.table("iot.r").await.unwrap();
     assert_eq!(t.files().await.unwrap().len(), races + 1);
-    let s = Session::new(lake);
+    let s = session(lake);
     assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r WHERE value = 1.0").await, 3);
 }
 
@@ -1760,7 +1760,7 @@ async fn files_of_expired_snapshots_wait_for_running_queries() {
         assert_eq!(expire().await.objects_deleted, report.objects_waiting, "shared: {shared}");
         assert_eq!(gone().await, planned.len(), "shared: {shared}");
         assert!(!lake.storage().exists(&due).await.unwrap());
-        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 10);
+        assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 10);
     }
 }
 
@@ -1803,7 +1803,7 @@ async fn waiting_files_are_deleted_from_a_stale_version() {
         };
         assert_eq!((report.snapshots_expired, report.objects_deleted), (0, 1), "shared: {shared}, {report:?}");
         assert!(!lake.storage().exists(&orphan).await.unwrap() && !lake.storage().exists(&uri).await.unwrap());
-        assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 8);
+        assert_eq!(scalar_i64(&session(lake), "SELECT count(*) FROM iot.r").await, 8);
     }
 }
 
@@ -1868,7 +1868,7 @@ fn due_list(t: &Table, files: Vec<String>) -> timelake_format::maintain::Expired
 /// Runs expiry on `iot.r` as another process would, by the shared writer or the engine.
 async fn expire(dir: &tempfile::TempDir, shared: bool) -> Result<MaintainReport, String> {
     let lake = reopen(dir);
-    let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+    let expire_only = expire_only();
     let table = lake.table("iot.r").await.map_err(|e| e.to_string())?;
     let report = if shared {
         let host = EngineHost::new(&lake);
@@ -2116,7 +2116,7 @@ async fn an_outdated_writer_deletes_no_file_in_use() {
         // The time of every list comes, and another process works through them.
         make_lists_due(&lake, table.location()).await;
         expire(&dir, false).await.unwrap();
-        let s = Session::new(reopen(&dir));
+        let s = session(reopen(&dir));
         let count = "SELECT count(*) FROM iot.r WHERE value = 1";
         assert_eq!(scalar_i64(&s, count).await, 31, "shared: {shared}, expired-file-retention: {retention}");
     }
@@ -2164,7 +2164,7 @@ async fn files_in_use_on_a_due_list_are_kept_and_reported() {
         assert!(!lake.storage().exists(&unused).await.unwrap(), "shared: {shared}");
         assert!(!lake.storage().exists(&uri).await.unwrap(), "shared: {shared}");
         let count = "SELECT count(*) FROM iot.r";
-        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), count).await, 31);
+        assert_eq!(scalar_i64(&session(reopen(&dir)), count).await, 31);
         // The shared writer's version had no snapshot to expire. Its next run starts from the newest.
         expire(&dir, shared).await.unwrap();
         // A rollback can go to any snapshot the metadata has, so all their files had to stay.
@@ -2173,7 +2173,7 @@ async fn files_in_use_on_a_due_list_are_kept_and_reported() {
         for &snapshot in &kept {
             after.rollback(snapshot).await.unwrap();
             timelake::flush().await;
-            assert_eq!(scalar_i64(&Session::new(reopen(&dir)), count).await, 31);
+            assert_eq!(scalar_i64(&session(reopen(&dir)), count).await, 31);
         }
         // To an expired one it can't, not even from a version that has it: the one before the run, and
         // the one of the writer left behind.
@@ -2184,7 +2184,7 @@ async fn files_in_use_on_a_due_list_are_kept_and_reported() {
         let expired = outdated.metadata().snapshots().map(|s| s.snapshot_id()).find(|id| !kept.contains(id));
         let error = outdated.rollback(expired.unwrap()).await.err().map(|e| e.to_string());
         assert!(error.is_some(), "shared: {shared}");
-        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), count).await, 31);
+        assert_eq!(scalar_i64(&session(reopen(&dir)), count).await, 31);
     }
 }
 
@@ -2266,7 +2266,7 @@ async fn an_expiry_that_cannot_check_leaves_its_files_to_the_next() {
     for file in &replaced {
         assert!(!lake.storage().exists(file).await.unwrap(), "{file} is still there");
     }
-    assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 3);
+    assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 3);
 }
 
 /// A list that can't be processed doesn't stop the others, nor the metadata files from being pruned:
@@ -2365,7 +2365,7 @@ async fn files_outside_the_store_expire_with_their_snapshot() {
         let report = expire(&dir, shared).await.unwrap();
         assert_eq!(report.objects_outside, 0, "shared: {shared}, {report:?}");
         assert_eq!(leftovers(&dir).await, Vec::<String>::new(), "shared: {shared}, {retention}");
-        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4);
+        assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4);
     }
 }
 
@@ -2464,7 +2464,7 @@ async fn files_of_snapshots_a_rollback_left_wait_too() {
         for file in &used {
             assert!(lake.storage().exists(file).await.unwrap(), "{file}, shared: {shared}");
         }
-        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 2);
+        assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 2);
     }
 }
 
@@ -2552,7 +2552,7 @@ async fn cut_expiry_short(takes_effect: bool, stays_down: bool) {
             assert!(lake.storage().exists(file).await.unwrap(), "{file}, {case}");
         }
     }
-    assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4);
+    assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4);
 }
 
 /// The first listing after which a version's snapshots turn out to be gone isn't the end: another
@@ -2585,7 +2585,7 @@ async fn the_check_looks_again_when_the_newest_version_moved_on() {
         let result = maintain(&&host, state, &expire_only).await;
         assert_eq!(result.is_ok(), deletes, "{:?}", result.err());
         assert_eq!(lake.storage().exists(&unused).await.unwrap(), !deletes);
-        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 17);
+        assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 17);
     }
 }
 
@@ -2643,7 +2643,7 @@ async fn a_list_stays_while_the_version_just_published_uses_its_files() {
     for uri in replaced.iter().chain([&list]) {
         assert!(!lake.storage().exists(uri).await.unwrap(), "{uri}");
     }
-    assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4);
+    assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4);
 }
 
 /// The lists of expired files in the table at `location`.
@@ -3113,7 +3113,7 @@ async fn a_metadata_file_that_cannot_go_keeps_those_above_it_from_the_shared_wri
         let state = TableState::load(&&host, t.location()).await.unwrap();
         maintain(&&host, state, &expire_only()).await.unwrap();
         assert_eq!(metadata_versions(dir.path()), (12..=15).collect::<Vec<_>>(), "unreadable: {unreadable}");
-        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 12);
+        assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 12);
     }
 }
 
@@ -3154,7 +3154,7 @@ async fn the_shared_retention_counts_what_rollups_lack() {
     let (dir, lake) = temp_lake();
     let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
     let (t, _) = t.append(&[batch(T0, 60, 1, 2, |_, _| 1.0)], no_maintenance()).await.unwrap();
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     for width in ["hour", "day"] {
         let sql = format!(
             "CREATE MATERIALIZED ROLLUP iot.r_{width} AS SELECT device, time_bucket(INTERVAL '1 {width}', time) AS bucket,
@@ -3177,7 +3177,7 @@ async fn the_shared_retention_counts_what_rollups_lack() {
         let dropped = lake.table("iot.r").await.unwrap().refresh().await.unwrap().contract().dropped_before;
         assert_eq!(dropped, Some(T0.div_euclid(DAY) * DAY + DAY));
     }
-    assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 0);
+    assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 0);
 }
 
 /// What the shared writer read for plans that it lost counts for the limit of a run, so a process that loses every time
@@ -3262,7 +3262,7 @@ async fn a_table_dropped_while_a_shared_run_plans_again_ends_it() {
         assert_eq!(error.contains("created again"), again, "{error}");
         assert_eq!(files_under(dir.path()), *before.lock().unwrap(), "again: {again}: {error}");
         if again {
-            assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 3);
+            assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 3);
         }
     }
 }
@@ -3292,7 +3292,7 @@ async fn shared_retention_leaves_the_next_table_alone() {
     timelake::flush().await;
     assert!(error.contains("the table was dropped and created again"), "{error}");
     assert_eq!(files_under(dir.path()), before);
-    assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 3);
+    assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 3);
 }
 
 /// Expiry of either writer records what the snapshots show of a rollback by another program.
@@ -3338,7 +3338,7 @@ async fn the_shared_retention_leaves_the_first_record_to_the_engine() {
     let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
     let sql = "CREATE MATERIALIZED ROLLUP iot.r_hour AS SELECT device, time_bucket(INTERVAL '1 hour', time) AS bucket,
                count(*) AS n FROM iot.r GROUP BY device, bucket";
-    rows(&Session::new(lake), sql).await;
+    rows(&session(lake), sql).await;
     let t = t.append(&[batch(today - 60 * DAY, 60, DAY, 2, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
     let t = t.set_properties(&[("retention", Some("57d"))]).await.unwrap();
     let (t, report) = t.maintain(MaintainOptions::default()).await.unwrap();
@@ -3388,7 +3388,7 @@ async fn a_rewritten_rollup_keeps_what_the_shared_retention_dropped() {
         let _ = std::fs::remove_file(dir.path().join(name.replace('.', "/")).join("metadata/timelake-head"));
     };
     let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
-    rows(&Session::new(lake), &create("r_day", "1 day")).await;
+    rows(&session(lake), &create("r_day", "1 day")).await;
     let t = t.append(&[batch(today - 60 * DAY, 60, DAY, 2, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
     let (t, _) = t.maintain(MaintainOptions::default()).await.unwrap();
     timelake::flush().await;
@@ -3398,7 +3398,7 @@ async fn a_rewritten_rollup_keeps_what_the_shared_retention_dropped() {
     let _ = std::fs::remove_file(dir.path().join("iot/r/metadata/timelake-head"));
     another_program_writes("iot.r_day").await;
 
-    rows(&Session::new(reopen(&dir)), &create("r_hour", "1 hour")).await;
+    rows(&session(reopen(&dir)), &create("r_hour", "1 hour")).await;
     let t = reopen(&dir).table("iot.r").await.unwrap();
     t.set_properties(&[("retention", Some("57d"))]).await.unwrap();
     timelake::flush().await;
@@ -3409,10 +3409,10 @@ async fn a_rewritten_rollup_keeps_what_the_shared_retention_dropped() {
     assert_eq!(reopen(&dir).table("iot.r").await.unwrap().contract().dropped_before, None);
 
     another_program_writes("iot.r_hour").await;
-    let s = Session::new(reopen(&dir));
+    let s = session(reopen(&dir));
     let refreshed = s.sql("REFRESH MATERIALIZED ROLLUP iot.r_hour").await;
     timelake::flush().await;
-    let s = Session::new(reopen(&dir));
+    let s = session(reopen(&dir));
     assert_eq!(scalar_i64(&s, "SELECT sum(n) FROM iot.r_hour").await, 120);
     assert!(refreshed.is_err_and(|e| e.to_string().contains("another program wrote to it last")));
 }
@@ -3517,7 +3517,7 @@ async fn a_rollback_to_a_snapshot_on_a_list_keeps_its_files() {
             assert!(lake.storage().exists(&uri).await.unwrap(), "shared: {shared}, to {target}, {uri}");
         }
         let rows = i64::try_from(target).unwrap() + 1;
-        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, rows);
+        assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, rows);
 
         // Once the table goes on without them, they go too.
         let t = reopen(&dir).table("iot.r").await.unwrap();
@@ -3527,7 +3527,7 @@ async fn a_rollback_to_a_snapshot_on_a_list_keeps_its_files() {
         make_lists_due(&lake, t.location()).await;
         expire(&dir, !shared).await.unwrap();
         assert_eq!(leftovers(&dir).await, Vec::<String>::new(), "shared: {shared}, to {target}");
-        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, rows + 1);
+        assert_eq!(scalar_i64(&session(reopen(&dir)), "SELECT count(*) FROM iot.r").await, rows + 1);
     }
 }
 
@@ -3635,7 +3635,7 @@ async fn table_with_head(lake: &Lake, codec: &str) -> Table {
 async fn latest_rows(dir: &tempfile::TempDir, location: &str) -> [(&'static str, RecordBatch); 2] {
     let lake = reopen(dir);
     let sql = "SELECT * FROM iot.r WHERE device = 1 ORDER BY time DESC LIMIT 1";
-    let engine = rows(&Session::new(lake.clone()), sql).await.remove(0);
+    let engine = rows(&session(lake.clone()), sql).await.remove(0);
     let host = EngineHost::new(&lake);
     let shared = TableState::load(&&host, location).await.unwrap().last_values(&&host).await.unwrap();
     [("engine", engine), ("shared writer", shared.unwrap())]
@@ -4248,7 +4248,7 @@ fn marker(dir: &Path) -> Option<u64> {
 }
 
 fn expire_only() -> MaintainOptions {
-    MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() }
+    MaintainOptions { compact: false, retention: false, index: false, ..MaintainOptions::default() }
 }
 
 /// Appends value `i` with the shared writer.
@@ -4260,7 +4260,7 @@ async fn shared_append(host: &EngineHost, state: &TableState, i: i32) -> Result<
 async fn values(dir: &Path) -> Vec<f64> {
     let table = open(dir).table("iot.r").await.unwrap();
     let in_files: u64 = table.files().await.unwrap().iter().map(|f| f.data_file.record_count()).sum();
-    let found = common::f64_values(&rows(&Session::new(open(dir)), "SELECT value FROM iot.r ORDER BY value").await);
+    let found = common::f64_values(&rows(&session(open(dir)), "SELECT value FROM iot.r ORDER BY value").await);
     assert_eq!(in_files, found.len() as u64);
     found
 }
@@ -4271,6 +4271,43 @@ fn expected(values: impl Iterator<Item = i32>) -> Vec<f64> {
 
 fn has_version(dir: &Path, version: u64) -> bool {
     files_under(dir).iter().any(|p| p.ends_with(format!("metadata/v{version}.metadata.json")))
+}
+
+/// Iceberg's metadata doesn't name the last-value index, so a program that removes orphan files deletes it, with the
+/// head. Then an append commits a version without one, since one with its own rows would leave out the other series.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_appends_go_on_without_a_deleted_index() {
+    for head in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let lake = open(dir.path());
+        let t = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..3).await;
+        lake.storage().delete(&t.last_value_index().unwrap()).await.unwrap();
+        if !head {
+            lake.storage().delete(&timelake_format::layout::head_uri(t.location())).await.unwrap();
+        }
+        let host = EngineHost::new(&lake);
+        let mut state = TableState::load(&&host, t.location()).await.unwrap();
+        for i in 3..5 {
+            state = shared_append(&host, &state, i).await.unwrap();
+            assert_eq!(state.last_value_index().is_some(), head, "append {i}, with the head: {head}");
+        }
+        assert_eq!(values(dir.path()).await, expected(0..5), "with the head: {head}");
+    }
+}
+
+/// The index of a version that has expired is gone as well. The table has a newer one then, which the append extends.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_append_extends_the_newest_index_if_its_own_has_expired() {
+    let dir = tempfile::tempdir().unwrap();
+    let lake = open(dir.path());
+    let t = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..3).await;
+    lake.storage().delete(&timelake_format::layout::head_uri(t.location())).await.unwrap();
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    thirty_more(dir.path().to_path_buf()).await;
+    let appended = shared_append(&host, &state, 3).await.unwrap();
+    assert!(appended.last_value_index().is_some());
+    assert_eq!(values(dir.path()).await, expected((0..4).chain(100..130)));
 }
 
 /// A writer that stood still until the version after its own was deleted goes on from the newest
@@ -6637,7 +6674,7 @@ async fn each_writer_carries_the_numbers_of_the_other_on() {
         }
         // Whoever expires it, the snapshot with the number goes.
         for engine in [false, true] {
-            let options = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+            let options = expire_only();
             if engine {
                 newest().await.maintain(options).await.unwrap();
                 timelake::flush().await;
@@ -6675,7 +6712,7 @@ async fn both_writers_know_a_batch_by_its_number() {
         };
         assert!(!engine(1).await && !shared(2).await);
         append_as_another_engine(&dir, 10..12).await;
-        let expire = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+        let expire = expire_only();
         if engine_expires {
             open(dir.path()).table("iot.r").await.unwrap().maintain(expire).await.unwrap();
             timelake::flush().await;
@@ -6767,7 +6804,7 @@ fn readings(day: i64, value: f64) -> RecordBatch {
 /// Which readings queries return, by both ways to find duplicates: how many, and how many of the newest value.
 async fn assert_readings(dir: &tempfile::TempDir, expected: [i64; 2], what: &str) {
     for strategy in ["merge", "keys-first"] {
-        let session = Session::new(reopen(dir));
+        let session = session(reopen(dir));
         session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
         let newest = "SELECT count(*) FROM iot.r WHERE value = (SELECT max(value) FROM iot.r)";
         let found = [scalar_i64(&session, "SELECT count(*) FROM iot.r").await, scalar_i64(&session, newest).await];
@@ -6983,7 +7020,7 @@ async fn files_sorted_by_a_column_with_the_name_of_the_key_are_sorted_first() {
             append_by_names(&dir, slots(["time", "slot", "device", "value"], day, value)).await;
         }
         assert_eq!(file_orders(&dir).await, [Some(1); 4]);
-        let session = Session::new(reopen(&dir));
+        let session = session(reopen(&dir));
         session.sql("SET timelake.window_series_order = 'true'").await.unwrap();
         let before = "SELECT time, lag(time) OVER (PARTITION BY slot ORDER BY time) AS before FROM iot.r";
         for (condition, rows) in [("before IS NULL", 40), ("before >= time", 0), ("before < time", 5960)] {

@@ -10,7 +10,12 @@ use timelake_format::{FormatVersion, LISTED_SNAPSHOTS};
 
 use crate::error::Result;
 use crate::table::Table;
+use crate::upgrade::lacks_index;
 use crate::{Chunk, format_duration, summary};
+
+/// Another engine has committed, or a program has deleted the index.
+const NO_INDEX: &str = "the table has no last-value index, so queries for the newest rows read the data files: \
+     `timelake maintain` builds one";
 
 /// A table version's contract, size and layout, from [`Table::info`].
 ///
@@ -68,6 +73,8 @@ pub struct TableInfo {
     pub partitions: Vec<PartitionInfo>,
     /// The newest [`LISTED_SNAPSHOTS`] snapshots, newest first.
     pub snapshots: Vec<SnapshotInfo>,
+    /// What is wrong with the table, and what to do.
+    pub warnings: Vec<String>,
 }
 
 /// What a table is a rollup of.
@@ -142,7 +149,10 @@ impl Table {
     /// This version's contract, size and layout. Reads the manifests unless this version already knows its files, and for
     /// a rollup the raw table's metadata.
     pub async fn info(&self) -> Result<TableInfo> {
-        let (files, manifests, rollup) = futures::try_join!(self.files(), self.manifests(), crate::rollup::info(self))?;
+        // Maintenance builds none that queries wouldn't read.
+        let index = async { Ok(self.contract().index_counts() && lacks_index(self).await?) };
+        let (files, manifests, rollup, no_index) =
+            futures::try_join!(self.files(), self.manifests(), crate::rollup::info(self), index)?;
         let contract = self.contract();
         let mut partitions: BTreeMap<Option<i32>, PartitionInfo> = BTreeMap::new();
         for f in files.iter() {
@@ -189,10 +199,11 @@ impl Table {
             snapshot_count: snapshots.len(),
             last_commit_ms: self.current_snapshot().map(|s| s.timestamp_ms()),
             current_snapshot: metadata.current_snapshot_id(),
-            last_value_index: self.last_value_index(),
+            last_value_index: self.last_value_index().filter(|_| !no_index),
             rollup,
             partitions: partitions.into_values().rev().collect(),
             snapshots: snapshots.iter().take(LISTED_SNAPSHOTS).map(|s| SnapshotInfo::from(s.as_ref())).collect(),
+            warnings: no_index.then(|| NO_INDEX.to_string()).into_iter().collect(),
         })
     }
 }

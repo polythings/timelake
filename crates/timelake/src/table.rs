@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::SchemaRef;
@@ -60,6 +61,8 @@ pub(crate) struct TableVersion {
     metadata_file: MetadataFile,
     /// How the columns are found in data files, once one is read.
     file_columns: Arc<OnceLock<FileColumns>>,
+    /// Whether a query has found the file of the last-value index gone.
+    index_gone: Arc<AtomicBool>,
 }
 
 impl TableVersion {
@@ -310,6 +313,7 @@ impl Table {
             check: None,
             metadata_file: MetadataFile::default(),
             file_columns: Arc::default(),
+            index_gone: Arc::default(),
         };
         Ok(Self { lake, version })
     }
@@ -334,6 +338,12 @@ impl Table {
     pub(crate) fn deduplicated(mut self) -> Self {
         let contract = Arc::make_mut(&mut self.version.contract);
         (contract.dedup, contract.read_dedup) = (true, true);
+        self
+    }
+
+    /// This version for reads of its data files, whether it has a last-value index or not.
+    pub(crate) fn without_index(mut self) -> Self {
+        self.version.index_gone = Arc::new(AtomicBool::new(true));
         self
     }
 
@@ -555,9 +565,15 @@ impl Table {
     }
 
     /// The last-value index if it can be relied on
-    /// ([`Contract::index_counts`](timelake_format::Contract::index_counts)).
+    /// ([`Contract::index_counts`](timelake_format::Contract::index_counts)), and no query has found its file gone.
     pub(crate) fn index_by_series(&self) -> Option<String> {
-        self.last_value_index().filter(|_| self.contract().index_counts())
+        let counts = self.contract().index_counts() && !self.version.index_gone.load(Ordering::Relaxed);
+        self.last_value_index().filter(|_| counts)
+    }
+
+    /// Lets queries on this version read the data files, since the file of its last-value index is gone.
+    pub(crate) fn index_is_gone(&self) {
+        self.version.index_gone.store(true, Ordering::Relaxed);
     }
 
     /// Manifests of the current snapshot. A table with delete files (row-level deletes another

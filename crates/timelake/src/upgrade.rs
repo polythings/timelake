@@ -18,7 +18,8 @@ use timelake_format::{FORMAT_VERSION, FormatVersion, duration_millis};
 
 use crate::alter::update_properties;
 use crate::commit::{
-    Outcome, back_off, batch_ids, commit_index, gave_up, operations_since, publish_retrying, rows_writable,
+    Outcome, back_off, batch_ids, commit_index, gave_up, has_expired, operations_since, publish_retrying, rebase,
+    rows_writable,
 };
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, compaction_plan};
@@ -201,7 +202,7 @@ async fn take(mut table: Table, step: UpgradeStep) -> Result<(Table, Option<Upgr
             });
             return Ok((table, record));
         }
-        UpgradeStep::BuildLastValueIndex => table = build_index(&table).await?,
+        UpgradeStep::BuildLastValueIndex => table = build_index(&table).await?.0,
         UpgradeStep::Compact { .. } => table = compact(table).await?,
         UpgradeStep::SetFormatVersion { .. } | UpgradeStep::WriteHead => {}
     }
@@ -215,6 +216,7 @@ async fn compact(mut table: Table) -> Result<Table> {
         let o = MaintainOptions {
             retention: false,
             rollups: RollupRefresh::Never,
+            index: false,
             expire: false,
             ..MaintainOptions::default()
         };
@@ -237,8 +239,7 @@ async fn plan(table: &Table, opts: &UpgradeOptions) -> Result<Vec<UpgradeStep>> 
     if let Some((before, refilled)) = first_record(table).await? {
         steps.push(UpgradeStep::RecordDropped { before, refilled });
     }
-    let has_rows = |s: HashMap<String, String>| s.get(summary::TOTAL_RECORDS).is_none_or(|rows| rows != "0");
-    if c.is_time_series() && table.last_value_index().is_none() && table.summary().await?.is_some_and(has_rows) {
+    if lacks_index(table).await? {
         steps.push(UpgradeStep::BuildLastValueIndex);
     }
     if opts.compact {
@@ -258,22 +259,52 @@ async fn plan(table: &Table, opts: &UpgradeOptions) -> Result<Vec<UpgradeStep>> 
     Ok(steps)
 }
 
+/// Whether the last-value index has to be built from the data: the table has rows, and no index, as after a commit by
+/// another engine, or the file is gone. Appends start none then, as it would lack the series that aren't in them.
+pub(crate) async fn lacks_index(table: &Table) -> Result<bool> {
+    if !table.contract().is_time_series() {
+        return Ok(false);
+    }
+    if let Some(index) = table.last_value_index() {
+        return Ok(!table.lake().storage().exists(&index).await?);
+    }
+    let has_rows = |s: HashMap<String, String>| s.get(summary::TOTAL_RECORDS).is_none_or(|rows| rows != "0");
+    Ok(table.summary().await?.is_some_and(has_rows))
+}
+
 /// Builds the last-value index from the data and commits it. Rows that others append meanwhile are read as well, and
-/// everything once more if others took rows out.
-pub(crate) async fn build_index(table: &Table) -> Result<Table> {
+/// everything once more if others took rows out, or if files expired before they were read. After [`MAX_ATTEMPTS`] of
+/// these together it is an [`Error::Conflict`]. Returns the new version, and the bytes of data files read.
+pub(crate) async fn build_index(table: &Table) -> Result<(Table, u64)> {
     let mut table = table.clone();
-    let mut latest = newest_rows(&table).await?;
+    // The newest rows but for those of the files `unread`.
+    let (mut known, mut unread) = (None, table.clone());
+    let mut bytes = 0;
     for attempt in 1..=MAX_ATTEMPTS {
+        let rows = match newest_rows(&unread).await {
+            Ok((rows, read)) => {
+                bytes += read;
+                rows
+            }
+            Err(e) => {
+                let newest = has_expired(&table, e).await?;
+                table = rebase(&table, newest).await?;
+                (known, unread) = (None, table.clone());
+                back_off(attempt).await;
+                continue;
+            }
+        };
+        let latest = match known {
+            Some(known) => merge_latest(&table.schema(), table.contract(), &[known, rows.clone()])?.unwrap_or(rows),
+            None => rows,
+        };
         let newer = match commit_index(&table, latest.clone()).await? {
-            Outcome::Committed(table, _) => return Ok(table),
+            Outcome::Committed(table, _) => return Ok((table, bytes)),
             Outcome::Outdated(newer) => newer,
         };
-        latest = match appended_since(&table, &newer).await? {
-            Some(appended) => {
-                let parts = [latest, newest_rows(&appended).await?];
-                merge_latest(&newer.schema(), newer.contract(), &parts)?.unwrap_or(parts[0].clone())
-            }
-            None => newest_rows(&newer).await?,
+        (known, unread) = match appended_since(&table, &newer).await? {
+            Some(appended) => (Some(latest), appended),
+            None => (None, newer.clone()),
         };
         table = newer;
         back_off(attempt).await;
@@ -282,16 +313,17 @@ pub(crate) async fn build_index(table: &Table) -> Result<Table> {
 }
 
 /// The newest row of every series among the files of `table`, sorted as an index is. Of a row that was written twice it
-/// takes the later write, as appends and compaction do, also if queries on the table see both.
-pub(crate) async fn newest_rows(table: &Table) -> Result<RecordBatch> {
+/// takes the later write, as appends and compaction do, also if queries on the table see both. And the bytes read.
+pub(crate) async fn newest_rows(table: &Table) -> Result<(RecordBatch, u64)> {
     let Some(time_column) = &table.contract().time_column else {
         return Err(Error::invalid(format!("{} has no time column", table.name())));
     };
-    let session = Session::new(table.lake().clone()).without_index();
-    let rows = session.newest_rows(table.clone().deduplicated(), time_column)?.collect().await?;
+    let session = Session::new(table.lake().clone());
+    let found = session.read_newest_rows(table.clone().without_index().deduplicated(), time_column).await?;
     let schema = table.schema();
-    let rows = rows.iter().map(|b| align_batch(b, &schema)).collect::<Result<Vec<_>, _>>()?;
-    Ok(latest_per_series(&schema, table.contract(), &rows)?.unwrap_or_else(|| RecordBatch::new_empty(schema)))
+    let rows = found.batches.iter().map(|b| align_batch(b, &schema)).collect::<Result<Vec<_>, _>>()?;
+    let latest = latest_per_series(&schema, table.contract(), &rows)?;
+    Ok((latest.unwrap_or_else(|| RecordBatch::new_empty(schema)), found.stats.scan.bytes_read))
 }
 
 /// `newer` with only the files that can have rows that `table` doesn't have. `None` if rows may be missing in it.
