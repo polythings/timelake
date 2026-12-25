@@ -2,7 +2,7 @@ export const metadata = { title: "Storage & configuration" }
 
 # Storage & configuration
 
-Timelake uses the Rust `object_store` crate for everything: Iceberg metadata, Parquet data, and query scans. The warehouse URL picks the backend.
+Timelake uses the Rust `object_store` crate for everything: Iceberg metadata, Parquet data, and query scans. The warehouse URL picks the backend. [Object stores](/docs/storage/stores) says how to set up each store, and what we have tested on it.
 
 | Scheme | Backend | Credentials |
 | --- | --- | --- |
@@ -12,6 +12,10 @@ Timelake uses the Rust `object_store` crate for everything: Iceberg metadata, Pa
 | `az://`, `abfs://`, `abfss://` | Azure Blob Storage / ADLS | `AZURE_*` environment variables, plus options |
 | `https://`, `http://` | Any web server or public bucket (read-only, see below) | — |
 | `memory://` | In-memory (tests) | — |
+
+A path can have any characters, such as a space or `%`, and the tables’ metadata has it as it is, not percent-encoded. A `file://` or `https://` URL can be encoded: `file:///data/my%20lake` is the folder `/data/my lake`. A prefix in a bucket is taken as it is given, so `s3://bucket/my%20lake` and `s3://bucket/my lake` are two places. If a local warehouse was made by Timelake 0.7.0 or older, its tables can be in the folder with the encoded name; Timelake then uses that one and says so.
+
+Other engines read such tables, too, with a few exceptions: PyIceberg can’t open a path with `#` or `?`, and DuckDB’s `iceberg_scan` none with `"`, nor a table’s folder if its path has a `?`.
 
 ## Options
 
@@ -176,8 +180,9 @@ Before an opened lake creates its first table, Timelake writes an object of its 
 | --- | --- |
 | Local disk, RustFS | Tested by CI on every change, with several writers that commit at once. |
 | AWS S3 | Used by the weekly [benchmark](/benchmarks), with one writer per table. |
-| S3 Express One Zone | Documented by AWS. Not tested on S3 Express itself since listings were changed for it (see [below](#s3-directory-buckets)). |
-| Tigris, GCS, Azure Blob Storage, Cloudflare R2, MinIO, and others | Documented by the stores, not tested with several Timelake writers. For Tigris, see below. |
+| S3 Express One Zone | Tested by hand in December 2026, with six writers that committed at once (see [below](#s3-directory-buckets)). |
+| Tigris, GCS, Azure Blob Storage, Cloudflare R2, and MinIO | Documented by the stores, not tested with several Timelake writers. For Tigris, see below. |
+| Wasabi, Backblaze B2 | Not mentioned in their documentation, and not tested. See [Object stores](/docs/storage/stores#wasabi). |
 
 A table created elsewhere isn't tested when it is opened. To test a store by hand, check that a second put-if-absent of the same key fails (add `--endpoint-url` for the store):
 
@@ -204,7 +209,7 @@ These buckets [differ from others](https://docs.aws.amazon.com/AmazonS3/latest/u
 - **Each commit takes more LISTs.** `metadata/` also has the manifests and last-value indexes, about 4 files per append, and one LIST gives 1,000 files. They are sent one after the other. A table with 10,000 files there takes 10 LISTs per commit, where another bucket takes 1. The first query of a process still takes 1: if that doesn’t list all files, `version-hint.text` leads to the newest version.
 - **How many files there are** depends on how often you append, since files stay for an hour after nothing uses them any more: about 13,000 with an append every second, and 1,300 with one every 10 seconds. Larger and fewer appends help most. A shorter `expired-file-retention` helps, too, but a query that runs for longer than that can fail.
 - **A commit can’t do without the listing:** only it tells whether the new version is [the table’s](/docs/architecture#commit-protocol), or was written where expiry had just deleted another one.
-- **Not tested on S3 Express itself** since Timelake lists this way. We tested it with a store that refuses the same requests and answers in a shuffled order.
+- **Tested by hand** on 25 December 2026, in a bucket in `us-east-2`: 40 appends by one process and 240 by six at once, maintenance, queries, and dropping and creating the table again. No append failed, and all rows were there. CI has a store that refuses the same requests and answers in a shuffled order. The weekly benchmark doesn’t use these buckets.
 
 ## Environment
 

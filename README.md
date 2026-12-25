@@ -124,7 +124,9 @@ SELECT * FROM iceberg_scan('s3://lake/wh/iot/readings');   -- reads metadata/ver
 |---|---|
 | `crates/timelake` | Core library: storage (any object store, read-only HTTPS), catalog, writer, commit layer, maintenance, DataFusion reader |
 | `crates/timelake-format` | Table conventions shared by the engine and the WASM reader (contract, partitions, Iceberg bounds) |
+| `crates/timelake-catalog` | Optional Iceberg REST catalog over the same tables, as a library and a program: reading and commits, so far |
 | `crates/timelake-ingest` | Ingestion library: decode JSON and Arrow, buffer, commit, dead letters |
+| `crates/timelake-service` | What the ingestion and catalog services share: serving HTTP with limits, checking a token |
 | `crates/timelake-cli` | `timelake` command |
 | `crates/timelake-py` | Python package (PyO3 + maturin) |
 | `crates/timelake-wasm` | WebAssembly reader: metadata, pruning, Parquet decoding, latest/range/bucket queries (no I/O) |

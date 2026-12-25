@@ -55,14 +55,15 @@ pub async fn maintain<H: Host>(
     let started = host.now_ms();
     let mut report = MaintainReport::default();
     let mut table = table;
+    // Boxed, or the future of every caller has the size of the largest.
     if opts.retention {
-        table = retention(host, table, &mut report).await?;
+        table = Box::pin(retention(host, table, &mut report)).await?;
     }
     if opts.compact {
-        table = compact(host, table, opts, &mut report).await?;
+        table = Box::pin(compact(host, table, opts, &mut report)).await?;
     }
     if opts.expire {
-        table = expire(host, table, &mut report).await?;
+        table = Box::pin(expire(host, table, &mut report)).await?;
     }
     report.duration = Duration::from_millis(u64::try_from(host.now_ms().saturating_sub(started)).unwrap_or(0));
     Ok((table, report))

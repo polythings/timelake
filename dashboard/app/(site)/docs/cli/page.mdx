@@ -48,7 +48,7 @@ timelake append iot.readings day1.parquet day2.parquet --batch-id load-2026-01
 | --- | --- |
 | `--rows-per-commit <n>` | Rows per commit (default 10,000,000; 0 = one commit per input file). |
 | `--no-maintain` | Skip inline auto-maintenance after each commit. |
-| `--batch-id <id>` | Idempotency key; the commit number is appended (id-0, id-1, …), so re-running the same load is a no-op. |
+| `--batch-id <id>` | Idempotency key; the commit number is appended (id-0, id-1, …). Running the same load again writes nothing twice, and a load that was cut short goes on where it stopped, [as long as its snapshots are kept](/docs/limitations). It needs the same files and the same `--rows-per-commit`: if a commit with the id is there with other rows, the command stops with an error. |
 
 ## import
 
@@ -58,7 +58,19 @@ Create the table if it doesn’t exist (schema from the first file, or `--from`/
 timelake import iot.readings readings/*.parquet --time-column time --series-key device_id --retention 365d
 ```
 
-Inputs: `.parquet` files or directories of Parquet, and `.csv`, `.csv.gz`, and `.tsv` with a header row.
+## Files to load
+
+`append` and `import` take `.parquet` files, folders of them, and `.csv`, `.csv.gz`, and `.tsv` files. A pattern in quotes (`'day-*.csv'`) works too. The first line of a CSV file has to be a header: columns are found by their names, in each file by its own header, so their order doesn’t matter.
+
+**Order.** If a reading (the same series and time) is there more than once, the later one counts. Files are read in the order in which they are given, and each from its start to its end. Those of a folder or a pattern come in the order of their names, compared character by character: `part-10.parquet` comes before `part-2.parquet`. Files in subfolders aren’t loaded, and the command says so.
+
+**Types.** A CSV file doesn’t say what its columns are:
+
+- If the table exists, or `--schema` is given, its types count. `0012`, `1e5`, and `2026-01-05` stay as they are in a string column.
+- If `import` creates the table without `--schema`, the types are guessed from the first 1,000 rows of the first file. Numbers that begin with a zero (`0012`) become a string column. So does each column of the series key, unless it has whole numbers only: `12E4` is an id there, not 120000.
+- An empty field is null.
+
+A value that would change is an error that names the file, the row, and the column, for example `1.239` for a `decimal(10,2)`, a time with nanoseconds, or a later `0012` in a column that was guessed to be a number. The rows of earlier commits stay in the table. If there are none yet, `import` doesn’t create the table. Zeros at the start of a number are an exception, as in `007.5`: in a number column that isn’t part of the series key, they are dropped, and the command says so.
 
 ## sql
 
@@ -153,7 +165,7 @@ These are files that another engine wrote, and in two cases also those of Timela
 
 ## upgrade
 
-Bring tables to the current format: record the format version, build a missing last-value index, rewrite unsorted or small files, write the head. Every step is a commit, and no snapshot expires for `--keep-snapshots`, so `rollback` undoes it. All tables if none are given. See [Upgrading](/docs/upgrading).
+Bring tables to the current format: record the format version, build a missing last-value index, rewrite unsorted or small files, write the head. Every step is a commit, and no snapshot expires for `--keep-snapshots`, so `rollback` brings back the rows and files from before. All tables if none are given. See [Upgrading](/docs/upgrading).
 
 ```bash
 timelake upgrade --dry-run
@@ -193,7 +205,7 @@ timelake settings iot.readings --json
 
 ## rollback
 
-Make an earlier snapshot current again: `timelake rollback <table> <snapshot id>`. The ids are in `timelake info`; `upgrade` prints the command that undoes it.
+Make an earlier snapshot current again: `timelake rollback <table> <snapshot id>`. The ids are in `timelake info`; `upgrade` prints the command for the one from before it.
 
 ## info
 

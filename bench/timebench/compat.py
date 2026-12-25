@@ -219,6 +219,8 @@ class Kind:
     """The width of the rollup's buckets."""
     history: int = 0
     """The same in seconds, if the rollup keeps the history that a retention of the table drops."""
+    late: Callable[[int], list[Row]] = compat_retention.late
+    """The rows of the step ``late``."""
     states: tuple[str, ...] = ()
     """Columns of the rollup that hold states: only a query of the table itself turns them into values."""
     since: tuple[int, ...] = ()
@@ -254,7 +256,12 @@ class Kind:
         return (row[self.time or ""], *(row[column] for column in self.series))
 
 
-WIDTHS = {"hour": ("1 hour", HOUR), "day": ("1 day", DAY), "week": ("7 days", 7 * DAY)}
+WIDTHS = {
+    "hour": ("1 hour", HOUR),
+    "day": ("1 day", DAY),
+    "36-hours": ("36 hours", compat_retention.ACROSS),
+    "week": ("7 days", 7 * DAY),
+}
 """The buckets of rollups that keep the history."""
 
 
@@ -273,6 +280,7 @@ def with_history(
         rollup="count(temp) AS n, sum(temp) AS total, min(temp) AS low, max(temp) AS high",
         bucket=bucket,
         history=seconds,
+        late=compat_retention.late_across if seconds == compat_retention.ACROSS else compat_retention.late,
         change=change(seconds) if change else None,
     )
 
@@ -776,8 +784,8 @@ ORDERS = {
 this version's command for that. ``append:before`` appends rows with the columns from before the change, and ``again``
 the ones that it deleted. ``upgrade``
 doesn't compact: in 0.7.0, that would write values into columns that got the name of theirs. ``cut`` sets the retention
-(``compat_retention.CUTS``), ``late`` appends a reading of a day that it drops, and ``backfill`` one of each of these
-days.
+(``compat_retention.CUTS``), ``late`` appends a reading of a day that it drops (``Kind.late``), and ``backfill`` one of
+each of these days.
 
 Only this version drops tables: 0.7.0 leaves nothing that tells its table from the next one of the name. What that leads
 to is in ``dropped-unmarked`` and ``dropped-expired``. There, ``tidy`` deletes the metadata files of the dropped table,
@@ -1115,6 +1123,11 @@ def other_values(got: list[Row], want: list[Row]) -> bool:
     return a == b
 
 
+def with_unnoticed(got: list[Row], want: list[Row]) -> bool:
+    """Whether an answer has all rows that it should have, and one more for each bucket that nothing kept out."""
+    return not difference(got, want + compat_retention.unnoticed())
+
+
 def never(_got: list[Row], _want: list[Row]) -> bool:
     """No wrong answer: only errors come from it."""
     return False
@@ -1122,6 +1135,8 @@ def never(_got: list[Row], _want: list[Row]) -> bool:
 
 CLIENT = "check (rows|latest)"
 """What the TypeScript client is asked."""
+UNRECORDED = "unrecorded, "
+"""Before a step of this version that comes before its first maintenance or upgrade of the table."""
 LATE = "dropped-(behind|unmarked|expired)"
 """The orders in which 0.7.0 writes to a table that was dropped."""
 ONLY_ROWS = "appended|deleted|corrected|rolled|rewritten"
@@ -1318,6 +1333,28 @@ KNOWN = (
         says=f".*{NO_KEYS}",
         release=(0, 7, 0),
     ),
+    Known(
+        370,
+        "a late reading for a dropped day",
+        "main$",
+        "history-(day|hour|36-hours)$",
+        f"{UNRECORDED}check (days|lowest|rollup$)",  # the first maintenance ends it, and the rollup itself is right
+        as_many,
+        orders="kept-late$",
+        release=(0, 7, 0),
+        lasting=True,
+    ),
+    Known(
+        370,
+        "a drop by the last release after the record",
+        "main$",
+        "history-36-hours$",
+        "rollup files after maintain",
+        with_unnoticed,
+        orders="kept-shorter$",
+        release=(0, 7, 0),
+        lasting=True,
+    ),
 )
 """What is known to go wrong.
 
@@ -1408,6 +1445,8 @@ class Case:
         tells there which is newer."""
         self.unrecorded = False
         """Whether partitions can have been dropped by a version that doesn't record it: the last release."""
+        self.looked = False
+        """Whether this version has created, maintained, or upgraded the table: from then on, there is a record."""
         self.cut = "long"
         """Up to where the retention drops partitions (``compat_retention.CUTS``)."""
         self.either: dict[tuple[Any, ...], list[Row]] = {}
@@ -1501,7 +1540,7 @@ class Case:
         appended = {
             "append": self.kind.rows,
             "again": lambda _: self.deleted,
-            "late": compat_retention.late,
+            "late": self.kind.late,
             "backfill": compat_retention.backfill,
         }
         rows, self.parts = appended[command](self.parts), self.parts + 1
@@ -1515,6 +1554,7 @@ class Case:
     def done(self, who: str, step: str, rows: list[Row]) -> None:
         """What a step that worked makes of the table."""
         self.held[who] = self.names  # a process that has written holds the newest version
+        self.looked = self.looked or (who == "main" and step in ("create", "maintain", "upgrade"))
         if rows:
             if self.kind.change and step == "append:before":
                 rows = [self.kind.change.before(row) for row in rows]
@@ -1734,6 +1774,8 @@ class Case:
         phase = self.phase
         if phase and self.dropped and who.endswith("client"):
             phase = "hinted, " if self.hinted() else "hidden, "
+        if self.history and not phase and who.startswith("main") and not self.looked:
+            phase = UNRECORDED
         problem = Problem(who, phase + step, what[:300], answers=answers)
         known = next((k for k in KNOWN if k.explains(self.result, problem, self.cases.version)), None)
         problem.issue, problem.answers = known.issue if known else 0, None

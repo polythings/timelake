@@ -7,9 +7,12 @@
 //! then and appends them; dedup on read keeps the newest copy of each bucket.
 
 mod columns;
+#[cfg(test)]
+mod histories;
 mod refilled;
 #[cfg(test)]
 mod rewritten;
+mod taken;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -825,8 +828,8 @@ async fn last_dropped(
 
 /// Records that retention dropped the partitions of `raw` before `end` (`-FAR` if it dropped none), unless a record
 /// says more by now. Others can have committed since: if a partition of `raw` is gone, `end` doesn't tell all, and
-/// nothing is recorded. Returns the newest version.
-async fn record_dropped(raw: &Table, end: i64) -> Result<Table> {
+/// nothing is recorded. Returns the newest version, and whether it is the one that this wrote.
+async fn record_dropped(raw: &Table, end: i64) -> Result<(Table, bool)> {
     let millis = end.div_euclid(1000).to_string();
     let published = publish_retrying(raw, |base| {
         let (raw, millis) = (raw.clone(), millis.clone());
@@ -838,7 +841,8 @@ async fn record_dropped(raw: &Table, end: i64) -> Result<Table> {
             with_properties(base, vec![(property::DROPPED_BEFORE.into(), millis)], &[])
         })
     });
-    Ok(published.await?.0)
+    let (newest, written) = published.await?;
+    Ok((newest, written.is_some()))
 }
 
 /// Whether `newer`, a later version of `raw`, still has a file of each partition from before `raw` was committed. One
@@ -879,8 +883,10 @@ pub(crate) async fn begin_record(raw: &Table) -> Result<Option<FirstRecord>> {
             Dropped::Nothing => -FAR,
             Dropped::Unclear => return Ok(None),
         };
-        refilled = labels(&raw, &raw.files().await?, end);
-        raw = record_dropped(&raw, end).await?;
+        let (newest, is_ours) = record_dropped(&raw, end).await?;
+        // Also of partitions that began again since the look: they count as dropped, too.
+        refilled = if is_ours { labels(&newest, &newest.files().await?, end) } else { vec![] };
+        raw = newest;
     }
     Ok(Some(FirstRecord { table: raw, refilled }))
 }
@@ -890,7 +896,8 @@ pub(crate) async fn begin_record(raw: &Table) -> Result<Option<FirstRecord>> {
 pub(crate) struct FirstRecord {
     /// Its version with the record.
     pub table: Table,
-    /// The partitions that are there and count as dropped all the same, since rows arrived for them later.
+    /// The partitions that are there and count as dropped all the same, since rows arrived for them later. Empty if
+    /// another run was the first to write a record: that one names them.
     pub refilled: Vec<String>,
 }
 
@@ -1736,7 +1743,7 @@ mod tests {
     }
 
     /// The number of the partition of the day `age` days ago.
-    fn day_number(age: i64) -> i32 {
+    pub(super) fn day_number(age: i64) -> i32 {
         i32::try_from(days_ago(age) / DAY).unwrap()
     }
 
@@ -1841,6 +1848,39 @@ mod tests {
             let reads = |folder: &str| read.iter().any(|path| path.contains(folder));
             assert_eq!((reads("iot/r_hour/data"), reads("iot/r_day/data")), (!recorded, !recorded), "{read:?}");
             assert!(!reads("iot/r/data"), "{read:?}");
+        }
+    }
+
+    /// Nothing was dropped or deleted of a table that got its readings later than they were measured, two files a day.
+    /// If these can't have copies of the same readings, the look reads none of their rows. Else it reads those of the
+    /// first day, and of the others in its week, for the rollup with buckets of one: each once.
+    #[tokio::test]
+    async fn the_look_for_a_record_reads_the_rows_of_one_bucket() {
+        for (minutes, can_have_copies) in [([[0, 1], [2, 3]], false), ([[0, 2], [1, 3]], true)] {
+            away_from_midnight().await;
+            let ages = [14, 13, 12, 11];
+            let [first, second] = minutes.map(|minutes| {
+                let rows = minutes.map(|minute| days(&ages, minute, &[1, 2]));
+                arrow::compute::concat_batches(&rows[0].schema(), &rows).unwrap()
+            });
+            let store = with_rows(&WIDTHS, "3650d", &first, &second).await;
+            let o = MaintainOptions { compact: false, ..MaintainOptions::default() };
+            maintain_with(&store, o).await.unwrap();
+            without_record(&store).await;
+            let raw = reopen(&store).table("iot.r").await.unwrap();
+            let before = store.read().len();
+            let recorded = begin_record(&raw).await.unwrap().unwrap();
+            assert_eq!(recorded.refilled, Vec::<String>::new());
+            crate::flush().await;
+            let read = store.read().split_off(before);
+            let mut read: Vec<_> = read.into_iter().filter(|path| path.contains("iot/r/data")).collect();
+            read.sort_unstable();
+            let week = |age: i64| (days_ago(age) / DAY).div_euclid(7);
+            let of_the_first_week = ages.iter().filter(|&&age| week(age) == week(ages[0])).count();
+            let files = if can_have_copies { 2 * of_the_first_week } else { 0 };
+            assert_eq!(read.len(), files, "{read:#?}");
+            read.dedup();
+            assert_eq!(read.len(), files);
         }
     }
 

@@ -613,13 +613,24 @@ pub(crate) async fn append_without_index(table: &Table, batches: &[RecordBatch])
 
 /// Like [`append_without_index`], with the insertion time `micros`.
 pub(crate) async fn append_inserted_at(table: &Table, batches: &[RecordBatch], micros: i64) -> Table {
-    let props = writer_properties(table).unwrap();
     let uploads = Uploads::default();
+    let files = new_files(table, batches, micros, &uploads).await;
+    commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+}
+
+/// Data files of `table` with `batches`, inserted at `micros`, that no commit has.
+pub(crate) async fn new_files(
+    table: &Table,
+    batches: &[RecordBatch],
+    micros: i64,
+    uploads: &Uploads,
+) -> Vec<iceberg::spec::DataFile> {
+    let props = writer_properties(table).unwrap();
     let mut files = vec![];
     for (partition, batches) in sort_and_split(&table.schema(), table.contract(), batches, micros).unwrap() {
-        files.extend(write_partition(table, partition, batches, &props, &uploads).await.unwrap());
+        files.extend(write_partition(table, partition, batches, &props, uploads).await.unwrap());
     }
-    commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+    files
 }
 
 /// Appends rows as another Iceberg engine might: in the given order (unsorted, keys may repeat),
@@ -775,6 +786,11 @@ pub(crate) async fn away_from_midnight() {
     if let Some(left) = until.and_then(|until| u64::try_from(until - now()).ok()) {
         tokio::time::sleep(Duration::from_millis(left + 1)).await;
     }
+}
+
+/// How many runs a test has at a time if it has many: others work on this machine, too.
+pub(crate) fn half_of_the_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1))
 }
 
 /// A lake on a [`FaultyStore`].

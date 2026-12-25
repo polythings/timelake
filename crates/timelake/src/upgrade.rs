@@ -1,8 +1,9 @@
-//! Bringing a table to the current format (`timelake upgrade`) and undoing it (`rollback`).
+//! Bringing a table to the current format (`timelake upgrade`), and back to an earlier snapshot (`rollback`).
 //!
 //! Every step is an ordinary commit, so nothing is lost: the previous snapshots stay readable, and the upgrade first
 //! sets `timelake.keep-snapshots-until` so none of them expires for a while ([`DEFAULT_KEEP_SNAPSHOTS`] unless told
-//! otherwise). Within that time, [`Table::rollback`] returns the table to the snapshot it had before the upgrade.
+//! otherwise). Within that time, [`Table::rollback`] returns the table to the snapshot it had before the upgrade. Its
+//! properties stay as the upgrade set them.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -19,6 +20,7 @@ use crate::alter::update_properties;
 use crate::commit::{Outcome, back_off, commit_index, gave_up, operations_since, publish_retrying, rows_writable};
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, compaction_plan};
+use crate::ranges::FAR;
 use crate::rollup::{RollupRefresh, begin_record, first_record, rolled_back};
 use crate::table::Table;
 use crate::{Session, head, property, summary};
@@ -105,7 +107,7 @@ pub struct UpgradeReport {
     pub steps: Vec<UpgradeStep>,
     /// The version before the upgrade.
     pub version_before: u64,
-    /// The snapshot before the upgrade: pass it to [`Table::rollback`] to undo it.
+    /// The snapshot before the upgrade: [`Table::rollback`] to it brings back the table's rows and files.
     pub snapshot_before: Option<i64>,
     /// No snapshot expires before this time (milliseconds since the epoch), unless the upgrade
     /// had nothing to do.
@@ -115,7 +117,9 @@ pub struct UpgradeReport {
 impl Table {
     /// Brings the table to the current format ([`FORMAT_VERSION`]) and layout, without losing
     /// data: every step is a commit, and no snapshot expires for `opts.keep_snapshots`, so
-    /// [`Table::rollback`] to `report.snapshot_before` undoes it. Returns the new version.
+    /// [`Table::rollback`] to `report.snapshot_before` brings back the rows and files from before. The properties that
+    /// it set stay, such as the record of what retention dropped: that is true of the earlier snapshot, too. Returns
+    /// the new version.
     pub async fn upgrade(&self, opts: &UpgradeOptions) -> Result<(Table, UpgradeReport)> {
         let table = self.refresh().await?;
         rows_writable(&table)?;
@@ -148,15 +152,10 @@ impl Table {
             Ok((set, vec![]))
         })
         .await?;
-        for step in &report.steps {
-            table = match step {
-                UpgradeStep::RecordDropped { .. } => {
-                    begin_record(&table).await?.map_or(table, |recorded| recorded.table)
-                }
-                UpgradeStep::BuildLastValueIndex => build_index(&table).await?,
-                UpgradeStep::Compact { .. } => compact(table).await?,
-                UpgradeStep::SetFormatVersion { .. } | UpgradeStep::WriteHead => table,
-            };
+        for step in std::mem::take(&mut report.steps) {
+            let (next, done) = take(table, step).await?;
+            table = next;
+            report.steps.extend(done);
         }
         if report.steps.contains(&UpgradeStep::WriteHead) {
             head::write(&table).await?;
@@ -182,6 +181,28 @@ impl Table {
         .await?
         .0)
     }
+}
+
+/// Takes a planned `step`, but for the head's, which comes last. Returns the new version, and what was done. Others can
+/// have written since the plan: then the record holds something else, or there is nothing to record any more.
+async fn take(mut table: Table, step: UpgradeStep) -> Result<(Table, Option<UpgradeStep>)> {
+    match step {
+        UpgradeStep::RecordDropped { .. } => {
+            let mut refilled = vec![];
+            if let Some(recorded) = begin_record(&table).await? {
+                (table, refilled) = (recorded.table, recorded.refilled);
+            }
+            let record = table.contract().dropped_before.map(|end| {
+                let before = Some(end).filter(|end| *end > -FAR);
+                UpgradeStep::RecordDropped { before, refilled }
+            });
+            return Ok((table, record));
+        }
+        UpgradeStep::BuildLastValueIndex => table = build_index(&table).await?,
+        UpgradeStep::Compact { .. } => table = compact(table).await?,
+        UpgradeStep::SetFormatVersion { .. } | UpgradeStep::WriteHead => {}
+    }
+    Ok((table, Some(step)))
 }
 
 /// Compacts `table` until no run has more to merge (a group of more files than one merge takes is

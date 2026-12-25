@@ -4516,8 +4516,10 @@ dependencies = [
  "lakekit-core",
  "object_store",
  "parquet",
+ "percent-encoding",
  "polythings-iceberg",
  "rand 0.10.5",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",
@@ -4530,10 +4532,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "timelake-catalog"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bytes",
+ "clap",
+ "futures",
+ "http-body-util",
+ "object_store",
+ "parquet",
+ "polythings-iceberg",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "timelake",
+ "timelake-format",
+ "timelake-service",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "timelake-cli"
 version = "0.7.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "clap",
  "futures",
@@ -4587,8 +4618,6 @@ dependencies = [
  "flatbuffers",
  "flate2",
  "futures",
- "hyper",
- "hyper-util",
  "lz4_flex",
  "peak_alloc",
  "rand 0.10.5",
@@ -4596,11 +4625,11 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
- "subtle",
  "tempfile",
  "thiserror",
  "timelake",
  "timelake-format",
+ "timelake-service",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -4619,6 +4648,18 @@ dependencies = [
  "pythonize",
  "timelake",
  "tokio",
+]
+
+[[package]]
+name = "timelake-service"
+version = "0.7.0"
+dependencies = [
+ "axum",
+ "hyper",
+ "hyper-util",
+ "subtle",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

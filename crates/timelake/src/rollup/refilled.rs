@@ -2,22 +2,19 @@
 //! partition is there, so its rollups' buckets look like ones to compute again. What gives it away is that a rollup
 //! counts more rows there than the table has. The files don't: compaction, and other programs, change which are older.
 //!
-//! Rows that another program deleted look the same. If its snapshot is still there and came after the rollup's last
-//! refresh, it tells. If not, the partition can be taken for a dropped one: queries on the raw table read its rows
-//! then, and the bucket stays as it was.
+//! Rows that another program deleted look the same. If the snapshots show that ([`Taken`]), the partition isn't taken
+//! for a dropped one. If they don't, it can be: queries on the raw table read its rows then, and the bucket stays as it
+//! was.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
-use iceberg::spec::{Operation, SnapshotRef};
-use timelake_format::settings::PREFIX;
-
 use super::columns::field_ids;
-use super::{Aggregate, Definition, RollupFunction, partition_times, partitions};
+use super::taken::{Column, Taken};
+use super::{Aggregate, Definition, RollupFunction, partition_times};
 use crate::Chunk;
-use crate::commit::history;
 use crate::error::Result;
-use crate::ranges::Ranges;
+use crate::ranges::{Ranges, ceil, floor};
 use crate::table::{LiveEntry, Table};
 use crate::write::file_partition;
 
@@ -75,6 +72,10 @@ impl Values {
         });
         values.collect()
     }
+
+    fn column(&self) -> Column<'_> {
+        (self.id, &self.column)
+    }
 }
 
 fn is_count(aggregate: &Aggregate) -> bool {
@@ -90,6 +91,7 @@ pub(super) struct Rows<'a> {
     chunk: Chunk,
     /// [`kept_since`].
     kept: i64,
+    taken: Taken<'a>,
 }
 
 impl<'a> Rows<'a> {
@@ -97,11 +99,19 @@ impl<'a> Rows<'a> {
     pub(super) fn of(raw: &'a Table, files: &'a [LiveEntry]) -> Option<Self> {
         let (chunk, kept) = (raw.contract().chunk?, kept_since(raw, files)?);
         let times = files.iter().map(|f| partition_times(raw, file_partition(&f.data_file)?));
-        Some(Self { raw, files, times: times.collect::<Option<Ranges>>()?, chunk, kept })
+        Some(Self {
+            raw,
+            files,
+            times: times.collect::<Option<Ranges>>()?,
+            chunk,
+            kept,
+            taken: Taken::of(raw, files, kept),
+        })
     }
 
     /// The newest time that `rollup`, up to date with commit `after`, counts more rows of than there are: up to where
-    /// a drop ended. That is a partition, or a bucket if those are longer.
+    /// a drop ended. That is a partition, or a bucket if those are longer, or if it reaches into the next partition: up
+    /// to there.
     ///
     /// Retention drops the oldest partitions first. So if no missing partition shows that some were dropped (up to
     /// `shown`), the first time that the rollup has rows of decides: if they are all there, none was. Then rows that
@@ -113,6 +123,12 @@ impl<'a> Rows<'a> {
         shown: Option<i64>,
     ) -> Result<Option<Range<i64>>> {
         let values = Values::of(self.raw, (rollup, def));
+        // The buckets that are counted together: one, or all that a partition has as a whole. Then the first can begin
+        // after its start, and the last can end before its end.
+        let of_buckets = |time: &Range<i64>| {
+            let start = ceil(time.start, def.width);
+            start..floor(time.end, def.width).max(start.saturating_add(def.width))
+        };
         let mut found = None;
         if shown.is_none() {
             // Most often, that's the answer, and nothing else is read. A table that gets no record for another reason
@@ -122,7 +138,7 @@ impl<'a> Rows<'a> {
                 first = self.counted((rollup, def), &values, self.kept).await?;
             }
             let Some((first, counts)) = first.into_iter().next() else { return Ok(None) };
-            if !self.lacks(&first, (&counts, &values), after).await? {
+            if !self.lacks(&of_buckets(&first), (&counts, &values), after).await? {
                 return Ok(None);
             }
             found = Some(first);
@@ -131,7 +147,7 @@ impl<'a> Rows<'a> {
         let after_that = shown.or_else(|| found.as_ref().map(|first| first.end));
         counted.retain(|(time, _)| after_that.is_none_or(|end| end <= time.start));
         for (time, counts) in counted.into_iter().rev() {
-            if self.lacks(&time, (&counts, &values), after).await? {
+            if self.lacks(&of_buckets(&time), (&counts, &values), after).await? {
                 found = Some(time);
                 break;
             }
@@ -140,21 +156,21 @@ impl<'a> Rows<'a> {
     }
 
     /// Where the first partition ends that `rollup` has rows of, or the first bucket if those are longer. That is
-    /// `kept` if a bucket reaches into the next partition, or if the time bounds of its files don't tell.
+    /// `kept` if the time bounds of its files don't tell.
     async fn end_of_first(&self, rollup: &Table, def: &Definition) -> Result<i64> {
         let Some(id) = rollup.time_field_id() else { return Ok(self.kept) };
         let first = rollup.files().await?.iter().map(|f| f.time_bounds(id).0).min().flatten();
         let end = first.and_then(|first| {
             let partition = partition_times(self.raw, self.chunk.value(first).ok()?)?;
-            let bucket = first.saturating_add(def.width);
-            let whole = partition.contains(&(bucket - 1)) || def.width > partition.end - partition.start;
-            whole.then_some(partition.end.max(bucket))
+            let is_longer = def.width > partition.end - partition.start;
+            Some(if is_longer { first.saturating_add(def.width) } else { partition.end })
         });
         Ok(end.map_or(self.kept, |end| end.min(self.kept)))
     }
 
     /// What `rollup` counts in each partition that begins before `until` and can have been dropped, or in each bucket
-    /// that begins with one if buckets are longer. A bucket that reaches into the next partition is left out.
+    /// that begins there if buckets are longer. If they aren't, one that reaches into the next partition counts on its
+    /// own, for the partition that it begins in.
     async fn counted(
         &self,
         (rollup, def): (&Table, &Definition),
@@ -170,13 +186,11 @@ impl<'a> Rows<'a> {
             else {
                 continue;
             };
-            let time = if def.width > partition.end - partition.start {
-                (start, end)
-            } else if end <= partition.end {
-                (partition.start, partition.end)
-            } else {
-                continue;
-            };
+            let is_longer = def.width > partition.end - partition.start;
+            let time = (
+                if end <= partition.end { partition.start } else { start },
+                if is_longer { end } else { partition.end },
+            );
             let sums = counted.entry(time).or_insert_with(|| vec![0; values.len() + 1]);
             // The first are the rows.
             for (sum, i) in sums.iter_mut().zip(std::iter::once(0).chain(values.iter().map(|v| v.count + 1))) {
@@ -186,63 +200,191 @@ impl<'a> Rows<'a> {
         Ok(counted.into_iter().map(|((start, end), counts)| (start..end, counts)).collect())
     }
 
-    /// Whether the partitions that reach into `time` have fewer readings than `counts`, those that a rollup up to date
-    /// with commit `after` had, or fewer with one of `values`, and no snapshot shows that another program deleted some.
+    /// Whether the table has fewer readings in `time` than `counts`, those that a rollup up to date with commit `after`
+    /// had, or fewer with one of `values`, and no snapshot shows that another program took some out.
     async fn lacks(&self, time: &Range<i64>, (counts, values): (&Counts, &[Values]), after: i64) -> Result<bool> {
-        for (counted, values) in counts.iter().zip(std::iter::once(None).chain(values.iter().map(Some))) {
-            if self.has_fewer(time, *counted, values, after).await? {
-                return Ok(!deleted(self.raw, after, time).await?);
+        let reaches = |times: &Range<i64>| times.start < time.end && time.start < times.end;
+        let files = self.files.iter().zip(&self.times).filter(|(_, times)| reaches(times));
+        let files: Vec<_> = files.map(|(f, _)| f.clone()).collect();
+        for (&counted, values) in counts.iter().zip(std::iter::once(None).chain(values.iter().map(Some))) {
+            let column = values.map(Values::column);
+            if !self.taken.have(files.clone(), time, counted, column).await?
+                && !self.taken.had(time, counted, column, after).await?
+            {
+                return Ok(true);
             }
         }
         Ok(false)
     }
-
-    async fn has_fewer(&self, time: &Range<i64>, counted: u64, values: Option<&Values>, after: i64) -> Result<bool> {
-        let inside: Vec<_> = (0..self.files.len())
-            .filter(|&i| self.times[i].start < time.end && time.start < self.times[i].end)
-            .collect();
-        let files: Vec<_> = inside.iter().map(|&i| self.files[i].clone()).collect();
-        let id = values.map(|v| v.id);
-        let most = |f: &LiveEntry| f.values(id).unwrap_or(f.data_file.record_count());
-        if files.iter().map(most).sum::<u64>() < counted {
-            return Ok(true);
-        }
-        // Copies of readings count once in a rollup. There are none if its files had as many rows as it counts.
-        let seen: Option<u64> = files.iter().filter(|f| f.sequence_number <= after).map(|f| f.values(id)).sum();
-        if seen == Some(counted) || crate::query::sure_readings(self.raw, &files, id).await? >= counted {
-            return Ok(false);
-        }
-        let start = inside.iter().map(|&i| self.times[i].start).min().unwrap_or(time.start);
-        let end = inside.iter().map(|&i| self.times[i].end).max().unwrap_or(time.end);
-        Ok(crate::query::readings_in(self.raw, start..end, values.map(|v| v.column.as_str())).await? < counted)
-    }
 }
 
-/// Whether a snapshot from after commit `after` of `raw` shows that another program took files of `time` out. Such a
-/// program doesn't carry on what Timelake writes into the summary of each snapshot. `false` if nothing tells.
-async fn deleted(raw: &Table, after: i64, time: &Range<i64>) -> Result<bool> {
-    let since: Vec<_> = history(raw).take_while(|s| s.sequence_number() > after).collect();
-    for snapshot in since {
-        let parent = snapshot.parent_snapshot_id().and_then(|id| raw.metadata().snapshot_by_id(id));
-        let Some(parent) = parent else { return Ok(false) };
-        // After a snapshot without Timelake's entries, those of 0.7.0 have none either, also if its retention wrote
-        // them.
-        let by_another = !by_timelake(snapshot) && by_timelake(parent);
-        if !by_another || matches!(snapshot.summary().operation, Operation::Append | Operation::Replace) {
-            continue;
-        }
-        let left = raw.files_at(snapshot).await?;
-        let left: HashSet<_> = left.iter().map(|f| f.data_file.file_path()).collect();
-        let before = raw.files_at(parent).await?;
-        let gone: Vec<_> = before.iter().filter(|f| !left.contains(f.data_file.file_path())).cloned().collect();
-        if partitions(raw, &gone).is_none_or(|p| p.iter().any(|p| p.start < time.end && time.start < p.end)) {
-            return Ok(true);
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::super::begin_record;
+    use super::super::taken::tests::{OLD, append, expire_to, is_taken, refresh, refreshed_rollups, replace_as};
+    use super::super::tests::{DAY, day_number, days, days_ago, without_record};
+    use crate::testing::{FaultyStore, Op, reopen};
+    use crate::{Chunk, UpgradeOptions, UpgradeReport, UpgradeStep};
+
+    const AFTERNOON: i64 = 13 * 60;
+
+    /// The age of an old day that a bucket of `hours` begins with.
+    fn begins_a_bucket(hours: i64) -> i64 {
+        (10..20).find(|age| (days_ago(*age) / (DAY / 24)).rem_euclid(hours) == 0).unwrap()
+    }
+
+    /// 0.7.0 dropped the oldest day, and a bucket ends inside the day after it, or begins there. That day's other
+    /// readings aren't in the bucket. However many they are, they don't make up for those that the bucket lacks.
+    #[tokio::test]
+    async fn only_readings_inside_a_bucket_count_for_it() {
+        let day = begins_a_bucket(36);
+        let few = days(&[day - 1], AFTERNOON, &[1, 2, 3]);
+        let many = days(&[day - 1], AFTERNOON, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let first = days(&[day], 0, &[1, 2, 3]);
+        let half = begins_a_bucket(16);
+        let late = |age, minute, devices: &[i32]| days(&[age], minute + 1, devices);
+        for (case, width, rows, dropped, late) in [
+            ("many after its end", "36 hours", vec![first, many], vec![day], vec![late(day, 0, &[1])]),
+            (
+                "many before its start",
+                "36 hours",
+                vec![few],
+                vec![day - 1],
+                vec![late(day - 1, 0, &[1, 2, 3, 4, 5]), late(day - 1, AFTERNOON, &[1])],
+            ),
+            (
+                "many behind a bucket that reaches into the next day",
+                "16 hours",
+                vec![days(&[half], 17 * 60, &[1, 2, 3]), days(&[half - 1], AFTERNOON, &[1, 2, 3, 4, 5, 6, 7, 8])],
+                vec![half],
+                vec![late(half, 17 * 60, &[1])],
+            ),
+            (
+                "many in the bucket that reaches into the next day",
+                "16 hours",
+                vec![days(&[half], 0, &[1, 2, 3])],
+                vec![half],
+                vec![late(half, 0, &[1]), late(half, 17 * 60, &[1, 2, 3, 4, 5])],
+            ),
+        ] {
+            let rows: Vec<_> = rows.into_iter().chain([days(&[0], 0, &[1])]).collect();
+            let store = refreshed_rollups(&[("r_wide", width)], &rows).await;
+            replace_as(&store, &dropped, ("delete", true), |_| true, &[]).await;
+            without_record(&store).await;
+            for rows in late {
+                append(&store, rows).await;
+            }
+            assert!(is_taken(&store, &["r_wide"]).await, "{case}");
         }
     }
-    Ok(false)
-}
 
-/// Whether the summary of `snapshot` has an entry that only Timelake writes.
-fn by_timelake(snapshot: &SnapshotRef) -> bool {
-    snapshot.summary().additional_properties.keys().any(|key| key.starts_with(PREFIX))
+    /// Nothing was dropped of a table whose buckets don't begin and end with its days. So a late reading makes a bucket
+    /// new.
+    #[tokio::test]
+    async fn buckets_that_end_inside_a_day_have_all_their_readings() {
+        for (width, hours) in [("36 hours", 36), ("16 hours", 16), ("5 hours", 5)] {
+            let first = begins_a_bucket(hours);
+            for oldest in [first, first + 1] {
+                let ages: Vec<_> = (oldest - 4..=oldest).chain([0]).collect();
+                let rows = [0, 7, 13, 22].map(|hour| days(&ages, hour * 60, &[1, 2]));
+                let store = refreshed_rollups(&[("r_wide", width)], &rows).await;
+                without_record(&store).await;
+                append(&store, days(&[oldest], 1, &[3])).await;
+                assert!(!is_taken(&store, &["r_wide"]).await, "{width}, {oldest} days ago");
+            }
+        }
+    }
+
+    /// The same if the drop's snapshot has expired, and another program deleted readings of the next day later: also
+    /// what the table had before that counts only if it is in the bucket.
+    #[tokio::test]
+    async fn only_deleted_readings_inside_a_bucket_explain_what_it_lacks() {
+        let day = begins_a_bucket(36);
+        let rows =
+            [days(&[day], 0, &[1, 2, 3]), days(&[day - 1], AFTERNOON, &[1, 2, 3, 4, 5, 6, 7, 8]), days(&[0], 0, &[1])];
+        let store = refreshed_rollups(&[("r_wide", "36 hours")], &rows).await;
+        replace_as(&store, &[day], ("delete", true), |_| true, &[]).await;
+        expire_to(&store, 1).await;
+        let rest = days(&[day - 1], AFTERNOON, &[1]);
+        replace_as(&store, &[day - 1], ("overwrite", false), |_| true, &[rest]).await;
+        refresh(&store).await;
+        without_record(&store).await;
+        append(&store, days(&[day], 1, &[1])).await;
+        assert!(is_taken(&store, &["r_wide"]).await);
+    }
+
+    /// Table `iot.r`, whose oldest three days 0.7.0 dropped, and a late reading for the first of them.
+    async fn refilled() -> Arc<FaultyStore> {
+        let ages = [OLD, OLD - 1, OLD - 2];
+        let store = refreshed_rollups(&[("r_wide", "1 day")], &[days(&ages, 0, &[1, 2, 3]), days(&[0], 0, &[1])]).await;
+        replace_as(&store, &ages, ("delete", true), |_| true, &[]).await;
+        without_record(&store).await;
+        append(&store, days(&[OLD], 1, &[1])).await;
+        store
+    }
+
+    fn label(age: i64) -> String {
+        Chunk::Day.label(day_number(age))
+    }
+
+    /// Two runs look at once, and both see the same. The report of the one whose record it is names the partitions, and
+    /// the other's doesn't.
+    #[tokio::test]
+    async fn the_run_that_writes_the_record_names_the_partitions() {
+        let store = refilled().await;
+        let raw = reopen(&store).table("iot.r").await.unwrap();
+        let mut gate = store.hold(Op::Put, "iot/r/metadata/v");
+        let late = raw.clone();
+        let late = tokio::spawn(async move { begin_record(&late).await });
+        gate.arrived().await;
+        let first = begin_record(&raw).await.unwrap().unwrap();
+        gate.release();
+        let late = late.await.unwrap().unwrap().unwrap();
+        assert_eq!((first.refilled, late.refilled), (vec![label(OLD)], vec![]));
+        assert_eq!((late.table.version(), first.table.version()), (raw.version() + 1, raw.version() + 1));
+    }
+
+    /// Readings can arrive for another dropped partition while the record is written. It counts as dropped, too.
+    #[tokio::test]
+    async fn partitions_that_begin_again_while_the_record_is_written_are_named() {
+        let store = refilled().await;
+        let raw = reopen(&store).table("iot.r").await.unwrap();
+        let mut gate = store.hold(Op::Put, "iot/r/metadata/v");
+        let first = tokio::spawn(async move { begin_record(&raw).await });
+        gate.arrived().await;
+        append(&store, days(&[OLD - 1], 1, &[1])).await;
+        gate.release();
+        let first = first.await.unwrap().unwrap().unwrap();
+        assert_eq!(first.refilled, [label(OLD), label(OLD - 1)]);
+    }
+
+    /// The report of an upgrade says what the record holds, not what the plan said: readings can arrive for another
+    /// dropped partition in between, or another run can write the record first.
+    #[tokio::test]
+    async fn an_upgrade_reports_the_record_that_it_wrote() {
+        for recorded in [false, true] {
+            let store = refilled().await;
+            let t = reopen(&store).table("iot.r").await.unwrap();
+            let options = UpgradeOptions { dry_run: true, ..UpgradeOptions::default() };
+            let step = |refilled| UpgradeStep::RecordDropped { before: Some(days_ago(OLD - 3)), refilled };
+            let has = |report: &UpgradeReport, refilled| report.steps.contains(&step(refilled));
+            let (_, plan) = t.upgrade(&options).await.unwrap();
+            assert!(has(&plan, vec![label(OLD)]), "{:?}", plan.steps);
+
+            let mut gate = store.hold(Op::Put, "iot/r/metadata/v");
+            let upgraded = tokio::spawn(async move { t.upgrade(&UpgradeOptions::default()).await });
+            gate.arrived().await;
+            append(&store, days(&[OLD - 1], 1, &[1])).await;
+            let mut want = vec![label(OLD), label(OLD - 1)];
+            if recorded {
+                let raw = reopen(&store).table("iot.r").await.unwrap();
+                assert_eq!(begin_record(&raw).await.unwrap().unwrap().refilled, std::mem::take(&mut want));
+            }
+            gate.release();
+            let (_, report) = upgraded.await.unwrap().unwrap();
+            assert!(has(&report, want), "{:?}", report.steps);
+        }
+    }
 }
