@@ -203,7 +203,9 @@ async fn optional_fields_are_served_or_left_out() {
     for field in ["refs", "statistics", "partition-statistics", "metadata-log", "snapshot-log", "properties"] {
         assert!(!full["metadata"][field].is_null(), "{field}: {full}");
     }
-    assert_eq!(full["metadata"]["schemas"][1]["fields"][3]["doc"], "what was seen");
+    let mut schemas = full["metadata"]["schemas"].as_array().unwrap().iter();
+    let schema = schemas.find(|schema| schema["schema-id"] == full["metadata"]["current-schema-id"]).unwrap();
+    assert_eq!(schema["fields"][3]["doc"], "what was seen");
 
     // As another program can leave a table of format version 1 that never had rows: with what the version requires.
     let first = json!({
