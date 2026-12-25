@@ -1,8 +1,9 @@
 //! The JSON of requests and answers, as the API describes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::http::Method;
+use iceberg::spec::{Schema, SortOrder, UnboundPartitionSpec};
 use iceberg::{TableRequirement, TableUpdate};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -11,7 +12,9 @@ use timelake::{Table, TableName};
 use timelake_format::layout::metadata_uri;
 
 use crate::commit::Commit;
+use crate::create::NewTable;
 use crate::error::{Error, Result};
+use crate::namespace::{Properties, can_have_tables};
 
 /// Separates the levels of a namespace in a path.
 const LEVELS: char = '\u{1f}';
@@ -90,18 +93,24 @@ impl Namespace {
     pub(super) fn of(name: impl Into<String>) -> Self {
         Self(vec![name.into()])
     }
+
+    /// Its levels as a path has them. With more than one it is no namespace here.
+    pub(super) fn path(&self) -> String {
+        self.0.join(&LEVELS.to_string())
+    }
 }
 
 #[derive(Debug, Serialize)]
 pub(super) struct NamespaceProperties {
-    namespace: Namespace,
-    properties: BTreeMap<String, String>,
+    pub(super) namespace: Namespace,
+    pub(super) properties: Properties,
 }
 
-impl NamespaceProperties {
-    pub(super) fn of(namespace: Namespace) -> Self {
-        Self { namespace, properties: BTreeMap::new() }
-    }
+#[derive(Debug, Deserialize)]
+pub(super) struct CreateNamespace {
+    pub(super) namespace: Namespace,
+    #[serde(default)]
+    pub(super) properties: Properties,
 }
 
 /// The table `table` in `namespace`, both from a path. A name that no table here can have is one that
@@ -171,6 +180,47 @@ impl LoadTable {
     }
 }
 
+/// A table to create, in the namespace of the path.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) struct CreateTable {
+    name: String,
+    location: Option<String>,
+    schema: Schema,
+    partition_spec: Option<UnboundPartitionSpec>,
+    write_order: Option<SortOrder>,
+    /// Whether the client creates it with its first commit, and only wants to know what it will be.
+    #[serde(default)]
+    stage_create: bool,
+    #[serde(default)]
+    properties: HashMap<String, String>,
+}
+
+impl CreateTable {
+    pub(super) fn in_namespace(self, namespace: &str) -> Result<(TableName, NewTable)> {
+        if self.stage_create {
+            let why = "a table can't be created with its first commit here (stage-create). Create it, then write to it";
+            return Err(Error::Unsupported(why.into()));
+        }
+        let name = TableName::new(namespace, &self.name).map_err(|e| {
+            // Its namespace isn't there, whatever the table's name is.
+            if can_have_tables(namespace) {
+                Error::BadRequest(e.to_string())
+            } else {
+                Error::NoSuchNamespace(namespace.replace(LEVELS, "."))
+            }
+        })?;
+        let new = NewTable {
+            schema: self.schema,
+            partition_spec: self.partition_spec,
+            sort_order: self.write_order,
+            location: self.location,
+            properties: self.properties,
+        };
+        Ok((name, new))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct DropQuery {
     /// Whether the table's files are to be deleted. The specification has no default: `false`, as they can't be brought
@@ -202,7 +252,7 @@ impl CommitTable {
         let Some(Identifier { namespace, name }) = &self.identifier else {
             return Err(Error::BadRequest("a table change in a transaction needs the table's identifier".into()));
         };
-        table_name(&namespace.0.join(&LEVELS.to_string()), name)
+        table_name(&namespace.path(), name)
     }
 
     pub(super) fn commit(self) -> Commit {
