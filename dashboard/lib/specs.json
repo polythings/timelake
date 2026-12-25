@@ -330,7 +330,7 @@
     "title": "Scans in series order",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-10-19",
+    "updated": "2026-12-25",
     "versions": ["0.7.0", "unreleased"],
     "summary": "Queries that work through each series in time order (signal aggregates, and windows partitioned by the series key and ordered by time) read files so that each series arrives whole and in order: files in time order, each scan partition a contiguous stretch of time, and only the files that overlap merged in series order. No repartitioning or sorting.",
     "related": [12, 21, 30],
