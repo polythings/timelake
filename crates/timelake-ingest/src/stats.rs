@@ -49,7 +49,8 @@ pub struct Stats {
     /// The rules that nothing is compared with now, each with the reason: the table has lost a column that the rule
     /// reads, or that column has a type now that the rule can't use.
     pub failing_rules: BTreeMap<String, String>,
-    /// The failure being retried now, or what stopped the pipeline, if there is one.
+    /// The failure being retried now, or what stopped the pipeline, if there is one. A call to a stream counts once it has
+    /// failed for a minute.
     pub failing: Option<String>,
     /// Batches accepted and not committed yet.
     pub held_batches: usize,
@@ -85,8 +86,10 @@ pub(crate) struct StreamStatus(Mutex<StreamNow>);
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StreamNow {
     pub reads: bool,
-    /// The last call to the stream had an answer.
+    /// The last call of each kind to the stream, and to each of its shards, had an answer.
     pub connected: bool,
+    /// What doesn't work, if that has lasted.
+    pub failing: Option<String>,
     /// For each shard, until when (ms) the table has what arrived.
     pub complete_until: BTreeMap<String, i64>,
     pub gaps: u64,
@@ -192,7 +195,12 @@ impl Counters {
             rule_unknown_times: get(&self.rule_unknown_times),
             rule_errors: get(&self.rule_errors),
             failing_rules: self.failing_rules.lock().unwrap_or_else(PoisonError::into_inner).clone(),
-            failing: self.stopped.get().cloned().or_else(|| self.failing().values().next().cloned()),
+            failing: self
+                .stopped
+                .get()
+                .cloned()
+                .or_else(|| self.failing().values().next().cloned())
+                .or_else(|| self.failing_stream()),
             connected: self.connected(),
             streams: self.streams(),
             ..Stats::default()
@@ -215,6 +223,19 @@ impl Counters {
     #[expect(clippy::unused_self, reason = "as with an input that reads a stream")]
     fn connected(&self) -> BTreeMap<String, bool> {
         BTreeMap::new()
+    }
+
+    /// What doesn't work with the stream of an input.
+    #[cfg(feature = "kinesis")]
+    fn failing_stream(&self) -> Option<String> {
+        let streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        streams.iter().find_map(|(name, status)| Some(format!("input {name:?}: {}", status.lock().failing.as_ref()?)))
+    }
+
+    #[cfg(not(feature = "kinesis"))]
+    #[expect(clippy::unused_self, reason = "as with an input that reads a stream")]
+    fn failing_stream(&self) -> Option<String> {
+        None
     }
 
     #[cfg(feature = "kinesis")]

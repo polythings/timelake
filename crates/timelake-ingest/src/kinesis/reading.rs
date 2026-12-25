@@ -266,8 +266,6 @@ pub(super) struct Reading<S> {
     taken: Taken,
     /// The shards with something in `taken`.
     touched: BTreeSet<String>,
-    /// Whether the last call had an answer.
-    pub connected: bool,
 }
 
 /// Whether sequence number `a` is after `b`: both are whole numbers without leading zeros.
@@ -310,7 +308,6 @@ impl<S: Stream> Reading<S> {
             found: Shards::new(),
             taken: Taken::default(),
             touched: BTreeSet::new(),
-            connected: true,
         }
     }
 
@@ -384,12 +381,20 @@ impl<S: Stream> Reading<S> {
         std::mem::take(&mut self.taken)
     }
 
-    /// The call that has failed for the longest time, each time that it was made: of what, why, and for how long.
+    /// The call that has failed for the longest time, each time that it was made: of what, why, and for how long. That others
+    /// read a shard as well is no failure.
     pub(super) fn failing(&self) -> Option<(&str, &Problem, Duration)> {
         let shards = self.shards.iter().filter_map(|(id, open)| Some((&**id, open.failing.as_ref()?)));
+        let shards = shards.filter(|(_, failing)| failing.problem != Problem::Busy);
         let list = self.list_failing.as_ref().map(|failing| ("the list of shards", failing));
         let longest = shards.chain(list).min_by_key(|(_, failing)| failing.since);
         longest.map(|(what, failing)| (what, &failing.problem, failing.since.elapsed()))
+    }
+
+    /// Whether the stream answered when it was asked last, for the list and for each shard.
+    pub(super) fn is_connected(&self) -> bool {
+        let fails = |open: &Open| matches!(&open.failing, Some(Failing { problem: Problem::Other(_), .. }));
+        self.list_failing.is_none() && !self.shards.values().any(fails)
     }
 
     /// Why nothing more comes of a shard that isn't at its end.
@@ -427,7 +432,6 @@ impl<S: Stream> Reading<S> {
         match answer {
             Answer::Shards(listed) => {
                 self.listing = false;
-                self.connected = listed.is_ok();
                 match listed {
                     Ok(listed) => {
                         (self.relist, self.list_failing) = (Backoff::default(), None);
@@ -457,7 +461,6 @@ impl<S: Stream> Reading<S> {
                 open.due = now + if none { EMPTY.min(self.pace.every) } else { self.pace.every.max(refuses) };
                 open.empty_at = read.behind.is_zero().then_some(now);
                 (open.backoff, open.failing) = (Backoff::default(), None);
-                self.connected = true;
                 self.take_in(id, got);
             }
             Err(problem) => {
@@ -469,11 +472,7 @@ impl<S: Stream> Reading<S> {
                         open.pointer = pointer;
                         open.due = now + self.pace.every.max(wait.min(LONGEST_BUSY));
                     }
-                    Problem::PointerExpired => open.due = now + wait,
-                    Problem::NoShard | Problem::Other(_) => {
-                        open.due = now + wait;
-                        self.connected = false;
-                    }
+                    Problem::PointerExpired | Problem::NoShard | Problem::Other(_) => open.due = now + wait,
                 }
                 if problem == Problem::NoShard {
                     self.next_list = now;

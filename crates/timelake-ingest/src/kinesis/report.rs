@@ -90,8 +90,8 @@ impl Reporter {
         let complete_until: BTreeMap<_, _> = positions.iter().filter_map(until).collect();
 
         self.warn_if_late(&complete_until, reading.known().kept.retention);
-        if let Some((what, problem, time)) = reading.failing()
-            && time >= SAY_FIRST
+        let failing = reading.failing().filter(|(.., time)| *time >= SAY_FIRST);
+        if let Some((what, problem, time)) = failing
             && self.failing.now()
         {
             let time = Duration::from_secs(time.as_secs());
@@ -111,7 +111,8 @@ impl Reporter {
         }
         let stalled = stalled.len();
         let mut now = self.status.lock();
-        (now.connected, now.stalled, now.complete_until) = (reading.connected, stalled, complete_until);
+        (now.connected, now.stalled, now.complete_until) = (reading.is_connected(), stalled, complete_until);
+        now.failing = failing.map(|(what, problem, _)| format!("can't read {what}: {problem}"));
     }
 
     /// Says so when the table is so far behind that records may be lost soon.

@@ -437,6 +437,20 @@ async fn records_of_a_stream_that_was_replaced_are_stored() {
     assert_eq!(rows(&dir, "SELECT CAST(value AS INT) FROM iot.r ORDER BY 1").await, ["1", "2"]);
 }
 
+/// A process that can't reach the stream isn't ready, and the reason is in the statistics.
+#[tokio::test]
+async fn a_stream_that_can_not_be_reached_is_a_failure() {
+    let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
+    served.stream.set(10, super::fake::Faults { other: 1.0, ..Default::default() });
+    let process = Process::start(&served, config(&dir, "", ""), None).await;
+    process.until("the failure", |stats| stats.failing.is_some()).await;
+    let why = process.pipeline.stats().failing.unwrap();
+    assert!(why.starts_with("input \"plant\": can't reach the stream: ") && why.contains("InternalFailure"), "{why}");
+    served.stream.set(10, super::fake::Faults::default());
+    process.until("the stream", |stats| stats.failing.is_none() && stats.streams["plant"].reads).await;
+    process.stop().await;
+}
+
 /// Refused calls, answers without records, and pointers that expire only cost time.
 #[tokio::test]
 async fn refused_calls_are_repeated() {

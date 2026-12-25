@@ -1006,6 +1006,32 @@ async fn records_that_are_deleted_since_the_retention_was_lowered_are_reported()
     world.stop(vec![process]).await;
 }
 
+/// Of a shard that can't be read, the metrics say so, also while the others can be. It doesn't count as failing before it
+/// has lasted, since a call can fail now and then.
+#[tokio::test(start_paused = true)]
+async fn a_shard_that_can_not_be_read_is_named() {
+    let world = World::new(2, Duration::from_hours(24), 1);
+    let [shard, _] = &world.stream.open_shards()[..] else { panic!("two shards") };
+    world.stream.refuse(Some(&shard.id));
+    let process = world.process(&[], None, 0.0);
+    let status = || (process.status.lock().connected, process.status.lock().failing.clone());
+    for second in 0..120_u32 {
+        (0..10).for_each(|n| world.put(&format!("key-{n}")));
+        tokio::time::sleep(SECOND).await;
+        let (connected, failing) = status();
+        assert!(second < 5 || !connected);
+        assert!(second < 5 || failing.is_some() == (second > 60) || second.abs_diff(60) < 5, "{second}: {failing:?}");
+    }
+    let why = format!("can't read {}: GetShardIterator: AccessDeniedException not authorized (HTTP 400)", shard.id);
+    assert_eq!(status().1, Some(why));
+    assert!(!world.table.rows.lock().unwrap().is_empty());
+    world.stream.refuse(None);
+    world.settle().await;
+    tokio::time::sleep(2 * SECOND).await;
+    assert_eq!(status(), (true, None));
+    world.stop(vec![process]).await;
+}
+
 /// A reader that goes on writing its files, and gets nothing into the table, says so. Without records there is nothing to
 /// say.
 #[tokio::test(start_paused = true)]

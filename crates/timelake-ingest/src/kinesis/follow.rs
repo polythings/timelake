@@ -166,30 +166,31 @@ impl<S: Stream, O: Output> Follower<S, O> {
             *self.holding.lock() = None;
             {
                 let mut now = self.status.lock();
-                (now.reads, now.stalled, now.complete_until) = (false, 0, BTreeMap::new());
+                (now.reads, now.stalled, now.complete_until, now.failing) = (false, 0, BTreeMap::new(), None);
             }
+            if began.elapsed() > LONGEST_RETRY {
+                backoff = Backoff::default();
+            }
+            let wait = backoff.next();
             match left {
                 Left::Stopped => return Ok(()),
                 Left::Gap(gap) => return Err(format!("{gap}; `on_gap: continue` goes on after it")),
-                Left::Lost => tracing::info!(input = %self.settings.name, "another process reads the stream now"),
+                Left::Lost => tracing::warn!(
+                    input = %self.settings.name,
+                    "this process reads the stream no more: another one has taken over, or its files are gone"
+                ),
                 // Whoever reads next sends the last batch again.
-                Left::Failed(why) if stop.is_terminated() => {
-                    tracing::error!(input = %self.settings.name, "{why}");
-                }
                 Left::Failed(why) => {
-                    if began.elapsed() > LONGEST_RETRY {
-                        backoff = Backoff::default();
-                    }
-                    let wait = backoff.next();
                     tracing::error!(input = %self.settings.name, "{why}; trying again in {wait:?}");
-                    tokio::select! {
-                        () = &mut stop => return Ok(()),
-                        () = tokio::time::sleep(wait) => {}
-                    }
+                    self.status.lock().failing = Some(why);
                 }
             }
             if stop.is_terminated() {
                 return Ok(());
+            }
+            tokio::select! {
+                () = &mut stop => return Ok(()),
+                () = tokio::time::sleep(wait) => {}
             }
         }
     }
@@ -203,7 +204,11 @@ impl<S: Stream, O: Output> Follower<S, O> {
             let failed = match Described::by(&*self.stream, &self.clock).await {
                 Ok(described) => {
                     self.status.lock().connected = true;
-                    match self.holding.journal.look(&described, seen).await {
+                    let look = self.holding.journal.look(&described, seen).await;
+                    if look.is_ok() {
+                        self.status.lock().failing = None;
+                    }
+                    match look {
                         Ok(Look::Mine(held)) => {
                             return (Known { stream: described.stream, kept: held.state().kept }, *held);
                         }
@@ -224,6 +229,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
             };
             let wait = backoff.next();
             tracing::error!(input = %self.settings.name, "{failed}; trying again in {wait:?}");
+            self.status.lock().failing = Some(failed);
             tokio::time::sleep(wait).await;
         }
     }

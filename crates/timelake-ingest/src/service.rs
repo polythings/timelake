@@ -159,14 +159,14 @@ async fn until(mut stopped: watch::Receiver<bool>) {
 
 type Status = State<(Pipeline, watch::Receiver<bool>)>;
 
-/// Whether the service should get requests: not while it stops, nor while writes fail.
+/// Whether the service should get requests: not while it stops, nor while a table or a stream fails.
 async fn ready(State((pipeline, stopped)): Status) -> impl IntoResponse {
     if *stopped.borrow() {
         return (StatusCode::SERVICE_UNAVAILABLE, "stopping\n");
     }
     match pipeline.stats().failing {
         // The reason is in the log: it can name addresses that callers of this needn't know.
-        Some(_) => (StatusCode::SERVICE_UNAVAILABLE, "writing to the lake fails; see the log\n"),
+        Some(_) => (StatusCode::SERVICE_UNAVAILABLE, "a table or a stream can't be read or written; see the log\n"),
         None => (StatusCode::OK, "ready\n"),
     }
 }
@@ -209,7 +209,12 @@ fn render(stats: &Stats) -> String {
         ),
         ("failures_total", "counter", "Reads and writes of tables that failed and were tried again.", stats.failures),
         ("panics_total", "counter", "Batches whose records made the pipeline panic.", stats.panics),
-        ("failing", "gauge", "1 while a table can't be read or written.", u64::from(stats.failing.is_some())),
+        (
+            "failing",
+            "gauge",
+            "1 while a table or a stream can't be read or written.",
+            u64::from(stats.failing.is_some()),
+        ),
         ("held_batches", "gauge", "Batches accepted and not committed yet.", gauge(stats.held_batches)),
         ("held_bytes", "gauge", "Bytes of the batches not committed yet.", gauge(stats.held_bytes)),
     ];

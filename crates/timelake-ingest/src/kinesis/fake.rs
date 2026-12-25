@@ -45,6 +45,8 @@ struct State {
     shortest: Duration,
     /// How old a list can be (ms).
     list_age: i64,
+    /// The shard into which nobody may get a pointer.
+    refused: Option<String>,
     shards: Vec<FakeShard>,
     sequence: u128,
     /// The most records of an answer.
@@ -93,6 +95,7 @@ impl FakeStream {
             retention,
             deleted: i64::MIN,
             shortest: retention,
+            refused: None,
             list_age: 5_000,
             shards: vec![],
             // Of different lengths, since they are numbers and no texts.
@@ -129,6 +132,11 @@ impl FakeStream {
         let mut state = self.lock();
         assert!(retention >= state.shortest);
         (state.deleted, state.retention) = (state.kept_since(now), retention);
+    }
+
+    /// Allows nobody to get a pointer into `shard`.
+    pub(super) fn refuse(&self, shard: Option<&str>) {
+        self.lock().refused = shard.map(Into::into);
     }
 
     /// Deletes the stream, and creates another one of the same name.
@@ -263,6 +271,9 @@ impl FakeStream {
         let there = state.shards.iter().any(|s| s.shard.id == shard && s.closed_at.is_none_or(|at| at >= kept_since));
         if !there {
             return Err(Problem::NoShard);
+        }
+        if state.refused.as_deref() == Some(shard) {
+            return Err(Problem::Other("GetShardIterator: AccessDeniedException not authorized (HTTP 400)".into()));
         }
         let chance = state.faults.expired;
         let made = if state.fails(chance) { now - 2 * POINTER } else { now };
