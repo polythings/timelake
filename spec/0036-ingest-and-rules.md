@@ -45,6 +45,15 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - **Decoding** is per record: the JSON reader builds typed columns itself, because arrow-json fails a whole batch for
   one bad record and stores `3.7` in an int column as 3. Values a column can't hold are rejected, whole numbers in
   floats included; only fractions are rounded, and times cut to microseconds.
+- **Records inside a message** (`nested.rs`): `decode.envelope` names the field of a JSON object that has the message,
+  as base64 or text, and compressed if need be, and `decode.records` the field with an array of records. The fields
+  around a record become defaults of its row, so they cost no more than `set` does, and the nearest one counts. A dead
+  letter is the same objects with only this record in them, and is read the same way again. Both are settings and not a
+  processor's work, since the columns that records are read as have no nested types. A format that the pipeline doesn't
+  know is stored as bytes, or decoded before it.
+- **A batch can have several messages** (`payload.rs`), each with its source and fields of its own: a broker's messages
+  are small, and each batch has a cost. They are decoded together. If that fails, the halves are tried until the
+  messages at fault are alone, since they only came at the same time.
 - **Bodies are checked before they are read.** arrow-ipc trusts the lengths a stream claims, and allocates them. So
   every length in it (metadata, body, buffers, uncompressed size) is compared with the bytes that are there and with
   the memory a batch may take, `limits.max_held_bytes`, before the reader sees the stream. Decoding counts against the
@@ -199,3 +208,4 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - 2026-12-24: the program `timelake-ingest`, with health, metrics, and a stop that commits
 - 2026-12-24: the later of two copies of a row counts, also after a join and with an insertion time that records bring
 - 2026-12-25: serving HTTP is the crate `timelake-service`, shared with the REST catalog (spec 32)
+- 2026-12-25: records in an envelope and in an array, and batches of several messages

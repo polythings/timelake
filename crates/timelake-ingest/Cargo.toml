@@ -15,7 +15,7 @@ publish = false
 [features]
 default = ["service"]
 # The HTTP input.
-http = ["dep:axum", "dep:flate2", "dep:timelake-service", "dep:zstd"]
+http = ["dep:axum", "dep:timelake-service"]
 # The binary `timelake-ingest`: a pipeline as a service. A program that has the pipeline in it can leave it out.
 service = ["http", "dep:anyhow", "dep:clap", "dep:tracing-subscriber"]
 
@@ -35,7 +35,7 @@ base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 clap = { workspace = true, optional = true }
-flate2 = { workspace = true, optional = true }
+flate2.workspace = true
 flatbuffers.workspace = true
 futures.workspace = true
 lz4_flex.workspace = true
@@ -49,7 +49,7 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }
 uuid.workspace = true
 yaml_serde.workspace = true
-zstd = { workspace = true, optional = true }
+zstd.workspace = true
 
 [dev-dependencies]
 peak_alloc.workspace = true

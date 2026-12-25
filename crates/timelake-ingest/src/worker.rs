@@ -26,8 +26,8 @@ use crate::prepare::{Accepted, Steps};
 const DECODING: usize = 4;
 
 #[derive(Debug)]
-pub(crate) enum Message {
-    Batch(Accepted),
+pub(crate) enum Command {
+    Batch(Box<Accepted>),
     /// Commit everything accepted before this, then answer.
     Flush(oneshot::Sender<()>),
 }
@@ -84,7 +84,7 @@ pub(crate) struct Worker {
     pub max_batches: usize,
     pub steps: Arc<Steps>,
     pub committer: Arc<Committer>,
-    pub queue: mpsc::UnboundedReceiver<Message>,
+    pub queue: mpsc::UnboundedReceiver<Command>,
     /// Told when a batch was refused because the pipeline is full.
     pub wanted: Arc<Notify>,
 }
@@ -136,12 +136,12 @@ impl Worker {
                     if let Some(step) = step { buffer.add(step) }
                 }
                 message = queue.recv(), if open && decoding.len() < DECODING => match message {
-                    Some(Message::Batch(batch)) => {
+                    Some(Command::Batch(batch)) => {
                         let (arrived, preparer) = (batch.arrived, steps.current());
-                        let ready = on_blocking_thread(async move { preparer.prepare(batch).await });
+                        let ready = on_blocking_thread(async move { preparer.prepare(*batch).await });
                         decoding.push_back(async move { Some(Step::Batch(ready.await?.into(), arrived)) }.boxed());
                     }
-                    Some(Message::Flush(done)) => {
+                    Some(Command::Flush(done)) => {
                         decoding.push_back(std::future::ready(Some(Step::Flush(done))).boxed());
                     }
                     None => open = false,

@@ -15,16 +15,16 @@ use rand::seq::IndexedRandom;
 use rand::{RngExt, SeedableRng};
 use tempfile::TempDir;
 use timelake::arrow::array::{
-    ArrayRef, DictionaryArray, Float64Array, Int8Array, ListArray, RecordBatch, StringArray, StructArray,
+    ArrayRef, AsArray, DictionaryArray, Float64Array, Int8Array, ListArray, RecordBatch, StringArray, StructArray,
     TimestampMicrosecondArray,
 };
 use timelake::arrow::compute::cast;
 use timelake::arrow::datatypes::{DataType, Int64Type};
 use timelake::arrow::ipc::CompressionType;
 use timelake::arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
-use timelake::{Lake, TableOptions};
+use timelake::{Lake, Session, TableOptions};
 use timelake_ingest::config::EpochUnit;
-use timelake_ingest::{Config, Payload, Pipeline};
+use timelake_ingest::{Batch, Committed, Config, Message, Payload, Pipeline};
 
 /// Counts this process's memory, so this file has one test.
 #[global_allocator]
@@ -188,6 +188,61 @@ fn bombs() -> Vec<Payload> {
     ]
 }
 
+/// The most memory (bytes) that `messages` take, sent as one batch: until they are read, and until they are
+/// committed.
+async fn memory_for(pipeline: &Pipeline, messages: &[&str]) -> (usize, usize, Committed) {
+    let batch: Batch = messages.iter().map(|text| Message::new(Payload::Json((*text).to_owned().into()))).collect();
+    let before = MEMORY.current_usage();
+    MEMORY.reset_peak_usage();
+    let receipt = pipeline.push(batch).unwrap();
+    // A batch that is ready takes another amount of memory than its messages.
+    let sent = pipeline.stats().held_bytes;
+    while pipeline.stats().held_bytes == sent {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let read = MEMORY.peak_usage() - before;
+    MEMORY.reset_peak_usage();
+    pipeline.flush().await.unwrap();
+    let done = receipt.committed_within(Duration::from_secs(60)).await.unwrap();
+    (read, MEMORY.peak_usage() - before, done)
+}
+
+/// A message of 1.4 MB has a text of 100 kB beside 100,000 readings, and would make rows of 10 GB. Reading
+/// it ends at the limit. It is a dead letter as it was sent, and the message that came with it is stored.
+async fn one_text_for_many_readings(lake: &Lake, warehouse: &str) {
+    // Commits nothing by itself, so that reading and writing are measured one after the other.
+    let yaml = format!(
+        "name: nested\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}\n\
+         inputs: [{{name: push, type: push, decode: {{records: readings}}}}]\nbuffer: {{max_age: 1h, max_bytes: {HELD}}}\n\
+         limits: {{max_held_bytes: {HELD}}}"
+    );
+    let pipeline = Pipeline::open(Config::from_yaml(&yaml).unwrap()).await.unwrap();
+    let message = |readings: usize, end: &str| {
+        let readings = vec![r#"{"value": 1}"#; readings].join(",");
+        let device = "x".repeat(100_000);
+        format!(r#"{{"time": "2026-01-01T00:00:00Z", "device": "{device}", "readings": [{readings}{end}"#)
+    };
+    // As large, but it can't be read at all.
+    let (_, broken, done) = memory_for(&pipeline, &[&message(100_000, "")]).await;
+    assert_eq!((done.rows, done.rejected), (0, 1), "{:?}", done.rejections);
+    let (large, small) = (message(100_000, "]}"), message(3, "]}"));
+    let (read, written, done) = memory_for(&pipeline, &[&large, &small]).await;
+    assert_eq!((done.rows, done.rejected), (3, 1), "{:?}", done.rejections);
+    let rejection = &done.rejections[0];
+    assert!(rejection.message == 0 && rejection.reason.contains("limits.max_held_bytes"), "{rejection:?}");
+    // Rows that grow are copied to a place of twice the size, so for a moment they take three times as much.
+    assert!(read < 4 * HELD, "{} KiB", read / 1024);
+    // What a dead letter takes until it is in a Parquet file has nothing to do with the rows it would make.
+    assert!(written < broken + HELD, "{} KiB, and {} KiB for a broken one", written / 1024, broken / 1024);
+    pipeline.close(Duration::from_secs(60)).await.unwrap();
+
+    let sql = "SELECT payload FROM iot.r_dead_letter WHERE pipeline = 'nested' AND reason LIKE '%max_held_bytes%'";
+    let letters = Session::new(lake.clone()).sql(sql).await.unwrap().collect().await.unwrap();
+    let letters: Vec<_> = letters.iter().flat_map(|rows| cast(rows.column(0), &DataType::Utf8)).collect();
+    let letters: Vec<_> = letters.iter().flat_map(|payload| payload.as_string::<i32>().iter().flatten()).collect();
+    assert!(letters == [large], "{} dead letters", letters.len());
+}
+
 #[tokio::test]
 async fn garbage_is_answered_within_the_memory_limit() {
     let dir = TempDir::new().unwrap();
@@ -255,4 +310,5 @@ async fn garbage_is_answered_within_the_memory_limit() {
     // Several batches are decoded at the same time, each into rows of its own, and a commit has
     // copies of what it writes.
     assert!(most < 100 * MIB, "{} MiB", most / MIB);
+    one_text_for_many_readings(&lake, &warehouse).await;
 }

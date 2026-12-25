@@ -16,6 +16,8 @@ const LONGEST_RETRY: Duration = Duration::from_secs(30);
 pub struct Stats {
     /// Batches accepted.
     pub batches: u64,
+    /// The messages in them.
+    pub messages: u64,
     /// Batches refused because the pipeline was full.
     pub refused: u64,
     /// Rows written to the output table.
@@ -46,6 +48,7 @@ pub(crate) struct Counters {
     /// The pipeline's name, for its logs.
     pub pipeline: String,
     pub batches: AtomicU64,
+    pub messages: AtomicU64,
     pub refused: AtomicU64,
     pub rows: AtomicU64,
     pub rejected: AtomicU64,
@@ -91,6 +94,7 @@ impl Counters {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
         Stats {
             batches: get(&self.batches),
+            messages: get(&self.messages),
             refused: get(&self.refused),
             rows: get(&self.rows),
             rejected: get(&self.rejected),

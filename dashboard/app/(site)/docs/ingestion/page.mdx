@@ -54,7 +54,9 @@ println!("{} rows, {} rejected", done.rows, done.rejected);
 pipeline.close(Duration::from_secs(30)).await?;
 ```
 
-A payload is `Payload::Json` (one object, or an array of them), `Payload::Ndjson` (one object per line), `Payload::LineProtocol` ([InfluxDB’s](#influxdb-line-protocol)), `Payload::ArrowIpc` (an Arrow IPC stream), or `Payload::Arrow` (record batches).
+A payload is `Payload::Json` (one object, or an array of them), `Payload::Ndjson` (one object per line), `Payload::LineProtocol` ([InfluxDB’s](#influxdb-line-protocol)), `Payload::ArrowIpc` (an Arrow IPC stream), `Payload::Arrow` (record batches), or `Payload::Raw` ([a message as it is](#other-formats)).
+
+A batch can have several messages, so that small ones share the cost of a batch: `Batch::from_iter` takes them. `Message::with_source` says where a message is from, for the [dead-letter table](#dead-letters), and `Message::with_field` gives all its records a field, unless they bring it.
 
 `push` doesn’t wait. `push_when_ready` on an input waits while the pipeline is full, for sources that can be read more slowly. `flush` commits what was accepted so far without waiting for the buffer. `stats` returns counts, and as `failing` the failure being retried or the reason the pipeline stopped.
 
@@ -296,7 +298,7 @@ With `when_replaced: continue` under `outputs.table`, the pipeline goes on when 
 
 **The process needs more memory than `max_held_bytes`**, which covers what waits for a commit, but not sorting and encoding the rows, or the compaction that runs after some commits. In a test on macOS with the defaults, over HTTP and with more requests than the pipeline could take, the highest peak was 1.4 GiB, so plan 2 GiB for a pipeline. With `max_held_bytes: 128MiB` the highest was 1.0 GiB, and as many rows were accepted. A higher limit lets more senders wait, and doesn’t make commits faster. [More numbers](https://github.com/polythings/timelake/issues/270#issuecomment-8043548235).
 
-Rows can take far more memory than the text they came from: `{}` is a row of nulls. A batch that takes more than `max_held_bytes` (or 1 GiB) once it is read is rejected as a whole, as one dead letter. Rejected records count too, with their reason and their text. Values from `set` count in each row. Arrow batches that you `push` count with all the memory that they keep; if you push a few rows of a large batch, the pipeline copies them.
+Rows can take far more memory than the text they came from: `{}` is a row of nulls, and [100,000 readings in one message](#records-inside-a-message) each get the fields around them. The pipeline counts while it reads, and stops at `max_held_bytes` (or 1 GiB) for one batch. A message that takes more is one dead letter, stored as it was sent. If a batch has several messages, those that still fit are stored, and each of the others is a dead letter. Rejected records count too, with their reason and their text. Values from `set` and the fields [around a record](#records-inside-a-message) count in each row. A compressed message in an [envelope](#records-inside-a-message) is rejected if it is over the same limit once it is decompressed. Arrow batches that you `push` count with all the memory that they keep; if you push a few rows of a large batch, the pipeline copies them.
 
 The pipeline can hold more than `max_held_bytes` for a while, because up to four batches are read at the same time, and because what a [processor](#processors) makes of a batch is counted only once it is there. The pipeline then refuses new batches until it is below the limit again. A query that makes many rows of a record, such as one with `unnest` or a join, therefore needs memory that the limit doesn’t cover. If the number of rows comes from the record, as in `unnest(range(0, n))`, whoever sends it decides how much: check the number in a `WHERE` first.
 
@@ -314,6 +316,7 @@ By default records have the table’s columns. `decode` changes how an input rea
 | `schema` | The columns records are read as, `name:type,…`, if they aren’t the table’s: for processors that compute the table’s columns |
 | `rename` | `field: column` for fields named differently in the records |
 | `set` | `column: value` for columns a record doesn’t have |
+| `envelope`, `records` | Where the records are [inside a JSON message](#records-inside-a-message) |
 | `unknown_fields` | `reject` (default) or `ignore` fields without a column |
 | `join_lines` | `true` (default) or `false`: whether lines of [line protocol](#influxdb-line-protocol) with the same measurement, tags, and time become one row |
 | `time_unit` | `s`, `ms`, `us` or `ns`: the unit of times given as numbers. Without it they are rejected |
@@ -324,6 +327,71 @@ Two kinds of values are rounded:
 
 - **Fractions in `float` and `double` columns** become the nearest value the type has, as in any program: `0.1` isn’t exact in either. That goes for numbers in JSON and in text. An Arrow column that already has a type isn’t rounded: a `Float64` value goes into a `float` column only if it has the same value there, and `0.1` doesn’t. Whole numbers are exact or rejected, so `9007199254740993` doesn’t fit a `double`, which has only the numbers next to it. Use a `long` or a `decimal` column for those.
 - **Times** are stored in microseconds, and finer digits are cut off.
+
+### Records inside a message
+
+A service between the devices and the pipeline can wrap a message in another one. For example, the AWS IoT Core rule `SELECT encode(*, 'base64') AS payload, topic() AS topic, timestamp() AS received_at` makes this:
+
+```json
+{"payload": "eyJyZWFkaW5ncyI6IFt7InQiOiAx…", "topic": "plant/a/data", "received_at": 1767225609000}
+```
+
+And devices often send several readings at once. This could be the `payload` above:
+
+```json
+{"readings": [{"t": 1767225601000, "value": 21.5}, {"t": 1767225602000, "value": 21.6}]}
+```
+
+Two settings lead to the records, and either can be used alone:
+
+```yaml
+    decode:
+      envelope: { field: payload }
+      records: readings
+      time_unit: ms
+      schema: "topic:string, received_at:timestamptz, t:timestamptz, value:double"
+processors:
+  - sql: SELECT t AS time, split_part(topic, '/', 2) AS device, value FROM batch
+```
+
+- **`envelope.field`** has the message, which has to be JSON: one object, or an array of them. The text in it is `base64` unless `encoding: text` says that it is the message itself. `compression` is `none`, `gzip`, or `zstd`. A field with an object or an array in it is taken as it is.
+- **`records`** names the field with the array. Each of its elements is a record. A message without that field is one record, and one with an empty array or `null` there has none.
+
+Every record also has the fields around it, here `topic` and `received_at`. If a name is there more than once, the one nearest to the record counts, also if it is null: first the record’s own field, then one next to the array, then one of the envelope, and `set` last.
+
+A record that is rejected is rejected alone, and its dead letter has everything around it but the other records: `{"topic":"plant/a/data","received_at":1767225609000,"payload":{"readings":[{"t":"?","value":21.5}]}}`. Corrected and sent again like that, it is read the same way. If the records can’t be found, the dead letter is the message as it was sent.
+
+Both settings are for JSON. Line protocol and Arrow are read as without them.
+
+### Several shapes in one input
+
+If two producers name their fields differently, give `schema` the columns of both, and let a processor choose:
+
+```yaml
+    decode:
+      schema: "time:timestamptz, ts:timestamptz, device:string, id:string, value:double, temp_f:double"
+processors:
+  - sql: >-
+      SELECT coalesce(time, ts) AS time, coalesce(device, id) AS device,
+      coalesce(value, (temp_f - 32) / 1.8) AS value FROM batch
+```
+
+### Other formats
+
+A message in a format that the pipeline can’t read, such as a device’s own binary one, can be stored as it is, and read later. A `binary` column takes base64 text as the bytes it stands for, so without `envelope` and `records`, and with `time_unit: ms` for `received_at`, this keeps the messages of the rule above:
+
+```yaml
+outputs:
+  table:
+    name: iot.raw
+    create:
+      schema: "received_at:timestamptz, topic:string, payload:binary"
+      time_column: received_at
+```
+
+In Rust, `Payload::Raw` is a message that nobody looks at. It is one record with the field `payload`: the bytes in a `binary` column, and the text, or the number that the text is, in others.
+
+To have the values of such messages in columns, decode them before the pipeline: in a program that pushes the rows, or in a function that reads the messages and posts JSON or Arrow to an [HTTP input](#http).
 
 ## Processors
 
@@ -352,7 +420,7 @@ If a batch has two records for one reading, the later one counts after a process
 A cast that isn’t possible makes the whole query fail. What is rejected then depends on the queries:
 
 - **Only the records at fault**, if every processor makes rows of each record by itself. Such a query reads `batch` once and has only expressions, `WHERE`, `unnest`, and joins with lake tables, where an outer join keeps the rows of `batch`.
-- **The whole batch**, if a processor looks at several records together: an aggregate, a window function, `DISTINCT`, `ORDER BY`, `LIMIT`, or a query that reads `batch` twice. A total without the bad record would be wrong, and nothing in the table would say so. For the same reason a record that can’t be decoded rejects the whole batch here.
+- **The whole batch**, if a processor looks at several records together: an aggregate, a window function, `DISTINCT`, `ORDER BY`, `LIMIT`, or a query that reads `batch` twice. A total without the bad record would be wrong, and nothing in the table would say so. For the same reason a record that can’t be decoded rejects the whole batch here. If the batch has several messages, its halves are tried by themselves until the messages at fault are alone, since the others only came at the same time. An aggregate then covers such a part of the batch.
 
 The pipeline decides which it is from the query, and takes one it doesn’t recognize for the second kind. `TRY_CAST` gives a null instead of failing. To find the records at fault, the processors run again on halves of the batch, each time a part fails. If a batch has more of them than `limits.max_bad_records`, the search ends, and the parts that still fail are rejected together, as one dead letter each, whose `reason` starts with “at least one of these 12 records”. Good records can be among them. Raise the limit to find more bad records; a batch full of them then holds up the batches after it for longer. Arrow rows that don’t fit are searched for in the same way.
 
@@ -366,16 +434,17 @@ Rejected records go to `<table>_dead_letter`, or to `outputs.dead_letter.table`.
 |---|---|
 | `received_at` | When the batch arrived |
 | `pipeline`, `input`, `batch_id` | Where it came from |
-| `record` | The record’s position in the batch, from 0 (its line, for newline-delimited JSON). Null if the row stands for a whole batch |
-| `records` | How many records the row stands for: more than one for a whole batch, for an Arrow record batch with a column the table doesn’t have, or for records that weren’t told apart |
+| `source` | What `Message::with_source` said about its message |
+| `record` | The record’s position in its message, from 0 (its line, for newline-delimited JSON). With `envelope` or `records` the records of all lines are counted. Null if the row stands for a whole message |
+| `records` | How many records the row stands for: more than one for a whole message, for an Arrow record batch with a column the table doesn’t have, or for records that weren’t told apart |
 | `reason` | What is wrong with it, cut to 500 characters |
-| `payload`, `encoding` | The record as the client sent it, whichever step it failed at, with a line for each if there are several. `encoding` is `text`, or `base64` if it isn’t UTF-8 |
+| `payload`, `encoding` | The record as the client sent it, whichever step it failed at, with [what was around it](#records-inside-a-message), and with a line for each if there are several. `encoding` is `text`, or `base64` if it isn’t UTF-8 |
 
 Arrow rows have no text of their own, so theirs is made: JSON lines, or an Arrow IPC stream if JSON has no form for one of their types. The JSON has the values but not the types they were sent with: a timestamp is text there, and a decimal is a number like any other. If a client sent record batches with different columns, there is one stream after the other, since a stream has one schema.
 
 If a whole batch is rejected, `payload` is all of it as it arrived, an Arrow IPC stream included, and `reason` names the first problem. A batch is also rejected as a whole if reading it makes the program panic. That is a bug to report; `stats().panics` counts it, and the pipeline goes on.
 
-A table that exists already is used if it has these columns, `batch_id` and `record` may be null, and `dedup` is off. It can have a time column, such as `received_at`, to be split by day. The pipeline doesn’t open with another one: with `dedup` on, the table would keep one of the records that are rejected together.
+A table that exists already is used if it has these columns, `batch_id`, `source`, and `record` may be null, and `dedup` is off. It can have a time column, such as `received_at`, to be split by day. The pipeline doesn’t open with another one: with `dedup` on, the table would keep one of the records that are rejected together.
 
 The acknowledgement has the first 20 reasons too.
 
