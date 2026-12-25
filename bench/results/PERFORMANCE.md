@@ -743,7 +743,7 @@ hourly Parquet files and imported with `timelake import --no-maintain` (one file
 Measured on the benchmark instance (c8gd.2xlarge, us-east-2) on the S3 tables of the weekly run of 2026-10-16, with
 `timebench run … --reuse --checkpoints maintained --runs 3 --concurrency 1,4,16` and `TIMEBENCH_TIMELAKE_OPTIONS`
 setting the cache; one run per setting, commit `7e38163` (branch `block-cache`). Geometric means over the queries,
-requests over all queries:
+requests over all queries (runs in [`experiments/2026-10-17`](experiments/2026-10-17/README.md)):
 
 | TSBS IoT, S3 | Cache off | Memory (default, 1 MiB blocks) | 256 KiB blocks | Disk, second process |
 |---|---:|---:|---:|---:|
