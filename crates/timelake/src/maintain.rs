@@ -324,7 +324,7 @@ impl Attempt {
         let lost = self.report.bytes_rewritten;
         let left = opts.max_bytes.map(|max| max.saturating_sub(lost));
         let opts = MaintainOptions { max_bytes: left, ..opts.clone() };
-        self.report.files_unsorted.clear();
+        self.report.files_too_large.clear();
         let plan = compaction_plan(base, &opts, read_footers).await?;
         let files: Vec<_> = plan.groups.iter().flat_map(|(_, files)| files.clone()).collect();
         let bytes: u64 = files.iter().map(|f| f.data_file.file_size_in_bytes()).sum();
@@ -372,7 +372,7 @@ async fn merge_groups(
                 continue;
             }
         };
-        report.files_unsorted.extend(rewritten.files_unsorted);
+        report.files_too_large.extend(rewritten.files_too_large);
         report.more_to_compact |= rewritten.more_to_compact;
         for Merged { inputs, files: new, rows_in, rows_out } in rewritten.merged {
             let files = &files[inputs];
@@ -496,8 +496,8 @@ async fn rewrite_partition<'a>(
             PieceStep::Done => break,
         }
     }
-    let files_unsorted = pieces.too_large().iter().map(|&i| path(&files[i])).collect();
-    Ok(Rewrite::Done(Rewritten { merged, files_unsorted, more_to_compact: pieces.more_to_compact() }))
+    let files_too_large = pieces.too_large().iter().map(|&i| path(&files[i])).collect();
+    Ok(Rewrite::Done(Rewritten { merged, files_too_large, more_to_compact: pieces.more_to_compact() }))
 }
 
 /// A file that is about to be merged. If its footer doesn't say that it's in the order of the columns `order`, this reads
@@ -559,7 +559,7 @@ enum Rewrite {
 struct Rewritten {
     merged: Vec<Merged>,
     /// The files that stay because sorting one of them takes too much memory.
-    files_unsorted: Vec<String>,
+    files_too_large: Vec<String>,
     /// A later run can merge the new files with each other.
     more_to_compact: bool,
 }

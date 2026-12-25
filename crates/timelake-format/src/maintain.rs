@@ -247,7 +247,7 @@ impl Attempt {
         let lost = self.report.bytes_rewritten;
         let left = opts.max_bytes.map(|max| max.saturating_sub(lost));
         let opts = MaintainOptions { max_bytes: left, ..opts.clone() };
-        self.report.files_unsorted.clear();
+        self.report.files_too_large.clear();
         let (plan, unmatched) = plan_compaction(host, base, &opts, read_footers).await?;
         (self.report.more_to_compact, self.report.files_unmatched) = (plan.more_to_compact, unmatched);
         let live = base.live_files(host).await?;
@@ -477,7 +477,7 @@ async fn rewrite<H: Host>(
             PieceStep::Done => break,
         }
     }
-    report.files_unsorted.extend(pieces.too_large().iter().map(|&i| files[i].file.path.clone()));
+    report.files_too_large.extend(pieces.too_large().iter().map(|&i| files[i].file.path.clone()));
     report.more_to_compact |= pieces.more_to_compact();
     Ok(vec![])
 }

@@ -390,7 +390,7 @@ pub static SETTINGS: &[Setting] = &[
                       whether the append touched it or not. `off` leaves it to the size tiers.",
     },
     Setting {
-        name: "compact-sort-memory",
+        name: "compact-memory",
         kind: Kind::Bytes,
         default: DefaultValue::Derived("three times target-file-size-bytes"),
         levels: &[Level::Table, Level::Call],
@@ -811,7 +811,7 @@ mod tests {
             property::EXPIRED_FILE_RETENTION,
             property::COMPACT_MIN_FILES,
             property::COMPACT_COLD_AFTER,
-            property::COMPACT_SORT_MEMORY,
+            property::COMPACT_MEMORY,
             property::INGEST_TIME_COLUMN,
             property::READ_DEDUP,
             property::READ_DEDUP_STRATEGY,

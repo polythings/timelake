@@ -42,8 +42,8 @@ class MaintainReport(TypedDict):
     ``more_to_compact`` is true if there is more to merge: a group of more files than one merge reads, or can sort, was
     merged in parts. If it's false, there is usually nothing, but another run can find something, since the sizes of the
     new files are only known after the merge. ``files_unmatched`` has the files compaction left alone because it
-    can't match their columns with the table's for certain, and ``files_unsorted`` those that take more memory to sort
-    than the setting ``compact-sort-memory`` allows. ``partitions_taken_for_dropped`` names partitions that count as
+    can't match their columns with the table's for certain, and ``files_too_large`` those that take more memory to sort
+    than the setting ``compact-memory`` allows. ``partitions_taken_for_dropped`` names partitions that count as
     dropped although they are there: Timelake 0.7.0 or older dropped them, by what the rollups count, and rows arrived
     for them later. ``rollup_rows_skipped`` counts rows that rollups will never have,
     since retention dropped them or the rest of their bucket before a refresh saw them. It goes by the files, so rows
@@ -63,7 +63,7 @@ class MaintainReport(TypedDict):
     duplicates_removed: int
     more_to_compact: bool
     files_unmatched: list[str]
-    files_unsorted: list[str]
+    files_too_large: list[str]
     partitions_dropped: int
     files_dropped: int
     partitions_taken_for_dropped: list[str]

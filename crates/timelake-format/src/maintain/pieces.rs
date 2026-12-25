@@ -7,7 +7,7 @@ use std::ops::Range;
 use super::plan::{MaintainOptions, is_small};
 use crate::Contract;
 
-/// The most memory that a merge uses for sorted rows, in target file sizes, unless `compact-sort-memory` says otherwise.
+/// The most memory that a merge uses for sorted rows, in target file sizes, unless `compact-memory` says otherwise.
 /// Sorted, a file takes up to two and a half times its size, so one of the target size fits.
 const SORT_MEMORY_TARGETS: u64 = 3;
 
@@ -15,7 +15,7 @@ impl MaintainOptions {
     /// How many bytes of sorted rows a merge may hold.
     pub fn sort_memory(&self, contract: &Contract) -> usize {
         let default = || contract.target_file_size.saturating_mul(SORT_MEMORY_TARGETS);
-        let bytes = self.sort_memory.or(contract.compact_sort_memory).unwrap_or_else(default);
+        let bytes = self.sort_memory.or(contract.compact_memory).unwrap_or_else(default);
         usize::try_from(bytes).unwrap_or(usize::MAX)
     }
 }
@@ -302,7 +302,7 @@ mod tests {
         contract.target_file_size = 100;
         let call = |sort_memory| MaintainOptions { sort_memory, ..MaintainOptions::default() };
         assert_eq!(call(None).sort_memory(&contract), 300);
-        contract.compact_sort_memory = Some(7);
+        contract.compact_memory = Some(7);
         assert_eq!((call(None).sort_memory(&contract), call(Some(0)).sort_memory(&contract)), (7, 0));
     }
 }

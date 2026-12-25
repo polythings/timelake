@@ -114,10 +114,10 @@
     "description": "How much memory a compaction may use to sort files that aren't in the order of the series key and the time, such as other engines' files. Their rows are held compressed. If a merge has more of them, it is done in parts. A file that doesn't fit on its own stays as it is, and maintenance names it. `0` leaves all such files alone. The TypeScript writer has a lower default of its own.",
     "kind": "bytes",
     "levels": ["table", "call"],
-    "name": "compact-sort-memory",
-    "property": "timelake.compact-sort-memory",
+    "name": "compact-memory",
+    "property": "timelake.compact-memory",
     "since": "0.8.0",
-    "sql": "timelake.compact_sort_memory"
+    "sql": "timelake.compact_memory"
   },
   {
     "default": {
