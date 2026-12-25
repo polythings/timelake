@@ -28,6 +28,9 @@ uv run timebench report latest
   InfluxDB 3 Core runs twice: as shipped, and with its 432-file query limit raised.
 - **Right answers:** a `reference` system keeps every row that arrived, once. Every other answer is checked against it
   (row count and column sums), and a wrong one is marked next to its time.
+- **Measured too long:** two faults of the benchmark favour Timelake: it measured the queries of all other readers too
+  long, and Timelake’s right. The results mark these times. By how much, and why:
+  [Times that were measured too long](/benchmarks/timebench#too-long).
 - **Also measured:** how fresh data is while it arrives, queries per second from 1, 4, and 16 clients at once, load
   speed, storage, and, on S3, the requests each query sends and what they cost.
 - **Storage:** the local disk, or S3 through `bench/tools/s3proxy`, which counts requests and bytes. In front of AWS it
