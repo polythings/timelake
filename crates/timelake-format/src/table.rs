@@ -59,7 +59,7 @@ pub struct TableState {
     /// Footers of data files (path → footer bytes), carried from head to head.
     pub footers: BTreeMap<String, Vec<u8>>,
     /// Files of batch ids that this writer has read.
-    pub(crate) batch_ids: IdFiles,
+    pub batch_ids: IdFiles,
     /// Whether the version was read from its metadata file or written to it, and not only read from
     /// the head.
     pub confirmed: bool,
