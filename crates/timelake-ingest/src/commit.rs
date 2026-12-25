@@ -206,6 +206,7 @@ impl Committer {
     async fn watch(&self, mut committed: Vec<InTable>) -> Result<(), String> {
         let rules = self.steps.current().rules.clone();
         if let Some(rules) = rules.filter(|_| !committed.is_empty()) {
+            // As they arrived. Until here, batches that the table had rows of are in front of those just written.
             committed.sort_by_key(|one| one.batch.origin.received_at);
             let mut parts: BTreeMap<&str, Vec<&InTable>> = BTreeMap::new();
             for one in &committed {

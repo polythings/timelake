@@ -62,9 +62,18 @@ impl Located {
     }
 }
 
-/// A name for each of `rows`. NaN and infinite numbers are strings in it. JSON has no numbers for them, so they would be
-/// missing, and the series would have the name of the one whose values are null.
+/// A name for each of `rows`. It stays the same if a column gets a wider type: a `float` has the digits of a `double`.
+///
+/// NaN and infinite numbers are strings in it. JSON has no numbers for them, so they would be missing, and the series
+/// would have the name of the one whose values are null.
 fn names(rows: &RecordBatch) -> Result<Vec<Arc<str>>, ArrowError> {
+    let wide = rows.columns().iter().map(|column| match column.data_type() {
+        DataType::Float32 => cast(column, &DataType::Float64),
+        _ => Ok(column.clone()),
+    });
+    let schema = rows.schema();
+    let columns = schema.fields().iter().map(|field| field.name()).zip(wide.collect::<Result<Vec<_>, _>>()?);
+    let rows = &RecordBatch::try_from_iter(columns)?;
     let mut names: Vec<Arc<str>> = json_lines(rows)?.lines().map(Arc::from).collect();
     let mut without_numbers: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (position, column) in rows.columns().iter().enumerate().filter(|(_, column)| column.data_type().is_floating()) {
@@ -88,7 +97,7 @@ fn names(rows: &RecordBatch) -> Result<Vec<Arc<str>>, ArrowError> {
 
 #[cfg(test)]
 mod tests {
-    use timelake::arrow::array::{Float64Array, Int64Array, StringArray};
+    use timelake::arrow::array::{Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array, StringArray};
 
     use super::*;
 
@@ -129,5 +138,22 @@ mod tests {
         let all = [r#","channel":1.5}"#, "}", r#","channel":"NaN"}"#, r#","channel":"inf"}"#, r#","channel":"-inf"}"#];
         assert_eq!(channels[..5], all);
         assert_eq!(located.names.len(), 6);
+    }
+
+    #[test]
+    fn a_wider_type_leaves_a_series_its_name() {
+        let narrow: [ArrayRef; 3] = [
+            Arc::new(Float32Array::from(vec![Some(0.1), None, Some(f32::NAN)])),
+            Arc::new(Int32Array::from(vec![7; 3])),
+            Arc::new(Decimal128Array::from(vec![15; 3]).with_precision_and_scale(4, 1).unwrap()),
+        ];
+        let wide = [DataType::Float64, DataType::Int64, DataType::Decimal128(20, 1)];
+        let wide = narrow.iter().zip(wide).map(|(column, wide)| cast(column, &wide).unwrap());
+        let [narrow, wide] = [narrow.to_vec(), wide.collect()].map(|columns| {
+            let columns: Vec<ArrayRef> = columns;
+            names(&RecordBatch::try_from_iter(["a", "b", "c"].into_iter().zip(columns)).unwrap()).unwrap()
+        });
+        assert_eq!(narrow, wide);
+        assert_eq!(narrow.iter().collect::<std::collections::BTreeSet<_>>().len(), 3);
     }
 }

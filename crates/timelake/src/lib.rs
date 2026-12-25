@@ -50,6 +50,7 @@ mod table;
 mod testing;
 mod upgrade;
 mod warehouse;
+mod widen;
 mod write;
 
 pub use append::{AppendOptions, AppendResult};
@@ -73,5 +74,7 @@ pub use timelake_format::{
     IcebergType, bounds, contract, format_duration, parse_duration, property, settings, summary, text,
 };
 pub use upgrade::{DEFAULT_KEEP_SNAPSHOTS, UpgradeOptions, UpgradeReport, UpgradeStep};
+#[doc(hidden)]
+pub use widen::widens;
 pub use write::file_partition;
 pub use {arrow, datafusion};

@@ -49,6 +49,7 @@ impl DeadLetters {
                 ingest_time: Some(false),
                 ..TableOptions::default()
             },
+            follows: false,
             dedup: "it would keep one of the records rejected together",
         };
         Ok(Self { pipeline, table: SideTable::new(lake, name, needs) })

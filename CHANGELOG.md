@@ -70,6 +70,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   processes can take the rows of one source: each incident is raised once and cleared once, also if one of them ends.
 - `Table::rows_of_batch` in Rust returns the rows that the append with a batch id wrote, while the table's history has it.
   `Table::has_batch` says whether it does, which is also so when the files are gone by now.
+- `Table::earlier_schemas` in Rust returns the schemas that the table had before the one it has now.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog. It
   keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request. So
   far it serves the configuration, namespaces, tables, and commits to a table, while Timelake's own writers commit to the
@@ -270,6 +271,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   enough, unless Timelake 0.7.0 or older, or another program, wrote to the rollup or compacted the raw table in between.
   Until then, or until the rollup is created again, `REFRESH` and `maintain` fail with the column's name, and
   `timelake info` on the rollup shows the reason (#292).
+- Rollups: after another program gave a column of the raw table a wider type, such as `long` for `int`, a refresh failed
+  at the first value that only the wider type has. The rollup's column now gets the wider type, too.
 - Rollups: after another program wrote to a rollup, as Spark's `rewrite_data_files` does, a refresh could replace buckets
   of dropped partitions with ones of late readings, and rows that a rollback had taken out of the raw table stayed. The
   next refresh now computes such a rollup again, but for the buckets of dropped partitions. That needs a rollup that this
