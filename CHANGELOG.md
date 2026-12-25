@@ -66,10 +66,14 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   told to stop, it commits what it holds and answers the requests that wait for it.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog. It
   keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request. So
-  far it serves what readers ask for: the configuration, namespaces, and tables. The program listens on this machine only
-  unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where
-  other machines reach it. In the repository, not on crates.io yet
-  ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+  far it serves the configuration, namespaces, tables, and commits to a table, while Timelake's own writers commit to the
+  same bucket. A commit after which Timelake couldn't read or write the table is refused with the reason, such as one with
+  row-level deletes. The program listens on this machine only unless told otherwise, and needs a token
+  (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines reach it. In the repository, not
+  on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+- For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a table's
+  newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
+  `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and

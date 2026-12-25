@@ -410,7 +410,7 @@
     "status": "in-progress",
     "updated": "2026-12-25",
     "versions": ["unreleased"],
-    "summary": "`timelake-catalog`, an Iceberg REST catalog that is optional and can scale to zero, so Snowflake, Trino, Athena and Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans with Timelake's indexes. Built: the part of the API that readers need, as a library and a program over the object-store catalog ([spec 3](0003-object-store-catalog.md)). To come: commits, creating and dropping tables, a metadata cache, commit queueing, scan planning, and commit events.",
+    "summary": "`timelake-catalog`, an Iceberg REST catalog that is optional and can scale to zero, so Snowflake, Trino, Athena and Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans with Timelake's indexes. Built: the part of the API for reading and changing tables, as a library and a program over the object-store catalog ([spec 3](0003-object-store-catalog.md)). To come: creating and dropping tables, a metadata cache, commit queueing, scan planning, and commit events.",
     "related": [2, 3, 27, 34, 35],
     "issues": [129],
     "milestones": ["any-engine", "technical-preview"]

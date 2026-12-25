@@ -2,7 +2,8 @@
 
 An [Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/) for [Timelake](https://timelake.dev) tables, for
 engines that find tables through a catalog and not by a path. It is optional: Timelake reads and writes the same tables
-without it, at the same time. So far it answers what a reader asks: the configuration, namespaces, and tables.
+without it, at the same time. So far it serves the configuration, namespaces, tables, and commits to a table. Creating
+and dropping tables is for Timelake itself.
 
 It keeps no state. Object storage holds everything, so any number of catalogs can serve one warehouse.
 
@@ -27,7 +28,26 @@ ATTACH '' AS lake (TYPE iceberg, ENDPOINT 'http://127.0.0.1:8181', AUTHORIZATION
 SELECT count(*) FROM lake.iot.readings;
 ```
 
-As a library:
+## Commits
+
+A commit through the catalog and one that a Timelake writer makes in the bucket create the same file, the table's next
+metadata version, and the store lets only one of them. The other client gets 409 and tries again on top, as it would
+with any catalog. If nobody can tell whether a commit went through, the answer is 500 (`CommitStateUnknownException`),
+after which clients keep their files.
+
+What Timelake couldn't read or write afterwards is refused with 400 and the reason:
+
+- row-level deletes (merge-on-read), which DuckDB writes for `DELETE` and `UPDATE`. Set
+  `write.delete.mode=copy-on-write` in engines that have a choice;
+- other partitioning, other sorting, or a changed series key or time column;
+- in a table with `dedup`, rewriting a file while others may have versions of its rows. Run `timelake maintain` first;
+- deleting rows of a table with rollups.
+
+Another engine's commit has no last-value index, so queries for the newest row of each series read the data files after
+it, until `timelake upgrade` builds an index again ([#481](https://github.com/polythings/timelake/issues/481)).
+
+## As a library
+
 
 ```rust
 use timelake::Lake;

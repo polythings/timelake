@@ -1,5 +1,6 @@
 //! Configuration, namespaces, and loading tables.
 
+use std::collections::BTreeMap;
 use std::fs;
 
 use serde_json::json;
@@ -16,7 +17,8 @@ async fn config_lists_what_the_catalog_serves() {
     for endpoint in config["endpoints"].as_array().unwrap() {
         let (method, path) = endpoint.as_str().unwrap().split_once(' ').unwrap();
         let path = path.replace("/{prefix}", "").replace("{namespace}", "iot").replace("{table}", "r");
-        let expected = if method == "HEAD" { 204 } else { 200 };
+        // A change without a body.
+        let expected = BTreeMap::from([("GET", 200), ("HEAD", 204), ("POST", 400)])[method];
         assert_eq!(client.call(method.parse().unwrap(), &path).await.0, expected, "{endpoint}");
     }
     // The warehouse is the catalog's own, by its location or the last part of it.
@@ -77,7 +79,7 @@ async fn a_table_loads_as_it_is_in_the_bucket() {
     assert!(empty["metadata"]["snapshots"].is_null(), "{empty}");
 
     // Another process appends, and the next load has it.
-    let table = append(&append(&table, &[(0, 1, 1.0)]).await, &[(1, 1, 2.0)]).await;
+    let table = append(&append(&table, &[(0, 1, 1.0)]).await.unwrap(), &[(1, 1, 2.0)]).await.unwrap();
     let (status, loaded) = client.get(TABLE).await;
     assert_eq!(status, 200);
     let location = loaded["metadata-location"].as_str().unwrap();
@@ -131,14 +133,12 @@ async fn the_rest_of_the_api_is_not_supported() {
         ("GET", &format!("{namespace}/functions")),
         ("GET", &format!("{namespace}/views")),
         ("GET", &format!("{namespace}/views/v")),
-        ("POST", table),
         ("DELETE", table),
         ("POST", &format!("{table}/plan")),
         ("POST", &format!("{table}/tasks")),
         ("GET", &format!("{table}/credentials")),
         ("POST", &format!("{table}/metrics")),
         ("POST", "/v1/tables/rename"),
-        ("POST", "/v1/transactions/commit"),
     ] {
         let (status, answer) = client.call(method.parse().unwrap(), path).await;
         assert_eq!((status, error(&answer)), (406, "UnsupportedOperationException"), "{method} {path}: {answer}");

@@ -2,7 +2,8 @@
 //! for Timelake warehouses, so that other engines find and load the tables in place (spec 32).
 //!
 //! It is stateless. The bucket holds everything: the catalog serves the layout that Timelake's tables
-//! have anyway (spec 3), next to writers that don't know about it.
+//! have anyway (spec 3), and commits with the same conditional write as Timelake's writers (spec 2), which needn't know
+//! about it.
 //!
 //! ```no_run
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
@@ -20,11 +21,14 @@
 #![warn(missing_docs)]
 
 mod catalog;
+mod commit;
 mod error;
+mod guard;
 mod rest;
 mod service;
 
 pub use catalog::Catalog;
+pub use commit::Commit;
 pub use error::{Error, Result};
 pub use rest::router;
 pub use service::{Access, Token, serve};

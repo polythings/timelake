@@ -3,11 +3,13 @@
 use std::collections::BTreeMap;
 
 use axum::http::Method;
+use iceberg::{TableRequirement, TableUpdate};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use timelake::{Table, TableName};
 use timelake_format::layout::metadata_uri;
 
+use crate::commit::Commit;
 use crate::error::{Error, Result};
 
 /// Separates the levels of a namespace in a path.
@@ -80,7 +82,7 @@ impl ListNamespaces {
 }
 
 /// A namespace: its levels, of which there is one here.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Namespace(Vec<String>);
 
 impl Namespace {
@@ -109,7 +111,7 @@ pub(super) fn table_name(namespace: &str, table: &str) -> Result<TableName> {
 }
 
 /// A table's name, in its namespace.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct Identifier {
     namespace: Namespace,
     name: String,
@@ -166,6 +168,33 @@ impl LoadTable {
         let metadata_location = metadata_uri(table.location(), table.version());
         Ok(Self { metadata_location, metadata, config: BTreeMap::new() })
     }
+}
+
+/// A change to a table; in a transaction, with the table's name.
+#[derive(Debug, Deserialize)]
+pub(super) struct CommitTable {
+    identifier: Option<Identifier>,
+    requirements: Vec<TableRequirement>,
+    updates: Vec<TableUpdate>,
+}
+
+impl CommitTable {
+    pub(super) fn name(&self) -> Result<TableName> {
+        let Some(Identifier { namespace, name }) = &self.identifier else {
+            return Err(Error::BadRequest("a table change in a transaction needs the table's identifier".into()));
+        };
+        table_name(&namespace.0.join(&LEVELS.to_string()), name)
+    }
+
+    pub(super) fn commit(self) -> Commit {
+        Commit { requirements: self.requirements, updates: self.updates }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) struct CommitTransaction {
+    pub(super) table_changes: Vec<CommitTable>,
 }
 
 /// Leaves the snapshots in a table's metadata that its branches and tags refer to.

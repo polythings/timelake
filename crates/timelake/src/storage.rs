@@ -569,7 +569,7 @@ impl Storage {
         Ok(storage)
     }
 
-    fn new(store: Arc<dyn ObjectStore>, base: String, listable: bool) -> Result<Self> {
+    pub(crate) fn new(store: Arc<dyn ObjectStore>, base: String, listable: bool) -> Result<Self> {
         let url = Url::parse(&format!("{base}/")).map_err(|e| Error::config(format!("bad store URL {base}: {e}")))?;
         Ok(Self {
             store,
