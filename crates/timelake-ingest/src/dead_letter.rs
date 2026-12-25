@@ -110,12 +110,12 @@ impl DeadLetters {
     }
 }
 
-/// `letters` in parts of about `most` bytes, none of them split: a column of text holds 2 GiB.
+/// `letters` in parts of about `most` bytes of text, none of them split: a column of text holds 2 GiB.
 pub(crate) fn parts(letters: Vec<Letter>, most: usize) -> Vec<Vec<Letter>> {
     let (mut parts, mut bytes): (Vec<Vec<Letter>>, _) = (vec![], 0);
     for letter in letters {
-        // Base64 makes four bytes of three.
-        let more = letter.rejected.payload.len() / 3 * 4;
+        // Base64 makes four bytes of three. The source of a message is written with each of its letters.
+        let more = letter.rejected.payload.len() / 3 * 4 + letter.source.as_ref().map_or(0, |source| source.len());
         match parts.last_mut() {
             Some(part) if bytes + more <= most => part.push(letter),
             _ => {
@@ -136,17 +136,18 @@ mod tests {
     #[test]
     fn letters_are_written_in_parts() {
         let origin = Arc::new(Origin { input: "a".into(), id: None, partition: None, received_at: 0, claim: None });
-        let letter = |bytes: usize| Letter {
+        let letter = |bytes: usize, source: Option<&str>| Letter {
             origin: origin.clone(),
-            source: None,
+            source: source.map(Into::into),
             rejected: Rejected::whole(0, 1, "", vec![b'x'; bytes].into()),
         };
-        let sizes = |letters: &[usize]| {
-            let parts = parts(letters.iter().map(|n| letter(*n)).collect(), 100);
+        let sizes = |letters: &[usize], source: Option<&str>| {
+            let parts = parts(letters.iter().map(|n| letter(*n, source)).collect(), 100);
             parts.iter().map(|p| p.iter().map(|l| l.rejected.payload.len()).collect()).collect::<Vec<Vec<_>>>()
         };
-        assert_eq!(sizes(&[30, 30, 30, 3]), [vec![30, 30], vec![30, 3]]);
-        assert_eq!(sizes(&[3, 300, 3]), [vec![3], vec![300], vec![3]]);
-        assert_eq!(sizes(&[]), Vec::<Vec<usize>>::new());
+        assert_eq!(sizes(&[30, 30, 30, 3], None), [vec![30, 30], vec![30, 3]]);
+        assert_eq!(sizes(&[3, 300, 3], None), [vec![3], vec![300], vec![3]]);
+        assert_eq!(sizes(&[], None), Vec::<Vec<usize>>::new());
+        assert_eq!(sizes(&[3, 3, 3], Some(&"a/".repeat(20))), [vec![3, 3], vec![3]]);
     }
 }

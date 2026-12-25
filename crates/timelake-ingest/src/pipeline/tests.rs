@@ -857,6 +857,33 @@ async fn messages_are_rejected_without_the_others() {
     }
 }
 
+/// Records that aren't told apart are together, but each message has its own source.
+#[tokio::test]
+async fn a_dead_letter_has_records_of_one_message() {
+    let dir = TempDir::new().unwrap();
+    let more = "limits: {max_bad_records: 0}\ninputs:\n  - type: push\n    name: a\n    \
+                decode: {schema: 'time:timestamptz, device:string, v:string'}\n\
+                processors:\n  - sql: SELECT time, device, CAST(v AS DOUBLE) AS value FROM batch\n";
+    let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
+    let line = |v: &str| format!(r#"{{"time": "2026-01-01T00:00:00Z", "device": "a", "v": "{v}"}}"#);
+    let messages = [vec![line("1"), line("?")], vec![line("3")]];
+    let batch = messages
+        .iter()
+        .enumerate()
+        .map(|(n, lines)| Message::new(Payload::Ndjson(lines.join("\n").into())).with_source(format!("topic/{n}")));
+    let done = commit(&pipeline, batch.collect()).await;
+    assert_eq!((done.rows, done.rejected, done.rejections.len()), (0, 3, 2), "{done:?}");
+    for (n, lines) in messages.iter().enumerate() {
+        let letter = format!(
+            "SELECT count(*) FROM iot.r_dead_letter WHERE source = 'topic/{n}' AND record = 0 AND records = {} AND \
+             payload = '{}' AND reason LIKE 'at least one of 3 records in 2 messages: processor 1: %'",
+            lines.len(),
+            lines.join("\n")
+        );
+        assert_eq!(count(&dir, &letter).await, 1, "{done:?}");
+    }
+}
+
 /// What can't be stored is kept as the client sent it, with its place in the batch, whichever step
 /// it failed at.
 #[tokio::test]
@@ -946,6 +973,15 @@ async fn every_close_reports_what_was_left() {
         let closed = pipeline.close(limit).await;
         assert!(matches!(closed, Err(Error::Unfinished { batches: 1, .. })), "{closed:?}");
     }
+}
+
+/// The engine's writes for readers can take long, and those of other pipelines count, too. A pipeline that stopped
+/// by itself must say so all the same.
+#[tokio::test]
+async fn why_a_pipeline_stopped_is_known_whatever_else_is_being_written() {
+    let (short, stopped) = (Duration::from_millis(50), async { Err::<(), _>("the table is gone") });
+    assert_eq!(within(short, stopped, future::pending()).await, Some(Err("the table is gone")));
+    assert_eq!(within(short, future::pending::<()>(), async {}).await, None);
 }
 
 #[tokio::test]

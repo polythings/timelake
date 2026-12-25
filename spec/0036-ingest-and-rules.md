@@ -67,7 +67,8 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   batch is rejected, also for a record that can't be decoded: a total without some records would be wrong without
   anyone knowing. The halving goes level by level, and ends once a batch is known to have more bad records than
   `limits.max_bad_records`, since each part costs a query plan, and later batches wait. What still fails is rejected in
-  groups. A batch within the limit loses no good record.
+  groups, each with the records of one message, since a dead letter names where its message is from. A batch within the
+  limit loses no good record.
 - **Dead letters have the record as it was sent**, whichever step it failed at. Because the halving works on the
   client's records, a rejected row never has to be traced back through a query.
 - **Acknowledged** means committed to the table, and rejected records to the dead-letter table. Nothing is acknowledged
@@ -112,16 +113,17 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     that doesn't fit is refused. A few Arrow rows of a large batch are then copied, so that they don't keep all of it.
   - While it is decoded, before each step that makes something of what the client sent: a record's row, the values of an
     Arrow batch written out with the defaults of its other columns, a dead letter's text. One batch may take as much as
-    all of them together, and at most 1 GiB. A batch over that is one dead letter, as it was received. What is around
-    the records of a JSON message may take as much again while they are read: the decompressed message, and each field
-    next to them. An Arrow message has no text of its own, so the texts of all that fail in a batch share the limit, and
-    one without room is stored as Arrow.
+    all of them together, and at most 1 GiB. If it takes more, its messages are read apart, and each that doesn't fit is
+    a dead letter, as it was received. What is around the records of a JSON message may take as much again while they
+    are read: the decompressed message, and each field next to them. An Arrow message has no text of its own, so the
+    texts of all that fail in a batch share the limit, and one without room is stored as Arrow.
   - When it is ready to be committed, with what its rows and dead letters keep in memory. This can go over the limit,
     and then keeps later batches out.
 
   Several batches are decoded at the same time (`limits.max_decoding_batches`), and the limit is for all of them
   (`room.rs`). Each may take an equal part of it. One that needs more waits in the middle of its records, until what
-  arrived before it is committed, and then has the whole limit.
+  arrived before it is committed, and then has the whole limit. Those behind it keep their parts, so while it is read,
+  all of them can take nearly twice the limit. They can't be dropped or committed first without changing the order.
   - So it is decoded once. Starting again would need its bytes a second time, and give it other times of arrival.
   - What is buffered is committed at once then, not after `max_age`, since the batch waits for it. The first in line is
     the only one that asks, so two batches can't wait for each other.

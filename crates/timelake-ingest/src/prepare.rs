@@ -276,12 +276,23 @@ impl Preparer {
         let inserted = times.as_deref().map_or(Inserted::At(received_at), Inserted::Each);
         let rows = if source.by_record {
             let (rows, failed) = self.each(source, &rows, inserted).await;
-            let groups: Vec<_> = failed.iter().map(|(range, _)| decoded.records_of(range.clone())).collect();
-            let sent = source.decoder.records_at(messages, &groups, &mut budget).map_err(whole)?;
-            for ((group, (range, reason)), payload) in groups.into_iter().zip(failed).zip(sent) {
-                // The lines of one point were told apart from the others.
-                let reason = if range.len() == 1 { reason } else { together(group.len(), reason) };
-                rejected.push(Rejected::new(group[0], group.len(), &reason, payload));
+            let mut groups = vec![];
+            for (range, reason) in failed {
+                let places = decoded.records_of(range.clone());
+                // A dead letter says where its message is from, so it has records of one only.
+                let alike: Vec<_> = places.chunk_by(|a, b| a.message == b.message).map(<[_]>::to_vec).collect();
+                let reason = match (range.len(), alike.len()) {
+                    // The lines of one point were told apart from the others.
+                    (1, _) => reason,
+                    (_, 1) => together(places.len(), reason),
+                    (_, n) => format!("at least one of {} records in {n} messages: {reason}", places.len()),
+                };
+                groups.extend(alike.into_iter().map(|places| (places, reason.clone())));
+            }
+            let places: Vec<_> = groups.iter().map(|(places, _)| &places[..]).collect();
+            let sent = source.decoder.records_at(messages, &places, &mut budget).map_err(whole)?;
+            for ((places, reason), payload) in groups.iter().zip(sent) {
+                rejected.push(Rejected::new(places[0], places.len(), reason, payload));
             }
             rows
         } else if let Some(Rejected { record, reason, .. }) = rejected.first() {
