@@ -39,6 +39,7 @@ use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge};
 use crate::storage::Uploads;
 use crate::table::{LiveEntry, Table};
 use crate::upgrade::build_index;
+use crate::widen::widens;
 use crate::write::file_partition;
 use crate::{format_duration, parse_duration, property, summary};
 
@@ -690,6 +691,7 @@ async fn compute(
         let frame = crate::query::rollup_frame(&session, raw, def, ranges.as_deref())?;
         if i == 0 {
             same_states(&rollup, frame.schema().as_arrow())?;
+            rollup = as_wide_as(rollup, frame.schema().as_arrow()).await?;
         }
         let batches = frame.collect().await?;
         pending.extend(batches.into_iter().filter(|b| b.num_rows() > 0));
@@ -1032,6 +1034,17 @@ fn same_states(rollup: &Table, computed: &arrow::datatypes::Schema) -> Result<()
         }
     }
     Ok(())
+}
+
+/// `rollup` with the types of `computed` for the columns whose raw column got a wider one since, by this or another
+/// program: it couldn't take every value otherwise.
+async fn as_wide_as(rollup: Table, computed: &arrow::datatypes::Schema) -> Result<Table> {
+    let stored = rollup.schema();
+    let wider = computed.fields().iter().filter(|field| {
+        stored.field_with_name(field.name()).is_ok_and(|now| widens(now.data_type(), field.data_type()))
+    });
+    let wider: Vec<_> = wider.map(|field| (field.name().as_str(), field.data_type().clone())).collect();
+    if wider.is_empty() { Ok(rollup) } else { rollup.widen_columns(&wider).await }
 }
 
 /// The struct field names in a state's type, nested: what tells its layouts apart. (Whole types
