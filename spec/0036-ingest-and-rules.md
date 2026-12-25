@@ -188,7 +188,8 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   state, and on nothing else. That is why `for` goes by the times of the rows, why conditions can't use `now()`, and why
   a row counts only if it is newer than every earlier row of its series: sorted within a commit, late rows would give
   other events if the batches were cut differently the second time. The price is that late rows raise nothing. One case
-  is left: a row more than an hour ahead of the clock isn't looked at, and it could be if its batch came again later.
+  is left: a row more than an hour ahead of the clock isn't looked at, unless its batch comes again when it is less far
+  ahead. An event for it is true, since the row is in the table.
 - **Conditions in SQL are about one row.** A whole `SELECT` over the committed rows would find what happened to be in one
   commit, and it has no way to say when an event ends. Aggregates, window functions, subqueries, and functions that
   aren't immutable are refused when the pipeline opens. A condition that fails on a row counts as null there; the row is

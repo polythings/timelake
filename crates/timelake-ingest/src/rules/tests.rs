@@ -79,6 +79,16 @@ impl Gate {
     }
 }
 
+/// Runs `work` until its next step isn't let through, after `steps` that are.
+async fn held_up_after(steps: usize, work: Pin<&mut impl Future>, gate: &Gate) {
+    gate.permits.store(steps, Ordering::SeqCst);
+    tokio::select! {
+        biased;
+        _ = work => panic!("nothing holds it up"),
+        () = gate.arrival() => {}
+    }
+}
+
 /// How often a process gets no answer from the store or the events table, in a random but repeatable way.
 #[derive(Debug)]
 struct Faults(Mutex<(StdRng, f64)>);
@@ -344,6 +354,14 @@ impl Fixture {
     async fn append(&self, reading: Reading) {
         let table = self.lake.table("iot.r").await.unwrap();
         table.append(&self.rows(&[reading]), AppendOptions::default()).await.unwrap();
+    }
+
+    /// The events table. Not with `lake`, which knows it as it was when it created it.
+    async fn events(&self) -> Vec<Told> {
+        let lake = Lake::open(self.config.warehouse.as_deref().unwrap(), HashMap::new()).unwrap();
+        let sql = "SELECT device, time, state, since FROM iot.r_events ORDER BY time, device";
+        let rows = Session::new(lake).sql(sql).await.unwrap().collect().await.unwrap();
+        rows.iter().flat_map(told).collect()
     }
 
     fn rows(&self, readings: &[Reading]) -> [RecordBatch; 1] {
@@ -719,9 +737,7 @@ async fn the_events_table_has_every_incident_once() {
         history(&world, &mut rng, log).await;
         let expected = world.expected();
         assert_ne!(expected, []);
-        let session = Session::new(Lake::open(fixture.config.warehouse.as_deref().unwrap(), HashMap::new()).unwrap());
-        let rows = session.sql("SELECT device, time, state, since FROM iot.r_events").await.unwrap();
-        let mut rows: Vec<_> = rows.collect().await.unwrap().iter().flat_map(told).collect();
+        let mut rows = fixture.events().await;
         rows.sort();
         assert_eq!(rows, expected, "history {seed}");
     }
@@ -742,11 +758,7 @@ async fn a_sweep_looks_at_the_table_after_it_has_read_the_state() {
 
     // The second one is about to read the state while the first one learns that the device is back.
     let mut late = std::pin::pin!(two.sweep(0));
-    tokio::select! {
-        biased;
-        _ = &mut late => panic!("nothing holds it up"),
-        () = gate.arrival() => {}
-    }
+    held_up_after(0, late.as_mut(), &gate).await;
     fixture.append(minutes_ago(60)).await;
     one.sweep(0).await.unwrap();
     gate.permits.store(1_000, Ordering::SeqCst);
@@ -754,10 +766,31 @@ async fn a_sweep_looks_at_the_table_after_it_has_read_the_state() {
 
     fixture.append(minutes_ago(30)).await;
     one.sweep(0).await.unwrap();
-    // Another one than the fixture's, which knows the events table from when it was empty, and trusts that for a second.
-    let session = Session::new(Lake::open(fixture.config.warehouse.as_deref().unwrap(), HashMap::new()).unwrap());
-    let rows = session.sql("SELECT device, time, state, since FROM iot.r_events ORDER BY time").await.unwrap();
-    let events: Vec<_> = rows.collect().await.unwrap().iter().flat_map(told).collect();
     let since = now - 300 * 60;
-    assert_eq!(events, [("a".into(), since + 7_200, true, since), ("a".into(), now - 3_600, false, since)]);
+    assert_eq!(
+        fixture.events().await,
+        [("a".into(), since + 7_200, true, since), ("a".into(), now - 3_600, false, since)]
+    );
+}
+
+/// Of two sweeps at the same time, the one that has seen less of the table stores its state first. The other one's
+/// doesn't count then, and what only that one has seen has to be found again.
+#[tokio::test]
+async fn a_refused_sweep_looks_again() {
+    let fixture = Fixture::with("{name: silent, missing_data: {after: 2h}}").await;
+    let since = (Utc::now().timestamp_micros() - START) / SECOND - 300 * 60;
+    let gates = [Arc::<Gate>::default(), Arc::<Gate>::default()];
+    let (one, two) = (fixture.of_process(&gates[0]).await, fixture.of_process(&gates[1]).await);
+    let (mut one, mut two) = (std::pin::pin!(one.sweep(0)), std::pin::pin!(two.sweep(0)));
+    // Each looks for a state, reads the table, and is about to store what it found.
+    fixture.append(("a", since, false)).await;
+    held_up_after(1, one.as_mut(), &gates[0]).await;
+    fixture.append(("b", since, false)).await;
+    held_up_after(1, two.as_mut(), &gates[1]).await;
+    for gate in &gates {
+        gate.permits.store(1_000, Ordering::SeqCst);
+    }
+    one.await.unwrap();
+    two.await.unwrap();
+    assert_eq!(fixture.events().await, ["a", "b"].map(|device| (device.into(), since + 7_200, true, since)));
 }
