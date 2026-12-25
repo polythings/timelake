@@ -290,6 +290,7 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
   leaves out, and manifests of other snapshots, aren't noticed
 - [#503](https://github.com/polythings/timelake/issues/503) A repeated commit whose snapshot has expired gets 409
 - [#500](https://github.com/polythings/timelake/issues/500) Taking back a table that was dropped without its files
+- [#558](https://github.com/polythings/timelake/issues/558) An expiry by another engine forgets batch IDs
 - [#481](https://github.com/polythings/timelake/issues/481) Maintenance: build the last-value index again after another
   engine's commit
 
