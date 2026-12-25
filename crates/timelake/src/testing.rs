@@ -15,6 +15,7 @@ use arrow::array::{Float64Array, Int32Array, RecordBatch, TimestampMicrosecondAr
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use async_trait::async_trait;
 use bytes::Bytes;
+use datafusion::catalog::{CatalogProvider, MemTable, MemoryCatalogProvider, MemorySchemaProvider};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
@@ -803,6 +804,18 @@ pub(crate) fn faulty_lake() -> (Lake, Arc<FaultyStore>) {
 pub(crate) async fn answer(s: &Session, sql: &str) -> Result<String> {
     let rows = s.sql(sql).await?.collect().await?;
     Ok(arrow::util::pretty::pretty_format_batches(&rows)?.to_string())
+}
+
+/// Makes `rows` the table `memory.t.<name>` of `s`, which isn't one of the lake.
+pub(crate) fn memory_table(s: &Session, name: &str, rows: RecordBatch) {
+    let catalog = s.context().catalog("memory").unwrap_or_else(|| {
+        let catalog: Arc<dyn CatalogProvider> = Arc::new(MemoryCatalogProvider::new());
+        catalog.register_schema("t", Arc::new(MemorySchemaProvider::new())).unwrap();
+        s.context().register_catalog("memory", Arc::clone(&catalog));
+        catalog
+    });
+    let table = MemTable::try_new(rows.schema(), vec![vec![rows]]).unwrap();
+    catalog.schema("t").unwrap().register_table(name.to_string(), Arc::new(table)).unwrap();
 }
 
 /// A query's rows as a text table, from a session on an empty lake: for SQL over literal rows.
