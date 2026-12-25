@@ -215,14 +215,23 @@ knows which row belongs to which batch.
   names (`timelake.batch-id-record`), in the same commit. It keeps an ID for `batch-id-retention` (7 days) after its
   commit, `max-batch-ids` (100,000) at most, and 4 MB of IDs at most: every process that appends with IDs reads it once
   after each expiry. The oldest go first. `batch-id-retention: off` keeps no record.
-- **Which count.** Those of the current snapshot and its ancestors. A rollback takes the later ones out of the record,
-  as their rows leave the table.
+- **Which count.** Those of the current snapshot and its ancestors. The record has the sequence number of each ID's
+  snapshot. The ID counts if that snapshot is in the history, or was when it expired: it isn't among the history's
+  numbers and missing there, nor in the rollbacks that the table remembers (`timelake.rolled-back`). So it doesn't matter
+  who rolled the table back. The next expiry takes the others out of the record.
 - **Only the newest version says that an ID is known.** A writer's version can be from long ago, and another process may
   have dropped the table since, or rolled it back. So before an append ends for a known ID, the writer looks for the
   newest version (one LIST), and if there is a newer one, for the IDs in it. A new ID costs nothing more.
 - **Files.** The record before, and the one an expiry is about to write, are on the list of expired files before the
   commit, so an expiry that stops anywhere leaves nothing for good, and forgets nothing. A writer that finds a file of
   IDs missing has an outdated version, and goes on from the newest.
+- **A file that another program deleted.** Iceberg's metadata doesn't name these files, so a program that removes orphan
+  files takes them. If one is missing in the newest version, too, an append fails with `BatchIdsLost`, which names it,
+  unless every batch is known by the other files, or has a number that its input hasn't reached. `Table::maintain` and
+  the shared writer's `maintain` (with `expire`) look for such files, one LIST if the table names any, and write an
+  empty file under the same name, since the summary of a snapshot can't be changed. They look at the newest version
+  after that, as an expiry may have taken the file out of use. The maintenance after an append doesn't
+  look.
 - **Mixed versions.** Timelake 0.7.0 doesn't know the record or the files: its expiry forgets the IDs of the snapshots
   that it removes, and its appends don't find those in files.
 - Considered: IDs in table properties, or in the summary of each snapshot, carried on. Both are in the metadata file that
@@ -237,7 +246,7 @@ snapshots before it: appends, compaction, and retention, of both writers.
   `timelake.ingest-state`, with the sequence number of its snapshot. Other engines keep properties that they don't know.
 - The property counts only if no snapshot of the history has a state, and if its snapshot is in the history: a snapshot
   that a rollback took out is above the history's oldest one and missing in it, or in the rollbacks that the table
-  remembers (`timelake.rolled-back`), as for the record of IDs.
+  remembers, as for the record of IDs.
 - A rollback by Timelake writes the property as well, with the state of the snapshot that it goes back to.
 - What is left: a rollback to a snapshot of another engine, or one by another engine, once the snapshots below have
   expired. Nothing says then what the version that is left had, so it has no state.

@@ -38,6 +38,9 @@ pub enum Error {
     /// belong to which batch, only the caller knows.
     #[error("{}", timelake_format::error::batches_known(.0))]
     BatchesKnown(Vec<String>),
+    /// Somebody deleted this file, which has ids of batches in the table.
+    #[error("{}", timelake_format::error::batch_ids_lost(.0))]
+    BatchIdsLost(String),
     /// A query reached one of its session's limits: `memory-limit`, `query-timeout` or `max-time-buckets`.
     #[error("{0}")]
     LimitExceeded(String),
@@ -103,6 +106,7 @@ impl From<timelake_format::error::WriteError> for Error {
             W::Conflict(m) => Self::Conflict(m),
             W::CommitUnknown(m) => Self::CommitUnknown(m),
             W::BatchesKnown(ids) => Self::BatchesKnown(ids),
+            W::BatchIdsLost(uri) => Self::BatchIdsLost(uri),
             W::NotFound(m) => Self::NotFound(m),
             W::Store(m) | W::Corrupt(m) => Self::Io(std::io::Error::other(m)),
             W::Format(e) => Self::Format(e),

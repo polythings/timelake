@@ -512,7 +512,7 @@ pub async fn commit<H: Host, S: BuildHasher>(
     loop {
         let known = match base.known_batches(host, change.batch_ids()).await {
             // A file that says it went with a version that expired.
-            Err(e @ WriteError::NotFound(_)) => {
+            Err(e @ WriteError::BatchIdsLost(_)) => {
                 let newest = attempts.lost(host, &base).await?;
                 if newest.version == base.version {
                     return Err(e);

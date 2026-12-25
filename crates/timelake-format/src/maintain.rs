@@ -19,19 +19,19 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataR
 use parquet::file::reader::{ChunkReader, Length};
 
 use crate::append::PartitionFiles;
-use crate::batch_ids::{Committed, IdFiles, Leaving, Limits, NextRecord};
+use crate::batch_ids::{Committed, IdFiles, Leaving, Limits, Lost, NextRecord, Sources};
 use crate::bounds::{self, Bound};
 use crate::commit::{Attempts, Change, MAX_ATTEMPTS, commit, find, publish, reload, still_there};
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
 use crate::iceberg::{DataFile, Entry, ManifestFile, read_manifest, read_manifest_list, time_partition};
-use crate::layout::{expired_files_prefix, in_store, metadata_uri, table_location};
+use crate::layout::{batch_ids_prefix, expired_files_prefix, in_store, metadata_uri, table_location};
 use crate::merge::{Merge, MergeOptions, Step};
 use crate::metadata::{Snapshot, SnapshotRef, TimelakeMetadata};
 use crate::name::TableName;
 use crate::rows::{align_batch, stable_sort};
 use crate::store::{Host, uuid_v4};
-use crate::table::{TableState, live};
+use crate::table::{TableState, commits, live};
 use crate::{property, summary};
 
 mod expired;
@@ -58,6 +58,18 @@ const FOOTERS_AT_ONCE: usize = 16;
 /// Rollups aren't refreshed (`opts.rollups` is the engine's). What they lack of the partitions that retention drops is
 /// lost to them, and counted in [`MaintainReport::rollup_rows_skipped`].
 pub async fn maintain<H: Host>(
+    host: &H,
+    table: TableState,
+    opts: &MaintainOptions,
+) -> WriteResult<(TableState, MaintainReport)> {
+    let lost = if opts.expire { replace_lost_ids(host, &table).await? } else { 0 };
+    let (table, mut report) = Box::pin(maintain_this(host, table, opts)).await?;
+    report.batch_id_files_lost = lost;
+    Ok((table, report))
+}
+
+/// Like [`maintain`], after an append: without a look at files that nothing but another program deletes.
+pub(crate) async fn maintain_this<H: Host>(
     host: &H,
     table: TableState,
     opts: &MaintainOptions,
@@ -798,6 +810,36 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     Ok(Expiry::Published { table, snapshots: ids.len(), outside })
 }
 
+/// Writes an empty file in place of each file of batch ids that `table` names and somebody deleted. No append with a
+/// batch id goes through before, since nobody can tell which batches those had. Returns how many there were.
+///
+/// Expiry deletes such files too, once it has published a version without them. So this looks at the newest version
+/// after it has written, and deletes what that doesn't name. An expiry that publishes later deletes the others.
+async fn replace_lost_ids<H: Host>(host: &H, table: &TableState) -> WriteResult<usize> {
+    let summaries = |snapshots: Vec<Snapshot>| snapshots.into_iter().map(|s| s.summary).collect::<Vec<_>>();
+    let lost = |table: &TableState, listed: &[String]| {
+        let listed = listed.iter().map(String::as_str);
+        Lost::of(&summaries(table.metadata.snapshots()), &table.metadata.properties(), listed)
+    };
+    if lost(table, &[]).is_empty() {
+        return Ok(0);
+    }
+    let listed = host.list(&batch_ids_prefix(&table.location)).await?;
+    let lost = lost(table, &listed.into_iter().map(|file| file.uri).collect::<Vec<_>>());
+    if lost.is_empty() {
+        return Ok(0);
+    }
+    for uri in lost.files() {
+        host.put(uri, Lost::replacement()?).await?;
+    }
+    let newest = reload(host, table).await?;
+    let (lost, unused) = lost.split(&summaries(newest.metadata.snapshots()), &newest.metadata.properties());
+    if !unused.is_empty() {
+        host.delete(&unused).await?;
+    }
+    Ok(lost.len())
+}
+
 /// Where the record of batch ids of `table` is.
 fn batch_id_record(table: &TableState) -> Option<String> {
     table.metadata.properties().remove(property::BATCH_ID_RECORD)
@@ -811,25 +853,26 @@ async fn next_record<H: Host>(
     expired: &[i64],
     read: &mut IdFiles,
 ) -> WriteResult<NextRecord> {
-    let history = table.metadata.ancestors();
+    let (history, properties) = (table.metadata.ancestors(), table.metadata.properties());
+    let sources = Sources::of(commits(&history), &properties, &table.contract.rolled_back);
     let of = |s: &Snapshot| Committed { sequence_number: s.sequence_number, timestamp_ms: s.timestamp_ms };
-    let history = history.iter().map(|s| (s.snapshot_id, of(s), &s.summary));
-    let leaving = Leaving::of(history, |id| expired.contains(&id));
+    let leaving = history.iter().map(|s| (s.snapshot_id, of(s), &s.summary));
+    let leaving = Leaving::of(leaving, |id| expired.contains(&id));
     let current = batch_id_record(table);
     let Some(limits) = Limits::of(&table.contract, host.now_ms()) else {
         return Ok(if current.is_some() { NextRecord::Gone } else { NextRecord::Same });
     };
-    if leaving.is_empty() {
-        return Ok(NextRecord::Same);
-    }
-    // A file that isn't there was deleted by hand, or the table went on, and this version is never published.
+    // A file that isn't there was deleted by another program, or the table went on, and this version is never published.
     let mut record = match current {
         Some(uri) => read.read_record(host, &uri).await?.unwrap_or_default(),
         None => Arc::default(),
     };
+    let mut record = std::mem::take(Arc::make_mut(&mut record));
+    if !record.drop_rolled_back(&sources) && leaving.is_empty() {
+        return Ok(NextRecord::Same);
+    }
     let uris: Vec<&str> = leaving.files.iter().map(|(uri, _)| *uri).collect();
     let files: Vec<_> = read.read(host, &uris).await?.into_iter().map(Option::unwrap_or_default).collect();
-    let mut record = std::mem::take(Arc::make_mut(&mut record));
     record.add(&leaving, &files);
     Ok(NextRecord::new(record, limits, &table.location, uuid_v4(host)))
 }

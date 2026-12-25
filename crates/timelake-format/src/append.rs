@@ -13,7 +13,7 @@ use crate::file::{FileStats, FileWriter, writer_properties};
 use crate::footer;
 use crate::iceberg::{DataFile, partition_values};
 use crate::layout::{data_file_uri, partition_dir};
-use crate::maintain::{MaintainOptions, MaintainReport, maintain};
+use crate::maintain::{MaintainOptions, MaintainReport, maintain_this};
 use crate::metadata::TimelakeMetadata;
 use crate::rows::{latest_of_sorted, sort_and_split};
 use crate::store::{Host, Upload, uuid_v4, uuid_v7};
@@ -126,7 +126,7 @@ pub async fn append<H: Host>(
     let mut maintain_opts = MaintainOptions::inline(&table.contract, snapshot_times, touched, host.now_ms());
     maintain_opts.max_bytes = opts.max_compact_bytes;
     // Boxed, or the future of every append has its size.
-    match Box::pin(maintain(host, table.clone(), &maintain_opts)).await {
+    match Box::pin(maintain_this(host, table.clone(), &maintain_opts)).await {
         Ok((maintained, done)) => {
             report.maintenance = (!done.is_noop()).then_some(Ok(done));
             Ok((maintained, report))

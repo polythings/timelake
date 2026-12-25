@@ -165,7 +165,7 @@ impl Table {
     /// of them: the table doesn't tell them apart.
     pub async fn rows_of_batch(&self, id: &str) -> Result<Option<Vec<RecordBatch>>> {
         let found = match self.find_batches(&[id.to_string()]).await {
-            Err(e) if is_about_a_missing_file(&e) => return Ok(None),
+            Err(Error::BatchIdsLost(_)) => return Ok(None),
             found => found?,
         };
         match found.get(id) {
