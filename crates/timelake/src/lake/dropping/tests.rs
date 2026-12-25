@@ -15,6 +15,8 @@ use crate::testing::commits::{
 use crate::testing::{Cut, FaultyStore, Held, Op, faulty_lake, opts, reopen, reopen_hint_lookup, schema, waits};
 use crate::{MaintainOptions, Table, TableOptions};
 
+mod staged;
+
 const LOCATION: &str = "memory://test/wh/iot/r";
 
 /// The marker at version `version`, if the file there is one.

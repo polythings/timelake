@@ -1,0 +1,500 @@
+//! A table that another engine creates with its first rows: it reserves the place, writes the files, and then creates
+//! the table. Others drop what is there meanwhile, or create a table themselves.
+
+use std::fmt;
+use std::ops::Range;
+
+use iceberg::spec::TableMetadata;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use tokio::time::Sleep;
+
+use super::*;
+use crate::{Lake, TableName};
+
+/// An engine with the table that it is about to create: the metadata, with a snapshot for each row, and the files that it
+/// writes before.
+#[derive(Clone)]
+struct Engine {
+    metadata: TableMetadata,
+    files: BTreeMap<String, Bytes>,
+}
+
+/// What the engine does, in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Reserve,
+    Write,
+    Create,
+}
+
+const STEPS: [Step; 3] = [Step::Reserve, Step::Write, Step::Create];
+
+impl Engine {
+    /// Its table is made by Timelake at the same place in another store. The files' names are Timelake's, too, so nothing
+    /// here is there because a file looked like another program's.
+    async fn new(rows: Range<i32>) -> Self {
+        let (lake, store) = faulty_lake();
+        let table = table_with(&lake, opts(), rows).await;
+        crate::flush().await;
+        let mut files = contents(&store).await;
+        files.retain(|name, _| metadata_version(&format!("{LOCATION}/{name}")).is_none());
+        // Its versions so far are in that other store only.
+        let mut metadata = serde_json::to_value(table.metadata()).unwrap();
+        metadata.as_object_mut().unwrap().remove("metadata-log");
+        Self { metadata: serde_json::from_value(metadata).unwrap(), files }
+    }
+
+    async fn reserve(&self, lake: &Lake) -> Result<(), Error> {
+        lake.reserve_table(&name()).await
+    }
+
+    async fn write(&self, lake: &Lake) {
+        for (name, file) in &self.files {
+            lake.storage().write(&format!("{LOCATION}/{name}"), file.clone()).await.unwrap();
+        }
+    }
+
+    async fn create(&self, lake: &Lake) -> Result<Table, Error> {
+        lake.create_table_from_metadata(&name(), self.metadata.clone()).await
+    }
+
+    /// Takes `steps`, until one fails. Returns the table once it has created it.
+    async fn go(&self, lake: &Lake, steps: &[Step]) -> Result<Option<Table>, Error> {
+        let mut table = None;
+        for step in steps {
+            match step {
+                Step::Reserve => self.reserve(lake).await?,
+                Step::Write => self.write(lake).await,
+                Step::Create => table = Some(self.create(lake).await?),
+            }
+        }
+        Ok(table)
+    }
+
+    fn uuid(&self) -> String {
+        self.metadata.uuid().to_string()
+    }
+
+    /// Whether its table is there, with its rows and with every file that it wrote.
+    async fn is_there(&self, store: &Arc<FaultyStore>, rows: Range<i32>, case: &impl fmt::Display) {
+        let table = reopen(store).table("iot.r").await.unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_eq!(uuid(&table), self.uuid(), "{case}");
+        all_there(store, &self.files, &case.to_string()).await;
+        assert_eq!(devices(store).await, super::rows(rows), "{case}");
+    }
+}
+
+fn name() -> TableName {
+    "iot.r".parse().unwrap()
+}
+
+/// What can be at the place before: nothing, the marker of a dropped table, a table, one that was dropped without its
+/// files, and one whose drop was cut short, at any step that leaves something else.
+async fn places() -> Vec<(String, Arc<FaultyStore>)> {
+    let (_, empty) = faulty_lake();
+    let (table, requests) = table_to_drop().await;
+    let (dropped, kept) = (table.fork(), table.fork());
+    reopen(&dropped).drop_table("iot.r").await.unwrap();
+    reopen(&kept).drop_table_keeping_files("iot.r").await.unwrap();
+    let mut places = vec![
+        ("nothing".into(), empty),
+        ("a table".into(), table.fork()),
+        ("a dropped table".into(), dropped),
+        ("a table dropped without its files".into(), kept),
+    ];
+    let (all, mut last) = (files(&table).await, files(&table).await);
+    for request in 1..=requests {
+        let store = table.fork();
+        drop_until(&store, request).await;
+        let left = files(&store).await;
+        // Its marker is there, and more than that and the hint.
+        if left != last && left.len() > 2 && left.iter().any(|name| !all.contains(name)) {
+            last = left;
+            places.push((format!("a table whose drop was cut short at {request} of {requests}"), store));
+        }
+    }
+    places
+}
+
+/// An engine creates its table, and a drop with the files stands at any of its requests. The engine has taken any of its
+/// steps before the drop, takes some beside it, and the rest when it is over. Then the table is there with every file that
+/// the engine wrote, or the engine is told that it isn't.
+#[tokio::test]
+async fn a_drop_with_the_files_at_any_step_beside_the_engine() {
+    let engine = Engine::new(200..202).await;
+    let (mut created, mut refused, mut dropped_it) = (0, 0, 0);
+    for (place, before) in places().await {
+        let mut old = contents(&before).await;
+        old.retain(|_, file| Dropped::read(file).is_none());
+        for (first, second) in (0..=3).flat_map(|first| (first..=3).map(move |second| (first, second))) {
+            for request in 1.. {
+                let case = format!(
+                    "{place}, {:?}, then the drop up to request {request}, {:?}",
+                    &STEPS[..first],
+                    &STEPS[first..second]
+                );
+                let store = before.fork();
+                let own = reopen(&store);
+                let mut table = engine.go(&own, &STEPS[..first]).await;
+                crate::flush().await;
+                let (dropping, mut held) = (reopen(&store), store.hold_request(request));
+                let mut drop = std::pin::pin!(dropping.drop_table("iot.r"));
+                let ended = tokio::select! {
+                    dropped = &mut drop => Some(dropped),
+                    _ = held.arrived() => None,
+                };
+                let is_last = ended.is_some();
+                if is_last {
+                    store.cut(None);
+                }
+                if table.is_ok() && second > first {
+                    table = engine.go(&own, &STEPS[first..second]).await;
+                    crate::flush().await;
+                }
+                let dropped = match ended {
+                    Some(dropped) => dropped,
+                    None => {
+                        held.release();
+                        drop.await
+                    }
+                };
+                if table.is_ok() && second < 3 {
+                    table = engine.go(&own, &STEPS[second..]).await;
+                }
+                crate::flush().await;
+                match table {
+                    Ok(Some(table)) => {
+                        if let Some(marker) = marker(&store, table.version() + 1).await {
+                            assert_eq!(marker.table_uuid, Some(engine.uuid()), "{case}");
+                            assert_eq!(files(&store).await.len(), 2, "{case}");
+                            dropped_it += 1;
+                        } else {
+                            engine.is_there(&store, 200..202, &case).await;
+                            created += 1;
+                        }
+                    }
+                    Ok(None) => unreachable!("{case}"),
+                    Err(Error::NotFound(_)) => {
+                        nothing_there(&store).await;
+                        refused += 1;
+                    }
+                    // The drop hadn't come so far yet.
+                    Err(Error::AlreadyExists(_)) => assert_eq!(place, "a table", "{case}"),
+                    Err(e) => panic!("{case}: {e}"),
+                }
+                let now = contents(&store).await;
+                let left: Vec<_> = old.keys().filter(|name| now.contains_key(*name)).collect();
+                match dropped {
+                    Ok(_) => assert!(left.is_empty(), "{case}: there are {left:?}"),
+                    Err(Error::Conflict(_)) => {}
+                    Err(e) => panic!("{case}: {e}"),
+                }
+                if is_last {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(created > 100 && refused > 100 && dropped_it > 100, "{created}, {refused}, {dropped_it}");
+}
+
+/// The table and the marker of a drop want the same number. The one that comes second sees the other.
+#[tokio::test]
+async fn a_table_and_a_marker_that_want_one_number() {
+    let engine = Engine::new(200..202).await;
+    let (lake, store) = faulty_lake();
+    engine.go(&lake, &STEPS[..2]).await.unwrap();
+    let copy = store.fork();
+    let mut put = store.hold(Op::Put, "/v2.metadata.json");
+    let (created, dropped) = tokio::join!(engine.create(&lake), async {
+        put.arrived().await;
+        let dropped = reopen(&store).drop_table("iot.r").await;
+        put.release();
+        dropped
+    });
+    assert!(matches!(created, Err(Error::NotFound(_))), "{created:?}");
+    assert!(dropped.unwrap());
+    assert_eq!(files(&store).await, ["metadata/v2.metadata.json", "metadata/version-hint.text"]);
+
+    let mut put = copy.hold(Op::Put, "/v2.metadata.json");
+    let dropping = reopen(&copy);
+    let (dropped, created) = tokio::join!(dropping.drop_table("iot.r"), async {
+        put.arrived().await;
+        let created = engine.create(&reopen(&copy)).await;
+        crate::flush().await;
+        put.release();
+        created
+    });
+    assert_eq!(created.unwrap().version(), 2);
+    assert!(matches!(&dropped, Err(Error::Conflict(e)) if e.contains("changed while it was dropped")), "{dropped:?}");
+    engine.is_there(&copy, 200..202, &"the table came first").await;
+}
+
+/// Between the first two steps of the engine and its last one, others use the name for as long as they like.
+#[tokio::test]
+async fn a_table_that_takes_long_to_create() {
+    let engine = Engine::new(200..202).await;
+    for (place, before) in places().await {
+        for (keeps, expires) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("{place}, files kept: {keeps}, expires: {expires}");
+            let store = before.fork();
+            if place == "a table" {
+                reopen(&store).drop_table("iot.r").await.unwrap();
+            }
+            engine.go(&reopen(&store), &STEPS[..2]).await.unwrap();
+            let other = reopen(&store);
+            let mut table = table_with(&other, expiring(1), 0..3).await;
+            if expires {
+                table = more(&store, 34).await;
+                assert!(!versions(&store).await.contains(&(table.version() - 34)), "{case}");
+            }
+            let created = engine.create(&reopen(&store)).await;
+            assert!(matches!(created, Err(Error::AlreadyExists(_))), "{case}: {created:?}");
+            crate::flush().await;
+            if keeps {
+                other.drop_table_keeping_files("iot.r").await.unwrap();
+            } else {
+                other.drop_table("iot.r").await.unwrap();
+            }
+            assert!(marker(&store, table.version() + 1).await.is_some(), "{case}");
+            match engine.create(&reopen(&store)).await {
+                Ok(_) => {
+                    assert!(keeps, "{case}");
+                    crate::flush().await;
+                    engine.is_there(&store, 200..202, &case).await;
+                }
+                // Its reservation is gone with the old versions, or so are its files.
+                Err(Error::NotFound(_)) => {
+                    assert!(!keeps || expires, "{case}");
+                    nothing_there(&store).await;
+                }
+                Err(e) => panic!("{case}: {e}"),
+            }
+        }
+    }
+}
+
+/// Two engines at one place, and `timelake create` beside them. Nothing deletes files, so whoever comes first creates its
+/// table, and the others are told that there is one.
+#[tokio::test]
+async fn one_of_all_that_create_a_table_at_a_place() {
+    let engines = [Engine::new(200..202).await, Engine::new(300..303).await];
+    for (place, before) in places().await {
+        for first in [Some(0), Some(1), None] {
+            let case = format!("{place}, first: {first:?}");
+            let store = before.fork();
+            if place == "a table" {
+                reopen(&store).drop_table_keeping_files("iot.r").await.unwrap();
+            }
+            for step in 0..2 {
+                for engine in &engines {
+                    engine.go(&reopen(&store), &STEPS[step..=step]).await.unwrap();
+                }
+            }
+            if let Some(first) = first {
+                engines[first].create(&reopen(&store)).await.unwrap_or_else(|e| panic!("{case}: {e}"));
+            } else {
+                table_with(&reopen(&store), opts(), 0..2).await;
+            }
+            for engine in engines.iter().enumerate().filter(|(i, _)| Some(*i) != first).map(|(_, engine)| engine) {
+                let created = engine.create(&reopen(&store)).await;
+                assert!(matches!(created, Err(Error::AlreadyExists(_))), "{case}: {created:?}");
+            }
+            crate::flush().await;
+            match first {
+                Some(0) => engines[0].is_there(&store, 200..202, &case).await,
+                Some(_) => engines[1].is_there(&store, 300..303, &case).await,
+                None => assert_eq!(devices(&store).await, rows(0..2), "{case}"),
+            }
+        }
+    }
+}
+
+/// An engine that doesn't know what became of its table asks again, once others have dropped it, and maybe one of their
+/// own after it. It doesn't come back.
+#[tokio::test]
+async fn a_table_that_was_dropped_since_isnt_created_again() {
+    let (engine, other) = (Engine::new(200..202).await, Engine::new(300..303).await);
+    for keeps in [false, true] {
+        for steps in 0..=3 {
+            let case = format!("files kept: {keeps}, and then {:?}", &STEPS[..steps]);
+            let (lake, store) = faulty_lake();
+            engine.go(&lake, &STEPS).await.unwrap();
+            let drop = async || {
+                let lake = reopen(&store);
+                if keeps {
+                    lake.drop_table_keeping_files("iot.r").await.unwrap();
+                } else {
+                    lake.drop_table("iot.r").await.unwrap();
+                }
+            };
+            drop().await;
+            if other.go(&reopen(&store), &STEPS[..steps]).await.unwrap().is_some() {
+                drop().await;
+            }
+            crate::flush().await;
+            let before = files(&store).await;
+            let created = engine.create(&reopen(&store)).await;
+            // Told that the commit failed, the engine deletes what it wrote.
+            let is_right = if keeps {
+                matches!(&created, Err(Error::CommitUnknown(e)) if e.contains("its files were kept"))
+            } else {
+                matches!(created, Err(Error::NotFound(_)))
+            };
+            assert!(is_right, "{case}: {created:?}");
+            crate::flush().await;
+            assert_eq!(files(&store).await, before, "{case}");
+            nothing_there(&store).await;
+        }
+    }
+}
+
+/// While the marker of a reservation is on its way, others create a table, whose expiry deletes the version of that
+/// number. The marker lands below the table, and is in nobody's way.
+#[tokio::test]
+async fn a_reservation_that_comes_too_late() {
+    let engine = Engine::new(200..202).await;
+    for (place, before) in places().await {
+        for dropped in [false, true] {
+            let case = format!("{place}, and the next one is dropped: {dropped}");
+            let store = before.fork();
+            if place == "a table" {
+                reopen(&store).drop_table("iot.r").await.unwrap();
+            }
+            let (lake, other) = (reopen(&store), reopen(&store));
+            let next = lake.newest_listed(LOCATION).await.unwrap().unwrap_or(0) + 1;
+            let mut put = store.hold(Op::Put, &format!("/v{next}.metadata.json"));
+            let (reserved, mut table) = tokio::join!(engine.reserve(&lake), async {
+                put.arrived().await;
+                table_with(&other, expiring(1), 0..6).await;
+                let table = more(&store, 34).await;
+                assert!(!versions(&store).await.contains(&next), "{case}");
+                if dropped {
+                    other.drop_table("iot.r").await.unwrap();
+                }
+                put.release();
+                table
+            });
+            if dropped {
+                reserved.unwrap_or_else(|e| panic!("{case}: {e}"));
+                engine.go(&lake, &STEPS[1..]).await.unwrap_or_else(|e| panic!("{case}: {e}"));
+                crate::flush().await;
+                engine.is_there(&store, 200..202, &case).await;
+                continue;
+            }
+            assert!(matches!(reserved, Err(Error::AlreadyExists(_))), "{case}: {reserved:?}");
+            there(&store, &table, &case).await;
+            for i in 200..240 {
+                table = append(&table, i).await.unwrap();
+            }
+            table = expire(&table).await;
+            crate::flush().await;
+            there(&store, &table, &case).await;
+            assert_eq!(devices(&store).await, rows((0..6).chain(100..134).chain(200..240)), "{case}");
+            assert!(other.drop_table("iot.r").await.unwrap(), "{case}");
+            assert_eq!(files(&store).await.len(), 2, "{case}");
+        }
+    }
+}
+
+/// Two engines, drops with the files and without, and `timelake create`, all at once, their requests in an order that is
+/// another one for each seed. The table that is there in the end has every file that it needs, and so has one that was
+/// dropped without its files. Nobody is told that a table isn't there that is.
+#[tokio::test(start_paused = true)]
+async fn everybody_at_once_in_any_order() {
+    const SEEDS: u64 = 400;
+    let engines = [Engine::new(200..202).await, Engine::new(300..303).await];
+    let rows_of = [200..202, 300..303];
+    let places = places().await;
+    let (mut created, mut refused, mut there, mut kept) = ([0; 2], [0; 2], 0, 0);
+    for seed in 0..SEEDS {
+        let mut random = StdRng::seed_from_u64(seed);
+        let (place, before) = &places[random.random_range(0..places.len())];
+        let case = format!("seed {seed}, {place}");
+        let store = before.fork();
+        store.set_random_latency(Duration::from_millis(100), seed);
+        // Who waits longer finds more of what the others did.
+        let mut pause = || tokio::time::sleep(Duration::from_millis(random.random_range(0..1500)));
+        let engine = async |engine: &Engine, pauses: [Sleep; 3]| {
+            let lake = reopen(&store);
+            let mut table = None;
+            for (step, pause) in STEPS.iter().zip(pauses) {
+                pause.await;
+                table = engine.go(&lake, std::slice::from_ref(step)).await?;
+            }
+            Ok::<_, Error>(table.unwrap())
+        };
+        let purge = async |pause: Sleep| {
+            pause.await;
+            reopen(&store).drop_table("iot.r").await
+        };
+        let keep = async |pause: Sleep| {
+            pause.await;
+            reopen(&store).drop_table_keeping_files("iot.r").await
+        };
+        let timelake = async |pause: Sleep| {
+            pause.await;
+            let mut table = reopen(&store).create_table("iot.r", &schema(), opts()).await?;
+            for i in 0..2 {
+                table = append(&table, i).await?;
+            }
+            Ok::<_, Error>(table)
+        };
+        let (first, second, purged, purged_again, dropped, own) = tokio::join!(
+            engine(&engines[0], [pause(), pause(), pause()]),
+            engine(&engines[1], [pause(), pause(), pause()]),
+            purge(pause()),
+            purge(pause()),
+            keep(pause()),
+            timelake(pause()),
+        );
+        store.set_latency(Duration::ZERO);
+        crate::flush().await;
+
+        for purged in [purged, purged_again] {
+            assert!(matches!(purged, Ok(_) | Err(Error::Conflict(_))), "{case}: {purged:?}");
+        }
+        assert!(matches!(dropped, Ok(()) | Err(Error::NotFound(_) | Error::Conflict(_))), "{case}: {dropped:?}");
+        let now = match reopen(&store).table("iot.r").await {
+            Ok(table) => Some(uuid(&table)),
+            Err(Error::NotFound(_)) => None,
+            Err(e) => panic!("{case}: {e}"),
+        };
+        if own.is_ok_and(|table| Some(uuid(&table)) == now) {
+            assert_eq!(devices(&store).await, rows(0..2), "{case}");
+        }
+        for (n, result) in [first, second].into_iter().enumerate() {
+            let engine = &engines[n];
+            let is_kept = is_kept(&store, &engine.uuid()).await;
+            if now == Some(engine.uuid()) {
+                assert!(result.is_ok(), "{case}: {result:?}");
+                engine.is_there(&store, rows_of[n].clone(), &case).await;
+                there += 1;
+            } else if is_kept {
+                assert!(matches!(result, Ok(_) | Err(Error::CommitUnknown(_))), "{case}: {result:?}");
+                all_there(&store, &engine.files, &case).await;
+                kept += 1;
+            }
+            match result {
+                Ok(_) => created[n] += 1,
+                Err(Error::NotFound(_) | Error::AlreadyExists(_)) => refused[n] += 1,
+                Err(Error::CommitUnknown(_)) if is_kept => {}
+                Err(e) => panic!("{case}: {e}"),
+            }
+        }
+    }
+    let seen = [created[0], created[1], refused[0], refused[1], there, kept];
+    assert!(seen.iter().all(|&times| times > 15), "{seen:?}");
+}
+
+/// Whether the table with this `table-uuid` was dropped without its files, and nobody has deleted them since.
+async fn is_kept(store: &Arc<FaultyStore>, table_uuid: &str) -> bool {
+    let mut is_kept = false;
+    for version in versions(store).await {
+        if let Some(marker) = marker(store, version).await {
+            is_kept = marker.files_kept && (is_kept || marker.table_uuid.as_deref() == Some(table_uuid));
+        }
+    }
+    is_kept
+}

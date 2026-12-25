@@ -32,6 +32,8 @@ use tokio::sync::oneshot;
 
 use iceberg::spec::{DataFile, DataFileBuilder};
 use parquet::file::properties::WriterProperties;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 use serde_json::{Value, json};
 use timelake_format::file;
 use timelake_format::layout::{metadata_uri, metadata_version};
@@ -213,7 +215,7 @@ pub(crate) struct FaultyStore {
     requests: Arc<Mutex<Requests>>,
     faults: Arc<Mutex<Vec<Fault>>>,
     gates: Arc<Mutex<Vec<Gate>>>,
-    latency: Arc<Mutex<Duration>>,
+    latency: Arc<Mutex<Latency>>,
     open_uploads: Arc<AtomicUsize>,
     deleted: Arc<Mutex<Vec<String>>>,
     read: Arc<Mutex<Vec<String>>>,
@@ -285,7 +287,14 @@ impl FaultyStore {
     /// paused, a test's elapsed time divided by `latency` is the number of requests made one after
     /// another.
     pub(crate) fn set_latency(&self, latency: Duration) {
-        *self.latency.lock().unwrap_or_else(PoisonError::into_inner) = latency;
+        *self.latency.lock().unwrap_or_else(PoisonError::into_inner) = Latency { most: latency, random: None };
+    }
+
+    /// Delays every request by a time of its own below `most`: with Tokio's clock paused, requests made at once get
+    /// through in an order that `seed` decides.
+    pub(crate) fn set_random_latency(&self, most: Duration, seed: u64) {
+        let random = Some(StdRng::seed_from_u64(seed));
+        *self.latency.lock().unwrap_or_else(PoisonError::into_inner) = Latency { most, random };
     }
 
     async fn round_trip(&self) {
@@ -380,8 +389,22 @@ impl FaultyStore {
     }
 }
 
-async fn round_trip(latency: &Mutex<Duration>) {
-    let latency = *latency.lock().unwrap_or_else(PoisonError::into_inner);
+/// How long a request takes.
+#[derive(Debug, Default)]
+struct Latency {
+    most: Duration,
+    /// Where the part of it that a request takes comes from. `None`: all take as long.
+    random: Option<StdRng>,
+}
+
+impl Latency {
+    fn next(&mut self) -> Duration {
+        self.random.as_mut().map_or(self.most, |random| random.random_range(Duration::ZERO..self.most))
+    }
+}
+
+async fn round_trip(latency: &Mutex<Latency>) {
+    let latency = latency.lock().unwrap_or_else(PoisonError::into_inner).next();
     if !latency.is_zero() {
         tokio::time::sleep(latency).await;
     }
@@ -411,7 +434,7 @@ struct FaultyUpload {
     inner: Box<dyn MultipartUpload>,
     path: Path,
     faults: Arc<Mutex<Vec<Fault>>>,
-    latency: Arc<Mutex<Duration>>,
+    latency: Arc<Mutex<Latency>>,
     open_uploads: Arc<AtomicUsize>,
     open: bool,
 }
@@ -546,12 +569,13 @@ impl ObjectStore for FaultyStore {
     ) -> BoxStream<'static, object_store::Result<Path>> {
         let (deleted, faults) = (Arc::clone(&self.deleted), Arc::clone(&self.faults));
         let (requests, inner) = (Arc::clone(&self.requests), Arc::clone(&self.inner));
-        let gates = Arc::clone(&self.gates);
+        let (gates, latency) = (Arc::clone(&self.gates), Arc::clone(&self.latency));
         let delete = move |path: object_store::Result<Path>| {
-            let (deleted, faults) = (Arc::clone(&deleted), Arc::clone(&faults));
+            let (deleted, faults, latency) = (Arc::clone(&deleted), Arc::clone(&faults), Arc::clone(&latency));
             let (requests, inner, gates) = (Arc::clone(&requests), Arc::clone(&inner), Arc::clone(&gates));
             async move {
                 let path = path?;
+                round_trip(&latency).await;
                 pass(&gates, Op::Delete, path.as_ref()).await;
                 deleted.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_string());
                 let fate = Requests::next(&requests, Op::Delete, path.as_ref()).await;
