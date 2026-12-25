@@ -32,8 +32,12 @@ pub struct EarlierFiles {
 impl EarlierFiles {
     /// Those of `table`, or of a version before it that it knows them of.
     pub(super) fn of(table: &TableState) -> Option<Self> {
-        let Some(files) = table.files.clone() else { return table.earlier.clone() };
-        Some(Self { version: table.version, snapshot_id: table.metadata.current_snapshot_id(), files })
+        table.files.clone().map(|files| Self::new(table, files)).or_else(|| table.earlier.clone())
+    }
+
+    /// `files`, those of `table`.
+    pub(super) fn new(table: &TableState, files: Vec<Entry>) -> Self {
+        Self { version: table.version, snapshot_id: table.metadata.current_snapshot_id(), files }
     }
 }
 

@@ -7,9 +7,9 @@
 //! [`commit`] uploads every file of a snapshot (manifests, manifest list, last-value index) at
 //! once, then writes `vN+1.metadata.json` only if absent, and lists the metadata files to make sure
 //! that the version is the table's ([`NewVersion`]). When another writer got there first, it loads
-//! the table again and tries on top of it. It writes the version hint after the commit and waits
-//! for it (the engine writes it in the background); a failure there is ignored, as readers don't
-//! rely on it.
+//! the table again and tries on top of it. The version hint and the head are written after the
+//! commit, both at once ([`TableState::write_pointers`]), and the writer waits for them (the engine
+//! writes them in the background); a failure there is ignored, as readers don't rely on them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Display};
@@ -26,7 +26,7 @@ use crate::iceberg::{
     write_manifest, write_manifest_list,
 };
 use crate::layout::{
-    hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri, metadata_version,
+    last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri, metadata_version,
 };
 use crate::lvi;
 use crate::metadata::{NewSnapshot, TimelakeMetadata};
@@ -502,7 +502,8 @@ pub struct CommitInfo {
 // The shared write path's commit.
 
 /// Commits `change` on top of the newest version, retrying on conflicts. `props` go into the
-/// snapshot summary.
+/// snapshot summary. The caller then writes the hint and the head ([`TableState::write_pointers`]),
+/// which can have the footers of the files that it added.
 pub async fn commit<H: Host, S: BuildHasher>(
     host: &H,
     base: TableState,
@@ -763,9 +764,8 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
     };
 
     // The head needs them. It goes without if they can't be read.
-    let (hint, version) = (hint_uri(&table.location), table.version.to_string().into_bytes());
     let max_bytes = if table.contract.head_format.is_some() { table.contract.head_read_bytes } else { 0 };
-    let _ = futures_util::future::join(host.put(&hint, version), base.find_files(host, max_bytes)).await;
+    let _ = base.find_files(host, max_bytes).await;
     table.files = base.files.as_ref().map(|files| {
         let removed: HashSet<&str> = change.removed().iter().map(|e| e.file.path.as_str()).collect();
         let mut next: Vec<Entry> = change
