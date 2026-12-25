@@ -73,7 +73,7 @@ impl TableState {
         let head = head_uri(location);
         let (head, newest) = futures_util::future::join(host.get(&head), newest_listed(host, location)).await;
         let newest = newest?.ok_or_else(|| WriteError::NotFound(location.to_string()))?;
-        let Some(head) = head?.and_then(|bytes| decode_head(location, &bytes).ok()) else {
+        let Some(mut head) = head?.and_then(|bytes| decode_head(location, &bytes).ok()) else {
             return Self::load_version(host, location, newest).await;
         };
         if head.version == newest {
@@ -82,7 +82,7 @@ impl TableState {
         // The head is of a version committed since, or an older one, or of a dropped table.
         let mut table = Self::load_version(host, location, newest).await?;
         if head.version < newest && head.id().table_uuid == table.id().table_uuid {
-            table.earlier = EarlierFiles::of(&head);
+            table.earlier = head.files.take().map(|files| EarlierFiles::new(&head, files));
         }
         Ok(table)
     }
