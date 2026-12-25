@@ -65,9 +65,14 @@ GitHub Actions on `main` can assume to start it, run commands on it and read its
    the bucket and, with the website's copy, push them to the `bench/runs` branch and keep one pull request open for
    them (`main` takes changes only through pull requests). Merging it publishes the runs. A run file already in the
    repository is never replaced. The pull request lists each system (or reader) of a run that has no results in it, with
-   the error, and the job shows the same as warnings.
+   the error, and the job shows the same as warnings. The file of a run that broke off has no end record. It isn't
+   copied, and once it hasn't changed for a day, the job warns about it with its last record. To end the warning,
+   publish the file by hand (`bench/results/runs`), or delete it from the bucket.
 
-On Tuesdays and Fridays, the job "Look for a start that never came" fails if GitHub skipped the start of the day before.
+With each collect, the job "Look for a run that never came or broke off" (`weekly.sh missed`) looks at the newest start
+since the day before. It fails if the run left the mark `.failed` with its logs in the bucket, or if the instance has
+stopped and there is no mark at all. On Tuesdays and Fridays it also fails if there was no start, or only one that
+failed. `STACK=timelake-bench-weekly bench/infra/fetch.sh` copies the logs (and all run files).
 
 Same machine, workloads and pinned competitor versions every week, so the history shows Timelake's changes. Stopped,
 the instance costs only its 100 GB EBS volume.

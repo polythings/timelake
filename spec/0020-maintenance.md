@@ -3,7 +3,7 @@ number: 20
 title: Maintenance runs, retention and expiry
 area: Maintenance
 status: in-progress
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [0.1.0, 0.3.0, 0.5.0, unreleased]
 related: [13, 19, 27]
 issues: [18, 50, 271, 313, 433]
@@ -11,7 +11,7 @@ issues: [18, 50, 271, 313, 433]
 
 # 20. Maintenance runs, retention and expiry
 
-**In progress** · updated 2026-12-24 · versions 0.1.0, 0.3.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-25 · versions 0.1.0, 0.3.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 13](0013-wasm-writes.md), [spec 19](0019-compaction.md), [spec 27](0027-rollups.md)
 
 ## Summary
@@ -28,7 +28,7 @@ Timelake has to be scheduled. Orphan-file cleanup and sharded runs are open.
 |------|-------------|--------|
 | Compaction | [spec 19](0019-compaction.md) | Built |
 | Rollup refresh | Incremental, from the raw table's changed buckets ([spec 27](0027-rollups.md)) | Built (0.5.0) |
-| Retention | Per-table TTL (e.g. raw 90 d, 1-min rollup 2 y, 1-h rollup forever). Drops whole partitions (metadata-only when aligned), after the rollups were refreshed ([spec 27](0027-rollups.md)), by the newest version's retention | Built |
+| Retention | Per-table TTL (e.g. raw 90 d, 1-min rollup 2 y, 1-h rollup forever). Drops whole partitions (metadata-only when aligned), after the rollups were refreshed ([spec 27](0027-rollups.md)), by the newest version's retention. The report has how many rows went, and `append` and `import` in the CLI say it (#477) | Built |
 | Snapshot expiry | Expires old snapshots and deletes the files only they reference, never one a branch or tag points at; `timelake.keep-snapshots-until` keeps them longer (0.3.0, for upgrades). What the kept snapshots use is read in full first: if a manifest list or manifest of one is missing, expiry stops with an error naming it and deletes nothing; one only expired snapshots used that is already gone is skipped. In the engine it also runs after an earlier step failed, for example because a table's [key can't be told](0004-table-contract.md#key-columns-another-program-renamed) (unreleased) | Built |
 | Expired files | Files only expired snapshots used are deleted `timelake.expired-file-retention` (1 h, or `off`) after the last of those snapshots stopped being the current one; see below | Built (unreleased) |
 | Orphan cleanup | Deletes files no snapshot references (#50) | Planned |
@@ -208,3 +208,4 @@ An expiry that listed the files, or was about to, when another process did that 
 - 2026-12-24: a run begins with the newest version, and plans a step again whose files others replaced (#337).
 - 2026-12-24: retention goes by the time bounds of the files as well as by their partitions (#347).
 - 2026-12-24: files that wait don't slow down commits and loads on the local disk (#433).
+- 2026-12-25: the report counts the rows that retention dropped, and a load says so (#477).
