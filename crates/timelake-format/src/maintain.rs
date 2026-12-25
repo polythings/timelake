@@ -740,7 +740,6 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     if !still_there(host, &table.id(), &metadata_uri(&table.location, table.version)).await {
         return Ok(Expiry::Lost);
     }
-    let files = run.manifests.files_of(host, table).await;
     let split = split_expired(&table.contract, &ids, &replaced_at(table.metadata.snapshot_log()), now_ms);
     let (expired, remaining): (Vec<_>, Vec<_>) = snapshots.into_iter().partition(|s| ids.contains(&s.id));
     // What the kept snapshots use, read in full before anything changes: a file left out would be
@@ -774,9 +773,14 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
         return Ok(Expiry::Lost);
     }
     // Expiry keeps the current snapshot: its files, index and footers stay.
-    let (last_values, footers) = (table.last_values.clone(), table.footers.clone());
-    let manifest_list = table.manifest_list.clone();
-    let table = Box::new(TableState { files, manifest_list, last_values, footers, ..next });
+    let table = Box::new(TableState {
+        files: table.files.clone(),
+        earlier: table.earlier.clone(),
+        manifest_list: table.manifest_list.clone(),
+        last_values: table.last_values.clone(),
+        footers: table.footers.clone(),
+        ..next
+    });
     Ok(Expiry::Published { table, snapshots: ids.len(), outside })
 }
 
@@ -992,35 +996,9 @@ struct Manifests {
     lists: HashMap<String, Vec<ManifestFile>>,
     /// The data files of a manifest.
     files: HashMap<String, Vec<String>>,
-    /// The entries of the data files, for the manifests of one version ([`Manifests::files_of`]).
-    entries: HashMap<String, Vec<Entry>>,
 }
 
 impl Manifests {
-    /// The files of `table`, for its head. A table that doesn't know them is read here, before [`Self::reachable`] reads
-    /// the same manifests only for the names in them. `None` if that fails: whoever needs them gets the error.
-    async fn files_of<H: Host>(&mut self, host: &H, table: &TableState) -> Option<Vec<Entry>> {
-        if table.files.is_some() {
-            return table.files.clone();
-        }
-        let list = table.metadata.manifest_list()?;
-        if !self.lists.contains_key(&list) {
-            self.lists.insert(list.clone(), table.manifests(host).await.ok()?.to_vec());
-        }
-        let manifests = &self.lists[&list];
-        let unread: Vec<_> = manifests.iter().filter(|m| !self.entries.contains_key(&m.path)).collect();
-        let read = unread.iter().map(|m| TableState::manifest(host, m));
-        let read = futures_util::future::try_join_all(read).await.ok()?;
-        for (m, entries) in unread.into_iter().zip(read) {
-            let entries: Vec<Entry> = live(&entries).cloned().collect();
-            self.files.insert(m.path.clone(), entries.iter().map(|e| e.file.path.clone()).collect());
-            self.entries.insert(m.path.clone(), entries);
-        }
-        // Those of earlier versions aren't needed any more.
-        self.entries.retain(|path, _| manifests.iter().any(|m| m.path == *path));
-        Some(manifests.iter().filter_map(|m| self.entries.get(&m.path)).flatten().cloned().collect())
-    }
-
     /// Every object (manifest lists, manifests, data files, last-value indexes) `snapshots` use. A
     /// manifest list or manifest that isn't there is skipped or an error, as `missing` says.
     async fn reachable<H: Host>(

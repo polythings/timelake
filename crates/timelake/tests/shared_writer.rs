@@ -4187,6 +4187,33 @@ async fn shared_writer_with_an_outdated_head_reads_what_is_new() {
     }
 }
 
+/// A writer that lost a race knows the files of the version it started from. For its head it only reads what the others
+/// have added, also if their heads aren't there.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_writer_reads_what_others_added_when_it_lost_a_race() {
+    let (dir, lake) = temp_lake();
+    let head = dir.path().join("iot/r/metadata/timelake-head");
+    let t = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..3).await;
+    let host = EngineHost::new(&open(dir.path()));
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    assert!(state.files.is_some());
+    host.faults.before_metadata_put.set({
+        let (dir, head) = (dir.path().to_path_buf(), head.clone());
+        async move {
+            append_values(open(&dir).table("iot.r").await.unwrap(), 10..12).await;
+            std::fs::remove_file(head).unwrap();
+        }
+    });
+    let appended = shared_append(&host, &state, 3).await.unwrap();
+    assert_eq!(manifests_read(&host).len(), 2);
+    let stored = std::fs::read(&head).unwrap();
+    assert_eq!(Header::parse(&stored).map(|h| h.version), Some(appended.version));
+    let from_head = TableState::load(&&host, t.location()).await.unwrap();
+    let all = TableState::load_version(&&host, t.location(), appended.version).await.unwrap();
+    assert_eq!(live_entries(&host, from_head).await, live_entries(&host, all).await);
+    assert_eq!(values(dir.path()).await, expected((0..4).chain(10..12)));
+}
+
 /// Whatever has happened since an outdated head was written, a writer that finds it gets the files that the manifests
 /// have, and leaves a head with them: appends, compaction, retention, rollbacks, and expired snapshots.
 #[tokio::test(flavor = "multi_thread")]
@@ -4239,8 +4266,11 @@ async fn shared_writer_gets_the_files_from_any_outdated_head() {
             heads.push(std::fs::read(&head).unwrap());
         }
 
-        for old in heads {
-            let version = Header::parse(&old).unwrap().version;
+        // The last one also gets an append.
+        let last = heads.remove(rng.random_range(0..heads.len() - 1));
+        heads.push(last);
+        for (i, old) in heads.iter().enumerate() {
+            let version = Header::parse(old).unwrap().version;
             std::fs::write(&head, old).unwrap();
             let host = EngineHost::new(&open(dir.path()));
             let state = TableState::load(&&host, t.location()).await.unwrap();
@@ -4257,6 +4287,9 @@ async fn shared_writer_gets_the_files_from_any_outdated_head() {
                 if read == of_the_table { all_read += 1 } else { fewer += 1 }
             }
 
+            if i + 1 < heads.len() {
+                continue;
+            }
             let appended = shared_append(&host, &state, 100).await.unwrap();
             let from_head = TableState::load(&&host, t.location()).await.unwrap();
             assert!(from_head.files.is_some() && from_head.version == appended.version, "{case}");
@@ -4266,6 +4299,57 @@ async fn shared_writer_gets_the_files_from_any_outdated_head() {
     }
     println!("{fewer} times fewer manifests than all, {all_read} times all");
     assert!(fewer > 150 && all_read > 50, "{fewer} times fewer manifests than all, {all_read} times all");
+}
+
+/// An outdated head with the right version and snapshot, but the wrong files: one is missing, one that compaction has
+/// replaced is still there, or one has another number of rows. Only the counters of the manifest list show it. The
+/// writer then reads all manifests, and the next head is right.
+#[tokio::test]
+async fn shared_writer_finds_a_head_with_the_wrong_files_by_the_counters() {
+    for (wrong, merged) in ["missing", "left over", "other rows"].into_iter().flat_map(|w| [(w, false), (w, true)]) {
+        let case = format!("{wrong}, merged since: {merged}");
+        let (dir, lake) = temp_lake();
+        let head = dir.path().join("iot/r/metadata/timelake-head");
+        let t = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..3).await;
+        let gone = t.files().await.unwrap()[0].data_file.file_path().to_string();
+        let before = Contents::decode(&std::fs::read(&head).unwrap(), built_in).unwrap().files;
+        let (compacted, _) = t.maintain(MaintainOptions { expire: false, ..MaintainOptions::default() }).await.unwrap();
+        // With the one that compaction adds, the table has 4 files in 5 manifests, or in 8 for the ninth to merge.
+        let t = append_values(compacted, 3..if merged { 9 } else { 6 }).await;
+        let old = Contents::decode(&std::fs::read(&head).unwrap(), built_in).unwrap();
+        let mut files = old.files;
+        match wrong {
+            "missing" => drop(files.pop()),
+            "left over" => files.push(before.into_iter().find(|e| e.file.path == gone).unwrap()),
+            _ => {
+                let mut file = (*files[0].file).clone();
+                file.record_count += 1;
+                files[0].file = Arc::new(file);
+            }
+        }
+        let codec = built_in("arrow").unwrap();
+        let old = HeadBuilder::new(old.version, codec, old.metadata_json, &files, 0).unwrap().finish().unwrap();
+        append_values(t.clone(), 10..12).await;
+        std::fs::write(&head, &old).unwrap();
+
+        let host = EngineHost::new(&open(dir.path()));
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        assert!(state.earlier.is_some(), "{case}: nothing else is wrong with the head");
+        let newest = TableState::load_version(&&host, t.location(), state.version).await.unwrap();
+        let all = live_entries(&host, newest).await;
+        let mut of_the_table = manifests_read(&host);
+        of_the_table.sort_unstable();
+        assert_eq!(of_the_table.iter().any(|uri| uri.contains("-merged-")), merged, "{case}: {of_the_table:?}");
+        assert_eq!(live_entries(&host, state.clone()).await, all, "{case}");
+        let read = manifests_read(&host);
+        assert!(of_the_table.iter().all(|uri| read.contains(uri)), "{case}: all are read, {read:?}");
+
+        let appended = shared_append(&host, &state, 100).await.unwrap();
+        let from_head = TableState::load(&&host, t.location()).await.unwrap();
+        assert!(from_head.files.is_some() && from_head.version == appended.version, "{case}");
+        let newest = TableState::load_version(&&host, t.location(), appended.version).await.unwrap();
+        assert_eq!(live_entries(&host, from_head).await, live_entries(&host, newest).await, "{case}");
+    }
 }
 
 /// A writer reads at most `head-read-bytes` of manifests for the head. If that isn't enough, it leaves no older head,

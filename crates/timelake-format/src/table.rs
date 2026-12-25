@@ -46,7 +46,8 @@ pub struct TableState {
     pub contract: Contract,
     /// The live files, when known (from the head, or derived by a commit).
     pub files: Option<Vec<Entry>>,
-    /// The files of an earlier version, from an outdated head: with those, fewer manifests are read for this one's.
+    /// The files of an earlier version, from an outdated head or from before a lost race. With those, fewer manifests
+    /// are read for this one's.
     pub earlier: Option<EarlierFiles>,
     /// The current snapshot's manifests, when known.
     pub manifest_list: OnceLock<Vec<ManifestFile>>,
@@ -81,7 +82,7 @@ impl TableState {
         // The head is of a version committed since, or an older one, or of a dropped table.
         let mut table = Self::load_version(host, location, newest).await?;
         if head.version < newest && head.id().table_uuid == table.id().table_uuid {
-            table.earlier = EarlierFiles::of(head);
+            table.earlier = EarlierFiles::of(&head);
         }
         Ok(table)
     }

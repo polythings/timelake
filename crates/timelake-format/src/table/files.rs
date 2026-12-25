@@ -23,14 +23,16 @@ const MAX_LISTS: usize = 4;
 /// The live files of an earlier version of a table.
 #[derive(Clone, Debug)]
 pub struct EarlierFiles {
+    version: u64,
     snapshot_id: Option<i64>,
     files: Vec<Entry>,
 }
 
 impl EarlierFiles {
-    /// Those of `table`, if it knows them.
-    pub(super) fn of(table: TableState) -> Option<Self> {
-        Some(Self { snapshot_id: table.metadata.current_snapshot_id(), files: table.files? })
+    /// Those of `table`, or of a version before it that it knows them of.
+    pub(super) fn of(table: &TableState) -> Option<Self> {
+        let Some(files) = table.files.clone() else { return table.earlier.clone() };
+        Some(Self { version: table.version, snapshot_id: table.metadata.current_snapshot_id(), files })
     }
 }
 
@@ -85,6 +87,14 @@ async fn read_all<'a, S: Store>(
 }
 
 impl TableState {
+    /// Finds this version's files from those of `base`, an earlier one, unless it knows them of a later one.
+    pub(crate) fn goes_on_from(&mut self, base: &Self) {
+        let known = self.earlier.as_ref().map(|earlier| earlier.version);
+        if self.files.is_none() && (known.is_none() || known < base.files.as_ref().map(|_| base.version)) {
+            self.earlier = EarlierFiles::of(base);
+        }
+    }
+
     /// The current snapshot's manifests. A table with delete files is an error.
     pub async fn manifests<S: Store>(&self, host: &S) -> WriteResult<&[ManifestFile]> {
         if let Some(known) = self.manifest_list.get() {

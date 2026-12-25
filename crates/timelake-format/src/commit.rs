@@ -494,7 +494,12 @@ pub(crate) async fn reload<S: Store>(host: &S, base: &TableState) -> WriteResult
         table = there;
     }
     let newest = table.id();
-    if newest.table_uuid == base.id().table_uuid { Ok(table) } else { Err(replaced(base, Some(&newest))) }
+    if newest.table_uuid != base.id().table_uuid {
+        return Err(replaced(base, Some(&newest)));
+    }
+    // What the others have changed since is less than what an older head may lack.
+    table.goes_on_from(base);
+    Ok(table)
 }
 
 fn gave_up(base: &TableState) -> WriteError {
