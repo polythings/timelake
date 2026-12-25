@@ -72,12 +72,16 @@ pub(super) fn apart_in_time(table: &Table, files: &[LiveEntry]) -> Vec<Vec<usize
 }
 
 /// Groups of two or more `files` (indices) that may hold rows with the same key: files that aren't
-/// [apart in time](apart_in_time) and whose bounds overlap on every key column. A file in no group shares no key.
+/// [apart in time](apart_in_time) and that may share values of every key column. A file in no group shares no key.
 pub(super) fn overlapping_groups(table: &Table, files: &[LiveEntry]) -> DfResult<Vec<Vec<usize>>> {
     let schema = table.schema();
     let keys = table.contract().sort_columns();
-    let ids = keys.iter().map(|k| Ok(field_id(&schema, schema.index_of(k)?))).collect::<DfResult<Vec<_>>>()?;
-    if ids.is_empty() {
+    let column = |key: &String| {
+        let i = schema.index_of(key)?;
+        Ok((field_id(&schema, i), schema.field(i).is_nullable()))
+    };
+    let columns = keys.iter().map(column).collect::<DfResult<Vec<_>>>()?;
+    if columns.is_empty() {
         return Ok(vec![]);
     }
     let mut parent: Vec<usize> = (0..files.len()).collect();
@@ -90,7 +94,7 @@ pub(super) fn overlapping_groups(table: &Table, files: &[LiveEntry]) -> DfResult
             let (start, _) = span(i);
             open.retain(|&j| span(j).1 >= start);
             for &j in &open {
-                if ids.iter().all(|&id| bounds_overlap(&files[i], &files[j], id)) {
+                if columns.iter().all(|&column| may_share_values(&files[i], &files[j], column)) {
                     union(&mut parent, i, j);
                 }
             }
@@ -110,9 +114,14 @@ pub(super) fn time_span(table: &Table, f: &LiveEntry) -> (i64, i64) {
     (lo.unwrap_or(i64::MIN), hi.unwrap_or(i64::MAX))
 }
 
-/// Whether two files' bounds on a column overlap (or can't be compared).
-fn bounds_overlap(a: &LiveEntry, b: &LiveEntry, id: Option<i32>) -> bool {
+/// Whether two files may have the same value in a column, given by its id and whether it can be null: their bounds overlap
+/// or can't be compared, or both may have nulls. These are equal in a key, and bounds leave them out.
+fn may_share_values(a: &LiveEntry, b: &LiveEntry, (id, nullable): (Option<i32>, bool)) -> bool {
     let Some(id) = id else { return true };
+    let may_have_nulls = |f: &LiveEntry| nullable && f.data_file.null_value_counts().get(&id) != Some(&0);
+    if may_have_nulls(a) && may_have_nulls(b) {
+        return true;
+    }
     let before = |x: &LiveEntry, y: &LiveEntry| match (x.bounds(id).1, y.bounds(id).0) {
         (Some(hi), Some(lo)) => hi < lo,
         _ => false,
@@ -551,7 +560,7 @@ fn same_keys(keys: &[usize], a: &RecordBatch, b: &RecordBatch) -> DfResult<Boole
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{Array, AsArray, Int32Array, StringArray};
+    use arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int32Array, StringArray, TimestampMicrosecondArray};
     use arrow::datatypes::{DataType, Field, Float64Type, Schema};
 
     use super::*;
@@ -574,6 +583,33 @@ mod tests {
                 (0..t.len()).map(move |i| t.value(i).to_string())
             })
             .collect()
+    }
+
+    /// Two writes of one time without a series are versions of one row, whichever other series their files have. The
+    /// bounds of these say nothing of the nulls.
+    #[tokio::test]
+    async fn older_versions_without_a_series_go() {
+        use crate::testing::{T0, answer, faulty_lake, no_maintenance, opts, schema};
+
+        let (lake, _store) = faulty_lake();
+        let mut t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        for (other, value) in [(1, 1.0), (5, 2.0)] {
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![T0; 2]).with_timezone("UTC")),
+                Arc::new(Int32Array::from(vec![None, Some(other)])),
+                Arc::new(Float64Array::from(vec![value; 2])),
+            ];
+            let rows = RecordBatch::try_new(Arc::new(schema()), columns).unwrap();
+            t = t.append(&[rows], no_maintenance()).await.unwrap().0;
+        }
+        for strategy in ["merge", "keys-first"] {
+            let session = crate::Session::new(lake.clone());
+            session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+            let found = answer(&session, "SELECT device, value FROM iot.r ORDER BY device NULLS FIRST").await.unwrap();
+            let rows: Vec<_> =
+                found.lines().skip(3).map(|row| row.replace(' ', "")).filter(|row| row.contains('|')).collect();
+            assert_eq!(rows, ["||2.0|", "|1|1.0|", "|5|2.0|"], "{strategy}");
+        }
     }
 
     /// Another engine's file can say that it is in the order of the key and still hold a reading twice. Next to other

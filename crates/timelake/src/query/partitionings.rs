@@ -13,8 +13,8 @@ use timelake_format::rows::{align_batch, with_ingest_time};
 
 use crate::storage::Uploads;
 use crate::testing::{
-    FaultyStore, T0, answer, batch, builder_of, change_metadata, faulty_lake, no_maintenance, opts, reopen,
-    reopen_remote, schema, write_properties,
+    FaultyStore, T0, answer, batch, builder_of, change_metadata, faulty_lake, no_maintenance, opts, reopen, schema,
+    write_properties,
 };
 use crate::write::{write_partition, writer_properties};
 use crate::{Session, Table, property};
@@ -129,30 +129,31 @@ async fn commit_by_another(store: &Arc<FaultyStore>, by: By, operation: &str, ro
     for row in rows {
         partitions.entry((by.partition)(row.0, row.1)).or_default().push(*row);
     }
-    let spec = table.metadata().default_partition_spec_id();
     let mut files = vec![];
     for (partition, rows) in partitions {
-        let values = partition.into_iter().map(|value| Some(Literal::int(value)));
-        for file in write(&table, batch(&rows)).await {
-            let mut entry = builder_of(&file);
-            if !by.bounds {
-                entry.lower_bounds(HashMap::new()).upper_bounds(HashMap::new());
-            }
-            files.push(entry.partition(Struct::from_iter(values.clone())).partition_spec_id(spec).build().unwrap());
-        }
+        files.extend(write(&table, by, partition, batch(&rows)).await);
     }
     commit(&table, operation, files).await;
 }
 
-/// Data files with `rows`, just inserted.
-async fn write(table: &Table, rows: RecordBatch) -> Vec<DataFile> {
+/// Data files with `rows`, just inserted, in this `partition` of the table's current partitioning.
+async fn write(table: &Table, by: By, partition: Vec<i32>, rows: RecordBatch) -> Vec<DataFile> {
     let now = chrono::Utc::now().timestamp_micros();
     let rows = with_ingest_time(&rows, table.contract().ingest_time_column.as_ref().unwrap(), now).unwrap();
     let rows = align_batch(&rows, &table.schema()).unwrap();
     let uploads = Uploads::default();
     let files = write_partition(table, None, [rows], &writer_properties(table).unwrap(), &uploads).await.unwrap();
     uploads.send().await.unwrap();
-    files
+    let partition = Struct::from_iter(partition.into_iter().map(|value| Some(Literal::int(value))));
+    let of_the_other = |file: &DataFile| {
+        let mut entry = builder_of(file);
+        if !by.bounds {
+            entry.lower_bounds(HashMap::new()).upper_bounds(HashMap::new());
+        }
+        let spec = table.metadata().default_partition_spec_id();
+        entry.partition(partition.clone()).partition_spec_id(spec).build().unwrap()
+    };
+    files.iter().map(of_the_other).collect()
 }
 
 async fn commit(table: &Table, operation: &str, files: Vec<DataFile>) {

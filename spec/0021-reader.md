@@ -73,6 +73,9 @@ can share a time with every other one, so then there is one step. Where a partit
 retention dropped, `timelake info`), a file counts as in that partition only if its bounds lie in it
 (`Table::partition_of`), and otherwise as in none. All other tables are planned by partition, as before.
 
+Bounds leave nulls out, and nulls are equal in a key. So two files that may both have nulls in a column can share a key,
+whatever their bounds on it are.
+
 **Files that aren't sorted by the key:** a scan takes a file as sorted if the order it names is by the key, not if it is
 the table's default one, which another program can change (#305), and if its footer says that Timelake wrote it: a sort
 order doesn't say which copy of a reading comes first ([spec 5](0005-file-layout.md)). A scan has these footers before it
@@ -178,6 +181,7 @@ Structs, also in lists and maps, get the fields the table has now, a missing one
   queries (#291) and by the browser reader (#287), which also reads nested columns whole (#303); fields inside maps and
   lists of any kind are cast by name (#371).
 - 2026-12-24: copies are found in other partitions after the time column's name moved (#344).
-- 2026-12-25: copies are found in other partitions if another program partitioned the table in another way (#528).
 - 2026-12-24: concurrent queries load a table once (#56).
 - 2026-12-24: only files in the key's own sort order count as sorted (#305); the last copy in a file counts (#315).
+- 2026-12-25: copies are found in other partitions if another program partitioned the table in another way (#528).
+- 2026-12-25: copies with a null in the series key are found whatever the other series of their files are.
