@@ -12,7 +12,7 @@
 //! rely on it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt;
+use std::fmt::{self, Display};
 use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,17 +48,23 @@ pub use versions::{Newest, VersionId, is_table, newest_version, same_table, tabl
 /// Above this many manifests, an append merges the existing ones into one, keeping scan planning
 /// to a handful of reads no matter how many commits a table has seen.
 pub const MERGE_MANIFESTS_AT: usize = 8;
-/// Attempts before a commit that keeps losing the race gives up with a conflict.
+/// How often something is tried again that another process can have changed meanwhile.
 pub const MAX_ATTEMPTS: usize = 10;
-/// Wait before attempt `n`: between these milliseconds, times `n`.
+/// Wait before attempt `n`: between these milliseconds, times `n`, but at most ten times.
 const BACKOFF_MILLIS: (u64, u64) = (5, 50);
 
 /// How long to wait before attempt `attempt` (from 2), given a `random` number: a random number of
-/// milliseconds between 5 and 50, times `attempt`, so writers that lost the same race don't meet
+/// milliseconds between 5 and 50, times `attempt` (at most 10), so writers that lost the same race don't meet
 /// again.
 pub fn backoff_millis(attempt: usize, random: u64) -> u64 {
     let (lo, hi) = BACKOFF_MILLIS;
-    (lo + random % (hi - lo)).saturating_mul(u64::try_from(attempt).unwrap_or(u64::MAX))
+    (lo + random % (hi - lo)) * u64::try_from(attempt.min(10)).unwrap_or(10)
+}
+
+/// The text of the error of a writer of `table` that gave up after it had `waited` (`commit-timeout`).
+pub fn others_first(table: impl Display, waited: Duration) -> String {
+    let waited = waited.as_secs_f64();
+    format!("{table}: nothing was committed, as other writers kept committing first for {waited:.1} s (commit-timeout)")
 }
 
 /// What a commit changes. `D` is the writer's data file type, `E` its manifest entry type.
@@ -493,22 +499,17 @@ pub async fn commit<H: Host, S: BuildHasher>(
     change: &Change<DataFile, Entry>,
     props: &HashMap<String, String, S>,
 ) -> WriteResult<(TableState, CommitInfo)> {
-    let started = host.now_ms();
-    let elapsed = || Duration::from_millis(u64::try_from(host.now_ms().saturating_sub(started)).unwrap_or(0));
     let mut base = base;
-    for attempt in 1..=MAX_ATTEMPTS {
-        if attempt > 1 {
-            host.sleep_ms(backoff_millis(attempt, host.random_u64())).await;
-            base = reload(host, &base).await?;
-        }
+    let mut attempts = Attempts::new(host, &base);
+    loop {
         if let Some(id) = change.batch_id(props)
             && base.metadata.history_has_batch(id)
         {
             let info = CommitInfo {
                 snapshot_id: base.metadata.current_snapshot_id().unwrap_or_default(),
                 version: base.version,
-                attempts: attempt,
-                duration: elapsed(),
+                attempts: attempts.made,
+                duration: attempts.elapsed(host),
                 duplicate: true,
             };
             return Ok((base, info));
@@ -517,14 +518,43 @@ pub async fn commit<H: Host, S: BuildHasher>(
             let info = CommitInfo {
                 snapshot_id,
                 version: table.version,
-                attempts: attempt,
-                duration: elapsed(),
+                attempts: attempts.made,
+                duration: attempts.elapsed(host),
                 duplicate: false,
             };
             return Ok((table, info));
         }
+        base = attempts.lost(host, &base).await?;
     }
-    Err(gave_up(&base))
+}
+
+/// The attempts to commit one change, as many as the table's `commit-timeout` allows.
+pub(crate) struct Attempts {
+    started_ms: i64,
+    limit: Duration,
+    made: usize,
+}
+
+impl Attempts {
+    pub(crate) fn new<H: Host>(host: &H, table: &TableState) -> Self {
+        Self { started_ms: host.now_ms(), limit: table.contract.commit_timeout, made: 1 }
+    }
+
+    fn elapsed<H: Host>(&self, host: &H) -> Duration {
+        Duration::from_millis(u64::try_from(host.now_ms().saturating_sub(self.started_ms)).unwrap_or(0))
+    }
+
+    /// Another writer committed the version after `base` first: the newest version, to try again on after a wait, or an
+    /// error if the time is up.
+    pub(crate) async fn lost<H: Host>(&mut self, host: &H, base: &TableState) -> WriteResult<TableState> {
+        let waited = self.elapsed(host);
+        if waited >= self.limit {
+            return Err(WriteError::Conflict(others_first(&base.location, waited)));
+        }
+        self.made += 1;
+        host.sleep_ms(backoff_millis(self.made, host.random_u64())).await;
+        reload(host, base).await
+    }
 }
 
 /// The newest version of the table `base` is a version of. An error if the table was dropped, or
@@ -548,10 +578,6 @@ pub(crate) async fn reload<S: Store>(host: &S, base: &TableState) -> WriteResult
     // What the others have changed since is less than what an older head may lack.
     table.goes_on_from(base);
     Ok(table)
-}
-
-fn gave_up(base: &TableState) -> WriteError {
-    WriteError::Conflict(format!("{}: gave up after {MAX_ATTEMPTS} attempts", base.location))
 }
 
 /// The error of a writer that finds another table's version as the `newest` one.
@@ -1141,6 +1167,6 @@ mod tests {
     fn backoff_grows_with_the_attempt() {
         assert_eq!(backoff_millis(2, 0), 10);
         assert_eq!(backoff_millis(3, 44), 147);
-        assert_eq!(backoff_millis(usize::MAX, u64::MAX), u64::MAX);
+        assert_eq!(backoff_millis(usize::MAX, 44), 490, "up to the tenth");
     }
 }

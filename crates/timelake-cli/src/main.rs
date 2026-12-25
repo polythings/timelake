@@ -1,9 +1,12 @@
 //! `timelake`: create, load, query, and maintain Timelake tables.
 
+mod ahead;
 mod bench;
+mod files;
 mod info;
 mod load;
 mod settings;
+mod text;
 
 use std::io::{Read, Write};
 use std::time::Instant;
@@ -15,7 +18,7 @@ use timelake::arrow::datatypes::SchemaRef;
 use timelake::datafusion::prelude::DataFrame;
 use timelake::{Error, Lake, MaintainOptions, MaintainReport, MaintainSteps, Session, TableName, UpgradeOptions};
 
-use crate::load::{LoadArgs, TableDef};
+use crate::load::{Destination, LoadArgs, TableDef};
 
 #[derive(Parser)]
 #[expect(clippy::doc_markdown, reason = "doc comments are clap help text, shown verbatim")]
@@ -81,7 +84,7 @@ enum Cmd {
     },
     /// Bring tables to the current format: format version, last-value index, sorted and compacted
     /// files, head object. Each step is a commit; no snapshot expires for --keep-snapshots, so
-    /// `rollback` undoes it. All tables if none given.
+    /// `rollback` brings back the rows and files from before. All tables if none given.
     Upgrade {
         tables: Vec<String>,
         /// Only show what would change.
@@ -205,9 +208,15 @@ fn report(e: &anyhow::Error) -> String {
 async fn run(cli: Cli) -> Result<()> {
     let started = Instant::now();
     let lake = Lake::open(&cli.warehouse, cli.options.into_iter().collect())?;
+    if let Some(warning) = lake.warning() {
+        eprintln!("Warning: {warning}");
+    }
     match cli.cmd {
         Cmd::Create { table, def } => create(&lake, &table, &def).await,
-        Cmd::Append { table, files, load } => load::load_files(lake.table(&table).await?, &files, &load).await,
+        Cmd::Append { table, files, load } => {
+            let table = Destination::Table(Box::new(lake.table(&table).await?));
+            Box::pin(load::load_files(table, &files, &load)).await
+        }
         Cmd::Import { table, files, def, load } => import(&lake, &table, &files, &def, &load).await,
         Cmd::Sql(args) => sql(lake, args, started).await,
         Cmd::Latest { table, format } => print_df(Session::new(lake).latest(&table).await?, format).await,
@@ -273,24 +282,22 @@ async fn run(cli: Cli) -> Result<()> {
 }
 
 async fn create(lake: &Lake, table: &str, def: &TableDef) -> Result<()> {
-    let schema = def.schema(None).await?;
-    let t = lake.create_table(table, &schema, def.options()).await?;
+    let columns = def.columns(None).await?;
+    let t = lake.create_table(table, &columns.schema, def.options()).await?;
     println!("created {} at {}", t.name(), t.location());
     Ok(())
 }
 
-async fn import(lake: &Lake, table: &str, files: &[String], def: &TableDef, load: &LoadArgs) -> Result<()> {
-    let t = match lake.table(table).await {
-        Ok(t) => t,
+async fn import(lake: &Lake, name: &str, files: &[String], def: &TableDef, load: &LoadArgs) -> Result<()> {
+    let destination = match lake.table(name).await {
+        Ok(table) => Destination::Table(Box::new(table)),
         Err(timelake::Error::NotFound(_)) => {
-            let schema = def.schema(files.first().map(String::as_str)).await?;
-            let t = lake.create_table(table, &schema, def.options()).await?;
-            eprintln!("created {}", t.name());
-            t
+            let columns = def.columns(files.first().map(String::as_str)).await?;
+            Destination::New { lake, name, columns, options: def.options() }
         }
         Err(e) => return Err(e.into()),
     };
-    load::load_files(t, files, load).await
+    Box::pin(load::load_files(destination, files, load)).await
 }
 
 async fn sql(lake: Lake, args: SqlArgs, started: Instant) -> Result<()> {
@@ -352,8 +359,15 @@ async fn upgrade(lake: &Lake, tables: Vec<String>, opts: &UpgradeOptions) -> Res
     Ok(())
 }
 
-/// The files that compaction left alone, the first [`LISTED_FILES`] of them.
-fn list_unmatched(r: &MaintainReport) {
+/// The partitions that count as dropped although they are there, and the files that compaction left alone, the first
+/// [`LISTED_FILES`] of them.
+fn list(r: &MaintainReport) {
+    for partition in &r.partitions_taken_for_dropped {
+        println!(
+            "  took partition {partition} for dropped: rollups count more rows there than the table has. Their buckets \
+             stay as they are"
+        );
+    }
     for file in r.files_unmatched.iter().take(LISTED_FILES) {
         println!("  left {file}");
     }
@@ -365,12 +379,12 @@ async fn maintain(lake: &Lake, tables: Vec<String>, opts: MaintainOptions) -> Re
         match lake.table(name).await?.maintain(opts.clone()).await {
             Ok((t, r)) => {
                 println!("{label}: {} → v{}", maintained(&r), t.version());
-                list_unmatched(&r);
+                list(&r);
             }
             // The rest of the run is done, and the other tables don't depend on it.
             Err(Error::RollupNotRefreshed { message, report, .. }) => {
                 println!("{label}: {}", maintained(&report));
-                list_unmatched(&report);
+                list(&report);
                 eprintln!("{label}: {message}");
                 failed += 1;
             }
