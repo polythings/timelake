@@ -4,6 +4,7 @@
 !/packages
 !/package.json
 !/bun.lock
+!/Cargo.toml
 !/CHANGELOG.md
 !/spec
 /dashboard/node_modules
