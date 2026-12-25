@@ -74,8 +74,8 @@ export function BenchHistory({ lines, rows }: { lines: HistoryLine[]; rows: Hist
             <ReferenceLine
               x={labels[rows.indexOf(changed)]}
               stroke="var(--muted-foreground)"
-              strokeDasharray="2 4"
-              strokeOpacity={0.7}
+              strokeDasharray="5 4"
+              strokeOpacity={0.9}
             />
           )}
           {keys.map((k, i) => (

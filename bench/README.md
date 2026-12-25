@@ -77,7 +77,7 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   | `timescaledb` | `COPY` per commit into hypertables (via a staging table and `ON CONFLICT DO NOTHING` where rows repeat) | `ANALYZE` | (series, time) index, columnstore at maintenance, continuous aggregates | `postgres` |
   | `clickhouse` | Arrow inserts into `MergeTree` ordered by time (`ReplacingMergeTree` by series and time where rows repeat) | none (background merges) | ordered by (series, time), monthly partitions, `OPTIMIZE … FINAL`, materialized views where rows don't repeat | `clickhouse` (with `FINAL`) |
   | `questdb` | QWP (`questdb.connect().dataframe`) into WAL tables, `DEDUP UPSERT KEYS` where rows repeat | none (waits for the WAL) | indexed series symbol, materialized views | `questdb` (PGWire) |
-  | `influxdb3` | line protocol over HTTP, 4 concurrent requests | none (Core has no compaction) | query file limit raised, last value cache | `influxdb3` (SQL over HTTP) |
+  | `influxdb3` | line protocol over HTTP, 4 concurrent requests | none (Core has no compaction) | query file limit raised, last value cache | `influxdb3` (SQL over Arrow Flight) |
   | `reference` | a local Parquet file per commit | none | the same | `duckdb`, rows that arrived twice removed |
 
   The database servers run in Docker at pinned versions: `infra/servers.sh up` starts them (data in
@@ -101,12 +101,13 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   Queries go in `queries/<suite>/queries.sql` with the dialect placeholders of `timebench/queries.py`.
 
 ### Method
-- Each query runs in a fresh process: one first run, then `--runs` repeats (default 2). Every run fully
-  materializes the result; row counts are compared across readers, and a mismatch is recorded in the run.
-- **Two faults favour Timelake** in every run since 2026-10-16 ([#560](https://github.com/polythings/timelake/issues/560)): the first run of some readers includes
-  loading a Python library, and every reader's runs but those of Timelake's command line include the check of the
-  answer. [`results/faults.json`](results/faults.json) says which readers and queries, and by how much at most on the
-  weekly runs' machine; the website marks their times from it. The published times stay as they were measured.
+- Each query runs in a fresh process: one first run, then `--runs` repeats (default 2). Row counts are compared across
+  readers, and a mismatch is recorded in the run. What a time covers: [below](#what-is-timed).
+- **Two faults favour Timelake** in every run from 2026-10-16 until the clock was changed on 2026-12-26
+  ([#560](https://github.com/polythings/timelake/issues/560)): the first run of some readers includes loading a Python
+  library, and every reader's runs but those of Timelake's command line include the check of the answer.
+  [`results/faults.json`](results/faults.json) says which readers and queries, and by how much at most on the weekly
+  runs' machine; the website marks their times from it. The published times stay as they were measured.
 - Right answers: when the run includes `reference` (first), every other answer is compared with its answer at the
   same checkpoint: the same row count and, per column, the same sum (timestamps in epoch seconds) within 1e-6. Each
   query record gets `correct`, and the `end` record lists the wrong ones.
@@ -147,6 +148,50 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   after the commit. Where the kernel doesn't offer that file, it is the time in which processors had nothing to do
   because of a disk (`iowait` in `/proc/stat`); `source` names the file. These are the whole machine's numbers, and
   reading them is in no measured time.
+
+### What is timed
+One rule for every system: **the clock starts when a query is sent, and stops when its whole answer is in the client's
+memory**, in the form in which the system's usual client takes it. Loading a library, checking the answer, and counting
+its rows come before or after. A run's header says which clock it had (`clock`: 2 since 2026-12-26, absent before), and
+its `end` record names the queries whose process loaded a module while the clock ran (`loaded_while_timed`): there
+should be none. `tests/test_clock.py` checks both for every reader and every kind of answer.
+
+| Reader | Where the query runs | In the time | Before the clock starts | The first run finds |
+|---|---|---|---|---|
+| Timelake: queries at the checkpoints | Timelake's command line, a new process per query | reading the tables' metadata and data; the answer as Arrow batches in the process's memory | nothing is read from the tables | empty caches |
+| Timelake: probes, dashboards, `reads` | Python, in the process | the same, and handing the answer to Python as an Arrow table | nothing is read from the tables | empty caches (dashboards and `reads`: what their own earlier queries left) |
+| DuckDB on Iceberg tables (`iceberg`, `s3tables`, `timelake`) | Python, in a new process per query | the answer as an Arrow table | the current metadata file of every table is looked up and read | @ICE@ |
+| DuckDB or DataFusion on Lance tables | the same | the same | every table is opened: its newest manifest is read | Lance's caches with those manifests |
+| DuckDB or DataFusion on Parquet files (`parquet`, `reference`) | the same | the same | the files are listed, and their columns are read from @PQ@ | the listing isn't kept by DuckDB @PQ2@ |
+| TimescaleDB, QuestDB | the server, asked by a new Python process | the whole answer in the client's memory, in PostgreSQL's binary format; turning it into Python values isn't in it | the connection is open | the server's memory, warm from ingest and earlier queries |
+| ClickHouse, InfluxDB 3 | the same | the whole answer as an Arrow table | the connection is open | the same |
+
+What isn't equal, and whom it favours:
+- **Opening the tables** (favours the others): their metadata is read before the clock starts, Timelake's while it runs.
+  @OPEN@
+- **Timelake's command line** (favours Timelake): it doesn't hand its answer to another program, and the others' ends up
+  in Python. @CLI@
+- **PostgreSQL's binary format** (favours TimescaleDB and QuestDB): the answer isn't turned into values that a program
+  can use. Python takes about 0.5 ms for 1,000 values.
+- **Servers** (favours them): they run all the time, with an open connection and warm memory. Everything else starts with
+  nothing in memory.
+
+What the other times cover:
+
+| Measurement | In the time | Not in it |
+|---|---|---|
+| Probes while ingesting (`--live-interval`) | a query's first run, as above | starting the process, opening the reader |
+| Dashboards (`--concurrency`) | each query, as above; queries per second count what finished within the seconds | opening the readers, checking the answers |
+| Commits, and rows per second of ingest | `System.append`: from a batch in Arrow until the system says that it is kept, with what the client does to the rows in between (line protocol, `COPY`) | reading the workload's files, waiting for the next arrival's time, counting files |
+| Maintenance | `System.maintain()` | the counting of files and bytes after it |
+| `timebench reads` | in a kept process each read by itself; in new processes the first read with the opening of the reader | starting the process, checking the answers |
+| `timebench writers` | the latency of an append until it returned, its retries included; commits per second count over the time from the common start until the last writer is done | the latency leaves out making a batch's rows; commits per second don't |
+| `e2e/kinesis.py` | the lag: from the second in which a reading was due to its append (`_ingest_ts`, the function's clock); AWS's own numbers for the calls | the commit itself, which AWS's numbers for the calls include |
+| `v0/small.py` | `Table.append`, and `Lake.sql` until the answer is an Arrow table; the first run in a new `Lake` reads the metadata | opening the `Lake` (no request) |
+| `workers/bench.ts` | a whole request to the Worker: starting the isolate where a line says "fresh", making the rows, and the append. All of it is Timelake's, and looks slower for it | making the table, and the check with the engine |
+| `lastStats.ms` of the TypeScript client (the website's lab) | a call until its answer is in JavaScript, with the check for a newer version | drawing |
+| `scripts/to_vortex.py` | DuckDB's `COPY` with reading its source, for both formats | |
+| `run.py`, `rust-reader/` | a query until its answer is in Arrow; **DuckDB's first runs with loading PyArrow**, see [below](#phase-0-engine-comparison-runpy) | |
 
 ### Request and byte counts (`gate`)
 How many requests and bytes an append, a merge, or a query takes doesn't depend on the machine, so a small run catches

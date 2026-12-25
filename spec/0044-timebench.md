@@ -3,15 +3,15 @@ number: 44
 title: Benchmark harness: timebench
 area: Benchmarks
 status: in-progress
-updated: 2026-12-25
+updated: 2026-12-26
 versions: []
 related: [8, 45, 46]
-issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 560]
+issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436]
 ---
 
 # 44. Benchmark harness: timebench
 
-**In progress** · updated 2026-12-25 · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Benchmarks against every alternative](milestones/benchmarks.md)
+**In progress** · updated 2026-12-26 · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Benchmarks against every alternative](milestones/benchmarks.md)
 · related: [spec 8](0008-format-versions.md), [spec 45](0045-iiot-benchmark.md), [spec 46](0046-agent-benchmark.md)
 
 ## Summary
@@ -237,3 +237,6 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-12-25: all cases of `timebench compat` run once a week, not only those that CI runs for each pull request.
 - 2026-12-25: two faults that measured every reader but Timelake's own too long (#560): the results are marked, from
   `bench/results/faults.json`.
+- 2026-12-26: one rule for what a query's time covers, with a test for every reader (#560). TimescaleDB and QuestDB answer
+  in PostgreSQL's binary format, and InfluxDB over Arrow Flight. Runs have `clock` in their header, and the charts over
+  time show where it changed.

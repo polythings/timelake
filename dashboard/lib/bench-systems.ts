@@ -236,7 +236,7 @@ export const READER_INFO: Record<string, string> = {
   postgres: "SQL over PostgreSQL's protocol.",
   clickhouse: "ClickHouse's own SQL over HTTP.",
   questdb: "QuestDB's SQL over the PostgreSQL protocol.",
-  influxdb3: "InfluxDB's SQL over HTTP.",
+  influxdb3: "InfluxDB's SQL over Arrow Flight, as its Python client asks (before 2026-12-26 over HTTP, in Parquet).",
 }
 
 /** Pairs whose meaning isn't just the system's and the reader's. */
