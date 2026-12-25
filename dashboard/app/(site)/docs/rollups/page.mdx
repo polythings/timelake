@@ -165,6 +165,7 @@ That needs a record of all partitions that were dropped since the rollup was cre
 
 - if Timelake 0.7.0 or older created the rollup, or
 - if such a version, or another program, did more than add rows to the raw table after that, such as a compaction, or
+- if the raw table had another rollup when this one was created, and that one was out of use on a table from 0.7.0 or older that had no record yet, or
 - if the rollup was created from, or refreshed with, a snapshot that a rollback has taken out of the raw table's history.
 
 Then nothing is deleted, and the rollup is out of use. `REFRESH`, `maintain`, and `timelake info` on the rollup say so. As long as it is, `maintain` also keeps all partitions of the raw table past its retention, since a rollup that is created again needs their rows. `--no-rollups` drops them. There are two ways out:

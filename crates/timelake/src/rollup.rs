@@ -868,17 +868,17 @@ fn another_source(raw: &Table, rollup: &Table) -> Option<String> {
     (!known).then(|| format!("{name} doesn't list it as one of its rollups, so it seems to have rows of another table"))
 }
 
-/// Whether `raw` has a record of each partition that was dropped since `rollup` was created. This version records each
-/// drop. An earlier one or another program can drop some without a word, but not without a commit that
-/// [`Table::by_field_id_after`] knows of. If the rollup was created from a snapshot that a rollback took out of the
-/// history, it can have rows that were dropped on the way to the current one.
+/// Whether `raw` has a record of each partition that was dropped since `rollup` was created. If there was one then, this
+/// version has added each drop to it. An earlier release or another program can drop some without a word, but not
+/// without a commit that [`Table::by_field_id_after`] knows of. If the rollup was created from a snapshot that a
+/// rollback took out of the history, it can have rows that were dropped on the way to the current one.
 fn drops_are_recorded(raw: &Table, rollup: &Table) -> bool {
     let recorded = |created| raw.by_field_id_after() <= created && !raw.contract().rolled_back.contains(created);
-    created_after(rollup).is_some_and(recorded)
+    raw.contract().dropped_before.is_some() && created_after(rollup).is_some_and(recorded)
 }
 
 /// The sequence number of the raw table's snapshot that `rollup` was created from, or of the oldest one that a refresh
-/// has read since.
+/// has read since. `None` if an earlier release created it, or if the raw table had no record of drops then.
 fn created_after(rollup: &Table) -> Option<i64> {
     rollup.metadata().properties().get(property::ROLLUP_CREATED_AFTER)?.parse().ok()
 }
@@ -1173,9 +1173,17 @@ pub(crate) async fn create(
     let interval = Contract::from_properties(&properties)?.rollup_refresh_interval;
     check_retention(name, def.width, interval, raw.name(), raw.contract())?;
     let mut definition = def.properties()?;
-    let last = raw.metadata().last_sequence_number();
-    let created_after = raw.current_snapshot().map_or(last, |snapshot| snapshot.sequence_number());
-    definition.insert(property::ROLLUP_CREATED_AFTER.into(), created_after.to_string());
+    // Boxed, or the future of every statement has its size.
+    let begun = Box::pin(begin_record(raw)).await?;
+    let raw = begun.as_ref().map_or(raw, |begun| &begun.table);
+    // The first rollup begins the record. If there are others, and it can't begin, the shared writer's retention adds no
+    // drop to it. One that begins later can lack those that only this rollup shows. So nothing says then that all drops
+    // since now are recorded.
+    if raw.contract().dropped_before.is_some() || raw.contract().rollups.is_empty() {
+        let last = raw.metadata().last_sequence_number();
+        let created_after = raw.current_snapshot().map_or(last, |snapshot| snapshot.sequence_number());
+        definition.insert(property::ROLLUP_CREATED_AFTER.into(), created_after.to_string());
+    }
     definition.extend([of_table(raw)]);
     lake.create_table_with(name, schema, opts, definition).await?;
     // Compute before registering, so appends to the raw table meanwhile don't start a second full

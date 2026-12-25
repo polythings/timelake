@@ -7,7 +7,7 @@ use futures::StreamExt;
 
 use super::deleted_rows::{HOUR, change_rows, check_buckets, of_day, refresh_only, refreshed};
 use super::rewritten::rewrite_with;
-use super::tests::{check_answers, create_rollup, days, days_ago, stored};
+use super::tests::{before_retention, check_answers, create_rollup, days, days_ago, maintain, stored};
 use super::*;
 use crate::testing::{
     Cut, FaultyStore, Op, answer, away_from_midnight, batch, change_metadata, faulty_lake, no_maintenance, opts,
@@ -86,6 +86,44 @@ async fn a_refresh_that_stops_leaves_no_part() {
     });
     let unknown = runs.buffer_unordered(8).filter(|run| std::future::ready(*run.as_ref().unwrap())).count().await;
     assert!(unknown > 0, "no commit got through without an answer");
+}
+
+/// The first refresh of a rollup takes all rows, also those from before a recorded drop, which came again after it. If it
+/// stops at any of its requests, the next one does the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_refresh_that_stopped_leaves_no_old_rows_out() {
+    let healthy = before_retention(&[], "8d", &[12, 11, 1], &[0]).await;
+    assert_eq!(maintain(&healthy).await.unwrap().partitions_dropped, 2);
+    let t = reopen(&healthy).table("iot.r").await.unwrap();
+    let t = t.set_properties(&[("retention", None)]).await.unwrap();
+    assert!(t.contract().dropped_before.is_some());
+    t.append(&[days(&[12, 11], 3, &[1])], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    let create = async |store: &Arc<FaultyStore>| {
+        let done = answer(&Session::new(reopen(store)), &create_rollup("r_hour", "1 hour")).await;
+        crate::flush().await;
+        done
+    };
+    let whole = healthy.fork();
+    whole.cut(None);
+    create(&whole).await.unwrap();
+    let (requests, want) = (whole.requests(), stored(&whole, "r_hour").await);
+    for request in 1..=requests {
+        for takes_effect in [false, true] {
+            let cut = Cut { request, takes_effect, stays_down: true };
+            let store = healthy.fork();
+            store.cut(Some(cut));
+            let created = create(&store).await;
+            store.cut(None);
+            let refreshed = answer(&Session::new(reopen(&store)), "REFRESH MATERIALIZED ROLLUP iot.r_hour").await;
+            if refreshed.is_err() {
+                assert!(created.is_err(), "{cut:?}");
+                create(&store).await.unwrap();
+            }
+            crate::flush().await;
+            assert_eq!(stored(&store, "r_hour").await, want, "{cut:?}");
+        }
+    }
 }
 
 /// A refresh from before a rollback commits after one from after it. It has to begin again, from the raw table as it is

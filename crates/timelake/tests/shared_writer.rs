@@ -2852,6 +2852,62 @@ async fn the_shared_retention_leaves_the_first_record_to_the_engine() {
     assert_eq!(dropped_before().await, Some(today - 57 * DAY));
 }
 
+/// The same drop on a table whose first rollup is out of use, so that its record can't begin. A rollup that was created
+/// then has the dropped rows, and nothing tells that they were dropped. Once another program has rewritten it, too, it's
+/// not started over, which would delete them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewritten_rollup_keeps_what_the_shared_retention_dropped() {
+    use timelake_format::maintain::maintain;
+
+    common::away_from_midnight().await;
+    let (dir, lake) = temp_lake();
+    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+    let create = |name: &str, width: &str| {
+        format!(
+            "CREATE MATERIALIZED ROLLUP iot.{name} AS SELECT device, time_bucket(INTERVAL '{width}', time) AS bucket,
+             count(*) AS n FROM iot.r GROUP BY device, bucket"
+        )
+    };
+    let another_program_writes = async |name: &str| {
+        let rollup = reopen(&dir).table(name).await.unwrap();
+        change_metadata(&dir, &rollup, |metadata| {
+            let current = metadata["current-snapshot-id"].clone();
+            let snapshots = metadata["snapshots"].as_array_mut().unwrap();
+            let newest = snapshots.iter_mut().find(|s| s["snapshot-id"] == current).unwrap();
+            newest["summary"].as_object_mut().unwrap().retain(|key, _| !key.starts_with("timelake."));
+        });
+        let _ = std::fs::remove_file(dir.path().join(name.replace('.', "/")).join("metadata/timelake-head"));
+    };
+    let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    rows(&Session::new(lake), &create("r_day", "1 day")).await;
+    let t = t.append(&[batch(today - 60 * DAY, 60, DAY, 2, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+    let (t, _) = t.maintain(MaintainOptions::default()).await.unwrap();
+    timelake::flush().await;
+    change_metadata(&dir, &t, |metadata| {
+        metadata["properties"].as_object_mut().unwrap().remove(property::DROPPED_BEFORE);
+    });
+    let _ = std::fs::remove_file(dir.path().join("iot/r/metadata/timelake-head"));
+    another_program_writes("iot.r_day").await;
+
+    rows(&Session::new(reopen(&dir)), &create("r_hour", "1 hour")).await;
+    let t = reopen(&dir).table("iot.r").await.unwrap();
+    t.set_properties(&[("retention", Some("57d"))]).await.unwrap();
+    timelake::flush().await;
+    let host = EngineHost::new(&reopen(&dir));
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    let (_, report) = maintain(&&host, state, &MaintainOptions::default()).await.unwrap();
+    assert_eq!(report.partitions_dropped, 3);
+    assert_eq!(reopen(&dir).table("iot.r").await.unwrap().contract().dropped_before, None);
+
+    another_program_writes("iot.r_hour").await;
+    let s = Session::new(reopen(&dir));
+    let refreshed = s.sql("REFRESH MATERIALIZED ROLLUP iot.r_hour").await;
+    timelake::flush().await;
+    let s = Session::new(reopen(&dir));
+    assert_eq!(scalar_i64(&s, "SELECT sum(n) FROM iot.r_hour").await, 120);
+    assert!(refreshed.is_err_and(|e| e.to_string().contains("another program wrote to it last")));
+}
+
 /// Of two expiries that find the same snapshots, one publishes. The other leaves nothing: its lists
 /// go, and the winner's stay until their files are due, whichever writer it is.
 #[tokio::test(flavor = "multi_thread")]

@@ -204,6 +204,85 @@ async fn a_rewritten_rollup_that_was_created_after_an_earlier_release_starts_ove
     assert_eq!(has(&store).await, want);
 }
 
+/// `iot.r` of an earlier release with the days 12 to 10, 1, and 0, and its rollup of days. There is no record.
+async fn from_an_earlier_release() -> Arc<FaultyStore> {
+    let store = before_retention(&WIDTHS[1..2], "3650d", &[12, 11, 10, 1, 0], &[0]).await;
+    without_record(&store).await;
+    by_an_earlier_release(&store).await;
+    change_properties(&store, "iot.r_day", &[], &[property::ROLLUP_CREATED_AFTER]).await;
+    store
+}
+
+/// `iot.r` drops the days 12 to 10, and refreshes no rollup.
+async fn drop_three_days(store: &Arc<FaultyStore>) {
+    change_properties(store, "iot.r", &[(property::RETENTION.into(), "8d".into())], &[]).await;
+    let options = MaintainOptions { rollups: RollupRefresh::Never, ..MaintainOptions::default() };
+    assert_eq!(maintain_with(store, options).await.unwrap().partitions_dropped, 3);
+}
+
+/// The rollup of the earlier release is out of use, so that nothing tells whether that release dropped partitions, and
+/// the record can't begin. A rollup that is created then can miss drops in the record. So it loses no bucket, and once
+/// another program has rewritten it, it's out of use, too. `after_the_drop` changes what the drop leaves.
+async fn check_created_without_a_record(after_the_drop: impl AsyncFnOnce(&Arc<FaultyStore>)) {
+    let store = from_an_earlier_release().await;
+    rewrite(&store, "r_day").await;
+    answer(&Session::new(reopen(&store)), &create_rollup("r_hour", "1 hour")).await.unwrap();
+    crate::flush().await;
+    assert_eq!(reopen(&store).table("iot.r").await.unwrap().contract().dropped_before, None);
+    let want = has(&store).await;
+    drop_three_days(&store).await;
+    after_the_drop(&store).await;
+    rewrite(&store, "r_hour").await;
+    let _ = answer(&Session::new(reopen(&store)), "REFRESH MATERIALIZED ROLLUP iot.r_hour").await;
+    crate::flush().await;
+    assert_eq!(has(&store).await, want);
+    check_out_of_use(&store, &WIDTHS[..2], "created without a record").await;
+    assert_eq!(has(&store).await, want);
+    check_answers(&store, "created without a record").await;
+}
+
+/// The TypeScript writer leaves the first record to the engine, so a drop by it has none.
+#[tokio::test]
+async fn a_rewritten_rollup_keeps_what_a_drop_without_a_record_took() {
+    check_created_without_a_record(without_record).await;
+}
+
+/// After such a drop, a record begins that has only an earlier one.
+#[tokio::test]
+async fn a_rewritten_rollup_keeps_what_was_dropped_before_the_record_began() {
+    away_from_midnight().await;
+    let begins = (property::DROPPED_BEFORE.to_string(), (days_ago(12) / 1000).to_string());
+    check_created_without_a_record(async |store| change_properties(store, "iot.r", &[begins], &[]).await).await;
+}
+
+/// The engine writes a record with each drop, also with the first one.
+#[tokio::test]
+async fn a_rewritten_rollup_keeps_what_the_engine_dropped_without_an_earlier_record() {
+    check_created_without_a_record(async |store| {
+        let raw = reopen(store).table("iot.r").await.unwrap();
+        assert_eq!(raw.contract().dropped_before, Some(days_ago(9)));
+    })
+    .await;
+}
+
+/// If the rollup of the earlier release can be used, it tells what was dropped. So the record begins with the next
+/// rollup, also if nobody has maintained the table yet, and that one starts over once another program has rewritten it.
+#[tokio::test]
+async fn a_second_rollup_begins_the_record() {
+    let store = from_an_earlier_release().await;
+    answer(&Session::new(reopen(&store)), &create_rollup("r_hour", "1 hour")).await.unwrap();
+    crate::flush().await;
+    assert!(reopen(&store).table("iot.r").await.unwrap().contract().dropped_before.is_some());
+    maintain(&store).await.unwrap();
+    let want = has(&store).await;
+    drop_three_days(&store).await;
+    append(&store, &[11], 1).await;
+    rewrite(&store, "r_hour").await;
+    assert_eq!(maintain(&store).await.unwrap().rollups_refreshed, 2);
+    assert_eq!(has(&store).await, want);
+    check_answers(&store, "a second rollup").await;
+}
+
 /// A rollup that is out of use doesn't tell what was dropped, and the others don't ask it. They take a late reading for
 /// a day past the retention that is still there.
 #[tokio::test]
@@ -390,23 +469,25 @@ async fn a_rewritten_rollup_keeps_a_week_that_retention_has_cut() {
     }
 }
 
-/// A table that began in the middle of a week, and got readings of an earlier day later. This version made all commits,
-/// so nothing was dropped, whether a record says so or not: a rewritten rollup starts over.
+/// A table that began in the middle of a week, and got readings of an earlier day later. The record says that nothing
+/// was dropped, so a rewritten rollup starts over. Without a record, it doesn't.
 #[tokio::test]
 async fn a_rewritten_rollup_of_a_table_that_dropped_nothing_starts_over() {
     let store = before_retention(&WIDTHS, "3650d", &[3, 2, 1, 0], &[0]).await;
     maintain(&store).await.unwrap();
-    for (age, recorded) in [(5, true), (9, false)] {
+    for age in [5, 9] {
         append(&store, &[age], 1).await;
         maintain(&store).await.unwrap();
         for (name, _) in WIDTHS {
             rewrite(&store, name).await;
         }
         append(&store, &[age], 2).await;
-        if !recorded {
+        if age == 5 {
+            assert_eq!(maintain(&store).await.unwrap().rollups_refreshed, 3, "{age}");
+        } else {
             without_record(&store).await;
+            check_out_of_use(&store, &WIDTHS, "no record").await;
         }
-        assert_eq!(maintain(&store).await.unwrap().rollups_refreshed, 3, "{age}");
         check_answers(&store, &format!("a reading from {age} days ago")).await;
     }
 }
