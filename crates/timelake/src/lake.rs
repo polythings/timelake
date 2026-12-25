@@ -122,7 +122,7 @@ impl Lake {
         Self::new(storage, root, None)
     }
 
-    fn new(storage: Storage, root: &str, warning: Option<String>) -> Self {
+    pub(crate) fn new(storage: Storage, root: &str, warning: Option<String>) -> Self {
         Self {
             inner: Arc::new(LakeInner {
                 caches: Caches::new(storage.metadata_cache_bytes()),

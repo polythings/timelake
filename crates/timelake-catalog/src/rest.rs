@@ -4,34 +4,41 @@
 pub(crate) mod answer;
 mod types;
 
+use axum::Json;
 use axum::Router;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{Method, StatusCode, Uri};
-use axum::routing::get;
+use axum::routing::{get, post};
 use timelake::{Lake, TableName};
 
 use self::answer::{Answer, NoContent, Read, json};
 use self::types::{
-    Config, ConfigQuery, ErrorBody, ListNamespaces, ListTables, LoadQuery, LoadTable, Namespace, NamespaceProperties,
-    NamespacesQuery, table_name,
+    CommitTable, CommitTransaction, Config, ConfigQuery, ErrorBody, ListNamespaces, ListTables, LoadQuery, LoadTable,
+    Namespace, NamespaceProperties, NamespacesQuery, table_name,
 };
 use crate::catalog::Catalog;
 use crate::error::Error;
 
 /// What a client is told that it can call (`GET /v1/config`): the rest of the API isn't there, and a client that reads
 /// this won't try it.
-const ENDPOINTS: [&str; 6] = [
+const ENDPOINTS: [&str; 8] = [
     "GET /v1/{prefix}/namespaces",
     "GET /v1/{prefix}/namespaces/{namespace}",
     "HEAD /v1/{prefix}/namespaces/{namespace}",
     "GET /v1/{prefix}/namespaces/{namespace}/tables",
     "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
     "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+    "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+    "POST /v1/{prefix}/transactions/commit",
 ];
 
+/// The most that a request can hold. A commit has no rows, and grows with a table's columns and with the snapshots that it
+/// expires.
+pub(crate) const MAX_REQUEST_BYTES: usize = 8 << 20;
+
 /// The REST API of `catalog`, to serve over HTTP or to call in-process as a [`tower::Service`]. It
-/// doesn't ask who a client is, as [`serve`](crate::serve) does: whoever reaches it can read every table of the
-/// warehouse.
+/// doesn't ask who a client is, as [`serve`](crate::serve) does: whoever reaches it can read and change every
+/// table of the warehouse.
 ///
 /// [`tower::Service`]: https://docs.rs/tower/latest/tower/trait.Service.html
 pub fn router(catalog: Catalog) -> Router {
@@ -40,7 +47,9 @@ pub fn router(catalog: Catalog) -> Router {
         .route("/v1/namespaces", get(list_namespaces))
         .route("/v1/namespaces/{namespace}", get(load_namespace).head(namespace_exists))
         .route("/v1/namespaces/{namespace}/tables", get(list_tables))
-        .route("/v1/namespaces/{namespace}/tables/{table}", get(load_table).head(table_exists))
+        .route("/v1/namespaces/{namespace}/tables/{table}", get(load_table).head(table_exists).post(commit))
+        .route("/v1/transactions/commit", post(commit_transaction))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .fallback(unsupported)
         .method_not_allowed_fallback(unsupported)
         .with_state(catalog)
@@ -109,6 +118,29 @@ async fn load_table(
 
 async fn table_exists(State(catalog): State<Catalog>, path: InPath) -> NoContent {
     catalog.table(&in_path(path)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn commit(
+    State(catalog): State<Catalog>,
+    path: InPath,
+    Read(Json(change)): Read<Json<CommitTable>>,
+) -> Answer<LoadTable> {
+    let name = in_path(path)?;
+    json(LoadTable::of(&catalog.commit(&name, change.commit()).await?, LoadQuery::default())?)
+}
+
+async fn commit_transaction(
+    State(catalog): State<Catalog>,
+    Read(Json(transaction)): Read<Json<CommitTransaction>>,
+) -> NoContent {
+    let Ok([change]) = <[CommitTable; 1]>::try_from(transaction.table_changes) else {
+        let why = "a transaction can change one table here: every table has its own current version in the bucket, and \
+                   there is no step that changes two at once";
+        return Err(Error::Unsupported(why.into()).into());
+    };
+    let name = change.name()?;
+    catalog.commit(&name, change.commit()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
