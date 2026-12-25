@@ -4,7 +4,10 @@
 #   bench/infra/weekly.sh start [commit] [profile]   start the instance and the run of profiles/weekly.toml (or
 #                                          another profile) at a commit (default HEAD, which must be pushed); the
 #                                          instance stops itself when done
-#   bench/infra/weekly.sh collect          copy finished run files from the bucket into bench/results/runs
+#   bench/infra/weekly.sh collect          copy finished run files from the bucket into bench/results/runs, and warn
+#                                          about the files of runs that broke off
+#   bench/infra/weekly.sh missed           fail if the last run failed or broke off, or if yesterday's start never
+#                                          came (needs gh and GH_REPO)
 # One-time setup of the stack: bench/infra/README.md, "Weekly runs".
 set -Eeuo pipefail  # -E: functions inherit the ERR trap
 cd "$(dirname "$0")"
@@ -58,6 +61,17 @@ start() {
   trap - ERR
 }
 
+# unfinished <file>: warns about a run file without an end record once it hasn't changed for a day (sync keeps the
+# bucket's time).
+unfinished() {
+  local last
+  [ -n "$(find "$1" -mmin +1440)" ] || return 0
+  last=$(tail -n 1 "$1")
+  last=${last:0:300}
+  echo "::warning title=A run broke off::$(basename "$1") has no end record, and hasn't changed for a day." \
+    "Its last record: ${last//\%/%25}"
+}
+
 # Run files reach the bucket after each run; only complete ones (with an end record) that aren't in the repository yet
 # are copied. A published run file is never replaced: later fixes to it (such as backfilled costs) stay.
 collect() {
@@ -66,15 +80,59 @@ collect() {
   aws s3 sync "s3://$(output DataBucket)/_out/runs" "$tmp" --only-show-errors
   for f in "$tmp"/*.jsonl; do
     [ -e "$f" ] || continue
-    grep -q '"kind": "end"' "$f" || continue
     [ -e "../results/runs/$(basename "$f")" ] && continue
+    grep -q '"kind": "end"' "$f" || { unfinished "$f"; continue; }
     cp "$f" ../results/runs/ && echo "new: $(basename "$f")"
   done
   rm -rf "$tmp"
 }
 
+# ended <workflow run> <time>: how the benchmark ended that this workflow run started at this time (UTC, as
+# 2026-12-24T13:00:21Z). remote.sh leaves the mark <stage>.done or <stage>.failed with the logs in the bucket, and the
+# marks of earlier runs stay there.
+ended() {
+  local marks state
+  marks=$(aws s3api list-objects-v2 --bucket "$(output DataBucket)" --prefix _out/logs/ \
+    --query 'Contents[].[LastModified, Key]' --output text \
+    | awk -v since="${2%Z}" 'substr($1, 1, 19) >= since && $2 ~ /\.(done|failed)$/ { print $2 }')
+  case $marks in
+    *.failed*) echo "::error::The run that $1 started failed: see _out/logs in the bucket (bench/infra/fetch.sh)."; return 1 ;;
+    *.done*) echo "the run that $1 started is done"; return ;;
+  esac
+  state=$(aws ec2 describe-instances --instance-ids "$(output InstanceId)" \
+    --query 'Reservations[0].Instances[0].State.Name' --output text)
+  case $state in
+    pending | running) echo "the run that $1 started isn't done yet" ;;
+    *) echo "::error::The run that $1 started broke off: its instance is $state, and it left no mark that it's done."; return 1 ;;
+  esac
+}
+
+# Looks at the newest start since yesterday. One that failed is as good as none.
+missed() {
+  local yesterday run start
+  yesterday=$(date -u -d yesterday +%F 2> /dev/null || date -u -v-1d +%F)  # GNU's, or macOS'
+  for run in $(gh run list --workflow bench-weekly.yml --created ">=$yesterday" --limit 100 --json databaseId \
+    --jq '.[].databaseId'); do
+    start=$(gh run view "$run" --json jobs \
+      --jq '.jobs[] | select(.name == "Start the run") | "\(.conclusion) \(.startedAt)"')
+    case $start in
+      "success "*) ended "$run" "${start#* }"; return ;;
+      " "*) echo "$run is still starting a run"; return ;;
+    esac
+  done
+  case "$(date -u +%u)" in
+    2 | 5)
+      echo "::error::No run has started since $yesterday, when one was due: GitHub skipped the start, or it failed." \
+        "Start it by hand: Actions, Weekly benchmark, Run workflow."
+      return 1
+      ;;
+    *) echo "no start was due yesterday" ;;
+  esac
+}
+
 case ${1:-} in
   start) start "${2:-}" "${3:-}" ;;
   collect) collect ;;
-  *) sed -n '2,8p' "$0"; exit 2 ;;
+  missed) missed ;;
+  *) sed -n '2,11p' "$0"; exit 2 ;;
 esac
