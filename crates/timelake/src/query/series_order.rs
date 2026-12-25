@@ -7,13 +7,17 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, JoinType};
+use datafusion::config::ConfigOptions;
 use datafusion::datasource::provider_as_source;
 use datafusion::error::Result as DfResult;
-use datafusion::logical_expr::LogicalPlan;
 use datafusion::logical_expr::expr::Sort;
+use datafusion::logical_expr::{Aggregate, BinaryExpr, Extension, LogicalPlan, Operator, Window};
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion::prelude::Expr;
 
+use super::asof::AsofJoin;
+use super::in_time_order::InTimeOrder;
 use super::provider::{Kind, TimelakeProvider};
 use super::rollup::unalias;
 use super::runs::over_readings;
@@ -60,7 +64,7 @@ impl From<Setting> for Order {
 }
 
 /// The optimizer rule: the Timelake scans under a signal aggregate over readings read in series
-/// order.
+/// order, and other inputs of one brought into the order of the time ([`InTimeOrder`]).
 #[derive(Debug)]
 pub(super) struct SeriesOrder;
 
@@ -71,41 +75,83 @@ impl OptimizerRule for SeriesOrder {
 
     fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> DfResult<Transformed<LogicalPlan>> {
         let options = config.options();
-        let options = options.as_ref();
-        plan.transform_down(|node| {
-            let wants: Box<Wants<'_>> = match &node {
-                LogicalPlan::Aggregate(a) if a.aggr_expr.iter().any(|e| over_readings(e, a.input.schema())) => {
-                    Box::new(|p| Some(SERIES_ORDER.of(options, p.table().contract()).into()))
-                }
-                LogicalPlan::Window(w) => {
-                    let windows: Vec<(HashSet<String>, String)> =
-                        w.window_expr.iter().filter_map(series_window).collect();
-                    if windows.is_empty() {
-                        return Ok(Transformed::no(node));
-                    }
-                    Box::new(move |p| {
-                        let contract = p.table().contract();
-                        let keys: HashSet<String> = contract.series_key.iter().cloned().collect();
-                        let fits = windows
-                            .iter()
-                            .any(|(by, order)| *by == keys && contract.time_column.as_ref() == Some(order));
-                        match WINDOW_SERIES_ORDER.of(options, contract) {
-                            AutoBool::False => None,
-                            AutoBool::True => fits.then_some(Order::Merge),
-                            AutoBool::Auto => fits.then_some(Order::MergeOnePartition),
-                        }
-                    })
-                }
-                _ => return Ok(Transformed::no(node)),
-            };
-            let marked = node.map_children(|child| child.transform_up(|n| Ok(mark(n, &wants))))?;
-            Ok(Transformed::new(marked.data, marked.transformed, TreeNodeRecursion::Jump))
+        plan.transform_down_with_subqueries(|node| match node {
+            LogicalPlan::Aggregate(aggregate) => in_time_order(aggregate, &options),
+            LogicalPlan::Window(window) => scans_under_window(window, &options),
+            node => Ok(Transformed::no(node)),
         })
     }
 }
 
+/// `aggregate` with the readings of its functions over runs in the order of their time, if it has such functions.
+fn in_time_order(aggregate: Aggregate, options: &ConfigOptions) -> DfResult<Transformed<LogicalPlan>> {
+    let input = &aggregate.input;
+    let times: Vec<&Expr> = aggregate.aggr_expr.iter().filter_map(|e| over_readings(e, input.schema())).collect();
+    let Some(&time) = times.first() else { return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate))) };
+    let wants = |p: &TimelakeProvider| Some(SERIES_ORDER.of(options, p.table().contract()).into());
+    let marked = if SERIES_ORDER.session(options) == Some(Setting::Segments) {
+        mark_all(LogicalPlan::clone(input), &wants)?
+    } else {
+        let mut ways = times.iter().map(|time| way_to_scan(input, column_of(time)?));
+        let way = ways.next().flatten().filter(|way| ways.all(|other| other.as_ref() == Some(way)));
+        let marked = match &way {
+            Some(way) => mark_at(LogicalPlan::clone(input), &way.children, &wants)?,
+            None => Transformed::no(LogicalPlan::clone(input)),
+        };
+        if way.is_some_and(|way| way.keeps_order) || is_in_time_order(input) {
+            marked
+        } else {
+            let sets = aggregate.group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_)));
+            let groups = if sets { vec![] } else { aggregate.group_expr.iter().map(|e| unalias(e).clone()).collect() };
+            let node = InTimeOrder { input: marked.data, time: time.clone(), groups };
+            Transformed::yes(LogicalPlan::Extension(Extension { node: Arc::new(node) }))
+        }
+    };
+    marked.map_data(|input| {
+        let Aggregate { group_expr, aggr_expr, schema, .. } = aggregate;
+        Ok(LogicalPlan::Aggregate(Aggregate::try_new_with_schema(Arc::new(input), group_expr, aggr_expr, schema)?))
+    })
+}
+
+/// `window` with the Timelake scans under it read in series order, if it goes through each series in the order of time.
+fn scans_under_window(window: Window, options: &ConfigOptions) -> DfResult<Transformed<LogicalPlan>> {
+    let windows: Vec<(HashSet<String>, String)> = window.window_expr.iter().filter_map(series_window).collect();
+    if windows.is_empty() {
+        return Ok(Transformed::no(LogicalPlan::Window(window)));
+    }
+    let wants = |p: &TimelakeProvider| {
+        let contract = p.table().contract();
+        let keys: HashSet<String> = contract.series_key.iter().cloned().collect();
+        let fits = windows.iter().any(|(by, order)| *by == keys && contract.time_column.as_ref() == Some(order));
+        match WINDOW_SERIES_ORDER.of(options, contract) {
+            AutoBool::False => None,
+            AutoBool::True => fits.then_some(Order::Merge),
+            AutoBool::Auto => fits.then_some(Order::MergeOnePartition),
+        }
+    };
+    LogicalPlan::Window(window).map_children(|child| mark_all(child, &wants))
+}
+
 /// How a node needs a Timelake scan read, if it does.
 type Wants<'a> = dyn Fn(&TimelakeProvider) -> Option<Order> + 'a;
+
+/// `plan` with every Timelake scan in it marked as `wants` says, but for those under an aggregate, which has an order
+/// of its own.
+fn mark_all(plan: LogicalPlan, wants: &Wants<'_>) -> DfResult<Transformed<LogicalPlan>> {
+    plan.transform_down(|node| match node {
+        LogicalPlan::Aggregate(_) => Ok(Transformed::new(node, false, TreeNodeRecursion::Jump)),
+        node => Ok(mark(node, wants)),
+    })
+}
+
+/// `plan` with the scan marked that following `children`, from its own to the scan, leads to.
+fn mark_at(plan: LogicalPlan, children: &[usize], wants: &Wants<'_>) -> DfResult<Transformed<LogicalPlan>> {
+    let Some((next, rest)) = children.split_first() else { return Ok(mark(plan, wants)) };
+    let mut position = 0..;
+    plan.map_children(|child| {
+        if position.next() == Some(*next) { mark_at(child, rest, wants) } else { Ok(Transformed::no(child)) }
+    })
+}
 
 /// `node` with its Timelake scan reading in series order, if `wants` says so.
 fn mark(node: LogicalPlan, wants: &Wants<'_>) -> Transformed<LogicalPlan> {
@@ -118,6 +164,85 @@ fn mark(node: LogicalPlan, wants: &Wants<'_>) -> Transformed<LogicalPlan> {
     let mut scan = scan.clone();
     scan.source = provider_as_source(Arc::new(p.in_series_order(order)));
     Transformed::yes(LogicalPlan::TableScan(scan))
+}
+
+/// The way from a plan down to the Timelake scan whose time a column of the plan is.
+#[derive(Debug, PartialEq, Eq)]
+struct Way {
+    /// Which child to take at each plan on the way.
+    children: Vec<usize>,
+    /// Whether every plan on the way hands the rows on as they come. A join may not: it can split them by its keys, or
+    /// collect them to stream the other side.
+    keeps_order: bool,
+}
+
+/// The way from `plan` to the scan whose time `column` of it is; `None` if it is another column, or if a plan on the way
+/// makes new rows or puts them in an order of its own.
+fn way_to_scan(plan: &LogicalPlan, column: &Column) -> Option<Way> {
+    way_from(plan, plan.schema().index_of_column(column).ok()?)
+}
+
+/// [`way_to_scan`], for the column at `position`.
+fn way_from(plan: &LogicalPlan, position: usize) -> Option<Way> {
+    let on = |child: usize, input: &LogicalPlan, position: usize| {
+        let mut way = way_from(input, position)?;
+        way.children.insert(0, child);
+        Some(way)
+    };
+    match plan {
+        LogicalPlan::TableScan(scan) => {
+            let provider = TimelakeProvider::of_scan(scan).filter(|p| p.kind() == Kind::Data)?;
+            let is_time =
+                provider.table().contract().time_column.as_ref() == Some(plan.schema().field(position).name());
+            is_time.then_some(Way { children: vec![], keeps_order: true })
+        }
+        LogicalPlan::Projection(p) => {
+            on(0, &p.input, p.input.schema().index_of_column(column_of(&p.expr[position])?).ok()?)
+        }
+        LogicalPlan::Filter(f) => on(0, &f.input, position),
+        LogicalPlan::SubqueryAlias(a) => on(0, &a.input, position),
+        LogicalPlan::Join(join) => {
+            let left = join.left.schema().fields().len();
+            let way = match join.join_type {
+                JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => on(1, &join.right, position),
+                _ if position < left => on(0, &join.left, position),
+                JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => None,
+                _ => on(1, &join.right, position - left),
+            };
+            way.map(|way| Way { keeps_order: false, ..way })
+        }
+        LogicalPlan::Extension(e) if e.node.as_any().is::<AsofJoin>() => {
+            let left = e.node.inputs()[0];
+            (position < left.schema().fields().len()).then(|| on(0, left, position))?
+        }
+        _ => None,
+    }
+}
+
+/// Whether an earlier pass has already brought `plan`, an aggregate's input, into the order of the time.
+fn is_in_time_order(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Extension(e) => e.node.as_any().is::<InTimeOrder>(),
+        LogicalPlan::Projection(_) | LogicalPlan::Filter(_) | LogicalPlan::SubqueryAlias(_) => {
+            plan.inputs().into_iter().all(is_in_time_order)
+        }
+        _ => false,
+    }
+}
+
+/// The column that a time argument goes up with: it, another type of it, or a fixed time before or after it.
+fn column_of(e: &Expr) -> Option<&Column> {
+    match e {
+        Expr::Column(column) => Some(column),
+        Expr::Alias(alias) => column_of(&alias.expr),
+        Expr::Cast(cast) => column_of(&cast.expr),
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Plus | Operator::Minus, right })
+            if matches!(right.as_ref(), Expr::Literal(..)) =>
+        {
+            column_of(left)
+        }
+        _ => None,
+    }
 }
 
 /// The columns a window partitions by and the one it orders by, if it partitions by columns and
@@ -137,8 +262,8 @@ fn series_window(e: &Expr) -> Option<(HashSet<String>, String)> {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::{T0, answer, batch, faulty_lake, no_maintenance, opts, schema};
-    use crate::{AppendOptions, Session, TableOptions};
+    use crate::testing::{T0, answer, batch, faulty_lake, memory_table, no_maintenance, opts, schema};
+    use crate::{AppendOptions, Lake, Session, TableOptions};
 
     const SECOND: i64 = 1_000_000;
 
@@ -273,5 +398,202 @@ mod tests {
             answers.push(answer(&s, sql).await.unwrap());
         }
         assert_eq!(answers[0], answers[1]);
+    }
+
+    /// A session of `lake` with this many partitions, whatever the machine has.
+    async fn with_partitions(lake: &Lake, partitions: usize) -> Session {
+        let s = Session::new(lake.clone());
+        s.sql(&format!("SET datafusion.execution.target_partitions = {partitions}")).await.unwrap();
+        s
+    }
+
+    /// One small file of 2 devices and 60,000 seconds: more batches than most of the partitions tested, and too few
+    /// bytes for DataFusion to split it. With each device's integral, from the definition.
+    async fn one_small_file() -> (Lake, [f64; 2]) {
+        let value = |i: i64, device: i32| ((i * 7 + i64::from(device)) % 100) as f64;
+        let rows: Vec<(i64, i32, f64)> =
+            (0..60_000).flat_map(|i| [1, 2].map(|d| (T0 + i * SECOND, d, value(i, d)))).collect();
+        let (lake, _) = faulty_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        t.append(&[batch(&rows)], AppendOptions::default()).await.unwrap();
+        // Each reading holds until the next, a second later.
+        (lake, [1, 2].map(|d| (0..59_999).map(|i| value(i, d)).sum()))
+    }
+
+    const PARTITIONS: [usize; 3] = [1, 4, 32];
+
+    /// The signal functions give the same whatever is between them and the table, and however many partitions there are.
+    #[tokio::test]
+    async fn readings_come_in_the_order_of_their_time() {
+        let (lake, integrals) = one_small_file().await;
+        let r = "SELECT device, time, value FROM iot.r";
+        let tags = "(VALUES (1, 'x'), (2, 'y')) t(d, name)";
+        let half = "'2026-01-01T08:00:00Z'";
+        let inputs = [
+            r.to_string(),
+            format!("{r} WHERE value >= 0"),
+            "SELECT DISTINCT device, time, value FROM iot.r".into(),
+            format!("{r} ORDER BY time DESC"),
+            format!("{r} ORDER BY time LIMIT 1000000"),
+            format!("{r} LIMIT 1000000"),
+            format!("{r} WHERE time < {half} UNION ALL {r} WHERE time >= {half}"),
+            "SELECT device, time, value, lead(value) OVER (PARTITION BY device ORDER BY time) AS n FROM iot.r".into(),
+            "SELECT device, time, value, row_number() OVER (ORDER BY value) AS n FROM iot.r".into(),
+            "SELECT device, date_bin('1 second', time) AS time, avg(value) AS value FROM iot.r GROUP BY 1, 2".into(),
+            "SELECT device, time + INTERVAL '1 day' AS time, value FROM iot.r".into(),
+            "SELECT a.device, a.time, a.value FROM iot.r a ASOF JOIN iot.r b MATCH_CONDITION (a.time >= b.time)
+                 ON a.device = b.device"
+                .into(),
+            "SELECT a.device, a.time, b.value FROM iot.r a JOIN iot.r b ON a.device = b.device AND a.time = b.time"
+                .into(),
+            format!("SELECT r.* FROM iot.r r JOIN {tags} ON r.device = t.d"),
+            format!("SELECT r.* FROM {tags} LEFT JOIN iot.r r ON r.device = t.d"),
+            format!("SELECT r.* FROM iot.r r LEFT JOIN {tags} ON r.device = t.d"),
+            format!("SELECT r.* FROM iot.r r CROSS JOIN {tags} WHERE t.d = 1"),
+            format!("{r} WHERE device IN (SELECT d FROM {tags})"),
+        ];
+        let [one, two] = integrals;
+        for partitions in PARTITIONS {
+            let s = with_partitions(&lake, partitions).await;
+            for input in &inputs {
+                let sql = format!(
+                    "SELECT device, integral(time, value) AS area FROM ({input}) GROUP BY device ORDER BY device"
+                );
+                let got = answer(&s, &sql).await.unwrap_or_else(|e| panic!("{partitions} partitions, {input}: {e}"));
+                assert!(got.contains(&format!("| 1      | {one:?} |")), "{partitions} partitions, {input}\n{got}");
+                assert!(got.contains(&format!("| 2      | {two:?} |")), "{partitions} partitions, {input}\n{got}");
+                let sql = format!("SELECT integral(time, value) AS area FROM ({input}) WHERE device = 1");
+                let got = answer(&s, &sql).await.unwrap_or_else(|e| panic!("{partitions} partitions, {input}: {e}"));
+                assert!(got.contains(&format!("| {one:?} |")), "{partitions} partitions, {input}\n{got}");
+            }
+        }
+    }
+
+    /// Rows of one time partition in two files that hold the same rows, so that they are merged. With a filter that
+    /// leaves one series, that series still isn't split; a table without a series key is one series.
+    #[tokio::test]
+    async fn copies_are_merged_without_splitting_a_series() {
+        for series_key in [vec!["device".to_string()], vec![]] {
+            let (lake, _) = faulty_lake();
+            let one = series_key.is_empty();
+            let o = TableOptions { series_key, dedup: Some(true), ..opts() };
+            let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+            let rows: Vec<(i64, i32, f64)> = (0..20_000)
+                .flat_map(|i| [1, 2].into_iter().take(if one { 1 } else { 2 }).map(move |d| (T0 + i * SECOND, d, 2.0)))
+                .collect();
+            let (t, _) = t.append(&[batch(&rows)], no_maintenance()).await.unwrap();
+            t.append(&[batch(&rows)], no_maintenance()).await.unwrap();
+            for partitions in PARTITIONS {
+                let s = with_partitions(&lake, partitions).await;
+                let sql = "SELECT device, integral(time, value) AS area FROM iot.r WHERE device = 1 GROUP BY device";
+                let got = answer(&s, sql).await.unwrap_or_else(|e| panic!("{partitions} partitions, {one}: {e}"));
+                assert!(got.contains("| 1      | 39998.0 |"), "{partitions} partitions, {one}\n{got}");
+            }
+        }
+    }
+
+    /// Groups that hold several series have no single signal. Read from a table, that is an error, as without a join.
+    #[tokio::test]
+    async fn groups_of_several_series_are_an_error() {
+        let (lake, _) = one_small_file().await;
+        for partitions in PARTITIONS {
+            let s = with_partitions(&lake, partitions).await;
+            for sql in [
+                "SELECT integral(time, value) FROM iot.r",
+                "SELECT device % 1 AS all, integral(time, value) FROM iot.r GROUP BY 1",
+                "SELECT site, integral(time, value) FROM iot.r JOIN (VALUES (1, 'x'), (2, 'x')) t(d, site) ON device = d
+                 GROUP BY site",
+            ] {
+                let err = answer(&s, sql).await.unwrap_err().to_string();
+                assert!(err.contains("overlap in time"), "{partitions} partitions, {sql}: {err}");
+            }
+        }
+    }
+
+    /// Readings of other tables, in any order, and queries that hide the aggregate from a rule that looks at the top.
+    #[tokio::test]
+    async fn readings_of_any_source_come_in_order() {
+        let (lake, [one, two]) = one_small_file().await;
+        let row = |i: i64| (T0 + i * SECOND, (i % 2) as i32, ((i / 2) % 9) as f64);
+        let rows = batch(&(0..5000).map(|i| row(i * 7919 % 5000)).collect::<Vec<_>>());
+        // 2,500 readings each, two seconds apart: of the values 0 to 8 in turns, the last one not held.
+        let area: f64 = (0..2499).map(|i| f64::from(i % 9) * 2.0).sum();
+        for partitions in PARTITIONS {
+            let s = with_partitions(&lake, partitions).await;
+            memory_table(&s, "other", rows.clone());
+            let sets = "GROUP BY GROUPING SETS ((device), (device, date_trunc('day', time)))";
+            for (sql, expected) in [
+                (
+                    "SELECT device, integral(time, value) FROM memory.t.other GROUP BY device".to_string(),
+                    format!("| {area:?} "),
+                ),
+                (format!("SELECT device, integral(time, value) FROM memory.t.other {sets}"), format!("| {area:?} ")),
+                (format!("SELECT device, integral(time, value) FROM iot.r {sets}"), format!("| {one:?} ")),
+                (
+                    "SELECT (SELECT integral(time, value) FROM iot.r WHERE device = 2) AS area".into(),
+                    format!("| {two:?} "),
+                ),
+                (
+                    "SELECT * FROM (VALUES (2)) t(d) JOIN (SELECT device, integral(time, value) AS area,
+                         gap_count(time, INTERVAL '1 minute'), flatline_count(time, value, INTERVAL '1 minute')
+                     FROM (SELECT DISTINCT * FROM iot.r) GROUP BY device) ON d = device"
+                        .into(),
+                    format!("| {two:?} "),
+                ),
+                (
+                    "SELECT device, lag(area) OVER (PARTITION BY device ORDER BY time) FROM (SELECT device,
+                         date_bin('1 day', time) AS time, integral(time, value) AS area FROM iot.r GROUP BY 1, 2)"
+                        .into(),
+                    "| 2 ".into(),
+                ),
+            ] {
+                let got = answer(&s, &sql).await.unwrap_or_else(|e| panic!("{partitions} partitions, {sql}: {e}"));
+                assert!(got.contains(&expected), "{partitions} partitions, {sql}\n{got}");
+            }
+        }
+    }
+
+    /// Rows are only sorted where the plan has none in their order: not under a filter, new columns, a bucket, or a join
+    /// with a table of tags. `segments` never sorts, so that a query fails instead.
+    #[tokio::test]
+    async fn rows_are_sorted_only_if_they_must_be() {
+        let (lake, _) = one_small_file().await;
+        let t = lake.create_table("iot.tags", &schema(), opts()).await.unwrap();
+        t.append(&[batch(&[(T0, 1, 5.0), (T0, 2, 5.0)])], AppendOptions::default()).await.unwrap();
+        let distinct = "SELECT device, integral(time, value) FROM (SELECT DISTINCT * FROM iot.r) GROUP BY device";
+        for partitions in PARTITIONS {
+            let s = with_partitions(&lake, partitions).await;
+            for (sorted, sql) in [
+                (false, "SELECT device, integral(time, value) FROM iot.r GROUP BY device"),
+                (false, "SELECT device, integral(time, value) FROM iot.r WHERE value > 3 GROUP BY device"),
+                (false, "SELECT device, date_bin('1 hour', time), integral(time, value) FROM iot.r GROUP BY 1, 2"),
+                (
+                    false,
+                    "SELECT r.device, integral(r.time, r.value > t.value) FROM iot.r r JOIN iot.tags t
+                     ON r.device = t.device WHERE t.value = 5 GROUP BY r.device",
+                ),
+                (
+                    false,
+                    "SELECT device, integral(time, value) FROM iot.r WHERE device IN (SELECT device FROM iot.tags)
+                     GROUP BY device",
+                ),
+                (
+                    false,
+                    "SELECT device, integral(time, value) FROM (SELECT *, lead(value) OVER (PARTITION BY device
+                     ORDER BY time) FROM iot.r WHERE value > 3) GROUP BY device",
+                ),
+                // In one partition, the groups of a DISTINCT come out in the order of the file.
+                (partitions > 1, distinct),
+            ] {
+                let plan = answer(&s, &format!("EXPLAIN {sql}")).await.unwrap();
+                assert_eq!(plan.contains("SortExec"), sorted, "{partitions} partitions\n{plan}");
+                answer(&s, sql).await.unwrap();
+            }
+            s.sql("SET timelake.series_order = 'segments'").await.unwrap();
+            assert!(!answer(&s, &format!("EXPLAIN {distinct}")).await.unwrap().contains("SortExec"));
+        }
+        let s = with_partitions(&lake, 4).await;
+        s.sql("SET timelake.series_order = 'segments'").await.unwrap();
+        assert!(answer(&s, distinct).await.unwrap_err().to_string().contains("overlap in time"));
     }
 }

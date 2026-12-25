@@ -449,7 +449,10 @@ impl datafusion::execution::context::QueryPlanner for Planner {
         session: &dyn datafusion::catalog::Session,
     ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
-        let planner = DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(super::asof::AsofPlanner)]);
+        let planner = DefaultPhysicalPlanner::with_extension_planners(vec![
+            Arc::new(super::asof::AsofPlanner),
+            Arc::new(super::in_time_order::InTimeOrderPlanner),
+        ]);
         let plan = async {
             check_time_buckets(logical_plan, session.config_options()).await?;
             let plan = split_map_entries(logical_plan)?;
