@@ -3773,27 +3773,35 @@ async fn shared_commit_onto_a_deleted_version_is_taken_back() {
     assert_eq!(values(dir.path()).await, expected((0..9).chain(100..130)));
 }
 
-/// The writer's version and the one after it are still there though they have expired: the deletes haven't
-/// arrived yet, or failed. The version that refuses the put is another writer's: a lost race.
+/// The writer's version and the two after it are still there though they have expired: the deletes haven't
+/// arrived yet, or failed. The last one was built on the version that refuses the put, so that is another writer's:
+/// a lost race. Without the last one, nothing tells it from the file of a writer that is as far behind.
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_idle_writer_whose_version_expiry_has_not_deleted_yet() {
-    let (dir, lake) = temp_lake();
-    let t = expiring_table(&lake, 1, 1).await;
-    let host = EngineHost::new(&lake);
-    let state = TableState::load(&&host, t.location()).await.unwrap();
-    append_values(t, 1..2).await;
-    let files = [2, 3].map(|v| dir.path().join(format!("iot/r/metadata/v{v}.metadata.json")));
-    let bytes = files.clone().map(|file| std::fs::read(file).unwrap());
-    thirty_more(dir.path().into()).await;
-    for (file, bytes) in files.iter().zip(bytes) {
-        assert!(!file.exists());
-        std::fs::write(file, bytes).unwrap();
+    for (last_left, rows) in [(3, 0..2), (4, 0..4)] {
+        let (dir, lake) = temp_lake();
+        let t = expiring_table(&lake, 1, 1).await;
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        append_values(append_values(t, 1..2).await, 50..51).await;
+        let files: Vec<_> =
+            (2..=last_left).map(|v| dir.path().join(format!("iot/r/metadata/v{v}.metadata.json"))).collect();
+        let bytes: Vec<_> = files.iter().map(|file| std::fs::read(file).unwrap()).collect();
+        thirty_more(dir.path().into()).await;
+        for (file, bytes) in files.iter().zip(bytes) {
+            assert!(!file.exists());
+            std::fs::write(file, bytes).unwrap();
+        }
+        for i in 2..4 {
+            let appended = shared_append(&host, &state, i).await.map(|t| t.version);
+            if last_left == 4 {
+                assert!(appended.as_ref().is_ok_and(|&version| version > 30), "{appended:?}");
+            } else {
+                assert!(matches!(appended, Err(WriteError::CommitUnknown(_))), "{appended:?}");
+            }
+        }
+        assert_eq!(values(dir.path()).await, expected(rows.chain([50]).chain(100..130)));
     }
-    for i in 2..4 {
-        let appended = shared_append(&host, &state, i).await.map(|t| t.version);
-        assert!(appended.as_ref().is_ok_and(|&version| version > 30), "{appended:?}");
-    }
-    assert_eq!(values(dir.path()).await, expected((0..4).chain(100..130)));
 }
 
 /// A commit whose check runs only after many more commits is the table's all the same.
@@ -4062,6 +4070,55 @@ async fn shared_version_put_twice_that_expired_is_an_unknown_outcome() {
         assert!(files.iter().any(|path| path.ends_with(name)), "{name} is deleted");
     }
     assert_eq!(values(dir.path()).await, expected((0..5).chain([100])));
+}
+
+/// The same, but a writer that is as far behind has put its own version under the number by the time it is read, and not
+/// removed it yet. "Already exists" and another writer's file look like a lost race. The outcome is unknown all the same,
+/// whether the snapshot has expired as well (#518), or the check fails. A compaction would delete the only copy of its
+/// rows, and an append write them again.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_version_put_twice_is_an_unknown_outcome_with_another_writers_in_its_place() {
+    for (compacts, expired) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = format!("compaction: {compacts}, the snapshot expired: {expired}");
+        let (dir, lake) = temp_lake();
+        let t = expiring_table(&lake, if expired { 1 } else { 3 }, 8).await;
+        let t = t.set_properties(&[("write.metadata.previous-versions-max", Some("1"))]).await.unwrap();
+        timelake::flush().await;
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let file = |v: u64| dir.path().join(format!("iot/r/metadata/v{v}.metadata.json"));
+        let own = file(state.version + 1);
+        // Another change of the same version.
+        let mut behind: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file(state.version)).unwrap()).unwrap();
+        behind["last-updated-ms"] = (behind["last-updated-ms"].as_i64().unwrap() + 7).into();
+        host.faults.metadata_put.store(METADATA_LANDS_THEN_LOSES, Ordering::Relaxed);
+        let path = dir.path().to_path_buf();
+        host.faults.after_metadata_put.set(async move {
+            let mut t = append_values(open(&path).table("iot.r").await.unwrap(), 100..101).await;
+            for retention in ["1000d", "2000d", "3000d"] {
+                t = t.set_properties(&[("retention", Some(retention))]).await.unwrap();
+            }
+            t.maintain(expire_only()).await.unwrap();
+            timelake::flush().await;
+            assert!(!own.exists());
+            std::fs::write(own, serde_json::to_vec(&behind).unwrap()).unwrap();
+        });
+        let faults = host.faults.clone();
+        host.faults.before_listing.set(async move {
+            if !expired {
+                faults.fail_operation.store(faults.operations.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+            }
+        });
+        let written = if compacts {
+            let compact = MaintainOptions { retention: false, expire: false, ..MaintainOptions::default() };
+            timelake_format::maintain::maintain(&&host, state, &compact).await.map(|(state, _)| state)
+        } else {
+            shared_append(&host, &state, 8).await
+        };
+        assert!(matches!(written, Err(WriteError::CommitUnknown(_))), "{case}: {:?}", written.map(|t| t.version));
+        assert_eq!(values(dir.path()).await, expected((0..if compacts { 8 } else { 9 }).chain([100])), "{case}");
+    }
 }
 
 /// The writer's own file refused its put, and then the check fails. The commit may be the table's, so nothing
