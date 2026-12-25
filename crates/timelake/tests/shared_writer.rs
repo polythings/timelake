@@ -7,7 +7,7 @@
 
 pub mod common;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -35,14 +35,16 @@ use timelake::{
     AppendOptions, Lake, MaintainOptions, MaintainReport, Session, Table, TableOptions, UpgradeOptions, UpgradeStep,
     property,
 };
-use timelake_format::Contract;
 use timelake_format::append::{AppendOptions as SharedAppend, append};
+use timelake_format::commit::{Change as Commit, commit};
 use timelake_format::error::WriteError;
 use timelake_format::head::content::{Contents, HeadBuilder};
 use timelake_format::head::{Header, built_in};
+use timelake_format::iceberg::{Entry, Status, read_manifest_list, time_partition};
 use timelake_format::layout::{head_uri, metadata_uri, metadata_version};
 use timelake_format::store::{Clock, Listed, Random, Store, Upload, WriteLimits};
 use timelake_format::table::TableState;
+use timelake_format::{Contract, summary};
 
 /// The shared writer's host over the engine's storage.
 struct EngineHost {
@@ -63,6 +65,8 @@ struct Faults {
     open_uploads: AtomicI64,
     /// How the next metadata PUT fails (once): one of the `METADATA_*` constants.
     metadata_put: AtomicUsize,
+    /// How a later one fails: after how many others, how, and what others do before it answers (once).
+    later_metadata_put: Mutex<Option<(usize, usize, BoxFuture<'static, ()>)>>,
     /// The next listings of table versions are answered as they were at these versions
     /// (`u64::MAX`: as it is).
     listings: Mutex<VecDeque<u64>>,
@@ -209,6 +213,11 @@ impl Faults {
         }
     }
 
+    /// Lets the metadata PUT after `puts` others fail as `fault` says. `landed` runs before its answer.
+    fn fail_metadata_put(&self, puts: usize, fault: usize, landed: BoxFuture<'static, ()>) {
+        *self.later_metadata_put.lock().unwrap() = Some((puts, fault, landed));
+    }
+
     /// Carries out an operation, unless it is one that fails.
     async fn run<T>(&self, name: String, operation: impl Future<Output = StoreResult<T>>) -> StoreResult<T> {
         let n = self.operations.fetch_add(1, Ordering::Relaxed) + 1;
@@ -263,6 +272,16 @@ impl Store for &EngineHost {
     async fn put_if_absent(&self, uri: &str, bytes: Vec<u8>) -> StoreResult<bool> {
         self.faults.takes_time().await;
         self.faults.before_metadata_put.run().await;
+        if uri.ends_with(".metadata.json") {
+            let mut later = self.faults.later_metadata_put.lock().unwrap();
+            match later.take() {
+                Some((0, fault, landed)) => {
+                    self.faults.metadata_put.store(fault, Ordering::Relaxed);
+                    self.faults.after_metadata_put.set(landed);
+                }
+                later_still => *later = later_still.map(|(puts, fault, landed)| (puts - 1, fault, landed)),
+            }
+        }
         let fault =
             if uri.ends_with(".metadata.json") { self.faults.metadata_put.swap(0, Ordering::Relaxed) } else { 0 };
         match fault {
@@ -4433,6 +4452,294 @@ async fn shared_writer_reads_what_others_added_when_it_lost_a_race() {
     let all = TableState::load_version(&&host, t.location(), appended.version).await.unwrap();
     assert_eq!(live_entries(&host, from_head).await, live_entries(&host, all).await);
     assert_eq!(values(dir.path()).await, expected((0..4).chain(10..12)));
+}
+
+/// What another process commits while a shared writer is about to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Other {
+    Append,
+    /// Enough of them to merge the manifests.
+    Appends,
+    /// Removes a file of a later day, and rewrites the manifest that has it.
+    Remove,
+    /// A version without a new snapshot.
+    Setting,
+    Expire,
+}
+
+/// A table with one value (from 0) for each of the first day's files, and 100 to 103 in one file each on the days after.
+struct Days(PathBuf);
+
+impl Days {
+    const LATER: std::ops::Range<i32> = 100..104;
+
+    async fn create(lake: &Lake, first: i32) -> timelake::Table {
+        let mut o = expiring(1, "off");
+        o.properties.insert(property::SNAPSHOT_RETENTION.into(), "0s".into());
+        let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        for i in Self::LATER {
+            let rows = batch(T0 + i64::from(i - 99) * DAY, 1, 1, 1, |_, _| f64::from(i));
+            t = t.append(&[rows], no_maintenance()).await.unwrap().0;
+        }
+        append_values(t, 0..first).await
+    }
+
+    /// Commits `other`. Returns the values that it adds, and the one that it removes.
+    async fn commit(&self, other: Other) -> (std::ops::Range<i32>, Option<i32>) {
+        let t = open(&self.0).table("iot.r").await.unwrap();
+        // Each version is higher than all before.
+        let next = 1000 * i32::try_from(t.version()).unwrap();
+        let mut removed = None;
+        let added = match other {
+            Other::Append => next..next + 1,
+            Other::Appends => next..next + 9,
+            _ => 0..0,
+        };
+        match other {
+            Other::Append | Other::Appends => _ = append_values(t, added.clone()).await,
+            Other::Remove => {
+                let host = EngineHost::new(&open(&self.0));
+                let state = TableState::load(&&host, t.location()).await.unwrap();
+                removed = Some(Self::remove(&host, state, |i| Self::LATER.contains(&i)).await);
+            }
+            Other::Setting => {
+                let interval = format!("{next}s");
+                t.set_properties(&[(property::VERSION_CHECK_INTERVAL, Some(&interval))]).await.unwrap();
+            }
+            Other::Expire => _ = t.maintain(expire_only()).await.unwrap(),
+        }
+        timelake::flush().await;
+        (added, removed)
+    }
+
+    /// Removes the first file with one of the `values`. Returns the value.
+    async fn remove(host: &EngineHost, mut state: TableState, values: impl Fn(i32) -> bool) -> i32 {
+        let day = |e: &Entry| time_partition(&e.file).unwrap() - i32::try_from(T0 / DAY).unwrap();
+        // The first day's files all count as value 0 here.
+        let value = |e: &Entry| if day(e) == 0 { 0 } else { 99 + day(e) };
+        let files = state.live_files(&host).await.unwrap();
+        let file = files.iter().filter(|e| values(value(e))).min_by_key(|e| e.sequence_number).unwrap().clone();
+        let removed = value(&file);
+        let change = Commit::Delete { removed: vec![file], lvi_cutoff: None, dropped_before: None };
+        commit(&host, state, &change, &HashMap::<String, String>::new()).await.unwrap();
+        removed
+    }
+}
+
+/// Checks what the manifests of `iot.r` say: the same of a file in each snapshot, and the sequence number of a snapshot
+/// for what it has added. No manifest and no data file is there that nothing uses.
+async fn check_manifests(dir: &Path, case: &str) {
+    let lake = open(dir);
+    let (t, host) = (lake.table("iot.r").await.unwrap(), EngineHost::new(&lake));
+    let (mut files, mut used) = (HashMap::new(), HashSet::new());
+    for snapshot in t.metadata().snapshots() {
+        let list = lake.storage().read(snapshot.manifest_list()).await.unwrap();
+        used.insert(snapshot.manifest_list().to_string());
+        used.extend(snapshot.summary().additional_properties.get(summary::LAST_VALUE_INDEX).cloned());
+        for manifest in read_manifest_list(&list).unwrap() {
+            let (by, number) = (manifest.added_snapshot_id, manifest.sequence_number);
+            if by == snapshot.snapshot_id() {
+                assert_eq!(number, snapshot.sequence_number(), "{case}: {}", manifest.path);
+            }
+            for e in TableState::manifest(&&host, &manifest).await.unwrap() {
+                let numbers = (e.snapshot_id, e.sequence_number, e.file_sequence_number);
+                match e.status {
+                    Status::Deleted => assert_eq!(e.snapshot_id, by, "{case}: {}", manifest.path),
+                    Status::Added => assert_eq!((numbers.0, numbers.2), (by, number), "{case}: {}", manifest.path),
+                    Status::Existing => {}
+                }
+                if e.status != Status::Deleted {
+                    used.insert(e.file.path.clone());
+                    assert_eq!(*files.entry(e.file.path.clone()).or_insert(numbers), numbers, "{case}");
+                }
+            }
+            used.insert(manifest.path);
+        }
+    }
+    let objects = lake.storage().list(t.location()).await.unwrap().into_iter().map(|o| o.uri);
+    let unused: Vec<_> = objects
+        .filter(|uri| !used.contains(uri) && [".avro", ".parquet"].iter().any(|end| uri.ends_with(end)))
+        .collect();
+    assert_eq!(unused, Vec::<String>::new(), "{case}");
+}
+
+/// What a shared writer commits, on a table with this many files on the first day.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Own {
+    /// An append that carries the manifests over.
+    Append = 1,
+    /// One that merges them.
+    MergingAppend = 4,
+    Compaction = 5,
+    Removal = 6,
+}
+
+/// What happens while a shared writer commits.
+#[derive(Clone, Debug)]
+struct Meanwhiles {
+    /// What others commit right before each of its attempts.
+    others: Vec<Other>,
+    /// The first of them commits before it begins.
+    late: bool,
+    /// The attempt after those lands, but its answer is that it didn't: an error, or that the file was there. What
+    /// others commit before the writer looks.
+    lost_answer: Option<(usize, Option<Other>)>,
+}
+
+/// Lets a shared writer commit `own`.
+async fn commit_among_others(own: Own, meanwhile: Meanwhiles) {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    let case = format!("{own:?}, {meanwhile:?}");
+    let Meanwhiles { others, late, lost_answer } = meanwhile;
+    let (dir, lake) = temp_lake();
+    let t = Days::create(&lake, own as i32).await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load_version(&&host, t.location(), t.version()).await.unwrap();
+    let changes = Arc::<Mutex<Vec<_>>>::default();
+    let commits = |other: Other| {
+        let (days, changes) = (Days(dir.path().to_path_buf()), changes.clone());
+        async move {
+            let change = days.commit(other).await;
+            changes.lock().unwrap().push(change);
+        }
+    };
+    let races = others.len();
+    for (i, other) in others.into_iter().enumerate() {
+        if late && i == 0 {
+            commits(other).await;
+        } else {
+            host.faults.before_publish.lock().unwrap().push_back(Box::pin(commits(other)));
+        }
+    }
+    if let Some((fault, then)) = lost_answer {
+        let landed = then.map_or(async {}.boxed(), |other| commits(other).boxed());
+        host.faults.fail_metadata_put(races, fault, landed);
+    }
+    let mut own_values: Vec<i32> = (0..own as i32).collect();
+    match own {
+        Own::Append | Own::MergingAppend => {
+            shared_append(&host, &state, 50).await.unwrap();
+            own_values.push(50);
+        }
+        Own::Compaction => {
+            let options = SharedMaintain { expire: false, retention: false, ..SharedMaintain::default() };
+            let (_, report) = maintain(&&host, state, &options).await.unwrap();
+            assert!(report.files_rewritten >= 5, "{case}: {report:?}");
+        }
+        Own::Removal => {
+            Days::remove(&host, state, |value| value == 0).await;
+            own_values.retain(|value| *value != 0);
+        }
+    }
+    assert!(host.faults.before_publish.lock().unwrap().is_empty(), "{case}");
+    timelake::flush().await;
+
+    let changes = changes.lock().unwrap().clone();
+    let added = changes.iter().flat_map(|(added, _)| added.clone());
+    let mut expected: Vec<i32> = own_values.into_iter().chain(Days::LATER).chain(added).collect();
+    expected.retain(|value| !changes.iter().any(|(_, removed)| *removed == Some(*value)));
+    expected.sort_unstable();
+    assert_eq!(values(dir.path()).await, expected.into_iter().map(f64::from).collect::<Vec<_>>(), "{case}");
+    check_manifests(dir.path(), &case).await;
+}
+
+/// A commit that lost a race uses the manifests that it has written again, if it can. Whatever others have committed,
+/// once or twice, and also if the writer began with an old version, the table is the one that it is without a race: all
+/// rows once, and each file with the numbers of its commit.
+#[test]
+fn a_shared_commit_that_lost_races_leaves_a_whole_table() {
+    let others = [Other::Append, Other::Appends, Other::Remove, Other::Setting, Other::Expire];
+    let twice = others.into_iter().flat_map(|first| others.map(|second| vec![first, second]));
+    let races: Vec<Vec<Other>> = others.into_iter().map(|other| vec![other]).chain(twice).collect();
+    let race = |late| races.iter().map(move |others| Meanwhiles { others: others.clone(), late, lost_answer: None });
+    whatever_happens(race(false).chain(race(true)));
+}
+
+/// The same if the first or the second attempt lands without the writer being told so: it finds its commit, and deletes
+/// nothing of it, whatever others commit before it looks.
+#[test]
+fn a_shared_commit_that_landed_without_an_answer_is_found() {
+    let others = [Other::Append, Other::Appends, Other::Remove, Other::Setting, Other::Expire];
+    let none_or_one = || std::iter::once(None).chain(others.map(Some));
+    let mut cases = vec![];
+    for fault in [METADATA_LANDS_THEN_FAILS, METADATA_LANDS_THEN_LOSES] {
+        for (before, after) in none_or_one().flat_map(|before| none_or_one().map(move |after| (before, after))) {
+            let others = before.into_iter().collect();
+            cases.push(Meanwhiles { others, late: false, lost_answer: Some((fault, after)) });
+        }
+    }
+    whatever_happens(cases);
+}
+
+/// Runs each case with each kind of commit.
+fn whatever_happens(cases: impl IntoIterator<Item = Meanwhiles>) {
+    let cases: Vec<_> = cases.into_iter().collect();
+    std::thread::scope(|threads| {
+        for own in [Own::Append, Own::MergingAppend, Own::Compaction, Own::Removal] {
+            for cases in cases.chunks(cases.len().div_ceil(2)) {
+                threads.spawn(move || {
+                    let runtime = tokio::runtime::Runtime::new().unwrap();
+                    for case in cases {
+                        runtime.block_on(commit_among_others(own, case.clone()));
+                    }
+                });
+            }
+        }
+    });
+}
+
+/// A merge that lost a race to an append reads no manifest for its next attempt, and writes only a manifest list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_merge_that_lost_a_race_keeps_its_manifests() {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    let (dir, lake) = temp_lake();
+    let t = Days::create(&lake, 5).await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    for _ in 0..2 {
+        let days = Days(dir.path().to_path_buf());
+        let append = async move { _ = days.commit(Other::Append).await };
+        host.faults.before_publish.lock().unwrap().push_back(Box::pin(append));
+    }
+    let options = SharedMaintain { expire: false, retention: false, ..SharedMaintain::default() };
+    maintain(&&host, state, &options).await.unwrap();
+    let names = host.faults.operation_names.lock().unwrap().clone();
+    let attempts: Vec<_> = names.split_inclusive(|n| n.starts_with("put") && n.ends_with(".metadata.json")).collect();
+    let (first, [second, third, _after]) = attempts.split_first().unwrap() else { panic!("{names:?}") };
+    let count = |of: &[String], what: &str, part: &str| {
+        of.iter().filter(|name| name.starts_with(what) && name.contains(part)).count()
+    };
+    assert_eq!((count(first, "get", "-m.avro"), count(first, "put", "-m.avro")), (2, 3), "{first:?}");
+    for next in [second, third] {
+        assert_eq!((count(next, "get", "-m.avro"), count(next, "put", "-m.avro")), (0, 0), "{next:?}");
+        assert_eq!(count(next, "put", ".avro"), 1, "{next:?}");
+    }
+    check_manifests(dir.path(), "").await;
+}
+
+/// An attempt that ends before it has written its manifests keeps none: here the last-value index of the version that it
+/// began with has expired, and that version's metadata file is still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_attempt_that_wrote_nothing_keeps_nothing() {
+    let (dir, lake) = temp_lake();
+    let t = Days::create(&lake, 4).await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load_version(&&host, t.location(), t.version()).await.unwrap();
+    let index = state.last_value_index().unwrap();
+    Days(dir.path().to_path_buf()).commit(Other::Append).await;
+    lake.storage().delete(&index).await.unwrap();
+    let state = shared_append(&host, &state, 50).await.unwrap();
+    assert_eq!(state.version, t.version() + 2);
+    let reads = host.faults.operation_names.lock().unwrap().iter().filter(|name| name.contains("lvi-")).count();
+    assert!(reads >= 2, "the first attempt has looked for the index");
+    let mut uris: Vec<String> = lake.storage().list(t.location()).await.unwrap().into_iter().map(|o| o.uri).collect();
+    uris.retain(|uri| uri.ends_with("-m.avro"));
+    for manifest in state.manifests(&&host).await.unwrap() {
+        assert!(uris.contains(&manifest.path), "{} is there", manifest.path);
+    }
+    assert_eq!(values(dir.path()).await.len(), 10);
 }
 
 /// Whatever has happened since an outdated head was written, a writer that finds it gets the files that the manifests

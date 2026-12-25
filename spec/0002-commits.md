@@ -148,7 +148,7 @@ removes it too, and the commit fails: a change is never rebased onto another tab
   repeated, it could arrive when another writer has used the number, where a drop left no marker. After an error the
   writer reads the file again, and if it is gone, the DELETE has worked.
 - The attempt's other files: a commit keeps them all. A lost race deletes its manifests, manifest list and last-value
-  index, and the next attempt uses the data files again, unless one of them failed to upload: that is an error for this
+  index (the shared writer keeps some for the next attempt, below), and the next attempt uses the data files again, unless one of them failed to upload: that is an error for this
   attempt and every later one. A dropped or replaced table: all of them are deleted, data files included; if the
   metadata file can't be removed, the outcome is unknown instead, since that version may be the newest under the
   table's name. Unknown: all of them stay.
@@ -210,6 +210,33 @@ that, and tries again on the newest version. It fails with a conflict once `comm
 began, a minute by default. Until 0.7.0 it gave up after ten attempts, which says little about time: with 8 writers that
 append without a pause, that was after 5 seconds, and up to 1 of 45 appends failed.
 
+### What a lost attempt leaves to the next one (2026-12-25)
+
+In the shared writer (`timelake-format`). A commit that merges manifests, or removes files, reads the table's manifests
+and writes new ones. With 10,000 files that is 14 MiB. It did so again in each attempt, though the winner of the race had
+mostly only added a file.
+
+- **Kept from one attempt to the next:** the manifest of the files added, the manifests written in place of others, with
+  the paths of those that they replace, and the paths of the manifests read that have none of the files to remove. That
+  is a few paths and list entries per manifest, and never their contents.
+- **When they are used again:** if every manifest that they replace is still in the newest snapshot. A manifest never
+  changes, and a file is live in one manifest only, so the files in them are then as the attempt before had read them.
+  If one is gone, because another writer merged or removed files, the manifests are read again. So they are if a merge
+  would leave more than 8 manifests with those added since.
+- After losing to an append, an attempt so reads the newest version and its manifest list, and writes one manifest list
+  and the metadata file.
+- **Sequence numbers** differ between attempts. The files added inherit theirs from the manifest list, as the
+  specification of Iceberg has it, so the manifest doesn't name one that is wrong later.
+- **One snapshot id for all attempts,** as the manifests' entries name it. An attempt begins only once the one before is
+  known to have failed. The check compares the manifest list, too: if the newest version had the snapshot with that of an
+  earlier attempt, the outcome would be unknown, and nothing would be deleted.
+- **Files of a lost attempt** that the next one can't use are deleted once the race is lost, and the rest when the commit
+  ends. If the process stops before that, they stay. No snapshot uses them, so they only take space. Nothing deletes such
+  files yet ([#50](https://github.com/polythings/timelake/issues/50)).
+
+The engine doesn't keep anything yet: it reads manifests through its cache of metadata files, so it saves the requests,
+and not the writes.
+
 ### iceberg-rust's write support (Q7, answered 2026-10-11)
 
 Append and read are solid and DuckDB-compatible on v2 and v3. Replace, row-delta, delete writers, branch commits,
@@ -252,3 +279,4 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   versions. Writers then had to find out which of the files above were the old one's, and deleted them, with a late
   delete hitting the new table (#274), and an old writer's version or head hiding it (#51, #277). Now they delete no
   version but their own.
+- 2026-12-25: in the shared writer, an attempt after a lost race uses the manifests of the one before it (#443).

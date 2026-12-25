@@ -151,6 +151,8 @@ pub(super) struct SnapshotFacts {
     pub(super) snapshot_id: i64,
     #[serde(default)]
     pub(super) sequence_number: i64,
+    #[serde(default)]
+    pub(super) manifest_list: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

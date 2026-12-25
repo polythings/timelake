@@ -680,6 +680,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   another one takes over after 16 appends or 10 minutes. Nothing changes with one writer. Writers with 0.7.0 on the same
   table still do all that they find due. The new table setting `auto-maintain-by` is `one-append`, or `every-append` for
   the behavior of before ([#443](https://github.com/polythings/timelake/issues/443)).
+- The TypeScript client's writer keeps the manifests it has written when another writer commits first, and uses them in
+  its next attempt. Before, each attempt of a commit that merges manifests read and wrote them all again
+  ([#443](https://github.com/polythings/timelake/issues/443)).
 - A commit that others keep getting ahead of tries again for a minute (new table setting `commit-timeout`), not ten times.
 - Rust: `AppendOptions::maintain_later` leaves an append's maintenance to a later `Table::maintain_after`, which takes the
   `AppendResult::appended` of one append or of several joined ones.

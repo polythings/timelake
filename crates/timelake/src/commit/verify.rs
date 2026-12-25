@@ -84,7 +84,11 @@ pub(super) async fn confirm(
     let PutResult { put, failure, .. } = put;
     let (landed, refused) = (put == Put::Landed, put == Put::Refused);
     let snapshot = next.current_snapshot().filter(|s| base.metadata().snapshot_by_id(s.snapshot_id()).is_none());
-    let new = NewVersion { id: next.id(), snapshot: snapshot.map(|s| (s.snapshot_id(), s.sequence_number())) };
+    let new = NewVersion {
+        id: next.id(),
+        snapshot: snapshot.map(|s| (s.snapshot_id(), s.sequence_number())),
+        manifest_list: snapshot.map(|s| s.manifest_list().to_string()),
+    };
     let mut check = Check::new(base.id(), new, put);
     let Outcome { verdict, newest } = match settle(base, base_tag, &mut check).await {
         Err(_) if refused => return Ok(Confirmed::Lost { newest: None }),

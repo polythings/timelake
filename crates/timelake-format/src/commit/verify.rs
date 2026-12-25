@@ -45,6 +45,9 @@ pub struct NewVersion {
     pub id: VersionId,
     /// The id and sequence number of the snapshot it adds, if it adds one.
     pub snapshot: Option<(i64, i64)>,
+    /// That snapshot's manifest list, which tells it from one of an earlier attempt of the same commit: they have the
+    /// same id.
+    pub manifest_list: Option<String>,
 }
 
 /// What became of a [`NewVersion`].
@@ -73,6 +76,8 @@ pub enum Doubt {
     Unreadable(u64),
     /// The listings, and the files read, don't agree.
     Listings,
+    /// The table has the snapshot of an earlier attempt of this commit.
+    Attempt,
     /// The table's log has another version of this number, though this one could be put.
     Log,
     /// Newer versions say nothing about this one any more.
@@ -89,6 +94,7 @@ impl fmt::Display for Doubt {
                 return write!(f, "v{version}.metadata.json isn't the metadata of a table with a table-uuid");
             }
             Self::Listings => "the listings of the metadata files don't agree with each other, or with the files",
+            Self::Attempt => "the table has the snapshot of an earlier attempt of this commit",
             Self::Log => "the metadata log of a newer version has another version of this number",
             Self::Expired => "the table is many versions further, and no longer says whether this one is among them",
             Self::OtherTable => "the newest version is another table's",
@@ -381,10 +387,14 @@ impl Check {
             // Two writers may have built their versions in the same millisecond.
             Some(true) | None => {}
         }
+        let ours = new.snapshot.and_then(|(ours, _)| facts.snapshots.iter().find(|s| s.snapshot_id == ours));
+        if let Some(found) = ours {
+            // No attempt begins before the one before it is known to have failed. If one is there all the same, its
+            // files must stay.
+            let another = found.manifest_list.is_some() && found.manifest_list != new.manifest_list;
+            return if another { Self::unknown(Doubt::Attempt) } else { Self::done(Verdict::Committed, id) };
+        }
         match new.snapshot {
-            Some((ours, _)) if facts.snapshots.iter().any(|s| s.snapshot_id == ours) => {
-                return Self::done(Verdict::Committed, id);
-            }
             // Each snapshot of a table has a sequence number of its own.
             Some((_, n)) if n > 0 && facts.snapshots.iter().any(|s| s.sequence_number == n) => {
                 return Self::done(Verdict::Outdated, id);
@@ -452,7 +462,10 @@ mod tests {
     fn version(uuid: &str, v: u64, snapshots: &[(i64, i64)], log: &[(u64, i64)]) -> (u64, Vec<u8>) {
         let snapshots: Vec<_> = snapshots
             .iter()
-            .map(|(id, n)| serde_json::json!({"snapshot-id": id, "sequence-number": n, "summary": {}}))
+            .map(|(id, n)| {
+                let list = format!("s3://b/t/{id}-{n}");
+                serde_json::json!({"snapshot-id": id, "sequence-number": n, "summary": {}, "manifest-list": list})
+            })
             .collect();
         let log: Vec<_> = log
             .iter()
@@ -485,7 +498,7 @@ mod tests {
 
     /// The writer's version 8, which adds snapshot 8 with sequence number 5.
     fn ours() -> NewVersion {
-        NewVersion { id: id("aaaa", 8), snapshot: Some((8, 5)) }
+        NewVersion { id: id("aaaa", 8), snapshot: Some((8, 5)), manifest_list: Some("s3://b/t/8-5".into()) }
     }
 
     /// Runs `check`, with a listing from each of `listings` (the last one again after that) and the
@@ -669,6 +682,8 @@ mod tests {
             assert_eq!(judge(put.clone(), &[(3, 5), (9, 90)], &[(70, 80)]), Verdict::Outdated);
             assert_eq!(judge(put, &[(9, 90)], &[(89, 80)]), expired);
         }
+        // The snapshot has our id, and not our manifest list: it is of an earlier attempt.
+        assert_eq!(judge(UNSURE, &[(8, 4), (9, 90)], &[]), Verdict::Unknown(Doubt::Attempt));
         // Its log has a version 8. If ours landed, then it is ours, or else something is wrong.
         assert_eq!(judge(Put::Landed, &[], &[(8, 80), (9, 90)]), Verdict::Committed);
         assert_eq!(judge(Put::Landed, &[], &[(8, 81)]), Verdict::Unknown(Doubt::Log));

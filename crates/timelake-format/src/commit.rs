@@ -36,11 +36,13 @@ use crate::table::{TableState, live};
 use crate::{Contract, property, summary};
 
 mod dropped;
+mod kept;
 mod put;
 mod verify;
 mod versions;
 
 pub use dropped::Dropped;
+use kept::Kept;
 pub use put::{MAX_SENDS, Put, Sends};
 pub use verify::{Check, Doubt, NewVersion, Outcome, Step, Verdict, other_table};
 pub use versions::{Newest, VersionId, is_table, newest_version, same_table, table_uuid_in};
@@ -499,7 +501,35 @@ pub async fn commit<H: Host, S: BuildHasher>(
     change: &Change<DataFile, Entry>,
     props: &HashMap<String, String, S>,
 ) -> WriteResult<(TableState, CommitInfo)> {
-    let mut base = base;
+    let mut written = vec![];
+    // On the heap, or the future of every append and every merge has its size.
+    let result = Box::pin(commit_written(host, base, change, props, &mut written)).await;
+    // Of a commit that is in the table, the manifests stay that its last attempt has used.
+    let unused = match &result {
+        Err(WriteError::CommitUnknown(_)) => return result,
+        Err(_) => written,
+        Ok((table, _)) => {
+            // If they can't be read, the files stay, which only takes space.
+            let Ok(used) = table.manifests(host).await else { return result };
+            written.into_iter().filter(|uri| !used.iter().any(|manifest| manifest.path == *uri)).collect()
+        }
+    };
+    if !unused.is_empty() {
+        let _ = host.delete(&unused).await;
+    }
+    result
+}
+
+/// [`commit`], with the URIs of the metadata files in `written` that are left: those that the next version of the table
+/// uses, and those that an attempt kept for the next one.
+async fn commit_written<H: Host, S: BuildHasher>(
+    host: &H,
+    base: TableState,
+    change: &Change<DataFile, Entry>,
+    props: &HashMap<String, String, S>,
+    written: &mut Vec<String>,
+) -> WriteResult<(TableState, CommitInfo)> {
+    let (mut base, mut kept) = (base, Kept::default());
     let mut attempts = Attempts::new(host, &base);
     loop {
         if let Some(id) = change.batch_id(props)
@@ -514,7 +544,8 @@ pub async fn commit<H: Host, S: BuildHasher>(
             };
             return Ok((base, info));
         }
-        if let Some((table, snapshot_id)) = attempt_commit(host, &mut base, change, props).await? {
+        if let Some((table, snapshot_id)) = attempt_commit(host, &mut base, change, props, (&mut kept, written)).await?
+        {
             let info = CommitInfo {
                 snapshot_id,
                 version: table.version,
@@ -631,7 +662,11 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
     let unknown = |e: String| WriteError::CommitUnknown(format!("{uri}: {e}"));
     let (put, failure) = put_version(host, &uri, next.version, &bytes).await;
     let snapshot = next.metadata.current_snapshot_id().filter(|id| !base.metadata.has_snapshot(*id));
-    let new = NewVersion { id: next.id(), snapshot: snapshot.map(|id| (id, base.metadata.next_sequence_number())) };
+    let new = NewVersion {
+        id: next.id(),
+        snapshot: snapshot.map(|id| (id, base.metadata.next_sequence_number())),
+        manifest_list: snapshot.and_then(|_| next.metadata.manifest_list()),
+    };
     let (landed, refused) = (put == Put::Landed, put == Put::Refused);
     let mut check = Check::new(base.id(), new, put);
     let Outcome { verdict, newest } = match settle(host, base, &mut check).await {
@@ -713,20 +748,16 @@ async fn remove_own<H: Host>(host: &H, uri: &str, bytes: &[u8]) -> WriteResult<(
 }
 
 /// One attempt: writes the snapshot's files and publishes it. `None` if another writer committed
-/// this version first (this attempt's files are deleted). With an unknown outcome ([`publish`]),
-/// nothing is deleted.
+/// this version first. This attempt's files are deleted, but for the manifests that it `kept` for the next one. With an
+/// unknown outcome ([`publish`]), nothing is deleted. The files that it leaves are added to `written`.
 async fn attempt_commit<H: Host, S: BuildHasher>(
     host: &H,
     base: &mut TableState,
     change: &Change<DataFile, Entry>,
     props: &HashMap<String, String, S>,
+    (kept, written): (&mut Kept, &mut Vec<String>),
 ) -> WriteResult<Option<(TableState, i64)>> {
-    let snapshot_id = loop {
-        let id = i64::try_from(host.random_u64() >> 1).unwrap_or(1).max(1);
-        if !base.metadata.has_snapshot(id) {
-            break id;
-        }
-    };
+    let snapshot_id = kept.snapshot_id(host, &base.metadata);
     let sequence_number = base.metadata.next_sequence_number();
     let mut uploads: Vec<(String, Vec<u8>)> = vec![];
     let result = async {
@@ -735,7 +766,7 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
         let look = async || {
             if confirmed { host.exists(&uri).await.unwrap_or(true) } else { still_there(host, &id, &uri).await }
         };
-        let prepare = prepare_snapshot(host, base, change, props, snapshot_id, &mut uploads);
+        let prepare = prepare_snapshot(host, base, change, props, kept, &mut uploads);
         let (there, prepared) = futures_util::future::join(look(), prepare).await;
         let (next, index) = match prepared {
             // An idle writer's version may have expired long ago.
@@ -751,11 +782,14 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
     .await;
     let Ok(Some((mut table, index))) = result else {
         if !matches!(result, Err(WriteError::CommitUnknown(_))) {
-            let written: Vec<String> = uploads.into_iter().map(|(uri, _)| uri).collect();
-            let _ = host.delete(&written).await;
+            let (left, unused): (Vec<_>, Vec<_>) =
+                uploads.into_iter().map(|(uri, _)| uri).partition(|uri| kept.has(uri));
+            written.extend(left);
+            let _ = host.delete(&unused).await;
         }
         return result.map(|_| None);
     };
+    written.extend(uploads.into_iter().map(|(uri, _)| uri).filter(|uri| kept.has(uri)));
 
     // The head needs them. It goes without if they can't be read.
     let max_bytes = if table.contract.head_format.is_some() { table.contract.head_read_bytes } else { 0 };
@@ -795,11 +829,13 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
     base: &mut TableState,
     change: &Change<DataFile, Entry>,
     props: &HashMap<String, String, S>,
-    snapshot_id: i64,
+    kept: &mut Kept,
     uploads: &mut Vec<(String, Vec<u8>)>,
 ) -> WriteResult<(TableState, NewIndex)> {
     let sequence_number = base.metadata.next_sequence_number();
-    let manifests = write_manifests(host, base, change, snapshot_id, uploads).await?;
+    let snapshot_id = kept.snapshot_id(host, &base.metadata);
+    let mut keep = kept.clone();
+    let manifests = write_manifests(host, base, change, &mut keep, uploads).await?;
     let base_summary = base.summary(host).await?;
     let action = change.index_action(base_summary.as_ref(), base.contract.time_column.is_some());
     let index = new_index(host, base, action, snapshot_id, uploads).await?;
@@ -810,6 +846,8 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
     uploads.push((list_uri.clone(), list));
     let puts = uploads.iter().map(|(uri, bytes)| host.put(uri, bytes.clone()));
     futures_util::future::try_join_all(puts).await?;
+    // Not before they are there.
+    *kept = keep;
 
     let added = FileTotals::of(change.added().iter().map(|f| (f.record_count, f.file_size)));
     let removed = FileTotals::of(change.removed().iter().map(|e| (e.file.record_count, e.file.file_size)));
@@ -841,15 +879,17 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
 }
 
 /// Writes a manifest of the added files, then carries the base snapshot's manifests over or
-/// rewrites them, as [`manifest_plan`] says. `base` knows its files if it has to read them for that.
+/// rewrites them, as [`manifest_plan`] says. `base` knows its files if it has to read them all for that. What an earlier
+/// attempt has `kept` isn't read or written again.
 async fn write_manifests<H: Host>(
     host: &H,
     base: &mut TableState,
     change: &Change<DataFile, Entry>,
-    snapshot_id: i64,
+    kept: &mut Kept,
     uploads: &mut Vec<(String, Vec<u8>)>,
 ) -> WriteResult<Vec<ManifestFile>> {
     let metadata = &base.metadata;
+    let snapshot_id = kept.snapshot_id(host, metadata);
     let schema_json = metadata.schema_json()?.to_string();
     let (spec_id, spec_fields) = metadata.partition_spec_json()?;
     let spec_fields_json = spec_fields.to_string();
@@ -868,9 +908,9 @@ async fn write_manifests<H: Host>(
         uploads.push((uri, bytes));
         Ok(mf)
     };
-    let mut new = vec![];
+    let mut new: Vec<ManifestFile> = kept.added().cloned().into_iter().collect();
     let added = change.added();
-    if !added.is_empty() {
+    if new.is_empty() && !added.is_empty() {
         let entries: Vec<ManifestWrite> = added
             .iter()
             .enumerate()
@@ -883,6 +923,7 @@ async fn write_manifests<H: Host>(
             })
             .collect();
         new.push(write("added", &entries)?);
+        kept.add(new[0].clone());
     }
 
     let current = base.manifests(host).await?.to_vec();
@@ -891,8 +932,15 @@ async fn write_manifests<H: Host>(
         new.extend(current);
         return Ok(new);
     };
-    let loaded = futures_util::future::try_join_all(current.iter().map(|m| TableState::manifest(host, m))).await?;
-    base.files.get_or_insert_with(|| live(loaded.iter().flatten()).cloned().collect());
+    if let Some(manifests) = kept.rewritten(&current, merge, new.len()) {
+        new.extend(manifests);
+        return Ok(new);
+    }
+    let (others, unread): (Vec<_>, Vec<_>) = current.into_iter().partition(|m| kept.is_other(m));
+    let loaded = futures_util::future::try_join_all(unread.iter().map(|m| TableState::manifest(host, m))).await?;
+    if others.is_empty() {
+        base.files.get_or_insert_with(|| live(loaded.iter().flatten()).cloned().collect());
+    }
     let rewritten = rewrite_manifests(loaded.iter().map(Vec::as_slice), &removed, merge)
         .map_err(|e| WriteError::Conflict(format!("{}: {e}", base.location)))?;
     let entry = |e: &Entry, status: Status, snapshot: i64| ManifestWrite {
@@ -902,15 +950,21 @@ async fn write_manifests<H: Host>(
         file_sequence_number: Some(e.file_sequence_number),
         file: Arc::clone(&e.file),
     };
+    let mut by = vec![];
     if !rewritten.kept.is_empty() {
-        let kept: Vec<_> = rewritten.kept.iter().map(|e| entry(e, Status::Existing, e.snapshot_id)).collect();
-        new.push(write("merged", &kept)?);
+        let stay: Vec<_> = rewritten.kept.iter().map(|e| entry(e, Status::Existing, e.snapshot_id)).collect();
+        by.push(write("merged", &stay)?);
     }
     if !rewritten.removed.is_empty() {
         let deleted: Vec<_> = rewritten.removed.iter().map(|e| entry(e, Status::Deleted, snapshot_id)).collect();
-        new.push(write("deleted", &deleted)?);
+        by.push(write("deleted", &deleted)?);
     }
-    new.extend(rewritten.carried.iter().map(|&i| current[i].clone()));
+    let carried: HashSet<usize> = rewritten.carried.into_iter().collect();
+    let (carried, replaced): (Vec<_>, Vec<_>) = unread.into_iter().enumerate().partition(|(i, _)| carried.contains(i));
+    new.extend(by.iter().cloned());
+    kept.rewrite(replaced.into_iter().map(|(_, m)| m.path).collect(), by);
+    kept.others(carried.iter().map(|(_, m)| m.path.clone()));
+    new.extend(carried.into_iter().map(|(_, m)| m).chain(others));
     Ok(new)
 }
 
