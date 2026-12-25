@@ -30,8 +30,8 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
 
 use super::fake::{FakeStream, Faults};
-use super::follow::{Claim, Follower, Name, Output, Settings, Unsettled};
-use super::positions::{Clock, From, Journal, State};
+use super::follow::{Claim, Follower, Output, Settings, Unsettled};
+use super::positions::{Clock, From, Journal, Name, State};
 use super::reading::{Arrived, Gap, Pace, Taken};
 use super::stream::{Description, Problem, Read, Record, Shard, Stream};
 use crate::commit::Claim as _;
@@ -290,7 +290,7 @@ impl Sent {
     /// Whether it says of all it lacks that it can be missing.
     fn accounts_for(&self, other: &Self) -> bool {
         other.records.difference(&self.records).all(|(shard, _, arrived_at, _)| {
-            self.gaps.iter().any(|gap| gap.shard == *shard && covers(gap, *arrived_at))
+            self.gaps.iter().any(|gap| gap.shard.as_ref() == Some(shard) && covers(gap, *arrived_at))
         })
     }
 }
@@ -462,8 +462,7 @@ struct World {
     put: Mutex<BTreeMap<String, Vec<Put>>>,
     /// The time from which on the stream is read, once a process has decided it.
     begins: Mutex<Option<i64>>,
-    /// How often the stream was told to keep its records for another time.
-    /// When the retention was changed last.
+    /// When the stream was last told to keep its records for another time.
     changed: Mutex<Option<Instant>>,
 }
 
@@ -669,7 +668,8 @@ impl World {
         }
         let gaps = self.table.gaps.lock().unwrap();
         // The shard is the one that it was in, or one after that if nobody has seen it.
-        gaps.iter().any(|gap| covers(gap, put.arrived_at) && self.stream.comes_from(&gap.shard, &put.shard))
+        let is_of = |gap: &Gap| gap.shard.as_ref().is_none_or(|shard| self.stream.comes_from(shard, &put.shard));
+        gaps.iter().any(|gap| covers(gap, put.arrived_at) && is_of(gap))
     }
 
     /// Checks what a table with `dedup` returns, and returns how many rows are there twice. That may only be if
@@ -950,6 +950,198 @@ async fn what_was_there_at_the_first_start_and_is_deleted_is_a_gap() {
         assert_eq!(gaps.iter().map(|gap| gap.times.0 - START).collect::<Vec<_>>(), [from], "{start:?}: {gaps:?}");
         world.stop(vec![second]).await;
     }
+}
+
+/// A process finds that records are missing, and ends at some step. Whatever that is, the next one reports them if it
+/// hasn't.
+#[tokio::test(start_paused = true)]
+async fn a_gap_is_reported_wherever_a_process_ends() {
+    for at in 0..60 {
+        let world = World::new(1, Duration::from_mins(4), 1);
+        world.put("a");
+        let first = world.process(&[], None, 0.0);
+        world.settle().await;
+        world.stop(vec![first]).await;
+        world.put("a");
+        tokio::time::sleep(500 * SECOND).await;
+        world.put("a");
+        let second = world.process(&[(at, Harm::Ends)], None, 0.0);
+        tokio::time::sleep(10 * SECOND).await;
+        let third = world.process(&[], None, 0.0);
+        world.settle().await;
+        assert_eq!(world.check(), 0, "ended at step {at}");
+        assert_eq!(world.table.rows.lock().unwrap().len(), 2, "ended at step {at}");
+        world.stop(vec![second, third]).await;
+    }
+}
+
+/// A process asks what the stream keeps, and stands still before it has the newest file. Meanwhile the stream is told
+/// to keep less, another process sees that, and the stream is told to keep more again. What the first one was told is
+/// older than what the file says.
+#[tokio::test(start_paused = true)]
+async fn what_a_process_was_told_before_the_newest_file_does_not_count() {
+    for at in 0..7 {
+        let world = World::new(1, Duration::from_mins(4), 1);
+        world.stream.set_retention(Duration::from_mins(40));
+        let first = world.process(&[], None, 0.0);
+        tokio::time::sleep(300 * SECOND).await;
+        world.stop(vec![first]).await;
+        tokio::time::sleep(10 * SECOND).await;
+        world.put("a");
+        tokio::time::sleep(210 * SECOND).await;
+        let stands = world.process(&[(at, Harm::Stands(40 * SECOND))], None, 0.0);
+        tokio::time::sleep(2 * SECOND).await;
+        world.stream.set_retention(Duration::from_mins(4));
+        world.stream.refuse(Some(&world.stream.open_shards()[0].id));
+        let sees = world.process(&[], None, 0.0);
+        tokio::time::sleep(5 * SECOND).await;
+        world.stop(vec![sees]).await;
+        tokio::time::sleep(28 * SECOND).await;
+        world.stream.set_retention(Duration::from_mins(40));
+        world.stream.refuse(None);
+        world.put("a");
+        world.settle().await;
+        assert_eq!(world.check(), 0, "stood still at step {at}");
+        assert!(!world.table.gaps.lock().unwrap().is_empty(), "stood still at step {at}");
+        world.stop(vec![stands]).await;
+    }
+}
+
+/// The stream is deleted, and created again at once or later, and the process that reads ends at some step. What was
+/// read of the first one is stored, what wasn't is reported, and the second one is read from its beginning. All of it
+/// is there once, though the numbers of its records and the names of its shards begin anew.
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_was_replaced_is_read_from_its_beginning() {
+    for (pause, at) in [0, 40].into_iter().flat_map(|pause| (10..90).map(move |at| (pause * SECOND, at))) {
+        let mut world = World::new(2, Duration::from_hours(24), 1);
+        world.settings.max_age = 5 * SECOND;
+        let first = world.process(&[(at, Harm::Ends)], None, 0.0);
+        let put = async || {
+            for n in 0..12 {
+                world.put(&format!("key-{}", n % 4));
+                tokio::time::sleep(SECOND).await;
+            }
+        };
+        put().await;
+        world.stream.delete();
+        tokio::time::sleep(pause).await;
+        world.stream.replace();
+        let second = world.process(&[], None, 0.0);
+        put().await;
+        world.settle().await;
+        world.read_to_the_end().await;
+        world.stop(vec![first, second]).await;
+        put().await;
+        let third = world.process(&[], None, 0.0);
+        world.settle().await;
+        assert_eq!(world.check(), 0, "{pause:?}, ended at step {at}");
+        let gaps = world.table.gaps.lock().unwrap().clone();
+        let created_at = world.stream.describe().unwrap().created_at;
+        assert!(matches!(&gaps[..], [Gap { shard: None, times: (_, until), .. }] if *until == created_at), "{gaps:?}");
+        world.stop(vec![third]).await;
+    }
+}
+
+/// A shard was split, and the list doesn't have the new ones for long. What was in them is lost with the stream, and
+/// that they were missing is known, while the other shard was read further.
+#[tokio::test(start_paused = true)]
+async fn what_was_in_shards_that_nobody_had_found_is_reported() {
+    for ends in [false, true] {
+        let world = World::new(2, Duration::from_hours(24), 1);
+        world.put("a");
+        let first = world.process(&[], None, 0.0);
+        tokio::time::sleep(100 * SECOND).await;
+        world.stream.set_list_age(90 * SECOND);
+        world.stream.set(1_000, Faults { old_list: 1.0, ..Faults::default() });
+        let mut shards = world.stream.open_shards();
+        shards.retain(|shard| !world.stream.has_key(&shard.id, "a"));
+        let key = (0..100).map(|n| format!("key-{n}")).find(|key| world.stream.has_key(&shards[0].id, key)).unwrap();
+        change(&world.stream, 's');
+        for n in 0..60 {
+            world.put(if n % 2 == 0 { "a" } else { &key });
+            tokio::time::sleep(SECOND).await;
+        }
+        if ends {
+            first.task.abort();
+            tokio::time::sleep(SECOND).await;
+        }
+        world.stream.replace();
+        world.stream.set(1_000, Faults::default());
+        tokio::time::sleep(SECOND).await;
+        world.put("a");
+        let second = world.process(&[], None, 0.0);
+        world.settle().await;
+        let rows = world.table.rows.lock().unwrap().len();
+        assert!((25..33).contains(&rows), "{rows}");
+        assert_eq!(world.table.gaps.lock().unwrap().len(), 1);
+        world.stop(if ends { vec![second] } else { vec![first, second] }).await;
+    }
+}
+
+/// Nobody reads for a while, in which the stream is deleted and created again, and the second one deletes records, too:
+/// after the time that it keeps them for now, or after a shorter one that it had before. All that is missing is
+/// reported, also if the first process was to begin at the newest record.
+#[tokio::test(start_paused = true)]
+async fn what_the_next_stream_has_deleted_is_reported() {
+    for (is_raised, starts_at_the_newest) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut world = World::new(2, Duration::from_mins(4), 1);
+        world.starts_at_the_newest = starts_at_the_newest;
+        let put = async |times: u32| {
+            for n in 0..times {
+                world.put(&format!("key-{}", n % 4));
+                tokio::time::sleep(10 * SECOND).await;
+            }
+        };
+        let first = world.process(&[], None, 0.0);
+        tokio::time::sleep(20 * SECOND).await;
+        put(6).await;
+        world.stop(vec![first]).await;
+        put(6).await;
+        world.stream.replace();
+        put(40).await;
+        if is_raised {
+            world.stream.set_retention(Duration::from_hours(1));
+        }
+        put(6).await;
+        let second = world.process(&[], None, 0.0);
+        world.settle().await;
+        world.read_to_the_end().await;
+        assert_eq!(world.check(), 0);
+        let gaps = world.table.gaps.lock().unwrap().clone();
+        assert_eq!(gaps.iter().filter(|gap| gap.shard.is_none()).count(), 1, "{gaps:?}");
+        assert_eq!(gaps.iter().filter(|gap| gap.shard.is_some() && gap.certain != is_raised).count(), 2, "{gaps:?}");
+        let rows = world.table.rows.lock().unwrap().len();
+        assert!((25..40).contains(&rows), "raised: {is_raised}: {rows}");
+        world.stop(vec![second]).await;
+    }
+}
+
+/// A process that is told to stop at gaps stops when the stream was deleted and created again, and so does the next
+/// one, until one is told to go on. How far the first stream was read is known to a few seconds.
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_was_replaced_is_a_gap() {
+    let mut world = World::new(1, Duration::from_hours(24), 1);
+    world.settings.stop_at_gaps = true;
+    world.put("a");
+    let first = world.process(&[], None, 0.0);
+    tokio::time::sleep(Duration::from_mins(50)).await;
+    let created_at = clock(world.began, 0).now();
+    world.stream.replace();
+    world.put("a");
+    let why = |ended: Result<Result<(), String>, _>| ended.unwrap().unwrap_err();
+    let reason = why(first.task.await);
+    let second = world.process(&[], None, 0.0);
+    assert_eq!(why(second.task.await), reason);
+    assert!(reason.starts_with("the stream was deleted and created again") && reason.contains("on_gap"), "{reason}");
+    assert_eq!(world.table.rows.lock().unwrap().len(), 1);
+    world.settings.stop_at_gaps = false;
+    let third = world.process(&[], None, 0.0);
+    world.settle().await;
+    let gaps = world.table.gaps.lock().unwrap().clone();
+    let [Gap { shard: None, times: (from, until), .. }] = gaps[..] else { panic!("{gaps:?}") };
+    assert_eq!(until, created_at);
+    assert!((1..25_000).contains(&(until - from)), "{gaps:?}");
+    world.stop(vec![third]).await;
 }
 
 /// A process ends after a commit and before the next file, and the next one comes when the table has forgotten the id
@@ -1323,12 +1515,14 @@ async fn history(seed: u64, with: With) {
     assert!(short || gaps.is_empty(), "nothing was deleted: {gaps:?}");
     let begins = *world.begins.lock().unwrap();
     for gap in &gaps {
-        // It is only doubtful whether something was lost if the retention was changed.
-        assert!(gap.certain || with == With::Changes, "{gap:?}");
         // As long as the last record before it is still there, nothing after that is lost. A shard can have none, and
         // one that begins with a gap has none.
         let is_first = [world.stream.describe().unwrap().created_at, begins.unwrap_or(0)].contains(&gap.times.0);
-        let stored = || world.last_stored(&gap.shard, gap.times.0).filter(|_| !is_first);
+        // It is only doubtful whether something was lost if the retention was changed, or if nobody has seen when a
+        // shard ended, which can have been before the time to begin at.
+        assert!(gap.certain || with == With::Changes || is_first, "{gap:?}, begins at {begins:?}");
+        let shard = gap.shard.as_ref().unwrap();
+        let stored = || world.last_stored(shard, gap.times.0).filter(|_| !is_first);
         let before = if gap.certain { Some(gap.times.0) } else { stored() };
         let deleted = world.stream.kept_since() + 20_000;
         assert!(before.is_none_or(|before| before < deleted), "nothing was deleted then: {gap:?}, {before:?}");
@@ -1346,9 +1540,11 @@ async fn history(seed: u64, with: With) {
 /// that 6534 found was the model's: [`a_time_to_begin_at_is_a_place_in_the_stream`].
 const TAUGHT: [u64; 9] = [1017, 6043, 2019, 4046, 5026, 266, 1111, 1547, 6534];
 
-/// The same for those with changes. A process looked at the stream, then at the files, and wrote what it had seen,
-/// though the reader before it had seen something newer.
-const TAUGHT_BY_CHANGES: [u64; 1] = [53];
+/// The same for those with changes. In the first one, a process looked at the stream, then at the files, and wrote what
+/// it had seen, though the reader before it had seen something newer. In 10648, only an old list has a shard that
+/// nobody had read. The others notice faults that were put in to try them: a file that doesn't say what is missing of
+/// the batch on its way (131, 2265), and a gap from which on a shard counts as read (101).
+const TAUGHT_BY_CHANGES: [u64; 5] = [53, 101, 131, 2265, 10648];
 
 /// The histories to go through: those that `taught` something and the first ones, or others by the environment.
 fn histories(taught: &[u64]) -> impl Iterator<Item = u64> {

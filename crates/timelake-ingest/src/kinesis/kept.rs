@@ -69,6 +69,12 @@ impl Kept {
         Self { since, perhaps_since: since, retention, looked_at: look.between.0 }
     }
 
+    /// What the first look says at a stream that comes after another one. All of its records count, and nobody has seen
+    /// what it was told since it was made.
+    pub(super) fn of_the_next(look: &Described) -> Self {
+        Self { looked_at: look.stream.created_at, ..Self::first(look) }
+    }
+
     /// What is known after one more look.
     pub(super) fn after(self, look: &Described) -> Self {
         let retention = millis(look.stream.retention);
@@ -149,6 +155,8 @@ pub(super) struct LastRead {
 #[derive(Debug)]
 pub(super) struct Looks<S> {
     stream: Arc<S>,
+    /// The id of the stream that somebody reads.
+    of: String,
     clock: Clock,
     known: Mutex<Known>,
     /// When the last look began. Locked while there is one.
@@ -157,7 +165,8 @@ pub(super) struct Looks<S> {
 
 impl<S: Stream> Looks<S> {
     pub(super) fn new(stream: Arc<S>, clock: Clock, known: Known) -> Self {
-        Self { stream, clock, known: Mutex::new(known), began: tokio::sync::Mutex::default() }
+        let of = known.stream.id.clone();
+        Self { stream, of, clock, known: Mutex::new(known), began: tokio::sync::Mutex::default() }
     }
 
     fn lock(&self) -> MutexGuard<'_, Known> {
@@ -167,6 +176,19 @@ impl<S: Stream> Looks<S> {
     /// What is known by now.
     pub(super) fn known(&self) -> Known {
         self.lock().clone()
+    }
+
+    /// Whether there is another stream under the name by now.
+    pub(super) fn is_replaced(&self) -> bool {
+        self.lock().stream.id != self.of
+    }
+
+    /// A pointer to a place in a shard. Another stream refuses a sequence number of this one, but has a place for any
+    /// time. Whoever read on from there would take its records for ones of this stream.
+    pub(super) async fn pointer(&self, shard: &str, from: &From) -> Result<String, Problem> {
+        let pointer = self.stream.pointer(shard, from).await?;
+        self.now().await?;
+        if self.is_replaced() { Err(Problem::NoShard) } else { Ok(pointer) }
     }
 
     /// What a look says that began after this call did.
@@ -189,8 +211,7 @@ impl<S: Stream> Looks<S> {
     /// What the stream had deleted of `shard` behind `place` by the time that an answer came with the records from
     /// there on. It is only looked for after that, or it could be deleted in between.
     pub(super) async fn lost(&self, shard: &str, place: &Place) -> Result<Vec<Lost>, Problem> {
-        let before = self.known();
-        if !before.can_have_deleted(place.read_until, self.clock.now()) {
+        if !self.known().can_have_deleted(place.read_until, self.clock.now()) {
             return Ok(vec![]);
         }
         let last = if let From::After(last) = &place.from { Some(last) } else { None };
@@ -202,7 +223,7 @@ impl<S: Stream> Looks<S> {
             return Ok(vec![]);
         }
         let known = self.now().await?;
-        if known.stream.id != before.stream.id {
+        if self.is_replaced() {
             return Err(Problem::NoShard);
         }
         let mut lost = known.kept.lost_after(place.read_until);

@@ -150,8 +150,8 @@ async fn the_message_that_the_source_got_last_counts() {
     let cast = "inputs:\n  - type: push\n    name: a\n    \
                 decode: {schema: 'time:timestamptz, device:string, text:string'}\n\
                 processors:\n  - sql: SELECT time, device, CAST(text AS DOUBLE) AS value FROM batch\n";
-    let sorted =
-        "processors:\n  - sql: SELECT * FROM batch ORDER BY value\n  - sql: SELECT * FROM batch WHERE value <> 2\n";
+    let sorted = "processors:\n  - sql: SELECT * FROM batch ORDER BY value DESC\n  \
+                  - sql: SELECT * FROM batch WHERE value <> 2\n";
     let message = |(text, inserted): (String, i64)| Message {
         inserted: Some(inserted),
         ..Message::new(Payload::Json(text.into()))

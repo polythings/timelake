@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::kept::{CLOCKS_DIFFER, Described, Kept};
-use super::reading::{Gap, time};
-use super::stream::{Description, millis};
+use super::reading::Gap;
+use super::stream::millis;
 use crate::numbered::{Numbered, Version};
 
 /// The version of the file's format.
@@ -95,6 +95,13 @@ impl Position {
     }
 }
 
+/// What the table knows a batch by: the id for some time, and the number for good.
+#[derive(Clone, Debug)]
+pub(super) struct Name {
+    pub id: String,
+    pub number: u64,
+}
+
 /// A batch on its way to the table.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Pending {
@@ -118,6 +125,21 @@ pub(super) struct State {
     pub batches: u64,
     /// The batch on its way to the table.
     pub batch: Option<Pending>,
+    /// Whether a shard was read to its end, and those that go on with its keys weren't found yet.
+    pub lacks_shards: bool,
+}
+
+impl State {
+    /// Of a stream that nobody has read.
+    fn new(kept: Kept) -> Self {
+        Self { shards: Shards::new(), kept, batches: 0, batch: None, lacks_shards: false }
+    }
+
+    /// An id and a number for the next batch.
+    pub(super) fn name(&mut self) -> Name {
+        self.batches += 1;
+        Name { id: format!("{}-{}", self.batches, uuid::Uuid::new_v4()), number: self.batches }
+    }
 }
 
 /// What a file says.
@@ -131,6 +153,32 @@ struct File {
     /// Where the shards began that were there when the stream was read for the first time.
     start: From,
     state: State,
+}
+
+impl File {
+    /// The first file of the stream that was made after this one. It is read from the same time on as this one was, so
+    /// all of it, unless it was made before that. The batches go to the same table, so their numbers go on. The first
+    /// one has no records, and says what is missing for good: that is also the batch on its way, which can't be read
+    /// again, whether it has reached the table or not.
+    fn next(self, described: &Described) -> Self {
+        let (made_at, kept) = (described.stream.created_at, Kept::of_the_next(described));
+        let State { shards, kept: known, batches, batch, lacks_shards } = self.state;
+        let mut state = State { batches, ..State::new(kept) };
+        let (begins, start) = match self.start {
+            From::Time(begins) if begins > made_at => (begins, self.start),
+            From::Time(begins) => (begins, From::Oldest),
+            _ => (known.since, From::Oldest),
+        };
+        let unread = shards.values().filter(|position| lacks_shards || !position.ended);
+        let from = unread.map(Position::read_until).min().unwrap_or(begins);
+        if from < made_at {
+            let mut gaps = batch.map_or_default(|batch| batch.gaps);
+            gaps.push(Gap::whole(from, made_at));
+            let Name { id, number } = state.name();
+            state.batch = Some(Pending { id, number, shards: Shards::new(), gaps });
+        }
+        Self { stream: described.stream.id.clone(), reader: None, start, state, ..self }
+    }
 }
 
 /// The part of a file that every version of the format has.
@@ -253,29 +301,11 @@ impl Journal {
         let silent = self.takeover_after.map_or(first, |limit| since.elapsed() >= limit);
         let free = |file: &File| file.reader.as_ref().is_none_or(|reader| *reader == self.me);
         if silent || file.as_ref().is_none_or(free) {
-            // Batches of another stream went to the same table, so the numbers go on.
-            let batches = file.as_ref().map_or(0, |file| file.state.batches);
-            let stream = &described.stream;
-            if let Some(File { stream: before, state, .. }) = file.as_ref().filter(|file| file.stream != stream.id) {
-                let read_until = state.shards.values().filter(|shard| !shard.ended).map(|shard| shard.complete_until);
-                let files = self.files.path(&version);
-                let read_until = time(read_until.min().unwrap_or(stream.created_at));
-                tracing::error!(
-                    %files, before, now = %stream.id, read_until,
-                    "the stream was deleted and created again: what the one before had, and nobody had read, is lost"
-                );
-            }
-            let mut file = file.filter(|file| file.stream == stream.id).unwrap_or_else(|| {
-                let kept = Kept::first(described);
-                let state = State { shards: Shards::new(), kept, batches, batch: None };
-                File {
-                    format: FORMAT,
-                    stream: stream.id.clone(),
-                    reader: None,
-                    start: self.begins(stream, kept),
-                    state,
-                }
-            });
+            let mut file = match file {
+                Some(file) if file.stream == described.stream.id => file,
+                Some(before) => before.next(described),
+                None => self.first(described, Kept::first(described)),
+            };
             file.state.kept = file.state.kept.after(described);
             return Ok(match self.write(version, File { reader: Some(self.me.clone()), ..file }).await? {
                 Some(held) => Look::Mine(Box::new(held)),
@@ -287,11 +317,13 @@ impl Journal {
         Ok(Look::Wait(self.takeover_after.map_or(SOON, |limit| limit / 3)))
     }
 
-    /// Where to begin in `stream`. It is a time if the stream has deleted records, so that those are
-    /// missed that it deletes from now on.
-    fn begins(&self, stream: &Description, kept: Kept) -> From {
+    /// The first file of an input. It begins at a time if the stream has deleted records, so that those are missed that
+    /// it deletes from now on.
+    fn first(&self, Described { stream, .. }: &Described, kept: Kept) -> File {
         let from = kept.since.saturating_add(millis(BEGIN));
-        if self.start == From::Oldest && from > stream.created_at { From::Time(from) } else { self.start.clone() }
+        let is_late = self.start == From::Oldest && from > stream.created_at;
+        let start = if is_late { From::Time(from) } else { self.start.clone() };
+        File { format: FORMAT, stream: stream.id.clone(), reader: None, start, state: State::new(kept) }
     }
 
     /// The file `version`, if it is there.
@@ -359,5 +391,76 @@ impl Journal {
                 return Ok(reads);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use object_store::memory::InMemory;
+
+    use super::super::stream::Description;
+    use super::*;
+
+    const TAKEOVER: Duration = Duration::from_secs(30);
+
+    fn journal(objects: &Arc<InMemory>) -> Journal {
+        let began = Instant::now();
+        let clock = Clock(Arc::new(move || millis(began.elapsed())));
+        let files = Numbered::new(objects.clone(), object_store::path::Path::from("positions"), "json");
+        Journal::new(files, From::Oldest, Some(TAKEOVER), clock)
+    }
+
+    async fn look(journal: &Journal, stream: &str, seen: &mut Seen) -> Look {
+        let day = Duration::from_hours(24);
+        let created_at = if stream == "s" { 0 } else { 100_000 };
+        let stream = Description { id: stream.into(), created_at, retention: day, shortest_retention: day };
+        let now = journal.clock.now();
+        let version = journal.newest().await.unwrap();
+        journal.look(version, &Described { stream, between: (now, now) }, seen).await.unwrap()
+    }
+
+    /// Until it takes over.
+    async fn waits(journal: &Journal, stream: &str) -> Held {
+        let mut seen = Seen::default();
+        loop {
+            match look(journal, stream, &mut seen).await {
+                Look::Mine(held) => return *held,
+                Look::Wait(time) => tokio::time::sleep(time).await,
+            }
+        }
+    }
+
+    /// A process that stood still asks whether it still reads. If another one has taken over, it doesn't.
+    #[tokio::test(start_paused = true)]
+    async fn a_process_knows_that_another_one_has_taken_over() {
+        let objects = Arc::new(InMemory::new());
+        let (first, second) = (journal(&objects), journal(&objects));
+        let held = waits(&first, "s").await;
+        assert!(first.still_reads(&held).await.unwrap());
+        tokio::time::advance(2 * TAKEOVER).await;
+        assert!(first.still_reads(&held).await.unwrap());
+        let by_second = waits(&second, "s").await;
+        assert!(!first.still_reads(&held).await.unwrap() && second.still_reads(&by_second).await.unwrap());
+        assert!(first.store(&held, held.state().clone()).await.unwrap().is_none());
+    }
+
+    /// The positions in a stream mean nothing in another one that has its name now. Its batches go to the same table,
+    /// so their numbers go on, also after one that isn't known to be there.
+    #[tokio::test(start_paused = true)]
+    async fn another_stream_begins_anew_and_goes_on_with_the_numbers() {
+        let objects = Arc::new(InMemory::new());
+        let (first, second) = (journal(&objects), journal(&objects));
+        let held = waits(&first, "s").await;
+        let position = Position::new(From::After("7".into()), 50_000, 0);
+        let shards = Shards::from([("shard".into(), position)]);
+        let batch = Pending { id: "8".into(), number: 8, shards: shards.clone(), gaps: vec![] };
+        let state = State { shards, batches: 8, batch: Some(batch), ..held.state().clone() };
+        first.give_up(&held, state.clone()).await.unwrap();
+        assert_eq!(waits(&first, "s").await.state().shards, state.shards);
+        // Nobody can read the batch again that was on its way, and what comes before it may not be in the table.
+        let state = waits(&second, "s again").await.file.state;
+        assert_eq!((state.shards, state.batches), (Shards::new(), 9));
+        let batch = state.batch.unwrap();
+        assert_eq!((batch.number, batch.shards, batch.gaps), (9, Shards::new(), vec![Gap::whole(40_000, 100_000)]));
     }
 }

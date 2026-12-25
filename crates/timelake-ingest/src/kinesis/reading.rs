@@ -53,7 +53,8 @@ impl Arrived {
 /// Records that the stream had deleted before they were read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Gap {
-    pub shard: String,
+    /// `None` if the whole stream was deleted.
+    pub shard: Option<String>,
     /// They arrived between these times (ms), if there were any. Where nobody has seen when it began or ended, this is
     /// the widest range that is possible.
     pub times: (i64, i64),
@@ -64,7 +65,12 @@ pub(super) struct Gap {
 
 impl Gap {
     fn new(shard: &str, Lost { times, certain }: Lost) -> Self {
-        Self { shard: shard.into(), times, certain }
+        Self { shard: Some(shard.into()), times, certain }
+    }
+
+    /// What is lost of a stream that was read until `from` (ms), if another one was made at `until`.
+    pub(super) fn whole(from: i64, until: i64) -> Self {
+        Self { shard: None, times: (from.min(until), until), certain: false }
     }
 
     /// Whether it says all that `other` does.
@@ -78,7 +84,14 @@ impl Gap {
 
 impl fmt::Display for Gap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (shard, from, to) = (&self.shard, time(self.times.0), time(self.times.1));
+        let (from, to) = (time(self.times.0), time(self.times.1));
+        let Some(shard) = &self.shard else {
+            return write!(
+                f,
+                "the stream was deleted and created again. What nobody had read of the one before is lost. It arrived \
+                 between {from} and {to}, the widest range that is possible"
+            );
+        };
         let (deleted, why) =
             if self.certain { ("had deleted", "") } else { ("may have deleted", ", which can't be told any more") };
         write!(
@@ -150,8 +163,6 @@ enum Answer {
 
 /// The shards of a stream.
 struct Listed {
-    /// The stream's id.
-    of: String,
     shards: Vec<Shard>,
     /// Those that were read before, and not to their end, and that the stream doesn't have any more.
     gone: BTreeSet<String>,
@@ -243,8 +254,7 @@ pub(super) struct Reading<S> {
     pace: Pace,
     clock: Clock,
     looks: Arc<Looks<S>>,
-    /// The id of the stream that the positions are of, and when it was made (ms).
-    of: String,
+    /// When the stream was made (ms).
     created_at: i64,
     shards: BTreeMap<String, Open>,
     /// Where the first process began, or begins now. Nobody asked for what arrived before.
@@ -260,6 +270,9 @@ pub(super) struct Reading<S> {
     listing: bool,
     relist: Backoff,
     list_failing: Option<Failing>,
+    /// How long to wait between two lists that are asked for because a shard can't be read, and until when.
+    refused: Backoff,
+    refused_until: Option<Instant>,
     calls: FuturesUnordered<BoxFuture<'static, Answer>>,
     found: Shards,
     taken: Taken,
@@ -285,14 +298,13 @@ impl<S: Stream> Reading<S> {
     ) -> Self {
         let open =
             |(id, position): (&String, &Position)| (id.clone(), Open::new(Shard::unknown(id), false, position.clone()));
-        let (of, created_at) = (known.stream.id.clone(), known.stream.created_at);
+        let created_at = known.stream.created_at;
         let looks = Arc::new(Looks::new(stream.clone(), clock.clone(), known));
         Self {
             stream,
             pace,
             clock,
             looks,
-            of,
             created_at,
             shards: positions.iter().map(open).collect(),
             start: start.clone(),
@@ -303,6 +315,8 @@ impl<S: Stream> Reading<S> {
             listing: false,
             relist: Backoff::default(),
             list_failing: None,
+            refused: Backoff::default(),
+            refused_until: None,
             calls: FuturesUnordered::new(),
             found: Shards::new(),
             taken: Taken::default(),
@@ -311,8 +325,8 @@ impl<S: Stream> Reading<S> {
     }
 
     /// The records of `batch` once more, which begins where this reading does. If they don't come, the log says why,
-    /// with the name of the `input`.
-    pub(super) async fn again(mut self, input: String, batch: Pending) -> Taken {
+    /// with the name of the `input`. `None` if the stream is another one by now.
+    pub(super) async fn again(mut self, input: String, batch: Pending) -> Option<Taken> {
         for (id, open) in &mut self.shards {
             open.last = Some(batch.shards.get(id).unwrap_or(&open.position).clone());
         }
@@ -321,6 +335,9 @@ impl<S: Stream> Reading<S> {
         let mut say = Instant::now() + TOO_LONG;
         // A shard that isn't in the list any more has to be found missing first.
         while !self.listed || self.shards.values().any(|open| !open.is_read()) {
+            if self.looks.is_replaced() {
+                return None;
+            }
             tokio::select! {
                 () = self.read() => {}
                 () = tokio::time::sleep_until(say) => {
@@ -336,7 +353,7 @@ impl<S: Stream> Reading<S> {
         let mut gaps = self.taken.gaps;
         let before: Vec<_> = batch.gaps.into_iter().filter(|gap| !gaps.iter().any(|now| now.covers(gap))).collect();
         gaps.extend(before);
-        Taken { shards: batch.shards, gaps, ..self.taken }
+        Some(Taken { shards: batch.shards, gaps, ..self.taken })
     }
 
     /// How far each shard was read, and whether something of it isn't taken.
@@ -462,6 +479,9 @@ impl<S: Stream> Reading<S> {
                 open.empty_at = read.behind.is_zero().then_some(now);
                 (open.backoff, open.failing) = (Backoff::default(), None);
                 self.take_in(id, got);
+                if self.refused_until.is_some() && self.shards.values().all(|open| open.failing.is_none()) {
+                    (self.refused, self.refused_until) = (Backoff::default(), None);
+                }
             }
             Err(problem) => {
                 let wait = open.backoff.next();
@@ -474,8 +494,11 @@ impl<S: Stream> Reading<S> {
                     }
                     Problem::PointerExpired | Problem::NoShard | Problem::Other(_) => open.due = now + wait,
                 }
-                if problem == Problem::NoShard {
-                    self.next_list = now;
+                // The shard can be deleted, or the stream another one by now, which refuses the places in this one. The
+                // list tells. If it's something else, it lasts, and then the list is asked for less and less often.
+                let at = self.refused_until.map_or(now, |until| until.max(now));
+                if matches!(problem, Problem::NoShard | Problem::Other(_)) && at < self.next_list {
+                    (self.next_list, self.refused_until) = (at, Some(at + self.refused.next()));
                 }
                 Failing::again(&mut open.failing, problem);
             }
@@ -541,7 +564,7 @@ impl<S: Stream> Reading<S> {
             let call = async move {
                 let pointer = match pointer {
                     Some(pointer) => pointer,
-                    None => match stream.pointer(&id, &place.from).await {
+                    None => match looks.pointer(&id, &place.from).await {
                         Ok(pointer) => pointer,
                         Err(problem) => return Answer::Records(id, None, Err(problem)),
                     },
@@ -615,26 +638,30 @@ impl<S: Stream> Reading<S> {
         let to_read: Vec<_> = self.shards.iter().filter_map(read).collect();
         let listed = async move {
             let shards = stream.shards().await?;
+            looks.now().await?;
             let mut gone = BTreeSet::new();
             for (id, from, read_until) in to_read {
                 let is_listed = shards.iter().any(|shard| shard.id == id);
                 let is_old = known.can_have_deleted(read_until, clock.now());
-                if !is_listed && is_old && looks.is_gone(&id, &from).await? {
+                if !is_listed && is_old && !looks.is_replaced() && looks.is_gone(&id, &from).await? {
                     gone.insert(id);
                 }
             }
-            Ok(Listed { of: looks.now().await?.stream.id, shards, gone })
+            // Another stream doesn't have them either.
+            if !gone.is_empty() {
+                looks.now().await?;
+            }
+            Ok(Listed { shards, gone })
         };
         self.calls.push(listed.map(Answer::Shards).boxed());
     }
 
     /// Adds the shards that aren't known yet, and forgets those that the stream has forgotten.
-    fn compare(&mut self, Listed { of, mut shards, gone }: Listed) {
+    fn compare(&mut self, Listed { mut shards, gone }: Listed) {
         self.next_list = Instant::now() + LIST_AGAIN;
-        if of != self.of {
-            // It isn't to be read from these positions.
+        if self.looks.is_replaced() {
+            // The other stream isn't to be read from these positions.
             self.listed = false;
-            self.shards.clear();
             return;
         }
         if shards.is_empty() {
@@ -652,12 +679,19 @@ impl<S: Stream> Reading<S> {
         // Those that a shard was made from come before it.
         shards.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         // A list can be older than the one before it, and have shards again that were read, deleted, and forgotten.
-        // Those that were made from them are in it, too, and have been read from since.
-        let mut were_read = BTreeSet::new();
+        // Those that were made from them are in it, too, and have been read from since. If those still wait, nobody has
+        // read it, and it had ended by the time that is known of them.
+        let (mut were_read, mut ended_by) = (BTreeSet::new(), BTreeMap::new());
         for shard in shards.iter().rev() {
-            let has_begun = self.shards.get(&shard.id).is_some_and(|open| !open.position.waits);
-            if has_begun || were_read.contains(&shard.id) {
+            let known = self.shards.get(&shard.id).map(|open| &open.position);
+            if known.is_some_and(|position| !position.waits) || were_read.contains(&shard.id) {
                 were_read.extend(shard.parents.iter().cloned());
+            }
+            let known = known.map(|position| position.complete_until);
+            if let Some(until) = known.into_iter().chain(ended_by.get(&shard.id).copied()).min() {
+                for parent in &shard.parents {
+                    ended_by.entry(parent.clone()).and_modify(|by| *by = until.min(*by)).or_insert(until);
+                }
             }
         }
         for shard in shards {
@@ -681,7 +715,7 @@ impl<S: Stream> Reading<S> {
                 begins.max(self.created_at)
             } else {
                 // Shards before it have come and gone since the last list, and nobody has read them.
-                earliest
+                ended_by.get(&shard.id).map_or(earliest, |by| earliest.min(*by))
             };
             let position = Position::new(self.start.clone(), complete_until, self.created_at);
             self.found.insert(shard.id.clone(), position.clone());
@@ -722,7 +756,7 @@ impl<S: Stream> Reading<S> {
 
     /// Whether the list has to have shards that it didn't have: one that is still to be read, or those that go on with
     /// the keys of a closed one. It may not have them at once, even if another process has read them already.
-    fn lacks_shards(&self) -> bool {
+    pub(super) fn lacks_shards(&self) -> bool {
         let parents: BTreeSet<_> = self.shards.values().flat_map(|open| &open.shard.parents).collect();
         let lacks = |(id, open): (&String, &Open)| {
             let is_unknown = !open.is_read() && !open.shard.is_known();
@@ -902,7 +936,7 @@ mod tests {
         stream.put("a", "later");
         stream.split(&short);
         stream.put("a", "later");
-        let again = reading(&stream, &clock, &before).again("s".into(), batch).await;
+        let again = reading(&stream, &clock, &before).again("s".into(), batch).await.unwrap();
         let of = |taken: &Taken| {
             let mut all: Vec<_> = taken.records.iter().map(|one| one.record.sequence_number.clone()).collect();
             all.sort_unstable();
@@ -949,7 +983,7 @@ mod tests {
             let taken = second.take();
             assert_eq!(data(&taken), [if gone { b"3" } else { b"2" }]);
             // The stream has deleted the record then, and that is told.
-            assert_eq!(taken.gaps.iter().any(|gap| gap.shard == child), gone, "{:?}", taken.gaps);
+            assert_eq!(taken.gaps.iter().any(|gap| gap.shard.as_ref() == Some(&child)), gone, "{:?}", taken.gaps);
         }
     }
 
@@ -983,7 +1017,7 @@ mod tests {
         until(&mut second, |reading| !reading.taken.gaps.is_empty()).await;
         let taken = second.take();
         let batch = Pending { id: "b".into(), number: 1, shards: taken.shards.clone(), gaps: taken.gaps.clone() };
-        let again = reading(&stream, &clock, &read).again("s".into(), batch).await;
+        let again = reading(&stream, &clock, &read).again("s".into(), batch).await.unwrap();
         assert_eq!((again.gaps, again.records.len()), (taken.gaps, taken.records.len()));
     }
 
@@ -1072,7 +1106,7 @@ mod tests {
         let mut second = reading(&stream, &clock, &read);
         until(&mut second, |reading| !reading.taken.records.is_empty()).await;
         let gaps = second.take().gaps;
-        let is_reported = |gap: &Gap| gap.shard == merged && gap.times.0 <= lost.arrived_at;
+        let is_reported = |gap: &Gap| gap.shard.as_ref() == Some(&merged) && gap.times.0 <= lost.arrived_at;
         assert!(gaps.iter().any(is_reported), "{gaps:?} don't have {lost:?}");
     }
 
@@ -1082,11 +1116,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_record_that_is_still_there_answers_for_all_shards() {
         for was_shorter in [false, true] {
-            let (stream, clock) = stream(2, 240 * SECOND);
+            let (stream, clock) = stream(1, 240 * SECOND);
             stream.set_retention(2_400 * SECOND);
             stream.put("a", "1");
+            // Nobody asks for that one again by itself, since its shard is read to the end.
+            stream.split(&stream.open_shards()[0].id);
             let known = known(&stream, &clock);
-            let empty = |reading: &Reading<_>| reading.shards.values().filter(|open| open.empty_at.is_some()).count();
+            let is_open = |open: &&Open| !open.position.ended && open.empty_at.is_some();
+            let empty = |reading: &Reading<_>| reading.shards.values().filter(is_open).count();
             let mut first = reading(&stream, &clock, &Shards::new());
             until(&mut first, |reading| empty(reading) == 2).await;
             tokio::time::sleep(600 * SECOND).await;
@@ -1101,6 +1138,184 @@ mod tests {
             until(&mut second, |reading| empty(reading) == 2).await;
             let gaps: Vec<_> = second.take().gaps.iter().map(|gap| gap.certain).collect();
             assert_eq!(gaps, if was_shorter { vec![false; 2] } else { vec![] });
+        }
+    }
+
+    /// A list that is out of date has shards that were read, deleted, and forgotten. Nothing of them is lost.
+    #[tokio::test(start_paused = true)]
+    async fn an_old_list_does_not_bring_a_shard_back() {
+        let (stream, clock) = stream(1, 240 * SECOND);
+        stream.set_list_age(90 * SECOND);
+        tokio::time::advance(100 * SECOND).await;
+        stream.put("a", "1");
+        let parent = stream.open_shards()[0].id.clone();
+        stream.split(&parent);
+        let read_until = |reading: &Reading<_>, time: i64| {
+            let open = reading.shards.values().filter(|open| !open.position.ended);
+            open.filter(|open| open.position.complete_until >= time).count() == 2
+        };
+        let mut first = reading(&stream, &clock, &Shards::new());
+        until(&mut first, |reading| read_until(reading, 0)).await;
+        tokio::time::advance(200 * SECOND).await;
+        until(&mut first, |reading| read_until(reading, clock.now() - 5_000)).await;
+        tokio::time::advance(100 * SECOND).await;
+        let mut read = positions(&first);
+        assert!(read.remove(&parent).unwrap().ended);
+
+        stream.set(1_000, Faults { old_list: 1.0, ..Faults::default() });
+        assert!(FakeStream::shards(&stream).unwrap().iter().any(|shard| shard.id == parent));
+        let mut second = reading(&stream, &clock, &read);
+        until(&mut second, |reading| reading.listed && read_until(reading, clock.now() - 5_000)).await;
+        assert_eq!((second.knows(&parent), second.take().gaps), (false, vec![]));
+    }
+
+    /// Such a list can also have a shard that was deleted before anybody looked. What was made of it was found, and
+    /// still has to be read, while another one was read further. It isn't said to begin after records that it had.
+    #[tokio::test(start_paused = true)]
+    async fn a_shard_that_only_an_old_list_has_was_before_those_made_of_it() {
+        let (stream, clock) = stream(2, 240 * SECOND);
+        stream.set_list_age(90 * SECOND);
+        let start = From::Time(clock.now() + 50_000);
+        tokio::time::advance(100 * SECOND).await;
+        let (old, lost) = stream.put("a", "lost");
+        stream.split(&old);
+        tokio::time::advance(245 * SECOND).await;
+        let mut first = reading_from(&stream, &clock, &Shards::new(), &start);
+        until(&mut first, |reading| reading.listed).await;
+        let mut found = positions(&first);
+        assert_eq!((found.len(), found.contains_key(&old)), (3, false));
+        until(&mut first, |reading| reading.shards.values().filter(|open| open.empty_at.is_some()).count() == 3).await;
+        let (other, _) = found.pop_first().filter(|(id, _)| first.before(&first.shards[id].shard).is_empty()).unwrap();
+        found.insert(other.clone(), positions(&first)[&other].clone());
+
+        stream.set(1_000, Faults { old_list: 1.0, ..Faults::default() });
+        let mut second = reading_from(&stream, &clock, &found, &start);
+        until(&mut second, |reading| reading.listed).await;
+        assert!(second.knows(&old));
+        stream.set(1_000, Faults::default());
+        until(&mut second, |reading| reading.shards.values().filter(|open| open.empty_at.is_some()).count() == 3).await;
+        let gaps = second.take().gaps;
+        let is_reported = |gap: &Gap| gap.shard.as_ref() == Some(&old) && gap.times.0 <= lost.arrived_at;
+        assert!(gaps.iter().any(is_reported), "{gaps:?}");
+    }
+
+    /// The first process begins at a time at which a shard was closed already, or not: nobody has seen it. By the time
+    /// that it is its turn, the stream has deleted it.
+    #[tokio::test(start_paused = true)]
+    async fn a_shard_that_was_deleted_unread_may_have_nothing_to_lose() {
+        let (stream, clock) = stream(1, 240 * SECOND);
+        let begins = clock.now() + 100_000;
+        let old = stream.open_shards()[0].id.clone();
+        tokio::time::advance(50 * SECOND).await;
+        stream.split(&old);
+        tokio::time::advance(60 * SECOND).await;
+        let mut first = reading_from(&stream, &clock, &Shards::new(), &From::Time(begins));
+        until(&mut first, |reading| reading.listed).await;
+        let found = positions(&first);
+        assert_eq!((found.len(), found[&old].ended), (3, false));
+        tokio::time::sleep(600 * SECOND).await;
+
+        let mut second = reading_from(&stream, &clock, &found, &From::Time(begins));
+        until(&mut second, |reading| reading.shards.values().filter(|open| open.empty_at.is_some()).count() == 2).await;
+        let gaps = second.take().gaps;
+        assert!(gaps.iter().all(|gap| gap.times.0 >= begins - 10_000), "{gaps:?}");
+        let of = |id: &str| {
+            gaps.iter().filter(|gap| gap.shard.as_deref() == Some(id)).map(|gap| gap.certain).collect::<Vec<_>>()
+        };
+        assert_eq!((of(&old), gaps.len()), (vec![false], 3), "{gaps:?}");
+    }
+
+    /// Nobody reads for a while, and the stream is told a shorter time and a longer one meanwhile. What it had deleted
+    /// for certain and what it can have deleted are one gap, which ends with the first record that is there. If an
+    /// answer comes without that record, both are reported as they are, and not once more with the next answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_loss_is_reported_once() {
+        for is_empty in [false, true] {
+            let (stream, clock) = stream(1, 240 * SECOND);
+            stream.set_retention(2_400 * SECOND);
+            let (began, known) = (clock.now(), known(&stream, &clock));
+            let mut first = reading(&stream, &clock, &Shards::new());
+            until(&mut first, |reading| reading.shards.values().any(|open| open.empty_at.is_some())).await;
+            tokio::time::advance(100 * SECOND).await;
+            stream.put("a", "lost");
+            tokio::time::advance(700 * SECOND).await;
+            let (shard, there) = stream.put("a", "there");
+            tokio::time::advance(200 * SECOND).await;
+            stream.set_retention(240 * SECOND);
+            stream.set_retention(600 * SECOND);
+            tokio::time::advance(200 * SECOND).await;
+            let now = clock.now();
+            let look = Described { stream: stream.describe().unwrap(), between: (now, now) };
+            let known = Known { kept: known.kept.after(&look), stream: look.stream };
+            stream.set(1_000, Faults { empty: if is_empty { 1.0 } else { 0.0 }, ..Faults::default() });
+            let pace = Pace { every: SECOND, ahead: 40 << 20 };
+            let mut second = Reading::new(stream.clone(), pace, clock, known, &positions(&first), &From::Oldest);
+            until(&mut second, Reading::has_more).await;
+            stream.set(1_000, Faults::default());
+            until(&mut second, |reading| !reading.taken.records.is_empty()).await;
+            let gap = |from, until, certain| Gap { shard: Some(shard.clone()), times: (from, until), certain };
+            let expected = if is_empty {
+                let (certain, perhaps) = (now - 590_000, now - 230_000);
+                vec![gap(began, certain, true), gap(certain, perhaps, false)]
+            } else {
+                vec![gap(began, there.arrived_at, true)]
+            };
+            assert_eq!(second.take().gaps, expected);
+        }
+    }
+
+    /// The stream is deleted and created again right before the first record is asked for. The other stream has a place
+    /// for any time. Its records aren't taken for ones of the first one, also not when a batch is read again.
+    #[tokio::test(start_paused = true)]
+    async fn another_stream_is_not_read_as_this_one() {
+        for start in [From::Oldest, From::Time(1_767_225_600_000)] {
+            let (stream, clock) = stream(2, 24 * 3_600 * SECOND);
+            let mut first = reading_from(&stream, &clock, &Shards::new(), &start);
+            until(&mut first, |reading| reading.listed).await;
+            let batch = Pending { id: "1".into(), number: 1, shards: positions(&first), gaps: vec![] };
+            let mut second = reading(&stream, &clock, &batch.shards);
+            until(&mut second, |reading| reading.listed).await;
+            tokio::time::advance(SECOND).await;
+            stream.replace();
+            (0..9).for_each(|n| drop(stream.put(&format!("key-{n}"), "of the other one")));
+            until(&mut first, |reading| reading.looks.is_replaced()).await;
+            for _ in 0..20 {
+                first.read().await;
+            }
+            assert!(!first.has_more() && first.positions().all(|(_, position, _)| position.from == start));
+            let mut last = batch.clone();
+            last.shards.values_mut().for_each(|position| position.from = From::After("98".into()));
+            assert!(second.again("s".into(), last).await.is_none());
+        }
+    }
+
+    /// A shard can't be read for hours, or the whole stream is gone. The list, which could say why, is asked for at
+    /// once, and then less and less often.
+    #[tokio::test(start_paused = true)]
+    async fn the_list_is_not_asked_for_all_the_time() {
+        for is_deleted in [false, true] {
+            let (stream, clock) = stream(24, 24 * 3_600 * SECOND);
+            let mut reading = reading(&stream, &clock, &Shards::new());
+            let empty = |reading: &Reading<_>| reading.shards.values().filter(|open| open.empty_at.is_some()).count();
+            until(&mut reading, |reading| empty(reading) == 24).await;
+            let before = stream.lists();
+            let (shard, _) = stream.put("a", "1");
+            if is_deleted {
+                stream.delete();
+            } else {
+                stream.refuse(Some(&shard));
+                // The pointers that it has go on.
+                reading.shards.get_mut(&shard).unwrap().pointer = None;
+            }
+            until(&mut reading, |_| stream.lists() > before).await;
+            let all = async {
+                loop {
+                    reading.read().await;
+                }
+            };
+            assert!(tokio::time::timeout(3_600 * SECOND, all).await.is_err());
+            let lists = stream.lists() - before;
+            assert!((100..300).contains(&lists), "deleted: {is_deleted}: {lists}");
         }
     }
 
@@ -1126,7 +1341,7 @@ mod tests {
         let mut third = reading(&stream, &clock, &found);
         until(&mut third, |reading| reading.listed).await;
         let gaps = third.take().gaps;
-        let gap = gaps.iter().find(|gap| gap.shard == child).unwrap();
+        let gap = gaps.iter().find(|gap| gap.shard.as_ref() == Some(&child)).unwrap();
         assert!((gap.times.0..=gap.times.1).contains(&lost.arrived_at), "{gaps:?} don't have {lost:?}");
     }
 }

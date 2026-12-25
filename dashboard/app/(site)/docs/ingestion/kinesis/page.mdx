@@ -125,7 +125,11 @@ Before a batch goes to the table, a file says which records are in it. After a c
 
 Each batch costs one file and one listing. With `buffer.max_age` at 10 s, its default, that is about 8,600 of each a day, which is about $0.09 a day on S3, or less than $3 a month. While nothing arrives, a file is written every 15 s with the defaults: one and a half times `max_age`, but at least a third and at most half of `takeover_after`. With `takeover_after: never`, for a pipeline that has only one process, it is one an hour.
 
-The files belong to the names of the pipeline and the input, to the table, and to the stream. If one of them is another one, reading begins at `start`. **Dropping the table forgets how far the stream was read**: the files are deleted with it, and a new table of the same name begins at `start`, too. So `outputs.table.when_replaced: continue` isn’t possible with a Kinesis input. Reading also begins at `start` for a stream that was deleted and created again: what was read of the first one is still stored, and what nobody had read is lost with it, which the log says.
+The files belong to the names of the pipeline and the input, and to the table. If one of them is another one, reading begins at `start`. **Dropping the table forgets how far the stream was read**: the files are deleted with it, and a new table of the same name begins at `start`, too. So `outputs.table.when_replaced: continue` isn’t possible with a Kinesis input.
+
+### A stream that is created again
+
+A stream that was deleted and created again under its name is another stream, which the input tells by the time of its creation. What was read of the first one is still stored, and the new one is read from its beginning. What nobody had read of the first one is lost, and is [reported](#records-that-were-lost) once for the whole stream, since nobody can know what that was. With `on_gap: stop`, the pipeline stops there.
 
 ### Where it begins
 
@@ -160,7 +164,7 @@ If the table is [rolled back](/docs/cli#rollback), the input goes on where it wa
 
 ### Records that were lost
 
-A stream deletes its records after 24 hours, unless it was told to keep them for longer. If the pipeline is behind by more than half of that time, it writes an error to the log every ten minutes. If the stream has deleted records before they were read, the pipeline goes on with the oldest record it has, and says which shard it was and between which times the records arrived: as an error in the log, as a row in the dead-letter table, and in the metric `timelake_ingest_stream_gaps_total`. The range is the widest that is possible, so the table can have rows from its first and last seconds.
+A stream deletes its records after 24 hours, unless it was told to keep them for longer. If the pipeline is behind by more than half of that time, it writes an error to the log every ten minutes. If the stream has deleted records before they were read, the pipeline goes on with the oldest record it has, and says which shard it was, and between which times the records arrived: as an error in the log, as a row in the dead-letter table, and in the metric `timelake_ingest_stream_gaps_total`. The range is the widest that is possible, so the table can have rows from its first and last seconds.
 
 A stream that keeps its records for longer than 24 hours can be told another time while the pipeline doesn’t run, also twice. Then nobody can know what it had deleted by then. If the stream still has a record that the pipeline read before, everything after that one is there, too, and nothing is missing. If it doesn’t, the pipeline reports in the same places that records *may* be lost, with all the time up to 24 hours ago that they can be from. This can also happen without a change, if the pipeline didn’t run for more than 24 hours, and all that it had read is older than the retention by then.
 

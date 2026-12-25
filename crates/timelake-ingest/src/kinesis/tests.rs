@@ -486,7 +486,8 @@ async fn a_record_with_too_many_packed_ones_is_a_dead_letter() {
     assert_eq!(rows(&dir, sql).await, ["1"]);
 }
 
-/// The stream is deleted and created again. What was read of the first one counts.
+/// The stream is deleted and created again, while the process reads and while none does. What was read of the ones
+/// before counts, the table gets all that is in the new one, and what may be lost is a dead letter.
 #[tokio::test]
 async fn records_of_a_stream_that_was_replaced_are_stored() {
     let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
@@ -499,9 +500,21 @@ async fn records_of_a_stream_that_was_replaced_are_stored() {
     assert_eq!(process.pipeline.stats().rows, 0);
     served.stream.replace();
     served.stream.put("a", reading("a", 2, 2));
-    process.until("both records", |stats| stats.rows == 2).await;
+    process.until("both records", |stats| stats.rows == 2 && stats.streams["plant"].gaps == 1).await;
     process.stop().await;
-    assert_eq!(rows(&dir, "SELECT CAST(value AS INT) FROM iot.r ORDER BY 1").await, ["1", "2"]);
+    served.stream.replace();
+    served.stream.put("a", reading("a", 3, 3));
+    for value in 3..5 {
+        served.stream.put("a", reading("a", value + 1, value + 1));
+        let next = Process::start(&served, self::config(&dir, "", ""), None).await;
+        let news = if value == 3 { 2 } else { 1 };
+        next.until("the next records", |stats| stats.rows == news).await;
+        next.stop().await;
+    }
+    assert_eq!(rows(&dir, "SELECT CAST(value AS INT) FROM iot.r ORDER BY 1").await, ["1", "2", "3", "4", "5"]);
+    let letters = "SELECT count(*) FROM iot.r_dead_letter WHERE source IS NULL \
+                   AND reason LIKE 'the stream was deleted and created again%'";
+    assert_eq!(rows(&dir, letters).await, ["2"]);
 }
 
 /// A process that can't reach the stream isn't ready, and the reason is in the statistics.

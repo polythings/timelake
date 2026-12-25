@@ -212,6 +212,15 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     that is older than 24 hours, the shortest time there is. Then it is asked for a record that was read before: the
     last one of the shard, or of another one, since it deletes by age. If it still has that one, nothing after it is
     missing. If it doesn't, records *may* be lost, which is a gap, too.
+  - **A stream that is deleted and created again** is another one, known by the time of its creation. Kinesis refuses the
+    sequence numbers and the pointers of the first one, but has a place for every time, in shards of the same names. So
+    each new pointer is followed by a look at the stream, or records of the second one would count as those of the
+    first, and would be there twice. A refused call asks for the list of shards, which finds the other stream: at once
+    the first time, and then after waits that grow to 30 s. The first batch of the new stream has no records and says
+    what is lost of the one before: all that arrived between the last read and the new stream's creation, with the batch
+    that was on its way. The numbers of the batches go on, as the table is the same. The new stream is read from its
+    beginning also with `start: newest`, which is the time of the first process, and what it has deleted by then is a
+    gap like any other.
   - **A gap covers too much rather than too little.** Where nobody saw when a loss began or ended, its report has the
     earliest beginning and the latest end that are possible, and says so. For a shard that was made of others, of which
     one came and went unseen, that is what was read for sure before any of them ended. A shard that was deleted before
@@ -220,6 +229,7 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     have to be there are asked for again every 10 s: one with records to read, and what goes on with the keys of a closed
     one. A shard that isn't listed any more is only given up as deleted if the stream says so for that shard. A list can
     also have shards again that were read, deleted, and left out of the files. They are known by what was made of them.
+    One that was deleted before anybody saw it can come, too: it had ended before those that were made of it began.
   - **A reader that gets nowhere says so.** A shard of which nothing comes into the table for 10 minutes, although this
     process reads, is an error in the log with the reason, and in the metric `stream_stalled_shards`. A call that fails
     for a minute, for the list or for any shard, is in the log and in `stats().failing`, too, and `/ready` says no. A

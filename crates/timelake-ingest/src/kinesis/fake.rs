@@ -47,10 +47,16 @@ struct State {
     list_age: i64,
     /// The shard into which nobody may get a pointer.
     refused: Option<String>,
+    /// Whether the stream is deleted, and there isn't another one yet.
+    is_deleted: bool,
     shards: Vec<FakeShard>,
+    /// The last sequence number, and one before the first.
     sequence: u128,
+    begins: u128,
     /// The most records of an answer.
     most: usize,
+    /// How often somebody asked for the list of shards.
+    lists: usize,
     faults: Faults,
     random: StdRng,
 }
@@ -96,11 +102,14 @@ impl FakeStream {
             deleted: i64::MIN,
             shortest: retention,
             refused: None,
+            is_deleted: false,
             list_age: 5_000,
             shards: vec![],
             // Of different lengths, since they are numbers and no texts.
             sequence: 97,
+            begins: 97,
             most: 10_000,
+            lists: 0,
             faults: Faults::default(),
             random: StdRng::seed_from_u64(seed),
         };
@@ -139,6 +148,11 @@ impl FakeStream {
         self.lock().refused = shard.map(Into::into);
     }
 
+    /// Deletes the stream.
+    pub(super) fn delete(&self) {
+        self.lock().is_deleted = true;
+    }
+
     /// Deletes the stream, and creates another one of the same name.
     pub(super) fn replace(&self) {
         let now = self.clock.now();
@@ -147,7 +161,8 @@ impl FakeStream {
         let shards: Vec<_> = shards.collect();
         state.id = format!("{} again", state.id);
         state.created_at = now;
-        state.sequence = 97;
+        state.sequence += 1;
+        (state.is_deleted, state.begins) = (false, state.sequence);
         state.shards.clear();
         for hashes in shards {
             state.open(hashes, vec![], now);
@@ -213,6 +228,11 @@ impl FakeStream {
         hashes.is_some_and(|(first, last)| (first..=last).contains(&hash))
     }
 
+    /// How often somebody has asked for the list of shards.
+    pub(super) fn lists(&self) -> usize {
+        self.lock().lists
+    }
+
     pub(super) fn open_shards(&self) -> Vec<Shard> {
         self.lock().shards.iter().filter(|s| s.closed_at.is_none()).map(|s| s.shard.clone()).collect()
     }
@@ -238,6 +258,9 @@ impl FakeStream {
     pub(super) fn describe(&self) -> Result<Description, Problem> {
         let mut state = self.lock();
         let chance = state.faults.other;
+        if state.is_deleted {
+            return Err(Problem::Other("DescribeStreamSummary: ResourceNotFoundException (HTTP 400)".into()));
+        }
         if state.fails(chance) {
             return Err(Problem::Other("an error of the service".into()));
         }
@@ -253,6 +276,10 @@ impl FakeStream {
         let now = self.clock.now();
         let mut state = self.lock();
         let (other, old) = (state.faults.other, state.faults.old_list);
+        state.lists += 1;
+        if state.is_deleted {
+            return Err(Problem::Other("ListShards: ResourceNotFoundException (HTTP 400)".into()));
+        }
         if state.fails(other) {
             return Err(Problem::Other("an error of the service".into()));
         }
@@ -269,25 +296,40 @@ impl FakeStream {
         let mut state = self.lock();
         let kept_since = state.kept_since(now);
         let there = state.shards.iter().any(|s| s.shard.id == shard && s.closed_at.is_none_or(|at| at >= kept_since));
-        if !there {
+        if !there || state.is_deleted {
             return Err(Problem::NoShard);
+        }
+        // The place before a record is given as the number before its own.
+        let numbers = state.begins..=state.sequence;
+        if let From::After(last) = from
+            && !numbers.contains(&last.parse().unwrap())
+        {
+            return Err(Problem::Other(
+                "GetShardIterator: InvalidArgumentException of another stream (HTTP 400)".into(),
+            ));
         }
         if state.refused.as_deref() == Some(shard) {
             return Err(Problem::Other("GetShardIterator: AccessDeniedException not authorized (HTTP 400)".into()));
         }
         let chance = state.faults.expired;
         let made = if state.fails(chance) { now - 2 * POINTER } else { now };
-        Ok(format!("{made} {shard} {}", serde_json::to_string(from).unwrap()))
+        Ok(format!("{made} {} {shard} {}", state.created_at, serde_json::to_string(from).unwrap()))
     }
 
     pub(super) fn read(&self, pointer: &str) -> Result<Read, Problem> {
         let now = self.clock.now();
-        let [made, id, from] = pointer.splitn(3, ' ').collect::<Vec<_>>().try_into().unwrap();
+        let [made, of, id, from] = pointer.splitn(4, ' ').collect::<Vec<_>>().try_into().unwrap();
         let from: From = serde_json::from_str(from).unwrap();
         let mut state = self.lock();
         let Faults { busy, empty, other, .. } = state.faults;
         if now - made.parse::<i64>().unwrap() > POINTER {
             return Err(Problem::PointerExpired);
+        }
+        if state.is_deleted {
+            return Err(Problem::NoShard);
+        }
+        if of.parse::<i64>().unwrap() != state.created_at {
+            return Err(Problem::Other("GetRecords: InvalidArgumentException of another stream (HTTP 400)".into()));
         }
         if state.fails(busy) {
             return Err(Problem::Busy);
@@ -310,7 +352,7 @@ impl FakeStream {
         let behind = there.peek().map_or(0, |next| (now - next.arrived_at).max(1));
         let ended = there.peek().is_none() && shard.closed_at.is_some();
         let from = records.last().map_or(from, |last| From::After(last.sequence_number.clone()));
-        let next = (!ended).then(|| format!("{now} {id} {}", serde_json::to_string(&from).unwrap()));
+        let next = (!ended).then(|| format!("{now} {of} {id} {}", serde_json::to_string(&from).unwrap()));
         Ok(Read { records, next, behind: Duration::from_millis(u64::try_from(behind).unwrap()) })
     }
 

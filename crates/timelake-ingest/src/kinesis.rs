@@ -11,9 +11,9 @@ use futures::FutureExt;
 use futures::future::{self, BoxFuture};
 
 use self::api::Api;
-use self::follow::{Claim, Follower, Name, Output, Settings, Unsettled};
+use self::follow::{Claim, Follower, Output, Settings, Unsettled};
 use self::packed::unpack;
-use self::positions::{Clock, From, Journal};
+use self::positions::{Clock, From, Journal, Name};
 use self::reading::{Arrived, Gap, Pace, Taken, time};
 use self::stream::Record;
 use crate::commit;
@@ -196,9 +196,9 @@ struct Decoding<D: ?Sized = dyn RecordDecoder> {
 impl ToPipeline {
     /// Whoever looks for records that are missing finds the reason with the dead letters.
     fn gaps(taken: &Taken) -> Vec<Message> {
-        let gap = |gap: &Gap| Message {
-            unusable: Some(gap.to_string()),
-            ..Message::new(Payload::Raw(Bytes::new())).with_source(gap.shard.as_str())
+        let gap = |gap: &Gap| {
+            let message = Message { unusable: Some(gap.to_string()), ..Message::new(Payload::Raw(Bytes::new())) };
+            if let Some(shard) = &gap.shard { message.with_source(shard.as_str()) } else { message }
         };
         taken.gaps.iter().map(gap).collect()
     }

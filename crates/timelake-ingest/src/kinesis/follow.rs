@@ -12,7 +12,7 @@ use futures::future::{self, BoxFuture, FusedFuture};
 use tokio::time::Instant;
 
 use super::kept::{Described, Known};
-use super::positions::{Clock, From, Held, Journal, Look, Pending, Seen, Shards, State};
+use super::positions::{Clock, From, Held, Journal, Look, Name, Pending, Seen, Shards, State};
 use super::reading::{Gap, Pace, Reading, Taken};
 use super::report::Reporter;
 use super::stream::Stream;
@@ -29,13 +29,6 @@ pub(super) trait Output: Clone + Send + Sync + 'static {
     /// rows. Several records that take too much memory together are left alone, or those behind them would be
     /// refused, though each fits.
     fn commit(&self, batch: Name, taken: Arc<Taken>, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>>;
-}
-
-/// What the table knows a batch by: the id for some time, and the number for good.
-#[derive(Clone, Debug)]
-pub(super) struct Name {
-    pub id: String,
-    pub number: u64,
 }
 
 /// Why this process hasn't stored a batch.
@@ -145,7 +138,7 @@ impl Room {
 }
 
 /// A batch that was read, once more if another process had begun it, and what became of it.
-type Settled = Result<(Arc<Taken>, Result<usize, Unsettled>), Gap>;
+type Settled = Result<(Arc<Taken>, Result<usize, Unsettled>), Left>;
 
 /// Why a process doesn't read any more.
 enum Left {
@@ -154,6 +147,8 @@ enum Left {
     Lost,
     Gap(Gap),
     Failed(String),
+    /// The stream is another one now.
+    Replaced,
 }
 
 /// Reads one stream.
@@ -211,6 +206,9 @@ impl<S: Stream, O: Output> Follower<S, O> {
                     input = %self.settings.name,
                     "this process reads the stream no more: another one has taken over, or its files are gone"
                 ),
+                Left::Replaced => {
+                    tracing::warn!(input = %self.settings.name, "the stream was deleted and created again: reading it");
+                }
                 // Whoever reads next sends the last batch again.
                 Left::Failed(why) => {
                     tracing::error!(input = %self.settings.name, "{why}; trying again in {wait:?}");
@@ -276,18 +274,21 @@ impl<S: Stream, O: Output> Follower<S, O> {
         Reading::new(self.stream.clone(), pace, clock, stream.clone(), positions, start)
     }
 
-    /// Stores what `taken` resolves to, unless there is a gap and the input stops at one.
+    /// Stores what `taken` resolves to, if it is still there, unless there is a gap and the input stops at one.
     fn commit(
         &self,
         batch: Name,
-        taken: impl Future<Output = Arc<Taken>> + Send + 'static,
+        taken: impl Future<Output = Option<Arc<Taken>>> + Send + 'static,
     ) -> BoxFuture<'static, Settled> {
         let claim = Claim { holding: self.holding.clone(), batch: batch.id.clone() };
-        let (output, stops, status) = (self.output.clone(), self.settings.stop_at_gaps, self.status.clone());
+        let (output, settings, status) = (self.output.clone(), self.settings.clone(), self.status.clone());
         async move {
-            let taken = taken.await;
-            if let Some(gap) = taken.gaps.first().filter(|_| stops) {
-                return Err(gap.clone());
+            let taken = taken.await.ok_or(Left::Replaced)?;
+            if let Some(gap) = settings.stops_at(&taken) {
+                return Err(Left::Gap(gap));
+            }
+            for gap in &taken.gaps {
+                tracing::error!(input = %settings.name, "{gap}");
             }
             let settled = output.commit(batch, taken.clone(), claim).await;
             if !matches!(settled, Err(Unsettled::TooLarge)) {
@@ -303,7 +304,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
         let Some(batch) = state.batch.clone() else { return future::pending().boxed() };
         let again = self.reading(stream, &state.shards, start);
         let name = Name { id: batch.id.clone(), number: batch.number };
-        self.commit(name, again.again(self.settings.name.clone(), batch).map(Arc::new))
+        self.commit(name, again.again(self.settings.name.clone(), batch).map(|taken| taken.map(Arc::new)))
     }
 
     /// Reads as long as this process is the one that does.
@@ -323,7 +324,8 @@ impl<S: Stream, O: Output> Follower<S, O> {
             let due = since.map(|since: Instant| since + self.settings.max_age);
             // What was read of a stream counts, also if somebody has deleted it since.
             if replaced && state.batch.is_none() && room.later.is_empty() && !reading.has_more() {
-                return Left::Failed("the stream was deleted and created again".into());
+                state.shards.extend(reading.positions().map(|(id, position, _)| (id.clone(), position.clone())));
+                return self.give_up(&held, state, Left::Replaced).await;
             }
             if stopping && state.batch.is_none() {
                 return self.give_up(&held, state, Left::Stopped).await;
@@ -342,19 +344,14 @@ impl<S: Stream, O: Output> Follower<S, O> {
                     if let Some(gap) = self.settings.stops_at(&taken) {
                         return self.give_up(&held, state, Left::Gap(gap)).await;
                     }
-                    for gap in &taken.gaps {
-                        tracing::error!(input = %self.settings.name, "{gap}");
-                    }
-                    state.batches += 1;
-                    let number = state.batches;
-                    let id = format!("{number}-{}", uuid::Uuid::new_v4());
+                    let name = state.name();
                     let (shards, gaps) = (taken.shards.clone(), taken.gaps.clone());
-                    state.batch = Some(Pending { id: id.clone(), number, shards, gaps });
+                    state.batch = Some(Pending { id: name.id.clone(), number: name.number, shards, gaps });
                     held = match self.store(&held, &state).await {
                         Ok(held) => held,
                         Err(left) => return left,
                     };
-                    committing = self.commit(Name { id, number }, future::ready(taken));
+                    committing = self.commit(name, future::ready(Some(taken)));
                 }
             }
             let waiting = room.later.iter().map(|taken| taken.bytes).sum();
@@ -377,7 +374,8 @@ impl<S: Stream, O: Output> Follower<S, O> {
                     }
                     Ok((_, Err(Unsettled::NotOurs))) => return Left::Lost,
                     Ok((_, Err(Unsettled::Stopped))) => return self.give_up(&held, state, Left::Stopped).await,
-                    Err(gap) => return self.give_up(&held, state, Left::Gap(gap)).await,
+                    Err(Left::Gap(gap)) => return self.give_up(&held, state, Left::Gap(gap)).await,
+                    Err(left) => return left,
                 },
                 () = reading.read(), if !stopping && !replaced => {
                     if reading.has_more() && since.is_none() {
@@ -386,7 +384,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
                     let known = reading.known();
                     replaced = known.stream.id != stream.stream.id;
                     if !replaced {
-                        state.kept = known.kept;
+                        (state.kept, state.lacks_shards) = (known.kept, reading.lacks_shards());
                         state.shards.extend(reading.found());
                     }
                 }
@@ -431,5 +429,31 @@ impl<S: Stream, O: Output> Follower<S, O> {
             tracing::warn!(input = %self.settings.name, "another process has to wait before it takes over: {e}");
         }
         left
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The last batch tells how much memory the next one takes.
+    #[test]
+    fn a_batch_is_as_large_as_the_one_before_it_says() {
+        const MIB: usize = 1 << 20;
+        let settings = Settings {
+            name: "s".into(),
+            pace: Pace { every: Duration::from_secs(1), ahead: 40 * MIB },
+            max_age: Duration::from_secs(1),
+            memory: 256 * MIB,
+            stop_at_gaps: false,
+        };
+        let mut room = Room::new(&settings);
+        let mut after = |read, rows| {
+            room.learn(read, rows);
+            room.now
+        };
+        // It grows step by step to what may be read ahead, and shrinks at once.
+        assert_eq!([after(MIB, MIB), after(MIB, MIB)], [16 * MIB, 40 * MIB]);
+        assert_eq!([after(MIB, 32 * MIB), after(MIB, 10_000 * MIB)], [2 * MIB, 64 << 10]);
     }
 }
