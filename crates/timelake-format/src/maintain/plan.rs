@@ -449,10 +449,12 @@ impl Due<'_> {
         merged
     }
 
-    /// The commit that added the last of the first `min_files` small files in `part`, or of all if there are fewer.
+    /// The commit that added the last of the first `min_files` small files in `part`, or of all if there are fewer. If
+    /// none is small, the one that added the last file.
     fn ready(&self, part: &[usize]) -> i64 {
-        let small = part.iter().map(|&i| &self.files[i]).filter(|f| is_small(self.contract, f));
-        small.take(self.min_files).map(|f| f.added_by).max().unwrap_or(i64::MIN)
+        let files = || part.iter().map(|&i| &self.files[i]);
+        let small = files().filter(|f| is_small(self.contract, f)).take(self.min_files);
+        small.map(|f| f.added_by).max().or_else(|| files().map(|f| f.added_by).max()).unwrap_or(i64::MIN)
     }
 
     /// `group` in parts of `min_files`, cut between commits. The last one has the rest.

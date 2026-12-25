@@ -5341,6 +5341,72 @@ fn a_shared_commit_that_landed_without_an_answer_is_found() {
     whatever_happens(cases);
 }
 
+/// The writer has lost a race, and keeps the manifests that it has written for its next attempt. Before that one, the
+/// table is dropped, and created again or not. Nothing of the commit goes into the next table, or is left beside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_commit_that_lost_a_race_leaves_the_next_table_alone() {
+    for (own, created_again) in
+        [Own::Append, Own::MergingAppend].into_iter().flat_map(|own| [(own, false), (own, true)])
+    {
+        let case = format!("{own:?}, created again: {created_again}");
+        let (dir, lake) = temp_lake();
+        let t = Days::create(&lake, own as i32).await;
+        let host = EngineHost::new(&lake);
+        let state = TableState::load_version(&&host, t.location(), t.version()).await.unwrap();
+        let path = dir.path().to_path_buf();
+        let race = async move { _ = Days(path).commit(Other::Append).await };
+        let path = dir.path().to_path_buf();
+        let gone = async move {
+            if created_again {
+                recreate(path, 2).await;
+            } else {
+                open(&path).drop_table("iot.r").await.unwrap();
+            }
+        };
+        host.faults.before_publish.lock().unwrap().extend([race.boxed(), gone.boxed()]);
+        let appended = shared_append(&host, &state, 50).await.map(|t| t.version);
+        assert!(host.faults.before_publish.lock().unwrap().is_empty(), "{case}: it took one attempt");
+        if created_again {
+            assert!(matches!(appended, Err(WriteError::Conflict(_))), "{case}: {appended:?}");
+            assert_eq!(values(dir.path()).await, expected(200..202), "{case}");
+            check_manifests(dir.path(), &case).await;
+        } else {
+            assert!(matches!(appended, Err(WriteError::NotFound(_))), "{case}: {appended:?}");
+            let left = files_under(&dir.path().join("iot")).into_iter();
+            let left = left.filter(|p| !p.to_string_lossy().contains("/metadata/v"));
+            assert_eq!(left.collect::<Vec<_>>(), Vec::<PathBuf>::new(), "{case}");
+        }
+    }
+}
+
+/// The writer's append has the eighth small file, so the merge is its turn. The store says that the append was refused,
+/// though it wasn't, and others append before the writer finds it. The turn goes by its own commit, not by the newest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_append_that_is_found_later_still_has_its_turn() {
+    for others in [0, 3, 7] {
+        let (dir, lake) = temp_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let t = append_values(t, 0..7).await;
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let path = dir.path().to_path_buf();
+        let after = async move {
+            for i in 100..100 + others {
+                let t = open(&path).table("iot.r").await.unwrap();
+                let (_, report) = t.append(&[value(i)], AppendOptions::default()).await.unwrap();
+                assert!(report.maintenance.is_none(), "{others} others: {i} merged");
+            }
+            timelake::flush().await;
+        };
+        host.faults.fail_metadata_put(0, METADATA_LANDS_THEN_LOSES, after.boxed());
+        let (after, report) = append(&&host, state, &[value(7)], &SharedAppend::default()).await.unwrap();
+        let merged = report.maintenance.map_or(0, |done| done.unwrap().files_rewritten);
+        assert!(merged >= 8, "{others} others: merged {merged}");
+        assert!(after.version > t.version() + 1 + u64::try_from(others).unwrap(), "{others}");
+        assert_eq!(values(dir.path()).await, expected((0..8).chain(100..100 + others)), "{others}");
+    }
+}
+
 /// Runs each case with each kind of commit.
 fn whatever_happens(cases: impl IntoIterator<Item = Meanwhiles>) {
     let cases: Vec<_> = cases.into_iter().collect();

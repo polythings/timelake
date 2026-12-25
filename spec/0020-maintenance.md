@@ -153,8 +153,10 @@ An expiry that listed the files, or was about to, when another process did that 
     - Appends of 0.7.0, of other programs, and those without maintenance don't say it. For them, the number of their file
       counts. Once that is merged, and no snapshot says when data moved on, the count is from the last file of the cold
       partition. That is earlier, so another append can take over sooner, and more than one can do it.
-    - If the first snapshot that the table lists has such rows already, an earlier one can have been the first. The count
-      is from the last file of the cold partition then, too, and if that commit isn't listed either, each append does it.
+    - Data can have moved on with any commit after the one that added the partition's last file. Once the table doesn't
+      list that one any more, nobody can tell with which, and each append merges the partition. The first listed commit
+      with later rows is another one after each expiry: counted from there, no append takes over in a table that keeps
+      few snapshots.
     - Late rows in a cold partition make it due again: the count is from their commit.
     - A row with a time far in the future makes every partition cold, as before. The count for each is from that commit
       or from the partition's last file. If the row is removed, and a partition becomes cold later, the count is still
