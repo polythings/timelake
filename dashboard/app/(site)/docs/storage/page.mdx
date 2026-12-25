@@ -179,7 +179,7 @@ Before an opened lake creates its first table, Timelake writes an object of its 
 | Store | Conditional writes |
 | --- | --- |
 | Local disk, RustFS | Tested by CI on every change, with several writers that commit at once. |
-| AWS S3 | Used by the weekly [benchmark](/benchmarks), with one writer per table. |
+| AWS S3 | Tested by hand in December 2026, with up to 16 writers that committed to one table at once. The weekly [benchmark](/benchmarks) uses it with one writer per table. |
 | S3 Express One Zone | Tested by hand in December 2026, with six writers that committed at once (see [below](#s3-directory-buckets)). |
 | Tigris, GCS, Azure Blob Storage, Cloudflare R2, and MinIO | Documented by the stores, not tested with several Timelake writers. For Tigris, see below. |
 | Wasabi, Backblaze B2 | Not mentioned in their documentation, and not tested. See [Object stores](/docs/storage/stores#wasabi). |
