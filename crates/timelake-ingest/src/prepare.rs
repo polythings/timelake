@@ -180,14 +180,18 @@ impl Preparer {
 
     /// What comes of `messages`. They are read together, which costs less than one by one. When that
     /// fails, the halves are tried, until the messages at fault are alone: they only came together
-    /// because they arrived at the same time.
+    /// because they arrived at the same time. All of them share the memory that a batch may take.
     async fn messages(&self, source: &Source, messages: &[Message], origin: &Origin) -> Prepared {
-        let mut done = vec![];
+        let (mut done, mut taken) = (vec![], 0);
         let mut halves = Halves::new(messages.len(), messages.len());
         while let Some(range) = halves.pop() {
             let some = &messages[range.clone()];
-            match self.answer(source, some, origin, self.read(source, some, origin.received_at)).await {
-                Ok(prepared) => done.push((range.start, prepared)),
+            let budget = Budget::after(taken, self.max_batch_bytes);
+            match self.answer(source, some, origin, self.read(source, some, origin.received_at, budget)).await {
+                Ok(prepared) => {
+                    taken += held(&prepared.rows) + prepared.rejected.iter().map(Rejected::size).sum::<usize>();
+                    done.push((range.start, prepared));
+                }
                 Err(Whole { records, reason }) if !halves.split(&range) => {
                     let text = || messages[range.start].payload.whole(self.max_batch_bytes);
                     let text = catch_unwind(AssertUnwindSafe(text))
@@ -227,8 +231,13 @@ impl Preparer {
         })
     }
 
-    async fn read(&self, source: &Source, messages: &[Message], received_at: i64) -> Result<Prepared, Whole> {
-        let mut budget = Budget::new(self.max_batch_bytes);
+    async fn read(
+        &self,
+        source: &Source,
+        messages: &[Message],
+        received_at: i64,
+        mut budget: Budget,
+    ) -> Result<Prepared, Whole> {
         let mut decoded = source.decoder.decode(messages, received_at, &mut budget)?;
         let (count, ignored) = (decoded.count(), decoded.ignored);
         let (rows, mut rejected) = (std::mem::take(&mut decoded.rows), std::mem::take(&mut decoded.rejected));
