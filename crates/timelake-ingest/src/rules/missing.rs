@@ -82,6 +82,8 @@ struct Newest {
     any: Option<i64>,
     /// Whether the rule is about one of them.
     counts: bool,
+    /// Whether the rule is about one that is from the future, which hides when its series was last heard of.
+    is_hidden: bool,
 }
 
 impl Missing {
@@ -95,9 +97,9 @@ impl Missing {
     /// The incidents that begin or end with `newest`, the newest rows of all series. Those that are
     /// open are in `state`. A series counts as heard of at `from` at the latest. Times are in µs.
     ///
-    /// Nothing says which row is the newest one of a series that has a row from the future. If the state
-    /// has the series, it knows the last row before. Of the others nothing is said, and
-    /// [`Silent::unclear`] counts all of them.
+    /// Nothing says which row is the newest one of a series that has a row from the future. The state may know an
+    /// older one, but others can have come since. So neither the series nor a group with it is said to be silent, what
+    /// is open stays open, and [`Silent::unclear`] counts these series.
     pub(super) fn look_at(
         &self,
         newest: &[RecordBatch],
@@ -144,6 +146,7 @@ impl MissingData {
             let newest = &mut newest[*of_row];
             let counts = counts.as_ref().is_none_or(|counts| counts.is_valid(row) && counts.value(row));
             newest.counts |= counts;
+            newest.is_hidden |= counts && time.is_none();
             newest.any = newest.any.max(*time);
             if counts {
                 newest.counting = newest.counting.max(*time);
@@ -165,7 +168,7 @@ impl MissingData {
                 self.telling.tell(&mut memory, change, None, now, &mut told);
             }
             let overdue = now.saturating_sub(last.max(from)) > self.after;
-            if newest.counts && overdue && !memory.raised {
+            if newest.counts && !newest.is_hidden && overdue && !memory.raised {
                 let has_place = before.is_some() || known.len() < most && border.is_none_or(|border| last > border);
                 if has_place {
                     (memory.raised, memory.since) = (true, Some(last));
@@ -273,17 +276,17 @@ mod tests {
         missing.look_at(&[rows], state, 0, now * HOUR).unwrap()
     }
 
-    /// Which row is the newest one that can be right is known only of a series with an open incident.
+    /// The series can have been heard of a moment ago, whatever the state knows of it.
     #[test]
     fn a_row_from_the_future_is_not_gone_by() {
         let (missing, mut state) = (missing(), State::default());
         let mut look = |now, newest: &[(&str, i64)]| look(&missing, &mut state, now, newest);
         assert_eq!(look(100, &[("a", 95), ("b", 99)]), (vec!["a raised silent 97 95".to_string()], 0));
         assert_eq!(look(100, &[("a", 9_000), ("b", 9_000)]), (vec![], 2));
-        assert_eq!(look(120, &[("a", 9_000), ("b", 9_000)]), (vec!["a raised longer 119 95".to_string()], 2));
+        assert_eq!(look(120, &[("a", 9_000), ("b", 9_000)]), (vec![], 2));
         assert_eq!(look(121, &[("a", 9_000), ("b", 9_000), ("c", 122)]), (vec![], 2));
         // The rows are gone, or another program has corrected them.
-        let cleared = ["a cleared silent 120 95", "a cleared longer 120 95"].map(String::from);
+        let cleared = ["a cleared silent 120 95"].map(String::from);
         assert_eq!(look(121, &[("a", 120), ("b", 120), ("c", 122)]), (cleared.into(), 0));
         let time_has_come = ["a", "b"].map(|device| format!("{device} raised silent 9002 9000"));
         assert_eq!(look(9_003, &[("a", 9_000), ("b", 9_000)]), (time_has_come.into(), 0));
@@ -299,6 +302,11 @@ mod tests {
         assert_eq!(look(102, &[("a", 10), ("b", 99)]), ["all raised silent 101 99"]);
         assert_eq!(look(103, &[("a", 10), ("b", 99)]), [""; 0]);
         assert_eq!(look(103, &[("a", 102), ("b", 99)]), ["all cleared silent 102 99"]);
+        // One of them has a row from the future, and may have been heard of since.
+        assert_eq!(look(110, &[("a", 102), ("b", 9_000)]), [""; 0]);
+        assert_eq!(look(111, &[("a", 102), ("b", 103)]), ["all raised silent 105 103"]);
+        // What is open ends with a row of the others.
+        assert_eq!(look(112, &[("a", 112), ("b", 9_000)]), ["all cleared silent 112 103"]);
     }
 
     /// Without a place in the state, the next look would raise them again. And what is open stays open: whatever is

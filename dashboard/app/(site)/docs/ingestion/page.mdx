@@ -536,7 +536,7 @@ A series that is no longer in the table, for example because of its retention, i
 
 At most `limits.max_rule_series` series can have an open event. Of the others, the log says how many there are.
 
-**A row from the future hides the other rows of its series.** The index has only the newest row of each series. If that one is more than an hour ahead of the clock, it doesn’t say when the device was last heard of, so it raises nothing and clears nothing. An event that is open stays open, and rules with a longer `after` go by the last row before it. The log says how many series this is about when there are more of them. It lasts until the time of the row has come: Timelake [can’t delete rows yet](/docs/limitations). A processor keeps such rows out of the table: `SELECT * FROM batch WHERE time < now() + INTERVAL '1 hour'`.
+**A row from the future hides the other rows of its series.** The index has only the newest row of each series. If that one is more than an hour ahead of the clock, it doesn’t say when the device was last heard of, so no rule raises an event for it, or for a group that it belongs to. An event that is open stays open, but a row of another series in the group clears it. The log says how many series this is about when there are more of them. It lasts until the time of the row has come: Timelake [can’t delete rows yet](/docs/limitations). A processor keeps such rows out of the table: `SELECT * FROM batch WHERE time < now() + INTERVAL '1 hour'`.
 
 ### What the rules remember
 

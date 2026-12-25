@@ -348,6 +348,8 @@ remembered besides. Not without a word:
 - The state has the time of the newest row that was forgotten. A row of an unknown series that isn't later than it
   doesn't count. So a batch that is sent again raises nothing again. A new series whose rows are older than that has to
   wait for a later one, and `stats().rule_skips` counts its rows.
+- `missing_data` doesn't raise anything for a series whose newest row is from the future, or for a group with one, since
+  that row hides when the series was last heard of. What the state knows can be older.
 - `missing_data` doesn't raise anything for a series that has no place in its state, since the next look would raise it
   again. The log says how many there are.
 - The log and a metric with the number of forgotten series say so.
@@ -615,4 +617,4 @@ Planned for 100,000 series with three rules each in one process, a commit every 
 - 2026-12-25: a sweep goes by the table's newest version, and not by rows from the future; a batch sent again is looked
   at as the table has it; the events table is created at the start (review of #473)
 - 2026-12-25: groups, `count`, `too_often`, `expected`, `min_interval`, occurrences, and commits that a rule failed on
-  (#482); D54 to D56
+  (#482); D54 to D56. No `missing_data` event is raised for a series with a row from the future any more
