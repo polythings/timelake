@@ -104,6 +104,8 @@ UNTRUE = "reported as written, but the table was dropped"
 STUCK = "the writer can't go on"
 BLOCKED = "others can't go on"
 LEFT = "something is left of the dropped table"
+KEPT = "its files are still there"
+"""The error of a drop that found another table under the name before it had deleted the files."""
 REPEATED = "the client sent the PUT again by itself"
 UNREAD = "a DELETE without a look at the file since the one before"
 TAKEN_BACK = "rows that a rollback has taken back"
@@ -796,7 +798,11 @@ class Orders:
                 self.gate.settle()
                 if event == "drop" and not read and "ok" not in self.rows():
                     want = {}  # it hadn't seen which table is there: it dropped the new one, too
-                result.expect(answer, STUCK, "drop")
+                kept = {key for key in state.objects if "/data/" in key} & self.objects().keys()
+                if kept and "ok" in answer:
+                    result.add(LEFT, f"the drop doesn't say so: {sorted(kept)}")
+                elif not (kept and want and KEPT in answer["error"]):
+                    result.expect(answer, STUCK, "drop")
                 if not want:
                     result.expect(process.call("create", TABLE), STUCK, "create")
                 result.compare(self.rows(), want, "the new table")
