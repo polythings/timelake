@@ -59,9 +59,10 @@ async fn a_new_table_knows_no_batches() {
     let mut properties = by_device();
     properties["timelake.snapshot-retention"] = "0s".into();
     properties["timelake.min-snapshots"] = "1".into();
-    for own in ["timelake.ingest-state", "timelake.batch-id-record"] {
+    let state = json!({"sequence-number": 1, "state": {"timelake.ingest.batch-number.north": "3"}}).to_string();
+    for (own, value) in [("timelake.ingest-state", state.as_str()), ("timelake.batch-id-record", "x")] {
         let mut properties = properties.clone();
-        properties[own] = "{}".into();
+        properties[own] = value.into();
         let (status, answer) = client.post(TABLES, &body("r", &properties)).await;
         assert_eq!((status, error(&answer)), (400, "BadRequestException"), "{answer}");
         assert!(message(&answer).contains("set by Timelake itself"), "{answer}");

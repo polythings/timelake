@@ -146,6 +146,8 @@ KEPT = "its files are still there"
 """The error of a drop that found another table under the name before it had deleted the files."""
 MAYBE = "its files may still be there"
 """The same, where another process had dropped the table, too, and the drop can't tell whose the files are."""
+CHANGED = "the table changed while it was dropped"
+"""The error of a drop that found no table, only its place reserved, and then the table that this was for."""
 REPEATED = "the client sent the PUT again by itself"
 UNREAD = "a DELETE without a look at the file since the one before"
 TAKEN_BACK = "rows that a rollback has taken back"
@@ -1611,7 +1613,7 @@ class Orders:
                 for command, args in work[beside:]:
                     answer = engine.call(command, *args) if "ok" in answer else answer
                 self.direct.gate.settle()
-                if not any(left in dropped.get("error", "") for left in (KEPT, MAYBE)):
+                if not any(told in dropped.get("error", "") for told in (KEPT, MAYBE, CHANGED)):
                     result.expect(dropped, STUCK, "drop")
                 self.compare_staged(result, engine, answer)
                 yield result
@@ -1650,15 +1652,17 @@ class Orders:
         was_dropped = any(f'"timelake-dropped-table":"{table}"'.encode() in objects[key] for key in versions.values())
         if not error and found != table and not was_dropped:
             result.add(MISSING, "it was told that its table is there")
-        # A drop since, or another table: a commit that failed, whose files the engine can delete.
-        why = ("NoSuchTableError", "TableAlreadyExistsError", "CommitFailedException", "BadRequestError")
+        # A drop since, or another table: a commit that failed, whose files the engine can delete. PyIceberg has no
+        # error of its own for a commit that gets 404.
+        gone = ("NoSuchTableError", "RESTError: NoSuchTableException")
+        why = (*gone, "TableAlreadyExistsError", "CommitFailedException", "BadRequestError")
         if error and not (error.startswith(why) or (was_dropped and error.startswith("CommitStateUnknown"))):
             result.add(REFUSED, error[:200])
         want: dict[str, int] = {}
         if found:
             used = {file.removeprefix(f"s3://{BUCKET}/") for file in used_by(newest, self.file_io, self.in_manifests)}
-            if gone := used - objects.keys():
-                result.add(DELETED, f"deleted: {sorted(key.removeprefix(FILES) for key in gone)[:4]}")
+            if lost := used - objects.keys():
+                result.add(DELETED, f"deleted: {sorted(key.removeprefix(FILES) for key in lost)[:4]}")
             want = {"staged": 2} if found == table else {"new": 3}
         else:
             result.expect(self.late.call("create", TABLE), STUCK, "create")
