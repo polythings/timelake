@@ -4187,6 +4187,38 @@ async fn shared_writer_with_an_outdated_head_reads_what_is_new() {
     }
 }
 
+/// With a head from before a compaction, a writer reads the manifests that the compaction and later commits have
+/// written, and not those of files that it left alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_writer_with_a_head_from_before_a_compaction_reads_what_it_changed() {
+    let (dir, lake) = temp_lake();
+    let head = dir.path().join("iot/r/metadata/timelake-head");
+    let t = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..3).await;
+    // Another day's only file.
+    let (t, _) = t.append(&[batch(T0 + 5 * DAY, 1, 1, 1, |_, _| 5.0)], no_maintenance()).await.unwrap();
+    timelake::flush().await;
+    let old = std::fs::read(&head).unwrap();
+    let before: Vec<_> = t.manifests().await.unwrap().iter().map(|m| m.manifest_path.clone()).collect();
+    let (t, report) = t.maintain(MaintainOptions { expire: false, ..MaintainOptions::default() }).await.unwrap();
+    assert_eq!(report.files_rewritten, 3);
+    let t = append_values(t, 10..11).await;
+    let now: Vec<_> = t.manifests().await.unwrap().iter().map(|m| m.manifest_path.clone()).collect();
+    let left: Vec<_> = now.iter().filter(|path| before.contains(path)).collect();
+    assert_eq!(left.len(), 1, "{now:?}");
+    std::fs::write(&head, old).unwrap();
+
+    let host = EngineHost::new(&open(dir.path()));
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    assert!(state.files.is_none());
+    let all = TableState::load_version(&&host, t.location(), state.version).await.unwrap();
+    let all = live_entries(&host, all).await;
+    manifests_read(&host);
+    assert_eq!(live_entries(&host, state).await, all);
+    let read = manifests_read(&host);
+    assert_eq!(read.len(), now.len() - 1, "{read:?} of {now:?}");
+    assert!(!read.contains(left[0]), "{read:?}");
+}
+
 /// A writer that lost a race knows the files of the version it started from. For its head it only reads what the others
 /// have added, also if their heads aren't there.
 #[tokio::test(flavor = "multi_thread")]
