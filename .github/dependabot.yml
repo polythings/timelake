@@ -61,7 +61,7 @@ updates:
     groups:
       python: { update-types: [minor, patch] }
     ignore:
-      # Lance's DataFusion table provider (pylance 13) is built for DataFusion 54: move them together, by hand.
+      # Lance's DataFusion table provider (pylance 15) is built for DataFusion 55: move them together, by hand.
       - { dependency-name: "datafusion", update-types: [version-update:semver-major] }
 
   - package-ecosystem: bun
