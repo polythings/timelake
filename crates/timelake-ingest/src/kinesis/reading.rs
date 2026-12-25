@@ -1,6 +1,7 @@
 //! Reading the shards of a stream, each in its order, as far ahead of the table as there is room.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +22,8 @@ const SHARD_PER_SECOND: usize = 1 << 20;
 const READ_PER_SECOND: usize = 2 << 20;
 /// How long to wait before the shards that go on with the keys of a closed one are looked for again.
 const NO_CHILDREN: Duration = Duration::from_secs(10);
+/// How often the list of shards is read if nothing else asks for it.
+const LIST_AGAIN: Duration = Duration::from_secs(3600);
 /// How soon a shard is asked again if the answer was empty although there is more: it can take many
 /// calls to get over a time without records.
 const EMPTY: Duration = Duration::from_millis(250);
@@ -41,6 +44,24 @@ pub(super) struct Gap {
     pub shard: String,
     /// They arrived between these times (ms), if there were any.
     pub times: (i64, i64),
+}
+
+impl fmt::Display for Gap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (from, to) = (time(self.times.0), time(self.times.1));
+        write!(
+            f,
+            "the stream had deleted records of {} before they were read: any that arrived between {from} and {to} are \
+             lost",
+            self.shard
+        )
+    }
+}
+
+/// `ms` as people write it.
+pub(super) fn time(ms: i64) -> String {
+    let time = chrono::DateTime::from_timestamp_millis(ms);
+    time.map_or_else(|| format!("{ms} ms"), |time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
 }
 
 /// What was read since somebody asked last.
@@ -127,8 +148,8 @@ pub(super) struct Reading<S> {
     shards: BTreeMap<String, Open>,
     /// Where every shard begins that the first list has, if nobody has read the stream.
     start: Option<From>,
-    /// Whether the list of shards has come.
-    listed: bool,
+    /// When the list of shards came. Nothing is read before.
+    listed: Option<Instant>,
     calls: FuturesUnordered<BoxFuture<'static, Answer>>,
     /// Whether a call for the list is under way.
     listing: bool,
@@ -167,7 +188,7 @@ impl<S: Stream> Reading<S> {
             description,
             shards: positions.iter().map(open).collect(),
             start: positions.is_empty().then(|| start.clone()),
-            listed: false,
+            listed: None,
             calls: FuturesUnordered::new(),
             listing: false,
             relist: Backoff::default(),
@@ -188,7 +209,7 @@ impl<S: Stream> Reading<S> {
         }
         self.pace.ahead = usize::MAX;
         // A shard that isn't in the list any more has to be found missing first.
-        while !self.listed || self.shards.values().any(|open| open.last.is_some() && !open.is_read()) {
+        while self.listed.is_none() || self.shards.values().any(|open| open.last.is_some() && !open.is_read()) {
             self.read().await;
         }
         Taken { shards: batch.shards, ..self.taken }
@@ -218,6 +239,11 @@ impl<S: Stream> Reading<S> {
     /// The stream that there is now under the name.
     pub(super) fn stream(&self) -> &Description {
         &self.description
+    }
+
+    /// Changes how many bytes may be read and not taken.
+    pub(super) fn read_ahead(&mut self, bytes: usize) {
+        self.pace.ahead = bytes;
     }
 
     /// Bytes that were read and not taken.
@@ -301,8 +327,10 @@ impl<S: Stream> Reading<S> {
     /// from are at their end, so that the records of a key stay in their order. Returns when the next
     /// call is due.
     fn ask(&mut self) -> Option<Instant> {
-        if !self.listed {
-            return None;
+        match self.listed {
+            None => return None,
+            Some(at) if at.elapsed() >= LIST_AGAIN => self.list(Duration::ZERO),
+            Some(_) => {}
         }
         let mut ready = vec![];
         for (id, open) in self.shards.iter().filter(|(_, open)| open.asked.is_none() && !open.is_read()) {
@@ -371,7 +399,7 @@ impl<S: Stream> Reading<S> {
             return;
         }
         self.description = description;
-        self.listed = true;
+        self.listed = Some(Instant::now());
         let (start, now) = (self.start.take(), self.clock.now());
         for open in self.shards.values_mut() {
             open.listed = false;

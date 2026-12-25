@@ -36,19 +36,18 @@ pub(super) struct Shard {
     pub id: String,
     /// The shards that this one was split or merged from.
     pub parents: Vec<String>,
-    /// The first and the last hash of the partition keys that belong here.
-    pub hashes: (u128, u128),
+    /// The first and the last hash of the partition keys that belong here, if they are known.
+    pub hashes: Option<(u128, u128)>,
 }
 
 impl Shard {
     /// A shard that was read before, and isn't in the list any more.
     pub(super) fn unknown(id: &str) -> Self {
-        // No key belongs here.
-        Self { id: id.into(), parents: vec![], hashes: (1, 0) }
+        Self { id: id.into(), parents: vec![], hashes: None }
     }
 
     pub(super) fn is_known(&self) -> bool {
-        self.hashes.0 <= self.hashes.1
+        self.hashes.is_some()
     }
 }
 

@@ -13,9 +13,11 @@ categories = ["database"]
 publish = false
 
 [features]
-default = ["service"]
+default = ["kinesis", "service"]
 # The HTTP input.
 http = ["dep:axum", "dep:hyper", "dep:hyper-util", "dep:subtle"]
+# The Kinesis input.
+kinesis = ["dep:http", "dep:md-5"]
 # The binary `timelake-ingest`: a pipeline as a service. A program that has the pipeline in it can leave it out.
 service = ["http", "dep:anyhow", "dep:clap", "dep:tracing-subscriber"]
 
@@ -37,9 +39,12 @@ clap = { workspace = true, optional = true }
 flate2.workspace = true
 flatbuffers.workspace = true
 futures.workspace = true
+http = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 lz4_flex.workspace = true
+md-5 = { workspace = true, optional = true }
+object_store.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -58,6 +63,8 @@ peak_alloc.workspace = true
 # The version object_store uses.
 reqwest = { version = "0.12", default-features = false }
 tempfile.workspace = true
+# A clock that tests can move.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

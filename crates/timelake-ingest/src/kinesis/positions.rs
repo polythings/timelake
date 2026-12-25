@@ -143,7 +143,6 @@ impl Moment {
 pub(super) struct Journal {
     files: Numbered,
     table: String,
-    stream: String,
     /// Where to begin if nobody has read the stream.
     start: From,
     /// Names this process, for as long as it runs.
@@ -197,17 +196,16 @@ impl Journal {
     pub(super) fn new(
         files: Numbered,
         table: String,
-        stream: String,
         start: From,
         takeover_after: Option<Duration>,
         clock: Clock,
     ) -> Self {
         let me = uuid::Uuid::new_v4().to_string();
-        Self { files, table, stream, start, me, takeover_after, clock }
+        Self { files, table, start, me, takeover_after, clock }
     }
 
-    /// Takes over if nobody reads the stream.
-    pub(super) async fn look(&self, seen: &mut Seen) -> Result<Look> {
+    /// Takes over if nobody reads the stream with the id `stream`.
+    pub(super) async fn look(&self, stream: &str, seen: &mut Seen) -> Result<Look> {
         let version = self.files.newest().await?;
         let (version, since, file) = match seen.newest.take() {
             Some(known) if known.0.is(&version) => known,
@@ -221,11 +219,11 @@ impl Journal {
         let silent = self.takeover_after.map_or(first, |limit| since.elapsed() >= limit);
         let free = |file: &File| file.reader.as_ref().is_none_or(|reader| *reader == self.me);
         if silent || file.as_ref().is_none_or(free) {
-            let known = file.filter(|file| file.table == self.table && file.stream == self.stream);
+            let known = file.filter(|file| file.table == self.table && file.stream == stream);
             let file = known.unwrap_or_else(|| File {
                 format: FORMAT,
                 table: self.table.clone(),
-                stream: self.stream.clone(),
+                stream: stream.into(),
                 reader: None,
                 start: self.start.clone(),
                 shards: Shards::new(),

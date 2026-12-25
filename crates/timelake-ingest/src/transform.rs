@@ -7,8 +7,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use timelake::arrow::array::{Int64Array, RecordBatch};
-use timelake::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use timelake::arrow::array::{AsArray, Int64Array, RecordBatch};
+use timelake::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
 use timelake::datafusion::catalog::{
     CatalogProvider, CatalogProviderList, MemoryCatalogProvider, MemoryCatalogProviderList, MemorySchemaProvider,
@@ -42,6 +42,13 @@ pub(crate) enum Failure {
     Rows(String),
     /// Reading a lake table, so not the rows' fault: try again.
     Table(Box<DataFusionError>),
+}
+
+/// Rows, with the time (µs) that each was inserted if they don't have one in common.
+#[derive(Clone, Debug)]
+pub(crate) struct Rows {
+    pub rows: Vec<RecordBatch>,
+    pub inserted: Option<Vec<i64>>,
 }
 
 /// The pipeline's processors.
@@ -80,7 +87,7 @@ impl Transform {
         for (i, query) in self.queries.iter().enumerate() {
             let none = vec![RecordBatch::new_empty(schema)];
             // Planning reads the metadata of lake tables.
-            let (written, frame) = match self.plan(none, query).await {
+            let Planned { written, frame, .. } = match self.plan(none, query, false).await {
                 Ok(planned) => planned,
                 Err(e) if is_storage_error(&e) => return Err(Failure::Table(Box::new(e))),
                 Err(e) => return Err(Failure::Rows(failed(i, &e))),
@@ -97,8 +104,9 @@ impl Transform {
         Ok((schema, by_record))
     }
 
-    /// Runs every processor over `rows`, at least one batch, all of them together.
-    pub(crate) async fn apply(&self, mut rows: Vec<RecordBatch>) -> Result<Vec<RecordBatch>, Failure> {
+    /// Runs every processor over `rows`, at least one batch, all of them together. A row that is made of one
+    /// record was inserted when that was, and any other when the last of them was.
+    pub(crate) async fn apply(&self, mut rows: Rows) -> Result<Rows, Failure> {
         for (i, query) in self.queries.iter().enumerate() {
             rows = match self.run(rows, query).await {
                 Ok(rows) => rows,
@@ -109,20 +117,32 @@ impl Transform {
         Ok(rows)
     }
 
-    async fn run(&self, rows: Vec<RecordBatch>, query: &str) -> Result<Vec<RecordBatch>, DataFusionError> {
-        let (_, frame) = self.plan(rows, query).await?;
+    async fn run(&self, Rows { rows, inserted }: Rows, query: &str) -> Result<Rows, DataFusionError> {
+        let Planned { frame, numbered, .. } = self.plan(rows, query, inserted.is_some()).await?;
         let schema = Arc::new(frame.schema().as_arrow().clone());
         let mut rows = frame.collect().await?;
         if rows.is_empty() {
             // The next query needs the columns also when there are no rows.
             rows.push(RecordBatch::new_empty(schema));
         }
-        Ok(rows)
+        let Some(before) = inserted else { return Ok(Rows { rows, inserted }) };
+        let mut inserted = vec![];
+        for batch in &mut rows {
+            if numbered {
+                let numbers = batch.remove_column(batch.num_columns() - 1);
+                let time = |number: &i64| usize::try_from(*number).ok().and_then(|n| before.get(n)).copied();
+                inserted.extend(numbers.as_primitive::<Int64Type>().values().iter().filter_map(time));
+            } else {
+                let last = before.iter().max().copied().unwrap_or(0);
+                inserted.extend(std::iter::repeat_n(last, batch.num_rows()));
+            }
+        }
+        Ok(Rows { rows, inserted: Some(inserted) })
     }
 
-    /// Plans `query` in a context of its own, whose `batch` is these rows. Returns it as it is
-    /// written, and ready to run.
-    async fn plan(&self, rows: Vec<RecordBatch>, query: &str) -> Result<(LogicalPlan, DataFrame), DataFusionError> {
+    /// Plans `query` in a context of its own, whose `batch` is these rows. With `numbers`, its result has
+    /// the number of the record that each row is made of as the last column, if there is one.
+    async fn plan(&self, rows: Vec<RecordBatch>, query: &str, numbers: bool) -> Result<Planned, DataFusionError> {
         let catalogs = Arc::new(MemoryCatalogProviderList::new());
         let own = Arc::new(MemoryCatalogProvider::new());
         own.register_schema(SCHEMA, Arc::new(MemorySchemaProvider::new()))?;
@@ -136,9 +156,19 @@ impl Transform {
         context.register_table(BATCH, Arc::new(MemTable::try_new(rows[0].schema(), vec![rows])?))?;
         let only_queries = SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
         let (state, written) = context.sql_with_options(query, only_queries).await?.into_parts();
-        let plan = in_order_of_records(&written, &with_numbers)?;
-        Ok((written, DataFrame::new(state, plan)))
+        let (plan, numbered) = in_order_of_records(&written, &with_numbers, numbers)?;
+        Ok(Planned { written, frame: DataFrame::new(state, plan), numbered })
     }
+}
+
+/// A processor's query.
+struct Planned {
+    /// As it is written.
+    written: LogicalPlan,
+    /// Ready to run.
+    frame: DataFrame,
+    /// Whether the last column of its result is [`RECORD`].
+    numbered: bool,
 }
 
 /// `rows` with the column [`RECORD`], in whose order they are.
@@ -163,15 +193,22 @@ fn ascending(column: Expr) -> SortExpr {
 
 /// `written` with its rows in the order of the records they are made of. A query that ends with an
 /// `ORDER BY` keeps that order, and only rows that are equal in it follow their records. One whose
-/// rows aren't made of one record each stays as it is.
-fn in_order_of_records(written: &LogicalPlan, batch: &Arc<dyn TableSource>) -> Result<LogicalPlan, DataFusionError> {
-    let Some(plan) = numbered(written, batch)? else { return Ok(written.clone()) };
+/// rows aren't made of one record each stays as it is. With `keep`, the numbers stay as the last column.
+/// Also returns whether they do.
+fn in_order_of_records(
+    written: &LogicalPlan,
+    batch: &Arc<dyn TableSource>,
+    keep: bool,
+) -> Result<(LogicalPlan, bool), DataFusionError> {
+    let Some(plan) = numbered(written, batch)? else { return Ok((written.clone(), false)) };
     let mut ordered = LogicalPlanBuilder::from(plan);
     if !ends_with_order_by(written) {
         let number = record_number(ordered.plan())?;
         ordered = ordered.sort([ascending(number)])?;
     }
-    ordered.project(written.schema().columns().into_iter().map(Expr::Column))?.build()
+    let number = if keep { Some(record_number(ordered.plan())?) } else { None };
+    let columns = written.schema().columns().into_iter().map(Expr::Column).chain(number);
+    Ok((ordered.project(columns)?.build()?, keep))
 }
 
 /// `plan` with the column [`RECORD`] after its own, which it reads from `batch`. `None` if a row
@@ -419,7 +456,7 @@ mod tests {
                 let batches = vec![records.slice(0, half), records.slice(half, half)];
                 let transform = Transform::new(&lake, &[ProcessorConfig::Sql(query.into())]);
                 let columns = transform.output(records.schema()).await.unwrap().0;
-                let rows = transform.apply(batches).await.unwrap();
+                let rows = transform.apply(Rows { rows: batches, inserted: None }).await.unwrap().rows;
                 let rows = concat_batches(&columns, &rows).unwrap();
                 let found = rows.column_by_name("n").unwrap().as_primitive::<Float64Type>().values().to_vec();
                 assert_eq!(found.len(), copies * records.num_rows(), "{query}");
@@ -429,7 +466,8 @@ mod tests {
 
         // What the query asks for comes first.
         let own = "SELECT n FROM batch ORDER BY site, n > 100";
-        let rows = Transform::new(&lake, &[ProcessorConfig::Sql(own.into())]).apply(vec![few]).await.unwrap();
+        let few = Rows { rows: vec![few], inserted: None };
+        let rows = Transform::new(&lake, &[ProcessorConfig::Sql(own.into())]).apply(few).await.unwrap().rows;
         let found: Vec<f64> =
             rows.iter().flat_map(|r| r.column(0).as_primitive::<Float64Type>().values().to_vec()).collect();
         assert_eq!(found, [6.0, 5.0, 2.0, 3.0, 4.0, 1.0]);

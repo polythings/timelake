@@ -8,6 +8,7 @@ use timelake::arrow::array::{Int64Array, RecordBatch, StringArray, StringBuilder
 use timelake::arrow::error::ArrowError;
 use timelake::{AppendOptions, Lake, Table, TableName, TableOptions};
 
+use crate::commit::Claim;
 use crate::decode::Rejected;
 use crate::destination::AppendError;
 use crate::error::{Error, Result};
@@ -27,6 +28,7 @@ pub(crate) struct Origin {
     pub id: Option<String>,
     /// When it arrived (µs).
     pub received_at: i64,
+    pub claim: Option<Arc<dyn Claim>>,
 }
 
 /// Rejected records and where they came from.
@@ -198,7 +200,7 @@ mod tests {
     /// No part has more text than a column holds, and none is lost.
     #[test]
     fn letters_are_written_in_parts() {
-        let origin = Arc::new(Origin { input: "a".into(), id: None, received_at: 0 });
+        let origin = Arc::new(Origin { input: "a".into(), id: None, received_at: 0, claim: None });
         let letter = |bytes: usize| Letter {
             origin: origin.clone(),
             source: None,

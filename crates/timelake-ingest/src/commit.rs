@@ -1,9 +1,11 @@
 //! Committing a flush: dead letters first, then the rows, then the acknowledgements. A crash
 //! between any two of these leaves batches unacknowledged, never acknowledged and missing.
 
+use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use timelake::arrow::array::RecordBatch;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
@@ -20,6 +22,13 @@ const REJECTIONS_LISTED: usize = 20;
 
 /// About how many bytes of dead letters go into one append.
 const LETTERS_PER_APPEND: usize = 512 << 20;
+
+/// Says whether a batch is still to be written. Its input can have lost it to another process, which
+/// writes it then.
+#[async_trait]
+pub(crate) trait Claim: fmt::Debug + Send + Sync {
+    async fn holds(&self) -> object_store::Result<bool>;
+}
 
 /// A batch that is decoded and fits the table. Its rows stay apart from other batches' until they
 /// are committed, so that a batch found to be in the table already can be left out.
@@ -55,6 +64,7 @@ impl Ready {
             rejections: rejections.collect(),
             ignored,
             duplicate: false,
+            bytes: share.bytes(),
         };
         Self { origin, rows, letters, outcome, share, reply }
     }
@@ -62,6 +72,13 @@ impl Ready {
     /// Rows and rejected records.
     pub(crate) fn records(&self) -> usize {
         self.outcome.rows + self.outcome.rejected
+    }
+
+    /// Says in the log that another process writes the batch. It isn't acknowledged. Always true.
+    fn is_lost(&self) -> bool {
+        let Origin { input, id, .. } = &*self.origin;
+        tracing::info!(%input, id, "a batch is left to the process that has taken over its input");
+        true
     }
 
     /// Acknowledges the batch and gives its memory back.
@@ -91,6 +108,10 @@ impl Committer {
     /// batches. Errs with the reason if they never can; the batches left aren't acknowledged.
     pub(crate) async fn commit(&self, mut batches: Vec<Ready>) -> Result<(), String> {
         let flush = format!("{}/flush/{}", self.pipeline, uuid::Uuid::new_v4());
+        let claims = batches.iter().enumerate().filter_map(|(i, b)| Some((i, b.origin.claim.clone()?))).collect();
+        let lost = self.lost(claims).await?;
+        let mut position = 0..;
+        batches.retain(|batch| !position.next().is_some_and(|i| lost.contains(&i)) || !batch.is_lost());
         self.write_dead_letters(&flush, &mut batches).await?;
         add(&self.counters.ignored, batches.iter().map(|b| b.outcome.ignored).sum());
 
@@ -133,11 +154,27 @@ impl Committer {
     async fn append(&self, mut groups: Vec<Group>) -> Result<(), String> {
         while !groups.is_empty() {
             let parts: Arc<[Part]> = groups.iter().map(|g| g.part.clone()).collect();
+            let claims: Arc<[_]> = groups.iter().enumerate().filter_map(|(i, g)| Some((i, g.claim()?))).collect();
             let appended = self.persist("append rows", || {
-                let (destination, steps, parts) = (self.destination.clone(), self.steps.clone(), parts.clone());
-                async move { append_to(&*destination, &steps, &parts).await }
+                let (destination, steps) = (self.destination.clone(), self.steps.clone());
+                let (parts, claims) = (parts.clone(), claims.clone());
+                async move {
+                    // Right before, since what is found here is only true for as long as nothing stands still.
+                    let lost = lost(&claims).await?;
+                    if lost.is_empty() { append_to(&*destination, &steps, &parts).await.map(Ok) } else { Ok(Err(lost)) }
+                }
             });
-            let appended = appended.await?;
+            let appended = match appended.await? {
+                (Ok(appended), uncertain) => (appended, uncertain),
+                (Err(lost), _) => {
+                    let mut position = 0..;
+                    groups.retain(|group| {
+                        let lost = position.next().is_some_and(|i| lost.contains(&i));
+                        !(lost && group.batches.iter().all(Ready::is_lost))
+                    });
+                    continue;
+                }
+            };
             // Before anyone is told: a sender may go on with records for the table's new columns.
             // What is committed is acknowledged also if nothing can follow it.
             let followed = follow(&*self.destination, &self.steps).await.map_err(|why| self.stop(why));
@@ -166,6 +203,16 @@ impl Committer {
             followed?;
         }
         Ok(())
+    }
+
+    /// Which of `claims` don't hold any more.
+    async fn lost(&self, claims: Vec<(usize, Arc<dyn Claim>)>) -> Result<Vec<usize>, String> {
+        let claims: Arc<[_]> = claims.into();
+        let lost = self.persist("find out whether a batch is still this process's", || {
+            let claims = claims.clone();
+            async move { lost(&claims).await }
+        });
+        Ok(lost.await?.0)
     }
 
     fn settle(&self, group: Group, duplicate: bool) {
@@ -234,6 +281,17 @@ fn batch_key(pipeline: &str, input: &str, id: &str) -> String {
     format!("{pipeline}/{input}/batch/{id}")
 }
 
+/// The positions of the claims that don't hold any more.
+async fn lost(claims: &[(usize, Arc<dyn Claim>)]) -> Result<Vec<usize>, AppendError> {
+    let mut lost = vec![];
+    for (position, claim) in claims {
+        if !claim.holds().await.map_err(timelake::Error::from)? {
+            lost.push(*position);
+        }
+    }
+    Ok(lost)
+}
+
 /// Appends `parts`. Another attempt may find another table than this one did, so whether the
 /// configuration works with that one is checked first.
 async fn append_to(destination: &dyn Destination, steps: &Steps, parts: &[Part]) -> Result<Appended, AppendError> {
@@ -263,6 +321,11 @@ impl Group {
     fn new(id: String, batches: Vec<Ready>) -> Self {
         let rows = batches.iter().flat_map(|b| b.rows.iter().cloned()).collect();
         Self { part: Part { id, rows }, batches }
+    }
+
+    /// The claim on it. A batch that has one has an id too, and is alone.
+    fn claim(&self) -> Option<Arc<dyn Claim>> {
+        self.batches.iter().find_map(|batch| batch.origin.claim.clone())
     }
 }
 

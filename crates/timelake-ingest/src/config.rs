@@ -8,12 +8,15 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use timelake::{Chunk, TableName, TableOptions};
 
 use crate::error::{Error, Result};
+#[cfg(feature = "kinesis")]
+use crate::payload::Payload;
 
 const MIB: usize = 1 << 20;
 
@@ -80,6 +83,8 @@ pub enum InputConfig {
     Push(PushConfig),
     /// An HTTP listener ([`crate::HttpServer`]).
     Http(HttpConfig),
+    /// An Amazon Kinesis data stream (`KinesisReader`, with the crate's feature `kinesis`).
+    Kinesis(KinesisConfig),
 }
 
 impl InputConfig {
@@ -88,6 +93,7 @@ impl InputConfig {
         match self {
             Self::Push(c) => &c.name,
             Self::Http(c) => &c.name,
+            Self::Kinesis(c) => &c.name,
         }
     }
 
@@ -96,6 +102,21 @@ impl InputConfig {
         match self {
             Self::Push(c) => &c.decode,
             Self::Http(c) => &c.decode,
+            Self::Kinesis(c) => &c.decode,
+        }
+    }
+
+    /// The fields that the input gives its records.
+    pub(crate) fn fields(&self) -> impl Iterator<Item = &str> {
+        let known = if let Self::Kinesis(c) = self { c.fields.names() } else { [None; 4] };
+        known.into_iter().flatten()
+    }
+
+    fn validate(&self, limits: &LimitsConfig) -> Result<()> {
+        match self {
+            Self::Push(_) => Ok(()),
+            Self::Http(c) => c.validate(),
+            Self::Kinesis(c) => c.validate(limits),
         }
     }
 }
@@ -207,6 +228,177 @@ impl HttpConfig {
 
 /// Where `InfluxDB` clients write, next to an HTTP input's own path.
 pub(crate) const LINE_PROTOCOL_PATH: &str = "/api/v2/write";
+
+/// An input that reads an Amazon Kinesis data stream.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KinesisConfig {
+    /// Names the input in dead letters and logs, and the files that say how far the stream was read.
+    pub name: String,
+    /// The stream's name, or its ARN for one of another account.
+    pub stream: String,
+    /// The stream's region (default: the one in the ARN, or the environment's `AWS_REGION`).
+    #[serde(default)]
+    pub region: Option<String>,
+    /// Another address for the Kinesis API, such as a VPC endpoint's or an emulator's.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Where to begin if this pipeline hasn't read the stream yet (default `oldest`).
+    #[serde(default)]
+    pub start: StreamStart,
+    /// What to do when the stream has deleted records before they were read (default `continue`).
+    #[serde(default)]
+    pub on_gap: OnGap,
+    /// What a record holds (default `json`).
+    #[serde(default)]
+    pub format: MessageFormat,
+    /// Fields for what the stream knows of a record.
+    #[serde(default)]
+    pub fields: StreamFields,
+    /// How often each shard is read (default 1 s). A shard allows five reads per second for all of its
+    /// readers together.
+    #[serde(default = "default_read_every", deserialize_with = "duration")]
+    pub read_every: Duration,
+    /// Bytes that are read ahead of the table (default 32 MiB), besides what `limits.max_held_bytes`
+    /// covers.
+    #[serde(default = "default_read_ahead", deserialize_with = "bytes")]
+    pub read_ahead: usize,
+    /// After how long without a sign of the process that reads the stream another one takes over
+    /// (default 30 s). `None`, written as `never`, is for a pipeline that only one process runs: it
+    /// takes over at once when it starts, and writes nothing while nothing arrives.
+    #[serde(default = "default_takeover_after", deserialize_with = "duration_or_never")]
+    pub takeover_after: Option<Duration>,
+    /// How its records are read.
+    #[serde(default)]
+    pub decode: DecodeConfig,
+}
+
+fn default_read_every() -> Duration {
+    Duration::from_secs(1)
+}
+
+fn default_read_ahead() -> usize {
+    32 * MIB
+}
+
+#[expect(clippy::unnecessary_wraps, reason = "`None` is `never`")]
+fn default_takeover_after() -> Option<Duration> {
+    Some(Duration::from_secs(30))
+}
+
+impl KinesisConfig {
+    fn validate(&self, limits: &LimitsConfig) -> Result<()> {
+        let invalid = |why: &str| Err(Error::config(format!("input {:?}: {why}", self.name)));
+        if self.stream.is_empty() {
+            return invalid("stream: name one");
+        }
+        if self.read_every < Duration::from_millis(200) {
+            return invalid("read_every: must be at least 200ms, since a shard allows five reads per second");
+        }
+        if self.read_ahead < MIB {
+            return invalid("read_ahead: must be at least 1MiB");
+        }
+        if self.takeover_after.is_some_and(|after| after < Duration::from_secs(3)) {
+            return invalid("takeover_after: must be at least 3s, or never");
+        }
+        if limits.max_held_bytes < 32 * MIB {
+            return invalid("limits.max_held_bytes must be at least 32MiB: a record of the stream can have 10 MiB");
+        }
+        Ok(())
+    }
+}
+
+/// Where to begin in a stream that wasn't read yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum StreamStart {
+    /// With the oldest record that the stream has.
+    #[default]
+    Oldest,
+    /// With what arrives from now on.
+    Newest,
+    /// With what arrived at this time or later.
+    Time(DateTime<Utc>),
+}
+
+impl TryFrom<String> for StreamStart {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        match text.as_str() {
+            "oldest" => Ok(Self::Oldest),
+            "newest" => Ok(Self::Newest),
+            time => DateTime::parse_from_rfc3339(time)
+                .map(|time| Self::Time(time.to_utc()))
+                .map_err(|_| format!("{text:?} is not oldest, newest, or a time such as 2026-01-01T00:00:00Z")),
+        }
+    }
+}
+
+/// What to do when the stream has deleted records before they were read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnGap {
+    /// Go on with the oldest record there is. An error in the log, a row in the dead-letter table, and a
+    /// metric say between which times records were lost.
+    #[default]
+    Continue,
+    /// Stop the pipeline with the reason, until somebody sets `continue`.
+    Stop,
+}
+
+/// Fields that the records of a stream get for what it knows of them. A record's own field of that name
+/// comes first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct StreamFields {
+    /// The shard's id.
+    pub shard: Option<String>,
+    /// The record's sequence number.
+    pub sequence_number: Option<String>,
+    /// The record's partition key.
+    pub partition_key: Option<String>,
+    /// When the stream got the record.
+    pub arrived_at: Option<String>,
+}
+
+impl StreamFields {
+    fn names(&self) -> [Option<&str>; 4] {
+        [&self.shard, &self.sequence_number, &self.partition_key, &self.arrived_at].map(Option::as_deref)
+    }
+}
+
+/// What a message holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageFormat {
+    /// A JSON object, or an array of them.
+    #[default]
+    Json,
+    /// JSON objects, one per line.
+    Ndjson,
+    /// `InfluxDB` line protocol. The unit of its times is `decode.time_unit`, nanoseconds by default.
+    LineProtocol,
+    /// An Arrow IPC stream.
+    ArrowIpc,
+    /// Anything: a message is one record with the field `payload`, in which it is as it was sent.
+    Raw,
+}
+
+#[cfg(feature = "kinesis")]
+impl MessageFormat {
+    pub(crate) fn payload(self, message: bytes::Bytes, decode: &DecodeConfig) -> Payload {
+        match self {
+            Self::Json => Payload::Json(message),
+            Self::Ndjson => Payload::Ndjson(message),
+            Self::LineProtocol => {
+                Payload::LineProtocol { lines: message, unit: decode.time_unit.unwrap_or(EpochUnit::Nanos) }
+            }
+            Self::ArrowIpc => Payload::ArrowIpc(message),
+            Self::Raw => Payload::Raw(message),
+        }
+    }
+}
 
 /// A value that isn't printed.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
@@ -577,8 +769,8 @@ impl Config {
             if self.inputs[..i].iter().any(|other| other.name() == input.name()) {
                 return Err(Error::config(format!("inputs: two inputs are named {:?}", input.name())));
             }
+            input.validate(&self.limits)?;
             if let InputConfig::Http(http) = input {
-                http.validate()?;
                 if http.ack_timeout <= self.buffer.max_age {
                     return Err(Error::config(format!(
                         "input {:?}: ack_timeout ({:?}) must be longer than buffer.max_age ({:?}): requests would be \
@@ -673,6 +865,14 @@ fn from_text<'de, D: Deserializer<'de>, T: FromStr<Err: fmt::Display>>(d: D) -> 
 
 fn from_optional_text<'de, D: Deserializer<'de>, T: FromStr<Err: fmt::Display>>(d: D) -> Result<Option<T>, D::Error> {
     Option::<String>::deserialize(d)?.map(|s| s.parse().map_err(de::Error::custom)).transpose()
+}
+
+/// As [`duration`], or `never`.
+fn duration_or_never<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+    match String::deserialize(d)?.as_str() {
+        "never" => Ok(None),
+        text => timelake::parse_duration(text).map(Some).map_err(de::Error::custom),
+    }
 }
 
 /// `10s`, `5m`, `90d`.
