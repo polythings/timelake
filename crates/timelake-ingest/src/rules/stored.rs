@@ -1,14 +1,14 @@
 //! A batch that was sent again, as the table has it.
 //!
-//! The rows that are made of it now can be others than those that the table has: a record without a
-//! time gets that of its arrival, and a processor can join a lake table that has changed since. The
-//! rules are about what is in the table. But the table keeps its rows sorted, and rules go by the
-//! order in which rows arrived, which is that of the records as they were sent.
+//! The rows that are made of it now can be others than those that the table has: a record without a time gets that of
+//! its arrival, a processor can join a lake table that has changed since or go by the clock, and the processors can be
+//! others after a restart. The rules are about what is in the table. But the table keeps its rows sorted, and rules go
+//! by the order in which rows arrived, which is that of the records as they were sent.
 //!
 //! The table has a batch's own rows as long as the snapshot of its commit, also after their files were compacted. After
 //! that, they can't be told from others with the same series and time.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use timelake::arrow::array::{BooleanArray, RecordBatch};
 use timelake::arrow::compute::{filter_record_batch, interleave_record_batch};
@@ -19,17 +19,17 @@ use super::located::Located;
 use crate::stats::add;
 
 impl Rules {
-    /// The rows of `sent` that are in `stored`, in the order of `sent`, with the values they have in
-    /// `stored`. Rows of `stored` whose time isn't in `sent` are put where the first row of their series is
-    /// that `stored` doesn't have, and at the end if there is none.
+    /// The rows of `stored`, in the order of `sent`, which arrived again at `received_at` (µs). Rows that `sent`
+    /// doesn't have are put before the first later one of their series, or a rule would take them for late.
     pub(super) fn found_again(
         &self,
         sent: &[RecordBatch],
         stored: &[RecordBatch],
+        received_at: i64,
     ) -> Result<Vec<RecordBatch>, ArrowError> {
         let rows = sent.iter().chain(stored).map(|rows| self.in_schema(rows)).collect::<Result<Vec<_>, _>>()?;
         let located = Located::new(&rows, &self.keys, self.time)?;
-        let order = as_stored(&located, sent.iter().map(RecordBatch::num_rows).sum());
+        let order = as_stored(&located, sent.iter().map(RecordBatch::num_rows).sum(), received_at);
         if order.is_empty() {
             return Ok(vec![]);
         }
@@ -74,7 +74,7 @@ impl Rules {
 
 /// The rows to look at. The first `sent` rows of `located` are those that were sent, and the others are
 /// the stored ones.
-fn as_stored(located: &Located, sent: usize) -> Vec<usize> {
+fn as_stored(located: &Located, sent: usize, received_at: i64) -> Vec<usize> {
     let of = |row: usize| (located.series[row], located.times[row]);
     let mut times_sent: HashMap<_, usize> = HashMap::new();
     for row in 0..sent {
@@ -90,13 +90,22 @@ fn as_stored(located: &Located, sent: usize) -> Vec<usize> {
     for rows in others.values_mut() {
         rows.sort_unstable_by_key(|row| located.times[*row]);
     }
+    // A record without a time is stored with that of its first arrival: the latest of the others, in its place.
+    let has_no_time = |row: usize| located.times[row] == Some(received_at) && !stored.contains_key(&of(row));
+    let wait: HashSet<usize> = (0..sent).filter(|row| has_no_time(*row)).map(|row| located.series[row]).collect();
     let mut order = vec![];
     for row in 0..sent {
-        match stored.get(&of(row)) {
+        let (series, time) = of(row);
+        if let Some(others) = others.get_mut(&series) {
+            let earlier = others.partition_point(|other| located.times[*other] < time);
+            let kept = usize::from(wait.contains(&series) && !has_no_time(row));
+            order.extend(others.drain(..earlier.min(others.len().saturating_sub(kept))));
+        }
+        match stored.get(&(series, time)) {
             // The table has the last one of these. The rules look at the first, as they do at any time.
-            Some(_) if times_sent[&of(row)] > 1 => order.push(row),
+            Some(_) if times_sent[&(series, time)] > 1 => order.push(row),
             Some(stored) => order.push(*stored),
-            None => order.extend(others.remove(&of(row).0).into_iter().flatten()),
+            None => {}
         }
     }
     order.extend(others.into_values().flatten());
@@ -107,10 +116,10 @@ fn as_stored(located: &Located, sent: usize) -> Vec<usize> {
 mod tests {
     use super::*;
 
-    /// Rows by series and time.
+    /// Rows by series and time. The ones that were sent arrived at 200.
     fn order(sent: &[(usize, i64)], stored: &[(usize, i64)]) -> Vec<usize> {
         let (series, times) = sent.iter().chain(stored).map(|(series, time)| (*series, Some(*time))).unzip();
-        as_stored(&Located { series, times, ..Located::default() }, sent.len())
+        as_stored(&Located { series, times, ..Located::default() }, sent.len(), 200)
     }
 
     #[test]
@@ -131,6 +140,19 @@ mod tests {
         // Rows of series that weren't sent this time, since a processor names them in another way.
         assert_eq!(order(&[(0, 1)], &[(2, 7), (2, 6), (1, 8)]), [3, 2, 1]);
         assert_eq!(order(&[(0, 1)], &[]), [0_usize; 0]);
-        assert_eq!(order(&[], &[(0, 1)]), [0]);
+    }
+
+    /// A processor leaves them out this time. At the end they would be late.
+    #[test]
+    fn rows_that_were_not_sent_this_time_come_before_later_ones() {
+        assert_eq!(order(&[], &[(0, 9), (0, 1)]), [1, 0]);
+        assert_eq!(order(&[(0, 20)], &[(0, 10), (0, 20), (0, 30)]), [1, 2, 3]);
+        // Those of another series don't matter, nor does a row that the table has never had.
+        assert_eq!(order(&[(1, 90), (0, 20), (1, 95)], &[(0, 10), (1, 90)]), [4, 3]);
+        // The row at 200 is the one that arrived at 100, and the one at 50 was before the one at 90.
+        let sent = [(0, 90), (0, 200), (0, 95)];
+        assert_eq!(order(&sent, &[(0, 50), (0, 90), (0, 95), (0, 100)]), [3, 4, 6, 5]);
+        // Its device had sent one from the future before.
+        assert_eq!(order(&[(0, 300), (0, 200)], &[(0, 100), (0, 300)]), [3, 2]);
     }
 }

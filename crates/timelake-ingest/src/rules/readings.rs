@@ -117,12 +117,6 @@ pub(super) struct Found {
 }
 
 impl Rules {
-    /// Whether the rules would look at one of `rows`, going on from `state`.
-    pub(super) fn is_new(&self, rows: &[RecordBatch], state: &State, now: i64) -> Result<bool, ArrowError> {
-        let rows = rows.iter().map(|rows| self.in_schema(rows)).collect::<Result<Vec<_>, _>>()?;
-        Ok(!in_order(&Located::new(&rows, &self.keys, self.time)?, state, now).is_empty())
-    }
-
     /// What the rules find in `rows`, in the order they arrived, and remember of them in `state`.
     /// `now` is the time of the clock (µs).
     pub(super) fn look_at(&self, rows: &[RecordBatch], state: &mut State, now: i64) -> Result<Found, ArrowError> {

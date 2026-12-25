@@ -595,6 +595,18 @@ pub static SETTINGS: &[Setting] = &[
                       (1 MiB). What doesn't fit is read separately.",
     },
     Setting {
+        name: "head-read-bytes",
+        kind: Kind::Bytes,
+        default: DefaultValue::Value("4194304"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "The most bytes of manifests that `TableWriter` in the TypeScript client reads for the head \
+                      after a commit (4 MiB, about 10,000 data files), if it opened the table when there was no head \
+                      of the newest version. After an outdated head it reads only what was added since, whatever the \
+                      size of the table. If that is more than this, it writes no head, deletes an older one, and \
+                      the first queries take longer. `0` reads nothing.",
+    },
+    Setting {
         name: "keep-snapshots-until",
         kind: Kind::EpochMillis,
         default: DefaultValue::Unset("none"),
@@ -823,6 +835,7 @@ mod tests {
             property::WINDOW_SERIES_ORDER,
             property::HEAD_FORMAT,
             property::HEAD_INLINE_BYTES,
+            property::HEAD_READ_BYTES,
             property::KEEP_SNAPSHOTS_UNTIL,
             property::FORMAT_VERSION,
             property::KEY_FIELD_IDS,
@@ -846,7 +859,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 45, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 46, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.
