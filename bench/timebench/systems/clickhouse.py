@@ -140,10 +140,18 @@ class ClickHouse(System):
 
     @override
     def stats(self) -> StorageStats:
-        parts, size = self.client.query(
-            f"SELECT count(), sum(bytes_on_disk) FROM system.parts WHERE database = '{self.database}' AND active"
+        """The tables' parts; those a merge has replaced stay for 8 minutes (``old_parts_lifetime``)."""
+        parts, active, replaced = self.client.query(
+            "SELECT countIf(active), sumIf(bytes_on_disk, active), sumIf(bytes_on_disk, NOT active) "
+            f"FROM system.parts WHERE database = '{self.database}'"
         ).result_rows[0]
-        return {"objects": None, "bytes": int(size), "data_files": int(parts), "data_bytes": int(size)}
+        return {
+            "objects": None,
+            "bytes": int(active) + int(replaced),
+            "data_files": int(parts),
+            "data_bytes": int(active),
+            "expiring_bytes": int(replaced),
+        }
 
     @override
     @classmethod

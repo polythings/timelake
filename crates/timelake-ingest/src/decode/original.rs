@@ -35,12 +35,16 @@ impl Payload {
     }
 
     /// The records of each group of positions as one text: a line for each as it was sent, or as
-    /// JSON if it came as Arrow. Positions ascend through all groups.
-    pub(crate) fn records_at(&self, groups: &[&[usize]], limit: usize) -> Result<Vec<Bytes>, String> {
+    /// JSON if it came as Arrow. Positions ascend in each group.
+    pub(crate) fn records_at(&self, groups: &[Vec<usize>], limit: usize) -> Result<Vec<Bytes>, String> {
         if groups.is_empty() {
             return Ok(vec![]);
         }
-        let mut wanted = groups.iter().enumerate().flat_map(|(g, records)| records.iter().map(move |r| (*r, g)));
+        let wanted = groups.iter().enumerate().flat_map(|(g, records)| records.iter().map(move |r| (*r, g)));
+        // The lines of two points can be mixed.
+        let mut wanted: Vec<_> = wanted.collect();
+        wanted.sort_unstable();
+        let mut wanted = wanted.into_iter();
         let mut next = wanted.next();
         // Copies, or one bad record would keep the whole body in memory until its commit.
         let mut texts = vec![vec![]; groups.len()];
@@ -78,9 +82,9 @@ impl Payload {
     }
 }
 
-fn rows_at(batches: &[RecordBatch], groups: &[&[usize]], limit: usize) -> Result<Vec<Bytes>, String> {
+fn rows_at(batches: &[RecordBatch], groups: &[Vec<usize>], limit: usize) -> Result<Vec<Bytes>, String> {
     let (slices, mut budget) = (Slices::new(batches), Budget::new(limit));
-    let rows = |group: &&[usize]| {
+    let rows = |group: &Vec<usize>| {
         let runs = group.chunk_by(|a, b| a + 1 == *b);
         let rows: Vec<_> = runs.flat_map(|run| slices.get(run[0]..run[0] + run.len())).collect();
         text(&rows, &mut budget)
