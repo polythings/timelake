@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from timebench import compat, compat_changes, compat_retention
+from timebench.process import CheckError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -135,6 +136,19 @@ def test_maintenance_that_fails_after_an_append_is_noticed(cases: compat.Cases) 
     assert case.step("release", "append"), "the rows are in the table"
     assert len(case.rows) > len(case.kind.rows(0))
     assert {"maintenance after an append", "files after append"} <= {p.step for p in case.result.wrong}
+
+
+def test_the_queries_of_a_head_use_few_partitions(cases: compat.Cases) -> None:
+    asked = "SHOW datafusion.execution.target_partitions"
+    seen = []
+    for head in ("arrow", "json", "arrow"):
+        cases.kind("day", [head], ["cached"])
+        seen.append(
+            [int(cases.process(who).do(ask, asked)[0]["value"]) for who in cases.engines for ask in ("sql", "unrouted")]
+        )
+    assert seen[1] == [4] * 4
+    assert seen[0] == seen[2]
+    assert min(seen[0]) >= 32
 
 
 def test_a_wrong_answer_is_noticed(cases: compat.Cases) -> None:
@@ -311,6 +325,31 @@ def test_a_table_goes_with_the_orders_made_for_it() -> None:
         assert tuple(o for o in some if compat.possible(compat.KINDS[name], o)) == orders
 
 
+@pytest.mark.parametrize("name", compat.KINDS)
+def test_a_question_with_a_limit_has_one_answer(name: str) -> None:
+    """Also after a process that has the old names of a table's columns has written rows, one column's in the other."""
+    kind = compat.KINDS[name]
+    change = kind.change.names if kind.change else {}
+    names = {column: change.get(column, column) for column in kind.columns}
+    first = {now: column for column, now in names.items()}
+    written = [row for part in range(4) for row in kind.rows(part)]
+    written += [{first.get(c, c): v for c, v in row.items()} for part in range(4, 6) for row in kind.rows(part)]
+    rows = [*{kind.key(row): row for row in written}.values()] if kind.dedup else written
+    for question in compat.questions(kind, names):
+        answer = question.right(rows)
+        assert answer is not None
+        assert not question.limit or 0 < len(answer) <= question.limit
+
+
+def test_a_question_whose_rows_tie_is_an_error_of_the_check() -> None:
+    names = dict(zip(compat.READING, compat.READING, strict=True))
+    question = compat.newest_with(names, "device", "d1", 4)
+    rows = [row for row in compat.readings(0) if row["device"] == "d1"]
+    assert question.right(rows) == rows[:-5:-1]
+    with pytest.raises(CheckError, match="more than one answer"):
+        question.right([*rows, rows[0] | {"temp": 0.0}])
+
+
 def test_answers_are_compared_as_sets_of_rows() -> None:
     a, b = {"x": 1, "y": None}, {"x": 2, "y": [math.nan]}
     assert not compat.difference([a, b], [b, a])
@@ -395,6 +434,18 @@ def test_a_known_issue_goes_one_way(
     assert [p.issue for p in case.result.problems] == [issue]
 
 
+@pytest.mark.parametrize(
+    ("got", "issue"),
+    [([], 416), ([ONE_DAY], 416), ([OTHER_DAY], 416), ([ONE_DAY, OTHER_DAY], 0), ([ONE_DAY, ONE_DAY], 0)],
+)
+def test_the_newest_rows_in_a_wrong_order_are_no_known_issue(
+    cases: compat.Cases, got: list[compat.Row], issue: int
+) -> None:
+    case = compat.Case(cases, "silent", "arrow", "cached")
+    case.compare("release", "check newest of state alarm", {"ok": got}, [OTHER_DAY, ONE_DAY], ordered=True)
+    assert [p.issue for p in case.result.problems] == [issue]
+
+
 @pytest.mark.parametrize("kind", ["wider", "added", "removed"])
 @pytest.mark.parametrize("who", ["release", "release's client"])
 def test_rows_that_the_release_loses_after_a_change_of_columns_are_no_known_issue(
@@ -424,6 +475,7 @@ SHOWN = {
     303: ("nested", "arrow", "cached", shown("release's client", "check rows", {"device": "d1"}, POINT)),
     306: ("nan", "json", "cached", shown("release", "check latest", {"temp": None}, NAN)),
     284: ("nan", "arrow", "cached", shown("release", "check high values", None, NAN)),
+    416: ("silent", "arrow", "cached", shown("release", "check newest of state alarm", None, ONE)),
     291: ("swapped", "arrow", "changed", shown("release", "changed, check rows", ONE, OTHER)),
     "a type goes by its name": (
         "appended",
