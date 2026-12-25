@@ -150,12 +150,22 @@ one recomputes the same buckets.
     Then, the drop reached to the newest with fewer rows than the rollup counts, those without any row included. A table
     has its record after that, so none pays twice. One that gets no record (below) reads the counts of one partition for
     each rollup, in each run with a late reading for a partition like these.
-  - Rows that another program deleted look the same in those partitions. If a snapshot from after the rollup's last
-    refresh is still there and says so, the partition isn't taken for dropped. If none is, it is: queries on the raw
-    table read its rows then, which is right in both cases, and the bucket stays as it was. The report of the
-    maintenance names each such partition (`partitions_taken_for_dropped`), and creating the rollup again gives it
-    buckets without the deleted rows. A value that a newer copy of its reading doesn't have looks like a deleted one,
-    too, if compaction merged the two before the rollup's refresh.
+  - Rows that another program deleted look the same in those partitions. The snapshots that are still there can tell: if
+    the partition had as many readings as the rollup counts just before one of that program's commits, and none of the
+    commits that took files out of it can be a drop, it isn't taken for dropped.
+    - So it doesn't matter how many rows went, which would be hard to say: rows can have copies, a program can write
+      files anew without them, and delete files take effect in a compaction that says it changes no row.
+    - A commit from before the rollup's last refresh counts, too, since 0.7.0 doesn't notice that rows are gone. Only
+      files from up to that refresh count as those of the partition, since the rollup has no others.
+    - A commit can be a drop if it says that it only deletes, and took out the oldest partitions as a whole. It isn't
+      one if the snapshot before has a last-value index and its own doesn't, since 0.7.0 keeps that.
+    - The look reads the manifest list of each snapshot back to the oldest such commit, and each manifest once. Without
+      a commit of another program that can have taken rows out, it reads nothing.
+  - If no snapshot tells, as after they have expired, the partition counts as dropped. No row is lost then: queries on
+    the raw table read its rows, which is right in both cases, and the bucket stays as it was, so late readings aren't
+    in it. The report of the maintenance names each such partition (`partitions_taken_for_dropped`), and creating the
+    rollup again gives it buckets without the deleted rows. A value that a newer copy of its reading doesn't have looks
+    like a deleted one, too, if compaction merged the two before the rollup's refresh.
   - `timelake upgrade` writes the record as a step of its own, before the steps that change data. If it stops halfway,
     the next run finds it done.
   - So these cases are left, each until there is a record, while the retention has been made longer or removed. In the

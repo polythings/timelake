@@ -53,7 +53,7 @@ It can still miss days that were dropped, if no day is missing in the table by t
 
 Later readings for such a day then replace its buckets.
 
-If the record includes a day that has rows, `upgrade` and `maintain` print its name. Rollups count more rows there than the table has, so the day was dropped, and its rows came later. Its buckets stay as they are, and queries on the raw table read the rows that are there. Rows that another program deleted can look the same if its snapshot has expired and none of the day’s rows was inserted before the day was over. If that’s what happened, drop the rollup and create it again to have its buckets without them.
+If the record includes a day that has rows, `upgrade` and `maintain` print its name. Rollups count more rows there than the table has, so the day was dropped, and its rows came later. Its buckets stay as they are, and queries on the raw table read the rows that are there. Rows that another program deleted can look the same if none of the day’s rows was inserted before the day was over. The table’s snapshots tell the two apart, but only until they expire (by default after an hour). If that’s what happened, drop the rollup and create it again to have its buckets without the deleted rows, and with those that arrived later.
 
 ## Columns that another program changed
 

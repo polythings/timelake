@@ -272,11 +272,11 @@ pub(crate) async fn counted(rollup: &Table, counts: &[&str], until: i64) -> Resu
     Ok(counted)
 }
 
-/// How many readings `table` has in `range`: rows, but copies of a reading count once. With a `column` that isn't the
-/// time, those that have a value there.
-pub(crate) async fn readings_in(table: &Table, range: Range<i64>, column: Option<&str>) -> Result<u64> {
-    let (time, tz) = time_of(table)?;
-    let rows = data(table, true)?.filter(inside(ident(&time), tz, &[range]))?;
+/// How many readings `table` has: rows, but copies of a reading count once. With a `column` that isn't the time, those
+/// that have a value there.
+pub(crate) async fn readings_in(table: &Table, column: Option<&str>) -> Result<u64> {
+    let (time, _) = time_of(table)?;
+    let rows = data(table, true)?;
     let columns: Vec<_> = std::iter::once(time.as_str()).chain(column).collect();
     let (mut rows, mut readings) = (rows.select_columns(&columns)?.execute_stream().await?, 0);
     while let Some(batch) = rows.next().await {
