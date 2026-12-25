@@ -7,6 +7,8 @@
 //! then and adds them; dedup on read keeps the newest copy of each bucket. Files with buckets that lost rows, since
 //! another program deleted them or the raw table was rolled back, leave in the same commit ([`mod@write`]).
 
+#[cfg(test)]
+mod batches;
 mod changed;
 mod columns;
 #[cfg(test)]
