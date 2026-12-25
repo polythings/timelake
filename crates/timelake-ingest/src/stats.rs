@@ -28,8 +28,19 @@ pub struct Stats {
     pub duplicates: u64,
     /// Commits of rows to the output table.
     pub commits: u64,
-    /// Attempts to write to a table, or to read one for a processor, that failed.
+    /// Attempts to write to a table, or to read one for a processor or a rule, that failed.
     pub failures: u64,
+    /// Events written: each says that an incident began or ended.
+    pub events: u64,
+    /// Rows that the rules left out, because they were no newer than an earlier row of their series,
+    /// had no time, or had one that is more than an hour ahead of the clock.
+    pub rule_skips: u64,
+    /// Rows that the rules left out, because nobody can tell any more which time they have in the table: they have
+    /// none of their own, and came again after the table's history had lost the commit of their batch. If the rules
+    /// hadn't seen them the first time, an event is missing.
+    pub rule_unknown_times: u64,
+    /// Rows on which a rule's condition failed, such as a division by zero. They don't count for it.
+    pub rule_errors: u64,
     /// Batches whose records made the pipeline panic. They are dead letters, and each is a bug to
     /// report.
     pub panics: u64,
@@ -53,6 +64,10 @@ pub(crate) struct Counters {
     pub duplicates: AtomicU64,
     pub commits: AtomicU64,
     pub panics: AtomicU64,
+    pub events: AtomicU64,
+    pub rule_skips: AtomicU64,
+    pub rule_unknown_times: AtomicU64,
+    pub rule_errors: AtomicU64,
     failures: AtomicU64,
     /// What is being tried again, in the order it was started.
     failing: Mutex<BTreeMap<u64, String>>,
@@ -99,6 +114,10 @@ impl Counters {
             commits: get(&self.commits),
             failures: get(&self.failures),
             panics: get(&self.panics),
+            events: get(&self.events),
+            rule_skips: get(&self.rule_skips),
+            rule_unknown_times: get(&self.rule_unknown_times),
+            rule_errors: get(&self.rule_errors),
             failing: self.stopped.get().cloned().or_else(|| self.failing().values().next().cloned()),
             ..Stats::default()
         }

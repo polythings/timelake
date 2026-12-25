@@ -64,6 +64,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   request with the same measurement, tags, and time make one row, as in InfluxDB.
 - `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
   told to stop, it commits what it holds and answers the requests that wait for it.
+- Rules in `timelake-ingest` ([docs](https://timelake.dev/docs/ingestion#rules)): a value over or under a limit with
+  hysteresis, one that changes too fast or not at all, a series without new rows, or any condition in SQL on a row. When
+  it begins and when it ends, an event goes to the table `<table>_events`, before the batch is acknowledged. Several
+  processes can take the rows of one source: each incident is raised once and cleared once, also if one of them ends.
+- `Table::rows_of_batch` in Rust returns the rows that the append with a batch id wrote, while the table's history has it.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog. It
   keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request. So
   far it serves the configuration, namespaces, tables, and commits to a table, while Timelake's own writers commit to the
@@ -170,6 +175,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - On the local disk, the head of an older version could replace that of a newer one if a process committed twice in a
   short time. No answer was wrong, but each load of the table read the manifests until the next commit. On object stores,
   that could happen if more than five writers wrote their heads at the same time.
+- The AWS quick start's Lambda handler dropped messages that weren't JSON and fields missing from a batch's first
+  message, and one value of the wrong type failed its whole batch until Lambda gave it up. It now loads what fits and
+  keeps the rest, with the reason, under `rejected/` in the lake bucket. It also opens the lake again in every call,
+  because with 0.7.0 and older a function kept warm through a pause can lose what it appends afterwards (#256, below).
+  If you deployed the handler, take the
+  [new file](https://timelake.dev/docs/quick-start/aws/setup#the-function-code) and set `TIMELAKE_REJECTED`.
 - In a checkout, `uv sync` builds the Python package again when only `Cargo.lock`, a `Cargo.toml`, or the version of Rust
   changed. Until now, a benchmark or a test could go on with the build from before an update of dependencies.
 - Python: a query whose rows don't have the types of its result is a `RuntimeError` that names the column. pyarrow would
@@ -529,6 +540,16 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   conversions: a value it would change is an error. A supplied `_ingest_ts` that doesn't parse is an error too; it was
   replaced with the time of the append.
 - The CLI prints a failed query's error once: DataFusion's errors repeat their cause, and each was printed again.
+- Signal functions (`time_weighted_mean`, `integral`, `counter_diff`, `counter_rate`, and those for gaps and stuck
+  sensors) failed with "runs that overlap in time" on a table with fewer files than the machine has cores, such as one
+  small file ([#499](https://github.com/polythings/timelake/issues/499)), with a filter on few series if files had to be
+  deduplicated on read, on a table without a series key that has to be, and on readings from a `DISTINCT`, a `GROUP BY`,
+  a window, a `UNION ALL`, a join, or a table that isn't Timelake's
+  ([#459](https://github.com/polythings/timelake/issues/459)). Rows that don't come in the order of their time are now
+  sorted first; `EXPLAIN` shows it. Queries of one table that worked before are planned as they were. A `UNION ALL` of
+  large tables that have no series in common worked too, and is sorted now, since the plan doesn't tell whether they do:
+  over 86 million readings, 1.7 s and 2.7 GB instead of 0.5 s and 0.4 GB. The setting `series-order` = `segments` sorts
+  nothing, as before ([#516](https://github.com/polythings/timelake/issues/516)).
 - `time_weighted_mean` over a span of several files per scan partition, such as a month of daily files grouped by
   tag, failed with "runs that overlap in time": each partition now reads a stretch of time, kept to its files. Files
   that need merging are merged with the files of the time they span, not with the whole table.
@@ -713,6 +734,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- Queries that start together on a table that nothing has loaded yet, such as the panels of a dashboard, load it once,
+  with its manifests, last-value index, and Parquet footers. Each query sent these requests itself ([#56](https://github.com/polythings/timelake/issues/56)).
 - An append no longer fails because other writers committed first ten times in a row, which with several busy writers can
   be a few seconds. It starts over for up to a minute (new table setting `commit-timeout`, for every kind of commit). A
   function with a shorter time limit needs a lower value.

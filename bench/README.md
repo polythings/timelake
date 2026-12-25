@@ -12,6 +12,7 @@ timebench lives here for now and may move to its own repository: only its Timela
 |---|---|---|
 | **`timebench`**: a workload streamed into each system, then its queries before and after each system's maintenance | `uv run timebench run …` | `results/runs/` (the history), `timebench report` |
 | **Weekly regression run** on a fixed AWS instance | `.github/workflows/bench-weekly.yml` → `infra/weekly.sh` | `results/runs/` |
+| **The Kinesis quick start on AWS**, end to end, every row checked | `e2e/kinesis.py` | `results/e2e/` |
 | **A stream of small reads** on the tables of a run | `uv run timebench reads …` | `results/reads/` |
 | **Many writers** on one table, every row checked | `uv run timebench writers …` | `results/writers/` |
 | **Phase 0 engine comparison**: DuckDB, DataFusion, Polars, Iceberg and Vortex over static files | `run.py` | [`results/BASELINE.md`](results/BASELINE.md), [`OBJECT_STORAGE.md`](results/OBJECT_STORAGE.md), [`VORTEX.md`](results/VORTEX.md) |
@@ -163,6 +164,49 @@ them, as `infra/remote.sh` does. Commit the runs worth keeping: they are the his
 `dashboard/data/runs`, refreshed by `bun dashboard/scripts/sync-results.ts`). The runs before 2026-10-15 were
 converted from the v0 scripts' result files.
 
+## The Kinesis quick start, end to end
+```bash
+uv run python bench/e2e/kinesis.py estimate                # what a run costs at most
+AWS_PROFILE=timelake AWS_REGION=us-east-2 uv run python bench/e2e/kinesis.py run --minutes 10
+```
+Deploys [`examples/aws-lambda`](../examples/aws-lambda), the handler the [quick
+start](https://timelake.dev/docs/quick-start/aws/kinesis) shows, in one CloudFormation stack (`timelake-e2e`: a bucket, a
+stream, the function, its image, log, and role), and sends it readings from synthetic devices. Some records are sent
+twice, some can't be read, and every eighth call of each copy of the function fails after its commit (`e2e/chaos.py`),
+so Lambda sends its batch again. The run passes if the table holds every reading exactly once with its value, every
+unreadable record was kept, and batches did come again. It reports how long readings took to be appended, commits,
+attempts, retries, cold starts, S3 requests, and cost at list prices, and deletes the stack (`--keep` leaves it; `down`
+deletes it later). `--wheel` tests a Timelake built from a checkout instead of the release on PyPI. With `--keep-lake`
+each copy of the function keeps the lake open between its calls, instead of opening it in every one.
+
+The run needs Docker, to build the image. To build it on another machine:
+```bash
+uv run python bench/e2e/kinesis.py deploy                                    # the stack; prints its repository
+uv run python bench/e2e/kinesis.py context --to image --wheel dist/….whl     # copy this folder to the other machine
+docker build --platform linux/arm64 --provenance=false -t REPOSITORY:COMMIT image && docker push REPOSITORY:COMMIT
+uv run python bench/e2e/kinesis.py run --minutes 10 --image REPOSITORY:COMMIT
+```
+
+Results of 10 minutes of readings from 2,000 devices, 4 shards, and up to 4 copies of the function:
+
+| | Timelake 0.7.0, lake kept open | main at 49af0a57, lake opened in each call | main at 49af0a57, lake kept open |
+| --- | --- | --- | --- |
+| Readings in the table | 821,160 of 1,200,000 ([#256](https://github.com/polythings/timelake/issues/256)) | all 1,200,000, each once | all 1,200,000, each once |
+| Unreadable records kept | 299 of 299 | 299 of 299 | 299 of 299 |
+| Batches that came again and were skipped | 45 | 134 | 104 |
+| Commit, p50 and p95 | 67 and 305 ms | 394 and 1,175 ms | 154 and 1,003 ms |
+| Commits that needed more than one attempt | 33 of 458, at most 3 attempts | 532 of 957, at most 5 attempts | 370 of 743, at most 6 attempts |
+| S3 requests | 11,735 | 78,882 | 29,123 |
+| Cost at list prices | $0.05 | $0.15 | $0.09 |
+| Lag from sending to the commit, p50 | 4 s | 673 s, see below | 212 s, see below |
+
+The lags of the two newer runs say nothing about Timelake: the laptop that sent the readings was overloaded and fell 902
+and 448 seconds behind the clock (`behind_s`), so the function waited for records. Their other numbers compare with the
+first run's only roughly for the same reason, since the records came in bursts. What the runs do show is that no reading
+is lost, and that half of the commits lose a race with only four writers
+([#443](https://github.com/polythings/timelake/issues/443) and
+[#428](https://github.com/polythings/timelake/issues/428) are about that).
+
 ## A stream of small reads
 ```bash
 uv run timebench run iiot --scale tiny --target s3 --systems timelake,iceberg --checkpoints maintained   # the tables
@@ -217,25 +261,30 @@ After each case, a new lake reads every row, which is compared with what was sen
 there exactly once with its value (`missing_by_writer` says whose aren't), no two appends report the same table version,
 and a lake opened before the case sees the same rows. The command fails otherwise.
 
-**Results on S3** (2026-12-24, from an m8gd.8xlarge in the bucket's region that did nothing else; 5,000 rows per append,
-one short run of each case: 20 to 25 s, the last one 55 s). The first number is commits per second, the second the p95 of
-an append:
+**Results on S3** (from an m8gd.8xlarge in the bucket's region; 5,000 rows per append, one short run of each case: 20 to
+25 s, the last one 38 to 55 s). The first number is commits per second, the second the p95 of an append. The first two
+columns are from 2026-12-24, when nothing else ran on the machine. The third is from 2026-12-25, when other jobs did, so
+it says which rows are there and what failed, and its times only roughly:
 
-| Case | 0.7.0 | main with #276 |
-|---|---|---|
-| 1 writer, closed loop | 8.5, 157 ms; **a reader opened before stays on the empty table** | 7.9, 182 ms |
-| 4 writers, closed loop | 16.5, 619 ms; **540,000 of 1,675,000 rows missing** | 8.5, 1.7 s; **13 appends failed** (#317) |
-| 8 writers, closed loop | 21.3, 1.2 s; **1,195,000 of 2,350,000 rows missing** | 8.4, 4.4 s; **7 appends failed** (#317) |
-| 16 writers, closed loop | 28.4, 1.9 s; **1,875,000 of 3,075,000 rows missing** | 7.8, 14.4 s |
-| 1, 4, 8, and 16 writers, one append each every 5 s | up to 2.6, 1.1 s; all rows there | up to 2.6, 1.3 s; all rows there |
-| 2 writers, one waits while the other commits 150 times | 7.5, 273 ms; **25,000 of 1,960,000 rows missing**, 49 appends failed | 7.3, 1.1 s; **7 appends failed** (#317) |
+| Case | 0.7.0 | With #276 | main at 50c7f39 |
+|---|---|---|---|
+| 1 writer, closed loop | 8.5, 157 ms; **a reader opened before stays on the empty table** | 7.9, 182 ms | 7.8, 230 ms |
+| 4 writers, closed loop | 16.5, 619 ms; **540,000 of 1,675,000 rows missing** | 8.5, 1.7 s; **13 appends failed** (#317) | 8.1, 1.4 s |
+| 8 writers, closed loop | 21.3, 1.2 s; **1,195,000 of 2,350,000 rows missing** | 8.4, 4.4 s; **7 appends failed** (#317) | 7.0, 6.2 s |
+| 16 writers, closed loop | 28.4, 1.9 s; **1,875,000 of 3,075,000 rows missing** | 7.8, 14.4 s | 6.9, 11.2 s |
+| 1, 4, 8, and 16 writers, one append each every 5 s | up to 2.6, 1.1 s | up to 2.6, 1.3 s | up to 2.6, 1.1 s |
+| 2 writers, one waits while the other commits 150 times | 7.5, 273 ms; **25,000 of 1,960,000 rows missing**, 49 appends failed | 7.3, 1.1 s; **7 appends failed** (#317) | 7.7, 814 ms |
+
+Where nothing else is said, all rows are there once and no append failed.
 
 0.7.0 is fast here because it loses commits: writers on versions of their own don't wait for each other. Since
 [#276](https://github.com/polythings/timelake/pull/276), every commit is checked, no row is missing or twice, and one table
-takes about 8 commits per second, however many writers there are. The rest wait, and some give up with a conflict (36
-times with 16 writers) and send again: use few writers with larger batches. An append that failed ("commit outcome unknown", [#317](https://github.com/polythings/timelake/issues/317)) was
-sent again until it went through. The files are in `results/writers/`; there, `label` says which Timelake ran. `commit`
-and `versions` don't: the builds were unpacked beside the installed package. Runs since 2026-12-24 say it in `build`.
+takes about 8 commits per second, however many writers there are. The rest wait, and some give up with a conflict (31
+to 36 times with 16 writers) and send again: use few writers with larger batches. An append that failed ("commit outcome
+unknown", [#317](https://github.com/polythings/timelake/issues/317)) was sent again until it went through. Since
+[#330](https://github.com/polythings/timelake/pull/330) none fails. The files are in `results/writers/`; there, `label`
+says which Timelake ran. `commit` and `versions` don't: the builds were unpacked beside the installed package. Runs since
+2026-12-24 say it in `build`.
 
 `TIMEBENCH_PROXY`, `TIMEBENCH_PROXY_ADMIN`, and `TIMEBENCH_S3_SETUP` (the store itself) give other addresses than
 `localhost:29100`, `localhost:29101`, and `localhost:29000`, so that runs can share a machine.
