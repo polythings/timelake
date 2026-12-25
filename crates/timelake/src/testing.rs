@@ -40,6 +40,7 @@ use crate::write::{write_partition, writer_properties};
 use crate::{AppendOptions, Contract, Lake, Result, Session, Table, TableOptions};
 
 pub(crate) mod commits;
+pub(crate) mod waits;
 
 /// Which operation a [`Fault`] breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +173,7 @@ struct Gate {
 
 impl Gate {
     async fn pass(self, op: Op, path: &str) {
+        let _open = waits::Open::held(op, path);
         let _ = self.arrived.send((op, path.to_string()));
         let _ = self.release.await;
     }
