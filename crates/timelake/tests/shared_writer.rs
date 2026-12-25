@@ -578,6 +578,68 @@ async fn small_files_are_merged_if_the_process_that_was_to_do_it_ends() {
     }
 }
 
+/// One append drops what is past the retention. If its process ends before that, the shared writer leaves it alone until
+/// it is the 17th. With `every-append`, the next one drops it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_append_leaves_the_retention_to_the_one_whose_turn_it_is() {
+    for (by, nth) in [("one-append", 17), ("every-append", 2)] {
+        let (_dir, lake) = temp_lake();
+        let mut o = opts();
+        o.properties.insert(property::AUTO_MAINTAIN_BY.into(), by.into());
+        let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+        let rows = |time| [batch(time, 1, 1, 1, |_, _| 1.0)];
+        let (t, _) = t.append(&rows(today - 60 * DAY), no_maintenance()).await.unwrap();
+        let t = t.set_properties(&[("retention", Some("30d"))]).await.unwrap();
+        let cut = AppendOptions { maintain_later: true, ..AppendOptions::default() };
+        t.append(&rows(today), cut).await.unwrap();
+        timelake::flush().await;
+
+        let host = EngineHost::new(&lake);
+        let mut state = TableState::load(&&host, t.location()).await.unwrap();
+        let old = |e: &Entry| i64::from(time_partition(&e.file).unwrap()) < today / DAY - 30;
+        let mut appends = 1;
+        while state.live_files(&&host).await.unwrap().iter().any(old) {
+            appends += 1;
+            assert!(appends <= nth, "{by}");
+            state = append(&&host, state, &rows(today + appends), &SharedAppend::default()).await.unwrap().0;
+        }
+        assert_eq!(appends, nth, "{by}");
+    }
+}
+
+/// An append's snapshot says what the append does of the maintenance, and how late its rows go: the shared writer leaves
+/// rollups to the engine. Without maintenance, or with `every-append`, it says nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_says_what_its_append_maintains() {
+    for (by, says) in [("one-append", true), ("every-append", false)] {
+        let (dir, lake) = temp_lake();
+        let mut o = opts();
+        o.properties.insert(property::AUTO_MAINTAIN_BY.into(), by.into());
+        let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        timelake::flush().await;
+        for (shared, maintain) in [(true, true), (false, true), (true, false), (false, false)] {
+            let (lake, rows) = (reopen(&dir), [value(7)]);
+            if shared {
+                let (host, options) = (EngineHost::new(&lake), SharedAppend::default());
+                let options = if maintain { options } else { shared_no_maintenance() };
+                let state = TableState::load(&&host, t.location()).await.unwrap();
+                append(&&host, state, &rows, &options).await.unwrap();
+            } else {
+                let options = if maintain { AppendOptions::default() } else { no_maintenance() };
+                lake.table("iot.r").await.unwrap().append(&rows, options).await.unwrap();
+            }
+            timelake::flush().await;
+            let t = reopen(&dir).table("iot.r").await.unwrap();
+            let summary = &t.current_snapshot().unwrap().summary().additional_properties;
+            let found = [summary::MAINTAINS, summary::NEWEST_TIME].map(|key| summary.get(key).cloned());
+            let kind = if shared { "files" } else { "all" };
+            let expected = [kind.to_string(), (T0 + 7).to_string()].map(|v| (says && maintain).then_some(v));
+            assert_eq!(found, expected, "{by}, shared: {shared}, maintenance: {maintain}");
+        }
+    }
+}
+
 /// Rows whose maps and lists have other types than the table's, in the names, the kinds, and the sizes of other
 /// programs: `value` for the map `m` and the list `l` of both devices.
 fn nested_rows(second: i64, value: &ArrayRef, large: bool) -> RecordBatch {
@@ -4371,6 +4433,10 @@ async fn shared_version_put_twice_whose_name_another_one_has_is_a_commit() {
         });
         let state = shared_append(&host, &state, 4).await.unwrap();
         assert!(state.version > 30, "the newest version, not {}", state.version);
+        // The files of that commit are the table's, also those that only its own snapshot uses.
+        for snapshot in open(dir.path()).table("iot.r").await.unwrap().metadata().snapshots() {
+            lake.storage().read(snapshot.manifest_list()).await.unwrap();
+        }
         std::fs::remove_file(ours).unwrap();
         assert_eq!(values(dir.path()).await, expected((0..5).chain(100..130)), "once, {timeout}");
         shared_append(&host, &state, 5).await.unwrap();
@@ -4426,7 +4492,7 @@ async fn shared_version_put_twice_is_an_unknown_outcome_with_another_writers_in_
         match written {
             Ok(_) => assert!(!expired && !down, "{case}: {written:?}"),
             Err(WriteError::CommitUnknown(_)) => assert!(expired || down, "{case}: {written:?}"),
-            Err(_) => panic!("{case}: {written:?}"),
+            Err(e) => panic!("{case}: {e}"),
         }
         assert_eq!(values(dir.path()).await, expected((0..if compacts { 8 } else { 9 }).chain([100])), "{case}");
     }
@@ -4770,6 +4836,30 @@ enum Other {
     /// A version without a new snapshot.
     Setting,
     Expire,
+    /// Goes back to the snapshot before the current one, if that hasn't expired.
+    Rollback,
+    /// Adds a column, as another program does.
+    Schema,
+    /// Merges all files of each day, if there are several.
+    Compact,
+}
+
+impl Other {
+    const ALL: [Self; 8] = [
+        Self::Append,
+        Self::Appends,
+        Self::Remove,
+        Self::Setting,
+        Self::Expire,
+        Self::Rollback,
+        Self::Schema,
+        Self::Compact,
+    ];
+
+    /// Whether it can change rows or files that were there before, or do nothing.
+    fn replaces(self) -> bool {
+        matches!(self, Self::Rollback | Self::Schema | Self::Compact)
+    }
 }
 
 /// A table with one value (from 0) for each of the first day's files, and 100 to 103 in one file each on the days after.
@@ -4805,20 +4895,53 @@ impl Days {
             Other::Remove => {
                 let host = EngineHost::new(&open(&self.0));
                 let state = TableState::load(&&host, t.location()).await.unwrap();
-                removed = Some(Self::remove(&host, state, |i| Self::LATER.contains(&i)).await);
+                removed = Some(Self::remove(&host, state, |i| Self::LATER.contains(&i)).await.unwrap());
             }
             Other::Setting => {
                 let interval = format!("{next}s");
                 t.set_properties(&[(property::VERSION_CHECK_INTERVAL, Some(&interval))]).await.unwrap();
             }
             Other::Expire => _ = t.maintain(expire_only()).await.unwrap(),
+            Other::Rollback => {
+                let parent = t.current_snapshot().unwrap().parent_snapshot_id();
+                if let Some(parent) = parent.filter(|id| t.metadata().snapshot_by_id(*id).is_some()) {
+                    t.rollback(parent).await.unwrap();
+                }
+            }
+            Other::Schema => self.add_column(&t).await,
+            Other::Compact => {
+                let options = MaintainOptions { expire: false, retention: false, ..MaintainOptions::default() };
+                t.maintain(options).await.unwrap();
+            }
         }
         timelake::flush().await;
         (added, removed)
     }
 
+    /// Commits a version of `t` with one more column.
+    async fn add_column(&self, t: &timelake::Table) {
+        let from = metadata_uri(t.location(), t.version());
+        let file = t.lake().storage().read(&from).await.unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&file).unwrap();
+        let (schemas, current) = (json["schemas"].as_array().unwrap(), &json["current-schema-id"]);
+        let mut schema = schemas.iter().find(|s| s["schema-id"] == *current).unwrap().clone();
+        let id = schemas.iter().map(|s| s["schema-id"].as_i64().unwrap()).max().unwrap() + 1;
+        let field = json["last-column-id"].as_i64().unwrap() + 1;
+        schema["schema-id"] = id.into();
+        let column = json!({"id": field, "name": format!("c{field}"), "required": false, "type": "long"});
+        schema["fields"].as_array_mut().unwrap().push(column);
+        json["schemas"].as_array_mut().unwrap().push(schema);
+        json["current-schema-id"] = id.into();
+        json["last-column-id"] = field.into();
+        let at = json["last-updated-ms"].as_i64().unwrap();
+        json["metadata-log"].as_array_mut().unwrap().push(json!({"metadata-file": from, "timestamp-ms": at}));
+        json["last-updated-ms"] = (at + 1).into();
+        let path = self.0.join(format!("iot/r/metadata/v{}.metadata.json", t.version() + 1));
+        std::fs::write(path, serde_json::to_vec(&json).unwrap()).unwrap();
+    }
+
     /// Removes the first file with one of the `values`. Returns the value.
-    async fn remove(host: &EngineHost, mut state: TableState, values: impl Fn(i32) -> bool) -> i32 {
+    async fn remove(host: &EngineHost, mut state: TableState, values: impl Fn(i32) -> bool) -> Result<i32, WriteError> {
         let day = |e: &Entry| time_partition(&e.file).unwrap() - i32::try_from(T0 / DAY).unwrap();
         // The first day's files all count as value 0 here.
         let value = |e: &Entry| if day(e) == 0 { 0 } else { 99 + day(e) };
@@ -4826,8 +4949,8 @@ impl Days {
         let file = files.iter().filter(|e| values(value(e))).min_by_key(|e| e.sequence_number).unwrap().clone();
         let removed = value(&file);
         let change = Commit::Delete { removed: vec![file], lvi_cutoff: None, dropped_before: None };
-        commit(&host, state, &change, &HashMap::<String, String>::new()).await.unwrap();
-        removed
+        commit(&host, state, &change, &HashMap::<String, String>::new()).await?;
+        Ok(removed)
     }
 }
 
@@ -4906,23 +5029,29 @@ async fn commit_among_others(own: Own, meanwhile: Meanwhiles) {
     let host = EngineHost::new(&lake);
     let state = TableState::load_version(&&host, t.location(), t.version()).await.unwrap();
     let changes = Arc::<Mutex<Vec<_>>>::default();
-    let commits = |other: Other| {
-        let (days, changes) = (Days(dir.path().to_path_buf()), changes.clone());
+    // What the table had after the last of the others, and whether the writer's commit had landed by then.
+    let seen = Arc::new(Mutex::new((values(dir.path()).await, false)));
+    let commits = |other: Other, landed: bool| {
+        let (days, changes, seen) = (Days(dir.path().to_path_buf()), changes.clone(), seen.clone());
         async move {
             let change = days.commit(other).await;
             changes.lock().unwrap().push(change);
+            let now = values(&days.0).await;
+            *seen.lock().unwrap() = (now, landed);
         }
     };
     let races = others.len();
+    let replaced = others.iter().chain(lost_answer.iter().flat_map(|(_, then)| then)).any(|other| other.replaces());
+    let merged = others.contains(&Other::Compact);
     for (i, other) in others.into_iter().enumerate() {
         if late && i == 0 {
-            commits(other).await;
+            commits(other, false).await;
         } else {
-            host.faults.before_publish.lock().unwrap().push_back(Box::pin(commits(other)));
+            host.faults.before_publish.lock().unwrap().push_back(Box::pin(commits(other, false)));
         }
     }
     if let Some((fault, then)) = lost_answer {
-        let landed = then.map_or(async {}.boxed(), |other| commits(other).boxed());
+        let landed = then.map_or(async {}.boxed(), |other| commits(other, true).boxed());
         host.faults.fail_metadata_put(races, fault, landed);
     }
     let mut own_values: Vec<i32> = (0..own as i32).collect();
@@ -4934,22 +5063,32 @@ async fn commit_among_others(own: Own, meanwhile: Meanwhiles) {
         Own::Compaction => {
             let options = SharedMaintain { expire: false, retention: false, ..SharedMaintain::default() };
             let (_, report) = maintain(&&host, state, &options).await.unwrap();
-            assert!(report.files_rewritten >= 5, "{case}: {report:?}");
+            assert!(replaced || report.files_rewritten >= 5, "{case}: {report:?}");
         }
-        Own::Removal => {
-            Days::remove(&host, state, |value| value == 0).await;
-            own_values.retain(|value| *value != 0);
-        }
+        Own::Removal => match Days::remove(&host, state, |value| value == 0).await {
+            Ok(_) => own_values.retain(|value| *value != 0),
+            Err(WriteError::Conflict(e)) if merged => assert!(e.contains("no longer in the table"), "{case}: {e}"),
+            Err(e) => panic!("{case}: {e}"),
+        },
     }
-    assert!(host.faults.before_publish.lock().unwrap().is_empty(), "{case}");
+    assert!(replaced || host.faults.before_publish.lock().unwrap().is_empty(), "{case}");
     timelake::flush().await;
 
-    let changes = changes.lock().unwrap().clone();
-    let added = changes.iter().flat_map(|(added, _)| added.clone());
-    let mut expected: Vec<i32> = own_values.into_iter().chain(Days::LATER).chain(added).collect();
-    expected.retain(|value| !changes.iter().any(|(_, removed)| *removed == Some(*value)));
-    expected.sort_unstable();
-    assert_eq!(values(dir.path()).await, expected.into_iter().map(f64::from).collect::<Vec<_>>(), "{case}");
+    let (seen, landed) = seen.lock().unwrap().clone();
+    let mut expected = if replaced {
+        // A rollback can bring back what was removed. So it is what was there right before the commit, and the commit.
+        let own_values = if landed { vec![] } else { own_values };
+        let removes = !landed && own == Own::Removal && !own_values.contains(&0);
+        let appended = own_values.iter().filter(|value| **value == 50).map(|value| f64::from(*value));
+        seen.into_iter().filter(|value| !removes || *value != 0.0).chain(appended).collect()
+    } else {
+        let changes = changes.lock().unwrap().clone();
+        let added = changes.iter().flat_map(|(added, _)| added.clone());
+        let removed = |value: &i32| changes.iter().any(|(_, removed)| *removed == Some(*value));
+        expected(own_values.into_iter().chain(Days::LATER).chain(added).filter(|value| !removed(value)))
+    };
+    expected.sort_by(f64::total_cmp);
+    assert_eq!(values(dir.path()).await, expected, "{case}");
     check_manifests(dir.path(), &case).await;
 }
 
@@ -4958,22 +5097,27 @@ async fn commit_among_others(own: Own, meanwhile: Meanwhiles) {
 /// rows once, and each file with the numbers of its commit.
 #[test]
 fn a_shared_commit_that_lost_races_leaves_a_whole_table() {
-    let others = [Other::Append, Other::Appends, Other::Remove, Other::Setting, Other::Expire];
-    let twice = others.into_iter().flat_map(|first| others.map(|second| vec![first, second]));
-    let races: Vec<Vec<Other>> = others.into_iter().map(|other| vec![other]).chain(twice).collect();
+    let twice = Other::ALL.into_iter().flat_map(|first| Other::ALL.map(|second| vec![first, second]));
+    let races: Vec<Vec<Other>> = Other::ALL.into_iter().map(|other| vec![other]).chain(twice).collect();
     let race = |late| races.iter().map(move |others| Meanwhiles { others: others.clone(), late, lost_answer: None });
-    whatever_happens(race(false).chain(race(true)));
+    // Both together would take long.
+    let late = race(true).filter(|case| case.others.len() == 1 || !case.others.iter().any(|other| other.replaces()));
+    whatever_happens(race(false).chain(late));
 }
 
 /// The same if the first or the second attempt lands without the writer being told so: it finds its commit, and deletes
 /// nothing of it, whatever others commit before it looks.
 #[test]
 fn a_shared_commit_that_landed_without_an_answer_is_found() {
-    let others = [Other::Append, Other::Appends, Other::Remove, Other::Setting, Other::Expire];
-    let none_or_one = || std::iter::once(None).chain(others.map(Some));
+    let none_or_one = || std::iter::once(None).chain(Other::ALL.map(Some));
     let mut cases = vec![];
     for fault in [METADATA_LANDS_THEN_FAILS, METADATA_LANDS_THEN_LOSES] {
         for (before, after) in none_or_one().flat_map(|before| none_or_one().map(move |after| (before, after))) {
+            let replaces = [before, after].into_iter().flatten().any(Other::replaces);
+            if replaces && before.is_some() && after.is_some() {
+                // They would take long.
+                continue;
+            }
             let others = before.into_iter().collect();
             cases.push(Meanwhiles { others, late: false, lost_answer: Some((fault, after)) });
         }
@@ -5049,6 +5193,37 @@ async fn a_shared_attempt_that_wrote_nothing_keeps_nothing() {
         assert!(uris.contains(&manifest.path), "{} is there", manifest.path);
     }
     assert_eq!(values(dir.path()).await.len(), 10);
+}
+
+/// Neither does one that ends because its version has expired, while the upload of a manifest failed: the next attempt
+/// can't use a file that isn't there. Here each request of an idle writer's append fails once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_attempt_keeps_no_manifest_that_was_not_written() {
+    let (dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 1, 3).await;
+    let idle = TableState::load(&&EngineHost::new(&lake), t.location()).await.unwrap();
+    thirty_more(dir.path().into()).await;
+    let mut there = expected((0..3).chain(100..130));
+    let mut committed = 0;
+    for n in 1.. {
+        let host = EngineHost::new(&open(dir.path()));
+        host.faults.fail_operation.store(n, Ordering::Relaxed);
+        let own = 1000 + i32::try_from(n).unwrap();
+        let result = shared_append(&host, &idle, own).await;
+        timelake::flush().await;
+        let now = values(dir.path()).await;
+        // A failed request of the check after the commit leaves it unknown whether that is the table's.
+        let landed = matches!(result, Err(WriteError::CommitUnknown(_))) && now.len() > there.len();
+        if result.is_ok() || landed {
+            there.push(f64::from(own));
+            committed += 1;
+        }
+        assert_eq!(now, there, "request {n}: {result:?}");
+        if host.faults.operations.load(Ordering::Relaxed) < n {
+            break;
+        }
+    }
+    assert!(committed > 5, "{committed}");
 }
 
 /// Whatever has happened since an outdated head was written, a writer that finds it gets the files that the manifests
