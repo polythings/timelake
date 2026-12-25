@@ -340,7 +340,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   first `maintain` after a key column was renamed meets files like that. Now it reads the key columns first and streams a
   file that is in order after all. Any other is sorted in runs that are kept compressed. The new setting
   `compact-sort-memory` limits what they take together: three times `target-file-size-bytes` by default, and at most
-  24 MiB in the TypeScript writer (its option `compactSortMemory`). Files that need more are merged in parts. One that
+  16 MiB in the TypeScript writer (its option `compactSortMemory`). Files that need more are merged in parts. One that
   needs more on its own stays, and the report names it in `files_unsorted` (`filesUnsorted`).
 - A table can have columns with the names that queries use for helper columns of their own, such as `__timelake_rank`.
   Such queries failed, or sorted by the table's column.

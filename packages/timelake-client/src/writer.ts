@@ -84,7 +84,7 @@ export interface MaintainOptions {
   /**
    * Bytes that compaction may use for the rows of files that aren't in the order of the series key and the time, such as
    * other engines' files. If a merge has more of them, it is done in parts; a file that doesn't fit on its own stays as it
-   * is (`filesUnsorted`). Default: the table's `compact-sort-memory`, but at most 24 MiB, which fits into a Worker.
+   * is (`filesUnsorted`). Default: the table's `compact-sort-memory`, but at most 16 MiB, which fits into a Worker.
    */
   compactSortMemory?: number
 }

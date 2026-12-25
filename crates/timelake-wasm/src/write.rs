@@ -224,9 +224,9 @@ const JSON_BATCH_ROWS: usize = 8 * 1024;
 /// keeps an append's CPU time within what a Worker request gets (spec 13).
 const DEFAULT_MAX_COMPACT_BYTES: u64 = 64 << 20;
 
-/// Bytes of sorted rows that a compaction from JavaScript may hold, unless the call says otherwise: with what else it
-/// holds, it stays within the 128 MB of a Worker (spec 19).
-const DEFAULT_COMPACT_SORT_MEMORY: u64 = 24 << 20;
+/// Bytes of sorted rows that a compaction from JavaScript may hold, unless the call says otherwise. With what else it
+/// holds, WebAssembly's memory grows to 83 MiB, and to 132 MiB with 24 MiB of rows. A Worker has 128 MB (spec 19).
+const DEFAULT_COMPACT_SORT_MEMORY: u64 = 16 << 20;
 
 /// Options of an append, from JavaScript.
 #[derive(Deserialize, Default)]

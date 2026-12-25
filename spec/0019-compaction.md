@@ -123,7 +123,10 @@ duplicates on its own ([spec 12](0012-late-data-and-dedup.md)). Compaction becom
   `target-file-size-bytes`, because the runs of a file take one to two and a half times its size, so one file of the
   target size fits. The bytes that count are those that are held: the compressed runs, and what the merge has of each of
   them in Arrow's format. The run being filled and the one being sorted come on top. The engine has one merge at a time
-  that sorts. `0` leaves files that aren't in order alone.
+  that sorts. `0` leaves files that aren't in order alone. The TypeScript writer holds at most 16 MiB unless it's told
+  otherwise. With 24 files of 3 MiB that don't compress, WebAssembly's memory grew to 83 MiB then, to 132 MiB with a
+  limit of 24 MiB, and to 145 MiB with 32 MiB; a Worker has 128 MB. What a merge holds of files that are in order isn't
+  limited (#448).
 - **A merge in pieces** (`timelake_format::maintain::Pieces`, both writers): nobody knows how much a file takes before it
   is sorted, so neither the plan nor the merge can tell in advance how many fit. The files of a group are sorted one after
   the other in commit order. When the next one doesn't fit any more, the ones so far are merged, up to the last commit that
