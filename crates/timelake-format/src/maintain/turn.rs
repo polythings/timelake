@@ -12,7 +12,7 @@
 //! - Only appends that do maintenance count. They say so in their snapshot's summary ([`Maintains`]).
 //!
 //! The answer is a function of that commit and the append's own. So it's the same whenever it is worked out, also on a
-//! later version of the table. In some rare cases, two appends come to do the same; the code says why. It is never none.
+//! later version of the table. In rare cases, two appends come to do the same; the code says why. It is never none.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
@@ -160,10 +160,11 @@ impl Turns {
     /// Whether to refresh a rollup that has the rows up to the commit `reflects`, and is due at `due_ms` (ms since the
     /// epoch).
     pub fn refresh(&self, due_ms: i64, reflects: Option<i64>) -> bool {
-        let Some(new) = self.commits.iter().find(|c| reflects.is_none_or(|r| c.sequence_number > r)) else {
+        let new = reflects.map_or(i64::MIN, |reflects| reflects.saturating_add(1));
+        if self.commits.iter().all(|c| c.sequence_number < new) {
             return false;
-        };
-        let since = self.passed(|ms| ms >= due_ms, new.sequence_number);
+        }
+        let since = self.passed(|ms| ms >= due_ms, new);
         since.is_some_and(|since| self.any(since, |maintains| maintains == Maintains::All))
     }
 
@@ -177,8 +178,9 @@ impl Turns {
         since.is_some_and(|i| self.any(Since::Commit(self.commits[i].sequence_number), |_| true))
     }
 
-    /// Whether to merge files of a partition, the last of which the commit `ready` added. If the partition is cold, `hot`
-    /// has the files with rows late enough to make it so. `written` says whether the appends wrote to the partition.
+    /// Whether to merge files of a partition, the last of which the commit `ready` added. If the partition is cold,
+    /// `hot` has the files with rows late enough to make it so. `written` says whether the appends wrote to the
+    /// partition.
     pub(super) fn merge(&self, ready: i64, hot: Option<&[&PlanFile<'_>]>, written: bool) -> bool {
         self.appended.0.iter().any(|append| {
             let own = append.sequence_number;
@@ -201,11 +203,12 @@ impl Turns {
     }
 
     /// Since when something is due that became so at a time, as `passed` says for the times of commits (ms since the
-    /// epoch), and with the commit `after`. `None` if no commit is from after that time: the next append does it.
+    /// epoch), and with the commit `after`, or with an unknown one if the table doesn't list it anymore. `None` if no
+    /// commit is from after that time: the next append does it.
     fn passed(&self, passed: impl Fn(i64) -> bool, after: i64) -> Option<Since> {
         let first = self.commits.iter().position(|c| passed(c.timestamp_ms))?;
         let commit = self.commits[first].sequence_number;
-        Some(if first == 0 && after <= commit { Since::Unknown } else { Since::Commit(commit.max(after)) })
+        Some(if first == 0 && after < commit { Since::Unknown } else { Since::Commit(commit.max(after)) })
     }
 
     /// Whether it is the turn of one of the appends to do what is due `since` then.
@@ -367,6 +370,10 @@ mod tests {
         // Rows that are too old when they are written.
         let late = |t: &Turns| t.retention(&c, &[PlanFile { added_by: 5, ..file() }]);
         assert_eq!(who(&times(20, 1), late), [5]);
+        let first = |t: &Turns| t.retention(&c, &[PlanFile { added_by: 3, ..file() }]);
+        assert_eq!(who(&times(20, 1)[2..], first), [3, 19]);
+        // The commit that added the file isn't listed anymore.
+        assert_eq!(who(&times(20, 1)[3..], first), (4..=20).collect::<Vec<_>>());
         assert_eq!(who(&times(2, 1), drops), [0; 0]);
     }
 
@@ -395,6 +402,8 @@ mod tests {
         assert_eq!(who(&all, &|t| t.refresh(3, Some(10))), [0; 0]);
         // It was due before, and the first new rows are of the fifth commit.
         assert_eq!(who(&all, &|t| t.refresh(0, Some(4))), [5]);
+        assert_eq!(who(&all[4..], &|t| t.refresh(0, Some(4))), [5]);
+        assert_eq!(who(&all[5..], &|t| t.refresh(0, Some(4))), [7, 8, 9, 10]);
         // Not due yet.
         assert_eq!(who(&all, &|t| t.refresh(11, None)), [0; 0]);
         // It was never refreshed, and it isn't known since when it is due.

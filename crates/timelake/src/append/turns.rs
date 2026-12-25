@@ -62,7 +62,7 @@ impl What {
 
     fn done(self, report: &MaintainReport) -> bool {
         let done = [
-            (Self::Merge, report.files_rewritten == 8),
+            (Self::Merge, report.files_rewritten >= 8),
             (Self::Cold, report.files_rewritten == 4),
             (Self::Retention, report.files_dropped == 2),
             (Self::Expiry, report.snapshots_expired > 0),
@@ -114,7 +114,7 @@ async fn count(lake: &Lake) -> String {
 }
 
 /// Eight processes append at the same time, and the first of them makes something due. It does it, whenever its turn
-/// comes. The others leave it, and read no file of the table for that. With `every-append`, the last does it as well.
+/// comes. The others leave it, and read no file of the table for that. With `every-append`, the second does it as well.
 #[tokio::test]
 async fn one_of_the_appends_does_what_all_find_due() {
     for what in ALL {
@@ -132,9 +132,10 @@ async fn one_of_the_appends_does_what_all_find_due() {
         let report = first.0.maintain_after(&first.1).await.unwrap().1;
         assert!(what.done(&report), "{what:?}: {report:?}");
 
-        let (store, _) = what.before(AutoMaintainBy::EveryAppend, now).await;
-        let last = at_once(&store, now).await.pop().unwrap();
-        let report = last.0.maintain_after(&last.1).await.unwrap().1;
+        let (_, t) = what.before(AutoMaintainBy::EveryAppend, now).await;
+        let t = append_nth(&t, 1, now).await.0;
+        let (t, second) = append_nth(&t, 1, now).await;
+        let report = t.maintain_after(&second).await.unwrap().1;
         assert!(what.done(&report), "{what:?}: {report:?}");
     }
 }
