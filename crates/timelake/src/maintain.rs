@@ -17,18 +17,18 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use timelake_format::columns::TableColumns;
 use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::layout::{expired_files_prefix, metadata_uri};
+pub use timelake_format::maintain::{Appended, MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::maintain::{
     CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_FAILED_LISTS, MAX_MERGE_INPUTS, MAX_PLANS, METADATA_READS,
-    Missing, PRUNED_AT_ONCE, PlanFile, Pruning, RetentionPlan, RunLists, SnapshotTime, compaction_plan as plan,
-    due_lists, expired_snapshots, replaced_at, retention_plan, split_expired,
+    Missing, PRUNED_AT_ONCE, PlanFile, Pruning, Replaced, RetentionPlan, RunLists, SnapshotTime,
+    compaction_plan as plan, due_lists, expired_snapshots, replaced_at, retention_plan, split_expired,
 };
-pub use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::merge::{Merge, MergeOptions, Step};
 use timelake_format::rows::{align_batch, stable_sort};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::TableName;
-use crate::commit::{BaseFile, Change, Next, commit, find, look, publish_retrying, rebase, rows_writable};
+use crate::commit::{BaseFile, Change, Next, batch_ids, commit, find, look, publish_retrying, rebase, rows_writable};
 use crate::error::{Error, Result};
 use crate::rollup::{FirstRecord, RollupRefresh, begin_record, lacking, refresh_all, rolled_back, rows_rollups_lack};
 use crate::storage::{ParquetFile, Uploads};
@@ -58,13 +58,20 @@ impl Table {
     /// If a rollup can't be refreshed, the rest is done, and the error is [`Error::RollupNotRefreshed`]
     /// with the report. Retention then keeps the partitions with rows that the rollup lacks.
     pub async fn maintain(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
-        rebase(self, None).await?.maintain_this(opts).await
+        let table = rebase(self, None).await?;
+        let batch_id_files_lost = if opts.expire { batch_ids::replace_lost(&table).await? } else { 0 };
+        table.run(opts, MaintainReport { batch_id_files_lost, ..MaintainReport::default() }).await
     }
 
-    /// Like [`Table::maintain`], on this version: for one that was just committed.
+    /// Like [`Table::maintain`], on this version, for one that was just committed: without a look at files that nothing
+    /// but another program deletes.
     pub(crate) async fn maintain_this(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
+        self.run(opts, MaintainReport::default()).await
+    }
+
+    /// All steps of a run that has done what `report` says.
+    async fn run(&self, opts: MaintainOptions, mut report: MaintainReport) -> Result<(Table, MaintainReport)> {
         let started = Instant::now();
-        let mut report = MaintainReport::default();
         let (mut table, mut behind) = (self.clone(), Behind::default());
         // Boxed, or the future of every caller has their size.
         let rows = Box::pin(maintain_rows(&mut table, &opts, &mut report, &mut behind)).await;
@@ -91,8 +98,8 @@ async fn maintain_rows(
 ) -> Result<()> {
     // Before retention, so that the rollups have the rows it drops. And before compaction, which puts rows that a
     // rollup has into one file with new ones, so that the refresh would compute the buckets of all of them again.
-    let (mut newest, expired) = if opts.retention { expiring(table).await? } else { (table.clone(), vec![]) };
-    let refreshed = refresh_all(&newest, opts.rollups, &expired).await;
+    let (mut newest, expired) = if opts.retention { expiring(table, opts).await? } else { (table.clone(), vec![]) };
+    let refreshed = refresh_all(&newest, opts, &expired).await;
     (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
     report.rollup_rows_skipped += refreshed.skipped;
     behind.failed = refreshed.failed;
@@ -134,9 +141,13 @@ async fn past_retention(table: &Table, keep_from: Option<i64>) -> Result<(Retent
 }
 
 /// The files past the retention of `table`, and the version they are of: if there are any, the newest one, since
-/// `table` may be from before a longer retention was set.
-async fn expiring(table: &Table) -> Result<(Table, Vec<LiveEntry>)> {
-    if past_retention(table, None).await?.1.is_empty() {
+/// `table` may be from before a longer retention was set. None if it is another append's turn to drop them.
+async fn expiring(table: &Table, opts: &MaintainOptions) -> Result<(Table, Vec<LiveEntry>)> {
+    let expired = past_retention(table, None).await?.1;
+    let time_id = table.time_field_id();
+    let planned: Vec<_> = expired.iter().map(|e| plan_file(e, time_id)).collect();
+    let own = opts.turns.as_ref().is_none_or(|turns| turns.retention(table.contract(), &planned));
+    if expired.is_empty() || !own {
         return Ok((table.clone(), vec![]));
     }
     let newest = rebase(table, None).await?;
@@ -379,7 +390,11 @@ async fn merge_groups(
     report.files_written += added.len();
     let paths: Vec<String> = added.iter().map(|f| f.file_path().to_string()).collect();
     let committed = match outcome {
-        Ok(()) => commit(table, Change::Replace { removed, added, sequence_numbers }, HashMap::new(), uploads).await,
+        Ok(()) => {
+            let more = report.more_to_compact.then(|| (summary::MORE_TO_COMPACT.to_string(), "true".to_string()));
+            commit(table, Change::Replace { removed, added, sequence_numbers }, more.into_iter().collect(), uploads)
+                .await
+        }
         Err(e) => {
             uploads.abort().await;
             Err(e)
@@ -558,6 +573,7 @@ fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
         partition: file_partition(f),
         size: f.file_size_in_bytes(),
         sequence_number: e.sequence_number,
+        added_by: e.file_sequence_number,
         sorted: true,
         oldest_time,
         newest_time,
@@ -656,7 +672,7 @@ async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option
         snapshots.into_iter().partition(|s| ids.contains(&s.snapshot_id()));
     // What the kept snapshots use, read in full before anything changes: a file left out would be
     // deleted.
-    let kept = reachable(base, &remaining, Missing::Error).await?;
+    let mut kept = reachable(base, &remaining, Missing::Error).await?;
     let (due, waiting): (Vec<_>, Vec<_>) = expired.into_iter().partition(|s| split.due.contains(&s.snapshot_id()));
     let storage = base.lake().storage();
     let mut outside = 0;
@@ -668,16 +684,23 @@ async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option
     let waiting = &reachable(base, &waiting, Missing::Skip).await? - &kept;
     let due = &(&reachable(base, &due, Missing::Skip).await? - &kept) - &waiting;
     let (due, waiting) = (in_store(due), in_store(waiting));
+    let record = batch_ids::after_expiry(base, &ids, now_ms).await?;
+    let mut replaced =
+        Replaced { due, waiting, delete_after_ms: split.delete_after_ms, written: record.uri().map(str::to_string) };
+    let current = batch_ids::record_uri(base).cloned();
+    kept.extend(if record.replaces() { record.uri().map(str::to_string) } else { current.clone() });
+    replaced.record(current.filter(|_| record.replaces()));
     // Reading all that can take a while, and lists are due some time after they are written.
     let (written_ms, unique) = (chrono::Utc::now().timestamp_millis(), || uuid::Uuid::new_v4().to_string());
-    let new = lock(lists).add([due, waiting], split.delete_after_ms, written_ms, unique)?;
+    let new = lock(lists).add(replaced, written_ms, unique)?;
     for (uri, bytes) in new {
         storage.write(&uri, bytes.into()).await?;
     }
+    batch_ids::write(base, &record).await?;
     // The snapshots to expire may be all that shows a rollback.
     let rolled_back = rolled_back(base, base.metadata().current_snapshot_id());
     let next = base.next_metadata().remove_snapshots(&ids).set_properties(rolled_back)?;
-    let metadata = next.build()?.metadata;
+    let metadata = batch_ids::point_to(&record, next)?.build()?.metadata;
     // Expiry keeps the current snapshot, so its files stay the same.
     Ok(Some((metadata, base.known_files().cloned(), Expired { snapshots: ids.len(), outside, kept })))
 }
@@ -820,7 +843,10 @@ async fn in_use(table: &Table, committed: Option<HashSet<String>>) -> Result<(In
         }
         let snapshots: Vec<SnapshotRef> = newest.metadata().snapshots().cloned().collect();
         match reachable(&newest, &snapshots, Missing::Error).await {
-            Ok(newest) => return Ok((InUse { newest, committed: committed.unwrap_or_default() }, listed)),
+            Ok(mut used) => {
+                used.extend(batch_ids::record_uri(&newest).cloned());
+                return Ok((InUse { newest: used, committed: committed.unwrap_or_default() }, listed));
+            }
             // Another run expired those snapshots meanwhile: a newer version doesn't have them.
             Err(e @ Error::NotFound(_)) if newest.version() > last => (last, error) = (newest.version(), Some(e)),
             Err(e) => return Err(e),
@@ -865,9 +891,10 @@ async fn reachable(table: &Table, snapshots: &[SnapshotRef], missing: Missing) -
     let mut out = HashSet::new();
     for s in snapshots {
         out.insert(s.manifest_list().to_string());
-        if let Some(index) = s.summary().additional_properties.get(summary::LAST_VALUE_INDEX) {
-            out.insert(index.clone());
-        }
+        let summary = &s.summary().additional_properties;
+        out.extend(
+            [summary::LAST_VALUE_INDEX, summary::BATCH_IDS].iter().filter_map(|name| summary.get(*name).cloned()),
+        );
     }
     let version = table.metadata().format_version();
     let absent = |snapshot: i64, uri: &str| -> Result<()> {
@@ -1478,6 +1505,7 @@ mod tests {
         let (lake, store) = faulty_lake();
         let mut o = short_log();
         o.properties.insert(crate::property::COMPACT_MIN_FILES.into(), "1000".into());
+        o.properties.insert(crate::property::AUTO_MAINTAIN_BY.into(), "every-append".into());
         let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
         for i in 0..20 {
             t = t.append(&[batch(&[(T0 + i, 1, 1.0)])], no_maintenance()).await.unwrap().0;

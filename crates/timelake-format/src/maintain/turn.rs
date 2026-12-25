@@ -1,0 +1,542 @@
+//! Which append does the maintenance that is due (spec 20, #443).
+//!
+//! Every process sees the same files and snapshots. If each append did what it finds due, all writers would merge the
+//! same files at the same time, and one of the merges could be committed. So one append does it, and all writers agree
+//! on which one, from what the table's metadata says:
+//!
+//! - One commit made it due: the append with the last file that a merge needs, the merge that wrote that file, or the
+//!   first commit after a time had passed. That append does it, or else the first append after that commit.
+//! - While it's still due, because that append failed or its process ended, another append takes over: the first one
+//!   after [`TAKE_OVER_MS`], and the 17th ([`TAKE_OVER_AFTER`]) and the 33rd. From the 49th on ([`EVERY_FROM`]), each
+//!   one does it.
+//! - Only appends that do maintenance count. They say so in their snapshot's summary ([`Maintains`]).
+//!
+//! The answer is a function of that commit and the append's own. So it's the same whenever it is worked out, also on a
+//! later version of the table. In rare cases, two appends come to do the same; the code says why. It is never none.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
+
+use super::{EXPIRE_BATCH, PlanFile, retention_plan};
+use crate::{Contract, summary};
+
+/// After how many appends that do maintenance another one takes over. With the default `compact-min-files`, as many
+/// small files have gathered by then as one merge takes ([`super::MAX_MERGE_INPUTS`]).
+const TAKE_OVER_AFTER: usize = 16;
+
+/// After how many of them each one does what is still due.
+const EVERY_FROM: usize = 3 * TAKE_OVER_AFTER;
+
+/// After how long the next append takes over: a table can get one an hour.
+const TAKE_OVER_MS: i64 = 10 * 60 * 1000;
+
+/// What an append does of the maintenance that is due, as its snapshot's summary says ([`summary::MAINTAINS`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Maintains {
+    /// Everything.
+    All,
+    /// Everything but refreshing rollups, which only the engine does.
+    Files,
+}
+
+impl Maintains {
+    /// The value in the summary.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Files => "files",
+        }
+    }
+
+    /// What the summary of an append with rows up to `newest_time` (µs since the epoch) says for the other writers.
+    pub fn summary(self, newest_time: Option<i64>) -> impl Iterator<Item = (String, String)> {
+        let time = newest_time.map(|time| (summary::NEWEST_TIME.into(), time.to_string()));
+        [(summary::MAINTAINS.into(), self.as_str().into())].into_iter().chain(time)
+    }
+
+    fn of<S: BuildHasher>(summary: &HashMap<String, String, S>) -> Option<Self> {
+        let value = summary.get(summary::MAINTAINS)?;
+        [Self::All, Self::Files].into_iter().find(|m| m.as_str() == value)
+    }
+}
+
+/// Appends that were committed: what maintenance after them has to know.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Appended(Vec<Append>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Append {
+    /// The sequence number of its commit.
+    sequence_number: i64,
+    /// The time partitions that it wrote to.
+    partitions: HashSet<Option<i32>>,
+}
+
+impl Appended {
+    /// One append, with the sequence number of its commit and the time partitions that it wrote to.
+    pub fn new(sequence_number: i64, partitions: HashSet<Option<i32>>) -> Self {
+        Self(vec![Append { sequence_number, partitions }])
+    }
+
+    /// Adds the appends of `other`, so that one run does the maintenance after all of them.
+    pub fn join(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
+    /// Whether there is no append.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The partitions that they wrote to.
+    pub(super) fn partitions(&self) -> HashSet<Option<i32>> {
+        self.0.iter().flat_map(|append| append.partitions.iter().copied()).collect()
+    }
+}
+
+/// A commit whose snapshot the table still lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PastCommit {
+    /// Its sequence number.
+    pub sequence_number: i64,
+    /// When it was made (ms since the epoch).
+    pub timestamp_ms: i64,
+    /// What it does of the maintenance, if it is an append that does any.
+    pub maintains: Option<Maintains>,
+    /// The newest time in its rows (µs since the epoch), if it is an append that says so.
+    pub newest_time: Option<i64>,
+    /// Whether it is a merge that stopped at its limit and left more to do.
+    pub left_more: bool,
+}
+
+impl PastCommit {
+    /// The commit whose snapshot has this `summary`.
+    pub fn new<S: BuildHasher>(sequence_number: i64, timestamp_ms: i64, summary: &HashMap<String, String, S>) -> Self {
+        Self {
+            sequence_number,
+            timestamp_ms,
+            maintains: Maintains::of(summary),
+            newest_time: summary.get(summary::NEWEST_TIME).and_then(|time| time.parse().ok()),
+            left_more: summary.contains_key(summary::MORE_TO_COMPACT),
+        }
+    }
+}
+
+/// Since when something is due.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Since {
+    /// Since the commit with this sequence number.
+    Commit(i64),
+    /// Since before the oldest snapshot that the table lists.
+    Unknown,
+}
+
+/// Whose turn it is to do something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    /// Another append's.
+    Other,
+    /// Every append's.
+    Every,
+    /// This append's.
+    Own,
+}
+
+/// Tells what of the maintenance that is due some appends do.
+#[derive(Clone, Debug)]
+pub struct Turns {
+    /// The commits of the version that the maintenance starts from, oldest first.
+    commits: Vec<PastCommit>,
+    appended: Appended,
+}
+
+impl Turns {
+    /// For the appends in `appended`, in a table with these `commits`, theirs among them.
+    pub fn new(commits: impl IntoIterator<Item = PastCommit>, appended: Appended) -> Self {
+        let mut commits: Vec<_> = commits.into_iter().collect();
+        commits.sort_unstable_by_key(|c| c.sequence_number);
+        Self { commits, appended }
+    }
+
+    /// Whether to drop `expired`, files that are past the retention now.
+    pub fn retention(&self, contract: &Contract, expired: &[PlanFile<'_>]) -> bool {
+        let dropped_at = |file: &PlanFile<'_>, ms: i64| {
+            let plan = retention_plan(contract, ms.saturating_mul(1000), None, std::slice::from_ref(file));
+            plan.is_some_and(|plan| !plan.files.is_empty())
+        };
+        expired.iter().any(|file| {
+            let since = self.passed(|ms| dropped_at(file, ms), file.added_by);
+            since.is_some_and(|since| self.any(since, |_| true))
+        })
+    }
+
+    /// Whether to refresh a rollup that has the rows up to the commit `reflects`, and is due at `due_ms` (ms since the
+    /// epoch).
+    pub fn refresh(&self, due_ms: i64, reflects: Option<i64>) -> bool {
+        // A table's first commit is number 1.
+        let new = reflects.map_or(1, |reflects| reflects.saturating_add(1));
+        if self.commits.iter().all(|c| c.sequence_number < new) {
+            return false;
+        }
+        let since = self.passed(|ms| ms >= due_ms, new);
+        since.is_some_and(|since| self.any(since, |maintains| maintains == Maintains::All))
+    }
+
+    /// Whether to expire snapshots.
+    pub(super) fn expiry(&self, contract: &Contract) -> bool {
+        let due = |commits: &[PastCommit]| {
+            let newest = commits.last().map_or(i64::MIN, |c| c.timestamp_ms);
+            expiry_is_due(contract, commits.iter().map(|c| c.timestamp_ms), newest)
+        };
+        let since = (0..self.commits.len()).find(|&i| due(&self.commits[..=i]));
+        since.is_some_and(|i| self.any(Since::Commit(self.commits[i].sequence_number), |_| true))
+    }
+
+    /// The commit with which data moved on from a partition, so that it is cold: the first listed one with rows of the
+    /// time `from` or later. `i64::MIN` if it isn't known. `files` are those of the table.
+    ///
+    /// Appends that do maintenance say how late their rows are. Of others, the files tell, but only until they are
+    /// merged: a merged file has the number of the newest commit in it.
+    pub(super) fn moved_on(&self, files: &[PlanFile<'_>], from: i64) -> i64 {
+        let late = |time: Option<i64>| time.is_some_and(|time| time >= from);
+        let hot = || files.iter().filter(|f| late(f.newest_time));
+        let oldest = hot().map(|f| f.sequence_number).min();
+        match self.commits.iter().find(|c| late(c.newest_time)) {
+            Some(first) => oldest.unwrap_or(i64::MAX).min(first.sequence_number),
+            None if hot().any(|f| f.added_by != f.sequence_number) => i64::MIN,
+            None => oldest.unwrap_or(i64::MIN),
+        }
+    }
+
+    /// Whether to merge files of a partition, the last of which the commit `ready` added. If the partition is cold,
+    /// `cold` is the commit that made it so ([`Turns::moved_on`]). `written` says whether the appends wrote to the
+    /// partition.
+    ///
+    /// Data can have moved on with any commit after `ready`. Once that isn't listed any more, the first listed one with
+    /// later rows need not be the first there was, and it changes with each expiry. Counting from it, no append might
+    /// ever take over. So each one does it then.
+    pub(super) fn merge(&self, ready: i64, cold: Option<i64>, written: bool) -> bool {
+        self.appended.0.iter().any(|append| {
+            let own = append.sequence_number;
+            let left = self.commits.iter().rev().find(|c| c.left_more && c.sequence_number <= own);
+            let ready = ready.max(left.map_or(i64::MIN, |c| c.sequence_number));
+            let since = match cold {
+                Some(_) if !self.lists(ready) => Since::Unknown,
+                Some(cold) => Since::Commit(ready.max(cold)),
+                None => Since::Commit(ready),
+            };
+            match self.turn(since, own, |_| true) {
+                Turn::Other => false,
+                Turn::Own => true,
+                Turn::Every => written || cold.is_some(),
+            }
+        })
+    }
+
+    /// The oldest commit whose partitions an append looks at besides its own: what one made due before that is done by
+    /// those that write there.
+    pub(super) fn recent(&self) -> Option<i64> {
+        let maintain = self.commits.iter().rev().filter(|c| c.maintains.is_some());
+        maintain.take(EVERY_FROM).last().map(|c| c.sequence_number)
+    }
+
+    /// Since when something is due that became so at a time, as `passed` says for the times of commits (ms since the
+    /// epoch), and with the commit `after`, or with an unknown one if the table doesn't list it anymore. `None` if no
+    /// commit is from after that time: the next append does it.
+    fn passed(&self, passed: impl Fn(i64) -> bool, after: i64) -> Option<Since> {
+        let first = self.commits.iter().position(|c| passed(c.timestamp_ms))?;
+        let commit = self.commits[first].sequence_number;
+        Some(if first == 0 && after < commit { Since::Unknown } else { Since::Commit(commit.max(after)) })
+    }
+
+    /// Whether it is the turn of one of the appends to do what is due `since` then.
+    fn any(&self, since: Since, counts: impl Fn(Maintains) -> bool) -> bool {
+        self.appended.0.iter().any(|append| self.turn(since, append.sequence_number, &counts) != Turn::Other)
+    }
+
+    /// Whether the table still lists the commits from this one on.
+    fn lists(&self, commit: i64) -> bool {
+        self.commits.first().is_some_and(|c| c.sequence_number <= commit)
+    }
+
+    /// Whose turn it is with the append `own` to do what is due `since` then, among those of which `counts` says that
+    /// they do such maintenance.
+    fn turn(&self, since: Since, own: i64, counts: impl Fn(Maintains) -> bool) -> Turn {
+        let since = match since {
+            Since::Commit(since) if since > own => return Turn::Other,
+            Since::Commit(since) if self.lists(since) => since,
+            // Nothing tells how many appends there were since. More than one can do it now, but one does.
+            Since::Commit(_) | Since::Unknown => return Turn::Every,
+        };
+        let index = |sequence_number| self.commits.partition_point(|c| c.sequence_number < sequence_number);
+        let (first, own) = (index(since), index(own));
+        let time = |i: usize| self.commits.get(i).map_or(0, |c| c.timestamp_ms);
+        // How many times `TAKE_OVER_MS` had passed at that commit.
+        let waited = |i: usize| time(i).saturating_sub(time(first)).div_euclid(TAKE_OVER_MS);
+        let earlier: Vec<_> = (first..own).filter(|&i| self.commits[i].maintains.is_some_and(&counts)).collect();
+        match (earlier.len(), earlier.last()) {
+            (EVERY_FROM.., _) => Turn::Every,
+            (n, _) if n.is_multiple_of(TAKE_OVER_AFTER) => Turn::Own,
+            (_, Some(&last)) if waited(own) > waited(last) => Turn::Own,
+            _ => Turn::Other,
+        }
+    }
+}
+
+/// Whether to expire snapshots that were made at `times` (ms since the epoch), at `now_ms`: a batch at a time.
+pub(super) fn expiry_is_due(contract: &Contract, times: impl IntoIterator<Item = i64>, now_ms: i64) -> bool {
+    let (n, oldest) = times.into_iter().fold((0, i64::MAX), |(n, oldest), t| (n + 1, oldest.min(t)));
+    let c = contract;
+    n >= c.max_snapshots.saturating_add(EXPIRE_BATCH)
+        || (n >= c.min_snapshots.saturating_add(EXPIRE_BATCH) && oldest < c.snapshot_cutoff_ms(now_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::property;
+
+    const MINUTE: i64 = 60_000;
+
+    fn contract(props: &[(&str, &str)]) -> Contract {
+        let base = [(property::TIME_COLUMN, "time"), (property::SERIES_KEY, "device"), (property::CHUNK, "day")];
+        let props = base.iter().chain(props).map(|(k, v)| ((*k).to_string(), (*v).to_string()));
+        Contract::from_properties(&props.collect()).unwrap()
+    }
+
+    /// Commits with the sequence numbers 1, 2, …, one each `every_ms`. `kinds` has a letter for each: an append of the
+    /// engine (`a`), of the shared writer (`f`), one without maintenance (`-`), or a merge that left more (`m`).
+    fn commits(kinds: &str, every_ms: i64) -> Vec<PastCommit> {
+        let commit = |(kind, i): (char, i64)| PastCommit {
+            sequence_number: i,
+            timestamp_ms: i * every_ms,
+            maintains: match kind {
+                'a' => Some(Maintains::All),
+                'f' => Some(Maintains::Files),
+                _ => None,
+            },
+            newest_time: None,
+            left_more: kind == 'm',
+        };
+        kinds.chars().zip(1..).map(commit).collect()
+    }
+
+    /// The appends in `commits` that `does` something, each of them asked about the table as it is after all.
+    fn who(commits: &[PastCommit], does: impl Fn(&Turns) -> bool) -> Vec<i64> {
+        let appends = commits.iter().filter(|c| c.maintains.is_some()).map(|c| c.sequence_number);
+        let turns = |own| Turns::new(commits.to_vec(), Appended::new(own, [Some(1)].into()));
+        appends.filter(|&own| does(&turns(own))).collect()
+    }
+
+    #[test]
+    fn the_append_that_made_it_due_merges_and_others_take_over() {
+        let files = |ready| move |t: &Turns| t.merge(ready, None, true);
+        let all = commits(&"a".repeat(60), 1);
+        assert_eq!(who(&all, files(4)), [vec![4, 20, 36], (52..=60).collect()].concat());
+        // Only appends that do maintenance count, with either writer.
+        let some = commits(&"a-f".repeat(12), 1);
+        assert_eq!(who(&some, files(1)), [1, 25]);
+        // An append without maintenance, or a merge, made it due: the next append does it.
+        assert_eq!(who(&some, files(2)), [3, 27]);
+        // It isn't due until the commit that made it so.
+        assert_eq!(who(&all, files(61)), [0; 0]);
+        // Nothing tells how long it has been due: all do it.
+        assert_eq!(who(&all[10..20], files(4)), (11..=20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_slow_table_does_not_wait_for_many_appends() {
+        let files = |t: &Turns| t.merge(4, None, true);
+        assert_eq!(who(&commits(&"a".repeat(9), 60 * MINUTE), files), [4, 5, 6, 7, 8, 9]);
+        assert_eq!(who(&commits(&"a".repeat(12), 4 * MINUTE), files), [4, 7, 9, 12]);
+        assert_eq!(who(&commits(&"a".repeat(24), MINUTE), files), [4, 14, 20, 24]);
+    }
+
+    #[test]
+    fn a_merge_that_left_more_makes_the_rest_due() {
+        let files = |t: &Turns| t.merge(2, None, true);
+        assert_eq!(who(&commits("aaaaaamaaa", 1), files), [2, 8]);
+    }
+
+    /// Where others wrote, an append does what is its turn. From the 49th on, each does it only where it wrote itself,
+    /// and in cold partitions: nobody writes there.
+    #[test]
+    fn partitions_of_others_are_left_when_it_is_everyones_turn() {
+        let all = commits(&"a".repeat(52), 1);
+        assert_eq!(who(&all, |t| t.merge(2, None, false)), [2, 18, 34]);
+        assert_eq!(who(&all, |t| t.merge(1, Some(2), false)), [2, 18, 34, 50, 51, 52]);
+    }
+
+    #[test]
+    fn data_moves_on_with_the_first_commit_that_has_later_rows() {
+        let says = |commits: &mut Vec<PastCommit>, n: usize, time| commits[n - 1].newest_time = Some(time);
+        let hot = |sequence_number, added_by| PlanFile { sequence_number, added_by, newest_time: Some(10), ..file() };
+        let moved_on = |commits: &[PastCommit], files: &[PlanFile<'_>]| {
+            Turns::new(commits.to_vec(), Appended::default()).moved_on(files, 10)
+        };
+        let mut all = commits(&"a".repeat(30), 1);
+        for n in 1..=30 {
+            says(&mut all, n, if n == 5 || n > 7 { 10 } else { 9 });
+        }
+        // Whatever became of its file since.
+        assert_eq!(moved_on(&all, &[hot(5, 5), hot(8, 8)]), 5);
+        assert_eq!(moved_on(&all, &[file(), hot(30, 31)]), 5);
+        // Of those that the table lists. Whether that tells anything is up to who asks.
+        assert_eq!(moved_on(&all[4..], &[hot(30, 31)]), 5);
+        assert_eq!(moved_on(&all[5..], &[hot(30, 31)]), 8);
+        // A row from far in the future, also if it was removed since.
+        let mut ahead = all.clone();
+        says(&mut ahead, 2, i64::MAX);
+        assert_eq!(moved_on(&ahead, &[hot(5, 5), hot(8, 8)]), 2);
+        // Appends that don't say it: of 0.7.0, for example. A merge hides them.
+        all[4].newest_time = None;
+        assert_eq!(moved_on(&all, &[hot(5, 5), hot(8, 8)]), 5);
+        assert_eq!(moved_on(&all, &[hot(7, 9), hot(12, 12)]), 7);
+        assert_eq!(moved_on(&all, &[hot(12, 14)]), 8);
+        let none = commits(&"a".repeat(30), 1);
+        assert_eq!(moved_on(&none, &[hot(5, 5), hot(8, 8)]), 5);
+        assert_eq!(moved_on(&none, &[hot(5, 5), hot(8, 9)]), i64::MIN);
+    }
+
+    /// Whatever the list begins with: a merge, an append with later rows, or one with older rows, by a process that is
+    /// behind. The first listed commit with later rows is another one each time, and says nothing.
+    #[test]
+    fn everyone_merges_a_cold_partition_once_its_last_file_is_older_than_the_list() {
+        for between in ["-", "a"] {
+            // The second commit adds the last file. Data moves on with the third.
+            let mut all = commits(&format!("aaa{}", format!("{between}a").repeat(20)), 1);
+            for commit in all.iter_mut().filter(|c| c.maintains.is_some()) {
+                let late = commit.sequence_number % 2 == 1 && commit.sequence_number > 1;
+                commit.newest_time = Some(if late { 10 } else { 9 });
+            }
+            let hot = PlanFile { sequence_number: 43, added_by: 44, newest_time: Some(10), ..file() };
+            let merges = |t: &Turns| t.merge(2, Some(t.moved_on(std::slice::from_ref(&hot), 10)), false);
+            let expected = if between == "-" { [3, 35] } else { [3, 19] };
+            for listed in 1..=30 {
+                let all = &all[listed - 1..];
+                let who = who(all, merges);
+                if listed <= 2 {
+                    assert_eq!(who[..2], expected, "{between}, from {listed}");
+                } else {
+                    let appends = all.iter().filter(|c| c.maintains.is_some()).count();
+                    assert_eq!(who.len(), appends, "{between}, from {listed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_summary_says_what_the_append_does() {
+        let commit =
+            |maintains: Maintains, time| PastCommit::new(1, 2, &maintains.summary(time).collect::<HashMap<_, _>>());
+        let of = |maintains, newest_time| PastCommit {
+            sequence_number: 1,
+            timestamp_ms: 2,
+            maintains: Some(maintains),
+            newest_time,
+            left_more: false,
+        };
+        assert_eq!(commit(Maintains::All, Some(-5)), of(Maintains::All, Some(-5)));
+        assert_eq!(commit(Maintains::Files, None), of(Maintains::Files, None));
+    }
+
+    fn file() -> PlanFile<'static> {
+        PlanFile {
+            path: "f",
+            partition: Some(1),
+            size: 1,
+            sequence_number: 1,
+            added_by: 1,
+            sorted: true,
+            oldest_time: None,
+            newest_time: None,
+            matches: true,
+        }
+    }
+
+    #[test]
+    fn one_append_drops_what_passed_the_retention() {
+        // The end of day 1 is 1 hour old with the third commit.
+        let c = contract(&[(property::RETENTION, "1h")]);
+        let day = 24 * 60 * MINUTE;
+        let from = 2 * day + 60 * MINUTE;
+        let times = |n: i64, every_ms: i64| {
+            let mut all = commits(&"a".repeat(usize::try_from(n).unwrap()), every_ms);
+            for commit in &mut all {
+                commit.timestamp_ms += from - 3 * every_ms;
+            }
+            all
+        };
+        let drops = |t: &Turns| t.retention(&c, &[file()]);
+        assert_eq!(who(&times(20, 1), drops), [3, 19]);
+        assert_eq!(who(&times(6, 60 * MINUTE), drops), [3, 4, 5, 6]);
+        assert_eq!(who(&times(2, 1), drops), [0; 0]);
+    }
+
+    #[test]
+    fn one_append_drops_a_backfill_that_was_past_the_retention_when_it_was_written() {
+        let c = contract(&[(property::RETENTION, "1h")]);
+        let mut all = commits(&"a".repeat(20), 1);
+        for commit in &mut all {
+            commit.timestamp_ms += 30 * 24 * 60 * MINUTE;
+        }
+        let added_by = |n: i64| {
+            let files = [PlanFile { added_by: n, ..file() }];
+            let c = &c;
+            move |t: &Turns| t.retention(c, &files)
+        };
+        assert_eq!(who(&all, added_by(5)), [5]);
+        assert_eq!(who(&all, added_by(3)), [3, 19]);
+        assert_eq!(who(&all[2..], added_by(3)), [3, 19]);
+        // The commit that added the file isn't listed anymore.
+        assert_eq!(who(&all[3..], added_by(3)), (4..=20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn one_append_expires_snapshots() {
+        // 2 snapshots stay, and an expiry takes at least 20.
+        let c = contract(&[(property::MIN_SNAPSHOTS, "1"), (property::MAX_SNAPSHOTS, "2")]);
+        assert_eq!(who(&commits(&"a".repeat(40), 1), |t| t.expiry(&c)), [22, 38]);
+        // By age, which is an hour by default: at least 5 stay. With an append an hour, the next one takes over.
+        let c = contract(&[]);
+        assert_eq!(who(&commits(&"a".repeat(28), 60 * MINUTE), |t| t.expiry(&c)), [25, 26, 27, 28]);
+        assert_eq!(who(&commits(&"a".repeat(24), 60 * MINUTE), |t| t.expiry(&c)), [0; 0]);
+    }
+
+    #[test]
+    fn one_append_of_the_engine_refreshes_a_rollup() {
+        let all = commits("fafaafaaaa", 1);
+        // Only the engine asks.
+        let who = |commits: &[PastCommit], does: &dyn Fn(&Turns) -> bool| {
+            let engine =
+                |n: &i64| commits.iter().any(|c| c.sequence_number == *n && c.maintains == Some(Maintains::All));
+            who(commits, does).into_iter().filter(engine).collect::<Vec<_>>()
+        };
+        assert_eq!(who(&all, &|t| t.refresh(3, Some(1))), [4]);
+        // No rows are new.
+        assert_eq!(who(&all, &|t| t.refresh(3, Some(10))), [0; 0]);
+        // It was due before, and the first new rows are of the fifth commit.
+        assert_eq!(who(&all, &|t| t.refresh(0, Some(4))), [5]);
+        assert_eq!(who(&all[4..], &|t| t.refresh(0, Some(4))), [5]);
+        assert_eq!(who(&all[5..], &|t| t.refresh(0, Some(4))), [7, 8, 9, 10]);
+        // Not due yet.
+        assert_eq!(who(&all, &|t| t.refresh(11, None)), [0; 0]);
+        // It was never refreshed: since the first commit, or, if that isn't listed anymore, since an unknown one.
+        assert_eq!(who(&all, &|t| t.refresh(0, None)), [2]);
+        assert_eq!(who(&all[1..], &|t| t.refresh(0, None)), [2, 4, 5, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn joined_appends_do_what_each_would() {
+        let all = commits(&"a".repeat(10), 1);
+        let of = |own| Appended::new(own, [Some(1)].into());
+        let mut appended = Appended::default();
+        assert!(appended.is_empty() && !Turns::new(all.clone(), appended.clone()).merge(4, None, true));
+        for own in [3, 4] {
+            appended.join(of(own));
+        }
+        assert!(Turns::new(all.clone(), appended.clone()).merge(4, None, true));
+        assert!(!Turns::new(all, appended.clone()).merge(5, None, true));
+        assert_eq!(appended.partitions(), [Some(1)].into());
+    }
+}

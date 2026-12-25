@@ -87,7 +87,11 @@ pub(super) async fn confirm(
     let PutResult { put, failure, .. } = put;
     let landed = put == Put::Landed;
     let snapshot = next.current_snapshot().filter(|s| base.metadata().snapshot_by_id(s.snapshot_id()).is_none());
-    let new = NewVersion { id: next.id(), snapshot: snapshot.map(|s| (s.snapshot_id(), s.sequence_number())) };
+    let new = NewVersion {
+        id: next.id(),
+        snapshot: snapshot.map(|s| (s.snapshot_id(), s.sequence_number())),
+        manifest_list: snapshot.map(|s| s.manifest_list().to_string()),
+    };
     let mut check = Check::new(base.id(), new, put);
     let Outcome { verdict, newest } = settle(base, base_tag, &mut check).await.map_err(|e| unknown(e.to_string()))?;
     if landed && matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
@@ -135,7 +139,7 @@ pub(crate) async fn find(base: &Table) -> Result<(VersionId, BTreeSet<u64>)> {
 /// hasn't arrived yet, or failed, or with settings that keep metadata files longer than snapshots. A load
 /// can then take `base` for the newest version, as the next one is gone. Any other `e` is returned.
 pub(super) async fn has_expired(base: &Table, e: Error) -> Result<Option<VersionId>> {
-    if !matches!(e, Error::ObjectStore(object_store::Error::NotFound { .. })) {
+    if !is_not_found(&e) && !matches!(e, Error::BatchIdsLost(_)) {
         return Err(e);
     }
     let (newest, _) = find(base).await?;

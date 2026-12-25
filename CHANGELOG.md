@@ -10,6 +10,22 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- An append can carry the ids of several batches: `append(…, batch_ids=[…])` in Python, `batchIds` in JavaScript,
+  `AppendOptions::batch_ids` in Rust. They are committed with the rows, all or none, in one commit. If the table has them
+  all, the append is a duplicate. If it has some, nothing is written, and the error names those (`BatchesKnownError`,
+  `known`). 0.7.0 doesn't find these ids: update every writer.
+- A table knows a batch id for 7 days after its commit, no longer only while the snapshot is kept, which was an hour, or
+  100 commits by any writer. The settings `batch-id-retention` and `max-batch-ids` change that. The ids of expired
+  snapshots are in one file that writers read and queries don't. If another program deletes such a file, appends with an
+  id fail and name it, until `timelake maintain` has put an empty one in its place (`batch_id_files_lost`). Exclude
+  `metadata/batch-ids-*` when another engine removes orphan files, and `metadata/lvi-*` too: without the last-value index
+  and the head, every append fails ([#555](https://github.com/polythings/timelake/issues/555)).
+- A batch can have a number beside its id, for senders that number their batches and append them in that order:
+  `append(…, batch_number=("line 1", 42))` in Python, `BatchId::number` in Rust. The table keeps the last number of each
+  input without a time limit (`Table.batch_number(input)`). A batch with that number or a lower one is a duplicate.
+- Snapshot summary properties that start with `timelake.ingest.` go on to every later snapshot, through compaction,
+  retention, and other writers' appends: for programs that keep their position in a stream in the table. They outlast
+  their snapshot, also after commits of other engines.
 - `timebench compat` lets this version and the last release append to, maintain, and read the same tables in turns: many
   kinds of tables, each form of the head, and several orders of who does what. The Python package and the TypeScript
   client of both versions have to give the answers worked out from the rows. CI runs a part, the release script all.
@@ -54,10 +70,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   and the five slowest commits, with what they did and what the machine waited for meanwhile.
 - `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
   pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
-  and commits them by age, size or row count. Batches sent again to an input with the same id are written once while
-  the table's history has their commit; records that can't be read or don't fit go to a dead-letter table as they were
-  sent, with the reason; a full pipeline refuses new batches at once, and a batch can take only so much memory. Of two
-  values for one reading, the one accepted later counts, also after a join. In the repository, not on crates.io yet.
+  and commits them by age, size or row count. Batches sent again to an input with the same id are written once for as
+  long as the table knows the id, a week by default; records that can't be read or don't fit go to a dead-letter table
+  as they were sent, with the reason; a full pipeline refuses new batches at once, and a batch can take only so much
+  memory. Of two values for one reading, the one accepted later counts, also after a join. In the repository, not on
+  crates.io yet.
 - `timelake-ingest` takes batches by HTTP too: JSON, newline-delimited JSON, Arrow IPC, and InfluxDB line protocol, with
   gzip or zstd. A request is answered once its rows are committed, with 429 when the pipeline is full, and with 503 when
   the commit takes too long. It listens on localhost by default, and other addresses need a bearer token. Lines of one
@@ -71,8 +88,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   hysteresis, one that changes too fast or not at all, a series without new rows, or any condition in SQL on a row. When
   it begins and when it ends, an event goes to the table `<table>_events`, before the batch is acknowledged. Several
   processes can take the rows of one source: each incident is raised once and cleared once, also if one of them ends.
-- `Table::rows_of_batch` in Rust returns the rows that the append with a batch id wrote, while the table's history has it.
-  `Table::has_batch` says whether it does, which is also so when the files are gone by now.
+- `Table::find_batches` in Rust says which of several batch ids a table has, and in which append each came.
+  `Table::rows_of_append` returns the rows that an append wrote, as long as the table has its snapshot, and
+  `Table::rows_of_batch` those of the append with a batch id.
 - `Table::earlier_schemas` in Rust returns the schemas that the table had before the one it has now.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog.
   It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
@@ -165,6 +183,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A batch that is sent again counts as written only if the newest version of the table has it. A process that had the
+  table open answered from its own version: also after another one had dropped the table, or taken the batch out with a
+  rollback.
 - Appends and compaction on a table that another program partitioned, or whose partitioning or `chunk-interval` it
   changed, are an error that says so, in the engine and in the TypeScript client
   ([#318](https://github.com/polythings/timelake/issues/318)). They panicked, or wrote files with a partition value by
@@ -479,8 +500,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   error, which adds up to 1.5 seconds of waiting. A `Store` of your own for the JavaScript writer must not repeat
   `putIfAbsent` itself (the AWS SDK does by default).
 - The error "commit outcome unknown", its documentation, and that of batch ids say what to do: repeat an append with the
-  same batch id. The id is known only as long as the snapshot of the first append is kept, which the documentation left
-  out in places. Before repeating a rollback, look whether the first one went through: a second rollback takes out what
+  same batch id. Before repeating a rollback, look whether the first one went through: a second rollback takes out what
   others appended after the first. After this error, a Python `Table` goes on from the newest version.
 - A process that had a table open and was idle while others committed and expired kept reading its old version. It now
   finds the newest one, as it does a table that was dropped and created again.
@@ -689,8 +709,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   cut short and started again under its `--batch-id` skipped commits that had other rows than its own. Files are now
   read in the order in which they're given, those of a folder or a pattern by name, and each from start to end. Every
   commit with a `--batch-id` says which rows of the load it has, and if they aren't the same, the load stops with an
-  error. That includes a load that an older version began: start it again under a new id. A folder's subfolders aren't
-  loaded, as before, but the command now says so.
+  error. The table knows them for as long as it knows the id. A load that an older version began stops with that error,
+  too: start it again under a new id. A folder's subfolders aren't loaded, as before, but the command now says so.
 - **CSV files: values that `timelake import` and `append` changed without an error**
   ([#454](https://github.com/polythings/timelake/issues/454)). Each column's type was guessed from the first 1,000 rows,
   also if the table or `--schema` had it: `0012` became 12, fractions of a second were cut off if the first rows had
@@ -786,6 +806,19 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- With several writers on a table, one append does the maintenance that is due. Before, each writer merged the same files
+  at the same time, and one of the merges could be committed. If the append whose turn it is fails or its process ends,
+  another one takes over after 16 appends or 10 minutes. Nothing changes with one writer. On S3 with 8 writers that
+  append every few seconds, the median append took 41 to 45% less time, the 99th percentile was 21 to 28% lower, and an
+  append sent less than half as many requests. For writers that never pause, the median is 36 to 54% lower, and the 99th
+  percentile 5 to 26% higher. Writers with 0.7.0 on the same table still do all that they find due. The new table setting
+  `auto-maintain-by` is `one-append`, or `every-append` for the behavior of before
+  ([#443](https://github.com/polythings/timelake/issues/443)).
+- The TypeScript client's writer keeps the manifests it has written when another writer commits first, and uses them in
+  its next attempt. Before, each attempt of a commit that merges manifests read and wrote them all again
+  ([#443](https://github.com/polythings/timelake/issues/443)).
+- Rust: `AppendOptions::maintain_later` leaves an append's maintenance to a later `Table::maintain_after`, which takes the
+  `AppendResult::appended` of one append or of several joined ones.
 - The TypeScript client's writer waits for less after a commit. It writes the version hint and the head at once, and
   encodes a head once instead of three times ([#460](https://github.com/polythings/timelake/issues/460)). The expiry of
   snapshots that runs with an append from time to time reads 8 manifests at a time, not one
