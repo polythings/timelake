@@ -119,6 +119,13 @@ impl LiveEntry {
         self.data_file.nan_value_counts().get(&id) == Some(&0)
     }
 
+    /// How many of the file's rows have a value in the column with field id `column` (all for `None`). `None` if the
+    /// manifest entry doesn't tell.
+    pub(crate) fn values(&self, column: Option<i32>) -> Option<u64> {
+        let rows = self.data_file.record_count();
+        column.map_or(Some(rows), |id| Some(rows.saturating_sub(*self.data_file.null_value_counts().get(&id)?)))
+    }
+
     /// The file's lowest and highest value of the time column, field `time_id`, as its manifest
     /// entry records them; `None` where it doesn't.
     pub(crate) fn time_bounds(&self, time_id: i32) -> (Option<i64>, Option<i64>) {

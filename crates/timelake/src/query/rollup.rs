@@ -249,8 +249,8 @@ pub(crate) async fn has_time_in(table: &Table, ranges: Ranges) -> Result<bool> {
 }
 
 /// How many rows each bucket of `rollup` that begins before `until` was computed from, by its start: what the highest
-/// of its columns `counts` say, and one for a row without any.
-pub(crate) async fn counted(rollup: &Table, counts: &[&str], until: i64) -> Result<BTreeMap<i64, u64>> {
+/// of its columns `counts` say, and one for a row without any. After that, the sum of each of these columns.
+pub(crate) async fn counted(rollup: &Table, counts: &[&str], until: i64) -> Result<BTreeMap<i64, Vec<u64>>> {
     let (bucket, tz) = time_of(rollup)?;
     let columns: Vec<_> = std::iter::once(bucket.as_str()).chain(counts.iter().copied()).collect();
     let rows = data(rollup, true)?.filter(ident(&bucket).lt(time::timestamp_literal(until, tz)))?;
@@ -261,29 +261,39 @@ pub(crate) async fn counted(rollup: &Table, counts: &[&str], until: i64) -> Resu
         let times = batch.column(0).as_primitive::<TimestampMicrosecondType>().values();
         let counts: Vec<_> = batch.columns().iter().skip(1).map(AsArray::as_primitive::<Int64Type>).collect();
         for (row, time) in times.iter().enumerate() {
-            let most = counts.iter().map(|c| u64::try_from(c.value(row)).unwrap_or(0)).max();
-            *counted.entry(*time).or_insert(0) += most.unwrap_or(0).max(1);
+            let counts: Vec<_> = counts.iter().map(|c| u64::try_from(c.value(row)).unwrap_or(0)).collect();
+            let most = counts.iter().copied().max().unwrap_or(0).max(1);
+            let bucket = counted.entry(*time).or_insert_with(|| vec![0; counts.len() + 1]);
+            for (sum, count) in bucket.iter_mut().zip(std::iter::once(most).chain(counts)) {
+                *sum += count;
+            }
         }
     }
     Ok(counted)
 }
 
-/// How many readings `table` has in `range`: rows, but copies of a reading count once.
-pub(crate) async fn readings_in(table: &Table, range: Range<i64>) -> Result<u64> {
+/// How many readings `table` has in `range`: rows, but copies of a reading count once. With a `column` that isn't the
+/// time, those that have a value there.
+pub(crate) async fn readings_in(table: &Table, range: Range<i64>, column: Option<&str>) -> Result<u64> {
     let (time, tz) = time_of(table)?;
     let rows = data(table, true)?.filter(inside(ident(&time), tz, &[range]))?;
-    let (mut rows, mut readings) = (rows.select_columns(&[&time])?.execute_stream().await?, 0);
+    let columns: Vec<_> = std::iter::once(time.as_str()).chain(column).collect();
+    let (mut rows, mut readings) = (rows.select_columns(&columns)?.execute_stream().await?, 0);
     while let Some(batch) = rows.next().await {
-        readings += u64::try_from(batch?.num_rows()).unwrap_or(u64::MAX);
+        let batch = batch?;
+        let nulls = if column.is_some() { batch.column(1).null_count() } else { 0 };
+        readings += u64::try_from(batch.num_rows() - nulls).unwrap_or(u64::MAX);
     }
     Ok(readings)
 }
 
 /// How many readings `files`, data files of `table`, have for sure. Of files that can hold copies of the same readings,
 /// that is as many as the largest has. A file that can hold copies in itself, as its footer shows, has one for sure.
-pub(crate) async fn sure_readings(table: &Table, files: &[LiveEntry]) -> Result<u64> {
+/// With the field id of a `column`, those that have a value there: none for sure of files with copies, since the newest
+/// of them can be without one.
+pub(crate) async fn sure_readings(table: &Table, files: &[LiveEntry], column: Option<i32>) -> Result<u64> {
     let contract = table.contract();
-    let mut rows: Vec<u64> = files.iter().map(|f| f.data_file.record_count()).collect();
+    let mut rows: Vec<u64> = files.iter().map(|f| f.values(column).unwrap_or(0)).collect();
     if !contract.dedup {
         return Ok(rows.iter().sum());
     }
@@ -295,7 +305,7 @@ pub(crate) async fn sure_readings(table: &Table, files: &[LiveEntry]) -> Result<
     for ((rows, f), footer) in rows.iter_mut().zip(files).zip(footers) {
         let order = f.data_file.sort_order_id();
         if !footer.is_some_and(|footer| contract.in_key_order_once(order, footer.metadata())) {
-            *rows = (*rows).min(1);
+            *rows = (*rows).min(u64::from(column.is_none()));
         }
     }
     let schema = table.schema();
@@ -305,7 +315,7 @@ pub(crate) async fn sure_readings(table: &Table, files: &[LiveEntry]) -> Result<
         for &i in &group {
             rows[i] = 0;
         }
-        rows[group[0]] = most;
+        rows[group[0]] = if group.len() > 1 && column.is_some() { 0 } else { most };
     }
     Ok(rows.iter().sum())
 }
