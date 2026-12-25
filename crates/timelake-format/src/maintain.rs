@@ -112,12 +112,14 @@ async fn retention<H: Host>(
         }
         let RetentionPlan { kept_from, dropped_before, partitions, .. } = plan;
         let files_dropped = removed.len();
+        let rows_dropped = removed.iter().map(|e| e.file.record_count).sum::<u64>();
         let change = Change::Delete { removed, lvi_cutoff: Some(kept_from), dropped_before };
         match commit(host, newest.clone(), &change, &HashMap::<String, String>::new()).await {
             Ok((mut table, _)) => {
                 table.write_pointers(host).await;
                 report.partitions_dropped += partitions;
                 report.files_dropped += files_dropped;
+                report.rows_dropped = report.rows_dropped.saturating_add(rows_dropped);
                 report.rollup_rows_skipped += rows_rollups_lack(host, &table, change.removed()).await;
                 return Ok(table);
             }

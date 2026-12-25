@@ -113,7 +113,8 @@ pub async fn append<H: Host>(
     if !maintains {
         return Ok((table, report));
     }
-    // With a commit that landed though its answer was lost, the current snapshot can be another writer's.
+    // With a commit that landed though its answer was lost, the current snapshot can be another writer's. If its own has
+    // expired since, it counts as number 0, before all listed ones: what they made due is another append's turn.
     let snapshots = table.metadata.snapshots();
     let own = snapshots.iter().find(|s| s.snapshot_id == report.commit.snapshot_id).map_or(0, |s| s.sequence_number);
     let commits = snapshots.iter().map(|s| PastCommit::new(s.sequence_number, s.timestamp_ms, &s.summary));

@@ -8,7 +8,7 @@ name: Weekly benchmark
 
 # GitHub starts scheduled workflows late, or skips them, when it is busy, most of all on the full hour. Hence the odd
 # minutes. A start can still be hours late (in December 2026, 6 and 8 hours), and of the hourly collects about 4 a day
-# ran. "missed" fails the day after a start that never came.
+# ran. "missed" fails the day after a start that never came, and once a run has failed or broken off.
 on:
   schedule:
     - cron: "13 6 * * 1" # start weekly: Mondays 06:13 UTC
@@ -114,22 +114,23 @@ jobs:
           fi
 
   missed:
-    name: Look for a start that never came
+    name: Look for a run that never came or broke off
     if: vars.BENCH_ROLE_ARN != '' && github.event.schedule == '43 * * * 1-5'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: read # list this workflow's runs
+      contents: read
+      id-token: write # assume the benchmark role in AWS
     steps:
-      - env:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.BENCH_ROLE_ARN }}
+          aws-region: us-east-2
+      - run: bench/infra/weekly.sh missed
+        env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          case "$(date -u +%u)" in 2 | 5) ;; *) echo "no start was due yesterday"; exit 0 ;; esac
-          since=$(date -u -d yesterday +%F)
-          for run in $(gh run list --workflow bench-weekly.yml --created ">=$since" --limit 100 --json databaseId --jq '.[].databaseId'); do
-            started=$(gh run view "$run" --json jobs --jq '.jobs[] | select(.name == "Start the run" and .conclusion != "skipped") | .name')
-            if [ -n "$started" ]; then echo "started by run $run"; exit 0; fi
-          done
-          echo "::error::GitHub skipped the start that was due on $since. Start it by hand: Actions, Weekly benchmark, Run workflow."
-          exit 1
