@@ -255,7 +255,7 @@ async fn waits(at: Before, store: Arc<FaultyStore>, shared: bool, meanwhile: Mea
     let not_refreshed = store.fork();
     let first = match at {
         Before::Commit(_) => store.hold(Op::Put, ".metadata.json"),
-        Before::Request(n) => store.hold_request(n),
+        Before::Request(n) => store.hold_request_aside(n),
     };
     let running = tokio::spawn(run(Arc::clone(&store), shared)).map(|done| Arc::new(done.unwrap())).shared();
     let Some(held) = at.wait(&store, running.clone(), first).await else { return false };

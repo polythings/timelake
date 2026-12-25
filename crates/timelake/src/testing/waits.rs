@@ -125,6 +125,7 @@ fn too_long(start: Instant, now: Instant) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{Op, faulty_lake};
 
     /// Two tests with several threads each, whose names are the same.
     #[test]
@@ -153,5 +154,17 @@ mod tests {
         assert_eq!(too_long(&own, start, 100 * LIMIT), None, "a flush doesn't wait for a write that began after it");
         assert!(too_long(&own, Instant::now(), LIMIT).is_some());
         drop(write);
+    }
+    /// If another test keeps the flush waiting, a request that this one holds isn't to blame: no flush waits for it.
+    #[tokio::test]
+    async fn a_held_request_in_the_foreground_fails_no_flush() {
+        let (lake, store) = faulty_lake();
+        let mut held = store.hold(Op::Get, "none");
+        let read = tokio::spawn(async move { lake.storage().read("memory://test/wh/none").await });
+        held.arrived().await;
+        let start = Instant::now();
+        assert_eq!(too_long(start, start + 100 * LIMIT), None);
+        held.release();
+        assert!(read.await.unwrap().is_err());
     }
 }

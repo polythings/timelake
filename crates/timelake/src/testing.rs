@@ -122,7 +122,7 @@ impl Requests {
             (fate, requests.gate.take_if(|(n, _)| *n == made))
         };
         if let Some((_, gate)) = gate {
-            crate::background::held(gate.pass(op, path)).await;
+            gate.pass(op, path).await;
         }
         fate
     }
@@ -179,12 +179,17 @@ struct Gate {
     arrived: oneshot::Sender<(Op, String)>,
     release: oneshot::Receiver<()>,
     in_background: Arc<AtomicBool>,
+    /// Whether flushes don't wait for a background write that is held here.
+    aside: bool,
 }
 
 impl Gate {
     async fn pass(self, op: Op, path: &str) {
-        self.in_background.store(crate::background::is_current(), Ordering::SeqCst);
-        let _open = waits::Open::held(op, path);
+        let in_background = crate::background::is_current();
+        self.in_background.store(in_background, Ordering::SeqCst);
+        let _aside = if self.aside { crate::background::Aside::current() } else { None };
+        // A flush waits for no other request.
+        let _open = in_background.then(|| waits::Open::held(op, path));
         let _ = self.arrived.send((op, path.to_string()));
         let _ = self.release.await;
     }
@@ -200,6 +205,7 @@ fn gate(op: Op, pattern: &str) -> (Held, Gate) {
         arrived,
         release: on_release,
         in_background: Arc::clone(&in_background),
+        aside: false,
     };
     (Held { arrived: Some(on_arrival), release, in_background }, gate)
 }
@@ -322,7 +328,18 @@ impl FaultyStore {
 
     /// Holds request `n`, whatever it is, counting from 1 from here.
     pub(crate) fn hold_request(&self, n: usize) -> Held {
+        self.hold_nth(n, false)
+    }
+
+    /// Like [`Self::hold_request`]. If a background write makes that request, flushes don't wait for it: it is another
+    /// process's, as far as the test goes.
+    pub(crate) fn hold_request_aside(&self, n: usize) -> Held {
+        self.hold_nth(n, true)
+    }
+
+    fn hold_nth(&self, n: usize, aside: bool) -> Held {
         let (held, gate) = gate(Op::Get, "");
+        let gate = Gate { aside, ..gate };
         let requests = Requests { gate: Some((n, gate)), ..Requests::default() };
         *self.requests.lock().unwrap_or_else(PoisonError::into_inner) = requests;
         held

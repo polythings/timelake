@@ -58,16 +58,18 @@ tokio::task_local! {
     static CURRENT: u64;
 }
 
-/// A background write that doesn't count as open for a while.
+/// Until it is dropped, [`flush`] doesn't wait for this background write.
 #[cfg(test)]
-struct Aside(u64);
+pub(crate) struct Aside(u64);
 
 #[cfg(test)]
 impl Aside {
-    fn new(number: u64) -> Self {
+    /// The background write that runs this. `None` if it is no background write.
+    pub(crate) fn current() -> Option<Self> {
+        let number = CURRENT.try_with(|number| *number).ok()?;
         writes().open.remove(&number);
         FINISHED.notify_waiters();
-        Self(number)
+        Some(Self(number))
     }
 }
 
@@ -76,14 +78,6 @@ impl Drop for Aside {
     fn drop(&mut self) {
         writes().open.insert(self.0);
     }
-}
-
-/// Waits for `request`, which a test holds at the store. If a background write makes it, [`flush`] doesn't wait for
-/// that one meanwhile: it is another process's, as far as the test goes.
-#[cfg(test)]
-pub(crate) async fn held(request: impl Future<Output = ()>) {
-    let _aside = CURRENT.try_with(|&number| Aside::new(number)).ok();
-    request.await;
 }
 
 /// Whether a background write runs this.
@@ -131,6 +125,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::testing::faulty_lake;
 
     /// A write that goes on until the sender is used or dropped.
     fn held() -> oneshot::Sender<()> {
@@ -151,5 +146,19 @@ mod tests {
         let limit = Duration::from_secs(60);
         tokio::time::timeout(limit, flushed).await.expect("the flush waits for a write that started after it");
         drop(after);
+    }
+    /// A write that a test holds at the store is open, unless it is to be another process's.
+    #[tokio::test]
+    async fn a_flush_waits_for_a_held_write_that_is_not_set_aside() {
+        for aside in [false, true] {
+            let (lake, store) = faulty_lake();
+            let mut held = if aside { store.hold_request_aside(1) } else { store.hold_request(1) };
+            spawn(async move { drop(lake.storage().read("memory://test/wh/none").await) });
+            held.arrived().await;
+            assert!(held.is_in_background());
+            let limit = if aside { Duration::from_secs(60) } else { Duration::from_millis(50) };
+            assert_eq!(tokio::time::timeout(limit, flush()).await.is_ok(), aside);
+            held.release();
+        }
     }
 }
