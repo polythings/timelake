@@ -94,7 +94,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   A commit that a rule fails on is looked at again with the next ones, or with `timelake-ingest rules retry`.
 - `Table::find_batches` in Rust says which of several batch ids a table has, and in which append each came.
   `Table::rows_of_append` returns the rows that an append wrote, as long as the table has its snapshot, and
-  `Table::rows_of_batch` those of the append with a batch id.
+  `Table::rows_of_batch` those of one batch, or nothing if the snapshot is gone or the append has rows of other batches.
 - `Table::earlier_schemas` in Rust returns the schemas that the table had before the one it has now.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog.
   It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.

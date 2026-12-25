@@ -38,9 +38,9 @@ pub struct Stats {
     /// had no time, or had one that is more than an hour ahead of the clock. Also those that a rule failed on and never
     /// looks at again, for each rule.
     pub rule_skips: u64,
-    /// Rows that the rules left out, because nobody can tell any more which time they have in the table: they have
-    /// none of their own, and came again after the table's history had lost the commit of their batch. If the rules
-    /// hadn't seen them the first time, an event is missing.
+    /// Rows that the rules left out, because nobody can tell which time they have in the table: they have none of
+    /// their own, and came again after their batch was committed together with others, or after the table's history had
+    /// lost its commit. If the rules hadn't seen them the first time, an event is missing.
     pub rule_unknown_times: u64,
     /// Rows on which a rule's condition failed, such as a division by zero. They don't count for it.
     pub rule_errors: u64,

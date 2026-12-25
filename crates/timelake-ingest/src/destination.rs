@@ -67,7 +67,7 @@ pub(crate) trait Destination: fmt::Debug + Send + Sync {
     async fn known(&self, ids: &[String]) -> Result<Vec<bool>, AppendError>;
 
     /// The rows of a part that is in the table, with the values they have there. `None` if they can't be told from
-    /// others any more, since the table's history doesn't have that commit.
+    /// others: its append had other parts, too, or the table's history doesn't have that commit any more.
     async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError>;
 
     /// The table as the last append left it, if this is one.

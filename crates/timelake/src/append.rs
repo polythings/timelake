@@ -13,6 +13,7 @@ use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, MaintainReport};
 use crate::query::all_rows;
 use crate::storage::Uploads;
+use crate::summary;
 use crate::table::{LiveEntry, Table};
 use timelake_format::batch_ids::{BatchId, Named, distinct};
 use timelake_format::rows::{PartitionRows, sort_and_split};
@@ -161,17 +162,21 @@ impl Table {
         }
     }
 
-    /// [`Table::rows_of_append`] for the append that had the batch `id`. If it had others too, these are the rows of all
-    /// of them: the table doesn't tell them apart.
+    /// The rows of the batch `id`, as [`Table::rows_of_append`] returns them. `None` if nobody can tell which these are:
+    /// - The table doesn't know the batch, or its snapshot has expired.
+    /// - Its append had other batches, too, and the table doesn't tell their rows apart. The snapshot says so, and no
+    ///   data file is read for that. [`Table::find_batches`] has the snapshot, for the rows of the whole append.
     pub async fn rows_of_batch(&self, id: &str) -> Result<Option<Vec<RecordBatch>>> {
         let found = match self.find_batches(&[id.to_string()]).await {
             Err(Error::BatchIdsLost(_)) => return Ok(None),
             found => found?,
         };
-        match found.get(id) {
-            Some(Some(snapshot)) => self.rows_of_append(*snapshot).await,
-            _ => Ok(None),
+        let Some(Some(snapshot)) = found.get(id) else { return Ok(None) };
+        let summary = self.metadata().snapshot_by_id(*snapshot).map(|snapshot| snapshot.summary());
+        if summary.is_some_and(|summary| summary.additional_properties.contains_key(summary::BATCH_IDS)) {
+            return Ok(None);
         }
+        self.rows_of_append(*snapshot).await
     }
 
     async fn rows_added_by(&self, snapshot: &Snapshot) -> Result<Vec<RecordBatch>> {

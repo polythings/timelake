@@ -188,23 +188,29 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   id (`Table::rows_of_batch`), in the order in which they were sent: files are sorted by time. Rows that aren't among
   those sent this time come before the first later one of their series.
   - They come from the files that the commit wrote, not from the table as it is now. Those are there as long as the
-    commit's snapshot, also after a compaction, and have no rows of other batches: if the rules look at rows, or
-    would if the table had their columns, each batch with an id is an append of its own. Only a batch from before the
-    pipeline had such rules can share its append with others, whose rows the rules then see with it.
+    commit's snapshot, also after a compaction. If the rules look at rows, or would if the table had their columns, each
+    batch with an id is an append of its own, so these files have no rows of other batches.
+  - A process without such rules appends many batches at once: before the pipeline got its first one, or while others
+    run with it already. If one of those batches comes again, its rows aren't read, since the table doesn't tell the
+    rows of one append apart. The rules would see rows of other batches with it, and in the state of its part of the
+    source also those of other parts, whose incidents nothing would end there. And each of up to 1,000 batches would
+    read all rows of the append. So it is looked at like one whose snapshot has expired (below). `rows_of_batch`
+    decides that and not its caller: only the engine knows the snapshot's summary, which says whether the append had
+    several ids, and rows of others would be wrong for every caller. `Table::rows_of_append` returns them all.
   - Only the table can tell whether the rules have seen a batch: neither the rows that are made of it now nor the state
     say what was stored. So a process reads each batch that comes again, but only once: it keeps the ids of the last
     10,000 that it has shown to the rules. A source that sends thousands of batches again after a restart costs a few
     requests for each, eight batches at a time.
   - Of a batch without any rows this time, the table's newest version tells whether it has some of the first time. One
-    look is for all such batches of a flush. If the table has forgotten the batch's id, or
-    its snapshot has expired, it is acknowledged like one that never had rows. The rules may have missed those that the
-    table has then, and no counter says so.
-  - If the snapshot has expired, or its files are gone, nobody can tell the batch's rows from others. The rules then
-    look at the rows that were sent, without those that have the time of their arrival, because nobody can tell any
-    more which time these have in the table. They have a counter of their own, since an event may be missing. Leaving
-    out the whole batch would lose events, if it comes again long after a process ended. The table knows ids for
-    longer than it keeps snapshots ([#48](https://github.com/polythings/timelake/issues/48)), so this can happen to
-    every batch that comes late.
+    look is for all such batches of a flush. If the table has forgotten the batch's id, its snapshot has expired, or
+    its append had other batches, it is acknowledged like one that never had rows. The rules may have missed those that
+    the table has then, and no counter says so.
+  - If the append had other batches, its snapshot has expired, or its files are gone, nobody can tell the batch's rows
+    from others. The rules then look at the rows that were sent, without those that have the time of their arrival,
+    because nobody can tell which time these have in the table. They have a counter of their own, since an event may
+    be missing. Leaving out the whole batch would lose events, if it comes again long after a process ended. The table
+    knows ids for longer than it keeps snapshots ([#48](https://github.com/polythings/timelake/issues/48)), so this can
+    happen to every batch that comes late.
   - A read that fails is repeated until it works, as an append is, and the batch isn't acknowledged before.
 - **Every incident is raised once and cleared once,** also with several processes on one state, of which any can end or be
   held up at any step (`journal.rs`; `rules/tests.rs` tries it out).
