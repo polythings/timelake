@@ -276,10 +276,15 @@ impl Sent {
     /// Whether it says of all it lacks that it can be missing.
     fn accounts_for(&self, other: &Self) -> bool {
         other.records.difference(&self.records).all(|(shard, _, arrived_at, _)| {
-            let mut gaps = self.gaps.iter().filter(|gap| gap.shard == *shard);
-            gaps.any(|gap| (gap.times.0..=gap.times.1).contains(arrived_at))
+            self.gaps.iter().any(|gap| gap.shard == *shard && covers(gap, *arrived_at))
         })
     }
+}
+
+/// Whether what arrived then can be missing because of the gap. The times of a shard's records are a little
+/// apart from their order.
+fn covers(gap: &Gap, arrived_at: i64) -> bool {
+    (gap.times.0 - 50..=gap.times.1 + 50).contains(&arrived_at)
 }
 
 /// A table that remembers ids for some time only.
@@ -498,10 +503,8 @@ impl World {
             return true;
         }
         let gaps = self.table.gaps.lock().unwrap();
-        // The times of records are a little apart from their order. The shard is the one that they were in, or
-        // one before or after it if nobody has seen that one.
-        let is_in = |gap: &&Gap| (gap.times.0 - 50..=gap.times.1 + 50).contains(&arrived_at);
-        gaps.iter().filter(is_in).any(|gap| self.stream.has(&gap.shard, key))
+        // The shard is the one that they were in, or one before or after it if nobody has seen that one.
+        gaps.iter().any(|gap| covers(gap, arrived_at) && self.stream.has(&gap.shard, key))
     }
 
     /// Checks what a table with `dedup` returns, and returns how many rows are there twice. That may only be if
