@@ -68,7 +68,16 @@ If that is over the limit, or fails, the writer deletes a head that it would rep
 Setting `version-check-interval` (table, session; default 1 s, the planning cache's old lifetime): a reader uses a
 version it loaded or checked that long without the per-query check; writers always check, and a process sees its own
 commits at once. `0s` checks on every query (one query's lookups share one check). A check that fails is no check: its
-query has the error, and the next one checks again. Unit test: a warm `latest` takes 1 → 0 round trips. Not measured on
+query has the error, and the next one checks again. If a query can't be planned with the version at hand, for example
+because it names a column that isn't there, the reader checks as well, and plans again if there is a newer version: only
+scans wait for the check otherwise, and such a query has none ([#369](https://github.com/polythings/timelake/issues/369)).
+A load that another query started, and that this one waited for (#56), doesn't count as its check if it began before the
+query. Once the process has seen a version, no query joins a load that began earlier.
+If a scan finds a newer version with another schema, it reads that one, as long as every column of the query is still
+the same one there, by name, field id, and type. If not, it stops (`Error::Outdated`), since the query can mean another
+column. Then the whole query is planned again, once, where the session has its text: Python, the CLI, and Rust's
+`sql_with_stats`. A `DataFrame` is a plan already, so its error reaches the caller.
+Unit test: a warm `latest` takes 1 → 0 round trips. Not measured on
 S3 yet. The TypeScript client follows the table's setting too unless it is given `cacheMs` (2026-10-21; it reused a
 version for 5 s before). Not built: a head pointer on S3 Express One Zone, for single-digit-millisecond checks.
 
@@ -95,6 +104,7 @@ version for 5 s before). Not built: a head pointer on S3 Express One Zone, for s
 - 2026-12-24: it replaces one of a higher version, too, if a dropped table left it. That one stayed until the new table
   had come so far, and readers that go by the head read the dropped table until then
   ([#397](https://github.com/polythings/timelake/issues/397)).
+- 2026-12-24: a running process finds columns that another program renamed or added (#369).
 - 2026-12-24: a shared writer without the table's files deletes an outdated head only if the version after it has expired.
 - 2026-12-24: a shared writer that doesn't know the table's files finds them for the head, from an outdated head and what
   changed since, or from the manifests, up to `timelake.head-read-bytes`. Before, it left or deleted the stored head
