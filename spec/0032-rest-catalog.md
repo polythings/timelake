@@ -147,8 +147,9 @@ as after any other commit.
 - change columns so that rows that are there can't be read, or key columns are gone. Columns can be renamed, added,
   dropped, and widened, which Timelake follows by their field ids. Making one required, dropping a field inside a
   column, and other changes of a type are refused;
-- mark rows as deleted (merge-on-read), or add data files that aren't Parquet, are outside the table's directory, or are
-  in another partitioning;
+- mark rows as deleted (merge-on-read), or add data files that aren't Parquet, are outside the table's directory, are in
+  another partitioning or in the partition of another time, or have rows without a required column, as far as the
+  manifests say;
 - with `dedup`, remove or rewrite a file while other files may have versions of its rows. Rows that stay in a rewritten
   file are committed again and would win over later ones, and without a row's newest version an older one would show.
   After a compaction there is one version of each row, and the change is accepted;
@@ -159,6 +160,10 @@ as after any other commit.
 
 For every table, also one without Timelake settings, the UUID, the location, and the format version stay, and the current
 snapshot can't be removed.
+
+**`_ingest_ts`**, which Timelake's tables have by default ([spec 12](0012-late-data-and-dedup.md)), is for the engine to
+fill: it is a required column, and an engine refuses rows without it. Among the versions of a row the latest insertion
+counts, not the latest commit.
 
 **After an engine's commit** the hint and the head are of its version, and the next refresh of a rollup has its rows. The
 snapshot has no last-value index ([spec 6](0006-last-value-index.md)), and Timelake's appends start none, since it would

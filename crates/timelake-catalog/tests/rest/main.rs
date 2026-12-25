@@ -10,6 +10,7 @@ mod foreign;
 mod races;
 mod read;
 mod service;
+mod spec;
 mod store;
 
 use std::collections::HashMap;
@@ -33,7 +34,7 @@ use self::store::FaultyStore;
 const T0: i64 = 1_767_225_600_000_000;
 const TABLE: &str = "/v1/namespaces/iot/tables/r";
 
-/// A client of a catalog, called in-process.
+/// A client of a catalog, called in-process. It holds every answer to the REST specification.
 #[derive(Clone)]
 struct Client {
     app: Router,
@@ -50,11 +51,13 @@ impl Client {
     }
 
     async fn send(&self, method: Method, path: &str, body: Body) -> (u16, Value) {
-        let request = Request::builder().method(method).uri(path).body(body).unwrap();
+        let request = Request::builder().method(method.clone()).uri(path).body(body).unwrap();
         let response = self.app.clone().oneshot(request).await.unwrap();
         let status = response.status().as_u16();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        (status, if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).unwrap() })
+        let answer = if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).unwrap() };
+        spec::check(&method, path, status, &answer);
+        (status, answer)
     }
 
     async fn get(&self, path: &str) -> (u16, Value) {

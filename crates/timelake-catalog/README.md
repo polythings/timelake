@@ -43,6 +43,9 @@ What Timelake couldn't read or write afterwards is refused with 400 and the reas
 - in a table with `dedup`, rewriting a file while others may have versions of its rows. Run `timelake maintain` first;
 - deleting rows of a table with rollups.
 
+Tables have a column `_ingest_ts` unless they were created with `--no-ingest-time`. Other engines have to write it: the
+time of the insert, by which the latest version of a row is told.
+
 Another engine's commit has no last-value index, so queries for the newest row of each series read the data files after
 it, until `timelake upgrade` builds an index again ([#481](https://github.com/polythings/timelake/issues/481)).
 

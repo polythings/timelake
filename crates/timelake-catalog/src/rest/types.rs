@@ -162,7 +162,7 @@ impl LoadTable {
             keep_referenced(&mut metadata);
         }
         // The oldest first, as they were committed: the library has them in no order.
-        if let Some(snapshots) = metadata["snapshots"].as_array_mut() {
+        if let Some(snapshots) = snapshots_mut(&mut metadata) {
             snapshots.sort_by_key(|s| s["sequence-number"].as_i64());
         }
         let metadata_location = metadata_uri(table.location(), table.version());
@@ -197,11 +197,17 @@ pub(super) struct CommitTransaction {
     pub(super) table_changes: Vec<CommitTable>,
 }
 
+/// The snapshots in a table's metadata. One without any has no such field, and `null`, which `metadata["snapshots"]` would
+/// leave behind, is an error to `PyIceberg`.
+fn snapshots_mut(metadata: &mut Value) -> Option<&mut Vec<Value>> {
+    metadata.get_mut("snapshots")?.as_array_mut()
+}
+
 /// Leaves the snapshots in a table's metadata that its branches and tags refer to.
 fn keep_referenced(metadata: &mut Value) {
     let refs = metadata["refs"].as_object().into_iter().flat_map(|refs| refs.values());
     let referenced: Vec<i64> = refs.filter_map(|r| r["snapshot-id"].as_i64()).collect();
-    if let Some(snapshots) = metadata["snapshots"].as_array_mut() {
+    if let Some(snapshots) = snapshots_mut(metadata) {
         snapshots.retain(|s| s["snapshot-id"].as_i64().is_some_and(|id| referenced.contains(&id)));
     }
 }

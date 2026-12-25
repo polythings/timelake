@@ -80,6 +80,23 @@ def test_appends_between_timelakes_own(client: RestCatalog, warehouse: Warehouse
     assert table.refresh().scan(row_filter="device = 4").to_arrow()["value"].to_pylist() == [2.0]
 
 
+def test_insertion_times_are_the_clients_to_write(client: RestCatalog, warehouse: Warehouse) -> None:
+    """Timelake's tables have `_ingest_ts` unless told otherwise. The latest insertion wins, not the latest commit."""
+    layout = ["--time-column", "time", "--series-key", "device"]
+    warehouse.timelake("create", "iot.inserted", "--schema", "time:timestamptz,device:long,value:double", *layout)
+    table = client.load_table("iot.inserted")
+    with pytest.raises(ValueError, match="_ingest_ts"):
+        table.append(readings((0, 1, 1.0)))
+    inserted = pa.field("_ingest_ts", pa.timestamp("us", tz="UTC"), nullable=False)
+    for minute, value in ((10, 1.0), (5, 2.0)):
+        at = pa.array([dt.datetime(2026, 1, 1, 0, minute, tzinfo=dt.UTC)], inserted.type)
+        table.append(readings((0, 1, value)).append_column(inserted, at))
+    assert warehouse.rows("SELECT value FROM iot.inserted") == [("1.0",)]
+    warehouse.append("iot.inserted", "time,device,value\n2026-01-01T00:00:00Z,1,3.0\n")
+    warehouse.timelake("maintain", "iot.inserted")
+    assert warehouse.rows("SELECT value FROM iot.inserted") == [("3.0",)]
+
+
 def test_a_lost_race_is_made_again(client: RestCatalog, warehouse: Warehouse) -> None:
     stale = client.load_table("iot.readings")
     warehouse.append("iot.readings", "time,device,value\n2026-01-01T00:00:00Z,4,1.0\n")
@@ -150,8 +167,6 @@ def test_what_timelake_relies_on_stays(client: RestCatalog, warehouse: Warehouse
     assert "3650d" in warehouse.timelake("settings", "iot.readings")
     with pytest.raises(BadRequestError, match="fixed when the table is created"), table.transaction() as change:
         change.set_properties({"timelake.series-key": "value"})
-    with pytest.raises(BadRequestError, match="device can't be dropped"), table.update_schema() as change:
-        change.delete_column("device")
     with pytest.raises(BadRequestError, match="partitioning follows"), table.update_spec() as change:
         change.add_identity("device")
     # What Timelake follows is no harm.

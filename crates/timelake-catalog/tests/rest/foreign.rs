@@ -25,8 +25,12 @@ pub(crate) enum Writes {
     Orc,
     /// A data file next to the table's directory.
     Outside,
-    /// A data file without a partition, as the table has.
+    /// A data file without a partition, where the table has one.
     Unpartitioned,
+    /// A data file in the partition of the next day.
+    NextDay,
+    /// A data file with an empty time.
+    NoTime,
 }
 
 /// A commit of rows on top of a table's current snapshot, its files written: the body to post.
@@ -116,7 +120,7 @@ async fn data_file(lake: &Lake, metadata: &TableMetadata, rows: &[(i64, i32, f64
     let spec = spec(metadata, writes);
     let partition = match spec.fields().len() {
         0 => Struct::empty(),
-        _ => Struct::from_iter([Some(Literal::date(day(rows[0].0)))]),
+        _ => Struct::from_iter([Some(Literal::date(day(rows[0].0) + i32::from(writes == Writes::NextDay)))]),
     };
     let time = |f: fn(i64, i64) -> i64| rows.iter().map(|r| T0 + r.0 * 1_000_000).reduce(f).unwrap();
     DataFileBuilder::default()
@@ -126,6 +130,7 @@ async fn data_file(lake: &Lake, metadata: &TableMetadata, rows: &[(i64, i32, f64
         .partition(partition)
         .partition_spec_id(spec.spec_id())
         .record_count(rows.len() as u64)
+        .null_value_counts(HashMap::from([(1, u64::from(writes == Writes::NoTime))]))
         .file_size_in_bytes(size)
         .lower_bounds(HashMap::from([(1, iceberg::spec::Datum::timestamptz_micros(time(i64::min)))]))
         .upper_bounds(HashMap::from([(1, iceberg::spec::Datum::timestamptz_micros(time(i64::max)))]))

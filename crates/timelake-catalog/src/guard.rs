@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 use iceberg::TableUpdate;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, Manifest, ManifestContentType,
-    ManifestEntryRef, ManifestList, ManifestStatus, NestedFieldRef, Operation, PrimitiveType, Snapshot, TableMetadata,
-    Type,
+    ManifestEntryRef, ManifestList, ManifestStatus, NestedFieldRef, Operation, PrimitiveLiteral, PrimitiveType,
+    Snapshot, TableMetadata, Type,
 };
 use timelake::{LiveEntry, Table, file_partition, property, settings};
 
@@ -31,19 +31,24 @@ fn is_timelake(properties: &HashMap<String, String>) -> bool {
 pub(crate) struct NewFiles(Vec<ManifestEntryRef>);
 
 /// Reads the new files of the snapshots that `commit` adds to a Timelake table. Errors if one is a file that Timelake
-/// can't read (row-level deletes, another format than Parquet), or outside the table's directory.
+/// can't read (row-level deletes, another format than Parquet), or wouldn't find: outside the table's directory, or in
+/// the partition of another time.
 pub(crate) async fn new_files(base: &Table, commit: &Commit) -> Result<NewFiles> {
     if !is_timelake(base.metadata().properties()) {
         return Ok(NewFiles::default());
     }
     let read = futures::future::try_join_all(commit.snapshots().map(|snapshot| entries(base, snapshot))).await?;
     let entries: Vec<_> = read.into_iter().flatten().collect();
-    for file in entries.iter().filter(|e| e.is_alive()).map(|e| e.data_file()) {
+    for (entry, file) in entries.iter().filter(|e| e.is_alive()).map(|e| (e, e.data_file())) {
         if file.content_type() != DataContentType::Data || file.file_format() != DataFileFormat::Parquet {
             let why = "isn't a Parquet data file, the only kind that Timelake reads";
             return Err(Error::BadRequest(format!("{}: {} {why}", base.name(), file.file_path())));
         }
         check_place(base, file.file_path())?;
+        if entry.status() == ManifestStatus::Added {
+            let refused = |why| Error::BadRequest(format!("{}: {} {why}", base.name(), file.file_path()));
+            check_rows(base, file).map_err(refused)?;
+        }
     }
     Ok(NewFiles(entries))
 }
@@ -79,6 +84,30 @@ async fn entries(base: &Table, snapshot: &Snapshot) -> Result<Vec<ManifestEntryR
         return Err(Error::BadRequest(format!("{}: the commit {why} {}", base.name(), removed.file_path())));
     }
     Ok(entries)
+}
+
+/// Whether a new file's rows are ones that readers find and can read, as far as its manifest entry says: every required
+/// column has a value, and the times are of the partition that the file is in.
+fn check_rows(base: &Table, file: &DataFile) -> Verdict {
+    let (contract, schema) = (base.contract(), base.metadata().current_schema());
+    let is_empty = |id| file.null_value_counts().get(&id).is_some_and(|rows| *rows > 0);
+    if let Some(field) = schema.as_struct().fields().iter().find(|f| f.required && is_empty(f.id)) {
+        return Err(format!("has rows without {}, which every row must have", field.name));
+    }
+    let Some((chunk, time)) = contract.chunk.zip(contract.time_column.as_deref()) else { return Ok(()) };
+    let Some(partition) = file_partition(file) else { return Err(format!("isn't in a partition by {chunk}")) };
+    let bounds = schema.field_id_by_name(time).into_iter().flat_map(|id| {
+        [file.lower_bounds(), file.upper_bounds()].into_iter().filter_map(move |bounds| bounds.get(&id))
+    });
+    for bound in bounds {
+        if let PrimitiveLiteral::Long(micros) = bound.literal()
+            && chunk.value(*micros).ok() != Some(partition)
+        {
+            // A query for that time looks in another partition.
+            return Err(format!("has rows at {bound}, and is in the partition for {}", chunk.label(partition)));
+        }
+    }
+    Ok(())
 }
 
 /// Reads a file that a client says it wrote for the commit.

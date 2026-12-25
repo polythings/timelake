@@ -5,7 +5,7 @@ use std::fs;
 
 use serde_json::json;
 
-use crate::{TABLE, Warehouse, append, error, message, options, schema};
+use crate::{TABLE, Warehouse, append, error, foreign, message, options, schema, setup};
 
 /// What the configuration lists, a client calls.
 #[tokio::test]
@@ -75,8 +75,12 @@ async fn a_table_loads_as_it_is_in_the_bucket() {
     let client = warehouse.client();
     let tables = json!({"identifiers": [{"namespace": ["iot"], "name": "r"}]});
     assert_eq!(client.get("/v1/namespaces/iot/tables").await, (200, tables));
-    let empty = client.get(TABLE).await.1;
-    assert!(empty["metadata"]["snapshots"].is_null(), "{empty}");
+    let first = fs::read(warehouse.dir.path().join("iot/r/metadata/v1.metadata.json")).unwrap();
+    let first: serde_json::Value = serde_json::from_slice(&first).unwrap();
+    for path in [TABLE.to_string(), format!("{TABLE}?snapshots=refs")] {
+        let empty = client.get(&path).await.1;
+        assert_eq!((&empty["metadata"], empty["metadata"].get("snapshots")), (&first, None), "{path}");
+    }
 
     // Another process appends, and the next load has it.
     let table = append(&append(&table, &[(0, 1, 1.0)]).await.unwrap(), &[(1, 1, 2.0)]).await.unwrap();
@@ -158,4 +162,60 @@ async fn errors_have_the_apis_shape() {
     fs::write(next.strip_prefix("file://").unwrap(), "{\"format-version\": 2}").unwrap();
     let (status, answer) = client.get(TABLE).await;
     assert_eq!((status, error(&answer)), (500, "InternalServerError"), "{answer}");
+}
+
+/// Tables with all that metadata can have, and with as little as it may: the client compares what is served with the
+/// specification.
+#[tokio::test]
+async fn optional_fields_are_served_or_left_out() {
+    let (_, store, client) = setup().await;
+    let commit = foreign::append(&client, &store.lake(), &[(0, 1, 1.0)]).await;
+    let (status, answer) = client.post(TABLE, &commit).await;
+    assert_eq!(status, 200, "{answer}");
+    let snapshot = answer["metadata"]["current-snapshot-id"].clone();
+    let mut fields = answer["metadata"]["schemas"][0]["fields"].clone();
+    let list = json!({"type": "list", "element-id": 6, "element": "long", "element-required": false});
+    let map =
+        json!({"type": "map", "key-id": 8, "key": "string", "value-id": 9, "value": "double", "value-required": false});
+    let inside = json!([{"id": 11, "name": "a", "type": "int", "required": false, "doc": "inside"}]);
+    fields.as_array_mut().unwrap().extend([
+        json!({"id": 4, "name": "note", "type": "string", "required": false, "doc": "what was seen"}),
+        json!({"id": 5, "name": "list", "type": list, "required": false}),
+        json!({"id": 7, "name": "map", "type": map, "required": false}),
+        json!({"id": 10, "name": "struct", "type": {"type": "struct", "fields": inside}, "required": false}),
+    ]);
+    let file = json!({"snapshot-id": snapshot, "statistics-path": "memory://test/wh/iot/r/s", "file-size-in-bytes": 9});
+    let mut statistics = file.clone();
+    statistics["file-footer-size-in-bytes"] = json!(1);
+    statistics["blob-metadata"] = json!([
+        {"type": "ndv", "snapshot-id": snapshot, "sequence-number": 1, "fields": [2], "properties": {"ndv": "1"}},
+        {"type": "other", "snapshot-id": snapshot, "sequence-number": 1, "fields": []},
+    ]);
+    let updates = json!([
+        {"action": "add-schema", "schema": {"type": "struct", "fields": fields}},
+        {"action": "set-current-schema", "schema-id": -1},
+        {"action": "set-snapshot-ref", "ref-name": "kept", "type": "tag", "snapshot-id": snapshot, "max-ref-age-ms": 1},
+        {"action": "set-statistics", "snapshot-id": snapshot, "statistics": statistics},
+        {"action": "set-partition-statistics", "partition-statistics": file},
+    ]);
+    let (status, full) = client.post(TABLE, &json!({"requirements": [], "updates": updates})).await;
+    assert_eq!(status, 200, "{full}");
+    for field in ["refs", "statistics", "partition-statistics", "metadata-log", "snapshot-log", "properties"] {
+        assert!(!full["metadata"][field].is_null(), "{field}: {full}");
+    }
+    assert_eq!(full["metadata"]["schemas"][1]["fields"][3]["doc"], "what was seen");
+
+    // As another program can leave a table of format version 1 that never had rows: with what the version requires.
+    let first = json!({
+        "format-version": 1,
+        "location": "memory://test/wh/iot/old",
+        "last-updated-ms": 1_700_000_000_000_i64,
+        "last-column-id": 1,
+        "schema": {"type": "struct", "fields": [{"id": 1, "name": "a", "type": "int", "required": false}]},
+        "partition-spec": [],
+    });
+    let uri = "memory://test/wh/iot/old/metadata/v1.metadata.json";
+    store.lake().storage().write(uri, first.to_string().into()).await.unwrap();
+    let (status, old) = client.get("/v1/namespaces/iot/tables/old").await;
+    assert_eq!((status, &old["metadata"]["format-version"]), (200, &json!(1)), "{old}");
 }

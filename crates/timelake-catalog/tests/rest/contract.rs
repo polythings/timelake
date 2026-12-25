@@ -148,6 +148,8 @@ async fn files_timelake_cant_read_are_refused() {
         (Writes::Orc, "append", "isn't a Parquet data file"),
         (Writes::Outside, "append", "outside the table's directory"),
         (Writes::Unpartitioned, "append", "another partitioning"),
+        (Writes::NextDay, "append", "in the partition for 2026-01-02"),
+        (Writes::NoTime, "append", "rows without time"),
     ] {
         let commit = foreign::commit(&client, &store.lake(), &[(1, 1, 2.0)], operation, writes).await;
         let (status, answer) = client.post(TABLE, &commit).await;
