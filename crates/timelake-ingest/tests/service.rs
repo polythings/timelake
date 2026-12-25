@@ -1,0 +1,155 @@
+//! A pipeline as a service: what a stop does to the data it holds, and what the status endpoints say.
+#![cfg(feature = "http")]
+#![expect(clippy::unwrap_used, reason = "test code")]
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+use tempfile::TempDir;
+use timelake::arrow::array::AsArray;
+use timelake::arrow::datatypes::Int64Type;
+use timelake::{Lake, Session};
+use timelake_ingest::{Config, Error, Pipeline, Service};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+const RECORD: &str = r#"{"time": "2026-01-01T00:00:00Z", "device": "a", "value": 1.5}"#;
+
+struct Running {
+    dir: TempDir,
+    input: String,
+    status: String,
+    pipeline: Pipeline,
+    stop: oneshot::Sender<()>,
+    done: JoinHandle<timelake_ingest::Result<()>>,
+}
+
+fn config(dir: &TempDir, more: &str) -> Config {
+    let yaml = format!(
+        "name: p\nwarehouse: {}\ninputs: [{{type: http, name: web, listen: '127.0.0.1:0', \
+         read_timeout: 2h, ack_timeout: 2h}}]\noutputs:\n  table:\n    \
+         name: iot.r\n    create:\n      schema: 'time:timestamptz, device:string, value:double'\n      time_column: \
+         time\n      series_key: [device]\nbuffer: {{max_age: 1h}}\nservice: {{listen: '127.0.0.1:0'{more}}}",
+        dir.path().display()
+    );
+    Config::from_yaml(&yaml).unwrap()
+}
+
+async fn start(more: &str) -> Running {
+    let dir = TempDir::new().unwrap();
+    let service = Service::open(config(&dir, more)).await.unwrap();
+    let input = format!("http://{}/ingest", service.input_addr("web").unwrap());
+    let status = format!("http://{}", service.status_addr().unwrap());
+    let pipeline = service.pipeline().clone();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let done = tokio::spawn(service.run(async move { drop(stopped.await) }));
+    Running { dir, input, status, pipeline, stop, done }
+}
+
+/// Far longer than what is waited for takes, and far shorter than the service would wait for a request.
+const SOON: Duration = Duration::from_secs(60);
+
+async fn soon<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(SOON, work).await.expect("it takes too long")
+}
+
+/// Waits until the metrics have the line `text`.
+async fn metric(status: &str, text: &str) {
+    let shown = async {
+        while !get(format!("{status}/metrics")).await.1.lines().any(|line| line == text) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    soon(shown).await;
+}
+
+async fn get(url: String) -> (u16, String) {
+    let response = reqwest::get(url).await.unwrap();
+    (response.status().as_u16(), response.text().await.unwrap())
+}
+
+async fn rows(dir: &TempDir) -> i64 {
+    let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
+    let batches = Session::new(lake).sql("SELECT count(*) FROM iot.r").await.unwrap().collect().await.unwrap();
+    batches[0].column(0).as_primitive::<Int64Type>().value(0)
+}
+
+/// A stop commits what is buffered and answers the request that waits for it. Nothing had committed
+/// before: the buffer's age is an hour.
+#[tokio::test]
+async fn a_stop_commits_and_answers_what_is_buffered() {
+    let s = start("").await;
+    let post = reqwest::Client::new().post(&s.input).header("content-type", "application/json").body(RECORD);
+    let waiting = tokio::spawn(post.send());
+    metric(&s.status, "timelake_ingest_batches_total 1").await;
+    assert_eq!(get(format!("{}/health", s.status)).await.0, 200);
+    assert_eq!(get(format!("{}/ready", s.status)).await.0, 200);
+    s.stop.send(()).unwrap();
+    let answer = soon(waiting).await.unwrap().unwrap();
+    assert_eq!((answer.status().as_u16(), rows(&s.dir).await), (200, 1));
+    soon(s.done).await.unwrap().unwrap();
+}
+
+/// A client that never finishes its request doesn't keep the service from stopping, although it has
+/// hours for that otherwise.
+#[tokio::test]
+async fn an_unfinished_request_does_not_hold_up_a_stop() {
+    let s = start(", shutdown_timeout: 1s").await;
+    let mut client = TcpStream::connect(s.input.trim_start_matches("http://").trim_end_matches("/ingest")).unwrap();
+    let head = "POST /ingest HTTP/1.1\r\nhost: a\r\nexpect: 100-continue\r\ncontent-length: 1000\r\n\r\n";
+    client.write_all(head.as_bytes()).unwrap();
+    // The server asks for the body, so the request has arrived.
+    let mut answer = [0; 12];
+    let answer = tokio::task::spawn_blocking(move || client.read_exact(&mut answer).map(|()| (client, answer)));
+    let (_client, answer) = answer.await.unwrap().unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 100");
+    s.stop.send(()).unwrap();
+    soon(s.done).await.unwrap().unwrap();
+}
+
+/// When the pipeline can't go on, the service ends and says why, and a new one starts over.
+#[tokio::test]
+async fn a_pipeline_that_stops_ends_the_service() {
+    let s = start("").await;
+    let lake = Lake::open(&s.dir.path().display().to_string(), HashMap::new()).unwrap();
+    lake.drop_table("iot.r").await.unwrap();
+    let post = reqwest::Client::new().post(&s.input).header("content-type", "application/json").body(RECORD);
+    let waiting = tokio::spawn(post.send());
+    metric(&s.status, "timelake_ingest_held_batches 1").await;
+    s.pipeline.flush().await.unwrap_err();
+    assert_eq!(soon(waiting).await.unwrap().unwrap().status().as_u16(), 503);
+    let why = soon(s.done).await.unwrap().unwrap_err();
+    assert!(matches!(&why, Error::Stopped(why) if why.contains("iot.r was dropped")), "{why}");
+}
+
+/// Every metric has its help and type, and names nothing of the configuration.
+#[tokio::test]
+async fn metrics_are_in_prometheus_text_format() {
+    let s = start("").await;
+    let (status, text) = get(format!("{}/metrics", s.status)).await;
+    assert_eq!(status, 200);
+    let names = |prefix: &str| -> Vec<String> {
+        let lines = text.lines().filter_map(|l| l.strip_prefix(prefix));
+        lines.map(|l| l.split(' ').next().unwrap().to_string()).collect()
+    };
+    let values: Vec<String> = names("timelake_ingest_").iter().map(|n| format!("timelake_ingest_{n}")).collect();
+    assert_eq!(names("# HELP "), names("# TYPE "));
+    assert_eq!(names("# TYPE "), values);
+    assert!(values.len() >= 10 && !text.contains("iot"));
+    s.stop.send(()).unwrap();
+    soon(s.done).await.unwrap().unwrap();
+}
+
+/// A port that is taken is an error at the start, before anything is written.
+#[tokio::test]
+async fn a_port_in_use_is_an_error() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dir = TempDir::new().unwrap();
+    let mut config = config(&dir, "");
+    config.service.listen = taken.local_addr().unwrap();
+    let error = Service::open(config).await.unwrap_err();
+    assert!(matches!(error, Error::Listen { address, .. } if address == taken.local_addr().unwrap()));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
