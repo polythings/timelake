@@ -86,13 +86,13 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
 | 19 | [Compaction](0019-compaction.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
-| 20 | [Maintenance runs, retention and expiry](0020-maintenance.md) | In progress | 0.1.0, 0.3.0, 0.5.0, unreleased | 2026-12-24 |
+| 20 | [Maintenance runs, retention and expiry](0020-maintenance.md) | In progress | 0.1.0, 0.3.0, 0.5.0, unreleased | 2026-12-25 |
 
 ### Reading
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 21 | [Timelake reader](0021-reader.md) | In progress | 0.1.0, unreleased | 2026-12-24 |
+| 21 | [Timelake reader](0021-reader.md) | In progress | 0.1.0, unreleased | 2026-12-25 |
 | 22 | [Block cache](0022-block-cache.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-23 |
 | 23 | [Filter pushdown](0023-filter-pushdown.md) | Done | 0.7.0, unreleased | 2026-12-24 |
 | 24 | [Pruning with long IN lists](0024-in-list-pruning.md) | Done | 0.7.0 | 2026-10-18 |
