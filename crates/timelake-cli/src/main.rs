@@ -1,5 +1,6 @@
 //! `timelake`: create, load, query, and maintain Timelake tables.
 
+mod ahead;
 mod bench;
 mod files;
 mod info;

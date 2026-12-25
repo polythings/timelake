@@ -148,7 +148,7 @@ fn a_new_table_has_text_for_ids_that_are_no_whole_numbers() {
         ("dates", ["2026-01-05", "2026-01-06", "2026-01-07"]),
         ("booleans", ["true", "TRUE", "false"]),
     ] {
-        let rows: String = ids.iter().map(|id| format!("2026-01-05T00:00:00Z,{id},1e2\n")).collect();
+        let rows = ids.map(|id| format!("2026-01-05T00:00:00Z,{id},1e2\n")).concat();
         let csv = place.file(&format!("{name}.csv"), &format!("time,device,value\n{rows}"));
         let table = format!("a.{name}");
         place.run(&[&["import", &table, &csv, "--series-key", "device"], &TIME]);

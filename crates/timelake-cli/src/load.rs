@@ -5,13 +5,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use timelake::arrow::array::{Array, ArrayRef, RecordBatch, StringArray};
 use timelake::arrow::compute::concat_batches;
 use timelake::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use timelake::datafusion::prelude::SessionContext;
 use timelake::{AppendOptions, AppendResult, Chunk, Contract, Lake, Table, TableOptions};
 
+use crate::ahead::{Ahead, Limits};
 use crate::files::{self, Input};
 use crate::info::megabytes;
 use crate::parse_kv;
@@ -206,12 +207,79 @@ pub(crate) async fn load_files(destination: Destination<'_>, paths: &[String], a
     loader.finish().await
 }
 
+/// Makes the table's types of the text of CSV files.
+struct Converter {
+    schema: SchemaRef,
+    series_key: Vec<String>,
+    /// The types of the columns are only guessed.
+    is_guessed: bool,
+}
+
+/// A batch of a CSV file with the table's types.
+struct Converted {
+    batch: RecordBatch,
+    /// The columns that lose the zeros at the start of a number, each with the message about the first one.
+    without_zeros: Vec<(String, String)>,
+}
+
+impl Converter {
+    /// `rows` of the `file` came before the `batch`.
+    fn convert(&self, file: &str, rows: usize, batch: &RecordBatch) -> Result<Converted> {
+        let mut columns: Vec<(String, ArrayRef, bool)> = vec![];
+        let mut without_zeros = vec![];
+        for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+            let name = field.name();
+            let Some((_, to)) = self.schema.column_with_name(name) else {
+                bail!("{file}: column {name:?} is not in the table schema");
+            };
+            let values = text::strings(column)?;
+            let misfit = |row: usize, why: &str| {
+                format!("{file}, row {}: column {name:?}: {:?} {why}", rows + row + 1, values.value(row))
+            };
+            if self.is_guessed
+                && let Some(row) = first(&values, |value| !text::is_plain(value, to.data_type()))
+            {
+                bail!(misfit(row, &unlike_guess(to.data_type())));
+            }
+            let parsed = text::parse(&values, to.data_type())?.map_err(|Misfit(row)| {
+                let changed =
+                    || format!("can't be stored as {}, the table's type, without changing it", to.data_type());
+                anyhow!(misfit(row, &if self.is_guessed { unlike_guess(to.data_type()) } else { changed() }))
+            })?;
+            if to.data_type().is_numeric()
+                && let Some(row) = first(&values, text::begins_with_zero)
+            {
+                if self.series_key.contains(name) {
+                    bail!(misfit(
+                        row,
+                        "would lose its zeros, since the table has this part of the series key as a number",
+                    ));
+                }
+                let message = misfit(row, "is stored without its zeros, since the table's column is a number");
+                without_zeros.push((name.clone(), message));
+            }
+            columns.push((name.clone(), parsed, true));
+        }
+        Ok(Converted { batch: RecordBatch::try_from_iter_with_nullable(columns)?, without_zeros })
+    }
+}
+
+/// Why a value doesn't fit a column whose type was guessed, and what to do.
+fn unlike_guess(ty: &DataType) -> String {
+    format!(
+        "isn't {ty}, which the first {ROWS_TO_GUESS_FROM} rows look like; load again with the types in --schema, and into \
+         a new table if this one has rows already"
+    )
+}
+
 /// Appends the rows of files to a table, in their order, one commit per `--rows-per-commit` rows (or per path).
 struct Loader<'a> {
     destination: Destination<'a>,
     schema: SchemaRef,
     contract: Contract,
-    is_guessed: bool,
+    converter: Arc<Converter>,
+    /// How far a CSV file is read ahead of its conversion.
+    ahead: Limits,
     args: &'a LoadArgs,
     started: Instant,
     pending: Vec<RecordBatch>,
@@ -232,8 +300,14 @@ struct Loader<'a> {
 impl<'a> Loader<'a> {
     fn new(destination: Destination<'a>, args: &'a LoadArgs) -> Result<Self> {
         let (schema, contract) = destination.shape()?;
-        Ok(Self {
+        let converter = Converter {
+            schema: schema.clone(),
+            series_key: contract.series_key.clone(),
             is_guessed: destination.is_guessed(),
+        };
+        Ok(Self {
+            converter: Arc::new(converter),
+            ahead: Limits::default(),
             destination,
             schema,
             contract,
@@ -254,63 +328,31 @@ impl<'a> Loader<'a> {
     async fn load(&mut self, ctx: &SessionContext, file: &Input) -> Result<()> {
         let (files, bytes, _) = self.read;
         self.read = (files + 1, bytes + file.bytes, file.file_name().to_owned());
+        if file.is_csv() {
+            return self.load_text(ctx, file).await;
+        }
         let mut stream = file.read(ctx).await?;
-        let mut rows = 0;
         while let Some(batch) = stream.try_next().await.with_context(|| file.name.clone())? {
-            let batch = if file.is_csv() { self.parse(file, rows, &batch)? } else { batch };
-            let batch = self.fit(&batch).with_context(|| file.name.clone())?;
-            rows += batch.num_rows();
-            self.push(batch).await?;
+            self.push(file, &batch).await?;
         }
         Ok(())
     }
 
-    /// The text of a CSV file as the types of the table's columns. `rows` of the file came before.
-    fn parse(&mut self, file: &Input, rows: usize, batch: &RecordBatch) -> Result<RecordBatch> {
-        let mut columns: Vec<(String, ArrayRef, bool)> = vec![];
-        for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
-            let name = field.name();
-            let Some((_, to)) = self.schema.column_with_name(name) else {
-                bail!("{}: column {name:?} is not in the table schema", file.name);
-            };
-            let values = text::strings(column)?;
-            let misfit = |row: usize, why: &str| {
-                anyhow!("{}, row {}: column {name:?}: {:?} {why}", file.name, rows + row + 1, values.value(row))
-            };
-            if self.is_guessed
-                && let Some(row) = first(&values, |value| !text::is_plain(value, to.data_type()))
-            {
-                return Err(misfit(row, &self.unlike_guess(to.data_type())));
-            }
-            let parsed = text::parse(&values, to.data_type())?.map_err(|Misfit(row)| {
-                let changed =
-                    || format!("can't be stored as {}, the table's type, without changing it", to.data_type());
-                misfit(row, &if self.is_guessed { self.unlike_guess(to.data_type()) } else { changed() })
-            })?;
-            if to.data_type().is_numeric()
-                && let Some(row) = first(&values, text::begins_with_zero)
-            {
-                if self.contract.series_key.contains(name) {
-                    return Err(misfit(
-                        row,
-                        "would lose its zeros, since the table has this part of the series key as a number",
-                    ));
-                }
-                if self.without_zeros.insert(name.clone()) {
-                    eprintln!("  {}", misfit(row, "is stored without its zeros, since the table's column is a number"));
+    /// Loads a CSV file.
+    async fn load_text(&mut self, ctx: &SessionContext, file: &Input) -> Result<()> {
+        let (converter, name, of) = (Arc::clone(&self.converter), file.name.clone(), file.name.clone());
+        let batches = file.read(ctx).await?.map(move |batch| batch.with_context(|| of.clone())).boxed();
+        let convert = move |rows, batch: RecordBatch| converter.convert(&name, rows, &batch);
+        let mut batches = Ahead::new(batches, self.ahead, convert);
+        while let Some(Converted { batch, without_zeros }) = batches.next().await? {
+            for (column, message) in without_zeros {
+                if self.without_zeros.insert(column) {
+                    eprintln!("  {message}");
                 }
             }
-            columns.push((name.clone(), parsed, true));
+            self.push(file, &batch).await?;
         }
-        Ok(RecordBatch::try_from_iter_with_nullable(columns)?)
-    }
-
-    /// Why a value doesn't fit a column whose type was guessed, and what to do.
-    fn unlike_guess(&self, ty: &DataType) -> String {
-        let table = if self.commits > 0 { " and into a new table, since this one has the rows before it" } else { "" };
-        format!(
-            "isn't {ty}, which the first {ROWS_TO_GUESS_FROM} rows look like; load again with the types in --schema{table}"
-        )
+        Ok(())
     }
 
     /// `batch` with the table's columns. The append adds the insertion time where it is missing.
@@ -324,9 +366,10 @@ impl<'a> Loader<'a> {
         Ok(timelake::align_batch(batch, &Arc::new(Schema::new(fields.collect::<Vec<_>>())))?)
     }
 
-    /// Adds rows, and appends them whenever they are enough for a commit. Each one ends at a multiple of
+    /// Adds rows of `file`, and appends them whenever they are enough for a commit. Each one ends at a multiple of
     /// `--rows-per-commit`, however the rows come, so that a load that is started again makes the same commits.
-    async fn push(&mut self, mut batch: RecordBatch) -> Result<()> {
+    async fn push(&mut self, file: &Input, batch: &RecordBatch) -> Result<()> {
+        let mut batch = self.fit(batch).with_context(|| file.name.clone())?;
         let limit = self.args.rows_per_commit;
         while limit > 0 && self.pending_rows + batch.num_rows() >= limit {
             let n = limit - self.pending_rows;
@@ -462,4 +505,63 @@ fn check_part(table: &Table, id: &str, part: &str) -> Result<()> {
     bail!(
         "batch {id:?} is in the table with other rows, so skipping it would lose some ({there}; now {part}): {way_out}"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::fmt::Write;
+
+    use super::*;
+
+    /// Loads a CSV file of 60,000 rows in commits of 10,000, reading ahead by `ahead`, and returns the error and what the
+    /// table has afterwards. Rows 35,000 and 50,000 have a value that isn't a number.
+    async fn load_until_error(ahead: Limits) -> (String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut csv = "time,device,value\n".to_owned();
+        for row in 1..=60_000_i64 {
+            let time = time_of(row);
+            let value = if [35_000, 50_000].contains(&row) { "broken".to_owned() } else { row.to_string() };
+            writeln!(csv, "{time},pump-{},{value}", row % 7).unwrap();
+        }
+        let path = dir.path().join("readings.csv");
+        std::fs::write(&path, csv).unwrap();
+        let lake = Lake::open(dir.path().join("lake").to_str().unwrap(), HashMap::new()).unwrap();
+        let schema = timelake::parse_schema("time:timestamptz,device:string,value:long").unwrap();
+        let options = TableOptions { time_column: Some("time".into()), ..TableOptions::default() };
+        let table = lake.create_table("a.b", &schema, options).await.unwrap();
+        let args = LoadArgs { rows_per_commit: 10_000, no_maintain: true, batch_id: Some("load".into()) };
+        let mut loader = Loader::new(Destination::Table(Box::new(table)), &args).unwrap();
+        loader.ahead = ahead;
+        let ctx = files::session();
+        let file = files::find(&ctx, path.to_str().unwrap()).await.unwrap().remove(0);
+        let error = loader.load(&ctx, &file).await.unwrap_err();
+        let table = lake.table("a.b").await.unwrap();
+        let mut commits: Vec<_> = table.metadata().snapshots().collect();
+        commits.sort_by_key(|snapshot| snapshot.sequence_number());
+        let mut state = String::new();
+        for commit in commits {
+            let summary = &commit.summary().additional_properties;
+            writeln!(state, "{} {}", summary[timelake::summary::BATCH_ID], summary[LOAD_PART]).unwrap();
+        }
+        let sql = "SELECT count(*), min(value), max(value), sum(value) FROM a.b";
+        let rows = timelake::Session::new(lake).sql(sql).await.unwrap().collect().await.unwrap();
+        writeln!(state, "{}", timelake::arrow::util::pretty::pretty_format_batches(&rows).unwrap()).unwrap();
+        (format!("{error:#}").replace(dir.path().to_str().unwrap(), ""), state)
+    }
+
+    /// The time of a row, a second after the one before.
+    fn time_of(row: i64) -> String {
+        format!("2026-01-05T{:02}:{:02}:{:02}Z", row / 3_600, row / 60 % 60, row % 60)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_load_that_fails_leaves_the_same_as_with_one_batch_at_a_time() {
+        let one_by_one = load_until_error(Limits { batches: 1, ..Limits::default() }).await;
+        assert!(one_by_one.0.contains("readings.csv, row 35000: column \"value\": \"broken\""), "{}", one_by_one.0);
+        assert_eq!(one_by_one.1.matches("load-").count(), 3, "{}", one_by_one.1);
+        for _ in 0..5 {
+            assert_eq!(load_until_error(Limits::default()).await, one_by_one);
+        }
+    }
 }
