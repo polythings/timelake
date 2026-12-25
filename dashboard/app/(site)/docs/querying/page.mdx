@@ -296,7 +296,7 @@ SELECT * FROM iot.readings WHERE device_id = 'pump-7' ORDER BY time DESC LIMIT 1
 
 Rewritten to the index when the table has a series key, the filters (if any) reference only series key columns, and the limit is 1. Without a filter it returns the newest row of the whole table. A filter on any other column (for example `temp > 80`) keeps the normal scan, because the latest matching row may not be the latest row.
 
-Both rewrites need a last-value index, which every append maintains (a table whose first rows were written by another tool has none, and these queries scan). Check with `EXPLAIN`: a rewritten query reads an in-memory source instead of Parquet files:
+Both rewrites need a last-value index, which every append maintains. After another engine commits to a table, it has none, and Timelake’s own appends don’t start one. These queries, and `latest`, stay right then, but read the data files, which takes longer, until `timelake upgrade` builds an index again ([#481](https://github.com/polythings/timelake/issues/481)). Check with `EXPLAIN`: a rewritten query reads an in-memory source instead of Parquet files:
 
 ```console
 $ timelake sql "EXPLAIN SELECT * FROM iot.readings WHERE device_id = 'pump-1' ORDER BY time DESC LIMIT 1"
