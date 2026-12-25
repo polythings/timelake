@@ -2,17 +2,19 @@
 //! (spec 20), so no separate compaction job is needed.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use futures::StreamExt;
-use iceberg::spec::DataFile;
+use iceberg::spec::{DataFile, ManifestStatus, Snapshot};
 
-use crate::commit::{Change, CommitInfo, commit, rebase, rows_writable};
+use crate::commit::{Change, CommitInfo, commit, rebase, rows_writable, snapshot_of_batch};
 use crate::error::{Error, Result};
 use crate::maintain::{Appended, MaintainOptions, MaintainReport};
+use crate::query::all_rows;
 use crate::storage::Uploads;
 use crate::summary;
-use crate::table::Table;
+use crate::table::{LiveEntry, Table};
 use timelake_format::AutoMaintainBy;
 use timelake_format::maintain::{Maintains, PastCommit};
 use timelake_format::rows::{PartitionRows, sort_and_split};
@@ -151,6 +153,30 @@ impl Table {
         self.maintain_this(MaintainOptions::inline(self.contract(), commits, appended, now_ms)).await
     }
 
+    /// The rows that the append with this [`batch_id`](AppendOptions::batch_id) wrote, in the table's present schema and
+    /// in no particular order: also those that were replaced by later ones, or dropped since. They come from the
+    /// files that it wrote, which the table keeps as long as the append's snapshot, also after a compaction. `None`
+    /// if the snapshot isn't in the table's history, or has expired and its files are gone.
+    pub async fn rows_of_batch(&self, batch_id: &str) -> Result<Option<Vec<RecordBatch>>> {
+        let Some(snapshot) = snapshot_of_batch(self, batch_id) else { return Ok(None) };
+        match self.rows_added_by(snapshot).await {
+            // This version of the table can be from before the snapshot expired.
+            Err(e) if is_about_a_missing_file(&e) => Ok(None),
+            rows => rows.map(Some),
+        }
+    }
+
+    async fn rows_added_by(&self, snapshot: &Snapshot) -> Result<Vec<RecordBatch>> {
+        let id = snapshot.snapshot_id();
+        let format = self.metadata().format_version();
+        let manifests = self.lake().manifest_list(snapshot.manifest_list(), format).await?;
+        let own = manifests.iter().filter(|manifest| manifest.added_snapshot_id == id);
+        let entries = futures::future::try_join_all(own.map(|manifest| self.lake().manifest(manifest))).await?;
+        let added = |entry: &&LiveEntry| entry.status == ManifestStatus::Added && entry.snapshot_id == id;
+        let files = entries.iter().flat_map(|entries| entries.iter()).filter(added).cloned().collect();
+        all_rows(&self.clone().without_check().with_files(Arc::new(files))).await
+    }
+
     /// Writes each partition's rows to Parquet, a few partitions at a time. Every partition's write
     /// runs to its end, so one that fails doesn't drop the others halfway with their uploads open.
     async fn write_partitions(&self, partitions: Vec<PartitionRows>, uploads: &Uploads) -> Result<Vec<DataFile>> {
@@ -171,8 +197,17 @@ impl Table {
     }
 }
 
+/// Whether `error` is that a file isn't there, or was caused by that.
+fn is_about_a_missing_file(error: &Error) -> bool {
+    use object_store::Error::NotFound;
+    let caused = || std::iter::successors(std::error::Error::source(error), |e| e.source());
+    matches!(error, Error::ObjectStore(NotFound { .. }))
+        || caused().any(|e| matches!(e.downcast_ref(), Some(NotFound { .. })))
+}
+
 #[cfg(test)]
 mod tests {
+    use object_store::ObjectStoreExt as _;
     use timelake_format::layout::metadata_uri;
 
     use super::*;
@@ -396,6 +431,63 @@ mod tests {
         assert!(t.append(&[two_days()], AppendOptions::default()).await.is_err());
         assert_eq!(store.open_uploads(), 0);
         assert!(store.paths().await.iter().all(|p| !p.contains("/data/")));
+    }
+
+    /// They stay what they were when others replaced one of them and their files were compacted.
+    #[tokio::test]
+    async fn the_rows_of_a_batch_are_those_that_its_append_wrote() {
+        let (lake, store) = faulty_lake();
+        let mut o = opts();
+        o.properties.insert(crate::property::COMPACT_MIN_FILES.into(), "2".into());
+        let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        let named = |id: &str| AppendOptions { batch_id: Some(id.into()), ..no_maintenance() };
+        let next_day = T0 + 86_400_000_000;
+        let (t, _) = t.append(&[batch(&[(next_day, 2, 3.0), (T0, 1, 1.0)])], named("one")).await.unwrap();
+        let (t, _) = t.append(&[batch(&[(T0, 1, 9.0), (T0, 3, 4.0)])], named("two")).await.unwrap();
+        let (t, report) = t.maintain(MaintainOptions { expire: false, ..MaintainOptions::default() }).await.unwrap();
+        assert_eq!(report.files_rewritten, 2);
+
+        let rows = async |t: &Table, id: &str| {
+            let rows = t.rows_of_batch(id).await.unwrap()?;
+            let rows = arrow::compute::concat_batches(&t.schema(), &rows).unwrap();
+            let line = |row| {
+                let column = |i| arrow::util::display::array_value_to_string(rows.column(i), row).unwrap();
+                format!("{} {} {}", column(0), column(1), column(2))
+            };
+            let mut lines: Vec<String> = (0..rows.num_rows()).map(line).collect();
+            lines.sort();
+            Some(lines)
+        };
+        let reopened = crate::testing::reopen(&store).table("iot.r").await.unwrap();
+        for t in [&t, &reopened] {
+            assert_eq!(rows(t, "one").await.unwrap(), ["2026-01-01T00:00:00Z 1 1.0", "2026-01-02T00:00:00Z 2 3.0"]);
+            assert_eq!(rows(t, "two").await.unwrap(), ["2026-01-01T00:00:00Z 1 9.0", "2026-01-01T00:00:00Z 3 4.0"]);
+            assert!(rows(t, "three").await.is_none());
+        }
+
+        // At most the manifest list and the manifest, and of each of its two files the end and the rows.
+        let reopened = crate::testing::reopen(&store).table("iot.r").await.unwrap();
+        let before = store.gets();
+        rows(&reopened, "one").await.unwrap();
+        let gets = store.gets() - before;
+        assert!(gets <= 6, "{gets}");
+
+        // A store that doesn't answer says nothing about the rows.
+        store.fail(Op::Get, "/data/");
+        let reopened = crate::testing::reopen(&store).table("iot.r").await.unwrap();
+        let error = reopened.rows_of_batch("one").await.unwrap_err();
+        assert!(!is_about_a_missing_file(&error), "{error:?}");
+        store.heal();
+        assert!(rows(&reopened, "one").await.is_some());
+        // The files of an expired snapshot are deleted, also if this is a version from before that.
+        let stale = crate::testing::reopen(&store).table("iot.r").await.unwrap();
+        let live: Vec<_> = stale.files().await.unwrap().iter().map(|f| f.data_file.file_path().to_string()).collect();
+        for path in store.paths().await {
+            if path.contains("/data/") && !live.iter().any(|file| file.ends_with(&path)) {
+                store.delete(&path.as_str().into()).await.unwrap();
+            }
+        }
+        assert!(rows(&stale, "one").await.is_none());
     }
 
     #[tokio::test]

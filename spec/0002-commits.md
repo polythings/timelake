@@ -285,7 +285,6 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 
 ## Open questions and issues
 
-- [#26](https://github.com/polythings/timelake/issues/26) Tests: crash at every step of a commit
 - [#39](https://github.com/polythings/timelake/issues/39) Commit: specify how each pair of concurrent operations resolves
 - [#47](https://github.com/polythings/timelake/issues/47) Commit: carry Timelake state forward on every commit, compaction included
 - [#48](https://github.com/polythings/timelake/issues/48) Commit: batch-id idempotency ends when snapshots expire
@@ -319,3 +318,4 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 - 2026-12-25: a write that another writer's file refused is a lost race only if something shows it: the metadata log, the
   sequence numbers, or version N+2. Before, it always was one, also if the write had landed the first time and expired
   since. Its manifests were then deleted while the table used them, and an append wrote its rows twice (#518).
+- 2026-12-25: tests kill a process at every request of an append, a compaction, a retention, and an expiry (#26).
