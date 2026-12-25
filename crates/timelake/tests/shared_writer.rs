@@ -5643,6 +5643,14 @@ async fn both_writers_know_a_batch_by_its_number() {
         }
         assert!(!shared(3).await && engine(3).await && !engine(4).await && shared(4).await);
         assert_eq!(values(dir.path()).await, expected((1..5).chain(10..12)), "engine: {engine_expires}");
+        // A rollback takes the last two out, also for a writer that holds the version that has them.
+        let held = load().await;
+        open(dir.path()).table("iot.r").await.unwrap().rollback(last.snapshot_id()).await.unwrap();
+        timelake::flush().await;
+        let options = SharedAppend { batch_ids: numbered(4), ..shared_no_maintenance() };
+        let sent = append(&&host, held, &[value(4)], &options).await.unwrap().1;
+        assert!(!sent.commit.duplicate);
+        assert_eq!(values(dir.path()).await, expected([1, 2, 4, 10, 11].into_iter()), "engine: {engine_expires}");
     }
 }
 

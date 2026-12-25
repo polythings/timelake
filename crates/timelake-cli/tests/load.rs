@@ -312,6 +312,18 @@ fn a_load_goes_on_where_it_was_cut_short() {
     assert_eq!(loaded(), expected);
     let (out, _) = place.run(&[&import, &TIME, &by_hundred]);
     assert!(out.contains("appended 0 rows in 0 commits, skipped 11 duplicate batches"), "{out}");
+
+    // Also once the snapshots of its commits have expired. The table still knows their rows then, by their ids.
+    place.run(&[&["alter", "a.b", "--set", "snapshot-retention=0s", "--set", "min-snapshots=1"]]);
+    place.run(&[&["maintain", "a.b"]]);
+    let (info, _) = place.run(&[&["info", "a.b", "--json"]]);
+    let info: serde_json::Value = serde_json::from_str(&info).unwrap();
+    assert_eq!(info["snapshots"].as_array().unwrap().len(), 1);
+    let (out, _) = place.run(&[&import, &TIME, &by_hundred]);
+    assert!(out.contains("appended 0 rows in 0 commits, skipped 11 duplicate batches"), "{out}");
+    let error = place.error(&[&import, &TIME, &["--rows-per-commit", "150"]]);
+    assert!(error.contains("nothing says which rows it has; now rows 1-150 of 3 files"), "{error}");
+    assert_eq!(loaded(), expected);
 }
 
 /// A batch id doesn't say which rows a commit has if an older version, or a program, wrote it.
@@ -328,7 +340,7 @@ async fn a_batch_id_of_other_rows_is_an_error() {
     timelake::flush().await;
 
     let error = place.error(&[&["append", "a.b", &csv, "--batch-id", "load"]]);
-    assert!(error.contains("doesn't say which rows it has"), "{error}");
+    assert!(error.contains("nothing says which rows it has"), "{error}");
     assert!(error.contains("load again under a new --batch-id"), "{error}");
     let (out, _) = place.run(&[&["append", "a.b", &csv, "--batch-id", "again"]]);
     assert!(out.contains("appended 50 rows"), "{out}");

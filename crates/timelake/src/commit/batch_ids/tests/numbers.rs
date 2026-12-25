@@ -2,6 +2,8 @@
 
 use serde_json::{Value, json};
 
+use timelake_format::layout::metadata_uri;
+
 use super::*;
 use crate::testing::change_metadata;
 use crate::{BatchId, BatchNumber, TableOptions};
@@ -125,6 +127,21 @@ async fn one_of_two_processes_writes_a_batch() {
     assert_eq!(devices(&store).await, [0, 11, 12, 13, 20]);
 }
 
+/// A process still holds the version before a rollback, which has the number.
+#[tokio::test]
+async fn a_number_counts_only_in_the_newest_version() {
+    let (lake, store) = faulty_lake();
+    let t = table_with(&lake, forgetful(), 0..1).await;
+    let before = t.metadata().current_snapshot_id().unwrap();
+    let (held, _) = send(&t, numbered("a", &[1]), 1).await.unwrap();
+    table(&store).await.rollback(before).await.unwrap();
+    assert_eq!(held.batch_number("a"), Some(1));
+    let (t, duplicate) = send(&held, numbered("a", &[1]), 2).await.unwrap();
+    assert!(!duplicate);
+    assert_eq!(t.batch_number("a"), Some(1));
+    assert_eq!(devices(&store).await, [0, 2]);
+}
+
 /// Other engines commit, and then every snapshot that has the number expires.
 #[tokio::test]
 async fn a_number_outlives_its_snapshots_after_commits_of_another_engine() {
@@ -198,6 +215,28 @@ async fn a_rollback_stores_the_state_that_is_left() {
     assert_eq!((t.metadata().snapshots().count(), t.batch_number("a")), (1, Some(1)));
     assert!(send(&t, numbered("a", &[1]), 3).await.unwrap().1);
     assert!(!send(&t, numbered("a", &[2]), 4).await.unwrap().1);
+}
+
+/// Every reader loads the metadata file, so a number has to be small there. The docs say how large it is.
+#[tokio::test]
+async fn a_number_takes_few_bytes_for_each_input_and_snapshot() {
+    const INPUTS: usize = 100;
+    let size = async |inputs: usize, snapshots: i32| {
+        let (lake, store) = faulty_lake();
+        let t = table_with(&lake, forgetful(), 0..1).await;
+        let batches = (0..inputs).flat_map(|i| numbered(&format!("{i:020}"), &[1_000_000])).collect();
+        let mut t = send(&t, batches, 1).await.unwrap().0;
+        for i in 2..=snapshots {
+            t = append(&t, i).await.unwrap();
+        }
+        reopen(&store).storage().read(&metadata_uri(t.location(), t.version())).await.unwrap().len()
+    };
+    // For each input: the ids of snapshots don't all have the same length.
+    let more = async |snapshots| (size(INPUTS + 2, snapshots).await - size(2, snapshots).await + INPUTS / 2) / INPUTS;
+    let (one, eleven) = (more(1).await, more(11).await);
+    let in_a_snapshot = (eleven - one) / 10;
+    // The name has 20 bytes, and the number 7.
+    assert_eq!((in_a_snapshot, one - in_a_snapshot), (62, 66), "in each snapshot, and in the table's property");
 }
 
 #[tokio::test]

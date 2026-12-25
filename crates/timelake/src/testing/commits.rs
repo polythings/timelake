@@ -37,19 +37,6 @@ pub(crate) async fn table_with(lake: &Lake, o: TableOptions, rows: Range<i32>) -
     t
 }
 
-/// Lets the time of every list of expired files come.
-pub(crate) async fn make_lists_due(lake: &Lake, location: &str) {
-    let storage = lake.storage();
-    for (i, o) in storage.list(location).await.unwrap().iter().enumerate() {
-        if timelake_format::layout::expired_files_due(&o.uri).is_some_and(|due| due > 1000) {
-            let list = storage.read(&o.uri).await.unwrap();
-            let due = timelake_format::layout::expired_files_uri(location, 1, format!("due-{i}"));
-            storage.write(&due, list).await.unwrap();
-            storage.delete(&o.uri).await.unwrap();
-        }
-    }
-}
-
 pub(crate) async fn expire(table: &Table) -> Table {
     let only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
     table.maintain(only).await.unwrap().0

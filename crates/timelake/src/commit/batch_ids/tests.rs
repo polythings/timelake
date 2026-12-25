@@ -204,7 +204,7 @@ async fn the_record_has_limits() {
         t = expire(&t).await;
         assert_eq!(super::record_uri(&t).is_some(), t.contract().batch_id_retention.is_some());
         let all = [1, 2, 3, 4, 5].map(|i| i.to_string());
-        match super::known(&table(&store).await, &all).await.unwrap().is_duplicate() {
+        match super::known_ids(&table(&store).await, &all).await.unwrap().is_duplicate() {
             Ok(has_all) => {
                 if has_all {
                     all.to_vec()

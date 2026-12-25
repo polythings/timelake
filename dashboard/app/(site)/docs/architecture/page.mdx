@@ -105,7 +105,7 @@ A batch can have a number beside its id: the name of its input, and the batch’
 
 - **An input appends its batches in the order of their numbers,** one after the other. A batch that comes after one with a higher number counts as a duplicate, also if the table never had it. Numbers can be left out. After a duplicate, the writer has the newest version of the table, and [`batch_number`](/docs/python) says the last number in it: if that is higher than expected, the input is out of order, or another process has gone on with it.
 - **A rollback lowers the number,** as it takes the rows out, so they can be appended again. A table that is dropped and created again has none.
-- **Size:** about 40 bytes and the name for each input, in every snapshot that the table keeps, and once more in its properties. Every reader loads them, so a number is for each input, not for each device. They stay when an input is no longer used: an append of it can still be on its way.
+- **Size:** about 40 bytes and the name for each input, in every snapshot that the table keeps, and once more in its properties. Every reader loads them, so a number is for each input, not for each device. 100 inputs with names of 20 characters take about 600 KB with the 100 snapshots that a table keeps at most by default. With many inputs, lower [`max-snapshots`](/docs/settings), or give their batches ids alone, which readers don’t load. The number of an input stays when the input is no longer used: an append of it can still be on its way.
 
 #### The state of an ingestion
 
