@@ -271,13 +271,13 @@ mod tests {
             ),
         ] {
             let rows: Vec<_> = rows.into_iter().chain([days(&[0], 0, &[1])]).collect();
-            let store = refreshed_rollups(&[("r", width)], &rows).await;
+            let store = refreshed_rollups(&[("r_wide", width)], &rows).await;
             replace_as(&store, &dropped, ("delete", true), |_| true, &[]).await;
             without_record(&store).await;
             for rows in late {
                 append(&store, rows).await;
             }
-            assert!(is_taken(&store, &["r"]).await, "{case}");
+            assert!(is_taken(&store, &["r_wide"]).await, "{case}");
         }
     }
 
@@ -290,10 +290,10 @@ mod tests {
             for oldest in [first, first + 1] {
                 let ages: Vec<_> = (oldest - 4..=oldest).chain([0]).collect();
                 let rows = [0, 7, 13, 22].map(|hour| days(&ages, hour * 60, &[1, 2]));
-                let store = refreshed_rollups(&[("r", width)], &rows).await;
+                let store = refreshed_rollups(&[("r_wide", width)], &rows).await;
                 without_record(&store).await;
                 append(&store, days(&[oldest], 1, &[3])).await;
-                assert!(!is_taken(&store, &["r"]).await, "{width}, {oldest} days ago");
+                assert!(!is_taken(&store, &["r_wide"]).await, "{width}, {oldest} days ago");
             }
         }
     }
@@ -305,7 +305,7 @@ mod tests {
         let day = begins_a_bucket(36);
         let rows =
             [days(&[day], 0, &[1, 2, 3]), days(&[day - 1], AFTERNOON, &[1, 2, 3, 4, 5, 6, 7, 8]), days(&[0], 0, &[1])];
-        let store = refreshed_rollups(&[("r", "36 hours")], &rows).await;
+        let store = refreshed_rollups(&[("r_wide", "36 hours")], &rows).await;
         replace_as(&store, &[day], ("delete", true), |_| true, &[]).await;
         expire_to(&store, 1).await;
         let rest = days(&[day - 1], AFTERNOON, &[1]);
@@ -313,13 +313,13 @@ mod tests {
         refresh(&store).await;
         without_record(&store).await;
         append(&store, days(&[day], 1, &[1])).await;
-        assert!(is_taken(&store, &["r"]).await);
+        assert!(is_taken(&store, &["r_wide"]).await);
     }
 
     /// Table `iot.r`, whose oldest three days 0.7.0 dropped, and a late reading for the first of them.
     async fn refilled() -> Arc<FaultyStore> {
         let ages = [OLD, OLD - 1, OLD - 2];
-        let store = refreshed_rollups(&[("r", "1 day")], &[days(&ages, 0, &[1, 2, 3]), days(&[0], 0, &[1])]).await;
+        let store = refreshed_rollups(&[("r_wide", "1 day")], &[days(&ages, 0, &[1, 2, 3]), days(&[0], 0, &[1])]).await;
         replace_as(&store, &ages, ("delete", true), |_| true, &[]).await;
         without_record(&store).await;
         append(&store, days(&[OLD], 1, &[1])).await;
