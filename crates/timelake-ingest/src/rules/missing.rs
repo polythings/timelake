@@ -1,23 +1,27 @@
 //! Series without new rows. No row shows that, so the newest one of each series is compared with
 //! the clock from time to time.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use timelake::arrow::array::{Array, BooleanArray, RecordBatch};
+use timelake::arrow::array::{BooleanArray, RecordBatch, TimestampMicrosecondArray};
+use timelake::arrow::compute::{cast, filter_record_batch};
 use timelake::arrow::datatypes::SchemaRef;
 use timelake::arrow::error::ArrowError;
 use timelake::{Session, TableName, align_batch};
+use timelake_format::contract::duration_micros;
 
-use super::check::{Change, Memory, Reason};
+use super::check::{Change, Memory, Reading, Reason};
 use super::condition::Condition;
 use super::events::Event;
 use super::guarded;
 use super::located::{Located, named};
-use super::readings::{AHEAD, joined};
-use super::state::State;
-use super::telling::{Telling, Told};
+use super::readings::{AHEAD, at, joined};
+use super::state::{Series, State};
+use super::telling::Told;
+use super::variant::{Variant, Variants};
+use crate::config::RuleKind;
 
 /// The rules about missing data, and what they need of the table.
 #[derive(Debug)]
@@ -28,6 +32,8 @@ pub(super) struct Missing {
     /// The positions of the series key's columns in `schema`, and of the time.
     pub keys: Vec<usize>,
     pub time: usize,
+    /// The series that are known although they may never have sent a row.
+    pub awaited: Awaited,
     /// `limits.max_rule_series`: so many can have an open incident.
     pub most: usize,
     /// How many series had a row from the future as their newest one when somebody looked last, and how many had no
@@ -36,20 +42,24 @@ pub(super) struct Missing {
     pub unwatched: AtomicUsize,
 }
 
+/// Series that may never have sent a row.
+#[derive(Debug, Default)]
+pub(super) struct Awaited {
+    pub names: Vec<Arc<str>>,
+    /// One for each, in the columns of [`Missing::schema`], with nothing but the values of the series key.
+    pub rows: Option<RecordBatch>,
+}
+
 #[derive(Debug)]
 pub(super) struct MissingData {
-    /// Its position in the configuration.
-    pub index: usize,
     pub name: Arc<str>,
     /// On the columns of [`Missing::schema`].
     pub filter: Option<Condition>,
-    /// How old the newest row may be (µs).
-    pub after: i64,
     /// For a rule about groups: the positions in [`Missing::schema`] of the columns that name one.
     pub per: Option<Vec<usize>>,
-    pub telling: Telling,
-    /// How long what is held back waits for rows that are on their way (µs).
-    pub settle: i64,
+    /// The condition of another series: the positions of the columns that name its group, `where`, and `when`.
+    pub only_while: Option<(Vec<usize>, Condition, Condition)>,
+    pub variants: Variants,
 }
 
 /// What every rule goes by when it looks.
@@ -57,6 +67,8 @@ struct Look<'a> {
     /// The newest rows of all series, and their times, without those from the future.
     rows: &'a [RecordBatch],
     times: Vec<Option<i64>>,
+    /// Whether each of them is one that never came, and has the time at which its series became known.
+    never: Vec<bool>,
     from: i64,
     now: i64,
     most: usize,
@@ -84,6 +96,17 @@ struct Newest {
     counts: bool,
     /// Whether the rule is about one that is from the future, which hides when its series was last heard of.
     is_hidden: bool,
+    /// When a series became known that has never sent a row, if none of the others has.
+    awaited_since: Option<i64>,
+    /// If the condition of another series isn't true: the time of the row that says so.
+    is_off: Option<i64>,
+}
+
+impl Newest {
+    /// When it was last heard of.
+    fn heard(&self) -> Option<i64> {
+        self.counting.or(self.any)
+    }
 }
 
 impl Missing {
@@ -107,19 +130,26 @@ impl Missing {
         from: i64,
         now: i64,
     ) -> Result<Silent, ArrowError> {
-        let located = Located::new(newest, &self.keys, self.time)?;
+        let mut rows = newest.to_vec();
+        let mut located = Located::new(newest, &self.keys, self.time)?;
+        let awaited = self.awaited(&located, state, now, &mut rows)?;
+        if !awaited.is_empty() {
+            located = Located::new(&rows, &self.keys, self.time)?;
+        }
+        let count: usize = newest.iter().map(RecordBatch::num_rows).sum();
+        let never = (0..located.times.len()).map(|row| row >= count).collect();
         let latest = now.saturating_add(AHEAD);
         let times: Vec<_> = located.times.iter().map(|time| time.filter(|time| *time <= latest)).collect();
         let is_unclear = |(all, timely): (&Option<i64>, &Option<i64>)| all.is_some() && timely.is_none();
         let unclear = located.times.iter().zip(&times).filter(|both| is_unclear(*both)).count();
         let mut silent = Silent { unclear, ..Silent::default() };
-        let look = Look { rows: newest, times, from, now, most: self.most };
+        let look = Look { rows: &rows, times, never, from, now, most: self.most };
         for rule in &self.rules {
             let before = (state.clone(), silent.clone());
             let looked = guarded(|| match &rule.per {
                 None => rule.look_at(&look, &located.series, &located.names, state, &mut silent),
                 Some(per) => {
-                    let (of_rows, names) = named(newest, per)?;
+                    let (of_rows, names) = named(&rows, per)?;
                     rule.look_at(&look, &of_rows, &names, state, &mut silent)
                 }
             });
@@ -128,9 +158,46 @@ impl Missing {
                 silent.failed.push(format!("rule {:?}: {why}", rule.name));
             }
         }
-        state.series.retain(|_, series| !series.rules.is_empty());
+        state.series.retain(|name, series| !series.rules.is_empty() || awaited.contains(name));
         state.groups.retain(|_, group| !group.rules.is_empty());
         Ok(silent)
+    }
+
+    /// Adds to `rows` one for each series that is known and isn't in `located`, with the time at which somebody saw
+    /// that first, which `state` remembers. Returns their names.
+    fn awaited(
+        &self,
+        located: &Located,
+        state: &mut State,
+        now: i64,
+        rows: &mut Vec<RecordBatch>,
+    ) -> Result<HashSet<Arc<str>>, ArrowError> {
+        let Some(all) = &self.awaited.rows else { return Ok(HashSet::new()) };
+        let there: HashSet<&Arc<str>> = located.names.iter().collect();
+        let is_awaited: Vec<bool> = self.awaited.names.iter().map(|name| !there.contains(name)).collect();
+        let names: Vec<_> = self.awaited.names.iter().zip(&is_awaited).filter(|(_, is)| **is).map(|(n, _)| n).collect();
+        let mut since = vec![];
+        for name in &names {
+            let full = state.series.len() >= self.most;
+            since.push(match state.series.get(*name) {
+                Some(series) => series.last,
+                None if full => now,
+                None => {
+                    state.series.insert((*name).clone(), Series { last: now, ..Series::default() });
+                    now
+                }
+            });
+        }
+        if names.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut columns = filter_record_batch(all, &BooleanArray::from(is_awaited))?.columns().to_vec();
+        columns[self.time] = cast(
+            &TimestampMicrosecondArray::from(since).with_timezone("UTC"),
+            self.schema.field(self.time).data_type(),
+        )?;
+        rows.push(RecordBatch::try_new(self.schema.clone(), columns)?);
+        Ok(names.into_iter().cloned().collect())
     }
 }
 
@@ -139,104 +206,177 @@ impl MissingData {
     /// row's series or group.
     fn look_at(
         &self,
-        &Look { rows, ref times, from, now, most }: &Look<'_>,
+        look: &Look<'_>,
         of_rows: &[usize],
         names: &[Arc<str>],
         state: &mut State,
         silent: &mut Silent,
     ) -> Result<(), ArrowError> {
-        let counts = self.counts(rows)?;
-        let mut newest = vec![Newest::default(); names.len()];
-        for (row, (of_row, time)) in of_rows.iter().zip(times).enumerate() {
-            let newest = &mut newest[*of_row];
-            let counts = counts.as_ref().is_none_or(|counts| counts.is_valid(row) && counts.value(row));
-            newest.counts |= counts;
-            newest.is_hidden |= counts && time.is_none();
-            newest.any = newest.any.max(*time);
-            if counts {
-                newest.counting = newest.counting.max(*time);
-            }
-        }
+        let newest = self.newest(look, of_rows, names.len())?;
         let border = state.whole.border;
         let is_group = self.per.is_some();
         let State { series, groups, whole } = state;
         let known = if is_group { groups } else { series };
-        let mut told = vec![];
         for (name, newest) in names.iter().zip(newest) {
             let before = known.get(name).map(|series| series.last);
-            let heard = newest.counting.or(newest.any);
-            let Some(last) = heard.or(before) else { continue };
-            let memory = known.get(name).and_then(|series| series.rules.get(&self.name)).cloned();
-            let mut memory = memory.unwrap_or_else(|| Memory {
-                newest_event: whole.told(is_group, &self.name, name),
-                ..Memory::default()
-            });
-            let old = memory.clone();
-            memory.set_right(now);
-            // Only a row says so. What the state knows of a group can be from another rule, which is about other rows.
-            if let Some(since) = memory.since.filter(|since| heard.is_some_and(|heard| heard > *since)) {
-                (memory.raised, memory.since) = (false, None);
-                let until = last.saturating_add(1);
-                let change = Change { raised: false, time: last, since, until, rows: None, reason: Reason::Rows };
-                self.telling.tell(&mut memory, change, None, now, &mut told);
-            }
-            let overdue = now.saturating_sub(last.max(from)) > self.after;
-            if newest.counts && !newest.is_hidden && overdue && !memory.raised {
-                let has_place = before.is_some() || known.len() < most && border.is_none_or(|border| last > border);
-                if has_place {
-                    (memory.raised, memory.since) = (true, Some(last));
-                    // Not the time of looking: the event is the same whenever that was.
-                    let time = last.saturating_add(self.after);
-                    let (until, rows, reason) = (time, None, Reason::Overdue);
-                    let change = Change { raised: true, time, since: last, until, rows, reason };
-                    self.telling.tell(&mut memory, change, None, now, &mut told);
-                } else {
-                    silent.unwatched += 1;
+            let Some(last) = newest.heard().or(newest.awaited_since).or(before) else { continue };
+            let has_place = before.is_some() || known.len() < look.most && border.is_none_or(|border| last > border);
+            for variant in self.variants.of(name) {
+                let stored = known.get(name).and_then(|series| series.rules.get(&variant.which));
+                let is_new = stored.is_none();
+                let nothing = || variant.nothing(whole.told(is_group, &variant.which, name));
+                let old = stored.cloned().unwrap_or_else(nothing);
+                let mut memory = old.clone();
+                let told = compare(variant, newest, last, &mut memory, has_place, look);
+                silent.unwatched += usize::from(told.is_none());
+                if memory.is_empty() {
+                    known.get_mut(name).map(|series| series.rules.remove(&variant.which));
+                } else if !is_new || memory != old {
+                    let series = known.entry(name.clone()).or_default();
+                    series.last = last;
+                    if memory != old {
+                        series.rules.insert(variant.which.clone(), memory);
+                    }
                 }
+                let told = told.into_iter().flatten();
+                silent.events.extend(told.map(|told| Event::of(variant, name, told)));
             }
-            let is_over = |(due, arrived): (i64, i64)| due.max(arrived).saturating_add(self.settle) <= now;
-            if self.telling.due(&memory).is_some_and(is_over) {
-                self.telling.over(&mut memory, &mut told);
-            }
-            self.telling.tidy(&mut memory, last);
-            if !memory.raised && memory.joined.is_none() {
-                memory = Memory::default();
-            }
-            if memory == Memory::default() {
-                known.get_mut(name).map(|series| series.rules.remove(&self.name));
-            } else {
-                let series = known.entry(name.clone()).or_default();
-                series.last = last;
-                if memory != old {
-                    series.rules.insert(self.name.clone(), memory);
-                }
-            }
-            silent.events.extend(told.drain(..).map(|told| self.event(name, told)));
         }
         // Those that aren't in the table any more: no row can end what is open.
         let there: HashSet<&Arc<str>> = names.iter().collect();
         for (name, series) in known.iter_mut().filter(|(name, _)| !there.contains(name)) {
-            if let Some(mut memory) = series.rules.remove(&self.name) {
-                self.telling.forget(&mut memory, series.last, &mut told);
-                whole.remember_told(is_group, &self.name, name, &memory);
-                silent.events.extend(told.drain(..).map(|told| self.event(name, told)));
+            let (of_this, others) =
+                std::mem::take(&mut series.rules).into_iter().partition(|(which, _)| which.rule == self.name);
+            series.rules = others;
+            let of_this: BTreeMap<_, Memory> = of_this;
+            for (which, mut memory) in of_this {
+                if let Some(variant) = self.variants.find(name, which.key.as_deref()) {
+                    let mut told = vec![];
+                    variant.telling.forget(&mut memory, series.last, (series.last, Reason::Forgotten), &mut told);
+                    silent.events.extend(told.into_iter().map(|told| Event::of(variant, name, told)));
+                }
+                whole.remember_told(is_group, &which, name, &memory);
             }
         }
         whole.limit_told();
         Ok(())
     }
 
-    fn event(&self, name: &Arc<str>, told: Told) -> Event {
-        Event { rule: self.index, name: name.clone(), told }
+    /// The newest rows of each of `count` series or groups.
+    fn newest(&self, look: &Look<'_>, of_rows: &[usize], count: usize) -> Result<Vec<Newest>, ArrowError> {
+        let counts = self.filter.as_ref().map(|filter| evaluate(filter, look.rows)).transpose()?;
+        let is_off = self.is_off(look)?;
+        let mut newest = vec![Newest::default(); count];
+        for (row, (of_row, time)) in of_rows.iter().zip(&look.times).enumerate() {
+            let newest = &mut newest[*of_row];
+            let counts = counts.as_ref().is_none_or(|counts| at(counts, row) == Some(true));
+            newest.counts |= counts;
+            newest.is_off = newest.is_off.max(is_off.get(row).copied().flatten());
+            if look.never[row] {
+                newest.awaited_since = newest.awaited_since.max(time.filter(|_| counts));
+                continue;
+            }
+            newest.is_hidden |= counts && time.is_none();
+            newest.any = newest.any.max(*time);
+            if counts {
+                newest.counting = newest.counting.max(*time);
+            }
+        }
+        Ok(newest)
     }
 
-    /// Whether the rule is about each of `rows`.
-    fn counts(&self, rows: &[RecordBatch]) -> Result<Option<BooleanArray>, ArrowError> {
-        let Some(filter) = &self.filter else { return Ok(None) };
-        let parts: Vec<BooleanArray> = rows.iter().map(|rows| filter.evaluate(rows).0).collect();
-        // Without rows there is nothing to join.
-        if parts.is_empty() { Ok(None) } else { joined(&parts).map(Some) }
+    /// For each row, if the condition of another series isn't true: the time of the row that says so.
+    fn is_off(&self, look: &Look<'_>) -> Result<Vec<Option<i64>>, ArrowError> {
+        let Some((per, filter, when)) = &self.only_while else { return Ok(vec![]) };
+        let (counts, when) = (evaluate(filter, look.rows)?, evaluate(when, look.rows)?);
+        let (of_rows, names) = named(look.rows, per)?;
+        let mut newest: Vec<Option<Reading>> = vec![None; names.len()];
+        for (row, of_row) in of_rows.iter().enumerate().filter(|(row, _)| !look.never[*row]) {
+            let newest = &mut newest[*of_row];
+            if let Some(time) = look.times[row].filter(|_| at(&counts, row) == Some(true))
+                && newest.is_none_or(|newest| time > newest.time)
+            {
+                let value = if at(&when, row) == Some(true) { 1.0 } else { 0.0 };
+                *newest = Some(Reading { time, value });
+            }
+        }
+        let is_off = |of_row: &usize| match newest[*of_row] {
+            Some(newest) => (newest.value == 0.0).then_some(newest.time),
+            None => Some(i64::MIN),
+        };
+        Ok(of_rows.iter().map(is_off).collect())
     }
+}
+
+/// What the rule with these limits finds in a series or group that was last heard of at `last`. `None` if it is silent
+/// and has no place in the state.
+fn compare(
+    variant: &Variant,
+    newest: Newest,
+    last: i64,
+    memory: &mut Memory,
+    has_place: bool,
+    &Look { from, now, .. }: &Look<'_>,
+) -> Option<Vec<Told>> {
+    let RuleKind::MissingData(rule) = &variant.kind else { return Some(vec![]) };
+    let after = duration_micros(rule.after);
+    let mut told = vec![];
+    memory.set_right(now);
+    let limits_changed = std::mem::replace(&mut memory.made, variant.made) != variant.made;
+    let has_sent = newest.any.is_some();
+    let is_late = now.saturating_sub(last) > after;
+    let ends = memory.since.and_then(|since| {
+        let until = last.saturating_add(1);
+        let change = |time, reason| Change { raised: false, time, since, until, rows: None, reason };
+        // Only a row says so. What the state knows of a group can be from another rule, which is about other rows.
+        let is_heard = newest.heard().is_some_and(|heard| heard > since);
+        if is_heard || last < since && has_sent && !is_late {
+            // It can be older than the time at which the series became known.
+            return Some(change(last.max(since), Reason::Rows));
+        }
+        if let Some(time) = newest.is_off {
+            return Some(change(time.max(last), Reason::While));
+        }
+        (limits_changed && !is_late).then(|| change(now, Reason::Change))
+    });
+    if let Some(change) = ends {
+        (memory.raised, memory.since) = (false, None);
+        variant.telling.tell(memory, change, None, now, &mut told);
+    }
+    let is_watched = newest.counts && !newest.is_hidden && newest.is_off.is_none() && (has_sent || rule.never_sent);
+    let overdue = now.saturating_sub(last.max(from)) > after;
+    let mut has_room = true;
+    if is_watched && overdue && !memory.raised {
+        has_room = has_place;
+        if has_place {
+            (memory.raised, memory.since) = (true, Some(last));
+            // Not the time of looking: the event is the same whenever that was.
+            let time = last.saturating_add(after);
+            let reason = if has_sent { Reason::Overdue } else { Reason::NeverSent };
+            let change = Change { raised: true, time, since: last, until: time, rows: None, reason };
+            variant.telling.tell(memory, change, None, now, &mut told);
+        }
+    }
+    let is_over = |(due, arrived): (i64, i64)| due.max(arrived).saturating_add(variant.settle) <= now;
+    if variant.telling.due(memory).is_some_and(is_over) {
+        variant.telling.over(memory, &mut told);
+    }
+    variant.telling.tidy(memory, last);
+    if !memory.raised && memory.joined.is_none() {
+        // An event that a change has caused can be later than the next one.
+        let newest_event = memory.newest_event.filter(|time| *time > last);
+        *memory = variant.nothing(newest_event);
+    }
+    has_room.then_some(told)
+}
+
+/// Whether `condition` is true for each of `rows`.
+fn evaluate(condition: &Condition, rows: &[RecordBatch]) -> Result<BooleanArray, ArrowError> {
+    // Without rows there is nothing to join.
+    if rows.is_empty() {
+        return Ok(BooleanArray::from(Vec::<bool>::new()));
+    }
+    joined(&rows.iter().map(|rows| condition.evaluate(rows).0).collect::<Vec<_>>())
 }
 
 #[cfg(test)]
@@ -245,25 +385,28 @@ mod tests {
     use timelake::datafusion::common::DFSchema;
     use timelake::datafusion::prelude::SessionContext;
 
+    use super::super::select::Index;
     use super::*;
 
     const HOUR: i64 = 3_600_000_000;
+    const HOLDS: &str = "{name: silent, min_interval: 10h, missing_data: {after: 2h}}";
+
+    fn variants(place: usize, config: &str) -> Variants {
+        let own = Variant::new(&yaml_serde::from_str(config).unwrap(), None, place, 0).unwrap();
+        Variants::new(Some(Arc::new(own)), vec![], Index::default())
+    }
 
     fn missing() -> Missing {
-        let rule = |index, name: &str, hours| MissingData {
-            index,
-            name: name.into(),
-            filter: None,
-            after: hours * HOUR,
-            per: None,
-            telling: Telling { interval: 0 },
-            settle: 0,
+        let rule = |place, name: &str, hours| {
+            let variants = variants(place, &format!("{{name: {name}, missing_data: {{after: {hours}h}}}}"));
+            MissingData { name: name.into(), filter: None, per: None, only_while: None, variants }
         };
         Missing {
             rules: vec![rule(0, "silent", 2), rule(1, "longer", 24)],
             schema: timelake::parse_schema("time:timestamptz, device:string").unwrap(),
             keys: vec![1],
             time: 0,
+            awaited: Awaited::default(),
             most: 3,
             unclear: AtomicUsize::new(0),
             unwatched: AtomicUsize::new(0),
@@ -274,12 +417,12 @@ mod tests {
     /// hours. And how many series it couldn't say anything new about.
     fn look(missing: &Missing, state: &mut State, now: i64, newest: &[(&str, i64)]) -> (Vec<String>, usize) {
         let silent = look_at(missing, state, now, newest);
-        let line = |Event { rule, name, told }: &Event| {
+        let line = |Event { which, name, told, .. }: &Event| {
             let state = if told.change.raised { "raised" } else { "cleared" };
             let device: serde_json::Value = serde_json::from_str(name).unwrap();
             let device = device["device"].as_str().unwrap_or("all");
             let (time, since) = (told.change.time / HOUR, told.change.since / HOUR);
-            format!("{device} {state} {} {time} {since}", missing.rules[*rule].name)
+            format!("{device} {state} {} {time} {since}", which.rule)
         };
         (silent.events.iter().map(line).collect(), silent.unclear)
     }
@@ -296,7 +439,7 @@ mod tests {
     fn an_event_that_is_held_goes_out_when_its_time_has_come() {
         let (mut missing, mut state) = (missing(), State::default());
         missing.rules.truncate(1);
-        missing.rules[0].telling = Telling { interval: 10 * HOUR };
+        missing.rules[0].variants = variants(0, HOLDS);
         let mut look = |now, newest| look(&missing, &mut state, now, &[("a", newest)]).0;
         assert_eq!(look(100, 95), ["a raised silent 97 95"]);
         assert_eq!(look(102, 101), ["a cleared silent 101 95"]);
@@ -312,7 +455,7 @@ mod tests {
         for per in [None, Some(vec![1])] {
             let (mut missing, mut state) = (missing(), State::default());
             missing.rules.truncate(1);
-            (missing.rules[0].telling, missing.rules[0].per) = (Telling { interval: 10 * HOUR }, per);
+            (missing.rules[0].variants, missing.rules[0].per) = (variants(0, HOLDS), per);
             let mut look = |now, newest: &[(&str, i64)]| {
                 let silent = look_at(&missing, &mut state, now, newest);
                 let events: Vec<_> = silent.events.iter().map(|event| event.told.change).collect();
@@ -334,7 +477,7 @@ mod tests {
     fn an_event_that_is_held_does_not_wait_for_a_clock_that_was_ahead() {
         let (mut missing, mut state) = (missing(), State::default());
         missing.rules.truncate(1);
-        (missing.rules[0].telling, missing.rules[0].settle) = (Telling { interval: 10 * HOUR }, HOUR);
+        missing.rules[0].variants = variants(0, &HOLDS.replace("silent,", "silent, settle: 1h,"));
         let mut look = |now, newest| look(&missing, &mut state, now, &[("a", newest)]).0;
         assert_eq!(look(100, 95), ["a raised silent 97 95"]);
         assert_eq!(look(102, 101), ["a cleared silent 101 95"]);
@@ -350,7 +493,8 @@ mod tests {
         let (mut missing, mut state) = (missing(), State::default());
         let schema = DFSchema::try_from(missing.schema.clone()).unwrap();
         let of_a = Condition::new(&SessionContext::new().state(), &schema, "device = 'a'").unwrap();
-        (missing.rules[0].filter, missing.rules[1].after) = (Some(of_a), 2 * HOUR);
+        missing.rules[0].filter = Some(of_a);
+        missing.rules[1].variants = variants(1, "{name: longer, missing_data: {after: 2h}}");
         missing.rules.iter_mut().for_each(|rule| rule.per = Some(vec![]));
         let mut look = |now, newest: &[(&str, i64)]| look(&missing, &mut state, now, newest).0;
         let both = look(103, &[("a", 50), ("b", 99)]);

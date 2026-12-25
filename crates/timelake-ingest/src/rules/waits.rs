@@ -31,6 +31,11 @@ pub(super) struct Waits {
 }
 
 impl Check {
+    /// Whether every row matters to it, and not only the newest one.
+    pub(super) fn counts_rows(self) -> bool {
+        matches!(self, Self::TooOften { .. } | Self::Expected { .. })
+    }
+
     /// The first time (µs) of which a row can matter to the wait that is over at `due`.
     pub(super) fn began(self, due: i64) -> i64 {
         match self {
@@ -39,15 +44,11 @@ impl Check {
         }
     }
 
-    /// Forgets what the rows before said of an incident that hasn't begun: the rule has missed some of the series or
-    /// group, and they can have said something else. Rows that come too often do so whatever else came.
+    /// Goes on after rows of the series or group that the rule has missed. Rows that come too often do so whatever else
+    /// came.
     pub(super) fn go_on_after_missed_rows(self, memory: &mut Memory) {
-        if memory.raised || matches!(self, Self::TooOften { .. }) {
-            return;
-        }
-        (memory.since, memory.rows, memory.before) = (None, 0, None);
-        if let Some(waits) = &mut memory.waits {
-            (waits.due, waits.start, waits.answered, waits.aborted) = (None, None, None, None);
+        if !matches!(self, Self::TooOften { .. }) {
+            memory.forget_run();
         }
     }
 

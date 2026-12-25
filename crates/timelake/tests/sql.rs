@@ -43,6 +43,25 @@ async fn queries_run_on_current_thread_runtime() {
     assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.readings").await, 30);
 }
 
+/// Timelake keeps there what isn't a table's, such as the rule sets of `timelake-ingest`.
+#[tokio::test]
+async fn namespaces_that_begin_with_an_underscore_have_no_tables() {
+    let (dir, lake) = temp_lake();
+    lake.create_table("iot._r", &schema(), opts()).await.unwrap();
+    let error = lake.create_table("_own.r", &schema(), opts()).await.unwrap_err().to_string();
+    assert!(error.contains("namespaces that begin with `_` are Timelake's own"), "{error}");
+    let s = Session::new(lake.clone());
+    for sql in ["CREATE SCHEMA _own", "SELECT * FROM _own.r"] {
+        let done = async { s.sql(sql).await?.collect().await.map_err(timelake::Error::from) };
+        assert!(done.await.is_err(), "{sql}");
+    }
+    assert!(!dir.path().join("_own").exists());
+    std::fs::create_dir_all(dir.path().join("_timelake/ingest")).unwrap();
+    assert_eq!(lake.namespaces().await.unwrap(), ["iot"]);
+    let schemas = "SELECT DISTINCT table_schema FROM information_schema.tables WHERE table_schema LIKE '\\_%'";
+    assert_eq!(strings(&rows(&s, schemas).await, "table_schema"), [""; 0]);
+}
+
 /// A warehouse can be in any folder, such as iCloud's `com~apple~CloudDocs`, and is in the one that was named.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_warehouse_can_be_in_any_folder() {

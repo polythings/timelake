@@ -26,7 +26,9 @@ pub(super) struct Row {
 const SETTLE: i64 = 20;
 
 pub(super) struct Kind {
-    _dir: TempDir,
+    dir: TempDir,
+    pub lake: Lake,
+    pub config: Config,
     pub table: Table,
     pub rules: Rules,
 }
@@ -51,11 +53,28 @@ impl Kind {
             "name: p\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}\nlimits: {limits}\nrules: [{rule}]"
         );
         let config = Config::from_yaml(&yaml).unwrap();
-        let rules = Rules::new(&lake, &config, &Arc::default(), &table).await.unwrap().unwrap();
-        Self { _dir: dir, table, rules }
+        let rules = Rules::new(&lake, &config, &Arc::default(), &table, Opening::First).await.unwrap().unwrap();
+        Self { dir, lake, config, table, rules }
     }
 
-    fn rows(&self, rows: &[Row]) -> [RecordBatch; 1] {
+    /// A folder of the lake.
+    pub(super) fn folder(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// Another process with the same rules, whose state and events are in `objects` and `log`.
+    pub(super) async fn process(&self, objects: &Arc<InMemory>, log: &Arc<Log>) -> Rules {
+        let rules = Rules::new(&self.lake, &self.config, &Arc::default(), &self.table, Opening::First).await;
+        Rules { journal: self.journal(objects, log), ..rules.unwrap().unwrap() }
+    }
+
+    /// Stores the rule set `set`, and goes by it.
+    pub(super) async fn set(&self, set: &str) {
+        self.rules.change_set("set", |_| whole("set", set.as_bytes())).await.unwrap();
+        assert_eq!(self.rules.left_out(), []);
+    }
+
+    pub(super) fn rows(&self, rows: &[Row]) -> [RecordBatch; 1] {
         let text =
             |of: fn(&Row) -> &'static str| -> ArrayRef { Arc::new(StringArray::from_iter_values(rows.iter().map(of))) };
         let time = |of: fn(&Row) -> i64| -> ArrayRef {
@@ -77,6 +96,11 @@ impl Kind {
     pub(super) fn journal(&self, objects: &Arc<InMemory>, log: &Arc<Log>) -> Journal {
         let id = self.table.metadata().uuid().to_string();
         Journal::new(objects.clone(), Path::from("rules"), id, log.clone(), Arc::default())
+    }
+
+    /// Where a pipeline keeps the states.
+    pub(super) fn journal_in_lake(&self, log: &Arc<Log>) -> Journal {
+        Journal::of(&self.table, "p", log.clone(), Arc::default()).unwrap()
     }
 
     pub(super) async fn look(&self, journal: &Journal, rows: &[Row], second: i64) -> usize {
@@ -109,6 +133,8 @@ pub(super) struct Log {
     batches: Mutex<HashSet<String>>,
     events: Mutex<Vec<(i64, String)>>,
     keys: Mutex<HashSet<String>>,
+    stories: Mutex<Vec<(i64, String)>>,
+    versions: Mutex<Vec<String>>,
 }
 
 impl Log {
@@ -118,6 +144,23 @@ impl Log {
         events.sort();
         assert!(events.windows(2).all(|pair| pair[0].0 < pair[1].0), "two events with one number");
         events.into_iter().map(|(_, line)| line).collect()
+    }
+
+    /// The rule, group, and state of each event, in the order of their numbers, with the reason at the end.
+    pub(super) fn story(&self) -> Vec<String> {
+        let mut events = self.stories.lock().unwrap().clone();
+        events.sort();
+        events.into_iter().map(|(_, line)| line).collect()
+    }
+
+    /// The rule, group, and state of each event, and the version of the rule.
+    pub(super) fn versions(&self) -> Vec<String> {
+        self.versions.lock().unwrap().clone()
+    }
+
+    /// Forgets the events of before.
+    pub(super) fn clear(&self) {
+        self.stories.lock().unwrap().clear();
     }
 
     /// The rule, group, and state of each event, in alphabetical order.
@@ -162,7 +205,8 @@ fn lines(rows: &RecordBatch) -> impl Iterator<Item = (i64, String, String)> {
             number("periods", row).unwrap(),
             text("reason"),
         );
-        let key = format!("{} {group} {} {}", text("rule"), text("state"), time("time", row));
+        let setting = if rows["setting"].is_valid(row) { format!(":{}", text("setting")) } else { String::new() };
+        let key = format!("{}{setting} {group} {} {}", text("rule"), text("state"), time("time", row));
         (number("seq", row).unwrap(), line, key)
     })
 }
@@ -173,7 +217,17 @@ impl EventLog for Log {
         if !self.batches.lock().unwrap().insert(id.into()) {
             return Ok(false);
         }
+        for rows in rows {
+            let version =
+                |row| if rows["rule_version"].is_valid(row) { column(rows, "rule_version").value(row) } else { "-" };
+            let events = lines(rows)
+                .enumerate()
+                .map(|(row, (.., key))| format!("{} {}", key.rsplit_once(' ').unwrap().0, version(row)));
+            self.versions.lock().unwrap().extend(events);
+        }
         for (number, line, key) in rows.iter().flat_map(lines) {
+            let (event, reason) = (key.rsplit_once(' ').unwrap().0, line.rsplit_once(' ').unwrap().1);
+            self.stories.lock().unwrap().push((number, format!("{event} {reason}")));
             assert!(self.keys.lock().unwrap().insert(key), "one event replaces another: {line}");
             self.events.lock().unwrap().push((number, line));
         }
@@ -232,7 +286,7 @@ async fn has_caught_up(journal: &Journal) -> bool {
 
 /// Lets all rules fail the next `times` times that they look at rows.
 fn fail(kind: &Kind, times: u32) {
-    kind.rules.readings.iter().for_each(|rule| rule.failures.store(times, Ordering::SeqCst));
+    kind.rules.in_force().readings.iter().for_each(|rule| rule.failures.store(times, Ordering::SeqCst));
 }
 
 /// Cuts `rows` into batches at random. Each is looked at soon after its last row arrived, some more than once and with

@@ -18,6 +18,7 @@ use crate::config::{Config, InputConfig, ServiceConfig};
 use crate::error::{Error, Result};
 use crate::http::HttpServer;
 use crate::pipeline::Pipeline;
+use crate::rule_http::RuleServer;
 use crate::stats::Stats;
 
 /// How long the last answers may take once the pipeline has ended, as far as the time to stop allows.
@@ -34,6 +35,7 @@ pub struct Service {
     pipeline: Pipeline,
     config: ServiceConfig,
     inputs: Vec<HttpServer>,
+    rules: Option<RuleServer>,
     status: TcpListener,
 }
 
@@ -41,20 +43,25 @@ impl Service {
     /// Opens the pipeline and listens at every address, so that a mistake in the configuration or a
     /// port in use is an error here.
     pub async fn open(config: Config) -> Result<Self> {
-        let (service, inputs) = (config.service, config.inputs.clone());
+        let (service, inputs, rules) = (config.service, config.inputs.clone(), config.rule_engine.http.clone());
         // Before the table is created.
         config.validate()?;
         let status = TcpListener::bind(service.listen)
             .await
             .map_err(|source| Error::Listen { address: service.listen, source })?;
-        let pipeline = Pipeline::open(config).await?;
+        // Boxed: it is large, and a service opens once.
+        let pipeline = Box::pin(Pipeline::open(config)).await?;
         let mut servers = vec![];
         for input in inputs {
             if let InputConfig::Http(http) = input {
                 servers.push(HttpServer::bind(&pipeline, http).await?);
             }
         }
-        Ok(Self { pipeline, config: service, inputs: servers, status })
+        let rules = match rules {
+            Some(http) => Some(RuleServer::bind(pipeline.rule_sets(), http).await?),
+            None => None,
+        };
+        Ok(Self { pipeline, config: service, inputs: servers, rules, status })
     }
 
     /// The pipeline, to push batches to or to look at.
@@ -65,6 +72,11 @@ impl Service {
     /// Where the HTTP input `name` listens.
     pub fn input_addr(&self, name: &str) -> Option<SocketAddr> {
         self.inputs.iter().find(|s| s.name() == name)?.local_addr().ok()
+    }
+
+    /// Where rule sets are read and written, if anywhere.
+    pub fn rules_addr(&self) -> Option<SocketAddr> {
+        self.rules.as_ref()?.local_addr()
     }
 
     /// Where the health check and the metrics are.
@@ -79,11 +91,14 @@ impl Service {
     /// Also returns if the pipeline stops by itself, with the reason ([`Error::Stopped`]): whoever
     /// runs the service can start it again, which reads the table as it is by then.
     pub async fn run(self, stop: impl Future<Output = ()>) -> Result<()> {
-        let Self { pipeline, config, inputs, status } = self;
+        let Self { pipeline, config, inputs, rules, status } = self;
         let (stopping, stopped) = watch::channel(false);
         let mut servers = JoinSet::new();
         for server in inputs {
             servers.spawn(server.serve(until(stopped.clone())));
+        }
+        if let Some(rules) = rules {
+            servers.spawn(rules.serve(until(stopped.clone())));
         }
         let routes = Router::new()
             .route("/health", get(|| async { "ok\n" }))
@@ -183,7 +198,7 @@ fn render(stats: &Stats) -> String {
         (
             "failing_rules",
             "gauge",
-            "Rules that can't work with the table's columns now, or go on without a commit that they failed on.",
+            "Rules and rule sets that don't do all of their work now, or that can't be used.",
             gauge(stats.failing_rules.len()),
         ),
         ("failures_total", "counter", "Reads and writes of tables that failed and were tried again.", stats.failures),

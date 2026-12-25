@@ -28,9 +28,12 @@ use timelake::arrow::array::{ArrayRef, AsArray, Float64Array, StringArray, Times
 use timelake::arrow::datatypes::TimestampMicrosecondType;
 use timelake::{AppendOptions, TableOptions};
 
+use super::in_force::SetAside;
 use super::journal::EventLog;
+use super::variant::Which;
 use super::*;
 
+mod changes;
 mod kinds;
 mod limits;
 mod lost;
@@ -338,7 +341,7 @@ impl Fixture {
     }
 
     async fn rules(lake: &Lake, config: &Config, table: &Table) -> Rules {
-        Rules::new(lake, config, &Arc::default(), table).await.unwrap().unwrap()
+        Rules::new(lake, config, &Arc::default(), table, Opening::First).await.unwrap().unwrap()
     }
 
     /// The rules of another process, whose way to their state has the `gate`.

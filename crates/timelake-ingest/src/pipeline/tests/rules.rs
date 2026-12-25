@@ -360,9 +360,10 @@ fn a_batch_sent_again_is_looked_at_as_the_table_has_it() {
 
 /// `batch` is in the table, and its process ended before the rules looked at it.
 async fn committed_without_rules(dir: &TempDir, batch: Batch) {
-    let mut without = with_lines(dir);
-    without.rules.clear();
-    commit(&Pipeline::open(without).await.unwrap(), batch).await;
+    let (pipeline, table) = start_faulty(dir, with_lines(dir), Fault::HangAfter).await;
+    let receipt = pipeline.push(batch).unwrap();
+    reach(pipeline.clone(), table, receipt).await;
+    std::mem::forget(pipeline);
 }
 
 /// The table has its rows in the order of their times, and the rules go by that in which they were sent: what comes
@@ -1493,4 +1494,51 @@ async fn rows_without_a_time_of_a_batch_that_shared_an_append_are_counted() {
     let stats = push_all(&Pipeline::open(with_lines(&dir)).await.unwrap()).await;
     assert_eq!((stats.duplicates, stats.rule_unknown_times, stats.rule_skips), (2, 2, 0));
     assert_eq!(events(&dir).await, ["0 raised hot a 0 90.0"]);
+}
+
+/// The change comes from another program. No pipeline is opened again, and one of them gets no rows.
+#[tokio::test]
+async fn pipelines_that_run_learn_of_a_change_and_do_it_once() {
+    let dir = TempDir::new().unwrap();
+    let more = format!("{HOT}rule_engine: {{look_every: 1s}}\n");
+    let open = async || Pipeline::open(config(&dir, &more)).await.unwrap();
+    let (one, two) = (open().await, open().await);
+    commit(&one, ndjson(&[reading("a", 1, 90.0), reading("b", 1, 90.0)])).await;
+    let sets = RuleSets::open(config(&dir, &more)).await.unwrap();
+    let set = r#"{"settings": [{"rule": "hot", "for": [{"device": "a"}], "limits": {"max": 100}}],
+                  "retired": [{"device": "b"}]}"#;
+    assert!(sets.replace("north", serde_json::from_str(set).unwrap()).await.unwrap().changed);
+    let both = async {
+        while one.stats().events + two.stats().events < 4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_mins(1), both).await.unwrap();
+    // Long enough for the other one to look, too.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    let reasons = "SELECT count(*) FROM iot.r_events WHERE state = 'cleared' AND reason = 'change'";
+    assert_eq!((count(&dir, reasons).await, count(&dir, "SELECT count(*) FROM iot.r_events").await), (2, 4));
+    assert_eq!(one.stats().events + two.stats().events, 4);
+    commit(&two, ndjson(&[reading("a", 2, 95.0)])).await;
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.r_events").await, 4);
+}
+
+/// The file of the pipeline that opened last counts, also for one that still runs with another file.
+#[tokio::test]
+async fn the_file_of_the_pipeline_that_opened_last_counts_for_all() {
+    let dir = TempDir::new().unwrap();
+    let rule = |max: u32| format!("rules: [{{name: hot, range: {{column: value, max: {max}}}}}]\n");
+    let old = Pipeline::open(config(&dir, &rule(80))).await.unwrap();
+    commit(&old, ndjson(&[reading("a", 1, 90.0)])).await;
+    let new = Pipeline::open(config(&dir, &rule(95))).await.unwrap();
+    commit(&new, ndjson(&[reading("a", 2, 91.0)])).await;
+    commit(&old, ndjson(&[reading("a", 3, 92.0)])).await;
+    let states =
+        events(&dir).await.iter().map(|event| event.split(' ').nth(1).unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(states, ["raised", "cleared"]);
+    // A mistake in a file isn't stored, so the others go on.
+    let wrong = "rules: [{name: hot, range: {column: valu, max: 1}}]\n";
+    let why = Pipeline::open(config(&dir, wrong)).await.unwrap_err().to_string();
+    assert!(why.contains("valu"), "{why}");
+    assert_eq!(new.rule_sets().get("_file").await.unwrap().rules, config(&dir, &rule(95)).rules);
 }

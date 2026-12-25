@@ -23,7 +23,7 @@ async fn alter(dir: &TempDir, change: impl FnOnce(&mut Value)) {
 }
 
 /// Gives the table a new schema, made from the fields that it has now.
-async fn alter_fields(dir: &TempDir, change: impl FnOnce(&mut Vec<Value>)) {
+pub(super) async fn alter_fields(dir: &TempDir, change: impl FnOnce(&mut Vec<Value>)) {
     alter(dir, |metadata| {
         let current = metadata["current-schema-id"].clone();
         // They are written in any order.

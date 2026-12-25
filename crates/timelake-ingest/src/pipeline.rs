@@ -18,7 +18,8 @@ use crate::gauge::{Gauge, Share};
 use crate::payload::Batch;
 use crate::prepare::{Accepted, Steps};
 use crate::receipt::{InFlight, Key, Receipt};
-use crate::rules::{Otherwise, Rules};
+use crate::rule_sets::RuleSets;
+use crate::rules::{Opening, Otherwise, Rules};
 use crate::stats::{Counters, Stats, add};
 use crate::sweeps::{sweep_all, work_without_rows};
 use crate::worker::{Command, Worker};
@@ -31,7 +32,7 @@ const MAX_PARTITION: usize = 128;
 
 impl Config {
     /// Opens the lake at [`Config::warehouse`].
-    fn lake(&self) -> Result<Lake> {
+    pub(crate) fn lake(&self) -> Result<Lake> {
         let Some(warehouse) = &self.warehouse else {
             return Err(Error::config("warehouse: the pipeline needs one"));
         };
@@ -78,8 +79,8 @@ pub async fn retry_rules(config: Config, forget: bool) -> Result<usize> {
     let lake = config.lake()?;
     let table = open_table(&lake, &config.outputs.table).await?;
     let counters = Arc::new(Counters::new(config.name.clone()));
-    let Some(rules) = Rules::new(&lake, &config, &counters, &table).await? else {
-        return Err(Error::config("rules: the pipeline has none"));
+    let Some(rules) = Rules::new(&lake, &config, &counters, &table, Opening::Beside).await? else {
+        return Ok(0);
     };
     let otherwise = if forget { Otherwise::Forget } else { Otherwise::Keep };
     rules.retry_all(otherwise).await.map_err(Error::from)
@@ -206,6 +207,11 @@ impl Pipeline {
             counters,
         };
         Ok(Self { shared: Arc::new(shared) })
+    }
+
+    /// The rule sets of the pipeline, to read and to change while it runs.
+    pub fn rule_sets(&self) -> RuleSets {
+        RuleSets::of(self.shared.steps.clone())
     }
 
     /// The input named `name`.
@@ -404,7 +410,7 @@ impl Reservation {
 }
 
 /// The output table, created if the configuration says how.
-async fn open_table(lake: &Lake, config: &TableConfig) -> Result<Table> {
+pub(crate) async fn open_table(lake: &Lake, config: &TableConfig) -> Result<Table> {
     let create = match (lake.table(&config.name).await, &config.create) {
         (Err(timelake::Error::NotFound(_)), Some(create)) => create,
         (Err(timelake::Error::NotFound(_)), None) => {

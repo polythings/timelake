@@ -161,9 +161,9 @@ impl Telling {
         }
     }
 
-    /// The events with which everything ends that went out, and what is held goes out: the rule forgets
-    /// `memory`, which is about rows up to `last`.
-    pub(super) fn forget(self, memory: &mut Memory, last: i64, out: &mut Vec<Told>) {
+    /// The events with which everything ends that went out, and what is held goes out: the rule forgets `memory` for
+    /// this `reason`, at `time`. What is open is about rows up to `last`.
+    pub(super) fn forget(self, memory: &mut Memory, last: i64, (time, reason): (i64, Reason), out: &mut Vec<Told>) {
         self.over(memory, out);
         let open = match memory.joined.as_deref() {
             Some(joined) => joined.open,
@@ -172,7 +172,7 @@ impl Telling {
         if let Some(Open { since, periods, rows }) = open {
             let rows = (memory.rows > 0).then_some(memory.rows + rows);
             let until = last.saturating_add(1);
-            let change = Change { raised: false, time: last, since, until, rows, reason: Reason::Forgotten };
+            let change = Change { raised: false, time, since, until, rows, reason };
             out.push(told(memory, change, None, periods));
         }
         *memory = Memory { newest_event: memory.newest_event, ..Memory::default() };
@@ -280,7 +280,7 @@ mod tests {
             }
             if rng.random_bool(0.3) {
                 forgot_some += usize::from(memory.raised);
-                telling.forget(&mut memory, time, &mut out);
+                telling.forget(&mut memory, time, (time, Reason::Forgotten), &mut out);
                 assert_eq!(out.last().map_or(0, |told| i64::from(told.change.raised)), 0, "{seed}");
             }
             let told: i64 = out.iter().filter(|told| told.change.raised).map(|told| told.periods).sum();

@@ -84,9 +84,10 @@ async fn giving_up_a_commit_in_a_look_that_fails_ends_the_waits_that_it_could_en
         give_up(&kind, &[0, 1], &[row(5, "a", 2.0), row(5, "b", 90.0)], 5).await;
         assert_eq!(skipped(&kind), 2);
         fail(&kind, 1, 0);
-        let index = std::mem::replace(&mut kind.rules.readings[1].index, 99);
+        let nothing = Arc::new(timelake::arrow::datatypes::Schema::empty());
+        let schema = std::mem::replace(&mut kind.rules.events.schema, nothing);
         retry(&kind, Otherwise::Forget, 6).await;
-        kind.rules.readings[1].index = index;
+        kind.rules.events.schema = schema;
         assert_eq!(skipped(&kind), 0);
         assert_eq!(in_the_end(&kind, &log).await, [""; 0], "{late}");
         assert_eq!(log.keys(), [""; 0], "the event could be made");
@@ -147,12 +148,13 @@ async fn a_commit_of_which_nobody_knows_the_times_can_have_the_answer() {
         if answered {
             kind.look(&kind.rules.journal, &[row(1, "a", 1.0)], 1).await;
         }
-        let index = std::mem::replace(&mut kind.rules.readings[1].index, 99);
+        let nothing = Arc::new(timelake::arrow::datatypes::Schema::empty());
+        let schema = std::mem::replace(&mut kind.rules.events.schema, nothing);
         for n in 0..100 {
             kind.look(&kind.rules.journal, &[row(n - 1_000, "z", 90.0)], 2).await;
         }
         kind.look(&kind.rules.journal, &[row(5, "a", 2.0), row(5, "b", 90.0)], 5).await;
-        kind.rules.readings[1].index = index;
+        kind.rules.events.schema = schema;
         retry(&kind, Otherwise::Keep, 6).await;
         assert_eq!(skipped(&kind), 1);
         if !answered {

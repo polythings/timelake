@@ -1,12 +1,13 @@
 //! `timelake-ingest`: a pipeline as a service, until the process is asked to stop.
 
-use std::io::{IsTerminal, stderr};
-use std::path::PathBuf;
+use std::io::{IsTerminal, read_to_string, stderr, stdin};
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use timelake_ingest::{Config, Service, retry_rules};
+use serde::de::DeserializeOwned;
+use timelake_ingest::{Changed, Config, LeftOut, RuleSets, Service, retry_rules};
 use timelake_service::Signals;
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -33,8 +34,43 @@ enum Command {
     Rules(RulesCommand),
 }
 
+/// Which pipeline, and which of its rule sets.
+#[derive(clap::Args)]
+struct Of {
+    /// The pipeline's configuration (YAML).
+    config: PathBuf,
+    /// The rule set.
+    name: String,
+}
+
 #[derive(Subcommand)]
 enum RulesCommand {
+    /// List the rule sets, or print one as JSON.
+    Show {
+        /// The pipeline's configuration (YAML).
+        config: PathBuf,
+        /// The rule set. `_file` is what the pipeline's configuration says.
+        name: Option<String>,
+    },
+    /// Store a file as a rule set, in the place of what it was.
+    Replace {
+        #[command(flatten)]
+        of: Of,
+        /// The rule set (YAML or JSON); `-` reads it from the standard input.
+        file: PathBuf,
+    },
+    /// Change a part of a rule set.
+    Change {
+        #[command(flatten)]
+        of: Of,
+        /// What to change (YAML or JSON); `-` reads it from the standard input.
+        file: PathBuf,
+    },
+    /// Take a rule set away.
+    Remove {
+        #[command(flatten)]
+        of: Of,
+    },
     /// Look again at the commits that a rule failed on, and write the events that are found.
     Retry {
         /// The pipeline's configuration (YAML).
@@ -44,6 +80,53 @@ enum RulesCommand {
         #[arg(long)]
         forget: bool,
     },
+}
+
+impl RulesCommand {
+    fn config(&self) -> &PathBuf {
+        match self {
+            Self::Show { config, .. } | Self::Retry { config, .. } => config,
+            Self::Replace { of, .. } | Self::Change { of, .. } | Self::Remove { of } => &of.config,
+        }
+    }
+}
+
+/// What `file` has, as YAML, of which JSON is a part.
+fn parsed<T: DeserializeOwned>(file: &Path) -> Result<T> {
+    let text = if file == Path::new("-") { read_to_string(stdin()) } else { std::fs::read_to_string(file) };
+    let text = text.with_context(|| format!("can't read {}", file.display()))?;
+    yaml_serde::from_str(&text).with_context(|| file.display().to_string())
+}
+
+fn say_what_is_left_out(left_out: &[LeftOut]) {
+    for LeftOut { rule_set, what, reason, .. } in left_out {
+        eprintln!("not used: {what} of the rule set {rule_set:?}: {reason}");
+    }
+}
+
+async fn work_on_rules(command: RulesCommand, config: Config) -> Result<()> {
+    let sets = async |config| RuleSets::open(config).await;
+    let Changed { changed, left_out } = match command {
+        RulesCommand::Retry { forget, .. } => return retry(config, forget).await,
+        RulesCommand::Show { name: Some(name), .. } => {
+            println!("{}", serde_json::to_string_pretty(&sets(config).await?.get(&name).await?)?);
+            return Ok(());
+        }
+        RulesCommand::Show { name: None, .. } => {
+            let sets = sets(config).await?;
+            for set in sets.list().await? {
+                println!("{} (version {})", set.name, set.version);
+            }
+            say_what_is_left_out(&sets.left_out().await?);
+            return Ok(());
+        }
+        RulesCommand::Replace { of, file } => sets(config).await?.replace(&of.name, parsed(&file)?).await?,
+        RulesCommand::Change { of, file } => sets(config).await?.change(&of.name, parsed(&file)?).await?,
+        RulesCommand::Remove { of } => sets(config).await?.remove(&of.name).await?,
+    };
+    println!("{}", if changed { "changed" } else { "nothing to change" });
+    say_what_is_left_out(&left_out);
+    Ok(())
 }
 
 /// Looks again at what the rules failed on. An error if something is left.
@@ -59,17 +142,15 @@ fn main() -> Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(stderr).with_ansi(stderr().is_terminal()).init();
 
-    let (path, forget) = match args.command {
-        Some(Command::Rules(RulesCommand::Retry { config, forget })) => (Some(config), Some(forget)),
-        None => (args.config, None),
-    };
+    let command = args.command.map(|Command::Rules(command)| command);
+    let path = command.as_ref().map(RulesCommand::config).cloned().or(args.config);
     let config = Config::read(&path.context("the configuration is missing")?)?;
     if args.check {
         return Ok(());
     }
     let runtime = Runtime::new()?;
-    let ended = match forget {
-        Some(forget) => runtime.block_on(retry(config, forget)),
+    let ended = match command {
+        Some(command) => runtime.block_on(work_on_rules(command, config)),
         None => runtime.block_on(run(config)),
     };
     // Without waiting for threads: one that looks up a host can hang for a long time.

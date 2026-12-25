@@ -259,7 +259,7 @@ impl Committer {
 
     async fn rows_of(&self, rules: &Arc<Rules>, one: &InTable) -> Result<Vec<RecordBatch>, String> {
         // It may have been another process whose attempt landed.
-        if !one.has_id || one.how == In::Written || !rules.look_at_rows() {
+        if !one.has_id || one.how == In::Written {
             return Ok(one.batch.rows.clone());
         }
         if self.seen.has(&one.id) {

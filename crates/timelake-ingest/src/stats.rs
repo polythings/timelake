@@ -56,8 +56,9 @@ pub struct Stats {
     /// Batches whose records made the pipeline panic. They are dead letters, and each is a bug to
     /// report.
     pub panics: u64,
-    /// The rules that don't do all of their work now, each with the reason. Nothing is compared with one whose column the
-    /// table has lost, or has with a type that the rule can't use. Others go on without a commit that they failed on.
+    /// The rules that don't do all of their work now, each with the reason, and also rule sets, such as
+    /// `rule set "north"`. A rule can't be used, or a setting of it: its column isn't there, say. Or it goes on without a
+    /// commit that it failed on. Or somebody has removed the files of a rule set.
     pub failing_rules: BTreeMap<String, String>,
     /// The failure being retried now, or what stopped the pipeline, if there is one.
     pub failing: Option<String>,
@@ -131,14 +132,14 @@ impl Counters {
         let _ = self.stopped.set(why.into());
     }
 
-    /// The rules that can't work with the table's columns now, and why.
+    /// The rules and rule sets that can't be used now, or not all of them, and why.
     pub(crate) fn failing_rules(&self, now: BTreeMap<String, String>) {
         let mut before = self.failing_rules.lock().unwrap_or_else(PoisonError::into_inner);
         for (rule, why) in now.iter().filter(|(rule, why)| before.get(*rule) != Some(why)) {
-            tracing::error!(pipeline = %self.pipeline, %rule, "nothing is compared with a rule: {why}");
+            tracing::error!(pipeline = %self.pipeline, %rule, "a rule doesn't do all of its work: {why}");
         }
         for rule in before.keys().filter(|rule| !now.contains_key(*rule)) {
-            tracing::info!(pipeline = %self.pipeline, %rule, "the rule works with the table's columns again");
+            tracing::info!(pipeline = %self.pipeline, %rule, "the rule does all of its work again");
         }
         *before = now;
     }
