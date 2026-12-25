@@ -489,17 +489,10 @@ async fn rewrite_partition<'a>(
 ) -> Result<Rewrite> {
     let contract = table.contract();
     let order = contract.write_order();
-    let columns = table.columns();
-    // The futures are created up front so the returned future stays `Send`.
-    let opened: Vec<_> = files.iter().map(|e| open(table, &columns, &e.data_file)).collect();
-    let opened = futures::future::try_join_all(opened).await?;
-    let path = |e: &LiveEntry| e.data_file.file_path().to_string();
-    let unmatched = files.iter().zip(&opened).filter(|(_, opened)| opened.is_none());
-    let unmatched: Vec<_> = unmatched.map(|(e, _)| path(e)).collect();
-    if !unmatched.is_empty() {
-        return Ok(Rewrite::Unmatched(unmatched));
-    }
-    let opened: Vec<Opened> = opened.into_iter().flatten().collect();
+    let opened = match open_group(table, files).await? {
+        Ok(opened) => opened,
+        Err(unmatched) => return Ok(Rewrite::Unmatched(unmatched)),
+    };
     let checked: Vec<_> =
         files.iter().zip(&opened).map(|(e, file)| check_order(table, (e, file), &order, memory)).collect();
     let checked = futures::future::try_join_all(checked).await?;
@@ -515,12 +508,11 @@ async fn rewrite_partition<'a>(
         match pieces.next_step() {
             PieceStep::Sort { file, room, hold } => {
                 sorted[..pieces.done()].fill_with(|| None);
-                let rows = match sorted[file].take() {
-                    Some(rows) => Some(rows).filter(|rows| rows.held <= room),
-                    None => {
-                        let sorter = RunSorter::new(table.schema(), order.clone(), hold, RUN_BYTES, room);
-                        in_task(sort(opened[file].rows(table.schema()), sorter, None)).await?
-                    }
+                let rows = if let Some(rows) = sorted[file].take() {
+                    Some(rows).filter(|rows| rows.held <= room)
+                } else {
+                    let sorter = RunSorter::new(table.schema(), order.clone(), hold, RUN_BYTES, room);
+                    in_task(sort(opened[file].rows(table.schema()), sorter, None)).await?
                 };
                 pieces.sorted(rows.as_ref().map(|rows| rows.held));
                 if rows.is_none() {
@@ -541,8 +533,19 @@ async fn rewrite_partition<'a>(
             PieceStep::Done => break,
         }
     }
-    let files_too_large = pieces.too_large().iter().map(|&i| path(&files[i])).collect();
+    let files_too_large = pieces.too_large().iter().map(|&i| files[i].data_file.file_path().to_string()).collect();
     Ok(Rewrite::Done(Rewritten { merged, files_too_large, more_to_compact: pieces.more_to_compact() }))
+}
+
+/// Opens `files`. If the columns of some can't be matched with the table's, it returns their paths instead.
+async fn open_group(table: &Table, files: &[LiveEntry]) -> Result<Result<Vec<Opened>, Vec<String>>> {
+    let columns = table.columns();
+    // The futures are created up front so the returned future stays `Send`.
+    let opened: Vec<_> = files.iter().map(|e| open(table, &columns, &e.data_file)).collect();
+    let opened = futures::future::try_join_all(opened).await?;
+    let unmatched = files.iter().zip(&opened).filter(|(_, opened)| opened.is_none());
+    let unmatched: Vec<_> = unmatched.map(|(e, _)| e.data_file.file_path().to_string()).collect();
+    Ok(if unmatched.is_empty() { Ok(opened.into_iter().flatten().collect()) } else { Err(unmatched) })
 }
 
 /// The rows of those of `files` that have to be sorted, held in Arrow's format, and `None` for the others. Nothing at all
@@ -1252,7 +1255,9 @@ mod tests {
         let (table, opened, mut checked) = to_sort(4).await;
         let one = checked[0].rows.unwrap();
         for said in [checked[0].rows, Some(1), None] {
-            checked.iter_mut().for_each(|file| file.rows = said);
+            for file in &mut checked {
+                file.rows = said;
+            }
             let sorted =
                 async |checked: &[PieceFile], room| sort_at_once(&table, &opened, checked, room).await.unwrap();
             let held: usize = sorted(&checked, 5 * one).await.unwrap().iter().flatten().map(|rows| rows.held).sum();
