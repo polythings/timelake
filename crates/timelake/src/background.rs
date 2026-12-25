@@ -14,76 +14,86 @@ static FINISHED: Notify = Notify::const_new();
 
 struct Writes {
     started: u64,
-    /// The numbers of those that haven't finished, and weren't dropped.
-    open: BTreeSet<u64>,
+    /// The [`process`] and number of those that haven't finished, and weren't dropped.
+    open: BTreeSet<(u32, u64)>,
 }
 
 fn writes() -> MutexGuard<'static, Writes> {
     WRITES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The process that runs this: always this one, except in tests, which can have [others](OtherProcess).
+#[cfg(not(test))]
+const fn process() -> u32 {
+    0
+}
+
+#[cfg(test)]
+pub(crate) fn process() -> u32 {
+    PROCESS.try_get().unwrap_or(0)
+}
+
 /// A write that is open until it completes or is dropped with its runtime.
 struct Open {
+    process: u32,
     number: u64,
     /// For the message of a test's flush that waits for this one too long.
     #[cfg(test)]
-    _open: crate::testing::waits::Open,
+    _entry: crate::testing::waits::Open,
 }
 
 impl Open {
     #[track_caller]
     fn start() -> Self {
         let mut writes = writes();
-        let number = writes.started;
+        let (process, number) = (process(), writes.started);
         writes.started += 1;
-        writes.open.insert(number);
+        writes.open.insert((process, number));
         Self {
+            process,
             number,
             #[cfg(test)]
-            _open: crate::testing::waits::Open::write(std::panic::Location::caller()),
+            _entry: crate::testing::waits::Open::write(std::panic::Location::caller()),
         }
     }
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
-        writes().open.remove(&self.number);
+        writes().open.remove(&(self.process, self.number));
         FINISHED.notify_waiters();
     }
 }
 
 #[cfg(test)]
 tokio::task_local! {
-    /// The number of the background write that runs.
-    static CURRENT: u64;
+    static PROCESS: u32;
+    /// Set in a background write.
+    static IN_BACKGROUND: ();
 }
 
-/// Until it is dropped, [`flush`] doesn't wait for this background write.
+/// Work of another process, as far as a test goes. A [`flush`] in one process doesn't wait for the background writes of
+/// another. They can wait for a request that the test holds.
 #[cfg(test)]
-pub(crate) struct Aside(u64);
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OtherProcess(u32);
 
 #[cfg(test)]
-impl Aside {
-    /// The background write that runs this. `None` if it is no background write.
-    pub(crate) fn current() -> Option<Self> {
-        let number = CURRENT.try_with(|number| *number).ok()?;
-        writes().open.remove(&number);
-        FINISHED.notify_waiters();
-        Some(Self(number))
+impl OtherProcess {
+    pub(crate) fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
     }
-}
 
-#[cfg(test)]
-impl Drop for Aside {
-    fn drop(&mut self) {
-        writes().open.insert(self.0);
+    pub(crate) async fn run<T>(self, work: impl Future<Output = T>) -> T {
+        PROCESS.scope(self.0, work).await
     }
 }
 
 /// Whether a background write runs this.
 #[cfg(test)]
 pub(crate) fn is_current() -> bool {
-    CURRENT.try_with(|_| ()).is_ok()
+    IN_BACKGROUND.try_with(|()| ()).is_ok()
 }
 
 /// Runs `task` on the current Tokio runtime without waiting for it.
@@ -91,7 +101,7 @@ pub(crate) fn is_current() -> bool {
 pub(crate) fn spawn(task: impl Future<Output = ()> + Send + 'static) {
     let open = Open::start();
     #[cfg(test)]
-    let task = CURRENT.scope(open.number, task);
+    let task = IN_BACKGROUND.scope((), PROCESS.scope(open.process, task));
     tokio::spawn(async move {
         task.await;
         drop(open);
@@ -104,12 +114,12 @@ pub(crate) fn spawn(task: impl Future<Output = ()> + Send + 'static) {
 /// earlier commit, they may not be either, since a write leaves its work to a newer commit of the same table.
 /// The CLI and the Python package call it for you.
 pub async fn flush() {
-    let started = writes().started;
+    let (process, started) = (process(), writes().started);
     #[cfg(test)]
     let watch = crate::testing::waits::Watch::new(|| FINISHED.notify_waiters());
     loop {
         let finished = FINISHED.notified();
-        if writes().open.first().is_none_or(|&oldest| oldest >= started) {
+        if writes().open.range((process, 0)..(process, started)).next().is_none() {
             return;
         }
         #[cfg(test)]
@@ -125,7 +135,6 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::testing::faulty_lake;
 
     /// A write that goes on until the sender is used or dropped.
     fn held() -> oneshot::Sender<()> {
@@ -148,21 +157,15 @@ mod tests {
         drop(after);
     }
 
-    /// A write that a test holds at the store is open, unless it is to be another process's.
     #[tokio::test]
-    async fn a_held_write_is_open_unless_it_is_set_aside() {
-        for aside in [false, true] {
-            let (lake, store) = faulty_lake();
-            let mut held = if aside { store.hold_request_aside(1) } else { store.hold_request(1) };
-            let (tell, number) = oneshot::channel();
-            spawn(async move {
-                tell.send(CURRENT.get()).unwrap();
-                drop(lake.storage().read("memory://test/wh/none").await);
-            });
-            held.arrived().await;
-            let number = number.await.unwrap();
-            assert_eq!(writes().open.contains(&number), !aside);
-            held.release();
-        }
+    async fn a_flush_waits_for_no_other_process() {
+        let (own, other) = (OtherProcess::new(), OtherProcess::new());
+        let write = other.run(async { held() }).await;
+        let limit = Duration::from_secs(60);
+        tokio::time::timeout(limit, own.run(flush())).await.expect("the flush waits for another process's write");
+        let early = tokio::time::timeout(Duration::from_millis(50), other.run(flush())).await;
+        assert!(early.is_err(), "its own write is open");
+        write.send(()).unwrap();
+        tokio::time::timeout(limit, other.run(flush())).await.unwrap();
     }
 }

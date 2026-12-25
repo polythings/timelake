@@ -15,6 +15,7 @@ use timelake_format::table::TableState;
 use super::deleted_rows::{HOUR, Parent, change_rows, created_now, expired_by_others, of_day, refresh_only, refreshed};
 use super::tests::{DAY, WIDTHS, check_answers, days_ago, maintain, maintain_with, stored};
 use super::*;
+use crate::background::OtherProcess;
 use crate::commit::{Change, commit};
 use crate::ranges::FAR;
 use crate::storage::{Storage, Uploads};
@@ -208,8 +209,15 @@ pub(super) async fn run(store: Arc<FaultyStore>, shared: bool) -> Result<()> {
 
 /// The steps that `options` says.
 pub(super) async fn run_with(store: Arc<FaultyStore>, shared: bool, options: MaintainOptions) -> Result<()> {
+    let done = without_flush(store, shared, options).await;
+    crate::flush().await;
+    done
+}
+
+/// The same, and what it writes in the background can go on after that.
+async fn without_flush(store: Arc<FaultyStore>, shared: bool, options: MaintainOptions) -> Result<()> {
     if !shared {
-        return maintain_with(&store, options).await.map(|_| ());
+        return raw(&store).await.maintain(options).await.map(|_| ());
     }
     // On a thread of its own: the shared writer's futures stay on theirs.
     let work = move || {
@@ -232,20 +240,16 @@ enum Before {
 }
 
 impl Before {
-    /// Goes on with `run`, which has just begun on `store`, to that moment. `None` if it ends before.
-    async fn wait(self, store: &FaultyStore, run: impl Future<Output = Arc<Result<()>>>, first: Held) -> Option<Held> {
-        tokio::pin!(run);
+    /// Goes on with a run, which has just begun on `store`, to that moment. `None` if it has `ended` before.
+    async fn wait(self, store: &FaultyStore, ended: impl Future<Output = ()>, first: Held) -> Option<Held> {
+        tokio::pin!(ended);
         let mut held = first;
         let commits = if let Self::Commit(n) = self { n } else { 1 };
         for i in 1..=commits {
             tokio::select! {
                 biased;
                 _ = held.arrived() => {}
-                done = &mut run => {
-                    assert!(done.is_ok(), "{done:?}");
-                    crate::flush().await;
-                    return held.is_in_background().then_some(held);
-                }
+                () = &mut ended => return None,
             }
             if i < commits {
                 let next = store.hold(Op::Put, ".metadata.json");
@@ -266,18 +270,28 @@ async fn waits(at: Before, store: Arc<FaultyStore>, shared: bool, meanwhile: Mea
     let not_refreshed = store.fork();
     let first = match at {
         Before::Commit(_) => store.hold(Op::Put, ".metadata.json"),
-        Before::Request(n) => store.hold_request_aside(n),
+        Before::Request(n) => store.hold_request(n),
     };
-    let running = tokio::spawn(run(Arc::clone(&store), shared)).map(|done| Arc::new(done.unwrap())).shared();
-    let Some(held) = at.wait(&store, running.clone(), first).await else { return false };
+    let process = OtherProcess::new();
+    let running = process.run(without_flush(Arc::clone(&store), shared, MaintainOptions::default()));
+    let running = tokio::spawn(running).map(|done| Arc::new(done.unwrap())).shared();
+    let run = running.clone();
+    let ended = async move {
+        let done = run.await;
+        assert!(done.is_ok(), "{done:?}");
+        process.run(crate::flush()).await;
+    };
+    let Some(held) = at.wait(&store, ended, first).await else { return false };
     if held.is_in_background() {
-        running.clone().await;
+        // Unless it needs the same footer, and waits, too.
+        let _ = tokio::time::timeout(Duration::from_secs(10), running.clone()).await;
     }
     Box::pin(meanwhile.run(&store, planned)).await;
     let refreshed_then = store.fork();
     refresh_only(&refreshed_then).await;
     held.release();
     let done = running.await;
+    process.run(crate::flush()).await;
     assert!(matches!(*done, Ok(()) | Err(Error::Conflict(_) | Error::RollupNotRefreshed { .. })), "{case}: {done:?}");
     crate::flush().await;
     check_answers(&store, &case).await;

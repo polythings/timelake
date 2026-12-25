@@ -18,7 +18,7 @@ const LIMIT: Duration = Duration::from_secs(20);
 static OPEN: Mutex<BTreeMap<usize, Entry>> = Mutex::new(BTreeMap::new());
 
 struct Entry {
-    test: Test,
+    test: (Test, u32),
     what: String,
     in_background: bool,
     since: Instant,
@@ -37,10 +37,11 @@ fn open() -> MutexGuard<'static, BTreeMap<usize, Entry>> {
     OPEN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The test that runs on this thread.
-fn this_test() -> Test {
+/// The test that runs on this thread, and which of its processes.
+fn this_test() -> (Test, u32) {
     let thread = || std::thread::current().name().unwrap_or_default().to_string();
-    Handle::try_current().map_or_else(|_| Test::Thread(thread()), |runtime| Test::Runtime(runtime.id()))
+    let test = Handle::try_current().map_or_else(|_| Test::Thread(thread()), |runtime| Test::Runtime(runtime.id()));
+    (test, crate::background::process())
 }
 
 /// One entry of [`OPEN`], until it is dropped.
