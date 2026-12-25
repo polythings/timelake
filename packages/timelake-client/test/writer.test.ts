@@ -193,6 +193,59 @@ test("concurrent writers both commit", async () => {
   expect(count("iot.busy")).toBe(30)
 })
 
+interface Metadata {
+  "current-schema-id": number
+  schemas: { "schema-id": number; fields: { name: string; type: string }[] }[]
+}
+
+// The writer keeps the version that it committed last, so its next rows are fitted to the narrower types, and its
+// commit goes on the version with the wider ones.
+test("an append goes on a version in which columns got wider types", async () => {
+  const schema = ["--schema", "time:timestamptz,device:int,ratio:float,price:decimal(4,1)"]
+  fx.cli("create", "iot.wider", ...schema, "--time-column", "time", "--series-key", "device")
+  const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.wider")
+  const t0 = Date.parse("2026-01-01T00:00:00Z")
+  const append = (minute: number, device: number, value: number, by = writer) =>
+    by.append([{ time: t0 + minute * 60_000, device, ratio: value, price: value }], { maintain: false })
+  const { version } = await append(0, 1, 1.5)
+
+  // As another Iceberg writer does it: without a table head.
+  const dir = path.join(fx.dir, "lake/iot/wider/metadata")
+  const meta = JSON.parse(readFileSync(path.join(dir, `v${version}.metadata.json`), "utf8")) as Metadata
+  const now = meta.schemas.find((s) => s["schema-id"] === meta["current-schema-id"])
+  if (!now) throw new Error("no current schema")
+  const wider: Record<string, string> = { device: "long", ratio: "double", price: "decimal(20,1)" }
+  const id = now["schema-id"] + 1
+  const fields = now.fields.map((f) => ({ ...f, type: wider[f.name] ?? f.type }))
+  meta.schemas.push({ ...now, "schema-id": id, fields })
+  meta["current-schema-id"] = id
+  writeFileSync(path.join(dir, `v${version + 1}.metadata.json`), JSON.stringify(meta))
+  writeFileSync(path.join(dir, "version-hint.text"), String(version + 1))
+  rmSync(path.join(dir, "timelake-head"), { force: true })
+
+  expect(await append(1, 2, 2.5)).toMatchObject({ version: version + 2, attempts: 2 })
+  // A new writer has the wider types from the start.
+  const large = 3_000_000_000
+  await append(2, large, 12_345.5, new TableWriter(dirStore(fx.dir), fx.url, "iot.wider"))
+  const check = async () => {
+    const devices = (where: string) =>
+      fx.sql(`SELECT device FROM iot.wider WHERE ${where} ORDER BY device`).map((r) => Number(r.device))
+    expect(devices("device >= 2")).toEqual([2, large])
+    expect(devices("ratio > 2")).toEqual([2, large])
+    expect(devices("price < 3")).toEqual([1, 2])
+    const t = new Lake(fx.url).table("iot.wider")
+    expect((await t.latest()).map((r) => [Number(r.device), r.ratio]).sort()).toEqual([
+      [1, 1.5],
+      [2, 2.5],
+      [large, 12_345.5],
+    ])
+    expect((await t.range({ series: 2, columns: ["ratio"] })).map((r) => r.ratio)).toEqual([2.5])
+  }
+  await check()
+  expect((await writer.maintain()).filesRewritten).toBe(3)
+  await check()
+})
+
 test("the memory store holds a table copied into it", async () => {
   const store = memoryStore()
   const disk = dirStore(fx.dir)
