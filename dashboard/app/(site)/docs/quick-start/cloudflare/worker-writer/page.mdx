@@ -17,7 +17,7 @@ Do the [Cloudflare setup](/docs/quick-start/cloudflare/setup) first.
   edges={["HTTPS", "send", "batch", "commit"]}
 />
 
-Devices post readings to the intake Worker, which puts each request on a Cloudflare Queue. A second Worker consumes the queue and appends each batch to the table with `TableWriter` from `@timelake/client` (0.6.0 or later), which runs Timelake's write path in WebAssembly. Ingestion then runs entirely on Cloudflare. Two things still need the `timelake` command on a host: creating the table (in the setup) and the hourly `timelake maintain`, because appends from JavaScript don't compact yet ([TypeScript client](/docs/typescript#writing)).
+Devices post readings to the intake Worker, which puts each request on a Cloudflare Queue. A second Worker consumes the queue and appends each batch to the table with `TableWriter` from `@timelake/client` (0.6.0 or later), which runs Timelake's write path in WebAssembly. Ingestion then runs entirely on Cloudflare. Two things still need the `timelake` command on a host: creating the table (in the setup) and the hourly `timelake maintain`, because compaction can need more memory and requests than a Worker has.
 
 A queue has one kind of consumer. If you set up [Queue with a pull consumer](/docs/quick-start/cloudflare/queues), remove its HTTP consumer first (`npx wrangler queues consumer http remove timelake-readings`); otherwise create the queues:
 
@@ -84,6 +84,14 @@ export default {
 }
 ```
 
+Turn off compaction after appends for the table, before the Worker writes to it. With Timelake 0.7.0 and older, a merge can take more than a Worker’s 128 MB, and then later appends can fail as well ([limitations](/docs/limitations)):
+
+```bash
+timelake alter iot.readings --set auto-maintain=false
+```
+
+Then deploy the Worker:
+
 ```bash
 npx wrangler deploy
 ```
@@ -98,4 +106,4 @@ curl -X POST -H "authorization: Bearer <token>" "https://timelake-intake.<your s
 npx wrangler tail timelake-writer      # the append result
 ```
 
-Keep the hourly `timelake maintain` from [checks and maintenance](/docs/quick-start/cloudflare/checks#maintenance): it merges the small files the consumer writes into one sorted file per day.
+Keep the hourly `timelake maintain` from [checks and maintenance](/docs/quick-start/cloudflare/checks#maintenance): it merges the small files that the consumer writes into one sorted file per day, and nothing else does.
