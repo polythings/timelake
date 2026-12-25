@@ -1,10 +1,11 @@
 //! Reading a row group a window of rows at a time, for compaction (spec 19). It does no I/O: the caller fetches the
 //! compressed bytes ([`Windows::ranges`]).
 //!
-//! A merge reads many files at once. A Parquet reader of all their columns would hold a decompressor, a page, and the
-//! dictionary of each column of each file, for as long as it reads: far more than the rows need if there are many
-//! columns. So this decodes one column after the other, and only the rows of the next window. A file holds the
-//! compressed row group and the rows of a window, which its footer tells beforehand ([`Windows::memory`]).
+//! A merge reads many files at once. A Parquet reader holds a decompressor, a page, and the dictionary of each column for
+//! as long as it reads: with many columns, far more than the rows need. So this decodes one column after the other, and
+//! only the rows of the next window. As many columns as [`Reading::open`] allows keep their reader. The others get a
+//! new one for each window, which decompresses the dictionary and the page again. What a file holds, its footer tells
+//! beforehand ([`Windows::memory`]).
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -28,15 +29,28 @@ use crate::error::WriteResult;
 const GAP_BYTES: u64 = 1 << 20;
 /// How long a text is taken to be if the footer doesn't tell.
 const TEXT_BYTES: u64 = 64;
+/// The most that a page takes in files of most writers.
+const PAGE_BYTES: u64 = 1 << 20;
 
 /// How large a window may be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowSize {
-    /// Rows. A page is decompressed for each window that has rows of it, so this should be about a page.
+    /// Rows, about a page.
     pub rows: usize,
     /// About how many bytes the rows may take in Arrow's format: with many columns, a window has a half, a quarter, or
     /// an eighth of the rows.
     pub bytes: usize,
+}
+
+/// How to read a file in windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reading {
+    /// How large a window may be.
+    pub window: WindowSize,
+    /// How many bytes the readers may hold that stay open between windows.
+    pub open: usize,
+    /// How many windows of the file are in memory at once.
+    pub at_once: usize,
 }
 
 impl WindowSize {
@@ -58,6 +72,7 @@ pub struct Windows {
     metadata: ArrowReaderMetadata,
     /// The leaves to read, by the top-level columns that they are of.
     columns: Vec<Vec<usize>>,
+    how: Reading,
     /// Rows per window.
     rows: usize,
     /// About how much a row takes in Arrow's format.
@@ -65,19 +80,19 @@ pub struct Windows {
 }
 
 impl Windows {
-    /// To read `columns` of the file with `metadata` in windows of this `size`.
-    pub fn new(metadata: ArrowReaderMetadata, columns: &ProjectionMask, size: WindowSize) -> Self {
+    /// To read `columns` of the file with `metadata`.
+    pub fn new(metadata: ArrowReaderMetadata, columns: &ProjectionMask, how: Reading) -> Self {
         let schema = metadata.parquet_schema();
         let mut leaves: Vec<Vec<usize>> = vec![vec![]; schema.root_schema().get_fields().len()];
         for leaf in (0..schema.num_columns()).filter(|leaf| columns.leaf_included(*leaf)) {
             leaves[schema.get_column_root_idx(leaf)].push(leaf);
         }
         leaves.retain(|leaves| !leaves.is_empty());
-        let mut windows = Self { metadata, columns: leaves, rows: 1, row_bytes: 0 };
+        let mut windows = Self { metadata, columns: leaves, how, rows: 1, row_bytes: 0 };
         windows.row_bytes = (0..windows.row_groups()).map(|group| windows.row_bytes_of(group)).max().unwrap_or(0);
         // Texts of unknown length can be far longer than taken here. In the smallest window, that weighs least.
         let known = windows.all_rows().is_some();
-        windows.rows = if known { size.rows_of(windows.row_bytes) } else { size.smallest() };
+        windows.rows = if known { how.window.rows_of(windows.row_bytes) } else { how.window.smallest() };
         windows
     }
 
@@ -132,19 +147,60 @@ impl Windows {
         let rows = usize::try_from(self.group(group).num_rows()).unwrap_or(0);
         let offsets = self.ranges(group).into_iter().map(|range| range.start);
         let parts = Parts(offsets.zip(bytes).collect());
-        RowGroupReader { windows: self.clone(), group, parts, next: 0, rows }
+        let columns =
+            self.open_columns(group).into_iter().map(|open| if open { Column::ToOpen } else { Column::Closed });
+        RowGroupReader { windows: self.clone(), group, parts, columns: columns.collect(), next: 0, rows }
     }
 
-    /// The bytes that reading takes at once: the compressed bytes of a row group, and the rows of two windows, since a
-    /// merge can still have the last one while it gets the next. What decoding a column takes for a moment isn't in it.
+    /// The bytes that reading takes at once: the compressed bytes of a row group, the readers that stay open, and the
+    /// rows of [`Reading::at_once`] windows. What decoding a column takes for a moment isn't in it.
     pub fn memory(&self) -> usize {
         (0..self.row_groups()).map(|group| self.memory_of(group)).max().unwrap_or(0)
     }
 
     fn memory_of(&self, group: usize) -> usize {
-        let rows = usize::try_from(self.group(group).num_rows()).unwrap_or(0).min(2 * self.rows);
+        let rows = usize::try_from(self.group(group).num_rows()).unwrap_or(0).min(self.how.at_once * self.rows);
         let fetched: u64 = self.ranges(group).iter().map(|range| range.end - range.start).sum();
-        rows.saturating_mul(self.row_bytes).saturating_add(usize::try_from(fetched).unwrap_or(usize::MAX))
+        let open = self.open_columns(group).into_iter().zip(0..).filter(|(open, _)| *open);
+        let open: usize = open.map(|(_, column)| self.reader_bytes(group, column)).sum();
+        let held = open.saturating_add(usize::try_from(fetched).unwrap_or(usize::MAX));
+        rows.saturating_mul(self.row_bytes).saturating_add(held)
+    }
+
+    /// Which of the columns keep their reader for all windows of a row group. It saves the more, the more it holds, so
+    /// any of them will do.
+    fn open_columns(&self, group: usize) -> Vec<bool> {
+        let several = usize::try_from(self.group(group).num_rows()).is_ok_and(|rows| rows > self.rows);
+        let mut room = if several { self.how.open } else { 0 };
+        let open = (0..self.columns.len()).map(|column| {
+            let left = room.checked_sub(self.reader_bytes(group, column));
+            room = left.unwrap_or(room);
+            several && left.is_some()
+        });
+        open.collect()
+    }
+
+    /// About how much a reader of a column holds: a page of each leaf, and the dictionary.
+    fn reader_bytes(&self, group: usize, column: usize) -> usize {
+        let bytes = self.columns[column].iter().map(|&leaf| {
+            let chunk = self.group(group).column(leaf);
+            let all = chunk.uncompressed_size().unsigned_abs();
+            let dictionary = chunk.dictionary_page_offset().map_or(0, |start| chunk.data_page_offset() - start);
+            let dictionary = dictionary.unsigned_abs() * all / chunk.compressed_size().unsigned_abs().max(1);
+            let values = chunk.num_values().unsigned_abs().max(1);
+            let rows = self.page_rows(group, leaf).unwrap_or(values).min(values);
+            dictionary + (all.saturating_sub(dictionary) * rows / values).min(PAGE_BYTES)
+        });
+        usize::try_from(bytes.sum::<u64>()).unwrap_or(usize::MAX)
+    }
+
+    /// How many rows a page of a leaf has at most, if that's known.
+    fn page_rows(&self, group: usize, leaf: usize) -> Option<u64> {
+        let metadata = self.metadata.metadata();
+        if let Some(pages) = metadata.offset_index().and_then(|index| index[group].get(leaf)) {
+            return pages.page_locations.get(1).map(|page| page.first_row_index.unsigned_abs());
+        }
+        crate::file::written_by_timelake(metadata).then_some(crate::file::DATA_PAGE_ROWS as u64)
     }
 
     fn group(&self, group: usize) -> &RowGroupMetaData {
@@ -185,23 +241,54 @@ fn text_bytes(chunk: &ColumnChunkMetaData) -> Option<u64> {
 }
 
 /// The rows of a row group in batches of a window ([`Windows::read`]).
-#[derive(Debug)]
 pub struct RowGroupReader {
     windows: Windows,
     group: usize,
     parts: Parts,
+    /// The readers of the windows' columns.
+    columns: Vec<Column>,
     next: usize,
     rows: usize,
 }
 
+impl std::fmt::Debug for RowGroupReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { group, next, rows, .. } = self;
+        f.debug_struct("RowGroupReader")
+            .field("group", group)
+            .field("next", next)
+            .field("rows", rows)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How a column is read.
+enum Column {
+    /// With one reader for all windows, before the first one.
+    ToOpen,
+    Open(ParquetRecordBatchReader),
+    /// With a reader for each window.
+    Closed,
+}
+
 impl RowGroupReader {
     /// The rows from `self.next` on, `rows` of them, column by column.
-    fn window(&self, rows: usize) -> WriteResult<RecordBatch> {
+    fn window(&mut self, rows: usize) -> WriteResult<RecordBatch> {
         let (mut fields, mut columns) = (vec![], vec![]);
-        for leaves in &self.windows.columns {
-            let reader = self.column(leaves, rows)?;
-            fields.push(reader.schema().field(0).clone());
-            let parts = reader.map(|batch| Ok(Arc::clone(batch?.column(0)))).collect::<Result<Vec<_>, ArrowError>>()?;
+        for column in 0..self.columns.len() {
+            if matches!(self.columns[column], Column::ToOpen) {
+                self.columns[column] = Column::Open(self.reader(column, self.rows, self.windows.rows)?);
+            }
+            let (schema, parts) = match &mut self.columns[column] {
+                Column::Open(reader) => (reader.schema(), reader.next().into_iter().collect()),
+                _ => {
+                    let reader = self.reader(column, rows, rows)?;
+                    (reader.schema(), reader.collect::<Vec<_>>())
+                }
+            };
+            fields.push(schema.field(0).clone());
+            let parts = parts.into_iter().map(|batch| Ok(Arc::clone(batch?.column(0))));
+            let parts = parts.collect::<Result<Vec<_>, ArrowError>>()?;
             columns.push(match parts.as_slice() {
                 [column] => Arc::clone(column),
                 parts => concat(&parts.iter().map(ArrayRef::as_ref).collect::<Vec<_>>())?,
@@ -211,16 +298,17 @@ impl RowGroupReader {
         Ok(RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), columns, &options)?)
     }
 
-    /// A reader of the window for the top-level column with these `leaves`.
-    fn column(&self, leaves: &[usize], rows: usize) -> Result<ParquetRecordBatchReader, ParquetError> {
+    /// A reader of a top-level column, for `rows` rows from `self.next` on.
+    fn reader(&self, column: usize, rows: usize, at_once: usize) -> Result<ParquetRecordBatchReader, ParquetError> {
         let metadata = self.windows.metadata.clone();
-        let columns = ProjectionMask::leaves(metadata.parquet_schema(), leaves.iter().copied());
+        let leaves = self.windows.columns[column].iter().copied();
+        let columns = ProjectionMask::leaves(metadata.parquet_schema(), leaves);
         let selection = RowSelection::from(vec![RowSelector::skip(self.next), RowSelector::select(rows)]);
         ParquetRecordBatchReaderBuilder::new_with_metadata(self.parts.clone(), metadata)
             .with_projection(columns)
             .with_row_groups(vec![self.group])
             .with_row_selection(selection)
-            .with_batch_size(rows)
+            .with_batch_size(at_once)
             .build()
     }
 }
@@ -238,6 +326,7 @@ impl Iterator for RowGroupReader {
         self.next = if window.is_ok() { self.next + rows } else { self.rows };
         if self.next == self.rows {
             self.parts = Parts::default();
+            self.columns = vec![];
         }
         Some(window)
     }
@@ -335,7 +424,12 @@ mod tests {
         let metadata = ArrowReaderMetadata::load(file, ArrowReaderOptions::default()).unwrap();
         let roots: Vec<_> = columns.iter().map(|name| metadata.schema().index_of(name).unwrap()).collect();
         let mask = ProjectionMask::roots(metadata.parquet_schema(), roots);
-        Windows::new(metadata, &mask, WindowSize { rows, bytes: usize::MAX })
+        Windows::new(metadata, &mask, reading(rows, 0))
+    }
+
+    /// Windows of `rows` rows, two at once, with readers of `open` bytes that stay.
+    fn reading(rows: usize, open: usize) -> Reading {
+        Reading { window: WindowSize { rows, bytes: usize::MAX }, open, at_once: 2 }
     }
 
     #[test]
@@ -362,11 +456,26 @@ mod tests {
     fn windows_have_the_rows_of_the_file() {
         let rows = rows(4000);
         let file = file(&rows);
-        for size in [1, 70, 100, 333, 1500, 10_000] {
-            let batches = read(&file, &windows(&file, &ALL, size));
+        let mut memory = vec![];
+        // No reader stays open, some do, or all.
+        for (size, open) in [1, 70, 100, 333, 1500, 10_000].into_iter().flat_map(|n| [(n, 0), (n, 9000), (n, 1 << 20)])
+        {
+            let mut windows = windows(&file, &ALL, size);
+            windows.how.open = open;
+            let batches = read(&file, &windows);
             assert!(batches.iter().all(|batch| batch.num_rows() <= size));
             let read = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
-            assert_eq!(read.columns(), rows.columns(), "{size} rows at once");
+            assert_eq!(read.columns(), rows.columns(), "{size} rows at once, {open} bytes of readers");
+            let stay = windows.open_columns(0).into_iter().filter(|open| *open).count();
+            memory.push((size, stay, windows.memory()));
+        }
+        for open in memory.chunks(3) {
+            let (stay, memory): (Vec<_>, Vec<_>) = open.iter().map(|(_, stay, memory)| (*stay, *memory)).unzip();
+            // With one window, there is nothing to keep them for.
+            let one_window = open[0].0 >= 1500;
+            assert_eq!((stay[0], stay[2]), (0, if one_window { 0 } else { 6 }), "{memory:?}");
+            assert_eq!((1..6).contains(&stay[1]), !one_window);
+            assert!(memory[1] - memory[0] <= 9000 && memory[1] <= memory[2]);
         }
     }
 
@@ -437,12 +546,12 @@ mod tests {
             writer.write(&rows).unwrap();
             Bytes::from(writer.into_inner().unwrap())
         };
-        let size = WindowSize { rows: 1000, bytes: usize::MAX };
+        let how = reading(1000, 0);
         let (short, plain) = (written(true), written(false));
         for (file, told) in [(&short, false), (&plain, true)] {
             let counted = windows(file, &["text"], 1000);
             assert_eq!(counted.all_rows(), Some(4000 * 54 + 500));
-            let uncounted = Windows::new(without_text_bytes(file), &ProjectionMask::all(), size);
+            let uncounted = Windows::new(without_text_bytes(file), &ProjectionMask::all(), how);
             assert_eq!(uncounted.all_rows().is_some(), told);
             assert!(uncounted.row_bytes() >= counted.row_bytes(), "{}", uncounted.row_bytes());
         }
@@ -462,8 +571,8 @@ mod tests {
             let mut writer = ArrowWriter::try_new(vec![], rows.schema(), Some(properties)).unwrap();
             writer.write(&rows).unwrap();
             let file = Bytes::from(writer.into_inner().unwrap());
-            let size = WindowSize { rows: 1600, bytes: usize::MAX };
-            let windows = Windows::new(without_text_bytes(&file), &ProjectionMask::all(), size);
+            let how = reading(1600, 0);
+            let windows = Windows::new(without_text_bytes(&file), &ProjectionMask::all(), how);
             assert_eq!(windows.all_rows(), None);
 
             let batches = read(&file, &windows);

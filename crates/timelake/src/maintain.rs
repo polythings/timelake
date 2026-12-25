@@ -26,8 +26,8 @@ use timelake_format::maintain::{
 pub use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::merge::{Merge, MergeOptions, Step};
 use timelake_format::rows::align_batch;
-use timelake_format::sort::{Hold, OrderCheck, RunSorter, SortedRows, key_columns};
-use timelake_format::windows::{RowGroupReader, WindowSize, Windows};
+use timelake_format::sort::{Hold, OrderCheck, RunSize, RunSorter, SortedRows, key_columns};
+use timelake_format::windows::{Reading, RowGroupReader, WindowSize, Windows};
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tokio::task::JoinSet;
 
@@ -40,17 +40,21 @@ use crate::summary;
 use crate::table::{LiveEntry, Table};
 use crate::write::{PartitionWriter, file_partition, writer_properties};
 
-/// What is decoded of a data file at once for compaction: a page of the files that the engine writes.
-const WINDOW: WindowSize = WindowSize { rows: timelake_format::file::DATA_PAGE_ROWS, bytes: 16 << 20 };
+/// What is decoded of a data file at once for compaction: a page of the files that the engine writes, or less if rows
+/// are wide. The merge has a window, the next one waits, and the one after that is being decoded ([`READ_AHEAD`]).
+const WINDOW: Reading = Reading {
+    window: WindowSize { rows: timelake_format::file::DATA_PAGE_ROWS, bytes: 4 << 20 },
+    open: 16 << 20,
+    at_once: 3,
+};
 /// Batches each input of a compaction reads ahead of the merge (decoding overlaps merging).
 const READ_AHEAD: usize = 1;
 /// Rows per batch the merge hands the writer.
 const MERGED_BATCH_ROWS: usize = 64 * 1024;
-/// How much of a file that isn't in order is sorted at once, in bytes of Arrow's format. The next run is read while one is
-/// sorted.
-const RUN_BYTES: usize = 64 << 20;
+/// How much of a file that isn't in order is sorted at once. The next run is read while one is sorted.
+const RUN: RunSize = RunSize { bytes: 64 << 20, open: 2 << 20 };
 /// How many bytes of runs are sorted at once if there is room for the rows of all files of a merge.
-const SORTING_BYTES: usize = 4 * RUN_BYTES;
+const SORTING_BYTES: usize = 4 * RUN.bytes;
 /// Groups compaction rewrites at once, at most: each holds the row group it is writing.
 const CONCURRENT_REWRITES: usize = 4;
 /// How many manifest lists or manifests expiry reads at once.
@@ -511,7 +515,7 @@ async fn rewrite_partition<'a>(
                 let rows = if let Some(rows) = sorted[file].take() {
                     Some(rows).filter(|rows| rows.held <= room)
                 } else {
-                    let sorter = RunSorter::new(table.schema(), order.clone(), hold, RUN_BYTES, room);
+                    let sorter = RunSorter::new(table.schema(), order.clone(), hold, RUN, room);
                     in_task(sort(opened[file].rows(table.schema()), sorter, None)).await?
                 };
                 pieces.sorted(rows.as_ref().map(|rows| rows.held));
@@ -560,13 +564,13 @@ async fn sort_at_once(
     let room = room.saturating_sub(others);
     let together = Arc::new(Together { room, held: AtomicUsize::new(0) });
     let to_sort = || files.iter().zip(checked).enumerate().filter(|(_, (_, checked))| checked.to_sort);
-    let run = |file: &PieceFile| file.rows.map_or(RUN_BYTES, |rows| rows.clamp(1, RUN_BYTES));
+    let run = |file: &PieceFile| file.rows.map_or(RUN.bytes, |rows| rows.clamp(1, RUN.bytes));
     let largest = to_sort().map(|(_, (_, checked))| run(checked)).max().unwrap_or(1);
     let order = table.contract().write_order();
     // The futures are created up front so the returned future stays `Send`.
     let sorts: Vec<_> = to_sort()
         .map(|(i, (file, _))| {
-            let sorter = RunSorter::new(table.schema(), order.clone(), Hold::Rows, RUN_BYTES, room);
+            let sorter = RunSorter::new(table.schema(), order.clone(), Hold::Rows, RUN, room);
             let sort = sort(file.rows(table.schema()), sorter, Some(Arc::clone(&together)));
             async move { Ok::<_, Error>((i, in_task(sort).await?)) }
         })

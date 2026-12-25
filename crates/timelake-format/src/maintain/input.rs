@@ -13,16 +13,17 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataR
 use crate::error::WriteResult;
 use crate::footer;
 use crate::rows::align_batch;
-use crate::sort::{Hold, OrderCheck, RunSorter, SortedRows, key_columns};
+use crate::sort::{Hold, OrderCheck, RunSize, RunSorter, SortedRows, key_columns};
 use crate::store::Host;
 use crate::table::TableState;
-use crate::windows::{RowGroupReader, WindowSize, Windows};
+use crate::windows::{Reading, RowGroupReader, WindowSize, Windows};
 
-/// How much of an input that isn't in order is sorted at once, in bytes of Arrow's format: less than in the engine,
-/// since a Worker has 128 MB.
-const RUN_BYTES: usize = 16 << 20;
-/// What is decoded of an input at once: a page of the files written from WebAssembly.
-const WINDOW: WindowSize = WindowSize { rows: crate::file::WASM_DATA_PAGE_ROWS, bytes: 2 << 20 };
+/// How much of an input that isn't in order is sorted at once: less than in the engine, since a Worker has 128 MB.
+const RUN: RunSize = RunSize { bytes: 16 << 20, open: 0 };
+/// What is decoded of an input at once: a page of the files written from WebAssembly. There is no room for readers of
+/// each input that stay open. The merge can still have a window while it gets the next.
+const WINDOW: Reading =
+    Reading { window: WindowSize { rows: crate::file::WASM_DATA_PAGE_ROWS, bytes: 2 << 20 }, open: 0, at_once: 2 };
 
 /// One input of a compaction. It fetches a row group at a time, with one request unless other columns are between
 /// those that it reads, and decodes it in [`Windows`].
@@ -81,7 +82,7 @@ impl Input {
         (room, hold): (usize, Hold),
     ) -> WriteResult<Option<SortedRows>> {
         let mut rows = self.again(self.windows.clone());
-        let mut sorter = RunSorter::new(table.schema.clone(), order.to_vec(), hold, RUN_BYTES, room);
+        let mut sorter = RunSorter::new(table.schema.clone(), order.to_vec(), hold, RUN, room);
         while let Some(batch) = rows.next_in_file(host, &table.schema).await? {
             if let Some(run) = sorter.push(batch)
                 && !sorter.add(run.sort()?)
