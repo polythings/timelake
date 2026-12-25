@@ -43,6 +43,8 @@ use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
 use crate::{background, head, lvi, summary};
 
+#[cfg(test)]
+mod crash;
 mod put;
 mod verify;
 
@@ -233,7 +235,7 @@ impl Attempts {
 /// one), to try a commit on again. An error if the table was dropped, or if another one is there: its
 /// schema and settings may differ.
 pub(crate) async fn rebase(base: &Table, newest: Option<VersionId>) -> Result<Table> {
-    let (lake, name) = (base.lake(), base.name());
+    let (lake, name, asked) = (base.lake(), base.name(), std::time::Instant::now());
     let mut table = match newest {
         Some(newest) => lake.load_from(name, newest.version).await?,
         None => lake.load(name).await?,
@@ -252,7 +254,7 @@ pub(crate) async fn rebase(base: &Table, newest: Option<VersionId>) -> Result<Ta
     if !table.same_table(base) {
         return Err(replaced(base, Some(&table.id())));
     }
-    lake.remember(&table);
+    lake.remember(&table, asked);
     Ok(table)
 }
 
@@ -306,20 +308,25 @@ pub(crate) fn writable(table: &Table) -> Result<()> {
     table.contract().check_writable().map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
 }
 
-/// Refuses to write rows, or to rewrite them, if [`writable`] does, or if Timelake can't tell which
-/// columns make two rows duplicates. The table's properties can still change: the way out.
+/// Refuses to write rows, or to rewrite them, if [`writable`] does, if Timelake can't tell which columns make two rows
+/// duplicates, or if the table is partitioned in another way than its settings say. The table's properties can still
+/// change: the way out.
 pub(crate) fn rows_writable(table: &Table) -> Result<()> {
     writable(table)?;
-    table.contract().check_keys().map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
+    let (contract, spec) = (table.contract(), table.metadata().default_partition_spec_id());
+    let writable = contract.check_keys().and_then(|()| contract.check_partitioning(spec));
+    writable.map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
 }
 
 /// Idempotency: an append whose batch id is already in the table's history (the current snapshot
 /// and its ancestors, so not snapshots a rollback left behind) is a no-op.
 fn is_duplicate(base: &Table, change: &Change, props: &HashMap<String, String>) -> bool {
-    let Some(id) = change.batch_id(props) else { return false };
-    let ids =
-        |s: &SnapshotRef| s.summary().additional_properties.get(summary::BATCH_ID).is_some_and(|known| known == id);
-    history(base).any(ids)
+    change.batch_id(props).is_some_and(|id| snapshot_of_batch(base, id).is_some())
+}
+
+/// The snapshot of the append with the batch id `id`, if the table's history has it.
+pub(crate) fn snapshot_of_batch<'t>(table: &'t Table, id: &str) -> Option<&'t SnapshotRef> {
+    history(table).find(|s| s.summary().additional_properties.get(summary::BATCH_ID).is_some_and(|known| known == id))
 }
 
 /// How publishing a version went.
@@ -349,6 +356,7 @@ async fn publish(
     // Built first: metadata this Timelake can't load is never committed.
     let mut table =
         Table::new(base.lake().clone(), base.name().clone(), base.location().to_string(), version, metadata)?;
+    let asked = std::time::Instant::now();
     let sent = put_version(base.lake().storage(), &uri, version, &bytes).await;
     table = table.read_from(sent.e_tag.clone());
     let newest = match confirm(base, base_tag, &table, &bytes, sent).await {
@@ -363,7 +371,7 @@ async fn publish(
     if let Some(files) = files {
         table = table.with_files(files);
     }
-    base.lake().remember(&table);
+    base.lake().remember(&table, asked);
     // Where newer versions exist, their writers update both, and this one may have expired.
     if newest == version {
         update_hint(&table);
@@ -577,6 +585,9 @@ impl<'a> SnapshotWriter<'a> {
         }
 
         let current = self.base.manifests().await?;
+        let contract = self.base.contract();
+        let partitioned = current.iter().try_for_each(|m| contract.check_manifest_partitioning(m.partition_spec_id));
+        partitioned.map_err(|e| Error::invalid(format!("{}: {e}", self.base.name())))?;
         let removed: HashSet<&str> = self.change.removed().iter().map(ManifestEntry::path).collect();
         let ManifestPlan::Rewrite { merge } = manifest_plan(removed.len(), current.len(), out.new.len()) else {
             out.carried = current.to_vec();

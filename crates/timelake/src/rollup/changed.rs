@@ -16,7 +16,6 @@ use crate::maintain::is_not_found;
 use crate::query::time::DAY_MICROS;
 use crate::ranges::{FAR, Ranges, ceil, floor, merge};
 use crate::table::{LiveEntry, Table};
-use crate::write::file_partition;
 use crate::{Chunk, property, summary};
 
 /// The current snapshot of `table` and those before it, newest first, and what each did to the rows that were there.
@@ -137,7 +136,7 @@ impl FilesOf {
 /// The time of the partition that a file of `manifest` is in.
 fn partition_of(table: &Table, manifest: &ManifestFile, file: &LiveEntry) -> Option<Range<i64>> {
     let of_table = manifest.partition_spec_id == table.metadata().default_partition_spec_id();
-    partition_times(table, file_partition(&file.data_file).filter(|_| of_table)?)
+    partition_times(table, table.partition_of(file).filter(|_| of_table)?)
 }
 
 /// The time of the rows in a file of `manifest`. One with deletes applies to the rows of its partition.
@@ -238,7 +237,7 @@ async fn miscounted(
     // The end of each, how many rows it has, and how many the rollup counts.
     let mut rows: BTreeMap<i64, (i64, u64, u64)> = BTreeMap::new();
     for f in files.iter().filter(|f| f.sequence_number <= after) {
-        if let Some(unit) = file_partition(&f.data_file).and_then(unit_of) {
+        if let Some(unit) = raw.partition_of(f).and_then(unit_of) {
             rows.entry(unit.start).or_insert((unit.end, 0, 0)).1 += f.data_file.record_count();
         }
     }

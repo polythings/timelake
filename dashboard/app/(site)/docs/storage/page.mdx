@@ -85,7 +85,7 @@ Object stores charge per request as well as per GB. On AWS S3 Standard (us-east-
 | PUT | 2 | the version hint and the head, in the background |
 | GET | 2 | the head’s first bytes (so it never moves backwards) and the new file’s footer, in the background |
 
-So about 7 PUTs, 1 LIST, 2 GETs, and 1 HEAD: at one append per second, about $3.50 a day on S3. Each extra partition adds 1 PUT (and 1 GET for its footer); a large file is uploaded in parts. Inline maintenance adds the reads and writes of the files it compacts. With `timelake.head-format=none` a table has no head: 1 PUT and 2 GETs fewer per commit, and slower first queries. The WebAssembly writer also GETs `vN.metadata.json` once, with the LIST. If another writer commits right after or before, the check reads its metadata file (1 GET), and a retry may read one more. After a server error or a timeout, the conditional PUT is sent again, each time after a GET that looks for the file. A LIST covers 1,000 metadata files; a table has far fewer unless it keeps thousands of snapshots. In [S3 directory buckets](#s3-directory-buckets), a commit takes more of them.
+So about 7 PUTs, 1 LIST, 2 GETs, and 1 HEAD: at one append per second, about $3.50 a day on S3. Each extra partition adds 1 PUT (and 1 GET for its footer); a large file is uploaded in parts. Inline maintenance adds the reads and writes of the files it compacts. With `timelake.head-format=none` a table has no head: 1 PUT and 2 GETs fewer per commit, and slower first queries. The WebAssembly writer also GETs `vN.metadata.json` once, with the LIST. If it opened the table when there was no head of the newest version, its commit also reads manifests for the new one: 1 GET for each append since the outdated head, or 1 GET for each manifest of the table (at most about 8) if there is no head. The table setting [`head-read-bytes`](/docs/settings) limits that to 4 MiB; with `0`, it reads none, and leaves no head until a commit merges the manifests. If another writer commits right after or before, the check reads its metadata file (1 GET), and a retry may read one more. After a server error or a timeout, the conditional PUT is sent again, each time after a GET that looks for the file. A LIST covers 1,000 metadata files; a table has far fewer unless it keeps thousands of snapshots. In [S3 directory buckets](#s3-directory-buckets), a commit takes more of them.
 
 **Storing.** S3 Standard storage costs $0.023 per GB-month; an EBS gp3 disk, where a database keeps its data, costs $0.08. In the [TimescaleDB comparison](https://github.com/polythings/timelake/blob/main/bench/results/TIMESCALE.md) the same TSBS IoT data took 413 MB in TimescaleDB’s columnstore and 228 MB of Parquet in Timelake: about 6× less to keep in the bucket, before counting the server the database runs on.
 
@@ -164,6 +164,8 @@ Two things take memory whatever the budget:
 - **The newest version of each table the lake object loaded** (at most 1,024 tables), with the list of its data files and their column statistics: about 0.1 MB for a file of 300 columns.
 - **The footers of a running query.** A query gets the footers of all files left after pruning before it starts, and keeps them until it ends. That includes files it turns out not to need, such as the older ones under `ORDER BY time DESC LIMIT 10`.
 
+Queries that need the same table or metadata file at the same time read it once. A dashboard that opens with 20 panels on one table loads the table once, not 20 times. If such a load fails, the query that started it gets the error, and each query that waited for it loads the table itself. A query can join a load that began before it. If that was longer ago than `version-check-interval` allows, the query also checks for a newer version, so it sees every commit made before it started if the interval is 0.
+
 With `0`, or a budget much smaller than the metadata in use, a process that commits often sends more requests: each commit reads the last-value index again, and for the new head it reads the head it replaces (instead of a footer from each file) and the footers of at most one file besides those it wrote. A process that makes one commit needs none of this again, and loses nothing with `0`.
 
 ## Conditional writes are required
@@ -179,7 +181,7 @@ Before an opened lake creates its first table, Timelake writes an object of its 
 | Store | Conditional writes |
 | --- | --- |
 | Local disk, RustFS | Tested by CI on every change, with several writers that commit at once. |
-| AWS S3 | Used by the weekly [benchmark](/benchmarks), with one writer per table. |
+| AWS S3 | Tested by hand in December 2026, with up to 16 writers that committed to one table at once. The weekly [benchmark](/benchmarks) uses it with one writer per table. |
 | S3 Express One Zone | Tested by hand in December 2026, with six writers that committed at once (see [below](#s3-directory-buckets)). |
 | Tigris, GCS, Azure Blob Storage, Cloudflare R2, and MinIO | Documented by the stores, not tested with several Timelake writers. For Tigris, see below. |
 | Wasabi, Backblaze B2 | Not mentioned in their documentation, and not tested. See [Object stores](/docs/storage/stores#wasabi). |

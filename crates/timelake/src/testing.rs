@@ -15,6 +15,7 @@ use arrow::array::{Float64Array, Int32Array, RecordBatch, TimestampMicrosecondAr
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use async_trait::async_trait;
 use bytes::Bytes;
+use datafusion::catalog::{CatalogProvider, MemTable, MemoryCatalogProvider, MemorySchemaProvider};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
@@ -26,7 +27,7 @@ use object_store::{
 };
 use tokio::sync::oneshot;
 
-use iceberg::spec::{DataFileBuilder, Struct};
+use iceberg::spec::{DataFile, DataFileBuilder, Struct};
 use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
 use timelake_format::file;
@@ -213,11 +214,12 @@ async fn pass(gates: &Mutex<Vec<Gate>>, op: Op, path: &str) {
 /// Which paths a listing leaves out.
 type Hidden = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// An in-memory store with switchable faults, gates and latency, which counts the multipart
-/// uploads left open.
-#[derive(Default)]
+/// A store, in memory unless a test says otherwise, with switchable faults, gates and latency, which counts the
+/// multipart uploads left open.
 pub(crate) struct FaultyStore {
-    inner: Arc<InMemory>,
+    inner: Arc<dyn ObjectStore>,
+    /// The same, if it is in memory.
+    memory: Option<Arc<InMemory>>,
     requests: Arc<Mutex<Requests>>,
     faults: Arc<Mutex<Vec<Fault>>>,
     gates: Arc<Mutex<Vec<Gate>>>,
@@ -236,7 +238,35 @@ impl fmt::Debug for FaultyStore {
     }
 }
 
+impl Default for FaultyStore {
+    fn default() -> Self {
+        Self::in_memory(InMemory::new())
+    }
+}
+
 impl FaultyStore {
+    /// The objects of `inner`, with no faults, and nothing counted.
+    pub(crate) fn on(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            memory: None,
+            requests: Arc::default(),
+            faults: Arc::default(),
+            gates: Arc::default(),
+            latency: Arc::default(),
+            open_uploads: Arc::default(),
+            deleted: Arc::default(),
+            read: Arc::default(),
+            hidden: Arc::default(),
+            no_e_tags: Arc::default(),
+        }
+    }
+
+    fn in_memory(objects: InMemory) -> Self {
+        let objects = Arc::new(objects);
+        Self { memory: Some(objects.clone()), ..Self::on(objects) }
+    }
+
     /// Every path a delete was asked for, in order (whether it existed or not).
     pub(crate) fn deleted(&self) -> Vec<String> {
         self.deleted.lock().unwrap_or_else(PoisonError::into_inner).clone()
@@ -329,9 +359,9 @@ impl FaultyStore {
         self.hidden.lock().unwrap_or_else(PoisonError::into_inner).extend(versions.into_iter().map(newer));
     }
 
-    /// A store with the same objects, no faults, and nothing counted.
+    /// A store with the same objects, no faults, and nothing counted. Only of one in memory.
     pub(crate) fn fork(&self) -> Arc<Self> {
-        Arc::new(Self { inner: Arc::new(self.inner.fork()), ..Self::default() })
+        Arc::new(Self::in_memory(self.memory.as_ref().expect("the objects are in memory").fork()))
     }
 
     /// Every object path in the store.
@@ -634,12 +664,7 @@ pub(crate) async fn append_inserted_at(table: &Table, batches: &[RecordBatch], m
 }
 
 /// Data files of `table` with `batches`, inserted at `micros`, that no commit has.
-pub(crate) async fn new_files(
-    table: &Table,
-    batches: &[RecordBatch],
-    micros: i64,
-    uploads: &Uploads,
-) -> Vec<iceberg::spec::DataFile> {
+pub(crate) async fn new_files(table: &Table, batches: &[RecordBatch], micros: i64, uploads: &Uploads) -> Vec<DataFile> {
     let props = writer_properties(table).unwrap();
     let mut files = vec![];
     for (partition, batches) in sort_and_split(&table.schema(), table.contract(), batches, micros).unwrap() {
@@ -748,24 +773,30 @@ async fn append_as(table: &Table, partition: Option<i32>, batch: RecordBatch, an
         let bytes = rewrite(&storage.read(f.file_path()).await.unwrap());
         let size = bytes.len() as u64;
         storage.write(f.file_path(), bytes).await.unwrap();
-        let mut file = DataFileBuilder::default();
-        file.content(f.content_type())
-            .file_path(f.file_path().to_string())
-            .file_format(f.file_format())
-            .partition(f.partition().clone())
-            .partition_spec_id(spec_id)
-            .record_count(f.record_count())
-            .file_size_in_bytes(size)
-            .column_sizes(f.column_sizes().clone())
-            .value_counts(f.value_counts().clone())
-            .null_value_counts(f.null_value_counts().clone())
-            .nan_value_counts(f.nan_value_counts().clone())
-            .lower_bounds(f.lower_bounds().clone())
-            .upper_bounds(f.upper_bounds().clone());
+        let mut file = builder_of(&f);
+        file.partition_spec_id(spec_id).file_size_in_bytes(size);
         change(&mut file, table);
         files.push(file.build().unwrap());
     }
     commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+}
+
+/// A builder of the manifest entry of `f`, without its partitioning and its sort order.
+pub(crate) fn builder_of(f: &DataFile) -> DataFileBuilder {
+    let mut file = DataFileBuilder::default();
+    file.content(f.content_type())
+        .file_path(f.file_path().to_string())
+        .file_format(f.file_format())
+        .partition(f.partition().clone())
+        .record_count(f.record_count())
+        .file_size_in_bytes(f.file_size_in_bytes())
+        .column_sizes(f.column_sizes().clone())
+        .value_counts(f.value_counts().clone())
+        .null_value_counts(f.null_value_counts().clone())
+        .nan_value_counts(f.nan_value_counts().clone())
+        .lower_bounds(f.lower_bounds().clone())
+        .upper_bounds(f.upper_bounds().clone());
+    file
 }
 
 /// Commits table properties that nothing checks.
@@ -786,14 +817,17 @@ pub(crate) async fn change_metadata(table: &Table, change: impl FnOnce(&mut Valu
     storage.write(&uri(table.version() + 1), metadata.to_string().into()).await.unwrap();
 }
 
-/// Commits a schema made from the fields of `table`.
+/// Commits a schema made from the fields that `table` has now.
 pub(crate) async fn change_fields(table: &Table, change: impl FnOnce(&mut Vec<Value>)) {
     change_metadata(table, |metadata| {
-        let mut schema = metadata["schemas"].as_array().unwrap().last().unwrap().clone();
-        let id = schema["schema-id"].as_i64().unwrap() + 1;
+        let current = metadata["current-schema-id"].clone();
+        // They are written in any order.
+        let schemas = metadata["schemas"].as_array_mut().unwrap();
+        let mut schema = schemas.iter().find(|s| s["schema-id"] == current).unwrap().clone();
+        let id = schemas.iter().filter_map(|s| s["schema-id"].as_i64()).max().unwrap() + 1;
         schema["schema-id"] = json!(id);
         change(schema["fields"].as_array_mut().unwrap());
-        metadata["schemas"].as_array_mut().unwrap().push(schema);
+        schemas.push(schema);
         metadata["current-schema-id"] = json!(id);
         metadata["last-column-id"] = json!(100);
     })
@@ -834,6 +868,18 @@ pub(crate) fn faulty_lake() -> (Lake, Arc<FaultyStore>) {
 pub(crate) async fn answer(s: &Session, sql: &str) -> Result<String> {
     let rows = s.sql(sql).await?.collect().await?;
     Ok(arrow::util::pretty::pretty_format_batches(&rows)?.to_string())
+}
+
+/// Makes `rows` the table `memory.t.<name>` of `s`, which isn't one of the lake.
+pub(crate) fn memory_table(s: &Session, name: &str, rows: RecordBatch) {
+    let catalog = s.context().catalog("memory").unwrap_or_else(|| {
+        let catalog: Arc<dyn CatalogProvider> = Arc::new(MemoryCatalogProvider::new());
+        catalog.register_schema("t", Arc::new(MemorySchemaProvider::new())).unwrap();
+        s.context().register_catalog("memory", Arc::clone(&catalog));
+        catalog
+    });
+    let table = MemTable::try_new(rows.schema(), vec![vec![rows]]).unwrap();
+    catalog.schema("t").unwrap().register_table(name.to_string(), Arc::new(table)).unwrap();
 }
 
 /// A query's rows as a text table, from a session on an empty lake: for SQL over literal rows.

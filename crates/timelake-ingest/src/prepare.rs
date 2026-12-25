@@ -16,15 +16,17 @@ use timelake::arrow::array::RecordBatch;
 use timelake::{Lake, Table};
 use tokio::time::Instant;
 
-use crate::commit::Ready;
+use crate::commit::{Origin, Ready};
 use crate::config::{Config, InputConfig, PushConfig};
 use crate::decode::{Decoder, Rejected, Whole, joined, together};
+use crate::destination::AppendError;
 use crate::error::{Error, Result, panic_message};
 use crate::gauge::Share;
 use crate::halves::Halves;
 use crate::memory::{Budget, compact, held};
 use crate::payload::Payload;
 use crate::receipt::Reply;
+use crate::rules::Rules;
 use crate::slices::Slices;
 use crate::stats::{Counters, add};
 use crate::target::Target;
@@ -35,6 +37,7 @@ use crate::transform::{Failure, Transform};
 pub(crate) struct Accepted {
     pub input: usize,
     pub id: Option<String>,
+    pub partition: Option<String>,
     pub payload: Payload,
     /// When it arrived (µs since the epoch).
     pub received_at: i64,
@@ -63,10 +66,20 @@ impl Steps {
         self.current.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// The rules for the schema `table` has, while batches are still read into the one that it had.
+    pub(crate) async fn rules_on(&self, table: &Table) -> Result<Option<Arc<Rules>>, AppendError> {
+        let rules = Rules::new(&self.lake, &self.config, &self.counters, table).await;
+        rules.map(|rules| rules.map(Arc::new)).map_err(|e| match e {
+            Error::Engine(e) => AppendError::Retry(e),
+            e => AppendError::Never(e.to_string()),
+        })
+    }
+
     /// Reads batches into the schema `table` has from now on. Errs if the configuration doesn't
     /// work with it.
     pub(crate) async fn follow(&self, table: &Table) -> Result<(), String> {
-        if self.current().target.is_for(table) {
+        let current = self.current();
+        if current.target.is_for(table) && current.rules.as_ref().is_none_or(|rules| rules.is_for(table)) {
             return Ok(());
         }
         let mut retry = self.counters.retry("read the lake for the table's new schema");
@@ -98,6 +111,7 @@ pub(crate) struct Preparer {
     sources: Vec<Source>,
     transform: Option<Transform>,
     pub target: Target,
+    pub rules: Option<Arc<Rules>>,
     max_batch_bytes: usize,
     max_bad_records: usize,
     counters: Arc<Counters>,
@@ -151,6 +165,7 @@ impl Preparer {
             sources,
             transform,
             target,
+            rules: Rules::new(lake, config, counters, table).await?.map(Arc::new),
             max_batch_bytes: config.limits.max_batch_bytes(),
             max_bad_records: config.limits.max_bad_records,
             counters: counters.clone(),
@@ -165,13 +180,14 @@ impl Preparer {
     /// Whatever is in the batch, something comes of it: rows, or records with the reason they are
     /// rejected.
     pub(crate) async fn prepare(&self, batch: Accepted) -> Ready {
-        let Accepted { input, id, payload, received_at, mut share, reply, .. } = batch;
+        let Accepted { input, id, partition, payload, received_at, mut share, reply, .. } = batch;
         let source = &self.sources[input];
         let read = self.read(source, &payload, received_at);
         let prepared = self.answer(source, id.as_deref(), &payload, read).await;
         drop(payload);
         share.resize(held(&prepared.rows) + prepared.rejected.iter().map(Rejected::size).sum::<usize>());
-        Ready::new(id, source.name.clone(), received_at, prepared, share, reply)
+        let origin = Origin { input: source.name.clone(), id, partition, received_at };
+        Ready::new(origin, prepared, share, reply)
     }
 
     /// What `read` makes of `payload`. The payload is rejected as a whole if it can't be read, also

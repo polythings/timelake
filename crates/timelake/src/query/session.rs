@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
-use arrow::array::{RecordBatch, StringArray, UInt64Array};
+use arrow::array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::TableReference;
 use datafusion::execution::SessionStateBuilder;
@@ -83,8 +83,9 @@ impl Session {
             .with_default_features()
             .with_optimizer_rule(Arc::new(LatestRewrite))
             .with_optimizer_rule(Arc::new(super::newest::NewestFirst))
-            .with_optimizer_rule(Arc::new(super::series_order::SeriesOrder))
+            // Before the rule that sorts readings: rollups answer aggregates of a scan, not of rows that are sorted.
             .with_optimizer_rule(Arc::new(RollupRewrite { routes: routes.clone() }))
+            .with_optimizer_rule(Arc::new(super::series_order::SeriesOrder))
             .with_optimizer_rule(Arc::new(super::shared_state::SharedState))
             .with_optimizer_rule(Arc::new(super::asof::AsofFilterPushdown))
             .with_analyzer_rule(Arc::new(super::asof::AsofRule))
@@ -132,14 +133,21 @@ impl Session {
 
     /// Plans one parsed statement. Statements about rollups run here and return a summary.
     pub async fn execute(&self, statement: Statement) -> Result<DataFrame> {
+        self.plan(statement, Duration::ZERO).await
+    }
+
+    /// Plans `statement` for a query that has already taken `spent` of its timeout.
+    async fn plan(&self, statement: Statement, spent: Duration) -> Result<DataFrame> {
         match statement {
-            Statement::Sql(s) => self.limited(self.plan_sql(*s)).await,
+            Statement::Sql(s) => self.limited(self.plan_sql(*s), spent).await,
             Statement::Rollup(r) => self.execute_rollup(r).await,
         }
     }
 
     /// Runs one parsed statement and counts what it read: files and row groups, cache hits, and requests. Statements
     /// about rollups count no scan, though `CREATE` and `REFRESH` read the table: only the requests and cache lookups.
+    ///
+    /// If another program changes a column of the query while it's planned, this plans it again ([`Error::Outdated`]).
     ///
     /// ```no_run
     /// # async fn demo(session: timelake::Session) -> timelake::Result<()> {
@@ -150,8 +158,24 @@ impl Session {
     /// # Ok(()) }
     /// ```
     pub async fn execute_with_stats(&self, statement: Statement) -> Result<QueryResult> {
-        let before = Shared::now(&self.lake);
-        let (mut state, plan) = self.execute(statement).await?.into_parts();
+        self.collected(|spent| self.plan(statement.clone(), spent)).await
+    }
+
+    /// Runs the query that `plan` makes, and once more if it was outdated. `plan` is told how much of the query's
+    /// timeout is gone, so both share one.
+    async fn collected<P>(&self, plan: impl Fn(Duration) -> P) -> Result<QueryResult>
+    where
+        P: Future<Output = Result<DataFrame>>,
+    {
+        let (before, started) = (Shared::now(&self.lake), tokio::time::Instant::now());
+        match self.collect(plan(Duration::ZERO).await?, &before).await {
+            Err(Error::Outdated(_)) => self.collect(plan(started.elapsed()).await?, &before).await,
+            result => result,
+        }
+    }
+
+    async fn collect(&self, query: DataFrame, before: &Shared) -> Result<QueryResult> {
+        let (mut state, plan) = query.into_parts();
         let schema = Arc::new(plan.schema().as_arrow().clone());
         let planned = Arc::new(PlanCounters::default());
         state.config_mut().set_extension(planned.clone());
@@ -162,58 +186,72 @@ impl Session {
     }
 
     async fn plan_sql(&self, statement: datafusion::sql::parser::Statement) -> Result<DataFrame> {
-        let state = self.ctx.state();
-        let explained = matches!(&statement, datafusion::sql::parser::Statement::Explain(e) if !e.options.analyze);
-        let mut unused = vec![];
-        // DataFusion resolves tables one after another; on object storage each costs several
-        // round trips (version hint, metadata, manifest list, manifests). Load every table the
-        // query references concurrently first, so planning finds them all in cache.
-        if let Ok(references) = state.resolve_table_references(&statement) {
-            // DataFusion lists namespaces and tables synchronously; list them up front instead.
-            let create = matches!(statement, datafusion::sql::parser::Statement::CreateExternalTable(_));
-            if create || references.iter().any(|r| r.schema() == Some(INFORMATION_SCHEMA)) {
-                self.catalog.refresh_listing().await?;
+        let started = Instant::now();
+        let tables = self.load_tables(&statement).await?;
+        let plan = match self.ctx.state().statement_to_plan(statement.clone()).await {
+            // It can name a column that a table only has in a newer version. No scan is there to look for one.
+            Err(_) if self.lake.any_newer(&tables, started).await? => {
+                self.load_tables(&statement).await?;
+                self.ctx.state().statement_to_plan(statement.clone()).await?
             }
-            let default_namespace = &state.config().options().catalog.default_schema;
-            let names: Vec<TableName> = references
-                .iter()
-                .filter(|r| r.catalog().is_none_or(|c| c == CATALOG))
-                .filter_map(|r| TableName::new(r.schema().unwrap_or(default_namespace), r.table()).ok())
-                .collect();
-            let interval = self.version_check_interval();
-            self.catalog.set_interval(interval);
-            futures::future::join_all(names.iter().map(|n| self.prefetch(n, interval))).await;
-            // Finding a table's rollups takes another round trip.
-            if statement::aggregates(&statement, state.aggregate_functions()) {
-                let options = state.config().options();
-                let routes = names.iter().map(|n| prepare(&self.lake, n, options, &self.routes, None));
-                futures::future::join_all(routes).await;
-                if explained {
-                    unused = self.unused_rollups(&names);
-                }
-            }
-        }
-        let plan = state.statement_to_plan(statement).await?;
+            plan => plan?,
+        };
         let frame = self.ctx.execute_logical_plan(plan).await?;
-        if unused.is_empty() {
+        let is_explain = matches!(&statement, datafusion::sql::parser::Statement::Explain(e) if !e.options.analyze);
+        if !is_explain || !statement::aggregates(&statement, self.ctx.state().aggregate_functions()) {
             return Ok(frame);
         }
+        self.with_unused_rollups(frame, &tables).await
+    }
+
+    /// The rows of an `EXPLAIN`, and one more with the rollups of `tables` that no query uses for now, and why, by the
+    /// last [`prepare`].
+    async fn with_unused_rollups(&self, explained: DataFrame, tables: &[Table]) -> Result<DataFrame> {
+        let unused: Vec<_> = {
+            let routes = self.routes.read().unwrap_or_else(PoisonError::into_inner);
+            let of = tables.iter().filter_map(|t| routes.get(t.name()));
+            of.flat_map(|r| r.unused.iter().map(|(name, problem)| format!("{name}: {problem}"))).collect()
+        };
+        if unused.is_empty() {
+            return Ok(explained);
+        }
         // An `EXPLAIN` has to be the whole plan, so it can't be joined with other rows before it runs.
-        let schema = Arc::new(frame.schema().as_arrow().clone());
-        let mut rows = frame.collect().await?;
-        let kinds = StringArray::from(vec!["unused_rollups"]);
-        rows.push(RecordBatch::try_new(
-            schema,
-            vec![Arc::new(kinds), Arc::new(StringArray::from(vec![unused.join("\n")]))],
-        )?);
+        let schema = Arc::new(explained.schema().as_arrow().clone());
+        let mut rows = explained.collect().await?;
+        let row: [ArrayRef; 2] = [vec!["unused_rollups".to_string()], vec![unused.join("\n")]]
+            .map(|of| Arc::new(StringArray::from(of)) as _);
+        rows.push(RecordBatch::try_new(schema, row.to_vec())?);
         Ok(self.ctx.read_batches(rows)?)
     }
 
-    /// The rollups of `tables` that no query uses for now, and why, by the last [`prepare`].
-    fn unused_rollups(&self, tables: &[TableName]) -> Vec<String> {
-        let routes = self.routes.read().unwrap_or_else(PoisonError::into_inner);
-        let of = tables.iter().filter_map(|name| routes.get(name));
-        of.flat_map(|r| r.unused.iter().map(|(name, problem)| format!("{name}: {problem}"))).collect()
+    /// Loads what planning `statement` needs into the lake's caches, and returns the tables it reads.
+    ///
+    /// DataFusion resolves tables one after another; on object storage each costs several round trips (version hint,
+    /// metadata, manifest list, manifests). This loads them all at once.
+    async fn load_tables(&self, statement: &datafusion::sql::parser::Statement) -> Result<Vec<Table>> {
+        let state = self.ctx.state();
+        let Ok(references) = state.resolve_table_references(statement) else { return Ok(vec![]) };
+        // DataFusion lists namespaces and tables synchronously; list them up front instead.
+        let create = matches!(statement, datafusion::sql::parser::Statement::CreateExternalTable(_));
+        if create || references.iter().any(|r| r.schema() == Some(INFORMATION_SCHEMA)) {
+            self.catalog.refresh_listing().await?;
+        }
+        let default_namespace = &state.config().options().catalog.default_schema;
+        let names: Vec<TableName> = references
+            .iter()
+            .filter(|r| r.catalog().is_none_or(|c| c == CATALOG))
+            .filter_map(|r| TableName::new(r.schema().unwrap_or(default_namespace), r.table()).ok())
+            .collect();
+        let interval = self.version_check_interval();
+        self.catalog.set_interval(interval);
+        let tables = futures::future::join_all(names.iter().map(|n| self.prefetch(n, interval))).await;
+        // Finding a table's rollups takes another round trip.
+        if statement::aggregates(statement, state.aggregate_functions()) {
+            let options = state.config().options();
+            let routes = names.iter().map(|n| prepare(&self.lake, n, options, &self.routes, None));
+            futures::future::join_all(routes).await;
+        }
+        Ok(tables.into_iter().flatten().collect())
     }
 
     /// `CREATE`, `DROP` or `REFRESH MATERIALIZED ROLLUP`: one row with the rollup, the rows
@@ -265,9 +303,10 @@ impl Session {
 
     /// Creates rollup `name` defined by `query` and computes it. Returns the rows written.
     async fn create_rollup(&self, name: &TableName, query: &str, options: Options) -> Result<u64> {
-        // Plan the definition as written, not routed to another rollup.
+        // Plan the definition as written: not routed to another rollup, and each function on its own.
         let mut config = self.ctx.copied_config();
         config.options_mut().set("timelake.rollup_routing", "false")?;
+        config.options_mut().set("timelake.shared_signal_state", "false")?;
         let planner = Session::with_config(self.lake.clone(), config);
         let Some(Statement::Sql(select)) = only(planner.parse(query)?) else {
             return Err(Error::invalid(format!("rollup {name}: AS must be followed by one SELECT")));
@@ -299,8 +338,8 @@ impl Session {
     /// Loads a table's metadata, file list and last-value index into the lake's caches: the
     /// query's first lookup of the table, so it decides whether to check for a newer version.
     /// Errors are left for planning to report.
-    async fn prefetch(&self, name: &TableName, interval: Option<Duration>) {
-        let Ok(table) = self.lake.table_recent(name, interval, Duration::ZERO).await else { return };
+    async fn prefetch(&self, name: &TableName, interval: Option<Duration>) -> Option<Table> {
+        let table = self.lake.table_recent(name, interval, Duration::ZERO).await.ok()?;
         let index = table.index_by_series();
         let read_index = async {
             if let Some(uri) = index {
@@ -308,6 +347,7 @@ impl Session {
             }
         };
         let (_, ()) = tokio::join!(table.files(), read_index);
+        Some(table)
     }
 
     /// The newest row of every series (from the last-value index when available).
@@ -316,17 +356,32 @@ impl Session {
         N: TryInto<TableName>,
         Error: From<N::Error>,
     {
-        self.limited(self.plan_latest(table.try_into()?)).await
+        self.limited(self.plan_latest(table.try_into()?), Duration::ZERO).await
     }
 
-    /// The query `plan` makes, to run within the session's limits.
-    fn limited(&self, plan: impl Future<Output = Result<DataFrame>>) -> impl Future<Output = Result<DataFrame>> {
+    /// The rows of [`Self::latest`], and what it took to read them (see [`Self::execute_with_stats`]).
+    pub async fn latest_with_stats<N>(&self, table: N) -> Result<QueryResult>
+    where
+        N: TryInto<TableName>,
+        Error: From<N::Error>,
+    {
+        let table = table.try_into()?;
+        self.collected(|spent| self.limited(self.plan_latest(table.clone()), spent)).await
+    }
+
+    /// The query `plan` makes, to run within the session's limits. It has already taken `spent` of its timeout.
+    fn limited(
+        &self,
+        plan: impl Future<Output = Result<DataFrame>>,
+        spent: Duration,
+    ) -> impl Future<Output = Result<DataFrame>> {
         // On the heap: planning's future is large, and would be part of every caller's.
         let plan = Box::pin(plan);
         async move {
-            let started = Instant::now();
+            let started = tokio::time::Instant::now();
             let timeout = query_timeout(self.ctx.state().config().options());
-            self.memory.limited(within(timeout, plan).await?, started.elapsed())
+            let query = within(timeout, spent, plan).await?;
+            self.memory.limited(query, spent + started.elapsed())
         }
     }
 
@@ -480,7 +535,10 @@ impl datafusion::execution::context::QueryPlanner for Planner {
         session: &dyn datafusion::catalog::Session,
     ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
-        let planner = DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(super::asof::AsofPlanner)]);
+        let planner = DefaultPhysicalPlanner::with_extension_planners(vec![
+            Arc::new(super::asof::AsofPlanner),
+            Arc::new(super::in_time_order::InTimeOrderPlanner),
+        ]);
         let plan = async {
             check_time_buckets(logical_plan, session.config_options()).await?;
             let plan = split_map_entries(logical_plan)?;

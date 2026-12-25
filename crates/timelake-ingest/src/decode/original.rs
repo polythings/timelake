@@ -82,6 +82,15 @@ impl Payload {
     }
 }
 
+/// `rows` as JSON objects, one per line, without the columns that are null. Errs if JSON has no form
+/// for a type.
+pub(crate) fn json_lines(rows: &RecordBatch) -> Result<String, ArrowError> {
+    let mut writer = LineDelimitedWriter::new(vec![]);
+    writer.write(rows)?;
+    writer.finish()?;
+    String::from_utf8(writer.into_inner()).map_err(|e| ArrowError::JsonError(e.to_string()))
+}
+
 fn rows_at(batches: &[RecordBatch], groups: &[Vec<usize>], limit: usize) -> Result<Vec<Bytes>, String> {
     let (slices, mut budget) = (Slices::new(batches), Budget::new(limit));
     let rows = |group: &Vec<usize>| {

@@ -45,12 +45,13 @@ class MaintainReport(TypedDict):
     nothing says so. Either Timelake 0.7.0 or older dropped them, by what the rollups count, and rows arrived for them
     later. Or the snapshots that show who removed rows have expired: then these are the last one that can have been
     dropped, and the earlier ones that are there or that rows are known to have been deleted from.
-    ``rollup_rows_skipped`` counts rows that rollups will never have, since retention dropped them or the rest of their
-    bucket before a refresh saw them. It goes by the files, so rows that they do have count too once compaction has
-    merged both. ``objects_waiting`` counts files of expired snapshots that stay for running queries until
-    ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files that were due for
-    deletion but stay because the newest version uses them: listed by an expiry that was cut short or gave up before it
-    published, or by a writer with an outdated version.
+    ``rows_dropped`` counts the rows of the files that retention dropped, also those that a later row for the same
+    series and time had replaced. ``rollup_rows_skipped`` counts rows that rollups will never have, since retention
+    dropped them or the rest of their bucket before a refresh saw them. It goes by the files, so rows that they do have
+    count too once compaction has merged both. ``objects_waiting`` counts files of expired snapshots that stay for
+    running queries until ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files
+    that were due for deletion but stay because the newest version uses them: listed by an expiry that was cut short or
+    gave up before it published, or by a writer with an outdated version.
     ``objects_outside`` counts files no snapshot uses any more that are in another store than the table: they are left
     alone. ``seconds`` is the time the run took.
     """
@@ -65,6 +66,7 @@ class MaintainReport(TypedDict):
     files_unmatched: list[str]
     partitions_dropped: int
     files_dropped: int
+    rows_dropped: int
     partitions_taken_for_dropped: list[str]
     rollups_refreshed: int
     rollup_rows: int

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow::array::AsArray;
+use arrow::array::{AsArray, RecordBatch};
 use arrow::compute::max;
 use arrow::datatypes::{DataType, Int64Type, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::ScalarValue;
@@ -29,6 +29,7 @@ use crate::ranges::{FAR, Ranges, complement};
 use crate::rollup::{Aggregate, Definition, RollupFunction};
 use crate::table::{LiveEntry, Table};
 use timelake_format::rollup::{FunctionFamily, GapFunction};
+use timelake_format::rows::align_batch;
 
 /// The width of `date_bin(width, <time>)` (`time_bucket` is its alias) in microseconds: a fixed
 /// width and the default origin. `None` for any other expression.
@@ -318,9 +319,7 @@ pub(crate) async fn sure_readings(
             *rows = (*rows).min(u64::from(column.is_none()));
         }
     }
-    let schema = table.schema();
-    let keys = contract.sort_columns().iter().map(|k| schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
-    for group in overlapping_groups(&schema, &keys, files) {
+    for group in overlapping_groups(table, files)? {
         let most = group.iter().map(|&i| rows[i]).max().unwrap_or(0);
         for &i in &group {
             rows[i] = 0;
@@ -359,6 +358,13 @@ pub(crate) async fn rows_in(table: &Table, range: Range<i64>) -> Result<Sendable
 fn is_in(range: &Range<i64>, time: &str, tz: Option<Arc<str>>) -> Expr {
     let from = ident(time).gt_eq(time::timestamp_literal(range.start, tz.clone()));
     from.and(ident(time).lt(time::timestamp_literal(range.end, tz)))
+}
+
+/// All rows in the data files of `table`.
+pub(crate) async fn all_rows(table: &Table) -> Result<Vec<RecordBatch>> {
+    let schema = table.schema();
+    let rows = data(table, false)?.collect().await?;
+    rows.iter().map(|rows| Ok(align_batch(rows, &schema)?)).collect()
 }
 
 /// The rows in the data files of `table`: every copy of each, or with `dedup` the newest.

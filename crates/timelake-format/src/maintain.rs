@@ -34,7 +34,7 @@ use crate::metadata::{SnapshotRef, TimelakeMetadata};
 use crate::name::TableName;
 use crate::rows::{align_batch, stable_sort};
 use crate::store::{Host, uuid_v4};
-use crate::table::TableState;
+use crate::table::{TableState, live};
 use crate::{Chunk, property, summary};
 
 mod expired;
@@ -102,11 +102,13 @@ async fn retention<H: Host>(host: &H, mut table: TableState, report: &mut Mainta
         }
         let RetentionPlan { kept_from, dropped_before, partitions, .. } = plan;
         let files_dropped = removed.len();
+        let rows_dropped = removed.iter().map(|e| e.file.record_count).sum::<u64>();
         let change = Change::Delete { removed, lvi_cutoff: Some(kept_from), dropped_before };
         match commit(host, newest.clone(), &change, &HashMap::<String, String>::new()).await {
             Ok((table, _)) => {
                 report.partitions_dropped += partitions;
                 report.files_dropped += files_dropped;
+                report.rows_dropped = report.rows_dropped.saturating_add(rows_dropped);
                 report.rollup_rows_skipped += rows_rollups_lack(host, &table, change.removed()).await;
                 return Ok(table);
             }
@@ -705,7 +707,7 @@ async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainRepor
                 return Ok(table);
             }
             Expiry::Lost => table = attempts.lost(host, &table).await?,
-            Expiry::Published { table, snapshots, outside } => {
+            Expiry::Published { mut table, snapshots, outside } => {
                 report.snapshots_expired += snapshots;
                 report.objects_waiting += run.lists.waiting();
                 report.objects_outside += outside;
@@ -791,8 +793,14 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
         return Ok(Expiry::Lost);
     }
     // Expiry keeps the current snapshot: its files, index and footers stay.
-    let (files, last_values, footers) = (table.files.clone(), table.last_values.clone(), table.footers.clone());
-    let table = Box::new(TableState { files, last_values, footers, ..next });
+    let table = Box::new(TableState {
+        files: table.files.clone(),
+        earlier: table.earlier.clone(),
+        manifest_list: table.manifest_list.clone(),
+        last_values: table.last_values.clone(),
+        footers: table.footers.clone(),
+        ..next
+    });
     Ok(Expiry::Published { table, snapshots: ids.len(), outside })
 }
 
@@ -1026,11 +1034,12 @@ impl ManifestFiles {
     /// Reads manifest `m`. Entries marked deleted only record a removal.
     fn read(m: &ManifestFile, bytes: &[u8], times: &FileTimes) -> WriteResult<Self> {
         let entries = read_manifest(m, bytes)?;
-        let live = || entries.iter().filter(|e| e.status != Status::Deleted);
         let changed = entries.iter().filter(|e| e.status != Status::Existing);
         Ok(Self {
-            live: live().map(|e| e.file.path.clone()).collect(),
-            partitions: live().filter_map(|e| Some((times.partition(m, &e.file)?.start, e.sequence_number))).collect(),
+            live: live(&entries).map(|e| e.file.path.clone()).collect(),
+            partitions: live(&entries)
+                .filter_map(|e| Some((times.partition(m, &e.file)?.start, e.sequence_number)))
+                .collect(),
             changed: changed.map(|e| (times.rows(m, &e.file), e.sequence_number)).collect(),
         })
     }
@@ -1043,18 +1052,24 @@ struct FileTimes {
     chunk: Option<Chunk>,
     /// The partition spec that `chunk` stands for.
     spec: Option<i32>,
+    /// Whether the partition of every file is [that of its rows' times](crate::contract::Contract::partitions_tell_times).
+    all_told: bool,
 }
 
 impl FileTimes {
     fn of(table: &TableState) -> Self {
         let spec = table.metadata.partition_spec_json().ok().map(|(id, _)| id);
-        Self { time_id: time_field_id(table), chunk: table.contract.chunk, spec }
+        let all_told = table.contract.partitions_tell_times();
+        Self { time_id: time_field_id(table), chunk: table.contract.chunk, spec, all_told }
     }
 
     /// The time of the partition that `file`, one of manifest `m`, is in.
     fn partition(&self, m: &ManifestFile, file: &DataFile) -> Option<Range<i64>> {
         let (chunk, value) = (self.chunk?, time_partition(file).filter(|_| Some(m.partition_spec_id) == self.spec)?);
-        Some(chunk.start_micros(value).ok()?..chunk.end_micros(value).ok()?)
+        let times = chunk.start_micros(value).ok()?..chunk.end_micros(value).ok()?;
+        let (oldest, newest) = time_bounds(file, self.time_id);
+        let has_all = || oldest.is_some_and(|t| times.start <= t) && newest.is_some_and(|t| t < times.end);
+        (self.all_told || has_all()).then_some(times)
     }
 
     /// The time of the rows in `file`, one of manifest `m`. A file with deletes applies to the rows of its partition.

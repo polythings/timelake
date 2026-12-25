@@ -123,12 +123,22 @@ pub fn data_file_uri(dir: &str, unique: impl Display) -> String {
     format!("{dir}/{unique}.parquet")
 }
 
+/// Where the pipeline `pipeline` of `timelake-ingest` keeps `what` belongs to the table at `location` with the id
+/// `table`, such as the state of its `rules`: numbered files in folders of their own. Another table that gets the
+/// location later has another folder, so a pipeline that still runs for the first one doesn't touch it.
+pub fn ingest_dir(location: &str, pipeline: &str, what: &str, table: impl Display) -> String {
+    format!("{location}/ingest/{pipeline}/{what}/{table}")
+}
+
 /// Whether the file at `uri` has a name that Timelake gives to a file of the table at `location`. Any other file
 /// there is another program's.
 pub fn is_timelakes(location: &str, uri: &str) -> bool {
     let Some(path) = uri.strip_prefix(location).and_then(|path| path.strip_prefix('/')) else { return false };
     if let Some(name) = path.strip_prefix("metadata/") {
         return !name.contains('/') && is_metadata_name(name);
+    }
+    if let Some(path) = path.strip_prefix("ingest/") {
+        return is_ingest_path(path);
     }
     let Some(path) = path.strip_prefix("data/") else { return false };
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
@@ -153,6 +163,16 @@ fn is_metadata_name(name: &str) -> bool {
         || numbered("lvi-", ".parquet")
         || numbered(EXPIRED_FILES, ".json")
         || manifest()
+}
+
+/// Whether `path` is that of a file in a folder of [`ingest_dir`]: `<pipeline>/<what>/<table>/<folder>/v<number>`, with one or
+/// more folders, and the end of a name that such files have.
+fn is_ingest_path(path: &str) -> bool {
+    let mut parts = path.splitn(4, '/').skip(2);
+    let (table, file) = (parts.next(), parts.next().and_then(|path| path.rsplit_once('/')));
+    let number = file.and_then(|(_, name)| name.strip_suffix(".parquet").or_else(|| name.strip_suffix(".json")));
+    let number = number.and_then(|name| name.strip_prefix('v'));
+    table.is_some_and(is_uuid) && number.is_some_and(|number| number.parse::<u64>().is_ok())
 }
 
 /// Whether `dir` is `<time>_<chunk>=<label>`.
@@ -274,6 +294,8 @@ mod tests {
             expired_files_uri(t, 1_766_000_000_000, v4),
             data_file_uri(&partition_dir(t, &day, Some(20_454)), v7),
             data_file_uri(&partition_dir(t, &day, None), v7),
+            format!("{}/_all/v12.parquet", ingest_dir(t, "gateways", "rules", v4)),
+            format!("{}/shard-1/v3.json", ingest_dir(t, "gateways", "telemetry", v4)),
         ];
         for uri in own {
             assert!(is_timelakes(t, &uri), "{uri}");
@@ -292,6 +314,13 @@ mod tests {
             format!("metadata/old/{v4}-added-m.avro"),
             "data/readings.parquet".to_string(),
             "metadata/old/v1.metadata.json".to_string(),
+            "ingest/v1.parquet".to_string(),
+            "ingest/gateways/v1.parquet".to_string(),
+            "ingest/gateways/rules/_all/v1.parquet".to_string(),
+            format!("ingest/gateways/{v4}/_all/v1.parquet"),
+            format!("ingest/gateways/rules/{v4}/v1.parquet"),
+            format!("ingest/gateways/rules/{v4}/_all/readings.parquet"),
+            format!("ingest/gateways/rules/{v4}/_all/v1.csv"),
             "notes.txt".to_string(),
         ];
         for path in others {

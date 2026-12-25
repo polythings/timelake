@@ -3,10 +3,11 @@
 //! hasn't removed yet.
 //!
 //! Every file is sorted by the key and free of duplicates on its own (a write keeps the last of
-//! equal keys), so only files of one partition whose key bounds overlap can share a key. Such files
-//! are read with their commit rank as a constant column, split by a hash of the series (every copy
-//! of a key lands in the same slice), each slice merged by `(series…, time, rank)`, and [`DedupExec`]
-//! keeps the last row of each key in each slice.
+//! equal keys), so only files of one partition whose key bounds overlap can share a key. If another
+//! program changed the table, the partition may not tell (see [`apart_in_time`]). Such files are read
+//! with their commit rank as a constant column, split by a hash of the series (every copy of a key
+//! lands in the same slice), each slice merged by `(series…, time, rank)`, and [`DedupExec`] keeps
+//! the last row of each key in each slice.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -15,7 +16,7 @@ use std::sync::Arc;
 use arrow::array::{BooleanArray, RecordBatch};
 use arrow::compute::kernels::cmp::not_distinct;
 use arrow::compute::{and, concat_batches, filter_record_batch};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{Field, SchemaRef};
 use datafusion::common::Statistics;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::config::ConfigOptions;
@@ -25,11 +26,15 @@ use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
-    EquivalenceProperties, LexOrdering, OrderingRequirements, PhysicalExpr, PhysicalSortExpr,
+    EquivalenceProperties, LexOrdering, OrderingRequirements, PhysicalExpr, PhysicalSortExpr, conjunction,
 };
 use datafusion::physical_plan::execution_plan::apply_expression_roots;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::filter_pushdown::{ChildFilterDescription, FilterDescription, FilterPushdownPhase};
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter_pushdown::{
+    ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
+    PushedDown,
+};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -40,35 +45,60 @@ use datafusion::physical_plan::{
 use futures::StreamExt;
 
 use super::stats::field_id;
-use crate::table::LiveEntry;
+use crate::table::{LiveEntry, Table};
 use crate::write::file_partition;
 
 /// The column that carries each file's commit rank in a deduplicated scan (dropped before output).
 pub(super) const RANK: &str = "__timelake_rank";
 
-/// Groups of two or more `files` (indices) that may hold rows with the same key: files of one
-/// partition whose bounds overlap on every key column. A file in no group shares no key.
-///
-/// `keys` are the sort columns, `(series…, time)`, as indices into `schema`.
-pub(super) fn overlapping_groups(schema: &SchemaRef, keys: &[usize], files: &[LiveEntry]) -> Vec<Vec<usize>> {
-    let Some((&time, _)) = keys.split_last() else { return vec![] };
-    let ids: Vec<Option<i32>> = keys.iter().map(|&k| field_id(schema, k)).collect();
-    let time_id = field_id(schema, time);
-    let mut by_partition: BTreeMap<Option<i32>, Vec<usize>> = BTreeMap::new();
-    for (i, f) in files.iter().enumerate() {
-        by_partition.entry(file_partition(&f.data_file)).or_default().push(i);
+/// `files` (indices) in sets that have no time in common: by partition, or by their bounds if
+/// [the partitions don't tell](Table::partitions_tell_times). Files that may have rows without a time are in one set then.
+pub(super) fn apart_in_time(table: &Table, files: &[LiveEntry]) -> Vec<Vec<usize>> {
+    if table.partitions_tell_times() {
+        let mut partitions: BTreeMap<Option<i32>, Vec<usize>> = BTreeMap::new();
+        for (i, f) in files.iter().enumerate() {
+            partitions.entry(file_partition(&f.data_file)).or_default().push(i);
+        }
+        return partitions.into_values().collect();
+    }
+    let mut spans: Vec<_> = files.iter().map(|f| times(table, f)).zip(0..).collect();
+    spans.sort_unstable();
+    let mut sets: Vec<Vec<usize>> = vec![];
+    let mut end = i64::MIN;
+    for ((start, last), i) in spans {
+        match sets.last_mut() {
+            Some(set) if start <= end => set.push(i),
+            _ => sets.push(vec![i]),
+        }
+        end = end.max(last);
+    }
+    sets
+}
+
+/// Groups of two or more `files` (indices) that may hold rows with the same key: files that aren't
+/// [apart in time](apart_in_time) and that may share values of every key column. A file in no group shares no key.
+pub(super) fn overlapping_groups(table: &Table, files: &[LiveEntry]) -> DfResult<Vec<Vec<usize>>> {
+    let schema = table.schema();
+    let keys = table.contract().sort_columns();
+    let column = |key: &String| {
+        let i = schema.index_of(key)?;
+        Ok((field_id(&schema, i), schema.field(i).is_nullable()))
+    };
+    let columns = keys.iter().map(column).collect::<DfResult<Vec<_>>>()?;
+    if columns.is_empty() {
+        return Ok(vec![]);
     }
     let mut parent: Vec<usize> = (0..files.len()).collect();
-    for mut members in by_partition.into_values() {
+    for mut members in apart_in_time(table, files) {
         // Sweep in order of the earliest time: a file can only overlap the files still open.
-        let span = |i: usize| time_span(&files[i], time_id);
+        let span = |i: usize| times(table, &files[i]);
         members.sort_by_key(|&i| span(i));
         let mut open: Vec<usize> = vec![];
         for &i in &members {
             let (start, _) = span(i);
             open.retain(|&j| span(j).1 >= start);
             for &j in &open {
-                if ids.iter().all(|&id| bounds_overlap(&files[i], &files[j], id)) {
+                if columns.iter().all(|&column| may_share_values(&files[i], &files[j], column)) {
                     union(&mut parent, i, j);
                 }
             }
@@ -79,18 +109,42 @@ pub(super) fn overlapping_groups(schema: &SchemaRef, keys: &[usize], files: &[Li
     for i in 0..files.len() {
         groups.entry(find(&mut parent, i)).or_default().push(i);
     }
-    groups.into_values().filter(|g| g.len() > 1).collect()
+    Ok(groups.into_values().filter(|g| g.len() > 1).collect())
 }
 
-/// The file's time bounds (unbounded where the manifest has none).
-fn time_span(f: &LiveEntry, id: Option<i32>) -> (i64, i64) {
-    let (lo, hi) = id.map_or((None, None), |id| f.time_bounds(id));
+/// The bounds of `f`'s time column (the widest where its manifest entry lacks them).
+pub(super) fn time_span(table: &Table, f: &LiveEntry) -> (i64, i64) {
+    let (lo, hi) = table.time_field_id().map_or((None, None), |id| f.time_bounds(id));
     (lo.unwrap_or(i64::MIN), hi.unwrap_or(i64::MAX))
 }
 
-/// Whether two files' bounds on a column overlap (or can't be compared).
-fn bounds_overlap(a: &LiveEntry, b: &LiveEntry, id: Option<i32>) -> bool {
+/// The times that rows of `f` can share with rows of other files: its bounds, or all if some of its rows
+/// [may have no time](may_lack_times). Bounds leave these rows out, and any other such file can have another version of them.
+fn times(table: &Table, f: &LiveEntry) -> (i64, i64) {
+    if may_lack_times(table, f) { (i64::MIN, i64::MAX) } else { time_span(table, f) }
+}
+
+/// Whether rows of the file may have no time: the table allows it, and the file's manifest entry doesn't say that none is
+/// null.
+pub(super) fn may_lack_times(table: &Table, f: &LiveEntry) -> bool {
+    let schema = table.schema();
+    let time = table.contract().time_column.as_ref().and_then(|time| schema.field_with_name(time).ok());
+    time.is_some_and(Field::is_nullable) && table.time_field_id().is_some_and(|id| may_have_nulls(f, id))
+}
+
+/// Whether the file's manifest entry doesn't say that no row has a null in the column.
+fn may_have_nulls(f: &LiveEntry, id: i32) -> bool {
+    f.data_file.null_value_counts().get(&id) != Some(&0)
+}
+
+/// Whether two files may have the same value in a column, given by its id and whether it can be null: their bounds overlap
+/// or can't be compared, as with a NaN in one of them, or both may have nulls. These are equal in a key, and bounds leave
+/// them out.
+fn may_share_values(a: &LiveEntry, b: &LiveEntry, (id, nullable): (Option<i32>, bool)) -> bool {
     let Some(id) = id else { return true };
+    if nullable && may_have_nulls(a, id) && may_have_nulls(b, id) {
+        return true;
+    }
     let before = |x: &LiveEntry, y: &LiveEntry| match (x.bounds(id).1, y.bounds(id).0) {
         (Some(hi), Some(lo)) => hi < lo,
         _ => false,
@@ -152,7 +206,8 @@ pub(super) struct Split {
 /// What [`DedupExec`] hashes to pick a row's slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SplitBy {
-    /// The series: each series whole in one slice, sorted by time.
+    /// The series: each series whole in one slice, sorted by time. Without a series key, all rows are one series, and
+    /// the other slices have none.
     Series,
     /// The whole key, series and time: every core busy when a query reads few series.
     Key,
@@ -167,17 +222,18 @@ pub(super) fn order_of_groups(schema: &SchemaRef, ordering: LexOrdering) -> LexO
     LexOrdering::new(ordering.iter().take(end).cloned()).unwrap_or(ordering)
 }
 
-/// Rows in the order `ordering`, whatever a filter says about them. `level = 0` keeps rows of `-0.0` and of `0.0`, and
-/// DataFusion then takes `level` for constant and leaves it out of a merge, whose inputs aren't sorted without it.
+/// Rows in the order `ordering`, or in none, whatever a filter says about them. `level = 0` keeps rows of `-0.0` and of
+/// `0.0`, and DataFusion then takes `level` for constant. It leaves it out of a merge, whose inputs aren't sorted without
+/// it, and out of a sort, whose rows then come with both zeros mixed (#343).
 #[derive(Debug)]
-struct InOrder {
+pub(super) struct InOrder {
     input: Arc<dyn ExecutionPlan>,
     properties: Arc<PlanProperties>,
 }
 
 impl InOrder {
-    fn new(input: Arc<dyn ExecutionPlan>, ordering: LexOrdering) -> Self {
-        let eq = EquivalenceProperties::new_with_orderings(input.schema(), [ordering]);
+    pub(super) fn new(input: Arc<dyn ExecutionPlan>, ordering: Option<LexOrdering>) -> Self {
+        let eq = EquivalenceProperties::new_with_orderings(input.schema(), ordering);
         let properties = PlanProperties::new(
             eq,
             input.properties().output_partitioning().clone(),
@@ -224,6 +280,46 @@ impl ExecutionPlan for InOrder {
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> DfResult<SendableRecordBatchStream> {
         self.input.execute(partition, context)
     }
+
+    fn gather_filters_for_pushdown(
+        &self,
+        _phase: FilterPushdownPhase,
+        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        _config: &ConfigOptions,
+    ) -> DfResult<FilterDescription> {
+        FilterDescription::from_children(parent_filters, &self.children())
+    }
+
+    /// Takes every filter. A sort puts one that its input refuses in between, and would then take the column for
+    /// constant after all.
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: FilterPushdownPhase,
+        result: ChildPushdownResult,
+        _config: &ConfigOptions,
+    ) -> DfResult<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        let refused = result.parent_filters.iter().filter(|f| matches!(f.all(), PushedDown::No));
+        let refused: Vec<_> = refused.map(|f| f.filter.clone()).collect();
+        let filters = vec![PushedDown::Yes; result.parent_filters.len()];
+        if refused.is_empty() {
+            return Ok(FilterPushdownPropagation { filters, updated_node: None });
+        }
+        let input = Arc::new(FilterExec::try_new(conjunction(refused), self.input.clone())?);
+        let node = Arc::new(Self { input, properties: self.properties.clone() });
+        Ok(FilterPushdownPropagation { filters, updated_node: Some(node) })
+    }
+
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> DfResult<Arc<Statistics>> {
+        Ok(input_stats[0].clone())
+    }
 }
 
 /// Keeps the newest write of each key. Its input is sorted by the key and the commit rank (each
@@ -260,13 +356,13 @@ impl DedupExec {
         // Copies share the series, so splitting by it alone is enough, and leaves each series whole
         // in one slice, sorted by time: what windows and groups by series need downstream. When a
         // query reads only a few series, splitting by the whole key keeps every core busy.
-        let by = if split.by == SplitBy::Series && keys.len() > 1 { &keys[..keys.len() - 1] } else { &keys[..] };
+        let by = if split.by == SplitBy::Series { &keys[..keys.len() - 1] } else { &keys[..] };
         let hash = by.iter().map(|&k| Arc::new(Column::new(schema.field(k).name(), k)) as Arc<dyn PhysicalExpr>);
         let partitioning = Partitioning::Hash(hash.collect(), split.slices.max(1));
         let order = order_of_groups(&schema, ordering.clone());
         // Without floats in the order, a key that a filter fixes is constant: leaving it out makes the merge cheaper.
         let floats = order != ordering;
-        let sorted = if floats { Arc::new(InOrder::new(input.clone(), ordering.clone())) } else { input.clone() };
+        let sorted = if floats { Arc::new(InOrder::new(input.clone(), Some(ordering.clone()))) } else { input.clone() };
         let repartition = Arc::new(RepartitionExec::try_new(sorted, partitioning.clone())?.with_preserve_order());
         let eq = EquivalenceProperties::new_with_orderings(schema, [order]);
         let properties =
@@ -282,6 +378,11 @@ impl DedupExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    /// Whether each series' rows are all in one slice, in the order of their time.
+    pub(super) fn keeps_series_whole(&self) -> bool {
+        self.split_by == SplitBy::Series
     }
 }
 
@@ -523,8 +624,8 @@ fn same_keys(keys: &[usize], a: &RecordBatch, b: &RecordBatch) -> DfResult<Boole
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{Array, AsArray, Int32Array, StringArray};
-    use arrow::datatypes::{DataType, Field, Float64Type, Schema};
+    use arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int32Array, StringArray, TimestampMicrosecondArray};
+    use arrow::datatypes::{DataType, Float64Type, Schema};
 
     use super::*;
 
@@ -546,6 +647,114 @@ mod tests {
                 (0..t.len()).map(move |i| t.value(i).to_string())
             })
             .collect()
+    }
+
+    /// Two writes of one time without a series are versions of one row, whichever other series their files have. The
+    /// bounds of these say nothing of the nulls.
+    #[tokio::test]
+    async fn older_versions_without_a_series_go() {
+        use crate::testing::{T0, answer, faulty_lake, no_maintenance, opts, schema};
+
+        let (lake, _store) = faulty_lake();
+        let mut t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        for (other, value) in [(1, 1.0), (5, 2.0)] {
+            let columns: Vec<ArrayRef> = vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![T0; 2]).with_timezone("UTC")),
+                Arc::new(Int32Array::from(vec![None, Some(other)])),
+                Arc::new(Float64Array::from(vec![value; 2])),
+            ];
+            let rows = RecordBatch::try_new(Arc::new(schema()), columns).unwrap();
+            t = t.append(&[rows], no_maintenance()).await.unwrap().0;
+        }
+        for strategy in ["merge", "keys-first"] {
+            let session = crate::Session::new(lake.clone());
+            session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+            let found = answer(&session, "SELECT device, value FROM iot.r ORDER BY device NULLS FIRST").await.unwrap();
+            let rows: Vec<_> =
+                found.lines().skip(3).map(|row| row.replace(' ', "")).filter(|row| row.contains('|')).collect();
+            assert_eq!(rows, ["||2.0|", "|1|1.0|", "|5|2.0|"], "{strategy}");
+        }
+    }
+
+    /// The same for a series whose number is NaN, which bounds leave out, too.
+    #[tokio::test]
+    async fn older_versions_of_a_series_that_is_nan_go() {
+        use crate::testing::{T0, answer, batch, faulty_lake, no_maintenance, opts, schema};
+
+        let (lake, _store) = faulty_lake();
+        let options = crate::TableOptions { series_key: vec!["value".into()], ..opts() };
+        let mut t = lake.create_table("iot.r", &schema(), options).await.unwrap();
+        for (version, other) in [(1, 1.0), (2, 5.0)] {
+            t = t.append(&[batch(&[(T0, version, other), (T0, version, f64::NAN)])], no_maintenance()).await.unwrap().0;
+        }
+        for strategy in ["merge", "keys-first"] {
+            let session = crate::Session::new(lake.clone());
+            session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+            let found = answer(&session, "SELECT value, device FROM iot.r ORDER BY value").await.unwrap();
+            let rows: Vec<_> =
+                found.lines().skip(3).map(|row| row.replace(' ', "")).filter(|row| row.contains('|')).collect();
+            assert_eq!(rows, ["|1.0|1|", "|5.0|2|", "|NaN|2|"], "{strategy}");
+        }
+    }
+
+    /// The same if the rows come from a source that takes no filters.
+    #[tokio::test]
+    async fn a_sort_keeps_a_float_that_a_refused_filter_fixes() {
+        use arrow::array::{AsArray, Float64Array};
+        use arrow::datatypes::Float64Type;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::physical_expr::expressions::{binary, col, lit};
+        use datafusion::physical_optimizer::PhysicalOptimizerRule;
+        use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
+        use datafusion::physical_plan::{collect, sorts::sort::SortExec};
+        use timelake_format::rows::ASCENDING;
+
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::Float64, false),
+            Field::new("time", DataType::Int32, false),
+        ]));
+        let zeros = Float64Array::from_iter_values((0..100).map(|i| if i % 2 == 0 { 0.0 } else { -0.0 }));
+        let times = Int32Array::from_iter_values((0..100).map(|i| i / 2));
+        let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(zeros), Arc::new(times)]).unwrap();
+        let source = MemorySourceConfig::try_new_exec(&[vec![rows]], schema.clone(), None).unwrap();
+        let by = ["value", "time"].map(|c| PhysicalSortExpr::new(col(c, &schema).unwrap(), ASCENDING));
+        let sort = SortExec::new(LexOrdering::new(by).unwrap(), Arc::new(InOrder::new(source, None)));
+        let zero = binary(col("value", &schema).unwrap(), Operator::Eq, lit(0.0), &schema).unwrap();
+        let plan = Arc::new(FilterExec::try_new(zero, Arc::new(sort)).unwrap());
+
+        let state = datafusion::prelude::SessionContext::new().state();
+        let plan = FilterPushdown::new().optimize(plan, state.config_options()).unwrap();
+        let sorted = collect(plan, state.task_ctx()).await.unwrap();
+        let values = sorted.iter().flat_map(|b| b.column(0).as_primitive::<Float64Type>().values().to_vec());
+        let negative: Vec<bool> = values.map(f64::is_sign_negative).collect();
+        assert_eq!(negative, [[true; 50], [false; 50]].concat());
+    }
+
+    /// Files in no order are sorted by the key. A filter that keeps both zeros of a float in it must not take it out.
+    #[tokio::test]
+    async fn copies_at_both_zeros_go_in_files_without_an_order() {
+        use crate::testing::{T0, answer, append_unsorted, batch as rows, faulty_lake, opts, schema};
+
+        let (lake, _store) = faulty_lake();
+        let mut options = opts();
+        options.series_key = vec!["value".into()];
+        let mut t = lake.create_table("iot.r", &schema(), options).await.unwrap();
+        let day = i32::try_from(T0 / crate::query::time::DAY_MICROS).unwrap();
+        for device in [1, 2] {
+            let both = |i: i64| [(T0 + i, device, 0.0), (T0 + i, device, -0.0), (T0 + i, device, 1.0)];
+            t = append_unsorted(&t, Some(day), rows(&(0..400).flat_map(both).collect::<Vec<_>>())).await;
+        }
+        let session = crate::Session::new(lake.clone());
+        for (setting, partitions) in [("merge", 1), ("merge", 4), ("keys-first", 4)] {
+            session.sql(&format!("SET timelake.read_dedup_strategy = '{setting}'")).await.unwrap();
+            session.sql(&format!("SET datafusion.execution.target_partitions = {partitions}")).await.unwrap();
+            for (filter, count) in [("", 1200), ("WHERE value = 0", 800), ("WHERE value = 0 AND device < 5", 800)] {
+                let sql = format!("SELECT count(*) AS n, sum(device) AS s FROM iot.r {filter}");
+                let expected = format!("| {count} | {} |", 2 * count);
+                let found = answer(&session, &sql).await.unwrap();
+                assert!(found.contains(&expected), "{setting}, {partitions}, {sql}:\n{found}");
+            }
+        }
     }
 
     /// Another engine's file can say that it is in the order of the key and still hold a reading twice. Next to other

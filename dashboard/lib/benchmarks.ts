@@ -21,6 +21,7 @@ import {
   type Ranking,
   type SystemsMeta,
 } from "./bench-systems"
+import { runGaps } from "./run-gaps"
 
 export { engineLabel, type Rank, type Ranking } from "./bench-systems"
 
@@ -474,6 +475,19 @@ export function failures(run: Run): Failure[] {
       checkpoint: q.checkpoint,
       status: q.status,
     }))
+}
+
+/** A system without any result in a run, or one of its readers, by name, and why. */
+export type Missing = { name: string; reason: string }
+
+/** The systems and readers that a run was meant to have and has no results for. */
+export function missing(run: Run): Missing[] {
+  const { readers, systems } = run.header
+  const ingests = run.phases.filter((p) => p.kind === "ingest")
+  return runGaps({ readers, ingests, queries: run.queries }).map(({ system, reader, reason }) => ({
+    name: reader ? engineLabel(`${system}+${reader}`, systems) : systemLabel(system, systems),
+    reason,
+  }))
 }
 
 /** How the site names run variants. */

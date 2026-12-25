@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use arrow::array::new_null_array;
 use arrow::record_batch::RecordBatch;
+use serde_json::json;
 
 use super::RollupRefresh;
 use super::deleted_rows::{Parent, change_rows, check_buckets, expired_by_others, expired_by_timelake, refresh_only};
@@ -12,7 +13,7 @@ use super::taken::tests::{append, expire_to, refreshed_rollups, replace_as};
 use super::tests::{WIDTHS, check_answers, create_rollup, day_number, days, days_ago, maintain, maintain_with, stored};
 use crate::testing::{
     FaultyStore, answer, append_to_no_partition, append_unsorted, append_without_bounds, append_without_index, batch,
-    reopen,
+    change_metadata, reopen,
 };
 use crate::{Chunk, MaintainOptions, Session};
 
@@ -282,18 +283,37 @@ async fn an_older_file_shows_that_a_day_was_not_dropped_if_its_bounds_do() {
     }
 }
 
-/// A file that is in no partition shows nothing of a drop, and doesn't hide one.
+/// A file that is in no partition shows nothing of a drop, and doesn't hide one. One can be in none since another program
+/// left its partition out, or since it had partitioned the table by device for a while. Then a partition's value is no
+/// time any more.
 #[tokio::test]
 async fn buckets_of_dropped_days_stay_beside_a_file_in_no_partition() {
-    let store = refreshed_rollups(&ROLLUPS, &[days(&[12, 11, 1, 0], 0, &[1, 2])]).await;
-    let t = reopen(&store).table("iot.r").await.unwrap();
-    append_to_no_partition(&t, Some(day_number(0)), days(&[0], 1, &[1])).await;
-    crate::flush().await;
-    refresh_only(&store).await;
-    let before = all_buckets(&store).await;
-    drop_days(&store, &[12, 11], false, Expired::ByPyIceberg).await;
-    let report = refresh_only(&store).await;
-    assert_eq!(report.partitions_taken_for_dropped, [Chunk::Day.label(day_number(11))]);
-    assert_eq!(all_buckets(&store).await, before);
-    check_answers(&store, "a file in no partition").await;
+    for by_device in [false, true] {
+        let case = format!("a file in no partition, by device: {by_device}");
+        let store = refreshed_rollups(&ROLLUPS, &[days(&[12, 11, 1, 0], 0, &[1, 2])]).await;
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        if by_device {
+            change_metadata(&t, |metadata| {
+                let field = json!({"name": "device", "transform": "identity", "source-id": 2, "field-id": 1001});
+                metadata["partition-specs"].as_array_mut().unwrap().push(json!({"spec-id": 1, "fields": [field]}));
+            })
+            .await;
+            let t = reopen(&store).table("iot.r").await.unwrap();
+            append_unsorted(&t, Some(1), days(&[0], 1, &[1])).await;
+        } else {
+            append_to_no_partition(&t, Some(day_number(0)), days(&[0], 1, &[1])).await;
+        }
+        crate::flush().await;
+        refresh_only(&store).await;
+        let before = all_buckets(&store).await;
+        drop_days(&store, &[12, 11], false, Expired::ByPyIceberg).await;
+
+        let raw = reopen(&store).table("iot.r").await.unwrap();
+        let files = raw.files().await.unwrap();
+        assert_eq!(files.iter().filter(|f| raw.partition_of(f).is_none()).count(), 1, "{case}");
+        let report = refresh_only(&store).await;
+        assert_eq!(report.partitions_taken_for_dropped, [Chunk::Day.label(day_number(11))], "{case}");
+        assert_eq!(all_buckets(&store).await, before, "{case}");
+        check_answers(&store, &case).await;
+    }
 }

@@ -53,14 +53,18 @@ mod halves;
 #[cfg(feature = "http")]
 mod http;
 mod memory;
+mod numbered;
 mod payload;
 mod pipeline;
 mod prepare;
 mod receipt;
+mod rules;
 #[cfg(feature = "http")]
 mod service;
+mod side_table;
 mod slices;
 mod stats;
+mod sweeps;
 mod target;
 mod transform;
 mod worker;

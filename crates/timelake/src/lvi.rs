@@ -28,9 +28,15 @@ pub(crate) async fn read(table: &Table, uri: &str) -> Result<RecordBatch> {
     let rows = if let Some(MetadataFile::LastValues(rows)) = cached {
         rows
     } else {
-        let rows = decode(table.lake().storage().read(uri).await?)?;
-        cache.insert(uri.to_string(), MetadataFile::LastValues(rows.clone()));
-        rows
+        let load = || {
+            let (lake, uri) = (table.lake().clone(), uri.to_string());
+            async move {
+                let rows = decode(lake.storage().read(&uri).await?)?;
+                lake.caches().metadata.insert(uri, MetadataFile::LastValues(rows.clone()));
+                Ok(rows)
+            }
+        };
+        table.lake().caches().loading.last_values.load(&uri.to_string(), load).await?.1
     };
     Ok(fit(&rows, &schema)?)
 }

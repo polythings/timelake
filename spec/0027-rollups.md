@@ -3,7 +3,7 @@ number: 27
 title: Materialized rollups
 area: Reading
 status: done
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [0.5.0, 0.7.0, unreleased]
 related: [12, 28, 30, 31]
 issues: [15, 136]
@@ -11,7 +11,7 @@ issues: [15, 136]
 
 # 27. Materialized rollups
 
-**Done** · updated 2026-12-24 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
+**Done** · updated 2026-12-25 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 12](0012-late-data-and-dedup.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md)
 
 ## Summary
@@ -410,6 +410,10 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
     those that the old one had. Partitions go with `--no-rollups`, with the TypeScript writer, which doesn't refresh, and,
     if the rollup is only refreshed on request, with the maintenance after an append.
   - Columns that are added, moved, or in no definition change nothing.
+- **A column with a wider type.** Iceberg lets a program make `long` of an `int`, `double` of a `float`, and give a
+  decimal more digits, without touching the files. If that was done to a column of the raw table, the rollup's columns
+  of it can't take every value any more. So the next refresh compares the types it computes with those of the rollup, and
+  gives the rollup's columns the wider ones in a commit of its own, before it writes.
 - **Rollbacks are written down** (#334). The walk back from the current snapshot ends where expiry has removed one, and
   then nothing tells whether the recorded snapshot was before that or was rolled back. So `timelake.rolled-back` has the
   sequence numbers that rollbacks took out of the history, as ranges, such as `9-10`.
@@ -519,3 +523,4 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 - 2026-12-24: rows that another program deleted or overwrote leave the rollups: routing doesn't use one until its next
   refresh, which replaces the buckets. Expiry records what the snapshots tell (#374). A refresh is one commit, so that one
   that stops leaves nothing (#405). With that, all three rules of #15 hold.
+- 2026-12-25: a refresh gives a rollup's columns the wider types that the raw table's got (#522).

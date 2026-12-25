@@ -17,12 +17,12 @@ use timelake_format::commit::{
     ManifestCounts, PastSnapshot, VersionId, by_field_id_after, count_rows, is_table, rows_uncounted, table_uuid_in,
 };
 use timelake_format::iceberg as shared;
-use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema, PastSortOrder};
+use timelake_format::keys::{ColumnHistory, PastColumn, PastPartitionSpec, PastSchema, PastSortOrder};
 use timelake_format::maintain::Owner;
 
 use crate::TableName;
 use crate::commit::history;
-use crate::contract::{Chunk, Contract};
+use crate::contract::Contract;
 use crate::error::{Error, Result};
 use crate::footer::FileColumns;
 use crate::lake::Lake;
@@ -48,7 +48,8 @@ pub(crate) struct TableVersion {
     location: String,
     number: u64,
     metadata: Arc<TableMetadata>,
-    contract: Contract,
+    /// Not in the table itself: it is large, and so would be every future that has a table.
+    contract: Arc<Contract>,
     schema: SchemaRef,
     /// The live files, when known without reading manifests (from the head, or derived by a commit).
     files: Option<Arc<Vec<LiveEntry>>>,
@@ -275,15 +276,15 @@ pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
     schemas.sort_by_key(|s| s.id);
     let mut orders: Vec<_> = metadata.sort_orders_iter().collect();
     orders.sort_by_key(|o| o.order_id);
-    // The first one, as the first sort order: another engine may have added others.
-    let partition = metadata.partition_specs_iter().min_by_key(|s| s.spec_id());
-    let mut fields = partition.iter().flat_map(|s| s.fields());
-    let time = fields.find(|f| Chunk::from_transform(&f.transform.to_string()).is_some());
+    let partition_specs = metadata.partition_specs_iter().map(|spec| PastPartitionSpec {
+        id: spec.spec_id(),
+        fields: spec.fields().iter().map(|f| (f.source_id, f.transform.to_string())).collect(),
+    });
     ColumnHistory {
         schemas,
         current: metadata.current_schema_id(),
         sort_orders: orders.into_iter().filter_map(past_sort_order).collect(),
-        partition_time: time.map(|f| f.source_id),
+        partition_specs: partition_specs.collect(),
     }
 }
 
@@ -303,7 +304,7 @@ impl Table {
             location,
             number: version,
             metadata: Arc::new(metadata),
-            contract,
+            contract: Arc::new(contract),
             schema,
             files: None,
             check: None,
@@ -331,7 +332,7 @@ impl Table {
     /// This version for a read that gets each row once, the latest write of it, also if the table's settings say that
     /// queries see all copies.
     pub(crate) fn deduplicated(mut self) -> Self {
-        let contract = &mut self.version.contract;
+        let contract = Arc::make_mut(&mut self.version.contract);
         (contract.dedup, contract.read_dedup) = (true, true);
         self
     }
@@ -470,6 +471,36 @@ impl Table {
     pub(crate) fn ingest_time_field_id(&self) -> Option<i32> {
         let inserted = self.version.contract.ingest_time_column.as_ref()?;
         Some(self.version.metadata.current_schema().field_by_name(inserted)?.id)
+    }
+
+    /// Whether every file is certain to be in the partition of its rows' times, so that two rows with the same key are
+    /// in files of the same partition. Another program can have partitioned the table in another way, also if it is as
+    /// it was again. And Timelake 0.7.0 and older chose a row's partition by the time column's name, which can have gone
+    /// to another column.
+    pub(crate) fn partitions_tell_times(&self) -> bool {
+        self.contract().partitions_tell_times()
+    }
+
+    /// The partition of `file`, as the number of a time chunk. `None` if the table has no partitions. If they
+    /// [don't tell times](Table::partitions_tell_times), what looks like a chunk can also be a month, a device, or the
+    /// chunk of another column. So a file then counts as in its partition only if all its rows are from that chunk, and
+    /// otherwise as in none.
+    pub(crate) fn partition_of(&self, file: &LiveEntry) -> Option<i32> {
+        let partition = file_partition(&file.data_file)?;
+        if self.partitions_tell_times() {
+            return Some(partition);
+        }
+        let chunk = self.contract().chunk?;
+        let times = chunk.start_micros(partition).ok()?..chunk.end_micros(partition).ok()?;
+        (file.is_within(self.time_field_id(), &times) == Some(true)).then_some(partition)
+    }
+
+    /// The schemas that the table had before the one it has now, the latest first.
+    pub fn earlier_schemas(&self) -> Result<Vec<SchemaRef>> {
+        let current = self.metadata().current_schema_id();
+        let mut earlier: Vec<_> = self.metadata().schemas_iter().filter(|s| s.schema_id() != current).collect();
+        earlier.sort_by_key(|s| std::cmp::Reverse(s.schema_id()));
+        earlier.into_iter().map(|s| Ok(Arc::new(schema_to_arrow_schema(s)?))).collect()
     }
 
     /// Arrow schema of the table (fields carry Iceberg field ids as `PARQUET:field_id` metadata).

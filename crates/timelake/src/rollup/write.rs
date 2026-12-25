@@ -147,14 +147,21 @@ impl New {
         buckets: &Buckets,
         record: &HashMap<String, String>,
     ) -> Result<Option<(Table, bool)>> {
-        for (i, range) in buckets.computed.iter().enumerate() {
-            let ranges = range.clone().map(|range| vec![range]);
-            for rows in work.compute(rollup, ranges.as_deref(), i == 0).await? {
-                self.computed.add(work, rollup, &self.uploads, rows).await?;
+        let begun = rollup;
+        let mut rollup = begun.clone();
+        if !buckets.computed.is_empty() {
+            rollup = work.fitted(begun).await?;
+            if !Reflects::same(begun, &rollup) {
+                return Ok(None);
             }
         }
-        self.computed.write(rollup, &self.uploads).await?;
-        let mut rollup = rollup.clone();
+        for range in &buckets.computed {
+            let ranges = range.clone().map(|range| vec![range]);
+            for rows in work.compute(ranges.as_deref()).await? {
+                self.computed.add(work, &rollup, &self.uploads, rows).await?;
+            }
+        }
+        self.computed.write(&rollup, &self.uploads).await?;
         for attempt in 1..=MAX_ATTEMPTS {
             let (change, replaced) = self.change(work, &rollup, buckets).await?;
             let newest = match commit_if_it_holds(&rollup, &change, record, &self.uploads).await? {
