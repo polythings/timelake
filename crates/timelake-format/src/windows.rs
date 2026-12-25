@@ -481,6 +481,7 @@ mod tests {
             assert_eq!((stay[0], stay[2]), (0, if one_window { 0 } else { 6 }), "{memory:?}");
             assert_eq!((1..6).contains(&stay[1]), !one_window);
             assert!(memory[1] - memory[0] <= 9000 && memory[1] <= memory[2]);
+            assert_eq!(memory[0] < memory[1], !one_window, "readers that stay count: {memory:?}");
         }
     }
 
