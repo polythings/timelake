@@ -3,13 +3,14 @@
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
 use super::packed;
 use super::positions::{Clock, From};
-use super::stream::{Description, Problem, Read, Record, Shard};
+use super::stream::{Description, Problem, Read, Record, Shard, Stream};
 
 /// How long a pointer is good for.
 const POINTER: i64 = 300_000;
@@ -221,5 +222,24 @@ impl FakeStream {
         let from = records.last().map_or(from, |last| From::After(last.sequence_number.clone()));
         let next = (!ended).then(|| format!("{now} {id} {}", serde_json::to_string(&from).unwrap()));
         Ok(Read { records, next, behind: Duration::from_millis(u64::try_from(behind).unwrap()) })
+    }
+}
+
+#[async_trait]
+impl Stream for FakeStream {
+    async fn describe(&self) -> Result<Description, Problem> {
+        self.describe()
+    }
+
+    async fn shards(&self) -> Result<Vec<Shard>, Problem> {
+        self.shards()
+    }
+
+    async fn pointer(&self, shard: &str, from: &From) -> Result<String, Problem> {
+        self.pointer(shard, from)
+    }
+
+    async fn read(&self, pointer: &str) -> Result<Read, Problem> {
+        self.read(pointer)
     }
 }

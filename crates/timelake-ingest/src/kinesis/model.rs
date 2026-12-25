@@ -79,7 +79,6 @@ impl Steps {
             Some(Harm::Ends) => self.ended.store(true, Ordering::SeqCst),
             Some(Harm::Stands(time)) => {
                 *self.until.lock().unwrap() = Some(Instant::now() + time);
-                self.stood_before_the_table.fetch_or(self.before_the_table.load(Ordering::SeqCst), Ordering::SeqCst);
             }
             None => {}
         }
@@ -135,6 +134,9 @@ impl Future for Process {
             if done.is_ready() || !stands {
                 return done;
             }
+            // Not when the harm is done: the process does what it can at the same moment before it stands still.
+            let before = self.steps.before_the_table.load(Ordering::SeqCst);
+            self.steps.stood_before_the_table.fetch_or(before, Ordering::SeqCst);
         }
     }
 }
@@ -245,25 +247,43 @@ impl Stream for Way {
     }
 }
 
-/// A row: its key, its value, its insertion time, and the commit it came with.
+/// A row: its key, its value, its insertion time, and the commit and the batch it came with.
 #[derive(Clone, Debug)]
 struct Row {
     key: String,
     value: u32,
     inserted: i64,
     commit: usize,
+    batch: String,
 }
+
+/// The records of a batch: their shards, sequence numbers, and insertion times. And its gaps.
+type Sent = (BTreeSet<(String, String, i64)>, Vec<Gap>);
 
 /// A table that remembers ids for some time only.
 #[derive(Debug, Default)]
 struct Table {
     rows: Mutex<Vec<Row>>,
+    /// What came with each id at first.
+    sent: Mutex<HashMap<String, Sent>>,
     known: Mutex<Vec<(String, Instant)>>,
     gaps: Mutex<Vec<Gap>>,
 }
 
 impl Table {
+    /// Adds the rows, unless it still knows the id. Whoever sends a batch has to send the same records each
+    /// time, or some would be lost, or there twice.
     fn append(&self, id: &str, taken: &Taken) {
+        let now =
+            taken.records.iter().map(|one| (one.shard.id.clone(), one.record.sequence_number.clone(), one.inserted));
+        let (now, gaps): Sent = (now.collect(), taken.gaps.clone());
+        let mut sent = self.sent.lock().unwrap();
+        let (first, missed) = sent.entry(id.into()).or_insert_with(|| (now.clone(), gaps.clone()));
+        // What the stream has deleted since the first time is missing, and there is a gap.
+        let same = if gaps.is_empty() { now == *first } else { now.is_subset(first) };
+        assert!(same, "batch {id} came with {first:?} at first, and now with {now:?}, gaps {gaps:?}");
+        let told = missed.iter().all(|gap| gaps.iter().any(|now| now.covers(gap)));
+        assert!(told, "batch {id} came with the gaps {missed:?} at first, and now with {gaps:?}");
         let mut known = self.known.lock().unwrap();
         known.retain(|(_, since)| since.elapsed() < REMEMBERED);
         if known.iter().any(|(other, _)| other == id) {
@@ -276,6 +296,7 @@ impl Table {
             value: std::str::from_utf8(&arrived.record.data).unwrap().parse().unwrap(),
             inserted: arrived.inserted,
             commit,
+            batch: id.into(),
         }));
         self.gaps.lock().unwrap().extend(taken.gaps.clone());
         known.push((id.into(), Instant::now()));
@@ -380,7 +401,8 @@ impl World {
     }
 
     fn process(&self, harms: &[(usize, Harm)], random: Option<StdRng>, store_fails: f64) -> Running {
-        let ahead = (harms.first().map_or(0, |(at, _)| i64::try_from(at % 400).unwrap())) - 200;
+        // Its clock is up to 8 s from the stream's.
+        let ahead = (harms.first().map_or(0, |(at, _)| i64::try_from(at % 400).unwrap()) - 200) * 40;
         let steps = Arc::new(Steps {
             harms: Mutex::new(harms.to_vec()),
             random: Mutex::new(random),
@@ -439,7 +461,12 @@ impl World {
         if tokio::time::timeout(Duration::from_mins(30), all).await.is_err() {
             let put = self.put.lock().unwrap().clone();
             let never: Vec<_> = left().into_iter().map(|(key, n)| (put[&key][n].clone(), key, n)).collect();
-            let gaps = self.table.gaps.lock().unwrap();
+            let gaps = self.table.gaps.lock().unwrap().clone();
+            let files: Vec<_> = self.objects.list(None).map(|file| file.unwrap().location).collect().await;
+            for path in files {
+                let file = self.objects.get(&path).await.unwrap().bytes().await.unwrap();
+                println!("{path}: {}", String::from_utf8_lossy(&file));
+            }
             panic!("these never came: {never:?}\ngaps: {gaps:?}\nshards: {:?}", self.stream.shards());
         }
     }
@@ -457,7 +484,8 @@ impl World {
         gaps.iter().filter(is_in).any(|gap| self.stream.has(&gap.shard, key))
     }
 
-    /// Checks what a table with `dedup` returns, and returns how many rows are there twice.
+    /// Checks what a table with `dedup` returns, and returns how many rows are there twice. That may only be if
+    /// their batch was sent again, and the table had forgotten it.
     fn check(&self) -> usize {
         let rows = self.table.rows.lock().unwrap();
         let put = self.put.lock().unwrap();
@@ -481,7 +509,10 @@ impl World {
             let gaps = self.table.gaps.lock().unwrap();
             assert!(gaps.iter().all(|gap| gap.times.0 >= begins), "begins at {begins}: {gaps:?}");
         }
-        rows.len() - rows.iter().map(|row| (&row.key, row.value)).collect::<BTreeSet<_>>().len()
+        let once: BTreeSet<_> = rows.iter().map(|row| (&row.key, row.value)).collect();
+        let by_batch: BTreeSet<_> = rows.iter().map(|row| (&row.key, row.value, &row.batch)).collect();
+        assert_eq!(once.len(), by_batch.len(), "a row came with two batches: {rows:?}");
+        rows.len() - once.len()
     }
 
     /// Stops the processes as somebody would who wants to, and looks that nothing is left to do.
@@ -637,7 +668,6 @@ async fn history(seed: u64) {
     let store_fails = *[0.0, 0.0, 0.02].choose(&mut random).unwrap();
     let keys: Vec<_> = (0..random.random_range(1..12)).map(|n| format!("key-{n}")).collect();
     let mut processes: Vec<Running> = vec![];
-    let mut windows = vec![];
     for _ in 0..random.random_range(20..80) {
         for _ in 0..random.random_range(0..10) {
             world.put(keys.choose(&mut random).unwrap());
@@ -655,7 +685,6 @@ async fn history(seed: u64) {
                     harms.push((random.random_range(0..600), harm));
                 }
                 let process = world.process(&harms, Some(StdRng::seed_from_u64(random.random())), store_fails);
-                windows.push(process.steps.clone());
                 processes.push(process);
             }
             // One that is told to stop, whether another one is there or not.
@@ -684,29 +713,27 @@ async fn history(seed: u64) {
     world.stream.set(1_000, Faults::default());
     // Whatever befell the others, one that nothing befalls gets everything into the table.
     let last = world.process(&[], None, 0.0);
-    windows.push(last.steps.clone());
     processes.push(last);
     world.settle().await;
-    let twice = world.check();
+    world.check();
     let gaps = world.table.gaps.lock().unwrap().clone();
     assert!(short || gaps.is_empty(), "nothing was deleted: {gaps:?}");
-    // The outage after which a batch is sent again can be longer than ids are remembered, too.
-    let long = windows.iter().any(|steps| {
-        let harms = steps.harms.lock().unwrap();
-        harms.iter().any(|(_, harm)| *harm == Harm::Stands(2 * REMEMBERED))
-    });
-    assert!(twice == 0 || long, "{twice} rows twice");
     for process in &processes {
         *process.steps.store_fails.lock().unwrap() = 0.0;
     }
     world.stop(processes).await;
 }
 
+/// Histories in which a mistake was found: a list without shards that counted, a batch that got the records of
+/// later shards when it was read again, a gap that began too late, shards after a closed one that were never
+/// found, and a gap that nobody told of because its batch was read again.
+const TAUGHT: [u64; 7] = [1017, 6043, 2019, 4046, 5026, 266, 1111];
+
 #[tokio::test(start_paused = true)]
 async fn whatever_happens_every_record_is_stored_and_the_later_one_counts() {
     let histories = std::env::var("HISTORIES").map_or(300, |n| n.parse().unwrap());
     let first = std::env::var("FIRST").map_or(0, |n| n.parse().unwrap());
-    for seed in first..first + histories {
+    for seed in TAUGHT.into_iter().chain(first..first + histories) {
         // Printed only if it fails.
         println!("history {seed}");
         history(seed).await;

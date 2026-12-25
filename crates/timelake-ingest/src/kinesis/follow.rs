@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::FutureExt;
-use futures::future::{self, BoxFuture};
+use futures::future::{self, BoxFuture, FusedFuture};
 use tokio::time::Instant;
 
 use super::positions::{Clock, From, Held, Journal, Look, Pending, Seen, Shards};
@@ -166,6 +166,10 @@ impl<S: Stream, O: Output> Follower<S, O> {
                 Left::Stopped => return Ok(()),
                 Left::Gap(gap) => return Err(format!("{gap}; `on_gap: continue` goes on after it")),
                 Left::Lost => tracing::info!(input = %self.settings.name, "another process reads the stream now"),
+                // Whoever reads next sends the last batch again.
+                Left::Failed(why) if stop.is_terminated() => {
+                    tracing::error!(input = %self.settings.name, "{why}");
+                }
                 Left::Failed(why) => {
                     if began.elapsed() > LONGEST_RETRY {
                         backoff = Backoff::default();
@@ -177,6 +181,9 @@ impl<S: Stream, O: Output> Follower<S, O> {
                         () = tokio::time::sleep(wait) => {}
                     }
                 }
+            }
+            if stop.is_terminated() {
+                return Ok(());
             }
         }
     }
@@ -277,7 +284,8 @@ impl<S: Stream, O: Output> Follower<S, O> {
                 for gap in &taken.gaps {
                     tracing::error!(input = %self.settings.name, "{gap}");
                 }
-                let next = Pending { id: uuid::Uuid::new_v4().to_string(), shards: taken.shards.clone() };
+                let (shards, gaps) = (taken.shards.clone(), taken.gaps.clone());
+                let next = Pending { id: uuid::Uuid::new_v4().to_string(), shards, gaps };
                 held = match self.store(&held, &done, Some(&next)).await {
                     Ok(held) => held,
                     Err(left) => return left,

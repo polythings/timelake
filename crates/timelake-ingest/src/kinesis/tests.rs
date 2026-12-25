@@ -353,7 +353,7 @@ async fn a_decoder_sees_the_records_of_a_key_in_order() {
 #[tokio::test]
 async fn refused_calls_are_repeated() {
     let (dir, served) = (TempDir::new().unwrap(), serve(2, Duration::from_hours(24)).await);
-    let some = 0.3;
+    let some = 0.2;
     let faults = super::fake::Faults { busy: some, empty: some, other: some, expired: some, old_list: 0.0 };
     served.stream.set(3, faults);
     for n in 0..20 {

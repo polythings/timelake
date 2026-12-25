@@ -21,6 +21,7 @@ use object_store::{Error, Result};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
+use super::reading::Gap;
 use super::stream::{Description, millis};
 use crate::numbered::{Numbered, Version};
 
@@ -52,7 +53,7 @@ pub(super) struct Position {
     /// The shard was split or merged, and is read to its end.
     pub ended: bool,
     /// Nothing was asked of it yet. It goes on where those end that it was made from, also with `inserted`
-    /// and `complete_until`, which are known only then.
+    /// and `complete_until`, of which this is only the least.
     pub waits: bool,
 }
 
@@ -81,6 +82,8 @@ pub(super) struct Pending {
     pub id: String,
     /// The positions after it, of the shards that were read for it.
     pub shards: Shards,
+    /// What was found missing. The positions don't tell.
+    pub gaps: Vec<Gap>,
 }
 
 /// What a file says.
@@ -298,14 +301,20 @@ impl Journal {
     /// Whether this process still reads the stream. It asks the store only if another one can have taken
     /// over since the last file.
     pub(super) async fn still_reads(&self, held: &Held) -> Result<bool> {
-        if self.takeover_after.is_some_and(|limit| held.written.elapsed(&self.clock) < limit) {
+        let is_recent = |moment: &Moment| self.takeover_after.is_none_or(|limit| moment.elapsed(&self.clock) < limit);
+        if self.takeover_after.is_some() && is_recent(&held.written) {
             return Ok(true);
         }
-        let newest = self.files.newest().await?;
-        if newest.is(&held.version) {
-            return Ok(true);
+        loop {
+            let asked = Moment::now(&self.clock);
+            let newest = self.files.newest().await?;
+            // It can be one that this process is about to know of.
+            let reads = newest.is(&held.version)
+                || self.read(&newest).await?.is_some_and(|file| file.reader.as_ref() == Some(&self.me));
+            // An answer is old, too, if the process stood still while it waited for it.
+            if !reads || is_recent(&asked) {
+                return Ok(reads);
+            }
         }
-        // It can be one that this process is about to know of.
-        Ok(self.read(&newest).await?.is_some_and(|file| file.reader.as_ref() == Some(&self.me)))
     }
 }
