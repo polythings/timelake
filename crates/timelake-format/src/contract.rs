@@ -252,6 +252,11 @@ pub struct Contract {
     pub format_version: FormatVersion,
     /// No snapshot expires before this time (milliseconds since the epoch).
     pub keep_snapshots_until: Option<i64>,
+    /// The table knows a batch id this long after its commit, even if the snapshot has expired (`None`:
+    /// only as long as the snapshot is kept).
+    pub batch_id_retention: Option<Duration>,
+    /// Batch ids of expired snapshots kept at most.
+    pub max_batch_ids: usize,
     /// The table's rollups (table names).
     pub rollups: Vec<String>,
     /// Retention has dropped the time partitions that ended by this time (µs since the epoch).
@@ -285,6 +290,8 @@ impl Contract {
     const DEFAULT_MIN_SNAPSHOTS: usize = 5;
     const DEFAULT_MAX_SNAPSHOTS: usize = 100;
     const DEFAULT_EXPIRED_FILE_RETENTION: Duration = Duration::from_secs(3600);
+    const DEFAULT_BATCH_ID_RETENTION: Duration = Duration::from_secs(7 * DAY_SECS);
+    const DEFAULT_MAX_BATCH_IDS: usize = 100_000;
     const DEFAULT_COMPACT_MIN_FILES: usize = 8;
     const DEFAULT_COMPACT_COLD_AFTER: Duration = Duration::from_secs(3600);
     const DEFAULT_HEAD_FORMAT: &str = "arrow";
@@ -339,6 +346,8 @@ impl Contract {
             head_read_bytes: p.number(property::HEAD_READ_BYTES, Self::DEFAULT_HEAD_READ_BYTES)?,
             format_version: p.get(property::FORMAT_VERSION).map_or(Ok(FormatVersion::UNVERSIONED), str::parse)?,
             keep_snapshots_until: p.optional_number(property::KEEP_SNAPSHOTS_UNTIL)?,
+            batch_id_retention: p.duration_or_off(property::BATCH_ID_RETENTION, Self::DEFAULT_BATCH_ID_RETENTION)?,
+            max_batch_ids: p.number(property::MAX_BATCH_IDS, Self::DEFAULT_MAX_BATCH_IDS)?,
             rollups: p.list(property::ROLLUPS),
             dropped_before: p.optional_number(property::DROPPED_BEFORE)?.map(|ms: i64| ms.saturating_mul(1000)),
             rolled_back: p.get(property::ROLLED_BACK).map_or_else(|| Ok(RolledBack::default()), str::parse)?,

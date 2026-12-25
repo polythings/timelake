@@ -26,7 +26,6 @@ pub(crate) enum Appended {
     /// Every part was in the table already, so nothing was written.
     AllKnown(u64),
     /// These parts were in the table already, and nothing was written: append the others again.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the engine takes one batch id per append until #48"))]
     SomeKnown(Vec<String>),
 }
 
@@ -65,9 +64,11 @@ pub(crate) trait Destination: fmt::Debug + Send + Sync {
     fn table(&self) -> Option<Table>;
 }
 
-/// A Timelake table. The engine records one batch id per commit and looks for it in the
-/// snapshots the table still has, on every attempt to commit. So an append takes one part, and a
-/// batch sent again after its snapshot expired is written again (#48).
+/// How many batch ids one append to a Timelake table takes: a file of 100 kB with ids of 100 bytes.
+const PARTS_PER_APPEND: usize = 1000;
+
+/// A Timelake table. The engine commits the ids of the parts with their rows, and looks for them on every
+/// attempt to commit, also for some time after their snapshots expired (`batch-id-retention`).
 #[derive(Debug)]
 pub(crate) struct LakeTable {
     /// The newest version this process knows, to commit on top of.
@@ -117,17 +118,17 @@ impl LakeTable {
 #[async_trait]
 impl Destination for LakeTable {
     fn parts_per_append(&self) -> usize {
-        1
+        PARTS_PER_APPEND
     }
 
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
-        let [part] = parts else {
-            return Err(AppendError::Never(format!("{} batch ids in one append", parts.len())));
-        };
         let table = self.lock().clone();
-        let options = AppendOptions { batch_id: Some(part.id.clone()), ..AppendOptions::default() };
-        let (table, result) = match table.append(&part.rows, options).await {
+        let batch_ids = parts.iter().map(|part| part.id.clone()).collect();
+        let options = AppendOptions { batch_ids, ..AppendOptions::default() };
+        let rows: Vec<RecordBatch> = parts.iter().flat_map(|part| part.rows.iter().cloned()).collect();
+        let (table, result) = match table.append(&rows, options).await {
             Ok(done) => done,
+            Err(timelake::Error::BatchesKnown(ids)) => return Ok(Appended::SomeKnown(ids)),
             Err(e) => return Err(self.judge(e, parts).await),
         };
         if let Some(Err(e)) = &result.maintenance {
@@ -149,9 +150,12 @@ impl Destination for LakeTable {
         if newest.metadata().uuid() != known.metadata().uuid() {
             return Ok(vec![false; ids.len()]);
         }
-        let known = ids.iter().map(|id| newest.has_batch(id)).collect();
+        let found = newest.find_batches(ids).await;
         *self.lock() = newest;
-        Ok(known)
+        match found {
+            Ok(found) => Ok(ids.iter().map(|id| found.contains_key(id)).collect()),
+            Err(e) => Err(self.judge(e, &[]).await),
+        }
     }
 
     async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {

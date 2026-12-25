@@ -75,7 +75,15 @@ This holds if every process that writes to the table, or drops it, has a Timelak
 
 ### Batch ids
 
-Appends carrying a batch id first check whether any retained snapshot already has that id; if so, the append is a no-op and its data files are never uploaded.
+An append can carry the id of the batch that its rows are, or the ids of several. They are committed with the rows, all of them or none. Every attempt to commit looks for them in the version it builds on, so also after a lost race:
+
+- **The table has none of them:** the rows and the ids are committed.
+- **It has all of them:** the append is a duplicate and does nothing.
+- **It has some of them:** nothing is written, and the error names those. The writer appends the rows of the others: which row belongs to which batch, only it knows.
+
+The id of one batch is in the summary of its snapshot. Several are in a small Parquet file in the table’s `metadata` directory (`batch-ids-….parquet`), which the summary names. Before snapshots expire, their ids move to the table’s record, one more such file, which the table property `timelake.batch-id-record` names. The record keeps an id for 7 days after its commit (`batch-id-retention`), 100,000 ids at most (`max-batch-ids`), and 4 MB of ids at most. The oldest go first. Readers never load these files. A writer that uses ids keeps those it has read, so an append reads only what others have added since.
+
+An ingestion can keep its own state in the table, too, such as the offsets up to which it has read a stream: snapshot properties whose names start with `timelake.ingest.` go on to every later snapshot, also those of maintenance and of other writers, until an append sets a new value.
 
 The engine and the WebAssembly writer follow one set of rules for all of this, defined once in `timelake-format`: what goes in the snapshot summary, what happens to the last-value index, which manifests are carried over or rewritten, how a conditional write is judged, and how long to wait before a retry. Each does its own requests around them.
 

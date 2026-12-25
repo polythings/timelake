@@ -40,8 +40,9 @@ use crate::cache::MetadataFile;
 use crate::error::{Error, Result};
 use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
-use crate::{background, head, lvi, summary};
+use crate::{background, head, lvi};
 
+pub(crate) mod batch_ids;
 #[cfg(test)]
 mod crash;
 mod put;
@@ -135,11 +136,27 @@ async fn commit_with(
     props: &HashMap<String, String>,
     data: &Uploads,
 ) -> Result<Outcome> {
-    let mut base = table.clone();
+    let (mut base, mut looked) = (table.clone(), false);
     let mut attempts = Attempts::new(table);
     loop {
         rows_writable(&base)?;
-        if is_duplicate(&base, change, props) {
+        let known = match batch_ids::known(&base, change.batch_ids()).await {
+            Ok(known) => known,
+            // A file that says it went with a version that expired.
+            Err(e) => {
+                let newest = has_expired(&base, e).await?;
+                base = attempts.lost(&base, newest).await?;
+                continue;
+            }
+        };
+        if known.any()
+            && !std::mem::replace(&mut looked, true)
+            && let Some(newest) = newer(&base).await?
+        {
+            base = newest;
+            continue;
+        }
+        if known.is_duplicate()? {
             let snapshot_id = base.metadata().current_snapshot_id().unwrap_or_default();
             let info = CommitInfo {
                 snapshot_id,
@@ -179,6 +196,13 @@ async fn commit_with(
             }
         }
     }
+}
+
+/// The newest version, if there is a newer one than `base`. What a handle knows can be from long ago: another process may
+/// have dropped the table since, or have taken batches out of it with a rollback.
+async fn newer(base: &Table) -> Result<Option<Table>> {
+    let (newest, _) = verify::find(base).await?;
+    if newest.version == base.version() { Ok(None) } else { rebase(base, Some(newest)).await.map(Some) }
 }
 
 /// The attempts to commit one change, as many as the table's `commit-timeout` allows.
@@ -291,17 +315,6 @@ pub(crate) fn rows_writable(table: &Table) -> Result<()> {
     let (contract, spec) = (table.contract(), table.metadata().default_partition_spec_id());
     let writable = contract.check_keys().and_then(|()| contract.check_partitioning(spec));
     writable.map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
-}
-
-/// Idempotency: an append whose batch id is already in the table's history (the current snapshot
-/// and its ancestors, so not snapshots a rollback left behind) is a no-op.
-fn is_duplicate(base: &Table, change: &Change, props: &HashMap<String, String>) -> bool {
-    change.batch_id(props).is_some_and(|id| snapshot_of_batch(base, id).is_some())
-}
-
-/// The snapshot of the append with the batch id `id`, if the table's history has it.
-pub(crate) fn snapshot_of_batch<'t>(table: &'t Table, id: &str) -> Option<&'t SnapshotRef> {
-    history(table).find(|s| s.summary().additional_properties.get(summary::BATCH_ID).is_some_and(|known| known == id))
 }
 
 /// How publishing a version went.
@@ -461,7 +474,7 @@ impl<'a> SnapshotWriter<'a> {
 
     /// Uploads the files of the new snapshot, and makes the metadata of the version that adds it.
     async fn prepare(&self, props: &HashMap<String, String>, data: &Uploads) -> Result<Prepared> {
-        let base_summary = self.base.summary().await?;
+        let base_summary = batch_ids::base_summary(self.base).await?;
         // Manifests and the last-value index don't depend on each other: prepare them concurrently.
         let (manifests, index) = futures::join!(self.write_manifests(), self.write_index(base_summary.as_ref()));
         let (manifests, index) = (manifests?, index?);

@@ -227,6 +227,8 @@ const DEFAULT_MAX_COMPACT_BYTES: u64 = 64 << 20;
 struct JsAppendOptions {
     batch_id: Option<String>,
     #[serde(default)]
+    batch_ids: Vec<String>,
+    #[serde(default)]
     properties: HashMap<String, String>,
     maintain: Option<bool>,
     max_compact_bytes: Option<f64>,
@@ -310,7 +312,13 @@ pub struct Writer {
 }
 
 fn to_js_err(e: &WriteError) -> JsValue {
-    js_sys::Error::new(&e.to_string()).into()
+    let error = js_sys::Error::new(&e.to_string());
+    if let WriteError::BatchesKnown(ids) = e {
+        let ids: js_sys::Array = ids.iter().map(|id| JsValue::from_str(id)).collect();
+        // Can only fail on a frozen object.
+        let _ = js_sys::Reflect::set(&error, &"knownBatchIds".into(), &ids);
+    }
+    error.into()
 }
 
 #[wasm_bindgen]
@@ -391,6 +399,7 @@ impl Writer {
             let batches = rows(table.schema.clone()).map_err(|e| to_js_err(&e))?;
             let opts = AppendOptions {
                 batch_id: options.batch_id,
+                batch_ids: options.batch_ids,
                 properties: options.properties,
                 maintain: options.maintain,
                 max_compact_bytes: Some(options.max_compact_bytes.map_or(DEFAULT_MAX_COMPACT_BYTES, byte_count)),

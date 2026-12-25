@@ -52,7 +52,7 @@ POSITIONS = {
 }
 EVENTS = {
     "one": "another process commits once",
-    "many": "others commit many times: the metadata of the writer's version is deleted, and its batch id forgotten",
+    "many": "others commit many times: the metadata of the writer's version is deleted, and its snapshot expires",
     "kill": "the writer ends; the request it had sent still arrives",
     "refuse": "the store answers that request with 403",
     "lose": "the store serves that request, and its answer is lost",
@@ -89,14 +89,13 @@ QUICK = (
     *(f"behind/{e}" for e in ("one", "many", "kill", "drop", "drop-5")),
     "unread/one",
     "expiring/drop-5",
-    *(s for s in SCENARIOS if s != "again"),
+    *SCENARIOS,
 )
 """The groups of the quick set, of which it takes the first request, the commit, the first delete of old metadata, and
 the last request."""
 
 MISSING = "row missing"
 TWICE = "row twice"
-KNOWN = "row twice, sent again after its snapshot expired (#48)"
 UNREADABLE = "unreadable"
 DROPPED = "rows of the dropped table"
 DELETED = "files of the new table deleted"
@@ -238,7 +237,7 @@ class Life:
     """How long a table keeps old metadata."""
 
     many: int
-    """Commits after which the metadata of the version before them is deleted, and a batch id forgotten."""
+    """Commits after which the metadata of the version before them is deleted, and its snapshot is gone."""
     properties: dict[str, str]
 
 
@@ -644,9 +643,6 @@ class Orders:
         self.late.do("open", TABLE)
         result.expect(self.late.call("append", "w", 0, BATCH), STUCK, "sent again by a new process")
         self.go_on(result, want)
-        if event == "many" and result.committed and TWICE in result.wrong:
-            result.wrong.remove(TWICE)
-            result.known.append(KNOWN)
 
     def others_commit(self, event: str, position: str, want: dict[str, int], *, committed: bool) -> None:
         """What others commit while the writer is held."""
@@ -1117,7 +1113,7 @@ class Orders:
             yield result
 
     def again(self) -> Iterator[Result]:
-        """A batch sent again when the snapshot that knows its id has expired. A doubled row is the known limit."""
+        """A batch sent again when the snapshot that has its id is gone: the table knows it from its record."""
         for by in ("the same process", "a new process"):
             result = Result("again", f"by {by}")
             writer, state = self.start("fresh")
@@ -1126,7 +1122,7 @@ class Orders:
             self.require(self.remembers(BATCH), "the table never knew the batch")
             self.holder.do("open", TABLE)
             self.holder.do("many", "old", 5000, self.life.many)
-            self.require(not self.remembers(BATCH), "the table still knows the batch")
+            self.require(not self.remembers(BATCH), "the batch's snapshot is still there")
             sender = writer if by == "the same process" else self.late
             if sender is self.late:
                 self.late.do("open", TABLE)
@@ -1134,9 +1130,6 @@ class Orders:
                 sender.call("refresh")
                 result.expect(sender.call("append", "w", 0, BATCH), STUCK, "sent again, after a refresh")
             want = state.rows | {"w": 1, "old": state.rows["old"] + self.life.many}
-            if self.rows().get("ok", {}).get("w") == 2:
-                result.known.append(KNOWN)
-                want["w"] = 2
             self.go_on(result, want)
             yield result
 

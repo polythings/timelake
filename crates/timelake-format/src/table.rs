@@ -11,6 +11,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 
+use crate::batch_ids::{IdFiles, Known, Sources};
 use crate::columns::{NAME_MAPPING, TableColumns};
 use crate::commit::{
     Dropped, ManifestCounts, Newest, VersionId, count_rows, dropped, is_table, newest_version, rows_uncounted,
@@ -55,6 +56,8 @@ pub struct TableState {
     pub last_values: Option<RecordBatch>,
     /// Footers of data files (path → footer bytes), carried from head to head.
     pub footers: BTreeMap<String, Vec<u8>>,
+    /// Files of batch ids that this writer has read.
+    pub(crate) batch_ids: IdFiles,
     /// Whether the version was read from its metadata file or written to it, and not only read from
     /// the head.
     pub confirmed: bool,
@@ -120,8 +123,19 @@ impl TableState {
             manifest_list: OnceLock::new(),
             last_values: None,
             footers: BTreeMap::new(),
+            batch_ids: IdFiles::default(),
             confirmed: true,
         })
+    }
+
+    /// Which of the batches `ids` the table has.
+    pub(crate) async fn known_batches<S: Store>(&mut self, host: &S, ids: &[String]) -> WriteResult<Known> {
+        if ids.is_empty() {
+            return Ok(Known::default());
+        }
+        let (history, properties) = (self.metadata.ancestors(), self.metadata.properties());
+        let sources = Sources::of(history.iter().map(|s| &s.summary), &properties);
+        self.batch_ids.known(host, &sources, ids).await
     }
 
     /// The columns, to find them in data files whatever they were called when a file was written.

@@ -142,6 +142,29 @@ def test_duplicate_append_writes_nothing(lake: timelake.Lake, table: timelake.Ta
     assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 300}]
 
 
+def test_append_of_several_batches(lake: timelake.Lake, table: timelake.Table) -> None:
+    assert table.append(readings(), batch_ids=["b1", "b2"])["duplicate"] is False
+    for known in (["b2"], ["b2", "b1"]):
+        assert table.append(readings(), batch_ids=known)["duplicate"] is True
+    version = table.version
+    with pytest.raises(timelake.BatchesKnownError, match="b2") as error:
+        table.append(readings(), batch_ids=["b2", "b3"])
+    assert error.value.known == ["b2"]
+    assert table.version == version
+    assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 300}]
+    assert table.append(readings(), batch_id="b3")["duplicate"] is False
+
+
+def test_a_batch_is_known_after_its_snapshot_expired(lake: timelake.Lake) -> None:
+    settings = {"timelake.max-snapshots": "1", "timelake.min-snapshots": "1"}
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", properties=settings)
+    table.append(readings(), batch_ids=["b1", "b2"], maintain=False)
+    table.append(readings(), batch_id="b3", maintain=False)
+    assert table.maintain()["snapshots_expired"] > 0
+    for ids in (["b1"], ["b2", "b3"]):
+        assert timelake.Lake(lake.location).table("iot.readings").append(readings(), batch_ids=ids)["duplicate"] is True
+
+
 def test_append_accepts_polars(lake: timelake.Lake, table: timelake.Table) -> None:
     table.append(pl.from_arrow(readings()))
     assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 300}]

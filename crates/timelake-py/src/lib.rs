@@ -32,6 +32,13 @@ create_exception!(
     "Maintenance could not refresh a rollup, or read one before dropping partitions. `report` says what it did."
 );
 
+create_exception!(
+    timelake,
+    BatchesKnownError,
+    PyRuntimeError,
+    "The table has some of an append's batches already (`known`), and others not. Nothing was written."
+);
+
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
@@ -50,12 +57,21 @@ fn to_py_err(err: Error) -> PyErr {
         Error::NotFound(msg) => PyKeyError::new_err(msg),
         Error::AlreadyExists(msg) => PyFileExistsError::new_err(msg),
         Error::Conflict(msg) => ConflictError::new_err(msg),
+        Error::BatchesKnown(known) => batches_known(known),
         Error::RollupNotRefreshed { message, .. } => RollupError::new_err(message),
         Error::Invalid(msg) | Error::Config(msg) => PyValueError::new_err(msg),
         Error::Format(err) => PyValueError::new_err(err.to_string()),
         Error::Arrow(err) => arrow_err(err),
         err => PyRuntimeError::new_err(err.to_string()),
     }
+}
+
+/// The exception for an append of which the table has some batches, `known`.
+fn batches_known(known: Vec<String>) -> PyErr {
+    Python::attach(|py| {
+        let err = BatchesKnownError::new_err(Error::BatchesKnown(known.clone()).to_string());
+        err.value(py).setattr("known", known).map_or_else(|failed| failed, |()| err)
+    })
 }
 
 /// The exception for maintenance that failed: with what it did as `report`, if only a rollup wasn't refreshed.
@@ -422,16 +438,18 @@ impl Table {
     }
 
     /// Appends Arrow data as one commit and returns commit statistics.
-    #[pyo3(signature = (data, batch_id=None, maintain=None))]
+    #[pyo3(signature = (data, batch_id=None, maintain=None, batch_ids=None))]
     fn append<'py>(
         &self,
         py: Python<'py>,
         data: &Bound<'py, PyAny>,
         batch_id: Option<String>,
         maintain: Option<bool>,
+        batch_ids: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let batches = read_batches(data)?;
-        let options = AppendOptions { batch_id, maintain, ..AppendOptions::default() };
+        let batch_ids = batch_ids.unwrap_or_default();
+        let options = AppendOptions { batch_id, batch_ids, maintain, ..AppendOptions::default() };
         let (version, result) = self.commit(py, |table| async move {
             let (table, result) = table.append(&batches, options).await?;
             let version = table.version();
@@ -579,6 +597,7 @@ fn flush_background_writes(py: Python<'_>) {
 fn timelake_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Lake>()?;
     m.add_class::<Table>()?;
+    m.add("BatchesKnownError", m.py().get_type::<BatchesKnownError>())?;
     m.add("ConflictError", m.py().get_type::<ConflictError>())?;
     m.add("RollupError", m.py().get_type::<RollupError>())?;
     let flush = wrap_pyfunction!(flush_background_writes, m)?;

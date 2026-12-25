@@ -40,7 +40,7 @@ Properties: `name`, `location`, `version`, `schema` (pyarrow). Methods that comm
 
 | Method | Returns |
 | --- | --- |
-| `append(data, batch_id=None, maintain=None)` | dict: `rows`, `files`, `bytes`, `version`, `commit_ms`, `attempts`, `duplicate`; `maintenance` when inline maintenance did work, or `maintenance_error` if it failed after the append committed (the data is in the table: run `maintain()` later rather than retrying the append). Both are there if only the refresh of a rollup failed. `version` is the version after the append and its inline maintenance, or the append's if that failed. A skipped duplicate batch reports 0 rows, files, and bytes. `maintain` overrides the table’s auto-maintain setting. |
+| `append(data, batch_id=None, maintain=None, batch_ids=None)` | dict: `rows`, `files`, `bytes`, `version`, `commit_ms`, `attempts`, `duplicate`; `maintenance` when inline maintenance did work, or `maintenance_error` if it failed after the append committed (the data is in the table: run `maintain()` later rather than retrying the append). Both are there if only the refresh of a rollup failed. `version` is the version after the append and its inline maintenance, or the append's if that failed. A skipped duplicate batch reports 0 rows, files, and bytes. `maintain` overrides the table’s auto-maintain setting. |
 | `upgrade(dry_run=False, compact=True, keep_snapshots="7d")` | dict: `steps` (empty if the table was current), `version_before`, `snapshot_before`, `keep_snapshots_until_ms`. Brings the table to the current format; see [Upgrading](/docs/upgrading). |
 | `set_properties(properties)` | Changes table [settings](/docs/settings), such as `{"read_dedup": "false"}`; a value of `None` returns one to its default. One commit of new metadata, no new snapshot. `ValueError` for an unknown setting, a bad value, or one fixed at creation. |
 | `rollback(snapshot_id)` | Makes an earlier snapshot current again (`KeyError` if the table has none with that id). Before repeating one after an [unknown outcome](#an-unknown-outcome), look at the current snapshot. |
@@ -157,7 +157,20 @@ r = t.append(batch, batch_id="kinesis-shard-7-seq-1234")
 r["duplicate"]                                 # True: nothing was written the second time
 ```
 
-A batch id is remembered as long as the snapshot of its commit is kept: by default the last hour, and at most 100 commits, by any writer (the `snapshot-retention` and `max-snapshots` [settings](/docs/settings)). A batch repeated after that is written again.
+Many small batches are faster in one commit. Pass the ids of all of them, and append the rows of those that the table doesn’t have yet if it has some:
+
+```python
+batches = {"msg-1": first, "msg-2": second, "msg-3": third}    # pyarrow tables
+
+while batches:
+    try:
+        t.append(pa.concat_tables(batches.values()), batch_ids=list(batches))
+        break                                  # written, or all of them were in the table
+    except timelake.BatchesKnownError as e:    # nothing was written
+        batches = {id: rows for id, rows in batches.items() if id not in e.known}
+```
+
+A table knows a batch id for 7 days after its commit, or for a shorter time if there are more than 100,000 (the `batch-id-retention` and `max-batch-ids` [settings](/docs/settings)). A batch repeated after that is written again.
 
 ### An unknown outcome
 
@@ -165,7 +178,7 @@ A batch id is remembered as long as the snapshot of its commit is kept: by defau
 
 A failed write alone is not an unknown outcome yet. Timelake looks whether the write arrived, and sends it again if not: up to 10 times, for up to 3 minutes while the store answers with server errors, and for up to 30 seconds if a request got no answer. With a store that stays down, an append can thus take several minutes before it fails, as other requests are repeated for up to 3 minutes, too. A function with a time limit, such as on AWS Lambda, may be stopped before that. Then the outcome is unknown as well, so do the same as after the error. (The [JavaScript writer](/docs/typescript) sends the write up to 4 more times, with waits that add up to 1.5 seconds at most.)
 
-- **An append with a batch id:** append the batch again with the same id, soon. If the first one is in the table and its snapshot is still kept, the second one is skipped. If that snapshot has expired, the rows are written twice.
+- **An append with a batch id:** append the batch again with the same id. If the first one is in the table, the second one is skipped.
 - **An append without one:** look for its rows first. Appending again can write them twice. On a table with a series key, [deduplication](/docs/concepts) then keeps one row per series key and time.
 - **Compaction, retention, expiry, and settings:** run them again. If the first one went through, there is nothing left to do. If an expiry went through, it hasn’t deleted the files that only its snapshots used yet. They are on a list in the bucket, and a later expiry deletes them.
 - **A rollback:** call `refresh()`, and look at `info()` first. If `current_snapshot` is the snapshot you rolled back to, the rollback went through. If it is another one, someone committed since, before or after the rollback, and `info()` can’t tell which ([#314](https://github.com/polythings/timelake/issues/314)). The row counts don’t tell either, as retention may have run in between. Don’t roll back again just to be sure: if the first rollback went through, the second one takes out what others appended since.
