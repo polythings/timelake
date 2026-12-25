@@ -9,7 +9,7 @@ use timelake::arrow::array::RecordBatch;
 use timelake::{AppendOptions, Table};
 
 use crate::config::WhenReplaced;
-use crate::target::Target;
+use crate::target::{Inserted, Target};
 
 /// The rows of one client batch, or of all the batches without an id in a flush.
 #[derive(Clone, Debug)]
@@ -102,7 +102,7 @@ impl LakeTable {
         let target = Target::new(&found);
         *self.lock() = found;
         // The time they arrived doesn't matter for whether they fit.
-        match parts.iter().flat_map(|p| &p.rows).try_for_each(|rows| target.fit(rows, 0).map(drop)) {
+        match parts.iter().flat_map(|p| &p.rows).try_for_each(|rows| target.fit(rows, Inserted::At(0)).map(drop)) {
             Ok(()) => AppendError::Retry(error),
             Err(why) => {
                 AppendError::Never(format!("the schema of {name} changed, and buffered rows don't fit it: {why}"))

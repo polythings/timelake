@@ -1,6 +1,6 @@
 //! A pipeline as a service: its inputs, a health check, and metrics, until it is told to stop.
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -9,16 +9,20 @@ use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use timelake_service::Limits;
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
-use crate::config::{Config, InputConfig, ServiceConfig};
+use crate::config::{Config, InputConfig, KinesisConfig, ServiceConfig};
 use crate::error::{Error, Result};
 use crate::http::HttpServer;
+#[cfg(feature = "kinesis")]
+use crate::kinesis::KinesisReader;
 use crate::pipeline::Pipeline;
-use crate::stats::Stats;
+use crate::stats::{Stats, StreamStats};
 
 /// How long the last answers may take once the pipeline has ended, as far as the time to stop allows.
 const ANSWERS: Duration = Duration::from_secs(5);
@@ -28,13 +32,24 @@ const LAST_ANSWERS: Duration = Duration::from_secs(1);
 const STATUS_LIMITS: Limits =
     Limits { client_timeout: Duration::from_secs(10), max_connections: 64, stop_timeout: ANSWERS };
 
+/// Reads from another service until the future it gets resolves.
+type Reader = Box<dyn FnOnce(BoxFuture<'static, ()>) -> BoxFuture<'static, Result<()>> + Send>;
+
 /// A pipeline with its inputs listening.
-#[derive(Debug)]
 pub struct Service {
     pipeline: Pipeline,
     config: ServiceConfig,
-    inputs: Vec<HttpServer>,
+    servers: Vec<HttpServer>,
+    readers: Vec<Reader>,
     status: TcpListener,
+}
+
+impl fmt::Debug for Service {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { pipeline, config, servers, .. } = self;
+        let mut service = f.debug_struct("Service");
+        service.field("pipeline", pipeline).field("config", config).field("servers", servers).finish_non_exhaustive()
+    }
 }
 
 impl Service {
@@ -48,13 +63,15 @@ impl Service {
             .await
             .map_err(|source| Error::Listen { address: service.listen, source })?;
         let pipeline = Pipeline::open(config).await?;
-        let mut servers = vec![];
+        let (mut servers, mut readers) = (vec![], vec![]);
         for input in inputs {
-            if let InputConfig::Http(http) = input {
-                servers.push(HttpServer::bind(&pipeline, http).await?);
+            match input {
+                InputConfig::Push(_) => {}
+                InputConfig::Http(http) => servers.push(HttpServer::bind(&pipeline, http).await?),
+                InputConfig::Kinesis(kinesis) => readers.push(kinesis_reader(&pipeline, kinesis)?),
             }
         }
-        Ok(Self { pipeline, config: service, inputs: servers, status })
+        Ok(Self { pipeline, config: service, servers, readers, status })
     }
 
     /// The pipeline, to push batches to or to look at.
@@ -64,7 +81,7 @@ impl Service {
 
     /// Where the HTTP input `name` listens.
     pub fn input_addr(&self, name: &str) -> Option<SocketAddr> {
-        self.inputs.iter().find(|s| s.name() == name)?.local_addr().ok()
+        self.servers.iter().find(|s| s.name() == name)?.local_addr().ok()
     }
 
     /// Where the health check and the metrics are.
@@ -76,14 +93,24 @@ impl Service {
     /// pipeline holds is committed, and the requests that wait for it are answered. All of that takes
     /// [`ServiceConfig::shutdown_timeout`] and a second at most, and errs if batches were left.
     ///
-    /// Also returns if the pipeline stops by itself, with the reason ([`Error::Stopped`]): whoever
-    /// runs the service can start it again, which reads the table as it is by then.
+    /// Also returns if the pipeline or an input stops by itself, with the reason ([`Error::Stopped`]):
+    /// whoever runs the service can start it again, which reads the table as it is by then.
     pub async fn run(self, stop: impl Future<Output = ()>) -> Result<()> {
-        let Self { pipeline, config, inputs, status } = self;
+        let Self { pipeline, config, servers, readers, status } = self;
         let (stopping, stopped) = watch::channel(false);
-        let mut servers = JoinSet::new();
-        for server in inputs {
-            servers.spawn(server.serve(until(stopped.clone())));
+        let mut inputs = JoinSet::new();
+        for server in servers {
+            inputs.spawn(server.serve(until(stopped.clone())));
+        }
+        let (failed, mut failures) = mpsc::unbounded_channel();
+        for read in readers {
+            let (read, failed) = (read(until(stopped.clone()).boxed()), failed.clone());
+            inputs.spawn(async move {
+                if let Err(why) = read.await {
+                    // Nobody listens once the service stops.
+                    let _ = failed.send(why);
+                }
+            });
         }
         let routes = Router::new()
             .route("/health", get(|| async { "ok\n" }))
@@ -92,25 +119,37 @@ impl Service {
             .with_state((pipeline.clone(), stopped));
         // Answers until everything is committed.
         let (until_closed, closing) = oneshot::channel::<()>();
-        servers.spawn(timelake_service::serve(status, routes, STATUS_LIMITS, async {
+        inputs.spawn(timelake_service::serve(status, routes, STATUS_LIMITS, async {
             let _ = closing.await;
         }));
-        tokio::select! {
-            () = stop => {}
-            () = pipeline.ended() => {}
-        }
+        let input_ended = tokio::select! {
+            () = stop => Ok(()),
+            () = pipeline.ended() => Ok(()),
+            Some(why) = failures.recv() => Err(why),
+        };
         let began = Instant::now();
         stopping.send_replace(true);
         let closed = pipeline.close(config.shutdown_timeout).await;
         drop(until_closed);
         // The commits are done, or won't be, so what is left is writing the answers.
-        let answered = async { while servers.join_next().await.is_some() {} };
+        let answered = async { while inputs.join_next().await.is_some() {} };
         let left = config.shutdown_timeout.saturating_sub(began.elapsed()).clamp(LAST_ANSWERS, ANSWERS);
         if tokio::time::timeout(left, answered).await.is_err() {
-            tracing::warn!("some requests weren't answered before stopping");
+            tracing::warn!("some requests weren't answered, or some inputs weren't done, before stopping");
         }
-        closed
+        closed.and(input_ended)
     }
+}
+
+#[cfg(feature = "kinesis")]
+fn kinesis_reader(pipeline: &Pipeline, config: KinesisConfig) -> Result<Reader> {
+    let reader = KinesisReader::new(pipeline, config)?;
+    Ok(Box::new(|stop| reader.run(stop).boxed()))
+}
+
+#[cfg(not(feature = "kinesis"))]
+fn kinesis_reader(_: &Pipeline, KinesisConfig { name, .. }: KinesisConfig) -> Result<Reader> {
+    Err(Error::Config(format!("input {name:?}: this build has no Kinesis (feature kinesis)")))
 }
 
 async fn until(mut stopped: watch::Receiver<bool>) {
@@ -174,5 +213,43 @@ fn render(stats: &Stats) -> String {
         // Writing to a string can't fail.
         let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n");
     }
+    streams(stats, &mut out);
     out
+}
+
+/// The metrics of the inputs that read a stream.
+fn streams(stats: &Stats, out: &mut String) {
+    let of_input = |value: fn(&StreamStats) -> u64| {
+        // A name has no character that would need an escape.
+        let line = move |(input, stream)| (format!("input=\"{input}\""), Duration::from_secs(value(stream)));
+        stats.streams.iter().map(line).collect::<Vec<_>>()
+    };
+    let behind = stats.streams.iter().flat_map(|(input, stream)| {
+        stream.behind.iter().map(move |(shard, behind)| (format!("input=\"{input}\",shard=\"{shard}\""), *behind))
+    });
+    for (name, kind, help, values) in [
+        ("connected", "gauge", "1 while the stream answers.", of_input(|s| u64::from(s.connected))),
+        (
+            "reading",
+            "gauge",
+            "1 while this process reads the stream, and not another.",
+            of_input(|s| u64::from(s.reads)),
+        ),
+        (
+            "gaps_total",
+            "counter",
+            "Times that the stream had deleted records before they were read.",
+            of_input(|s| s.gaps),
+        ),
+        ("behind_seconds", "gauge", "How far the table is behind the shard.", behind.collect()),
+    ] {
+        if values.is_empty() {
+            continue;
+        }
+        let name = format!("timelake_ingest_stream_{name}");
+        let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n");
+        for (labels, value) in values {
+            let _ = writeln!(out, "{name}{{{labels}}} {}", value.as_secs_f64());
+        }
+    }
 }

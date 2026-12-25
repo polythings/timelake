@@ -7,10 +7,10 @@ export const metadata = { title: "Ingestion" }
 The library is in the repository and not on crates.io yet:
 
 ```bash
-cargo add timelake-ingest --git https://github.com/polythings/timelake --no-default-features --features http
+cargo add timelake-ingest --git https://github.com/polythings/timelake --no-default-features --features http,kinesis
 ```
 
-It takes batches from the program it runs in, and by [HTTP](#http). It can also run [as a service](#as-a-service) of its own. Inputs that read from MQTT, Kafka, or Kinesis are [planned](/spec/0036-ingest-and-rules).
+It takes batches from the program it runs in, by [HTTP](#http), and from an [Amazon Kinesis data stream](/docs/ingestion/kinesis). It can also run [as a service](#as-a-service) of its own. Inputs that read from MQTT or Kafka are [planned](/spec/0036-ingest-and-rules).
 
 ## A pipeline
 
@@ -243,7 +243,7 @@ This differs from InfluxDB:
 
 ## As a service
 
-The program `timelake-ingest` runs one pipeline with its HTTP inputs:
+The program `timelake-ingest` runs one pipeline with its inputs, HTTP and [Kinesis](/docs/ingestion/kinesis):
 
 ```bash
 cargo install --git https://github.com/polythings/timelake timelake-ingest
@@ -262,7 +262,7 @@ At `service.listen`, `127.0.0.1:9464` by default, it answers:
 
 - **`/health`** with 200 while the process runs
 - **`/ready`** with 200 while the pipeline can commit, and with 503 while a table can’t be read or written, or the service is stopping
-- **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, events of [rules](#rules), failures, and what the pipeline holds
+- **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, events of [rules](#rules), failures, and what the pipeline holds, and [for each stream](/docs/ingestion/kinesis#metrics) how far the table is behind it
 
 These paths need no token, and show no data and nothing of the configuration.
 
@@ -270,7 +270,7 @@ These paths need no token, and show no data and nothing of the configuration.
 
 The service closes its ports as soon as it is told to stop, but a load balancer can go on sending requests there for a few seconds. With several replicas in Kubernetes, give the container a `preStop` pause of about 5 s, and lower `shutdown_timeout` by as much, since the pause counts towards the 30 s.
 
-If the pipeline can’t go on, for example because [the table was dropped](#when-the-table-changes), the service exits with the reason. Let the platform start it again.
+If the pipeline or an input can’t go on, for example because [the table was dropped](#when-the-table-changes), the service exits with the reason. Let the platform start it again.
 
 ## When the table changes
 
@@ -284,7 +284,7 @@ The pipeline stops, instead of trying again, when what it holds can’t be commi
 
 A pipeline that stopped refuses new batches, `committed` and `close` return an error, and `stats().failing` has the reason. The batches it held aren’t acknowledged, so their senders send them again. One of them can be in the table all the same, if the answer to its commit was lost. Opened again, it reads the table as it is then, and creates it if it is missing and `outputs.table.create` is set.
 
-With `when_replaced: continue` under `outputs.table`, the pipeline goes on when its table was dropped and created again: the rows it holds and all later ones go into the new table, if they fit it and the configuration works with it. The default is `stop`, because somebody made the new table, perhaps for other data. With `continue`, nothing that is in the new table is lost, but it also gets the rows that were meant for the old one. A batch that was written to the old table and is sent again is written to the new one too. While there is no table at all, the pipeline still stops.
+With `when_replaced: continue` under `outputs.table`, the pipeline goes on when its table was dropped and created again: the rows it holds and all later ones go into the new table, if they fit it and the configuration works with it. The default is `stop`, because somebody made the new table, perhaps for other data. With `continue`, nothing that is in the new table is lost, but it also gets the rows that were meant for the old one. It isn’t possible with a [Kinesis input](/docs/ingestion/kinesis#how-far-it-has-read). A batch that was written to the old table and is sent again is written to the new one too. While there is no table at all, the pipeline still stops.
 
 ## Limits
 

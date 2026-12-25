@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use futures::future::{self, BoxFuture, FutureExt};
 use timelake::{Lake, Table};
+#[cfg(feature = "kinesis")]
+use timelake_format::layout::ingest_dir;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
@@ -53,6 +55,22 @@ struct Shared {
     gauge: Arc<Gauge>,
     in_flight: Arc<InFlight>,
     counters: Arc<Counters>,
+    #[cfg(feature = "kinesis")]
+    place: Place,
+}
+
+/// What an input that keeps how far it is with its source needs to know.
+#[cfg(feature = "kinesis")]
+#[derive(Clone, Debug)]
+pub(crate) struct Place {
+    pub objects: Arc<dyn object_store::ObjectStore>,
+    /// Where inputs keep how far they have read, each in a folder with its name:
+    /// `<table>/ingest/<pipeline>/positions/<table id>`. With the id, a table that was dropped and created
+    /// again begins without them.
+    pub positions: object_store::path::Path,
+    pub buffer: crate::config::BufferConfig,
+    /// Bytes that a batch may take.
+    pub memory: usize,
 }
 
 /// The way to the worker, and when the last batch on it arrived.
@@ -131,6 +149,16 @@ impl Pipeline {
         let steps = Arc::new(Steps::new(lake.clone(), config.clone(), counters.clone(), table).await?);
         let dead_letters = DeadLetters::new(lake.clone(), config.dead_letter_table()?, config.name.clone())?;
         dead_letters.check().await?;
+        #[cfg(feature = "kinesis")]
+        let place = {
+            let (storage, id) = (table.lake().storage(), table.metadata().uuid());
+            Place {
+                objects: storage.object_store(),
+                positions: storage.path(&ingest_dir(table.location(), &config.name, "positions", id))?,
+                buffer: config.buffer.clone(),
+                memory: config.limits.max_batch_bytes(),
+            }
+        };
         let (sender, queue) = mpsc::unbounded_channel();
         let (wanted, gauge) = (Arc::new(Notify::new()), Gauge::new(config.limits.clone()));
         let committer = Committer {
@@ -171,6 +199,8 @@ impl Pipeline {
             gauge,
             in_flight: Arc::default(),
             counters,
+            #[cfg(feature = "kinesis")]
+            place,
         };
         Ok(Self { shared: Arc::new(shared) })
     }
@@ -260,7 +290,12 @@ impl Pipeline {
             return Ok(receipt);
         }
         // Before any work on the batch: refusing has to stay cheap when there is too much of it.
-        let share = self.admit(|gauge| gauge.admit(batch.size()))?;
+        let mut size = batch.size();
+        if batch.claim.is_some() {
+            // How large it is was decided before, maybe with another limit.
+            size = size.min(self.shared.gauge.max_batch_bytes());
+        }
+        let share = self.admit(|gauge| gauge.admit(size))?;
         self.enqueue(input, batch, share)
     }
 
@@ -333,6 +368,40 @@ impl Input {
         Ok(Reservation { share: self.pipeline.admit(|gauge| gauge.expect_batch(bytes))?, input: self.clone() })
     }
 
+    #[cfg(feature = "kinesis")]
+    pub(crate) fn place(&self) -> &Place {
+        &self.pipeline.shared.place
+    }
+
+    /// Waits for the pipeline to end.
+    #[cfg(feature = "kinesis")]
+    pub(crate) async fn ended(&self) {
+        self.pipeline.ended().await;
+    }
+
+    /// Where the input reports how far it is with its stream.
+    #[cfg(feature = "kinesis")]
+    pub(crate) fn stream(&self) -> Arc<crate::stats::StreamStatus> {
+        let shared = &self.pipeline.shared;
+        shared.counters.stream(&shared.inputs[self.index])
+    }
+
+    /// Commits a batch at once, without waiting for others. The first `Err` says that the pipeline has
+    /// ended, and the second that the batch's claim doesn't hold.
+    #[cfg(feature = "kinesis")]
+    pub(crate) async fn commit(&self, batch: Batch) -> Result<Result<crate::Committed, NotOurs>, PushError> {
+        let receipt = self.push_when_ready(batch).await?;
+        // The receipt says what comes of it.
+        let _ = self.pipeline.flush().await;
+        match receipt.committed().await {
+            Ok(committed) => Ok(Ok(committed)),
+            Err(_) if self.pipeline.queue().as_ref().is_none_or(|queue| queue.sender.is_closed()) => {
+                Err(PushError::Closed)
+            }
+            Err(_) => Ok(Err(NotOurs)),
+        }
+    }
+
     /// The receipt of this input's batch `id`, if it is in the pipeline now.
     pub fn in_flight(&self, id: &str) -> Option<Receipt> {
         self.pipeline.shared.in_flight.receipt(&(self.index, id.into()))
@@ -353,6 +422,11 @@ impl Input {
         }
     }
 }
+
+/// Another process writes the batch.
+#[cfg(feature = "kinesis")]
+#[derive(Debug)]
+pub(crate) struct NotOurs;
 
 /// Room for one batch in a pipeline, given back when dropped.
 #[derive(Debug)]

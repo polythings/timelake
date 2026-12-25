@@ -53,6 +53,8 @@ mod gauge;
 mod halves;
 #[cfg(feature = "http")]
 mod http;
+#[cfg(feature = "kinesis")]
+mod kinesis;
 mod memory;
 mod numbered;
 mod payload;
@@ -75,9 +77,11 @@ pub use config::Config;
 pub use error::{Error, PushError, Result, WaitError};
 #[cfg(feature = "http")]
 pub use http::HttpServer;
+#[cfg(feature = "kinesis")]
+pub use kinesis::{KinesisReader, RecordDecoder, StreamRecord};
 pub use payload::{Batch, Message, Payload};
 pub use pipeline::{Input, Pipeline, Reservation};
 pub use receipt::{Committed, Receipt, Rejection};
 #[cfg(feature = "http")]
 pub use service::Service;
-pub use stats::Stats;
+pub use stats::{Stats, StreamStats};

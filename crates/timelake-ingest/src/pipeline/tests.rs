@@ -959,7 +959,7 @@ async fn batches_without_rows_are_acknowledged() {
             let done = commit(&pipeline, batch).await;
             assert_eq!(
                 done,
-                Committed { rows: 0, rejected: 0, rejections: vec![], ignored: 0, duplicate: false },
+                Committed { rows: 0, rejected: 0, rejections: vec![], ignored: 0, duplicate: false, bytes: 0 },
                 "{more}"
             );
         }

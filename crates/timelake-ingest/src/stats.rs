@@ -8,7 +8,7 @@ use std::time::Duration;
 
 /// The wait before the first retry; it doubles up to the longest.
 const FIRST_RETRY: Duration = Duration::from_millis(200);
-const LONGEST_RETRY: Duration = Duration::from_secs(30);
+pub(crate) const LONGEST_RETRY: Duration = Duration::from_secs(30);
 
 /// Counts since the pipeline was opened, and what it holds now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -52,6 +52,52 @@ pub struct Stats {
     pub held_batches: usize,
     /// Bytes of them.
     pub held_bytes: usize,
+    /// The inputs that read a stream, by name.
+    pub streams: BTreeMap<String, StreamStats>,
+}
+
+/// How far an input is with its stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StreamStats {
+    /// This process reads the stream. If not, it waits to take over from the one that does.
+    pub reads: bool,
+    /// The last call to the stream had an answer.
+    pub connected: bool,
+    /// For each shard, how far the table is behind it. Empty while another process reads.
+    pub behind: BTreeMap<String, Duration>,
+    /// How often records were lost, since the stream had deleted them before they were read.
+    pub gaps: u64,
+}
+
+/// What an input that reads a stream reports.
+#[cfg(feature = "kinesis")]
+#[derive(Debug, Default)]
+pub(crate) struct StreamStatus(Mutex<StreamNow>);
+
+#[cfg(feature = "kinesis")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StreamNow {
+    pub reads: bool,
+    pub connected: bool,
+    /// For each shard, until when (ms) the table has what arrived.
+    pub complete_until: BTreeMap<String, i64>,
+    pub gaps: u64,
+}
+
+#[cfg(feature = "kinesis")]
+impl StreamStatus {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, StreamNow> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stats(&self) -> StreamStats {
+        let StreamNow { reads, connected, complete_until, gaps } = self.lock().clone();
+        let now = chrono::Utc::now().timestamp_millis();
+        let behind = |until: i64| Duration::from_millis(u64::try_from(now.saturating_sub(until)).unwrap_or(0));
+        let behind = complete_until.into_iter().map(|(shard, until)| (shard, behind(until))).collect();
+        StreamStats { reads, connected, behind, gaps }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -76,6 +122,8 @@ pub(crate) struct Counters {
     failing: Mutex<BTreeMap<u64, String>>,
     retries: AtomicU64,
     stopped: OnceLock<String>,
+    #[cfg(feature = "kinesis")]
+    streams: Mutex<BTreeMap<String, std::sync::Arc<StreamStatus>>>,
 }
 
 /// Adds `n` to a counter.
@@ -90,7 +138,7 @@ impl Counters {
 
     /// Something to be tried until it works; `what` completes "can't …".
     pub(crate) fn retry<'c>(&'c self, what: &'c str) -> Retry<'c> {
-        Retry { counters: self, what, id: self.retries.fetch_add(1, Ordering::Relaxed), wait: FIRST_RETRY }
+        Retry { counters: self, what, id: self.retries.fetch_add(1, Ordering::Relaxed), backoff: Backoff::default() }
     }
 
     /// An attempt failed.
@@ -123,12 +171,51 @@ impl Counters {
             rule_unknown_times: get(&self.rule_unknown_times),
             rule_errors: get(&self.rule_errors),
             failing: self.stopped.get().cloned().or_else(|| self.failing().values().next().cloned()),
+            streams: self.streams(),
             ..Stats::default()
         }
     }
 
+    /// Where the input `name` reports how far it is with its stream.
+    #[cfg(feature = "kinesis")]
+    pub(crate) fn stream(&self, name: &str) -> std::sync::Arc<StreamStatus> {
+        self.streams.lock().unwrap_or_else(PoisonError::into_inner).entry(name.into()).or_default().clone()
+    }
+
+    #[cfg(feature = "kinesis")]
+    fn streams(&self) -> BTreeMap<String, StreamStats> {
+        let streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        streams.iter().map(|(name, status)| (name.clone(), status.stats())).collect()
+    }
+
+    #[cfg(not(feature = "kinesis"))]
+    #[expect(clippy::unused_self, reason = "as with an input that reads a stream")]
+    fn streams(&self) -> BTreeMap<String, StreamStats> {
+        BTreeMap::new()
+    }
+
     fn failing(&self) -> MutexGuard<'_, BTreeMap<u64, String>> {
         self.failing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Waits between attempts: twice as long each time, up to the longest.
+#[derive(Debug)]
+pub(crate) struct Backoff(Duration);
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self(FIRST_RETRY)
+    }
+}
+
+impl Backoff {
+    /// How long to wait now: up to half of it less, so that many who failed together don't try again
+    /// together.
+    pub(crate) fn next(&mut self) -> Duration {
+        let wait = self.0;
+        self.0 = (wait * 2).min(LONGEST_RETRY);
+        wait.mul_f64(rand::random_range(0.5..1.0))
     }
 }
 
@@ -138,18 +225,17 @@ pub(crate) struct Retry<'c> {
     counters: &'c Counters,
     what: &'c str,
     id: u64,
-    wait: Duration,
+    backoff: Backoff,
 }
 
 impl Retry<'_> {
     /// Reports that an attempt failed with `error`, and waits until it is time for the next one.
     pub(crate) async fn after(&mut self, error: impl fmt::Display) {
-        let failure = format!("can't {}: {error}", self.what);
-        tracing::error!(pipeline = %self.counters.pipeline, "{failure}; trying again within {:?}", self.wait);
+        let (failure, wait) = (format!("can't {}: {error}", self.what), self.backoff.next());
+        tracing::error!(pipeline = %self.counters.pipeline, "{failure}; trying again in {wait:?}");
         self.counters.failed();
         self.counters.failing().insert(self.id, failure);
-        tokio::time::sleep(self.wait.mul_f64(rand::random_range(0.5..1.0))).await;
-        self.wait = (self.wait * 2).min(LONGEST_RETRY);
+        tokio::time::sleep(wait).await;
     }
 }
 

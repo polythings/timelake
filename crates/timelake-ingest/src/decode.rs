@@ -179,8 +179,15 @@ impl Decoder {
         original::records_at(messages, groups, budget, &self.nesting, &self.layout)
     }
 
+    /// A field that an input gives its records, and that no column takes.
+    pub(crate) fn unknown<'f>(&self, mut fields: impl Iterator<Item = &'f str>) -> Option<&'f str> {
+        let layout = &self.layout;
+        fields.find(|name| layout.unknown_fields == UnknownFields::Reject && !layout.fields.contains_key(*name))
+    }
+
     /// The rows of `messages` and the records that make none, or why nothing comes of them: they take
-    /// more than `budget`. `received_at` (µs) is the time of line protocol that brings none.
+    /// more than `budget`. `received_at` (µs) is the time of line protocol that brings none, unless its
+    /// message has one.
     pub(crate) fn decode(&self, messages: &[Message], received_at: i64, budget: &mut Budget) -> Result<Decoded, Whole> {
         let (mut out, mut first, mut max_bad) = (Decoded::default(), 0, self.max_bad_records);
         for alike in messages.chunk_by(|a, b| a.payload.is_text() && b.payload.is_text()) {
@@ -197,6 +204,9 @@ impl Decoder {
 
     /// The layout for a message's records.
     fn layout(&self, message: &Message) -> Result<Cow<'_, Layout>, String> {
+        if let Some(why) = &message.unusable {
+            return Err(why.clone());
+        }
         if message.fields.is_empty() {
             return Ok(Cow::Borrowed(&self.layout));
         }
@@ -219,8 +229,8 @@ impl Decoder {
             Records { rows, nesting: &self.nesting, join_lines: self.join_lines, budget, out, over: None };
         for (position, message) in (first..).zip(messages) {
             let before = (records.rows.len(), records.out.records.len(), records.out.rejected.len());
-            let read =
-                self.layout(message).and_then(|layout| records.read(position, &message.payload, &layout, received_at));
+            let time = message.inserted.unwrap_or(received_at);
+            let read = self.layout(message).and_then(|layout| records.read(position, &message.payload, &layout, time));
             if let Err(reason) = read {
                 // Some of its records may have been read. That is JSON, so none were joined or ignored.
                 let (rows, fitting, rejected) = before;

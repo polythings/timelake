@@ -1,0 +1,245 @@
+//! A stream in memory, which splits, merges, forgets, and refuses like a real one.
+
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+
+use super::packed;
+use super::positions::{Clock, From};
+use super::stream::{Description, Problem, Read, Record, Shard, Stream};
+
+/// How long a pointer is good for.
+const POINTER: i64 = 300_000;
+
+/// How often it doesn't do as asked.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Faults {
+    pub busy: f64,
+    /// An answer without records, although there are more.
+    pub empty: f64,
+    pub other: f64,
+    /// A pointer that expires early.
+    pub expired: f64,
+    /// A list without the shards that began less than 5 seconds ago.
+    pub old_list: f64,
+}
+
+#[derive(Debug)]
+pub(super) struct FakeStream {
+    clock: Clock,
+    state: Mutex<State>,
+}
+
+#[derive(Debug)]
+struct State {
+    id: String,
+    created_at: i64,
+    retention: Duration,
+    shards: Vec<FakeShard>,
+    sequence: u128,
+    /// The most records of an answer.
+    most: usize,
+    faults: Faults,
+    random: StdRng,
+}
+
+#[derive(Debug)]
+struct FakeShard {
+    shard: Shard,
+    opened_at: i64,
+    closed_at: Option<i64>,
+    records: Vec<Record>,
+}
+
+impl State {
+    fn open(&mut self, hashes: (u128, u128), parents: Vec<String>, now: i64) -> String {
+        let id = format!("shardId-{:012}", self.shards.len());
+        let shard = Shard { id: id.clone(), parents, hashes: Some(hashes) };
+        self.shards.push(FakeShard { shard, opened_at: now, closed_at: None, records: vec![] });
+        id
+    }
+
+    fn close(&mut self, id: &str, now: i64) -> (u128, u128) {
+        let shard = self.shards.iter_mut().find(|s| s.shard.id == id && s.closed_at.is_none()).unwrap();
+        shard.closed_at = Some(now);
+        shard.shard.hashes.unwrap()
+    }
+
+    fn kept_since(&self, now: i64) -> i64 {
+        now - i64::try_from(self.retention.as_millis()).unwrap()
+    }
+
+    fn fails(&mut self, chance: f64) -> bool {
+        chance > 0.0 && self.random.random_bool(chance)
+    }
+}
+
+impl FakeStream {
+    pub(super) fn new(clock: Clock, shards: u32, retention: Duration, seed: u64) -> Self {
+        let now = clock.now();
+        let mut state = State {
+            id: format!("arn/{now}"),
+            created_at: now,
+            retention,
+            shards: vec![],
+            // Of different lengths, since they are numbers and no texts.
+            sequence: 97,
+            most: 10_000,
+            faults: Faults::default(),
+            random: StdRng::seed_from_u64(seed),
+        };
+        let width = u128::MAX / u128::from(shards);
+        for n in 0..u128::from(shards) {
+            let last = if n + 1 == u128::from(shards) { u128::MAX } else { (n + 1) * width - 1 };
+            state.open((n * width, last), vec![], now);
+        }
+        Self { clock, state: Mutex::new(state) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    pub(super) fn set(&self, most: usize, faults: Faults) {
+        let mut state = self.lock();
+        (state.most, state.faults) = (most, faults);
+    }
+
+    /// Puts a record. Its time of arrival can be a little before that of the one before it.
+    pub(super) fn put(&self, key: &str, data: impl Into<Bytes>) -> (String, Record) {
+        let (now, hash) = (self.clock.now(), packed::hash(key));
+        let mut state = self.lock();
+        state.sequence += state.random.random_range(1..40);
+        let arrived_at = now - state.random.random_range(0..20);
+        let sequence_number = state.sequence.to_string();
+        let record = Record { sequence_number, partition_key: key.into(), arrived_at, data: data.into() };
+        let shard = state.shards.iter_mut().find(|s| {
+            s.closed_at.is_none() && s.shard.hashes.is_some_and(|(first, last)| (first..=last).contains(&hash))
+        });
+        let shard = shard.unwrap();
+        shard.records.push(record.clone());
+        (shard.shard.id.clone(), record)
+    }
+
+    /// Whether the records of `key` can be in `shard`.
+    pub(super) fn has(&self, shard: &str, key: &str) -> bool {
+        let (hash, state) = (packed::hash(key), self.lock());
+        let hashes = state.shards.iter().find(|s| s.shard.id == shard).and_then(|s| s.shard.hashes);
+        hashes.is_some_and(|(first, last)| (first..=last).contains(&hash))
+    }
+
+    pub(super) fn open_shards(&self) -> Vec<Shard> {
+        self.lock().shards.iter().filter(|s| s.closed_at.is_none()).map(|s| s.shard.clone()).collect()
+    }
+
+    pub(super) fn split(&self, shard: &str) {
+        let now = self.clock.now();
+        let mut state = self.lock();
+        let (first, last) = state.close(shard, now);
+        let middle = first + (last - first) / 2;
+        state.open((first, middle), vec![shard.into()], now);
+        state.open((middle + 1, last), vec![shard.into()], now);
+    }
+
+    /// Merges two shards that lie beside each other.
+    pub(super) fn merge(&self, one: &str, other: &str) {
+        let now = self.clock.now();
+        let mut state = self.lock();
+        let (one_range, other_range) = (state.close(one, now), state.close(other, now));
+        let range = (one_range.0.min(other_range.0), one_range.1.max(other_range.1));
+        state.open(range, vec![one.into(), other.into()], now);
+    }
+
+    pub(super) fn describe(&self) -> Result<Description, Problem> {
+        let mut state = self.lock();
+        let chance = state.faults.other;
+        if state.fails(chance) {
+            return Err(Problem::Other("an error of the service".into()));
+        }
+        Ok(Description { id: state.id.clone(), created_at: state.created_at, retention: state.retention })
+    }
+
+    pub(super) fn shards(&self) -> Result<Vec<Shard>, Problem> {
+        let now = self.clock.now();
+        let mut state = self.lock();
+        let (other, old) = (state.faults.other, state.faults.old_list);
+        if state.fails(other) {
+            return Err(Problem::Other("an error of the service".into()));
+        }
+        let (kept_since, old) = (state.kept_since(now), state.fails(old));
+        let there = state
+            .shards
+            .iter()
+            .filter(|s| s.closed_at.is_none_or(|at| at >= kept_since) && !(old && s.opened_at > now - 5_000));
+        Ok(there.map(|s| s.shard.clone()).collect())
+    }
+
+    pub(super) fn pointer(&self, shard: &str, from: &From) -> Result<String, Problem> {
+        let now = self.clock.now();
+        let mut state = self.lock();
+        let kept_since = state.kept_since(now);
+        let there = state.shards.iter().any(|s| s.shard.id == shard && s.closed_at.is_none_or(|at| at >= kept_since));
+        if !there {
+            return Err(Problem::NoShard);
+        }
+        let chance = state.faults.expired;
+        let made = if state.fails(chance) { now - 2 * POINTER } else { now };
+        Ok(format!("{made} {shard} {}", serde_json::to_string(from).unwrap()))
+    }
+
+    pub(super) fn read(&self, pointer: &str) -> Result<Read, Problem> {
+        let now = self.clock.now();
+        let [made, id, from] = pointer.splitn(3, ' ').collect::<Vec<_>>().try_into().unwrap();
+        let from: From = serde_json::from_str(from).unwrap();
+        let mut state = self.lock();
+        let Faults { busy, empty, other, .. } = state.faults;
+        if now - made.parse::<i64>().unwrap() > POINTER {
+            return Err(Problem::PointerExpired);
+        }
+        if state.fails(busy) {
+            return Err(Problem::Busy);
+        }
+        if state.fails(other) {
+            return Err(Problem::Other("an error of the service".into()));
+        }
+        let (kept_since, empty, most) = (state.kept_since(now), state.fails(empty), state.most);
+        let shard = state.shards.iter().find(|s| s.shard.id == id).unwrap();
+        let after = |record: &&Record| match &from {
+            From::Oldest => true,
+            From::Time(time) => record.arrived_at >= *time,
+            From::After(last) => record.sequence_number.parse::<u128>().unwrap() > last.parse().unwrap(),
+        };
+        // The first ones are deleted together, whatever their times say exactly.
+        let deleted = shard.records.iter().rposition(|r| r.arrived_at < kept_since).map_or(0, |last| last + 1);
+        let mut there = shard.records[deleted..].iter().filter(after).peekable();
+        let records: Vec<_> = if empty { vec![] } else { there.by_ref().take(most).cloned().collect() };
+        let behind = there.peek().map_or(0, |next| (now - next.arrived_at).max(1));
+        let ended = there.peek().is_none() && shard.closed_at.is_some();
+        let from = records.last().map_or(from, |last| From::After(last.sequence_number.clone()));
+        let next = (!ended).then(|| format!("{now} {id} {}", serde_json::to_string(&from).unwrap()));
+        Ok(Read { records, next, behind: Duration::from_millis(u64::try_from(behind).unwrap()) })
+    }
+}
+
+#[async_trait]
+impl Stream for FakeStream {
+    async fn describe(&self) -> Result<Description, Problem> {
+        self.describe()
+    }
+
+    async fn shards(&self) -> Result<Vec<Shard>, Problem> {
+        self.shards()
+    }
+
+    async fn pointer(&self, shard: &str, from: &From) -> Result<String, Problem> {
+        self.pointer(shard, from)
+    }
+
+    async fn read(&self, pointer: &str) -> Result<Read, Problem> {
+        self.read(pointer)
+    }
+}

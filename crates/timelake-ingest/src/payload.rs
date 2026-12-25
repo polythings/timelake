@@ -5,6 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use timelake::arrow::array::RecordBatch;
 
+use crate::commit::Claim;
 use crate::config::EpochUnit;
 use crate::memory::{compact, compacted};
 
@@ -57,12 +58,17 @@ pub struct Message {
     pub(crate) source: Option<Arc<str>>,
     /// Fields every record has, unless it brings them.
     pub(crate) fields: Vec<(String, String)>,
+    /// When its source got it (µs), if that decides which copy of a row counts, instead of when the
+    /// pipeline got it.
+    pub(crate) inserted: Option<i64>,
+    /// Why no records can be in it: it is a dead letter as it is.
+    pub(crate) unusable: Option<String>,
 }
 
 impl Message {
     /// A message of which nothing else is known.
     pub fn new(payload: Payload) -> Self {
-        Self { payload, source: None, fields: vec![] }
+        Self { payload, source: None, fields: vec![], inserted: None, unusable: None }
     }
 
     /// Says where the message is from, such as a topic. The dead-letter table keeps it.
@@ -94,6 +100,8 @@ pub struct Batch {
     pub(crate) messages: Vec<Message>,
     pub(crate) id: Option<String>,
     pub(crate) partition: Option<String>,
+    /// Asked before the batch is written.
+    pub(crate) claim: Option<Arc<dyn Claim>>,
 }
 
 impl Batch {
@@ -144,14 +152,14 @@ impl Batch {
 
 impl From<Message> for Batch {
     fn from(message: Message) -> Self {
-        Self { messages: vec![message], id: None, partition: None }
+        Self { messages: vec![message], id: None, partition: None, claim: None }
     }
 }
 
 /// Small messages make a batch together: each batch has a cost of its own.
 impl FromIterator<Message> for Batch {
     fn from_iter<I: IntoIterator<Item = Message>>(messages: I) -> Self {
-        Self { messages: messages.into_iter().collect(), id: None, partition: None }
+        Self { messages: messages.into_iter().collect(), id: None, partition: None, claim: None }
     }
 }
 
