@@ -106,6 +106,8 @@ A batch sent again after that is written again. What queries then return depends
 - With `dedup` on, the default for a table with a series key, both copies have the same `(series key, time)` and Timelake’s queries return the one that arrived last. If a correction of the row was written in between, the old value replaces it. The TypeScript client and other Iceberg readers can see both copies until compaction removes one.
 - With `dedup` off, both copies stay.
 
+If another program deletes one of the table’s [files of batch ids](/docs/architecture#batch-ids), the pipeline can’t tell whether a batch with an id is new. It holds such a batch, and what came after it, and acknowledges nothing until `timelake maintain` has run on that table. The log and `stats().failing` name the file, `/ready` answers with 503, and `timelake_ingest_batch_ids_lost` in `/metrics` is 1. The batches of a Kinesis input aren’t held, except for its first one, since they are numbered.
+
 Batches without an id aren’t checked at all. Sent twice, they are written twice, and the same applies. A batch sent again while the first is still in the pipeline shares its outcome if both have the same id.
 
 ## When rows are committed

@@ -89,6 +89,48 @@ async fn a_batch_is_known_by_its_number() {
     assert_eq!((push.last_number().await, other.last_number().await, stored(&dir).await), (3, 1, 3));
 }
 
+/// Somebody deletes a file that says which ids the table has. A batch with an id waits until maintenance has put
+/// another in its place, and the pipeline says so. An input that numbers its batches goes on meanwhile.
+#[tokio::test]
+async fn a_batch_with_an_id_waits_for_maintenance_if_the_ids_are_lost() {
+    let dir = TempDir::new().unwrap();
+    let two = "inputs:\n  - {type: push, name: push}\n  - {type: push, name: other}\n";
+    let message = |s| vec![Message::new(Payload::Json(record("a", s).into()))];
+    let numbered =
+        |number: u64, messages| Batch { number: Some(number), ..claimed(&number.to_string(), usize::MAX, messages) };
+    let pipeline = Pipeline::open(config(&dir, two)).await.unwrap();
+    pipeline.input("other").unwrap().commit(numbered(1, message(1)), true).await.unwrap().unwrap();
+    // The ids of several batches are in a file.
+    let receipts = [2, 3].map(|s| pipeline.push(Batch::from_iter(message(s)).with_id(s.to_string())).unwrap());
+    pipeline.flush().await.unwrap();
+    for receipt in receipts {
+        receipt.committed().await.unwrap();
+    }
+    pipeline.close(LONG).await.unwrap();
+    let files = std::fs::read_dir(dir.path().join("iot/r/metadata")).unwrap().map(|file| file.unwrap());
+    let ids = files.filter(|file| file.file_name().to_string_lossy().starts_with("batch-ids-"));
+    assert_eq!(ids.map(|file| std::fs::remove_file(file.path()).unwrap()).count(), 1);
+
+    let pipeline = Pipeline::open(config(&dir, two)).await.unwrap();
+    let other = pipeline.input("other").unwrap();
+    let left = other.commit(numbered(2, vec![]), true).await.unwrap();
+    assert!(matches!(left, Err(LeftAlone::TooLarge)), "{left:?}");
+    let done = other.commit(numbered(2, message(4)), true).await.unwrap().unwrap();
+    assert_eq!((done.rows, done.duplicate), (1, false));
+
+    let waiting = pipeline.push(Batch::from_iter(message(5)).with_id("5")).unwrap();
+    let flush = pipeline.flush();
+    begins_to_fail(&pipeline).await;
+    let stats = pipeline.stats();
+    let failing = stats.failing.unwrap();
+    assert!(stats.batch_ids_lost && failing.contains("timelake maintain"), "{failing}");
+    lake(&dir).table("iot.r").await.unwrap().maintain(timelake::MaintainOptions::default()).await.unwrap();
+    flush.await.unwrap();
+    assert_eq!(waiting.committed().await.unwrap().rows, 1);
+    let stats = pipeline.stats();
+    assert_eq!((stats.batch_ids_lost, stats.failing, stored(&dir).await), (false, None, 5));
+}
+
 /// The messages of an input that can send them in parts are no dead letters if each fits. The input learns that they
 /// don't fit together, and nothing of them is written. A batch that the table has, from a time with a higher limit, is
 /// known however large it is, and the rules get to see its rows.

@@ -52,6 +52,9 @@ pub struct Stats {
     /// The failure being retried now, or what stopped the pipeline, if there is one. A call to a stream counts once it
     /// has failed for a minute.
     pub failing: Option<String>,
+    /// Batches with an id wait until `timelake maintain` has run: somebody deleted a file that says which ids a table
+    /// has. `failing` names it.
+    pub batch_ids_lost: bool,
     /// Batches accepted and not committed yet.
     pub held_batches: usize,
     /// Bytes of them.
@@ -131,7 +134,7 @@ pub(crate) struct Counters {
     failures: AtomicU64,
     failing_rules: Mutex<BTreeMap<String, String>>,
     /// What is being tried again, in the order it was started.
-    failing: Mutex<BTreeMap<u64, String>>,
+    failing: Mutex<BTreeMap<u64, Failure>>,
     retries: AtomicU64,
     stopped: OnceLock<String>,
     #[cfg(feature = "kinesis")]
@@ -199,8 +202,9 @@ impl Counters {
                 .stopped
                 .get()
                 .cloned()
-                .or_else(|| self.failing().values().next().cloned())
+                .or_else(|| self.failing().values().next().map(|failure| failure.why.clone()))
                 .or_else(|| self.failing_stream()),
+            batch_ids_lost: self.failing().values().any(|failure| failure.ids_lost),
             connected: self.connected(),
             streams: self.streams(),
             ..Stats::default()
@@ -250,7 +254,7 @@ impl Counters {
         BTreeMap::new()
     }
 
-    fn failing(&self) -> MutexGuard<'_, BTreeMap<u64, String>> {
+    fn failing(&self) -> MutexGuard<'_, BTreeMap<u64, Failure>> {
         self.failing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -275,6 +279,26 @@ impl Backoff {
     }
 }
 
+/// Why an attempt failed.
+#[derive(Debug)]
+pub(crate) struct Failure {
+    why: String,
+    /// Only maintenance of the table helps.
+    ids_lost: bool,
+}
+
+impl From<timelake::Error> for Failure {
+    fn from(e: timelake::Error) -> Self {
+        Self { why: e.to_string(), ids_lost: matches!(e, timelake::Error::BatchIdsLost(_)) }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(why: String) -> Self {
+        Self { why, ids_lost: false }
+    }
+}
+
 /// Something that is tried until it works. While it doesn't, [`Stats::failing`] says so.
 #[derive(Debug)]
 pub(crate) struct Retry<'c> {
@@ -286,9 +310,10 @@ pub(crate) struct Retry<'c> {
 
 impl Retry<'_> {
     /// Reports that an attempt failed with `error`, and waits until it is time for the next one.
-    pub(crate) async fn after(&mut self, error: impl fmt::Display) {
-        let (failure, wait) = (format!("can't {}: {error}", self.what), self.backoff.next());
-        tracing::error!(pipeline = %self.counters.pipeline, "{failure}; trying again in {wait:?}");
+    pub(crate) async fn after(&mut self, error: impl Into<Failure>) {
+        let (error, wait) = (error.into(), self.backoff.next());
+        let failure = Failure { why: format!("can't {}: {}", self.what, error.why), ..error };
+        tracing::error!(pipeline = %self.counters.pipeline, "{}; trying again in {wait:?}", failure.why);
         self.counters.failed();
         self.counters.failing().insert(self.id, failure);
         tokio::time::sleep(wait).await;

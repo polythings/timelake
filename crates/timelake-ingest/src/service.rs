@@ -221,6 +221,12 @@ fn render(stats: &Stats) -> String {
             "1 while a table or a stream can't be read or written.",
             u64::from(stats.failing.is_some()),
         ),
+        (
+            "batch_ids_lost",
+            "gauge",
+            "1 while batches with an id wait for `timelake maintain`: a file of the table's batch ids was deleted.",
+            u64::from(stats.batch_ids_lost),
+        ),
         ("held_batches", "gauge", "Batches accepted and not committed yet.", gauge(stats.held_batches)),
         ("held_bytes", "gauge", "Bytes of the batches not committed yet.", gauge(stats.held_bytes)),
     ];

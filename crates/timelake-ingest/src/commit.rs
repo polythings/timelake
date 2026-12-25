@@ -464,7 +464,7 @@ impl Committer {
                 }
                 None => {
                     uncertain = true;
-                    retry.after("it panicked").await;
+                    retry.after("it panicked".to_string()).await;
                 }
             }
         }

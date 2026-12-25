@@ -161,12 +161,14 @@ impl Destination for LakeTable {
 
     async fn known(&self, ids: &[BatchId]) -> Result<Vec<bool>, AppendError> {
         let Some(newest) = self.newest().await? else { return Ok(vec![false; ids.len()]) };
-        let names: Vec<_> = ids.iter().map(|id| id.id.clone()).collect();
+        // The number of an input's last batch says all about its others, also if a file of ids was deleted.
+        let by_number = |id: &BatchId| {
+            let BatchNumber { of, number } = id.number.as_ref()?;
+            newest.batch_number(of).map(|last| last >= *number)
+        };
+        let names: Vec<_> = ids.iter().filter(|id| by_number(id).is_none()).map(|id| id.id.clone()).collect();
         match newest.find_batches(&names).await {
-            Ok(found) => {
-                let reached = |BatchNumber { of, number }: &BatchNumber| newest.batch_number(of) >= Some(*number);
-                Ok(ids.iter().map(|id| found.contains_key(&id.id) || id.number.as_ref().is_some_and(reached)).collect())
-            }
+            Ok(found) => Ok(ids.iter().map(|id| by_number(id).unwrap_or_else(|| found.contains_key(&id.id))).collect()),
             Err(e) => Err(self.judge(e, &[]).await),
         }
     }
