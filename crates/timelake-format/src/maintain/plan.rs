@@ -939,11 +939,13 @@ mod tests {
         let c = contract(&[]);
         let files = [file("a", 1, 90 * MB, 1), file("b", 1, 90 * MB, 5), file("c", 2, MB, 2)];
         let summary = HashMap::from([(summary::MAINTAINS.to_string(), "all".to_string())]);
+        // The partition is cold from the time of the second commit.
+        let from = Chunk::Day.start_micros(2).unwrap();
         for (own, merged) in [(5, vec![vec![0, 1]]), (6, vec![])] {
-            let commits = (1..=own).map(|n| PastCommit::new(n, n, &summary));
+            let commits = (1..=own).map(|n| PastCommit::new(n, from / 1000 + n - 2, &summary));
             let turns = Turns::new(commits, Appended::new(own, [Some(1)].into()));
             let opts = MaintainOptions { turns: Some(turns), ..MaintainOptions::default() };
-            let (partition, cold) = (Some(1), Chunk::Day.start_micros(2).ok());
+            let (partition, cold) = (Some(1), Some(from));
             let due = Due { contract: &c, files: &files, opts: &opts, partition, min_files: 2, cold };
             assert_eq!(due.of(vec![0, 1]), merged, "append {own}");
         }
