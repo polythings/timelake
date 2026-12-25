@@ -85,18 +85,6 @@
   },
   {
     "default": {
-      "value": "one-append"
-    },
-    "description": "Which append does the maintenance that is due. With `one-append`, it is the one that made it due, or the first one after a compaction that did. If it's still due 16 appends or 10 minutes later, another append takes over. With `every-append`, each append does what it finds due: with several writers, all of them merge the same files, and one of the merges is committed.",
-    "kind": "one-append or every-append",
-    "levels": ["table"],
-    "name": "auto-maintain-by",
-    "property": "timelake.auto-maintain-by",
-    "since": "0.8.0",
-    "sql": "timelake.auto_maintain_by"
-  },
-  {
-    "default": {
       "value": "8"
     },
     "description": "Inline compaction merges a size tier of a partition once it has this many files.",
@@ -447,7 +435,7 @@
     "default": {
       "value": "1m"
     },
-    "description": "How long a commit keeps trying while other writers commit first, counted from its start. Then it fails with a conflict, and nothing is written. `0s` tries once. Keep it below the time limit of what runs the writer, such as a serverless function's timeout.",
+    "description": "How long a commit may begin new attempts while other writers commit first. An attempt under way by then is finished. If it loses as well, the commit fails with a conflict, and nothing is committed. `0s` makes one attempt. A writer that something else stops after a time, such as a serverless function, needs a value well below that time. The maintenance in an append makes commits of its own, each with this time.",
     "kind": "duration",
     "levels": ["table"],
     "name": "commit-timeout",

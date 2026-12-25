@@ -3,7 +3,7 @@ number: 2
 title: Commits
 area: Tables and storage
 status: done
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [0.1.0, 0.2.0, unreleased]
 related: [1, 3, 11]
 issues: [26, 39, 47, 48, 312]
@@ -11,7 +11,7 @@ issues: [26, 39, 47, 48, 312]
 
 # 2. Commits
 
-**Done** · updated 2026-12-24 · versions 0.1.0, 0.2.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
+**Done** · updated 2026-12-25 · versions 0.1.0, 0.2.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 3](0003-object-store-catalog.md), [spec 11](0011-appends.md)
 
 ## Summary
@@ -148,10 +148,10 @@ removes it too, and the commit fails: a change is never rebased onto another tab
   repeated, it could arrive when another writer has used the number, where a drop left no marker. After an error the
   writer reads the file again, and if it is gone, the DELETE has worked.
 - The attempt's other files: a commit keeps them all. A lost race deletes its manifests, manifest list and last-value
-  index (the shared writer keeps some for the next attempt, below), and the next attempt uses the data files again, unless one of them failed to upload: that is an error for this
-  attempt and every later one. A dropped or replaced table: all of them are deleted, data files included; if the
-  metadata file can't be removed, the outcome is unknown instead, since that version may be the newest under the
-  table's name. Unknown: all of them stay.
+  index (the shared writer keeps some for the next attempt, below), and the next attempt uses the data files again,
+  unless one of them failed to upload: that is an error for this attempt and every later one. A dropped or replaced
+  table: all of them are deleted, data files included; if the metadata file can't be removed, the outcome is unknown
+  instead, since that version may be the newest under the table's name. Unknown: all of them stay.
 - "Unknown" is a commit outcome unknown (above). It takes a writer whose version N is still there, or was when it
   looked, while others have committed more versions than the metadata log lists, and either every snapshot of that time
   has expired since, or the change adds no snapshot (settings, expiry). And the write has to have landed under a number
@@ -203,12 +203,28 @@ makes the one conditional write of `vN+1.metadata.json`. The version hint is upd
 243 ms on S3 from a laptop, and the whole v0 ingest 1,307 → 795 s
 ([`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md)).
 
-### How long a writer keeps trying (2026-12-24)
+### How long a writer keeps trying (2026-12-25)
 
 Only one writer can commit the version after N. One that lost waits 5 to 50 ms for each attempt so far, at most ten times
 that, and tries again on the newest version. It fails with a conflict once `commit-timeout` has passed since the commit
-began, a minute by default. Until 0.7.0 it gave up after ten attempts, which says little about time: with 8 writers that
-append without a pause, that was after 5 seconds, and up to 1 of 45 appends failed.
+began, a minute by default, and has deleted what it wrote by then. Until 0.7.0 it gave up after ten attempts, which says
+little about time. In a simulation with 30 ms per request and 8 writers, each a second after its last append, that was
+after 4 to 5.5 seconds, while other appends took up to 14 seconds with their maintenance and were fine. The one that
+gave up had only been unlucky ten times, and its caller had to send the rows again.
+
+- **0s** is one attempt, for a caller that would rather try again itself.
+- It bounds when an attempt begins, not when it ends: the one under way is finished, so a commit takes up to one attempt
+  longer.
+- A process with a time limit of its own, such as a serverless function, needs a value well below that. If the process is
+  stopped first, its files stay behind.
+- It holds for every commit: appends, each step of maintenance, rollup refreshes, changes of settings and columns, and
+  the writer for JavaScript runtimes. The maintenance in an append makes commits of its own, which count from their own
+  start. None of them gives up earlier. A merge whose files another writer has replaced ends at the next attempt anyway,
+  and one that is still of use would throw away the files it has written. In the simulation above, a merge needed 2
+  attempts on average, and a minute is enough for about a hundred.
+- Dropping a table, and the reads that start over because another process changed what they read, still try ten times.
+- Considered: more attempts, or longer waits after several lost races. Longer waits let others go first, and don't change
+  when to give up.
 
 ### What a lost attempt leaves to the next one (2026-12-25)
 
@@ -238,6 +254,12 @@ mostly only added a file.
   known not to have the snapshot, and the rest when the commit ends. If the process stops before that, they stay. No
   snapshot uses them, so they only take space. Nothing deletes such files yet
   ([#50](https://github.com/polythings/timelake/issues/50)).
+
+In a simulation (30 ms ± 50% per request, 60 MiB/s, no pause between appends, 480 appends per cell), together with one
+append doing the maintenance ([spec 20](0020-maintenance.md)), p50 is 47 to 56% lower than before both, and p95 21 to 30%
+lower with 4 writers and 9 to 18% with 8. The slowest 1% are 7 to 19% slower with 8 writers: that is the append that does
+a merge, while others commit. Without what a lost attempt leaves, that one append was so slow with 10,000 files that p95
+was 37% higher than with every writer merging.
 
 The engine doesn't keep anything yet: it reads manifests through its cache of metadata files, so it saves the requests,
 and not the writes.
@@ -284,4 +306,5 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   versions. Writers then had to find out which of the files above were the old one's, and deleted them, with a late
   delete hitting the new table (#274), and an old writer's version or head hiding it (#51, #277). Now they delete no
   version but their own.
+- 2026-12-25: a commit keeps trying for a time (`commit-timeout`), not ten times.
 - 2026-12-25: in the shared writer, an attempt after a lost race uses the manifests of the one before it (#443).

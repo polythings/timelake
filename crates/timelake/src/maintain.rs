@@ -30,7 +30,7 @@ use tokio::sync::{Semaphore, mpsc};
 use crate::TableName;
 use crate::commit::{BaseFile, Change, Next, commit, find, look, publish_retrying, rebase, rows_writable};
 use crate::error::{Error, Result};
-use crate::rollup::{RollupRefresh, begin_record, lacking, refresh_all, rolled_back, rows_rollups_lack};
+use crate::rollup::{FirstRecord, RollupRefresh, begin_record, lacking, refresh_all, rolled_back, rows_rollups_lack};
 use crate::storage::{ParquetFile, Uploads};
 use crate::summary;
 use crate::table::{LiveEntry, Table};
@@ -96,15 +96,18 @@ async fn maintain_rows(
     (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
     report.rollup_rows_skipped += refreshed.skipped;
     behind.failed = refreshed.failed;
-    if let Some(recorded) = refreshed.recorded {
+    if let Some(FirstRecord { table: recorded, refilled }) = refreshed.recorded {
         (newest, *table) = (recorded.clone(), recorded);
+        report.partitions_taken_for_dropped = refilled;
     }
     // Always before retention: after a longer one was set, it can drop partitions older than those an earlier release
     // did, and its record would hide those. So retention waits if this fails. Else, the next run looks again.
     let refreshed = opts.rollups == RollupRefresh::Always || report.rollups_refreshed > 0;
     if !expired.is_empty() || (refreshed && behind.failed.is_empty()) {
         match begin_record(&newest).await {
-            Ok(Some(recorded)) => *table = recorded,
+            Ok(Some(recorded)) => {
+                (*table, report.partitions_taken_for_dropped) = (recorded.table, recorded.refilled);
+            }
             Ok(None) => {}
             Err(e) => behind.unlooked = (!expired.is_empty()).then_some(e),
         }
@@ -750,8 +753,8 @@ async fn delete_listed(
 /// Deletes the metadata files that [`Pruning`] says, of the versions `listed`, from `table`, which this run
 /// committed. Each request goes out right after a look at the version committed: a drop deletes that too,
 /// and one by Timelake 0.7.0 leaves the names to the next table. What stays leads up to the newest version: a
-/// file that can't be read or deleted keeps those above it. The error is noted in `failed`. Returns how many were
-/// deleted.
+/// file that can't be read or deleted keeps those above it. The ones below still go, unlike after a manifest that
+/// can't be read, since no other file depends on them. The error is noted in `failed`. Returns how many were deleted.
 async fn prune_metadata_files(table: &Table, listed: &BTreeSet<u64>, failed: &mut FirstError<Error>) -> usize {
     let storage = table.lake().storage();
     let uri = |version| metadata_uri(table.location(), version);
@@ -918,9 +921,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether `e` says an object isn't there.
-fn is_not_found(e: &Error) -> bool {
-    matches!(e, Error::ObjectStore(object_store::Error::NotFound { .. }))
+/// Whether `e` says an object isn't there, also as the cause of an error of the libraries that read files.
+pub(crate) fn is_not_found(e: &Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = match e {
+        Error::ObjectStore(e) => Some(e),
+        Error::Parquet(e) => Some(e),
+        Error::DataFusion(e) => Some(e),
+        _ => None,
+    };
+    while let Some(e) = cause {
+        if let Some(e) = e.downcast_ref::<Error>() {
+            return is_not_found(e);
+        }
+        if matches!(e.downcast_ref(), Some(object_store::Error::NotFound { .. })) {
+            return true;
+        }
+        cause = e.source();
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1112,8 +1130,8 @@ mod tests {
     }
 
     /// A compaction whose files another one has replaced deletes what it wrote, and goes on with what is left, also if
-    /// the files are gone from the store, and so is the list of them that it hasn't read (`unread`). If nothing is left,
-    /// it changes nothing and returns the version it was given.
+    /// the files are gone from the store, and so is the list of them that it hasn't read (`unread`). If nothing is
+    /// left, it changes nothing and returns the version it was given.
     #[tokio::test]
     async fn a_compaction_leaves_files_to_the_one_that_came_first() {
         for (kept, more, unread) in [
@@ -1186,8 +1204,8 @@ mod tests {
         assert!(matches!(&error, Error::Conflict(m) if m.contains("no longer in the table")), "{error}");
     }
 
-    /// A table that is dropped while a run plans again ends the run, and the error says so. If another table has the name
-    /// by then, the run doesn't go on there. Nothing of the run stays, and it deletes nothing that is there now.
+    /// A table that is dropped while a run plans again ends the run, and the error says so. If another table has the
+    /// name by then, the run doesn't go on there. Nothing of the run stays, and it deletes nothing that is there now.
     #[tokio::test]
     async fn a_table_dropped_while_a_run_plans_again_ends_it() {
         for (again, op) in [(false, Op::Get), (false, Op::Put), (true, Op::Get), (true, Op::Put)] {
@@ -1242,10 +1260,12 @@ mod tests {
         assert_eq!(devices(&store).await, [200, 201, 202]);
     }
 
-    /// What a run read for plans that it lost counts for its limit, so it ends there and leaves the rest to the next one.
+    /// What a run read for plans that it lost counts for its limit, so it ends there and leaves the rest to the next
+    /// one.
     #[tokio::test]
     async fn the_limit_of_a_run_is_for_all_its_plans() {
-        // The first plan has 2 files, and each later one 3: what the other process made of the last ones, and its new ones.
+        // The first plan has 2 files, and each later one 3: what the other process made of the last ones, and its new
+        // ones.
         for (files, lost, read) in [(2, 1, 2), (4, 1, 2), (6, 2, 5), (100, 2, 8)] {
             let (lake, store) = faulty_lake();
             let t = small_files(&lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0, 2).await;
@@ -1554,6 +1574,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Runs an expiry of a table of 6 appends, and an append by another writer right after the commit. Returns the
+    /// store and the expiry's result. No request to read `unreadable` gets through, and after the append no request
+    /// to read a manifest, if `then`.
+    async fn expiry_with_unreadable(
+        saved: &Arc<FaultyStore>,
+        unreadable: Option<&str>,
+        then: bool,
+    ) -> (Arc<FaultyStore>, Result<MaintainReport>) {
+        let store = saved.fork();
+        let old = reopen(&store).table("iot.r").await.unwrap();
+        if let Some(path) = unreadable {
+            store.fail(Op::Get, path);
+        }
+        let committed = metadata_uri("", old.version() + 1);
+        let mut held = store.hold(Op::List, "iot/r/metadata");
+        let mut expiry = tokio::spawn(async move { old.maintain(expire_only()).await.map(|(_, report)| report) });
+        loop {
+            tokio::select! {
+                result = &mut expiry => return (store, result.unwrap()),
+                _ = held.arrived() => {
+                    let there = store.paths().await.iter().any(|path| path.ends_with(&committed));
+                    if there {
+                        let newest = reopen(&store).table("iot.r").await.unwrap();
+                        newest.append(&[batch(&[(T0 + 6, 1, 1.0)])], no_maintenance()).await.unwrap();
+                        crate::flush().await;
+                        if then {
+                            store.fail(Op::Get, ".avro");
+                        }
+                    }
+                    let next = if there { None } else { Some(store.hold(Op::List, "iot/r/metadata")) };
+                    held.release();
+                    let Some(next) = next else { return (store, expiry.await.unwrap()) };
+                    held = next;
+                }
+            }
+        }
+    }
+
+    /// A manifest list or manifest that can't be read ends an expiry before it deletes anything, though it reads
+    /// several at a time: those of its own version before it commits, and, if another writer has committed since,
+    /// those of the newest version after.
+    #[tokio::test]
+    async fn an_expiry_that_fails_to_read_deletes_nothing() {
+        let (lake, saved) = faulty_lake();
+        table_of(&lake, 1.0, 6).await;
+        let (store, result) = expiry_with_unreadable(&saved, None, false).await;
+        assert!(result.unwrap().objects_deleted > 0 && !store.deleted().is_empty());
+        let there = saved.paths().await;
+        let manifests: Vec<_> = there.iter().filter(|path| path.contains(".avro")).collect();
+        assert!(manifests.len() > 5, "{manifests:?}");
+        for path in &manifests {
+            let (store, result) = expiry_with_unreadable(&saved, Some(path), false).await;
+            assert!(result.is_err(), "{path}: {result:?}");
+            assert_eq!(store.deleted(), Vec::<String>::new(), "{path}");
+        }
+        let (store, result) = expiry_with_unreadable(&saved, None, true).await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(store.deleted(), Vec::<String>::new());
+        let committed = store.paths().await.into_iter().any(|path| path.ends_with(&metadata_uri("", 9)));
+        assert!(committed, "it failed after its commit");
     }
 
     /// Writes the metadata file of version `from` as those of the versions `to`.

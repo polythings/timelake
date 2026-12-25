@@ -687,9 +687,11 @@ pub static SETTINGS: &[Setting] = &[
         default: DefaultValue::Value("1m"),
         levels: &[Level::Table],
         since: "0.8.0",
-        description: "How long a commit keeps trying while other writers commit first, counted from its start. Then \
-                      it fails with a conflict, and nothing is written. `0s` tries once. Keep it below the time \
-                      limit of what runs the writer, such as a serverless function's timeout.",
+        description: "How long a commit may begin new attempts while other writers commit first. An attempt under way \
+                      by then is finished. If it loses as well, the commit fails with a conflict, and nothing is \
+                      committed. `0s` makes one attempt. A writer that something else stops after a time, such as a \
+                      serverless function, needs a value well below that time. The maintenance in an append makes \
+                      commits of its own, each with this time.",
     },
     Setting {
         name: "rollups",

@@ -89,6 +89,7 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - [#120](https://github.com/polythings/timelake/issues/120) Last-value index for mostly idle series
 - [#288](https://github.com/polythings/timelake/issues/288) Last-value index: fit fields added inside a struct column by another engine
 - [#290](https://github.com/polythings/timelake/issues/290) Last-value index: rebuild it in tables that lost series to retention
+- [#481](https://github.com/polythings/timelake/issues/481) Maintenance: build the last-value index again after another engine's commit
 - [#361](https://github.com/polythings/timelake/issues/361) An index that timelake upgrade built isn't sorted, so latest gives a series twice after an append
 
 ## History

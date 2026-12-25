@@ -149,6 +149,21 @@ fn lane(request: &HttpRequest) -> Lane {
     if path.rsplit('/').nth(1) == Some("metadata") { Lane::Metadata } else { Lane::Data }
 }
 
+/// Writes the query of a listing as S3 signs it: only the names in it, a prefix above all, can have such characters.
+///
+/// `object_store` writes queries as HTML forms do, a space as `+`, but signs them with `%20` (0.13.2, and still 0.14.3). A
+/// server that reads a `+` in the query as a plus finds the signature wrong. In a query of this form, a plus of the name
+/// is `%2B`, so any `+` is a space. Every store reads `%20` as one, whether it takes queries for forms or not, and the
+/// signatures of Azure are of the names themselves.
+fn write_as_signed(request: &mut HttpRequest) {
+    let uri = request.uri().to_string();
+    let Some((path, query)) = uri.split_once('?') else { return };
+    let query = query.replace('+', "%20").replace('*', "%2A").replace("%7E", "~");
+    if let Ok(uri) = format!("{path}?{query}").parse() {
+        *request.uri_mut() = uri;
+    }
+}
+
 /// Makes a store's HTTP client count its requests and keep to its rate.
 ///
 /// `object_store` also gets a client for each source of credentials, whose requests aren't the store's, so they
@@ -219,11 +234,14 @@ struct Counted {
 
 #[async_trait]
 impl HttpService for Counted {
-    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+    async fn call(&self, mut request: HttpRequest) -> Result<HttpResponse, HttpError> {
         if self.number != self.clients.load(Ordering::Relaxed) {
             return self.inner.execute(request).await;
         }
         let kind = RequestKind::of(&request);
+        if kind == RequestKind::List {
+            write_as_signed(&mut request);
+        }
         let Requests { counters, limit } = self.requests.as_ref();
         let add = |counter: &AtomicU64, n: u64| counter.fetch_add(n, Ordering::Relaxed);
         add(counters.of(kind), 1);
@@ -364,6 +382,76 @@ pub(crate) mod tests {
         assert_eq!(expected.total(), 6);
         assert!(requests.limit.is_lowered(), "the throttled request lowers the rate");
         assert_eq!(requests.stats().since(&expected), RequestStats::default());
+    }
+
+    /// Whether the signature of `request` is right for what was sent: its path and query as they are, without decoding.
+    fn is_signed_as_sent(request: &HttpRequest, secret: &str) -> bool {
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().concat();
+        let sha256 = |text: &str| hex(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref());
+        let hmac = |key: &[u8], text: &str| {
+            ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), text.as_bytes()).as_ref().to_vec()
+        };
+        let header = |name: &str| request.headers()[name].to_str().unwrap();
+        // AWS4-HMAC-SHA256 Credential=<key>/<date>/<region>/s3/aws4_request, SignedHeaders=<a;b>, Signature=<hex>
+        let authorization = header("authorization");
+        let part = |name: &str| authorization.split([' ', ',']).find_map(|p| p.strip_prefix(name)).unwrap();
+        let (_, scope) = part("Credential=").split_once('/').unwrap();
+        let signed = part("SignedHeaders=");
+        let headers = signed.split(';').map(|name| format!("{name}:{}\n", header(name))).collect::<Vec<_>>().concat();
+        let mut query: Vec<&str> = request.uri().query().unwrap_or_default().split('&').collect();
+        query.sort_unstable();
+        let canonical = format!(
+            "{}\n{}\n{}\n{headers}\n{signed}\n{}",
+            request.method(),
+            request.uri().path(),
+            query.join("&"),
+            header("x-amz-content-sha256")
+        );
+        let text = format!("AWS4-HMAC-SHA256\n{}\n{scope}\n{}", header("x-amz-date"), sha256(&canonical));
+        let key = scope.split('/').fold(format!("AWS4{secret}").into_bytes(), |key, part| hmac(&key, part));
+        hex(&hmac(&key, &text)) == part("Signature=")
+    }
+
+    /// Listings of several pages whose prefix has any character, from a server that takes a query as it was sent, so that
+    /// a `+` in it is a plus.
+    #[tokio::test]
+    async fn a_listing_is_sent_as_it_was_signed() {
+        const TOKEN: &str = "1/a+b c=*~";
+        let page = |more: &str| -> &'static str {
+            format!("<ListBucketResult><IsTruncated>{}</IsTruncated>{more}</ListBucketResult>", !more.is_empty()).leak()
+        };
+        let first = page(&format!("<NextContinuationToken>{TOKEN}</NextContinuationToken>"));
+        let last = page("");
+        for name in ["a b", "a+b", "a%20b", "a#b", "a?b=c&d", "~a*b", "ü c"] {
+            let server = FakeServer::new(move |request| {
+                let query = request.uri().query().unwrap_or_default();
+                let sent = |name: &str| {
+                    let value = query.split('&').find_map(|p| p.strip_prefix(name))?;
+                    Some(percent_encoding::percent_decode_str(value).decode_utf8().unwrap().into_owned())
+                };
+                assert_eq!(sent("prefix="), Some(format!("lake/{name}/")));
+                let token = sent("continuation-token=");
+                match (is_signed_as_sent(request, "secret"), token) {
+                    (false, _) => respond(403, "SignatureDoesNotMatch"),
+                    (true, None) => respond(200, first),
+                    (true, Some(token)) => {
+                        assert_eq!(token, TOKEN);
+                        respond(200, last)
+                    }
+                }
+            });
+            let s3 = AmazonS3Builder::new()
+                .with_bucket_name("bench")
+                .with_region("us-east-2")
+                .with_access_key_id("key")
+                .with_secret_access_key("secret")
+                .with_http_connector(RequestConnector::new(server.clone(), Arc::default()))
+                .build()
+                .unwrap();
+            let prefix = Path::parse(format!("lake/{name}")).unwrap();
+            s3.list(Some(&prefix)).try_collect::<Vec<_>>().await.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(server.seen().len(), 2, "{name}");
+        }
     }
 
     /// A server that gives any credential provider a token, and any object as `12345`.

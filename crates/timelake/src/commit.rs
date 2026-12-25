@@ -760,6 +760,33 @@ mod tests {
         assert_eq!(but_versions().await, before);
     }
 
+    /// Losing the race more than ten times isn't an error: the append goes in once the others leave a gap, once, and
+    /// what its lost attempts wrote is gone.
+    #[tokio::test(start_paused = true)]
+    async fn an_append_goes_in_after_many_lost_races() {
+        let (lake, store) = faulty_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        store.fail(Op::LoseCreate, ".metadata.json");
+        let rows = [batch(&[(T0, 1, 1.0)])];
+        let others = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            store.heal();
+        };
+        let (appended, ()) = tokio::join!(t.append(&rows, no_maintenance()), others);
+        let (t, result) = appended.unwrap();
+        let lost = u64::try_from(result.commit.attempts).unwrap() - 1;
+        assert!(lost > 10, "{lost}");
+        assert_eq!(t.version(), 1 + lost + 1, "one version for each race");
+
+        crate::flush().await;
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        assert_eq!(t.metadata().snapshots().count(), 1);
+        assert_eq!(t.files().await.unwrap().len(), 1);
+        let paths = store.paths().await;
+        let left = |part| paths.iter().filter(|path| path.contains(part)).count();
+        assert_eq!((left("/data/"), left("snap-")), (1, 1), "{paths:?}");
+    }
+
     /// A commit whose metadata PUT landed but reported a failure (a retry's 412, or a timeout)
     /// is the commit: the batch is in the table once, and nothing it references is deleted.
     #[tokio::test]

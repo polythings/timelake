@@ -66,14 +66,15 @@ pub async fn maintain<H: Host>(
     let started = host.now_ms();
     let mut report = MaintainReport::default();
     let mut table = table;
+    // Boxed, or the future of every caller has the size of the largest.
     if opts.retention {
-        table = retention(host, table, opts, &mut report).await?;
+        table = Box::pin(retention(host, table, opts, &mut report)).await?;
     }
     if opts.compact {
-        table = compact(host, table, opts, &mut report).await?;
+        table = Box::pin(compact(host, table, opts, &mut report)).await?;
     }
     if opts.expire {
-        table = expire(host, table, &mut report).await?;
+        table = Box::pin(expire(host, table, &mut report)).await?;
     }
     report.duration = Duration::from_millis(u64::try_from(host.now_ms().saturating_sub(started)).unwrap_or(0));
     Ok((table, report))
@@ -898,8 +899,9 @@ impl<H: Host> Listed<'_, H> {
 /// Deletes the metadata files that [`Pruning`] says, of the versions `listed`, from `table`, which
 /// this run committed. Each request goes out right after a look at the version committed: a drop deletes
 /// that too, and one by Timelake 0.7.0 leaves the names to the next table. What stays leads up to the
-/// newest version: a file that can't be read or deleted keeps those above it. The error is noted in `failed`.
-/// Returns how many were deleted.
+/// newest version: a file that can't be read or deleted keeps those above it. The ones below still go, unlike after
+/// a manifest that can't be read, since no other file depends on them. The error is noted in `failed`. Returns how
+/// many were deleted.
 async fn prune_metadata_files<H: Host>(
     host: &H,
     table: &TableState,

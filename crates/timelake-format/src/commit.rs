@@ -65,7 +65,8 @@ pub fn backoff_millis(attempt: usize, random: u64) -> u64 {
 
 /// The text of the error of a writer of `table` that gave up after it had `waited` (`commit-timeout`).
 pub fn others_first(table: impl Display, waited: Duration) -> String {
-    format!("{table}: other writers kept committing first for {:.1} s", waited.as_secs_f64())
+    let waited = waited.as_secs_f64();
+    format!("{table}: nothing was committed, as other writers kept committing first for {waited:.1} s (commit-timeout)")
 }
 
 /// What a commit changes. `D` is the writer's data file type, `E` its manifest entry type.
