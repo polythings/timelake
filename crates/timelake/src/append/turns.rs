@@ -195,6 +195,30 @@ async fn a_cold_partition_is_merged_while_others_append_to_the_newest() {
     }
 }
 
+/// With the default settings, a partition becomes cold after the snapshot of its last append has expired. One append
+/// merges it all the same, since enough of those before it are listed.
+#[tokio::test]
+async fn one_append_merges_a_cold_partition_whose_last_append_has_expired() {
+    let now = now();
+    let (store, mut t) = What::Cold.before(AutoMaintainBy::OneAppend, now).await;
+    let last = t.current_snapshot().unwrap().sequence_number();
+    t = t.set_properties(&[(property::MIN_SNAPSHOTS, Some("1")), (property::MAX_SNAPSHOTS, Some("20"))]).await.unwrap();
+    // Each in a partition of its own, before the one that becomes cold.
+    for n in 100.. {
+        if t.metadata().snapshots().all(|s| s.sequence_number() > last) {
+            break;
+        }
+        t = t.append(&[batch(&[(now - n * HOUR, 2, 1.0)])], AppendOptions::default()).await.unwrap().0;
+    }
+    crate::flush().await;
+    let mut appends = at_once(&store, now).await;
+    let first = appends.remove(0);
+    for (t, appended) in &appends {
+        assert!(t.maintain_after(appended).await.unwrap().1.is_noop());
+    }
+    assert!(What::Cold.done(&first.0.maintain_after(&first.1).await.unwrap().1));
+}
+
 /// The same in a table that keeps few snapshots, where a commit is soon no longer listed. The first one that says that
 /// data moved on is another one after each expiry. Once the last append to the cold partition has expired, the next one
 /// to the table merges it.

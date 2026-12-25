@@ -154,11 +154,16 @@ An expiry that listed the files, or was about to, when another process did that 
       counts. Once that is merged, and no snapshot says when data moved on, the count is from the last file of the cold
       partition. That is earlier, so another append can take over sooner, and more than one can do it.
     - Data can have moved on with any commit after the one that added the partition's last file. As long as the table
-      lists that one, it lists all later ones, too. Once it doesn't, nobody can tell with which data moved on. The first
-      listed commit with later rows is another one after each expiry: counted from there, no append takes over in a
-      table that keeps few snapshots. So each append that finds the partition merges it, until one of the merges is
-      committed. That costs the merges that lose, as before, and happens if the append whose turn it was didn't do it
-      before its snapshot expired.
+      lists that one, it lists all later ones, too, and the first of them with later rows is the right one. With the
+      defaults, it's never listed by then: a partition becomes cold an hour after its last rows, and a snapshot is kept
+      for an hour. Then the first listed commit with later rows counts if 16 appends with earlier rows are listed before
+      it. If it expires in turn, and another one becomes the first, 16 appends or more are between the two, and the one
+      whose turn it was to take over was among them.
+    - If there aren't 16, nobody can tell with which commit data moved on. The first listed one with later rows can be
+      another one after each expiry: counted from there, no append takes over in a table that keeps few snapshots. So
+      each append that finds the partition merges it, until one of the merges is committed. That costs the merges that
+      lose, as before. It happens in a table with less than 16 appends in the time that snapshots are kept, or with
+      `max-snapshots` below that, and once the first commit with later rows has expired and nobody has merged.
     - Late rows in a cold partition make it due again: the count is from their commit.
     - A row with a time far in the future makes every partition cold, as before. The count for each is from that commit
       or from the partition's last file. If the row is removed, and a partition becomes cold later, the count is still
