@@ -81,7 +81,8 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   `<pipeline>/<input>/batch/<id>`. The names can't have a slash, so two batches never share a key. If the form ever
   changes, the new one has to begin with a character that names can't have.
   Measured on local S3 with 20 ms per request (2026-12-23): 50 batches of 1,000 records in one flush took 481 requests
-  with ids, one commit each, and 27 without, setup included. With all ids in one commit it took REQUESTS (2026-12-25).
+  with ids, one commit each, and 27 without, setup included. In Python (2026-12-25), 50 appends of 1,000 rows with an
+  id each take 576 requests, one append of all rows with the 50 ids 11, and one without ids 10.
 - **Of two copies of a row, the one accepted later counts**, and in one batch the later record. Batches are decoded a
   few at a time and taken over in the order they arrived, each gets a later insertion time than the one before, and
   commits follow that order too: it decides on a table without an insertion time, and when records bring the same one.

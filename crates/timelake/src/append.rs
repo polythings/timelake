@@ -13,7 +13,6 @@ use crate::error::{Error, Result};
 use crate::maintain::{Appended, MaintainOptions, MaintainReport};
 use crate::query::all_rows;
 use crate::storage::Uploads;
-use crate::summary;
 use crate::table::{LiveEntry, Table};
 use timelake_format::AutoMaintainBy;
 use timelake_format::batch_ids::{Named, distinct};
