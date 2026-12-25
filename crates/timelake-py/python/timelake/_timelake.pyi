@@ -235,7 +235,8 @@ class Table:
         """Brings the table to the current format: format version, last-value index, sorted and compacted files, head.
 
         Each step is a commit, and no snapshot expires for ``keep_snapshots`` (a duration such as ``"7d"``), so
-        ``rollback(report["snapshot_before"])`` undoes it.
+        ``rollback(report["snapshot_before"])`` brings back the rows and files from before. The properties
+        that it set stay.
 
         Args:
             dry_run: Only report what would change.
