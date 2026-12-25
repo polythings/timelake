@@ -1677,7 +1677,9 @@ mod tests {
         let names =
             ["v1.metadata.json", "v12.metadata.json", "v13.metadata.json#1", "version-hint.text", "snap-1.avro"];
         for (storage, metadata, on_disk) in on_disk(dir.path()) {
-            names.iter().for_each(|name| std::fs::write(on_disk.join(name), name).unwrap());
+            for name in names {
+                std::fs::write(on_disk.join(name), name).unwrap();
+            }
             std::fs::create_dir(on_disk.join("v")).unwrap();
             let mut listed = storage.list_prefix_all(&format!("{metadata}/v")).await.unwrap();
             listed.sort_by(|a, b| a.uri.cmp(&b.uri));
