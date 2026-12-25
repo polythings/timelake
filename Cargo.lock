@@ -4492,6 +4492,7 @@ name = "timelake-cli"
 version = "0.7.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "clap",
  "futures",

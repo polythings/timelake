@@ -3,14 +3,14 @@ number: 16
 title: Import and migration
 area: Writing
 status: in-progress
-updated: 2026-11-30
-versions: [0.1.0]
+updated: 2026-12-25
+versions: [0.1.0, unreleased]
 related: [4, 15]
 ---
 
 # 16. Import and migration
 
-**In progress** · updated 2026-11-30 · versions 0.1.0 · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Data lifecycle](milestones/data-lifecycle.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-25 · versions 0.1.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Data lifecycle](milestones/data-lifecycle.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 4](0004-table-contract.md), [spec 15](0015-backfill.md)
 
 ## Summary
@@ -35,6 +35,11 @@ timelake import readings.csv --table iot.sensor
 3. **Show the proposal and an import plan:** row estimate, time range, target layout, and cost.
 4. **Confirm**, or pass `--yes` for scripts. Edits can be made inline with flags.
 5. **Save** the plan as `import.yaml`. It can be edited, version-controlled, and re-run (`timelake import --plan import.yaml`).
+
+**Built so far: files, in order and with the table's types.** `import` and `append` in the CLI:
+- *Order.* Of two rows with the same series and time, the later one wins, so the files are read one after another, each from start to end, and those of a folder or a pattern by name. DataFusion reads a file of over 10 MB in several pieces at once and hands out rows as they come; the session has one partition for that reason.
+- *Commits.* With `--batch-id`, each commit gets `<id>-<number>`, and `timelake.load-part` in its snapshot's summary: which rows of the load it has, and how many files with how many bytes they are from. Commits end at multiples of `--rows-per-commit`, whatever the sizes of files and batches. A commit whose id is there is skipped only if its part is the same, otherwise rows would be lost.
+- *Types.* The columns of a CSV file are read as text and converted to the table's types, exactly or not at all. Only `import` without a table and without `--schema` guesses, from the first 1,000 rows. A guess never turns an id into a number that writes it in another way (`0012`, whole numbers beyond a double's precision); a later row that contradicts the guess is an error. The table is created with the first commit.
 
 **Sources and their smart defaults**
 
@@ -92,3 +97,4 @@ None open.
 - 2026-10-12: `timelake import` of CSV and Parquet built
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 11; specs regrouped one per feature, with milestones on the roadmap.
+- 2026-12-25: files are read in order, and CSV columns with the table's types ([#456](https://github.com/polythings/timelake/issues/456), [#454](https://github.com/polythings/timelake/issues/454)).
