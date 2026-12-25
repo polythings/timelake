@@ -33,9 +33,8 @@ pub struct AppendOptions {
     pub batch_id: Option<String>,
     /// Override the table's `timelake.auto-maintain`.
     pub maintain: Option<bool>,
-    /// Don't run inline maintenance: the caller runs [`Table::maintain_after`] for this append. Other writers leave to it
-    /// what this append makes due, as they do if it runs the maintenance itself. (With `maintain: Some(false)`, they
-    /// don't.)
+    /// Leave the inline maintenance, if this append is to have any, to a later [`Table::maintain_after`]. Other writers
+    /// count on it, as they do if the append runs the maintenance itself.
     pub maintain_later: bool,
     /// Extra snapshot summary properties.
     pub properties: HashMap<String, String>,
@@ -57,7 +56,7 @@ pub struct AppendResult {
     /// here means the append is committed but maintenance failed: don't retry the append (without
     /// a batch id it would write the rows twice); run [`Table::maintain`] later instead.
     pub maintenance: Option<Result<MaintainReport>>,
-    /// What [`Table::maintain_after`] has to know of this append.
+    /// What [`Table::maintain_after`] has to know of this append. Empty if it's one without maintenance.
     pub appended: Appended,
 }
 
@@ -98,7 +97,7 @@ impl Table {
         if let Some(id) = opts.batch_id {
             props.insert(summary::BATCH_ID.into(), id);
         }
-        let maintains = opts.maintain_later || opts.maintain.unwrap_or(self.contract().auto_maintain);
+        let maintains = opts.maintain.unwrap_or(self.contract().auto_maintain);
         if maintains && self.contract().auto_maintain_by == AutoMaintainBy::OneAppend {
             props.insert(summary::MAINTAINS.into(), Maintains::All.as_str().into());
         }
@@ -115,7 +114,7 @@ impl Table {
         }
 
         let own = table.current_snapshot().map_or(0, |s| s.sequence_number());
-        let appended = Appended::new(own, touched);
+        let appended = if maintains { Appended::new(own, touched) } else { Appended::default() };
         let mut result = AppendResult { rows, files: n_files, bytes, commit: info, maintenance: None, appended };
         if !maintains || opts.maintain_later {
             return Ok((table, result));

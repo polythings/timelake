@@ -203,6 +203,13 @@ makes the one conditional write of `vN+1.metadata.json`. The version hint is upd
 243 ms on S3 from a laptop, and the whole v0 ingest 1,307 → 795 s
 ([`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md)).
 
+### How long a writer keeps trying (2026-12-24)
+
+Only one writer can commit the version after N. One that lost waits 5 to 50 ms for each attempt so far, at most ten times
+that, and tries again on the newest version. It fails with a conflict once `commit-timeout` has passed since the commit
+began, a minute by default. Until 0.7.0 it gave up after ten attempts, which says little about time: with 8 writers that
+append without a pause, that was after 5 seconds, and up to 1 of 45 appends failed.
+
 ### iceberg-rust's write support (Q7, answered 2026-10-11)
 
 Append and read are solid and DuckDB-compatible on v2 and v3. Replace, row-delta, delete writers, branch commits,

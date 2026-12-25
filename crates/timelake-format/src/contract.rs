@@ -729,7 +729,7 @@ mod tests {
         assert_eq!((c.min_snapshots, c.max_snapshots, c.compact_min_files), (5, 100, 8));
         assert_eq!(
             (c.head_format.as_deref(), c.head_inline_bytes, c.head_read_bytes, c.format_version),
-            (Some("arrow"), 1 << 20, 1 << 20, FormatVersion::UNVERSIONED)
+            (Some("arrow"), 1 << 20, 4 << 20, FormatVersion::UNVERSIONED)
         );
         assert_eq!((c.compact_cold_after, c.read_dedup), (Some(Duration::from_hours(1)), false));
         let dedup = Contract::from_properties(&props(&[(property::DEDUP, "true")])).unwrap();

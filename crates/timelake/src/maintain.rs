@@ -1478,6 +1478,7 @@ mod tests {
         let (lake, store) = faulty_lake();
         let mut o = short_log();
         o.properties.insert(crate::property::COMPACT_MIN_FILES.into(), "1000".into());
+        o.properties.insert(crate::property::AUTO_MAINTAIN_BY.into(), "every-append".into());
         let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
         for i in 0..20 {
             t = t.append(&[batch(&[(T0 + i, 1, 1.0)])], no_maintenance()).await.unwrap().0;

@@ -312,6 +312,15 @@ KINDS = {
     "silent": Kind("a device that stops sending, and alarms on the first day", silent, READING | {"state": "string"}),
     "expiring": Kind("snapshots and metadata files expire after a few commits", properties=EXPIRING),
     "automatic": Kind("maintenance after every append that needs it", properties={"timelake.auto-maintain": "true"}),
+    "automatic-by-one": Kind(
+        "maintenance by one of the appends that need it, and other settings that 0.7.0 doesn't know",
+        properties={
+            "timelake.auto-maintain": "true",
+            "timelake.auto-maintain-by": "one-append",
+            "timelake.commit-timeout": "30s",
+        },
+        since=(0, 8, 0),
+    ),
     "rollup": Kind(
         "a daily rollup",
         rollup="count(temp) AS n, sum(temp) AS total, min(temp) AS low, max(temp) AS high, avg(temp) AS mean, "

@@ -225,6 +225,7 @@ impl Store for &EngineHost {
     }
 
     async fn get_range(&self, uri: &str, start: u64, len: u64) -> StoreResult<Vec<u8>> {
+        refuse(&self.faults.unreadable, uri)?;
         let bytes = self.storage.read(uri).await.map_err(|e| err(&e))?;
         let start = usize::try_from(start).unwrap().min(bytes.len());
         let end = start.saturating_add(usize::try_from(len).unwrap()).min(bytes.len());

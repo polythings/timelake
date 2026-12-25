@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use timelake_format::AutoMaintainBy;
 use timelake_format::value::Choice as _;
+use timelake_format::{AutoMaintainBy, Chunk};
 
 use super::*;
 use crate::testing::{FaultyStore, answer, batch, faulty_lake, no_maintenance, opts, reopen, schema};
@@ -36,8 +36,9 @@ impl What {
             Self::Expiry => &[(property::MIN_SNAPSHOTS, "1"), (property::MAX_SNAPSHOTS, "2")],
             Self::Merge | Self::Cold | Self::Rollup => &[],
         };
-        let all = [(property::AUTO_MAINTAIN_BY, by.name()), (property::CHUNK, "1h")];
-        o.properties.extend(set.iter().chain(&all).map(|(k, v)| ((*k).to_string(), (*v).to_string())));
+        o.chunk = Some(Chunk::Hour);
+        o.properties.extend(set.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())));
+        o.properties.insert(property::AUTO_MAINTAIN_BY.into(), by.name().into());
         let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
         if self == Self::Rollup {
             let sql = "CREATE MATERIALIZED ROLLUP iot.hourly AS SELECT time_bucket(INTERVAL '1 hour', time) AS bucket,
@@ -53,7 +54,7 @@ impl What {
             Self::Rollup => (1, now, 1),
         };
         for i in 0..n {
-            t = append(&t, first + i * step).await.0;
+            t = append(&t, first + i * step).await;
         }
         crate::flush().await;
         (store, t)
@@ -75,8 +76,10 @@ impl What {
 }
 
 /// One row, without maintenance and without a word about it.
-async fn append(t: &Table, time: i64) -> (Table, AppendResult) {
-    t.append(&[batch(&[(time, 1, 1.0)])], no_maintenance()).await.unwrap()
+async fn append(t: &Table, time: i64) -> Table {
+    let (t, result) = t.append(&[batch(&[(time, 1, 1.0)])], no_maintenance()).await.unwrap();
+    assert!(result.appended.is_empty());
+    t
 }
 
 /// The `n`th append after [`What::before`], counted from 1, which leaves its maintenance for later. The first row is of

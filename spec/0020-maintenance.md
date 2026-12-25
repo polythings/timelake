@@ -166,7 +166,27 @@ An expiry that listed the files, or was about to, when another process did that 
   - Considered: the first append after a commit whose number is a multiple of 8. It needs nothing in the summaries, but
     then a table has 24 small files where one writer has 8, and a writer without maintenance takes a turn that nobody
     does.
-- **How many small files there can be,** in a model of a table (`crates/timelake-format/tests/turns_model.rs`): MODEL
+- **How many small files there can be,** in a model of a table (`crates/timelake-format/tests/turns_model.rs`):
+  random histories, the same in each run, of writers that append to one partition without a pause. An append takes one
+  step, a merge two or four, and any of a merge's steps can fail or be the last of its process. The test fails if a table
+  has more than the limit.
+
+  | Writers | p50 | p95 | Most | Limit | Files read per append | Merges lost per append |
+  |---|---|---|---|---|---|---|
+  | 1 | 6 | 9 | 10 | 12 | 1.1 | 0 |
+  | 2 | 9 | 15 | 18 | 24 | 1.2 | 0.01 |
+  | 8 | 23 | 36 | 50 | 60 | 2.5 | 0.11 |
+  | 8, with `every-append` | 8 | 13 | 16 | 24 | 7.4 | 0.64 |
+  | 16 | 38 | 59 | 88 | 90 | 3.9 | 0.16 |
+  | 8, half of them without maintenance | 29 | 49 | 63 | 80 | 2.0 | 0.06 |
+  | 8, half of them with 0.7.0 | 12 | 20 | 26 | 40 | 5.2 | 0.36 |
+  | 1, and 1 of 10 steps fails | 10 | 25 | 49 | 60 | 1.6 | 0 |
+  | 8, and 1 of 10 steps fails | 28 | 48 | 65 | 90 | 3.1 | 0.07 |
+  | 8 of all three kinds, and 1 of 10 steps fails | 22 | 44 | 65 | 90 | 4.9 | 0.10 |
+  | 8, and 1 of 2 steps fails | 56 | 107 | 134 | 200 | 21.3 | 0.01 |
+
+  The numbers are those with merges of four steps. If no append can finish a merge any more, there is no limit, as with
+  one writer. One writer that goes on alone after the others merges what they left within its next 60 appends.
 - **`timelake maintain`** (`Table.maintain()`) runs a full pass: every partition rewritten into one file, every rollup
   refreshed (`--no-rollups` to skip), retention and expiry. Stateless: a cron job, a Kubernetes CronJob, a Lambda, or
   triggered by commit events (catalog events, S3 notifications).
