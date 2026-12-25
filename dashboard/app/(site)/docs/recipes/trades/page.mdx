@@ -1,0 +1,109 @@
+import { Until } from "@/components/docs/release"
+
+export const metadata = { title: "Recipe: trades and quotes" }
+
+# Trades and quotes
+
+<Until version="0.8.0">
+
+This page needs 0.8.0, which isn’t released yet.
+
+</Until>
+
+An exchange sends every trade and every change of the best prices, thousands a second for a busy symbol and one a minute for a quiet one. The questions are about bars, averages weighted by volume, and the price at the moment of a trade.
+
+## Tables
+
+Two trades of a symbol can have the same time, so the series key also has the id that the exchange gives each trade. Prices are decimals, which keep all of their digits:
+
+```bash
+export TIMELAKE_WAREHOUSE=./warehouse
+
+timelake sql --format csv "
+  SELECT time, symbol, id AS trade_id, round(base + 0.01 * (id * 7 % 23) + 0.0005 * id, 2) AS price, 1 + id * 13 % 50 AS size
+  FROM (SELECT time, row_number() OVER (ORDER BY time) AS id
+        FROM generate_series(TIMESTAMP '2026-01-05 14:30:00', TIMESTAMP '2026-01-05 14:59:59', INTERVAL '3 seconds') AS t(time))
+  CROSS JOIN (VALUES ('ABC', 101.50), ('XYZ', 20.00)) AS s(symbol, base)" > trades.csv
+
+timelake sql --format csv "
+  SELECT time, symbol, round(base + 0.0001 * seconds, 2) AS bid, round(base + 0.04 + 0.0001 * seconds, 2) AS ask
+  FROM (SELECT time, date_part('epoch', time - TIMESTAMP '2026-01-05 14:29:55') AS seconds
+        FROM generate_series(TIMESTAMP '2026-01-05 14:29:55', TIMESTAMP '2026-01-05 14:59:55', INTERVAL '5 seconds') AS t(time))
+  CROSS JOIN (VALUES ('ABC', 101.55), ('XYZ', 20.09)) AS s(symbol, base)" > quotes.csv
+
+timelake import market.trades trades.csv --time-column time --series-key symbol,trade_id \
+  --schema "time:timestamptz,symbol:string,trade_id:bigint,price:decimal(18,4),size:bigint"
+timelake import market.quotes quotes.csv --time-column time --series-key symbol \
+  --schema "time:timestamptz,symbol:string,bid:decimal(18,4),ask:decimal(18,4)"
+```
+
+The first two commands make half an hour of sample trades and quotes of two symbols.
+
+With the id in the key, a trade that is sent again is still one row. Times have microseconds: if your exchange sends nanoseconds, keep them in a `bigint` column beside the time.
+
+## Bars
+
+Open, high, low, close, volume, and the average price weighted by volume, for every ten minutes:
+
+```console
+$ timelake sql "
+    SELECT bucket, bar['open'] AS open, bar['high'] AS high, bar['low'] AS low, bar['close'] AS close, volume, vwap
+    FROM (SELECT time_bucket(INTERVAL '10 minutes', time) AS bucket, ohlc(time, price) AS bar,
+                 sum(size) AS volume, round(sum(price * size) / sum(size), 4) AS vwap
+          FROM market.trades WHERE symbol = 'ABC' GROUP BY 1)
+    ORDER BY bucket"
++----------------------+--------+--------+--------+--------+--------+----------+
+| bucket               | open   | high   | low    | close  | volume | vwap     |
++----------------------+--------+--------+--------+--------+--------+----------+
+| 2026-01-05T14:30:00Z | 101.57 | 101.82 | 101.51 | 101.8  | 5100   | 101.6562 |
+| 2026-01-05T14:40:00Z | 101.64 | 101.91 | 101.6  | 101.87 | 5100   | 101.7566 |
+| 2026-01-05T14:50:00Z | 101.71 | 102.01 | 101.71 | 101.94 | 5100   | 101.8619 |
++----------------------+--------+--------+--------+--------+--------+----------+
+```
+
+## The quote at each trade
+
+`ASOF JOIN` finds the last quote at or before each trade ([ASOF JOIN](/docs/querying#asof-join)). This is the share of the volume that traded at the ask or above:
+
+```console
+$ timelake sql "
+    SELECT t.symbol, count(*) AS trades,
+           round(100.0 * sum(t.size) FILTER (WHERE t.price >= q.ask) / sum(t.size), 1) AS percent_at_ask
+    FROM market.trades t ASOF JOIN market.quotes q ON t.symbol = q.symbol AND t.time >= q.time
+    GROUP BY t.symbol ORDER BY t.symbol"
++--------+--------+----------------+
+| symbol | trades | percent_at_ask |
++--------+--------+----------------+
+| ABC    | 600    | 83.9           |
+| XYZ    | 600    | 68.8           |
++--------+--------+----------------+
+```
+
+## Moving averages
+
+A window over the bars, not over the trades, so that a quiet minute counts as much as a busy one:
+
+```console
+$ timelake sql "
+    SELECT minute, close, round(rolling_mean(close, 5) OVER (ORDER BY minute), 3) AS mean_5
+    FROM (SELECT time_bucket(INTERVAL '1 minute', time) AS minute, CAST(last(time, price) AS DOUBLE) AS close
+          FROM market.trades WHERE symbol = 'ABC' GROUP BY 1)
+    ORDER BY minute LIMIT 7"
++----------------------+--------+--------+
+| minute               | close  | mean_5 |
++----------------------+--------+--------+
+| 2026-01-05T14:30:00Z | 101.53 |        |
+| 2026-01-05T14:31:00Z | 101.56 |        |
+| 2026-01-05T14:32:00Z | 101.59 |        |
+| 2026-01-05T14:33:00Z | 101.62 |        |
+| 2026-01-05T14:34:00Z | 101.65 | 101.59 |
+| 2026-01-05T14:35:00Z | 101.68 | 101.62 |
+| 2026-01-05T14:36:00Z | 101.71 | 101.65 |
++----------------------+--------+--------+
+```
+
+## What to watch
+
+- **Small partitions.** Trades come in on some hours of some days. If a day has only a few megabytes, `--chunk month` keeps files from getting small.
+- **Corrections.** An exchange corrects a trade by sending its id again with another price. Give the row the time of the first one, and it replaces it.
+- **Markets of different time zones.** Times are stored in UTC. `time_bucket` takes an origin, so a day can begin when the market opens: `time_bucket(INTERVAL '1 day', time, TIMESTAMP '2026-01-05 14:30:00')`. The change to summer time needs another origin.
