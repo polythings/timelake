@@ -27,8 +27,8 @@ ACROSS = 36 * HOUR
 """Buckets that can begin and end inside of a partition."""
 DAYS = (-47, -46, -33, -29, -19, -15, -3, -2)
 """The days with rows, counted from a day on which a bucket of a week begins, and one of 36 hours: every 21st does."""
-MEDIUM = -31
-CUTS = {"long": -60, "medium": MEDIUM, "short": -17, "none": None}
+MEDIUM, SHORT = -31, -17
+CUTS = {"long": -60, "medium": MEDIUM, "short": SHORT, "none": None}
 """The day up to which a retention drops partitions. Two of them halve a week that has rows on both sides."""
 
 
@@ -85,7 +85,7 @@ def unnoticed() -> list[Row]:
     record. No reading was there, so the rollup has no other buckets of these devices then.
     """
     rows = buckets(late_across(3), ACROSS).values()
-    return [row for row in rows if day(-32) <= row["day"] < day(CUTS["short"])]
+    return [row for row in rows if day(-32) <= row["day"] < day(SHORT)]
 
 
 def backfill(part: int) -> list[Row]:
