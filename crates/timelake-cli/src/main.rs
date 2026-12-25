@@ -432,7 +432,10 @@ fn maintained(r: &MaintainReport) -> String {
     };
     let lost = match r.batch_id_files_lost {
         0 => String::new(),
-        n => format!(", put empty files in place of {n} with batch ids that were deleted: those batches count as new"),
+        n => format!(
+            ", put empty files in place of {n} with batch ids that another program had deleted (a batch that was in \
+             them is written twice if it is sent again)"
+        ),
     };
     let more = if r.more_to_compact { "; more to compact, run again" } else { "" };
     let unmatched = match r.files_unmatched.len() {
@@ -559,7 +562,9 @@ mod tests {
         let line = maintained(&MaintainReport { files_unmatched: vec!["a".into(), "b".into()], ..Default::default() });
         assert!(line.contains("0.0 MB read; left 2 files whose columns can't be matched"), "{line}");
         let line = maintained(&MaintainReport { batch_id_files_lost: 1, ..Default::default() });
-        assert!(line.contains(", put empty files in place of 1 with batch ids that were deleted: "), "{line}");
+        let lost =
+            "empty files in place of 1 with batch ids that another program had deleted (a batch that was in them is";
+        assert!(line.contains(lost), "{line}");
     }
 
     /// A cause the message before it ends with is left out; one that only appears inside it is kept.

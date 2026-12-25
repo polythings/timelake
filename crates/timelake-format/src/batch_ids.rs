@@ -558,6 +558,8 @@ impl Lost {
     }
 
     /// What is written in place of each: a file without ids. The table then counts the batches that were in it as new.
+    /// A process that had read the file before still knows them, and is right: the table had them, and whether it still
+    /// does is decided by its history, not by the file.
     pub fn replacement() -> WriteResult<Vec<u8>> {
         BatchIdRecord::default().encode()
     }
