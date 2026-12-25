@@ -45,13 +45,15 @@ class MaintainReport(TypedDict):
     because it can't match their columns with the table's for certain, and ``files_too_large`` those that take more
     memory to merge than the setting ``compact-memory`` allows. ``partitions_taken_for_dropped`` names partitions that
     count as dropped although they are there: Timelake 0.7.0 or older dropped them, by what the rollups count, and rows
-    arrived for them later. ``rollup_rows_skipped`` counts rows that rollups will never have, since retention dropped
-    them or the rest of their bucket before a refresh saw them. It goes by the files, so rows that they do have count
-    too once compaction has merged both. ``objects_waiting`` counts files of expired snapshots that stay for running
-    queries until ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files that
-    were due for deletion but stay because the newest version uses them: listed by an expiry that was cut short or gave
-    up before it published, or by a writer with an outdated version. ``objects_outside`` counts files no snapshot uses
-    any more that are in another store than the table: they are left alone. ``seconds`` is the time the run took.
+    arrived for them later. ``rows_dropped`` counts the rows of the files that retention dropped, also those that a
+    later row for the same series and time had replaced. ``rollup_rows_skipped`` counts rows that rollups will never
+    have, since retention dropped them or the rest of their bucket before a refresh saw them. It goes by the files, so
+    rows that they do have count too once compaction has merged both. ``objects_waiting`` counts files of expired
+    snapshots that stay for running queries until ``expired-file-retention`` has passed; a later run deletes them.
+    ``objects_kept`` counts files that were due for deletion but stay because the newest version uses them: listed by an
+    expiry that was cut short or gave up before it published, or by a writer with an outdated version.
+    ``objects_outside`` counts files no snapshot uses any more that are in another store than the table: they are left
+    alone. ``seconds`` is the time the run took.
     """
 
     partitions_compacted: int
@@ -65,6 +67,7 @@ class MaintainReport(TypedDict):
     files_too_large: list[str]
     partitions_dropped: int
     files_dropped: int
+    rows_dropped: int
     partitions_taken_for_dropped: list[str]
     rollups_refreshed: int
     rollup_rows: int
