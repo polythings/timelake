@@ -62,7 +62,7 @@ The package ships type information (`py.typed` and a stub), so editors complete 
 | --- | --- |
 | `KeyError` | The table doesn’t exist. |
 | `FileExistsError` | Creating a table that already exists. |
-| `ValueError` | Invalid input or configuration: a column not in the table, a missing required column, a value that can't be cast to the column type, an unknown storage option, a bad duration (`retention="90 parsecs"`), chunk name, or property value. |
+| `ValueError` | Invalid input or configuration: a column not in the table, a missing required column, a value that the column can't hold as it is (`"1.239"` for a `decimal(10,2)`), an unknown storage option, a bad duration (`retention="90 parsecs"`), chunk name, or property value. |
 | `timelake.ConflictError` | Another writer kept committing first and the change could not be rebased (a subclass of `RuntimeError`). From `maintain()`: other processes replaced the files it was working on several times in a row. Call it again: it begins with the newest version. |
 | `timelake.RollupError` | `maintain()` couldn’t refresh a rollup, or read one that it has to look at before it drops partitions, and did the rest (a subclass of `RuntimeError`). `report` has what it returns otherwise, and the `Table` goes on from the newest version. The message says why, and which partitions past the retention stay: see [Rollups](/docs/rollups#a-rollup-that-cant-be-refreshed). |
 | `RuntimeError` | Storage and query failures. A commit whose outcome can't be told (its write may have landed) says “commit outcome unknown”: see [below](#an-unknown-outcome). |

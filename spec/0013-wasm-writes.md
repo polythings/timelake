@@ -3,7 +3,7 @@ number: 13
 title: Writes from WebAssembly
 area: Writing
 status: done
-updated: 2026-12-01
+updated: 2026-12-25
 versions: [0.6.0, unreleased]
 related: [2, 7, 19]
 issues: [37]
@@ -11,7 +11,7 @@ issues: [37]
 
 # 13. Writes from WebAssembly
 
-**Done** · updated 2026-12-01 · versions 0.6.0, unreleased · milestone: [Writes from JavaScript](milestones/javascript-writes.md)
+**Done** · updated 2026-12-25 · versions 0.6.0, unreleased · milestone: [Writes from JavaScript](milestones/javascript-writes.md)
 · related: [spec 2](0002-commits.md), [spec 7](0007-table-head.md), [spec 19](0019-compaction.md)
 
 ## Summary
@@ -63,3 +63,6 @@ Append to and maintain tables from Cloudflare Workers and other JavaScript runti
   sequence numbers inherit the manifest's only if their snapshot added them, as in iceberg-rust. The decision is D30
   (it was numbered D24, which the engine's spec already used).
 - 2026-12-24: a table that a Worker writes to needs `timelake maintain` elsewhere until a merge stays within its limits (#448).
+- 2026-12-25: whole numbers, decimals, dates, and times in JavaScript objects reach the shared write path as text, which
+  reads them exactly or not at all. Before, `1.7` for a `bigint` was stored as 1, and times lost their microseconds
+  (#464).

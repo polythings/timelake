@@ -26,6 +26,7 @@ use crate::Contract;
 use crate::error::{WriteError, WriteResult};
 use crate::lvi;
 use crate::merge::{Merge, MergeOptions, Step};
+use crate::text::{self, Misfit};
 
 /// Ascending with nulls first: the order Timelake writes and declares for `(series…, time)`.
 pub const ASCENDING: SortOptions = SortOptions { descending: false, nulls_first: true };
@@ -39,7 +40,7 @@ pub type PartitionRows = (Option<i32>, Vec<RecordBatch>);
 
 /// Casts and reorders a batch to the table schema by column name. Missing nullable columns are
 /// filled with nulls; extra columns are an error. Only conversions that keep every value are made
-/// (see [`conversion`]); a value that doesn't fit is an error, never a null.
+/// (see [`converts`]); a value that doesn't fit is an error, never a null.
 pub fn align_batch(batch: &RecordBatch, schema: &SchemaRef) -> WriteResult<RecordBatch> {
     let input = batch.schema();
     if let Some(extra) = input.fields().iter().find(|f| schema.field_with_name(f.name()).is_err()) {
@@ -60,23 +61,53 @@ pub fn align_batch(batch: &RecordBatch, schema: &SchemaRef) -> WriteResult<Recor
 }
 
 /// How a column of one type becomes another without losing values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Conversion {
-    /// A cast that errs on a value it can't convert (an integer out of range, text that doesn't
-    /// parse) rather than making it null.
+    /// A cast that errs on a value it can't convert (an integer out of range) rather than making it
+    /// null.
     Checked,
     /// Each value must come back unchanged when cast back (between integers, floats and decimals,
     /// where a cast may round, and to a coarser time unit, where it truncates).
     RoundTrip,
+    /// Text that is read ([`text::parse`]) as a value it has all of.
+    Read,
 }
 
-/// How a column of type `from` is written to a table column of type `to`, if it can be.
+/// Whether a column of type `from` can be written to a table column of type `to`, as long as its
+/// values fit.
+fn converts(from: &DataType, to: &DataType) -> bool {
+    use DataType::{Dictionary, FixedSizeList, LargeList, LargeListView, List, ListView, Map, Struct};
+    match (from, to) {
+        (Dictionary(_, values), _) => converts(values, to),
+        // Nested field names and metadata (Parquet field ids) don't matter.
+        _ if from.equals_datatype(to) => true,
+        (List(a) | LargeList(a) | FixedSizeList(a, _) | ListView(a) | LargeListView(a), List(b) | LargeList(b)) => {
+            converts(a.data_type(), b.data_type())
+        }
+        (Struct(a), Struct(b)) => {
+            let has_all = a.len() == b.len() && b.iter().all(|field| a.find(field.name()).is_some());
+            has_all && all_convert(fields_for(a, b))
+        }
+        // The key and the value, whatever a writer calls them.
+        (Map(a, _), Map(b, _)) => match (a.data_type(), b.data_type()) {
+            (Struct(a), Struct(b)) => all_convert(a.iter().zip(b)),
+            _ => false,
+        },
+        _ => conversion(from, to).is_some(),
+    }
+}
+
+/// Whether each of the `fields` can become the one beside it.
+fn all_convert<'a>(mut fields: impl Iterator<Item = (&'a FieldRef, &'a FieldRef)>) -> bool {
+    fields.all(|(from, to)| converts(from.data_type(), to.data_type()))
+}
+
+/// How single values of type `from` become ones of type `to`, if they can.
 fn conversion(from: &DataType, to: &DataType) -> Option<Conversion> {
     use DataType::{
-        Binary, BinaryView, Boolean, Date32, Date64, Decimal128, Decimal256, Dictionary, FixedSizeList, Float16,
-        Float32, Float64, LargeBinary, LargeList, LargeListView, List, ListView, Map, Null, Struct, Timestamp,
+        Binary, BinaryView, Date32, Date64, Decimal128, Decimal256, Float16, Float32, Float64, LargeBinary, Null,
+        Timestamp,
     };
-    let text = is_text;
     let int = DataType::is_integer;
     let float_bits = |t: &DataType| match t {
         Float16 => Some(16),
@@ -86,20 +117,6 @@ fn conversion(from: &DataType, to: &DataType) -> Option<Conversion> {
     };
     let number = |t: &DataType| int(t) || float_bits(t).is_some() || matches!(t, Decimal128(..) | Decimal256(..));
     Some(match (from, to) {
-        (Dictionary(_, values), _) => conversion(values, to)?,
-        // Nested field names and metadata (Parquet field ids) don't matter.
-        _ if from.equals_datatype(to) => Conversion::Checked,
-        (List(a) | LargeList(a) | FixedSizeList(a, _) | ListView(a) | LargeListView(a), List(b) | LargeList(b)) => {
-            conversion(a.data_type(), b.data_type())?
-        }
-        (Struct(a), Struct(b)) if a.len() == b.len() && b.iter().all(|field| a.find(field.name()).is_some()) => {
-            conversion_of_each(fields_for(a, b))?
-        }
-        // The key and the value, whatever a writer calls them.
-        (Map(a, _), Map(b, _)) => match (a.data_type(), b.data_type()) {
-            (Struct(a), Struct(b)) => conversion_of_each(a.iter().zip(b))?,
-            _ => return None,
-        },
         (Null, _) => Conversion::Checked,
         // A finer unit holds every value (a cast errs on overflow); a coarser one truncates.
         (Timestamp(..) | Date32 | Date64, Timestamp(..)) | (Date32 | Date64, Date32 | Date64) => {
@@ -108,18 +125,11 @@ fn conversion(from: &DataType, to: &DataType) -> Option<Conversion> {
         _ if int(from) && int(to) => Conversion::Checked,
         _ if float_bits(from).zip(float_bits(to)).is_some_and(|(f, t)| f <= t) => Conversion::Checked,
         _ if number(from) && number(to) => Conversion::RoundTrip,
-        _ if text(from) && (text(to) || number(to) || matches!(to, Boolean | Date32 | Timestamp(..))) => {
-            Conversion::Checked
-        }
+        _ if is_text(from) && is_text(to) => Conversion::Checked,
+        _ if is_text(from) && text::is_read_as(to) => Conversion::Read,
         (Binary | LargeBinary | BinaryView, Binary | LargeBinary | BinaryView) => Conversion::Checked,
         _ => return None,
     })
-}
-
-/// The strictest conversion that one of the `fields` needs, each with the one that it becomes.
-fn conversion_of_each<'a>(fields: impl Iterator<Item = (&'a FieldRef, &'a FieldRef)>) -> Option<Conversion> {
-    let each = fields.map(|(from, to)| conversion(from.data_type(), to.data_type()));
-    Some(each.collect::<Option<Vec<_>>>()?.into_iter().max().unwrap_or(Conversion::Checked))
 }
 
 /// Where the struct `from` has the fields of the struct `to`: by their names if it has them all, else
@@ -144,7 +154,7 @@ fn is_text(t: &DataType) -> bool {
 /// them all by place if one of the names is missing, which would put values into the wrong field for
 /// good.
 pub fn rewritable(from: &DataType, to: &DataType) -> bool {
-    same_names(from, to) && (from == to || conversion(from, to).is_some())
+    same_names(from, to) && (from == to || converts(from, to))
 }
 
 fn same_names(from: &DataType, to: &DataType) -> bool {
@@ -183,23 +193,13 @@ fn tick_nanos(t: &DataType) -> Option<i64> {
 pub(crate) fn convert(column: &ArrayRef, field: &Field) -> WriteResult<ArrayRef> {
     let (from, to) = (column.data_type(), field.data_type());
     let name = field.name();
-    let Some(how) = conversion(from, to) else {
+    if !converts(from, to) {
         return Err(WriteError::invalid(format!("column {name:?}: {from} can't be written to the table's {to}")));
-    };
-    let cast = |a: &ArrayRef, t: &DataType| {
-        cast_strictly(a, t)
-            .map_err(|e| WriteError::invalid(format!("column {name:?}: {from} can't be cast to the table's {to}: {e}")))
-    };
-    let out = cast(column, to)?;
-    if how == Conversion::RoundTrip {
-        let given = with_values_of(from, to);
-        if *cast(&out, &given)? != *cast(column, &given)? {
-            return Err(WriteError::invalid(format!(
-                "column {name:?}: some {from} values are not exactly {to}, the table's type; cast them first"
-            )));
-        }
     }
-    Ok(out)
+    cast_strictly(column, to).map_err(|e| {
+        let why = if let ArrowError::CastError(why) = e { why } else { e.to_string() };
+        WriteError::invalid(format!("column {name:?}: {why}"))
+    })
 }
 
 /// `column` as type `to`, or an error if a value doesn't convert: any kind of list as a list, a struct
@@ -207,10 +207,12 @@ pub(crate) fn convert(column: &ArrayRef, field: &Field) -> WriteResult<ArrayRef>
 /// lists have for their elements, and refuses a map whose keys are sorted. Values that no row shows,
 /// outside a slice or below a null, aren't converted, so they can't be the reason for an error.
 fn cast_strictly(column: &ArrayRef, to: &DataType) -> Result<ArrayRef, ArrowError> {
-    use DataType::{FixedSizeList, LargeList, LargeListView, List, ListView, Map, Struct};
+    use DataType::{Dictionary, FixedSizeList, LargeList, LargeListView, List, ListView, Map, Struct};
     let nulls = column.nulls().cloned();
     Ok(match (column.data_type(), to) {
         (from, to) if from == to => column.clone(),
+        // Unpacked first, so that a value no row has isn't converted.
+        (Dictionary(_, values), to) => cast_strictly(&cast(column, values)?, to)?,
         (LargeList(element) | FixedSizeList(element, _) | ListView(element) | LargeListView(element), List(_)) => {
             cast_strictly(&cast(column, &List(element.clone()))?, to)?
         }
@@ -245,8 +247,28 @@ fn cast_strictly(column: &ArrayRef, to: &DataType) -> Result<ArrayRef, ArrowErro
             let entries = StructArray::try_new(fields.clone(), columns, None)?;
             Arc::new(MapArray::try_new(entry.clone(), map.offsets().clone(), entries, nulls, *sorted)?)
         }
-        _ => cast_with_options(column, to, &CastOptions { safe: false, ..CastOptions::default() })?,
+        _ => cast_values(column, to)?,
     })
+}
+
+/// Single `values` as type `to`, or an error if one of them doesn't convert or would change.
+fn cast_values(values: &ArrayRef, to: &DataType) -> Result<ArrayRef, ArrowError> {
+    let from = values.data_type();
+    let how = conversion(from, to);
+    if how == Some(Conversion::Read) {
+        return text::parse(values, to)?.map_err(|Misfit(row)| {
+            let value = text::values(values).ok().and_then(|mut values| values.nth(row).flatten()).unwrap_or_default();
+            ArrowError::CastError(format!("{value:?} can't be stored as {to}, the table's type, without changing it"))
+        });
+    }
+    let out = cast_with_options(values, to, &CastOptions { safe: false, ..CastOptions::default() })
+        .map_err(|e| ArrowError::CastError(format!("{from} can't be cast to the table's {to}: {e}")))?;
+    if how == Some(Conversion::RoundTrip) && *cast(&out, from)? != **values {
+        return Err(ArrowError::CastError(format!(
+            "some {from} values are not exactly {to}, the table's type; cast them first"
+        )));
+    }
+    Ok(out)
 }
 
 /// The lists or maps of `column`, whose `offsets` lead into `values`, without the values that no row
@@ -285,22 +307,6 @@ fn check_keys(given: &ArrayRef, keys: &ArrayRef, offsets: &[i32]) -> Result<(), 
     Ok(())
 }
 
-/// `to` with the types that single values have in `from`: lists and maps are those of `to`.
-fn with_values_of(from: &DataType, to: &DataType) -> DataType {
-    use DataType::{FixedSizeList, LargeList, LargeListView, List, ListView, Map, Struct};
-    let field = |(from, to): (&FieldRef, &FieldRef)| {
-        Arc::new(to.as_ref().clone().with_data_type(with_values_of(from.data_type(), to.data_type())))
-    };
-    match (from, to) {
-        (List(from) | LargeList(from) | FixedSizeList(from, _) | ListView(from) | LargeListView(from), List(to)) => {
-            List(field((from, to)))
-        }
-        (Struct(from), Struct(to)) => Struct(fields_for(from, to).map(field).collect()),
-        (Map(from, _), Map(to, sorted)) => Map(field((from, to)), *sorted),
-        _ => from.clone(),
-    }
-}
-
 /// `batch` with its insertion-time `column` set to `now` (µs since the epoch) where it is missing or
 /// null; values a caller supplied (an import keeping arrival times) stay.
 pub fn with_ingest_time(batch: &RecordBatch, column: &str, now: i64) -> WriteResult<RecordBatch> {
@@ -319,7 +325,7 @@ pub fn with_ingest_time(batch: &RecordBatch, column: &str, now: i64) -> WriteRes
         return Ok(batch.clone());
     }
     // Strict, so a value that doesn't convert is an error rather than a null stamped with `now`.
-    let given = cast_with_options(batch.column(i), &ty, &CastOptions { safe: false, ..CastOptions::default() })?;
+    let given = convert(batch.column(i), &Field::new(column, ty, true))?;
     let filled = zip(&arrow_arith::boolean::is_not_null(&given)?, &given, &fill())?;
     let mut fields: Vec<_> = schema.fields().iter().cloned().collect();
     fields[i] = Arc::new(Field::new(column, filled.data_type().clone(), false));
@@ -632,8 +638,10 @@ fn too_many_rows(rows: usize) -> WriteError {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::types::Int32Type;
-    use arrow_array::{FixedSizeListArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray};
+    use arrow_array::types::{Int32Type, TimestampMicrosecondType};
+    use arrow_array::{
+        FixedSizeListArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray, TimestampNanosecondArray,
+    };
     use arrow_schema::{DataType, Field, Schema};
 
     use super::*;
@@ -664,8 +672,7 @@ mod tests {
     #[test]
     fn converts_only_without_loss() {
         use arrow_array::{
-            BooleanArray, Date32Array, Date64Array, DictionaryArray, Int8Array, LargeStringArray,
-            TimestampNanosecondArray, types::Int8Type,
+            BooleanArray, Date32Array, Date64Array, DictionaryArray, Int8Array, LargeStringArray, types::Int8Type,
         };
         let ts = DataType::Timestamp(TimeUnit::Microsecond, Some(UTC.into()));
         let allowed: Vec<(ArrayRef, DataType)> = vec![
@@ -678,6 +685,10 @@ mod tests {
             (Arc::new(TimestampNanosecondArray::from(vec![1_000]).with_timezone("Europe/Kyiv")), ts.clone()),
             (Arc::new(StringArray::from(vec!["2026-01-01T00:00:00Z"])), ts.clone()),
             (Arc::new(StringArray::from(vec!["12", "-4"])), DataType::Int32),
+            (Arc::new(StringArray::from(vec!["2026-01-01T00:00:00.123456000Z"])), ts.clone()),
+            (Arc::new(StringArray::from(vec!["1.230", "1e3"])), DataType::Decimal128(10, 2)),
+            (Arc::new(LargeStringArray::from(vec!["0.1"])), DataType::Float32),
+            (Arc::new(DictionaryArray::<Int8Type>::from_iter(["1.0", "2", "1.0"])), DataType::Int64),
             (Arc::new(Date32Array::from(vec![20_454])), ts.clone()),
             (Arc::new(TimestampNanosecondArray::from(vec![2_000, 3_000])), ts.clone()),
             (Arc::new(Date64Array::from(vec![2 * 86_400_000])), DataType::Date32),
@@ -697,8 +708,13 @@ mod tests {
             (Arc::new(Float64Array::from(vec![1.5])), DataType::Int32, "not exactly"),
             (Arc::new(Float64Array::from(vec![0.1])), DataType::Float32, "not exactly"),
             (Arc::new(Int64Array::from(vec![(1 << 53) + 1])), DataType::Float64, "not exactly"),
-            (Arc::new(StringArray::from(vec!["12", "twelve"])), DataType::Int32, "can't be cast"),
-            (Arc::new(StringArray::from(vec!["yesterday"])), ts.clone(), "can't be cast"),
+            (Arc::new(StringArray::from(vec!["12", "twelve"])), DataType::Int32, "\"twelve\" can't be stored"),
+            (Arc::new(StringArray::from(vec!["yesterday"])), ts.clone(), "can't be stored"),
+            (Arc::new(StringArray::from(vec!["1.23", "1.239"])), DataType::Decimal128(10, 2), "\"1.239\" can't be"),
+            (Arc::new(LargeStringArray::from(vec!["9007199254740993"])), DataType::Float64, "can't be stored"),
+            (Arc::new(DictionaryArray::<Int8Type>::from_iter(["1", "1.5"])), DataType::Int64, "\"1.5\" can't be"),
+            (Arc::new(StringArray::from(vec!["2026-01-01T00:00:00.1234567Z"])), ts.clone(), "can't be stored"),
+            (Arc::new(StringArray::from(vec!["2026-01-01T13:00:00Z"])), DataType::Date32, "can't be stored"),
             (Arc::new(BooleanArray::from(vec![true])), DataType::Int32, "can't be written"),
             (Arc::new(TimestampNanosecondArray::from(vec![1])), DataType::Int64, "can't be written"),
             // Two values a truncating cast would make one.
@@ -785,6 +801,11 @@ mod tests {
             (fixed([1, 2], [3, 4]), of_fixed(Arc::new(Int32Array::from(vec![1, 2, 3, 4])))),
             (fixed([1, 2], [3, 4]), of_fixed(Arc::new(Int64Array::from(vec![1, 2, 3, 4])))),
             (fixed([1, 2], [3, 4]), of_fixed(Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0, 4.0])))),
+            // Each by its own rule: a text needn't come back as it was.
+            (
+                struct_of("x", texts(["1.0", "2", "3"]), "y", doubles([1.0, 2.0, 3.0])),
+                struct_of("x", ints([1, 2, 3]), "y", ints([1, 2, 3])),
+            ),
             // The fields of a struct by their names.
             (struct_of("x", ints([1, 2, 3]), "y", keys()), struct_of("y", keys(), "x", longs([1, 2, 3]))),
             (
@@ -810,7 +831,7 @@ mod tests {
             (map_of(keys(), longs(many), true), to_ints(keys()), "can't be cast"),
             (map_of(longs(many), ints([0; 3]), true), to_ints(ints([0; 3])), "can't be cast"),
             (map_of(texts(["1", "01", "2"]), ints([0; 3]), true), to_ints(ints([0; 3])), "two keys"),
-            (map_of(texts(["1", "one", "2"]), ints([0; 3]), true), to_ints(ints([0; 3])), "can't be cast"),
+            (map_of(texts(["1", "one", "2"]), ints([0; 3]), true), to_ints(ints([0; 3])), "\"one\" can't be stored"),
             (map_of(keys(), doubles([1.0, 1.5, 2.0]), true), to_ints(keys()), "not exactly"),
             (map_of(ints([1, 2, 3]), ints([0; 3]), true), to_ints(keys()), "can't be written"),
             (map_of(keys(), ints([0; 3]), true), list_of(ints([0; 3])).data_type().clone(), "can't be written"),
@@ -874,13 +895,23 @@ mod tests {
         }
     }
 
-    /// A supplied insertion time that doesn't parse is an error, not a null stamped with `now`.
+    /// A supplied insertion time that doesn't parse is an error, not a null stamped with `now`, and so
+    /// is one that is finer than a microsecond.
     #[test]
     fn a_bad_ingest_time_is_an_error() {
-        let schema = Schema::new(vec![Field::new("_ingest_ts", DataType::Utf8, true)]);
-        let given = StringArray::from(vec![Some("2026-01-01T00:00:00Z"), None, Some("soon")]);
-        let b = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(given)]).unwrap();
-        assert!(with_ingest_time(&b, "_ingest_ts", 7).is_err());
+        let given = |given: ArrayRef| {
+            let schema = Schema::new(vec![Field::new("_ingest_ts", given.data_type().clone(), true)]);
+            let b = RecordBatch::try_new(Arc::new(schema), vec![given]).unwrap();
+            with_ingest_time(&b, "_ingest_ts", 7)
+                .map(|b| b.column(0).as_primitive::<TimestampMicrosecondType>().clone())
+        };
+        let text = |last| Arc::new(StringArray::from(vec![Some("1970-01-01T00:00:01Z"), None, last])) as ArrayRef;
+        assert_eq!(given(text(None)).unwrap().values(), &[1_000_000, 7, 7]);
+        assert!(given(text(Some("soon"))).is_err());
+        assert!(given(text(Some("1970-01-01T00:00:01.1234567Z"))).is_err());
+        let nanos = |last| Arc::new(TimestampNanosecondArray::from(vec![Some(1_000), None, last])) as ArrayRef;
+        assert_eq!(given(nanos(Some(2_000))).unwrap().values(), &[1, 7, 2]);
+        assert!(given(nanos(Some(2_001))).unwrap_err().to_string().contains("not exactly"));
     }
 
     #[test]

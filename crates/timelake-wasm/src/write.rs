@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
-use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow_schema::SchemaRef;
 use js_sys::{Array, Function, Promise, Reflect, Uint8Array};
 use loko_clock::HasClock;
 use loko_random::HasRandom;
@@ -27,6 +27,7 @@ use timelake_format::table::TableState;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, future_to_promise};
 
+use crate::json_rows::rows_from_json;
 use crate::to_js;
 
 /// A [`Store`] over a JavaScript store object (see the TypeScript `Store` interface).
@@ -217,9 +218,6 @@ impl WriteLimits for JsServices {
 /// The most a row group being written holds in memory before it goes out: Workers have 128 MB.
 const MAX_ROW_GROUP_BYTES: usize = 16 << 20;
 
-/// Rows per batch when decoding JSON rows.
-const JSON_BATCH_ROWS: usize = 8 * 1024;
-
 /// Bytes inline compaction reads after an append from JavaScript, unless the call says otherwise:
 /// keeps an append's CPU time within what a Worker request gets (spec 13).
 const DEFAULT_MAX_COMPACT_BYTES: u64 = 64 << 20;
@@ -329,7 +327,7 @@ impl Writer {
     }
 
     /// Appends rows given as newline-delimited JSON objects. Timestamps are epoch milliseconds or
-    /// ISO strings (millisecond precision; use `appendIpc` for microseconds).
+    /// ISO strings (up to microseconds).
     #[wasm_bindgen(js_name = appendJson)]
     pub fn append_json(&self, rows_json: String, options: JsValue) -> Promise {
         self.run(options, move |schema| rows_from_json(&rows_json, &schema))
@@ -452,42 +450,6 @@ async fn current(
     }
 }
 
-/// Rows from newline-delimited JSON objects, decoded with the table schema straight into Arrow
-/// (no intermediate JSON values): timestamps as milliseconds (numbers or ISO strings), every
-/// column nullable here (the table's own nullability is checked when the rows are aligned), and
-/// the insertion time left to the writer.
-fn rows_from_json(json: &str, schema: &SchemaRef) -> WriteResult<Vec<RecordBatch>> {
-    let fields: Vec<Field> = schema
-        .fields()
-        .iter()
-        .map(|f| {
-            let ty = match f.data_type() {
-                DataType::Timestamp(_, tz) => DataType::Timestamp(TimeUnit::Millisecond, tz.clone()),
-                t => t.clone(),
-            };
-            Field::new(f.name(), ty, true)
-        })
-        .collect();
-    let unfit = |e: arrow_schema::ArrowError| WriteError::invalid(format!("rows don't fit the table: {e}"));
-    // Strict: a column the table doesn't have is an error, not silently dropped.
-    let mut decoder = arrow_json::ReaderBuilder::new(Arc::new(Schema::new(fields)))
-        .with_strict_mode(true)
-        .with_batch_size(JSON_BATCH_ROWS)
-        .build_decoder()
-        .map_err(unfit)?;
-    let (mut rest, mut out) = (json.as_bytes(), vec![]);
-    loop {
-        let read = decoder.decode(rest).map_err(unfit)?;
-        rest = &rest[read..];
-        if let Some(batch) = decoder.flush().map_err(unfit)? {
-            out.push(batch);
-        }
-        if read == 0 {
-            return Ok(out);
-        }
-    }
-}
-
 /// Rows from an Arrow IPC stream.
 fn rows_from_ipc(ipc: &[u8]) -> WriteResult<Vec<RecordBatch>> {
     let reader = StreamReader::try_new(Cursor::new(ipc), None)?;
@@ -508,7 +470,7 @@ mod tests {
             location: "mem://t".into(),
             version,
             metadata: Metadata::parse(br#"{"format-version": 2}"#).unwrap(),
-            schema: Arc::new(Schema::empty()),
+            schema: Arc::new(arrow_schema::Schema::empty()),
             contract: Contract::from_properties(&HashMap::new()).unwrap(),
             files: None,
             last_values: None,

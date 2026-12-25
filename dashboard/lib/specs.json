@@ -135,11 +135,11 @@
     "title": "Appends",
     "area": "Writing",
     "status": "done",
-    "updated": "2026-12-24",
+    "updated": "2026-12-25",
     "versions": ["0.1.0", "0.5.0", "0.6.0", "0.7.0", "unreleased"],
     "summary": "An append takes Arrow batches, aligns them to the table's schema, sorts them by (partition, series…, time), keeps the last of equal keys, writes Parquet in the table's layout and commits it, then runs inline maintenance. Writers batch rows and commit every few seconds or megabytes; batch IDs make retries safe.",
     "related": [2, 5, 12, 14, 15, 19],
-    "issues": [54, 67],
+    "issues": [54, 67, 464],
     "milestones": ["v0", "javascript-writes", "real-data", "technical-preview"]
   },
   {
@@ -161,7 +161,7 @@
     "title": "Writes from WebAssembly",
     "area": "Writing",
     "status": "done",
-    "updated": "2026-12-01",
+    "updated": "2026-12-25",
     "versions": ["0.6.0", "unreleased"],
     "summary": "Append to and maintain tables from Cloudflare Workers and other JavaScript runtimes: the shared write path (rows, file writer, Iceberg manifests, commits, maintenance) in `timelake-format`, driven by `@timelake/client` through a store. Built and measured in workerd.",
     "related": [2, 7, 19],
