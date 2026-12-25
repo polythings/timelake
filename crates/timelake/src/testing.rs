@@ -19,6 +19,7 @@ use datafusion::catalog::{CatalogProvider, MemTable, MemoryCatalogProvider, Memo
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::{ExecutionPlan, collect};
+use datafusion::prelude::SessionConfig;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
@@ -650,7 +651,7 @@ pub(crate) async fn append_without_index(table: &Table, batches: &[RecordBatch])
 pub(crate) async fn append_inserted_at(table: &Table, batches: &[RecordBatch], micros: i64) -> Table {
     let uploads = Uploads::default();
     let files = new_files(table, batches, micros, &uploads).await;
-    commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+    commit(table, Change::Append { files, latest: None, batch_ids: vec![] }, HashMap::new(), uploads).await.unwrap().0
 }
 
 /// Data files of `table` with `batches`, inserted at `micros`, that no commit has.
@@ -661,6 +662,19 @@ pub(crate) async fn new_files(table: &Table, batches: &[RecordBatch], micros: i6
         files.extend(write_partition(table, partition, batches, &props, uploads).await.unwrap());
     }
     files
+}
+
+/// `config` for the sessions of tests: they read a file in parts, in eight partitions, and each partition reads its own.
+///
+/// Please keep all three. By default, only files of 10 MiB and more are read in parts, and no test has any. Partitions also
+/// take files from each other, and in a test, whose reads never wait, the first one has them all. So the rows of a query
+/// were in one partition, whatever its plan said, and tests didn't notice an operator that lost those of the others (#548),
+/// one that DataFusion refused for them (#556), or one that didn't bring them together.
+pub(crate) fn in_parts(config: SessionConfig) -> SessionConfig {
+    let mut config = config.with_target_partitions(8);
+    config.options_mut().optimizer.repartition_file_min_size = 0;
+    config.options_mut().execution.enable_file_stream_work_stealing = false;
+    config
 }
 
 /// `rows` readings of four series, in the order of the value and the time. Each row has a time of its own.
@@ -786,7 +800,7 @@ async fn append_as(table: &Table, partition: Option<i32>, batch: RecordBatch, an
         change(&mut file, table);
         files.push(file.build().unwrap());
     }
-    commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+    commit(table, Change::Append { files, latest: None, batch_ids: vec![] }, HashMap::new(), uploads).await.unwrap().0
 }
 
 /// A builder of the manifest entry of `f`, without its partitioning and its sort order.

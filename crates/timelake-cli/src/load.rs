@@ -12,7 +12,8 @@ use timelake::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use timelake::datafusion::prelude::SessionContext;
 use timelake::text::{Misfit, is_read_as, parse};
 use timelake::{
-    AppendOptions, AppendResult, Chunk, Contract, Error, Lake, MaintainReport, Table, TableOptions, format_duration,
+    AppendOptions, AppendResult, BatchId, Chunk, Contract, Error, Lake, MaintainReport, Table, TableOptions,
+    format_duration,
 };
 
 use crate::ahead::{Ahead, Limits};
@@ -418,15 +419,17 @@ impl<'a> Loader<'a> {
         let id = self.args.batch_id.as_ref().map(|b| format!("{b}-{}", self.appends));
         let part = self.part();
         let opts = AppendOptions {
-            batch_id: id.clone(),
+            // The table knows ids for longer than the snapshot that says which rows a commit has.
+            batch_ids: id.iter().flat_map(|id| [id.clone(), format!("{id}: {part}")]).map(BatchId::from).collect(),
             maintain: self.args.no_maintain.then_some(false),
             properties: id.iter().map(|_| (LOAD_PART.to_owned(), part.clone())).collect(),
+            ..AppendOptions::default()
         };
         let batches = std::mem::take(&mut self.pending);
-        let (table, r) = table.append(&batches, opts).await?;
-        if let Some(id) = id.filter(|_| r.commit.duplicate) {
-            check_part(&table, &id, &part)?;
-        }
+        let (table, r) = match (table.append(&batches, opts).await, id) {
+            (Err(Error::BatchesKnown(_)), Some(id)) => return Err(has_other_rows(&table, &id, &part).await),
+            (appended, _) => appended?,
+        };
         self.report(&r);
         self.dropped += r.maintenance.as_ref().map_or(0, rows_dropped);
         self.destination = Destination::Table(Box::new(table));
@@ -515,29 +518,27 @@ fn rows_dropped(maintenance: &timelake::Result<MaintainReport>) -> u64 {
     }
 }
 
-/// Errs if the commit with batch `id` has other rows than this `part` of the load, which would then be lost.
-fn check_part(table: &Table, id: &str, part: &str) -> Result<()> {
-    let metadata = table.metadata();
-    let mut history = std::iter::successors(metadata.current_snapshot(), |snapshot| {
-        metadata.snapshot_by_id(snapshot.parent_snapshot_id()?)
-    });
-    let there = history.find_map(|snapshot| {
-        let summary = &snapshot.summary().additional_properties;
-        (summary.get(timelake::summary::BATCH_ID).map(String::as_str) == Some(id)).then(|| summary.get(LOAD_PART))
-    });
-    let there = there.flatten();
-    if there.is_some_and(|there| there == part) {
-        return Ok(());
-    }
-    let there = there.map_or("doesn't say which rows it has", String::as_str);
+/// The error for a commit with the batch `id` that has other rows than this `part` of the load, which would be lost if it
+/// was skipped.
+async fn has_other_rows(table: &Table, id: &str, part: &str) -> anyhow::Error {
+    let there = rows_there(table, id).await.ok().flatten();
+    let there = there.unwrap_or_else(|| "nothing says which rows it has".to_owned());
     let way_out = if table.contract().dedup {
         "load again under a new --batch-id"
     } else {
         "load into a new table, since this one has dedup off and would keep both"
     };
-    bail!(
+    anyhow!(
         "batch {id:?} is in the table with other rows, so skipping it would lose some ({there}; now {part}): {way_out}"
     )
+}
+
+/// Which rows of a load the commit with the batch `id` has, if its snapshot is still there and says so.
+async fn rows_there(table: &Table, id: &str) -> timelake::Result<Option<String>> {
+    let table = table.refresh().await?;
+    let snapshot = table.find_batches(&[id.to_owned()]).await?.remove(id).flatten();
+    let snapshot = snapshot.and_then(|id| table.metadata().snapshot_by_id(id));
+    Ok(snapshot.and_then(|snapshot| snapshot.summary().additional_properties.get(LOAD_PART).cloned()))
 }
 
 #[cfg(test)]
@@ -575,7 +576,7 @@ mod tests {
         let mut state = String::new();
         for commit in commits {
             let summary = &commit.summary().additional_properties;
-            writeln!(state, "{} {}", summary[timelake::summary::BATCH_ID], summary[LOAD_PART]).unwrap();
+            writeln!(state, "{}", summary[LOAD_PART]).unwrap();
         }
         let sql = "SELECT count(*), min(value), max(value), sum(value) FROM a.b";
         let rows = timelake::Session::new(lake).sql(sql).await.unwrap().collect().await.unwrap();
@@ -592,7 +593,7 @@ mod tests {
     async fn a_load_that_fails_leaves_the_same_as_with_one_batch_at_a_time() {
         let one_by_one = load_until_error(Limits { batches: 1, ..Limits::default() }).await;
         assert!(one_by_one.0.contains("readings.csv, row 35000: column \"value\": \"broken\""), "{}", one_by_one.0);
-        assert_eq!(one_by_one.1.matches("load-").count(), 3, "{}", one_by_one.1);
+        assert_eq!(one_by_one.1.matches("rows ").count(), 3, "{}", one_by_one.1);
         for _ in 0..5 {
             assert_eq!(load_until_error(Limits::default()).await, one_by_one);
         }
