@@ -547,8 +547,8 @@ fn taken(batch: &RecordBatch, rows: &UInt32Array) -> WriteResult<RecordBatch> {
     Ok(RecordBatch::try_new(batch.schema(), columns)?)
 }
 
-/// What `make` gives for each of `n` columns, on as many threads as there are cores if there are many rows.
-#[cfg(not(target_arch = "wasm32"))]
+/// What `make` gives for each of `n` columns, on as many threads as there are cores if there are many rows. WebAssembly
+/// has one.
 fn each_at_once<T: Send>(
     n: usize,
     rows: usize,
