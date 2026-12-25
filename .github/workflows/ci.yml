@@ -168,9 +168,12 @@ jobs:
       - run: bun test scripts
       - name: Website runs match bench/results/runs
         run: bun dashboard/scripts/sync-results.ts && git diff --exit-code dashboard/data/runs
-      # Vercel builds the site on every push; build it here too, so a change that breaks it fails CI.
-      - name: Website builds
-        run: bun run --cwd dashboard build
+      # Vercel builds the site on every push, without the files in .vercelignore; build it here in the same way, so a
+      # change that breaks it fails CI. The last step, since the other files are gone afterwards.
+      - name: Website builds from the files that Vercel gets
+        run: |
+          git ls-files -z --cached --ignored --exclude-from=.vercelignore | xargs -0 rm
+          bun run --cwd dashboard build
 
   client:
     name: TypeScript client vs the engine
