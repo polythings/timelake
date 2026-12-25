@@ -168,9 +168,9 @@ An expiry that listed the files, or was about to, when another process did that 
     - A row from the future counts as one of now (unreleased, #531): a partition is cold once the table has later rows
       and that time has come by the clock. Before, one row in 100 years made every partition cold for good, and each
       append rewrote the partition that it wrote to as a whole: in 100 appends of 200 rows, merges read 1,009,800 rows
-      instead of 149,800. The count is from the first commit after that time, or from the one with the later rows if that
-      came last. The first is known as long as a commit from before that time is listed. `timelake.newest-time` stays as it is in the rows: with the time of the commits, it tells when both had
-      come.
+      instead of 149,800. The count is from the first commit after that time, or from the one with the later rows if
+      that came last. The first is known as long as a commit from before that time is listed. `timelake.newest-time`
+      stays as it is in the rows: with the time of the commits, it tells when both had come.
     - A process with a clock that is behind finds a partition cold later, and leaves it to another one until then.
     - A table without a time column has no cold partitions, and its snapshots have no such time.
   - The 10 minutes are by the times of the commits. After a commit by a clock that is ahead, the next ones get the same
