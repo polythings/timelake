@@ -148,9 +148,12 @@ async fn finding_7_a_clock_that_was_ahead_stops_a_wait_for_as_long() {
     let journal = kind.journal(&objects, &log);
     // The clock of the process that took the row is a year ahead, and then right again.
     kind.look(&journal, &[row(1, "a", "cmd", 0.0)], YEAR).await;
-    kind.look(&journal, &[], YEAR / 2).await;
-    journal.publish(WHOLE).await.unwrap();
-    assert_eq!(log.lines().len(), 1);
+    // Nobody knows when it came, so an answer has its time from here on.
+    for (after, events) in [(0, 0), (19, 0), (20, 1)] {
+        kind.look(&journal, &[], YEAR / 2 + after).await;
+        journal.publish(WHOLE).await.unwrap();
+        assert_eq!(log.lines().len(), events, "{after}");
+    }
 }
 
 #[tokio::test]

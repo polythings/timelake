@@ -43,10 +43,9 @@ impl Rules {
         retry: Option<Otherwise>,
     ) -> Result<Found, AppendError> {
         let mut found = Found::default();
-        if retry == Some(Otherwise::Forget) {
-            state.whole.more_skipped = 0;
-        }
-        if !state.whole.skipped.iter().any(|skipped| retry.is_some() || skipped.waits()) {
+        if retry != Some(Otherwise::Forget)
+            && !state.whole.skipped.iter().any(|skipped| retry.is_some() || skipped.waits())
+        {
             return Ok(found);
         }
         for skipped in std::mem::take(&mut state.whole.skipped) {
@@ -76,14 +75,33 @@ impl Rules {
                     if retry == Some(Otherwise::Forget) {
                         found.skipped += skipped.rows;
                         state.never_looks(skipped.rule.as_ref());
+                        state.whole.lose(&skipped);
                     } else {
                         state.whole.skip_again(skipped, reason, is_gone);
                     }
                 }
             }
         }
+        if retry == Some(Otherwise::Forget) {
+            self.forget_lost(state);
+        }
         state.tidy_behind();
         Ok(found)
+    }
+
+    /// Forgets the commits that no rule can look at again, and with them the waits that a row in one of them could end:
+    /// nobody could tell later why these say nothing.
+    pub(super) fn forget_lost(&self, state: &mut State) {
+        let State { series, groups, whole } = state;
+        for rule in self.readings.iter().filter(|rule| whole.has_lost(&rule.name)) {
+            let memories = series.values_mut().chain(groups.values_mut());
+            for memory in memories.filter_map(|series| series.rules.get_mut(&rule.name)) {
+                if rule.has_lost_what_it_waits_for(memory, whole) {
+                    rule.check.go_on_after_missed_rows(memory);
+                }
+            }
+        }
+        whole.forget_lost();
     }
 
     fn look_at_one(&self, skipped: &Skipped, rows: &[RecordBatch], state: &mut State) -> Result<Found, String> {
@@ -101,7 +119,7 @@ impl Rules {
 
     /// No rule looks at the rows of `commit` now. They are in the table, and acknowledged: otherwise a mistake in the
     /// rules would keep the pipeline from storing anything.
-    pub(super) fn leave_out(&self, commit: Commit<'_>, state: &mut State, found: &mut Found, reason: String) {
+    pub(super) fn leave_out(&self, commit: Commit<'_>, state: &mut State, found: &mut Found, reason: &str) {
         let rows = commit.rows.iter().map(RecordBatch::num_rows).sum();
         let is_kept = state.whole.skip(Skipped {
             rule: None,
@@ -112,18 +130,19 @@ impl Rules {
             batches: commit.batches.iter().map(Arc::clone).collect(),
             times: None,
             rows,
-            reason,
+            reason: reason.into(),
         });
         if !is_kept {
-            found.skipped += self.give_up("all rules", rows);
+            found.skipped += self.give_up("all rules", rows, reason);
         }
     }
 
     /// Says that there is no place for `rows` that `rule` failed on. Returns how many these are.
-    pub(super) fn give_up(&self, rule: &str, rows: usize) -> usize {
+    pub(super) fn give_up(&self, rule: &str, rows: usize, why: &str) -> usize {
         tracing::error!(
             pipeline = %self.counters.pipeline, rule,
-            "the rule never looks at {rows} rows that it failed on: there are too many such commits"
+            "the rule can't look at a commit, and never does: there are too many such commits already. Its {rows} rows \
+             are given up: {why}"
         );
         rows
     }

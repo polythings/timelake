@@ -248,7 +248,8 @@ impl Rules {
             if order.is_empty() {
                 continue;
             }
-            let looked = if state.whole.waits(Some(&rule.name)) {
+            let is_held_up = state.whole.waits(Some(&rule.name));
+            let looked = if is_held_up {
                 Err("the rule has to look at an earlier commit first".to_string())
             } else {
                 self.try_with(rule, &flush, &order, state, commit.at, &missed)
@@ -273,10 +274,15 @@ impl Rules {
                         batches: commit.batches.to_vec(),
                         times: times().min().zip(times().max()),
                         rows: order.len(),
-                        reason,
+                        reason: reason.clone(),
                     });
                     if !is_kept {
-                        given_up += self.give_up(&rule.name, order.len());
+                        given_up += self.give_up(&rule.name, order.len(), &reason);
+                    } else if !is_held_up {
+                        tracing::error!(
+                            pipeline = %self.counters.pipeline, rule = %rule.name,
+                            "the rule can't look at a commit, and tries it again later: {reason}"
+                        );
                     }
                     if rule.counts_late_rows {
                         continue;
@@ -327,14 +333,7 @@ impl Rules {
         loop {
             match guarded(|| self.look_with(rule, flush, order, state, now, missed)) {
                 Err(_) if tries < TRIES => tries += 1,
-                Err(why) => {
-                    tracing::error!(
-                        pipeline = %self.counters.pipeline, rule = %rule.name,
-                        "the rule can't look at a commit, and tries it again later: {why}"
-                    );
-                    return Err(why);
-                }
-                Ok(outcome) => return Ok(outcome),
+                looked => return looked,
             }
         }
     }
@@ -356,7 +355,7 @@ impl Rules {
         let is_too_late = skipped.went_on && rule.grouping > 0 && !rule.is_order_free();
         let (all, order) = (order.clone(), if is_too_late { vec![] } else { order });
         // An earlier commit that the rule goes on without can have had rows of any series.
-        let has_missed = state.whole.has_given_up(Some(&rule.name));
+        let has_missed = state.whole.has_given_up(Some(&rule.name)) || state.whole.has_lost(&rule.name);
         let outcome = self.look_with(rule, &flush, &order, state, commit.at, &|series| {
             has_missed || rule.grouping > 0 && series.behind.get(&rule.name) == Some(&i64::MIN)
         })?;
@@ -519,6 +518,15 @@ impl Rules {
                     next = Some(next.map_or(at, |next| next.min(at)));
                     continue;
                 }
+                if rule.has_lost_what_it_waits_for(memory, &state.whole) {
+                    // Nobody can ever tell whether it came. An incident that is open can end all the same.
+                    let before = memory.clone();
+                    rule.check.go_on_after_missed_rows(memory);
+                    if *memory != before {
+                        found.changed = true;
+                        continue;
+                    }
+                }
                 // A row that the rule went on without could end the wait, or make it longer.
                 if rule.can_have_missed(memory, &state.whole) {
                     continue;
@@ -567,8 +575,8 @@ impl Memory {
         let of_held = self.joined.as_mut().and_then(|joined| joined.held.as_mut()).map(|held| &mut held.arrived);
         let mut was_wrong = false;
         for arrived in of_waits.into_iter().chain(of_held).filter(|arrived| **arrived > now) {
-            // Two clocks are never quite the same. If one was wrong, only the times of the rows are left to go by.
-            *arrived = if arrived.saturating_sub(now) > AHEAD { 0 } else { now };
+            // Nobody knows when it arrived. So the rows that could still come get all their time from now on.
+            *arrived = now;
             was_wrong = true;
         }
         was_wrong
@@ -637,6 +645,12 @@ impl ReadingRule {
         let is_ours = |skipped: &&Skipped| skipped.rule.as_ref().is_none_or(|other| *other == self.name);
         let began = self.check.began(due);
         whole.skipped.iter().filter(is_ours).any(|skipped| skipped.matters_to(began, due, arrived))
+    }
+
+    /// Whether a row can be in a commit that nobody can look at any more that ends what `memory` waits for.
+    pub(super) fn has_lost_what_it_waits_for(&self, memory: &Memory, whole: &Whole) -> bool {
+        Check::due(memory)
+            .is_some_and(|(due, arrived)| whole.has_lost_for(&self.name, (self.check.began(due), due, arrived)))
     }
 
     /// Whether it doesn't matter to what it finds in which order the rows of a group come.

@@ -67,8 +67,20 @@ pub(super) struct Whole {
     pub border: Option<i64>,
     /// The commits that a rule failed on.
     pub skipped: Vec<Skipped>,
-    /// How many more there were than are remembered.
-    pub more_skipped: usize,
+    /// The commits that no rule can look at again: there was no place for them.
+    lost: Vec<Lost>,
+}
+
+/// Commits that a rule failed on and never looks at.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Lost {
+    /// `None` if it was no rule by itself that failed.
+    rule: Option<Arc<str>>,
+    count: usize,
+    /// The times of their first and their last row (µs), as far as they are known.
+    times: Option<(i64, i64)>,
+    /// When the last one came whose rows' times aren't known (µs).
+    unknown: Option<i64>,
 }
 
 /// A commit that rules couldn't look at.
@@ -111,7 +123,7 @@ impl Whole {
     /// Remembers that a commit has to be looked at again. Returns whether there is place for it.
     pub(super) fn skip(&mut self, mut skipped: Skipped) -> bool {
         if self.skipped.len() == MOST_SKIPPED {
-            self.more_skipped += 1;
+            self.lose(&skipped);
             return false;
         }
         if self.has_given_up(skipped.rule.as_ref()) {
@@ -148,10 +160,39 @@ impl Whole {
         of_rule.filter(|skipped| !skipped.waits()).for_each(|skipped| skipped.went_on = true);
     }
 
-    /// Gives up all commits that rules failed on.
-    pub(super) fn forget_skipped(&mut self) {
-        self.skipped.clear();
-        self.more_skipped = 0;
+    /// Remembers only that `skipped` was there. No rule looks at it again.
+    pub(super) fn lose(&mut self, skipped: &Skipped) {
+        let place = self.lost.iter().position(|lost| lost.rule == skipped.rule).unwrap_or_else(|| {
+            self.lost.push(Lost { rule: skipped.rule.clone(), count: 0, times: None, unknown: None });
+            self.lost.len() - 1
+        });
+        let lost = &mut self.lost[place];
+        lost.count += 1;
+        match (skipped.times, lost.times) {
+            (Some((first, last)), Some((from, to))) => lost.times = Some((from.min(first), to.max(last))),
+            (Some(times), None) => lost.times = Some(times),
+            (None, _) => lost.unknown = lost.unknown.max(Some(skipped.at)),
+        }
+    }
+
+    /// Whether no rule can look any more at a commit that `rule` failed on.
+    pub(super) fn has_lost(&self, rule: &Arc<str>) -> bool {
+        self.lost.iter().any(|lost| lost.rule.as_ref().is_none_or(|other| other == rule))
+    }
+
+    /// Whether a row can be in one of these commits that matters to a wait of `rule` for rows of the times from `began`
+    /// to `due`, which began at `arrived` by the clock.
+    pub(super) fn has_lost_for(&self, rule: &Arc<str>, (began, due, arrived): (i64, i64, i64)) -> bool {
+        let of_rule = self.lost.iter().filter(|lost| lost.rule.as_ref().is_none_or(|other| other == rule));
+        of_rule.into_iter().any(|lost| {
+            lost.times.is_some_and(|(first, last)| first <= due && began <= last)
+                || lost.unknown.is_some_and(|at| arrived <= at)
+        })
+    }
+
+    /// The commits that were lost don't count any more. Returns how many these were.
+    pub(super) fn forget_lost(&mut self) -> usize {
+        std::mem::take(&mut self.lost).into_iter().map(|lost| lost.count).sum()
     }
 
     /// Whether the rule goes on without a commit that it failed on. Then the failure isn't one that passes, and holding
@@ -187,7 +228,7 @@ impl Whole {
     }
 
     pub(super) fn count_skipped(&self) -> usize {
-        self.skipped.len() + self.more_skipped
+        self.skipped.len() + self.lost.iter().map(|lost| lost.count).sum::<usize>()
     }
 }
 
@@ -263,6 +304,7 @@ impl State {
         }
         self.groups.retain(|_, group| !group.rules.is_empty());
         self.whole.skipped.retain(|skipped| skipped.rule.as_ref().is_none_or(|rule| names.contains(rule)));
+        self.whole.lost.retain(|lost| lost.rule.as_ref().is_none_or(|rule| names.contains(rule)));
     }
 
     /// Puts right how far rules have come that have nothing to look at again.

@@ -308,6 +308,8 @@ impl Rules {
         if !self.look_at_rows() {
             return Ok(false);
         }
+        // The first rows can be there before the pipeline gets to `publish_left`.
+        self.begin();
         self.until_stored(part, || self.look(&self.journal, part, rows, batches, Utc::now().timestamp_micros())).await
     }
 
@@ -336,6 +338,12 @@ impl Rules {
         now: i64,
     ) -> Result<Looked, AppendError> {
         self.look_from(journal, part, Look { rows, batches, now, from: self.from(), retry: None }).await
+    }
+
+    /// Waits count from now on at the earliest, or from when this was called first.
+    fn begin(&self) {
+        let now = Utc::now().timestamp_micros();
+        let _ = self.from.compare_exchange(i64::MIN, now, Ordering::SeqCst, Ordering::SeqCst);
     }
 
     fn from(&self) -> i64 {
@@ -369,14 +377,17 @@ impl Rules {
                 let failed = look.rows.iter().map(RecordBatch::num_rows).sum();
                 found = Found { failed, ..Found::default() };
                 if look.retry == Some(Otherwise::Forget) {
-                    found.skipped += known.state.whole.skipped.iter().map(|skipped| skipped.rows).sum::<usize>();
-                    known.state.whole.forget_skipped();
+                    for skipped in std::mem::take(&mut known.state.whole.skipped) {
+                        found.skipped += skipped.rows;
+                        known.state.whole.lose(&skipped);
+                    }
                     known.state.never_looks(None);
+                    self.forget_lost(&mut known.state);
                     known.state.tidy_behind();
                 }
                 known.state.whole.all_failed_again(&reason);
                 if !look.rows.is_empty() {
-                    self.leave_out(commit, &mut known.state, &mut found, reason);
+                    self.leave_out(commit, &mut known.state, &mut found, &reason);
                 }
                 let has_changed = known.state.whole != before;
                 (Some(look.now.saturating_add(AGAIN)), has_changed.then(Vec::new))
@@ -391,7 +402,12 @@ impl Rules {
                 journal.put_rows(part, &file, look.rows).await?;
             }
             if !journal.write(part, known, events).await? {
-                journal.remove_rows(part, is_new.then_some(file)).await;
+                // It can have been stored all the same, if another process has gone on from it before this one knew.
+                if is_new && let Ok(newest) = journal.read(part).await {
+                    let is_used = newest.state.whole.files().contains(&file);
+                    journal.keep(part, newest);
+                    journal.remove_rows(part, (!is_used).then_some(file)).await;
+                }
                 return Ok(Looked::Refused);
             }
             journal.remove_rows(part, old_files.into_iter().filter(|file| !files.contains(file))).await;
@@ -427,7 +443,7 @@ impl Rules {
     ) -> Result<(Option<i64>, Option<Vec<RecordBatch>>), ArrowError> {
         if !commit.rows.is_empty() {
             if state.whole.waits(None) {
-                self.leave_out(commit, state, found, "the rules have to look at an earlier commit first".into());
+                self.leave_out(commit, state, found, "the rules have to look at an earlier commit first");
             } else {
                 found.join(self.look_at(commit, state)?);
             }
@@ -540,9 +556,7 @@ impl Rules {
     /// What this process finds open counts from now on at the earliest. A source that kept rows while no pipeline ran
     /// has to send them first, or each start would tell of rows that didn't come in time.
     pub(crate) async fn publish_left(&self) -> Result<(), AppendError> {
-        let now = Utc::now().timestamp_micros();
-        // An error of this is tried again, and the time stays.
-        let _ = self.from.compare_exchange(i64::MIN, now, Ordering::SeqCst, Ordering::SeqCst);
+        self.begin();
         self.publish(WHOLE).await?;
         if self.look_at_rows() {
             self.look_at_clock(WHOLE, self.from()).await?;
@@ -640,7 +654,10 @@ impl Rules {
     }
 
     /// Looks again at every commit that a rule failed on, in all parts of the source. Returns how many are left.
+    ///
+    /// The source can hold rows that a wait is for, as when a pipeline [starts](Self::publish_left).
     pub(crate) async fn retry_all(&self, otherwise: Otherwise) -> Result<usize, AppendError> {
+        self.begin();
         for part in self.journal.parts().await?.into_keys().filter(|part| part != MISSING) {
             self.retry(&part, otherwise).await?;
         }

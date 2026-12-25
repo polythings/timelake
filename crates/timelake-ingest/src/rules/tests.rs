@@ -33,6 +33,7 @@ use super::*;
 
 mod kinds;
 mod limits;
+mod outcomes;
 mod review;
 mod skipped;
 

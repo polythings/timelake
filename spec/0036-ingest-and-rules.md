@@ -346,7 +346,10 @@ what it decided and begins from the newer state. Three rules keep the clock's pa
   first. It begins at the deadline, or when the row that began the wait arrived, if that was later.
 - A wait begins when the process does, at the earliest (D63). A source keeps rows while no pipeline runs, and they have
   to come first. Otherwise each start after a stop would raise what the next rows show to be wrong. So an event can
-  come later by `settle` after a start. Other processes' waits, which a process looks after, aren't put off.
+  come later by `settle` after a start. Other processes' waits, which a process looks after, aren't put off. The same
+  goes for `timelake-ingest rules retry`, which can run while the pipeline is stopped.
+- A process whose clock was ahead can have stored that a row arrived at a time that is still to come. Then the wait
+  begins when that is noticed. An event that comes later is better than one that is wrong.
 - That later rows of the same group have arrived ends no wait, unless one of them can't be judged otherwise: a second
   `start` after the deadline of the first, or a new run of rows after the last one. Else a device that sends out of
   order would raise what a moment later is known to be wrong.
@@ -467,7 +470,9 @@ they would be missing for good. So:
   read, that counts as a failure of the rule, and doesn't hold up new rows.
 - A record names the first three batches and has the reason, cut to 300 characters, since a commit can have thousands of
   batches. At most 100 records are kept for each part, together less than about 100 kB in the state.
-  Of more, only the number is, and the rule goes on without their rows for good.
+  Of more, only the number is, and the span of their times for each rule, and the rule goes on without their rows for
+  good. A wait that such a row could have ended is dropped without an event. So is one that a row could have ended in a
+  commit that is given up with `--forget`.
 - A rule that goes on without a commit is one of `stats().failing_rules`, with the reason.
 - If looking at the clock fails, what the rule remembers of that series stays as it was, and it is tried again after 10
   seconds. If the events can't be made, or series can't be forgotten, the state is read again and nothing of the look
