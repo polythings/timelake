@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -74,6 +75,8 @@ impl fmt::Debug for StorageOptions {
 pub enum InputConfig {
     /// Batches the program pushes itself ([`crate::Input::push`]).
     Push(PushConfig),
+    /// An HTTP listener ([`crate::HttpServer`]).
+    Http(HttpConfig),
 }
 
 impl InputConfig {
@@ -81,6 +84,7 @@ impl InputConfig {
     pub fn name(&self) -> &str {
         match self {
             Self::Push(c) => &c.name,
+            Self::Http(c) => &c.name,
         }
     }
 
@@ -88,6 +92,7 @@ impl InputConfig {
     pub fn decode(&self) -> &DecodeConfig {
         match self {
             Self::Push(c) => &c.decode,
+            Self::Http(c) => &c.decode,
         }
     }
 }
@@ -106,6 +111,115 @@ pub struct PushConfig {
 impl Default for PushConfig {
     fn default() -> Self {
         Self { name: "push".into(), decode: DecodeConfig::default() }
+    }
+}
+
+/// An input that takes batches by HTTP `POST`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpConfig {
+    /// Names the input in dead letters and logs.
+    pub name: String,
+    /// The address to listen at (default `127.0.0.1:8080`, which only this machine reaches).
+    #[serde(default = "default_listen")]
+    pub listen: SocketAddr,
+    /// The path batches are posted to (default `/ingest`).
+    #[serde(default = "default_path")]
+    pub path: String,
+    /// The bearer token requests need. Listening beyond this machine requires one.
+    #[serde(default)]
+    pub token: Option<Secret>,
+    /// Listen beyond this machine without a token, for example behind a proxy that checks requests.
+    #[serde(default)]
+    pub allow_anonymous: bool,
+    /// The largest body, after decompression (default 32 MiB).
+    #[serde(default = "default_max_body", deserialize_with = "bytes")]
+    pub max_body: usize,
+    /// How long a request waits for its batch to be committed (default 25 s, less than the 30 s
+    /// after which many clients give up). It has to be longer than `buffer.max_age`.
+    #[serde(default = "default_ack_timeout", deserialize_with = "duration")]
+    pub ack_timeout: Duration,
+    /// How long a client may take to send the headers of a request, and then its body, and how long it
+    /// may read nothing of an answer (default 30 s). A connection without a request is closed after the
+    /// same time.
+    #[serde(default = "default_read_timeout", deserialize_with = "duration")]
+    pub read_timeout: Duration,
+    /// How many connections may be open (default 512). Each takes a file handle, of which the process
+    /// needs some for its storage. Further ones wait until one is closed.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    /// How its records are read.
+    #[serde(default)]
+    pub decode: DecodeConfig,
+}
+
+fn default_listen() -> SocketAddr {
+    (Ipv4Addr::LOCALHOST, 8080).into()
+}
+
+fn default_path() -> String {
+    "/ingest".into()
+}
+
+fn default_max_body() -> usize {
+    32 * MIB
+}
+
+fn default_ack_timeout() -> Duration {
+    Duration::from_secs(25)
+}
+
+fn default_read_timeout() -> Duration {
+    Duration::from_secs(30)
+}
+
+fn default_max_connections() -> usize {
+    512
+}
+
+impl HttpConfig {
+    fn validate(&self) -> Result<()> {
+        let invalid = |why: &str| Err(Error::config(format!("input {:?}: {why}", self.name)));
+        if self.token.as_ref().is_some_and(|t| t.expose().is_empty()) {
+            return invalid("token: must not be empty");
+        }
+        if self.token.is_none() && !self.allow_anonymous && !self.listen.ip().is_loopback() {
+            return invalid("listen: other machines can reach this address, so set a token, or allow_anonymous: true");
+        }
+        if !self.path.starts_with('/') || self.path.contains(['{', '}', '*']) {
+            return invalid("path: must start with / and have no wildcards");
+        }
+        if self.path == LINE_PROTOCOL_PATH {
+            return invalid("path: line protocol is written there");
+        }
+        if self.read_timeout.is_zero() {
+            return invalid("read_timeout: must be at least 1s");
+        }
+        if self.max_connections == 0 {
+            return invalid("max_connections: must be at least 1");
+        }
+        Ok(())
+    }
+}
+
+/// Where `InfluxDB` clients write, next to an HTTP input's own path.
+pub(crate) const LINE_PROTOCOL_PATH: &str = "/api/v2/write";
+
+/// A value that isn't printed.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    /// The value.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(…)")
     }
 }
 
@@ -139,7 +253,8 @@ pub enum UnknownFields {
     /// The record is a dead letter.
     #[default]
     Reject,
-    /// The field is left out.
+    /// The field is left out. A line of line protocol is left out as a whole if none of its fields has
+    /// a column, since a row of its tags alone could replace one that has values.
     Ignore,
 }
 
@@ -382,6 +497,16 @@ impl Config {
             if self.inputs[..i].iter().any(|other| other.name() == input.name()) {
                 return Err(Error::config(format!("inputs: two inputs are named {:?}", input.name())));
             }
+            if let InputConfig::Http(http) = input {
+                http.validate()?;
+                if http.ack_timeout <= self.buffer.max_age {
+                    return Err(Error::config(format!(
+                        "input {:?}: ack_timeout ({:?}) must be longer than buffer.max_age ({:?}): requests would be \
+                         answered before their batch is committed, and sent again",
+                        http.name, http.ack_timeout, self.buffer.max_age
+                    )));
+                }
+            }
         }
         if self.dead_letter_table()? == self.outputs.table.name {
             return Err(Error::config("outputs.dead_letter.table: must not be the output table"));
@@ -623,6 +748,34 @@ limits: {max_held_bytes: 134217728}
             let key = more.split(':').next().unwrap();
             assert!(message.contains(key), "{message}");
         }
+    }
+
+    /// A listener that other machines reach takes a token, or a word that it doesn't need one.
+    #[test]
+    fn http_inputs_are_local_or_have_a_token() {
+        let http = |more: &str| {
+            let input = format!("inputs: [{{type: http, name: web{more}}}]");
+            Config::from_yaml_with(&format!("name: p\noutputs: {{table: {{name: iot.r}}}}\n{input}"), vars)
+        };
+        let config = http(", token: secret").unwrap();
+        assert!(!format!("{config:?}").contains("secret"));
+        assert!(http("").is_ok() && http(", listen: '[::1]:80'").is_ok());
+        assert!(http(", listen: '0.0.0.0:80', token: secret").is_ok());
+        assert!(http(", listen: '0.0.0.0:80', allow_anonymous: true").is_ok());
+        for (more, named) in [
+            (", listen: '0.0.0.0:80'", "allow_anonymous"),
+            (", token: ''", "token"),
+            (", path: ingest", "path"),
+            (", path: /api/v2/write", "path"),
+            (", read_timeout: 0s", "read_timeout"),
+            (", max_connections: 0", "max_connections"),
+            // The default of `buffer.max_age`.
+            (", ack_timeout: 10s", "ack_timeout (10s) must be longer than buffer.max_age (10s)"),
+        ] {
+            let error = http(more).unwrap_err().to_string();
+            assert!(error.contains(named) && error.contains("web"), "{more}: {error}");
+        }
+        assert!(http(", ack_timeout: 11s").is_ok());
     }
 
     #[test]
