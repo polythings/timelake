@@ -38,7 +38,7 @@ use parquet::file::metadata::ParquetMetaData;
 use timelake_format::rows::ASCENDING;
 use timelake_format::{Contract, ReadDedupStrategy};
 
-use super::dedup::{DedupExec, Keep, Split, SplitBy, order_of_groups, overlapping_groups, series_values};
+use super::dedup::{DedupExec, InOrder, Keep, Split, SplitBy, order_of_groups, overlapping_groups, series_values};
 use super::in_list::{InList, SplitInLists, access_plan, long_in_lists};
 use super::nested::with_nested_casts;
 use super::newest::{Newest, NewestFirstExec};
@@ -917,6 +917,9 @@ impl Ranked {
         let read_schema = plan.schema();
         let mut ordering = self.ordering(&read_schema, &order)?;
         ordering.push(PhysicalSortExpr::new(Arc::new(Column::new_with_schema(&self.row, &read_schema)?), ASCENDING));
+        // A filter can fix a float in the order without telling its two zeros apart (#343).
+        let floats = order_of_groups(&read_schema, ordering.clone()) != ordering;
+        let plan = if floats { Arc::new(InOrder::new(plan, None)) } else { plan };
         let sorted = Arc::new(SortExec::new(ordering, plan).with_preserve_partitioning(true));
         project(sorted, read_schema.fields().len() - 1)
     }

@@ -444,9 +444,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
     head can make queries fail because of missing files, or readers that don't list the files read the old table, until
     the new table's next commit (#397). And the snapshot expiry of a process with 0.7.0 that has the old table open can
     delete all metadata files of the new one: stop such processes before you create the table again.
-- Readers over plain HTTPS and in browsers could take an outdated head for the newest version if the versions after it had
-  expired, and only writers for JavaScript runtimes that hadn't read the table's files had committed since. Such a writer
-  now deletes the head then.
+- A table that several `TableWriter`s write to, or one that is opened for each append, as in a function, had no head most
+  of the time, or an outdated one, which made each first query slower. Readers over plain HTTPS and in browsers could even
+  take an outdated head for the newest version if the versions after it had expired. A writer that finds no head of the
+  newest version now writes one with its commit. It reads what was added since the outdated head, or all manifests if
+  there is none, up to the new table setting `head-read-bytes` (4 MiB; `0` reads nothing) (#428).
 - A metadata file above the newest version that can't be read is an error that names it.
 - `create_table` could say "already exists" of the table that it had just created, if the store client sent the write
   twice. It reads the file back now. If a table is there without its version hint, as after a create that crashed, it
@@ -455,6 +457,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   writers committed and expired before the writer looked: its files were deleted, or its rows added twice. The store's
   client no longer repeats this write after a server error; the writer does, after it has looked for its file. It sends
   none later than 3 minutes after the first, as before.
+- **A commit whose metadata write arrived twice** was also taken for lost if other writers had built on it, expiry had
+  deleted that version and its snapshot, and another writer as far behind had put its own file under the number, all
+  before the first one looked ([#518](https://github.com/polythings/timelake/issues/518)). Its files were then deleted
+  while the table used them: queries failed with a missing file, and what a compaction had merged was gone. An append
+  also wrote its rows a second time. The writer now goes by sequence numbers, which a table gives only once, and by the
+  version after its own. If neither tells, the commit ends in "commit outcome unknown", and nothing is deleted. That can
+  also happen now to a writer that was idle while an expiry was cut short halfway through its deletes.
 - A commit whose metadata write timed out, or lost its connection, ended in "commit outcome unknown" at once. If the file
   isn't there, the write is now sent again, for up to 30 seconds. The JavaScript writer sends it up to 5 times after any
   error, which adds up to 1.5 seconds of waiting. A `Store` of your own for the JavaScript writer must not repeat
@@ -502,6 +511,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   both `0.0` and `-0.0` (#302). SQL takes the two for equal, but the files are in the order of their bits, so a group's rows
   weren't next to each other as the plan assumed. Such a query on a float key now sorts or hashes its rows, which takes
   longer.
+- A query that filters such a float for zero (`level = 0`) could return several copies of a reading if a data file wasn't
+  sorted by the key, as those of other programs ([#343](https://github.com/polythings/timelake/issues/343)).
 - A query failed on a data file of another engine that has Parquet offset indexes for only some columns, once its footer
   came from the head or from the lake's cache. The indexes the reader drops are left out of the copy.
 - A lake at an Azure URL that names the container before the account

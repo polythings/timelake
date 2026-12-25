@@ -250,6 +250,8 @@ pub struct Contract {
     pub head_format: Option<String>,
     /// Bytes the head may spend on optional sections (the last-value index).
     pub head_inline_bytes: u64,
+    /// The most bytes of manifests a shared writer that doesn't know the table's files reads for the head.
+    pub head_read_bytes: u64,
     /// The table format version (see [`crate::FORMAT_VERSION`]).
     pub format_version: FormatVersion,
     /// No snapshot expires before this time (milliseconds since the epoch).
@@ -291,6 +293,7 @@ impl Contract {
     const DEFAULT_COMPACT_COLD_AFTER: Duration = Duration::from_secs(3600);
     const DEFAULT_HEAD_FORMAT: &str = "arrow";
     const DEFAULT_HEAD_INLINE_BYTES: u64 = 1 << 20;
+    const DEFAULT_HEAD_READ_BYTES: u64 = 4 << 20;
     const DEFAULT_ROLLUP_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
     const DEFAULT_VERSION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
     const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_mins(1);
@@ -338,6 +341,7 @@ impl Contract {
                 s => Some(s.to_ascii_lowercase()),
             },
             head_inline_bytes: p.number(property::HEAD_INLINE_BYTES, Self::DEFAULT_HEAD_INLINE_BYTES)?,
+            head_read_bytes: p.number(property::HEAD_READ_BYTES, Self::DEFAULT_HEAD_READ_BYTES)?,
             format_version: p.get(property::FORMAT_VERSION).map_or(Ok(FormatVersion::UNVERSIONED), str::parse)?,
             keep_snapshots_until: p.optional_number(property::KEEP_SNAPSHOTS_UNTIL)?,
             rollups: p.list(property::ROLLUPS),
@@ -756,8 +760,8 @@ mod tests {
         assert_eq!(c.snapshot_retention, Duration::from_secs(3600));
         assert_eq!((c.min_snapshots, c.max_snapshots, c.compact_min_files), (5, 100, 8));
         assert_eq!(
-            (c.head_format.as_deref(), c.head_inline_bytes, c.format_version),
-            (Some("arrow"), 1 << 20, FormatVersion::UNVERSIONED)
+            (c.head_format.as_deref(), c.head_inline_bytes, c.head_read_bytes, c.format_version),
+            (Some("arrow"), 1 << 20, 4 << 20, FormatVersion::UNVERSIONED)
         );
         assert_eq!((c.compact_cold_after, c.read_dedup), (Some(Duration::from_hours(1)), false));
         let dedup = Contract::from_properties(&props(&[(property::DEDUP, "true")])).unwrap();
@@ -785,9 +789,10 @@ mod tests {
             (COMPACT_MEMORY, "0"),
             (HEAD_FORMAT, "JSON"),
             (HEAD_INLINE_BYTES, "0"),
+            (HEAD_READ_BYTES, "4096"),
         ]))
         .unwrap();
-        assert_eq!((c.head_format.as_deref(), c.head_inline_bytes), (Some("json"), 0));
+        assert_eq!((c.head_format.as_deref(), c.head_inline_bytes, c.head_read_bytes), (Some("json"), 0, 4096));
         assert_eq!(c.sort_columns(), ["site", "device", "time"]);
         assert_eq!(c.chunk, Some(Chunk::Hour));
         assert!(c.dedup && !c.auto_maintain);

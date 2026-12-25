@@ -23,7 +23,7 @@ use crate::merge::{Merge, MergeOptions, Step};
 use crate::metadata::{SnapshotRef, TimelakeMetadata};
 use crate::name::TableName;
 use crate::store::{Host, uuid_v4};
-use crate::table::TableState;
+use crate::table::{TableState, live};
 use crate::windows::WindowSize;
 use crate::{property, summary};
 
@@ -524,7 +524,7 @@ async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainRepor
                 return Ok(table);
             }
             Expiry::Lost => table = attempts.lost(host, &table).await?,
-            Expiry::Published { table, snapshots, outside } => {
+            Expiry::Published { mut table, snapshots, outside } => {
                 report.snapshots_expired += snapshots;
                 report.objects_waiting += run.lists.waiting();
                 report.objects_outside += outside;
@@ -603,8 +603,14 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
         return Ok(Expiry::Lost);
     }
     // Expiry keeps the current snapshot: its files, index and footers stay.
-    let (files, last_values, footers) = (table.files.clone(), table.last_values.clone(), table.footers.clone());
-    let table = Box::new(TableState { files, last_values, footers, ..next });
+    let table = Box::new(TableState {
+        files: table.files.clone(),
+        earlier: table.earlier.clone(),
+        manifest_list: table.manifest_list.clone(),
+        last_values: table.last_values.clone(),
+        footers: table.footers.clone(),
+        ..next
+    });
     Ok(Expiry::Published { table, snapshots: ids.len(), outside })
 }
 
@@ -862,8 +868,7 @@ impl Manifests {
     }
 }
 
-/// The data files manifest `m` has. Entries marked deleted only record a removal.
+/// The data files manifest `m` has.
 fn live_files(m: &ManifestFile, bytes: &[u8]) -> WriteResult<Vec<String>> {
-    let entries = read_manifest(m, bytes)?.into_iter();
-    Ok(entries.filter(|e| e.status != crate::iceberg::Status::Deleted).map(|e| e.file.path.clone()).collect())
+    Ok(live(&read_manifest(m, bytes)?).map(|e| e.file.path.clone()).collect())
 }

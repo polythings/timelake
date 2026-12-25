@@ -475,7 +475,7 @@ fn rows_from_ipc(ipc: &[u8]) -> WriteResult<Vec<RecordBatch>> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
 
     use timelake_format::Contract;
     use timelake_format::metadata::Metadata;
@@ -490,6 +490,8 @@ mod tests {
             schema: Arc::new(arrow_schema::Schema::empty()),
             contract: Contract::from_properties(&HashMap::new()).unwrap(),
             files: None,
+            earlier: None,
+            manifest_list: OnceLock::new(),
             last_values: None,
             footers: BTreeMap::new(),
             confirmed: true,
