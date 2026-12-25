@@ -446,6 +446,16 @@ def test_the_newest_rows_in_a_wrong_order_are_no_known_issue(
     assert [p.issue for p in case.result.problems] == [issue]
 
 
+def test_buckets_of_a_dropped_day_are_a_known_issue_only_before_the_first_maintenance(cases: compat.Cases) -> None:
+    case = compat.Case(cases, "history-day", "arrow", "kept-late")
+    for _ in range(2):
+        for got, want in (([ONE_DAY, OTHER_DAY], [ONE_DAY]), ([ONE_DAY], [ONE_DAY, OTHER_DAY])):
+            case.compare("main", "check days", {"ok": got}, want)
+            case.compare("main", "rollup files after maintain", {"ok": got}, want)
+        case.done("main", "maintain", [])
+    assert [p.issue for p in case.result.problems] == [370, 0, 0, 0, 0, 0, 0, 0]
+
+
 @pytest.mark.parametrize("kind", ["wider", "added", "removed"])
 @pytest.mark.parametrize("who", ["release", "release's client"])
 def test_rows_that_the_release_loses_after_a_change_of_columns_are_no_known_issue(
@@ -502,6 +512,7 @@ SHOWN = {
     369: ("renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),
     374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
     372: ("numbers", "arrow", "cached", compat.Problem("release's client", "check rows", NO_KEYS)),
+    370: ("history-day", "arrow", "kept-late", shown("main", "unrecorded, check days", OTHER, ONE)),
 }
 """How each known issue shows: the table, its head, and the order, and who does what wrong.
 
