@@ -137,7 +137,11 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   that wait are still there.
 - Slowest commits: `slowest_commits` has the five that took longest, with their number, stage, and table, the CPU time
   they used (a slow commit with little of it waited), and what the commit did besides appending, for systems that say so
-  (Timelake's maintenance report).
+  (Timelake's maintenance report). On Linux, `waited` says for what: how long something on the machine waited for the
+  disk, for memory, or for a processor (`/proc/pressure`), and how much written data wasn't on the disk yet before and
+  after the commit. Where the kernel doesn't offer that file, it is the time in which processors had nothing to do
+  because of a disk (`iowait` in `/proc/stat`); `source` names the file. These are the whole machine's numbers, and
+  reading them is in no measured time.
 
 ### Request and byte counts (`gate`)
 How many requests and bytes an append, a merge, or a query takes doesn't depend on the machine, so a small run catches

@@ -10,7 +10,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import statistics
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -204,6 +204,29 @@ class StageRecord(TypedDict, total=False):
     """The most live files of one time partition: how many small files a reader of it opens."""
 
 
+class MemoryRecord(TypedDict):
+    """The machine's memory at one moment."""
+
+    dirty_bytes: int
+    """Written data that isn't on its way to the disk yet."""
+    writeback_bytes: int
+    """Written data on its way to the disk."""
+    free_bytes: int
+
+
+class WaitRecord(TypedDict):
+    """What the whole machine waited for during a commit (``timebench.waits``)."""
+
+    source: str
+    """``/proc/pressure``, or ``/proc/stat`` if the kernel doesn't offer it."""
+    ms: dict[str, float]
+    """From ``/proc/pressure``, how long at least one task waited for the ``disk``, ``memory``, and a ``processor``.
+    From ``/proc/stat``, ``iowait``: how long processors had nothing to do because a task waited for a disk, added up
+    over all processors."""
+    before: MemoryRecord
+    after: MemoryRecord
+
+
 class CommitRecord(TypedDict):
     """One commit of a system's ingest."""
 
@@ -217,6 +240,8 @@ class CommitRecord(TypedDict):
     disk, the store, or the server."""
     work: dict[str, float]
     """What it did besides appending, for systems that say so: what isn't 0 in Timelake's maintenance report."""
+    waited: NotRequired[WaitRecord]
+    """On Linux (since 2026-12-25)."""
 
 
 class IngestRecord(TypedDict, total=False):
