@@ -7,11 +7,12 @@
 //! new one for each window, which decompresses the dictionary and the page again. What a file holds, its footer tells
 //! beforehand ([`Windows::memory`]).
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, RecordBatchReader};
-use arrow_schema::{ArrowError, Schema};
+use arrow_schema::{ArrowError, DataType, Schema};
 use arrow_select::concat::concat;
 use bytes::Bytes;
 use parquet::arrow::ProjectionMask;
@@ -72,6 +73,8 @@ pub struct Windows {
     metadata: ArrowReaderMetadata,
     /// The leaves to read, by the top-level columns that they are of.
     columns: Vec<Vec<usize>>,
+    /// The types of the table's columns, and the place of each in `columns` if the file has it.
+    table: Vec<(DataType, Option<usize>)>,
     how: Reading,
     /// Rows per window.
     rows: usize,
@@ -80,15 +83,21 @@ pub struct Windows {
 }
 
 impl Windows {
-    /// To read `columns` of the file with `metadata`.
-    pub fn new(metadata: ArrowReaderMetadata, columns: &ProjectionMask, how: Reading) -> Self {
+    /// To read `columns` of the file with `metadata`, as rows of a table with the columns `table`: what they take is
+    /// counted in the types that these have, and those that the file lacks count as nulls.
+    pub fn new(metadata: ArrowReaderMetadata, columns: &ProjectionMask, table: &Schema, how: Reading) -> Self {
         let schema = metadata.parquet_schema();
         let mut leaves: Vec<Vec<usize>> = vec![vec![]; schema.root_schema().get_fields().len()];
         for leaf in (0..schema.num_columns()).filter(|leaf| columns.leaf_included(*leaf)) {
             leaves[schema.get_column_root_idx(leaf)].push(leaf);
         }
+        let roots = schema.root_schema().get_fields().iter().map(|root| root.name());
+        let read = roots.zip(&leaves).filter(|(_, leaves)| !leaves.is_empty()).map(|(name, _)| name);
+        let places: HashMap<_, _> = read.zip(0..).collect();
+        let types = table.fields().iter().map(|f| (f.data_type().clone(), places.get(f.name().as_str()).copied()));
+        let table = types.collect();
         leaves.retain(|leaves| !leaves.is_empty());
-        let mut windows = Self { metadata, columns: leaves, how, rows: 1, row_bytes: 0 };
+        let mut windows = Self { metadata, columns: leaves, table, how, rows: 1, row_bytes: 0 };
         windows.row_bytes = (0..windows.row_groups()).map(|group| windows.row_bytes_of(group)).max().unwrap_or(0);
         windows.read_as(how)
     }
@@ -124,7 +133,12 @@ impl Windows {
 
     fn arrow_bytes(&self, group: usize) -> u64 {
         let rows = self.group(group).num_rows().unsigned_abs();
-        self.chunks(group).map(|chunk| arrow_bytes(chunk, rows)).sum()
+        let bytes = self.table.iter().map(|(ty, column)| {
+            let leaves = column.map_or(&[][..], |column| &self.columns[column]);
+            let chunks: Vec<_> = leaves.iter().map(|&leaf| self.group(group).column(leaf)).collect();
+            arrow_bytes(ty, rows, &mut chunks.iter())
+        });
+        bytes.sum()
     }
 
     /// How many row groups the file has.
@@ -218,22 +232,33 @@ impl Windows {
     }
 }
 
-/// About how much a column chunk of `rows` rows takes in Arrow's format.
-fn arrow_bytes(chunk: &ColumnChunkMetaData, rows: u64) -> u64 {
-    let values = chunk.num_values().unsigned_abs();
-    let width = match chunk.column_type() {
-        PhysicalType::BOOLEAN => 1,
-        PhysicalType::INT32 | PhysicalType::FLOAT => 4,
-        PhysicalType::INT64 | PhysicalType::INT96 | PhysicalType::DOUBLE => 8,
-        PhysicalType::FIXED_LEN_BYTE_ARRAY => u64::try_from(chunk.column_descr().type_length()).unwrap_or(16).max(16),
-        // An offset, and the text or bytes.
-        PhysicalType::BYTE_ARRAY => {
-            let guess = || chunk.uncompressed_size().unsigned_abs().max(TEXT_BYTES * values);
-            4 + text_bytes(chunk).unwrap_or_else(guess).div_ceil(values.max(1))
+/// About how much a column of the type `ty` with this many `values` takes in Arrow's format, nulls included. It takes the
+/// `chunks` of its leaves. Without any, all values are null.
+fn arrow_bytes(ty: &DataType, values: u64, chunks: &mut std::slice::Iter<'_, &ColumnChunkMetaData>) -> u64 {
+    let bytes = match ty {
+        DataType::Struct(fields) => fields.iter().map(|field| arrow_bytes(field.data_type(), values, chunks)).sum(),
+        DataType::List(item) | DataType::Map(item, _) => {
+            // Each leaf has all values of the lists that it's in.
+            let items = chunks.as_slice().first().map_or(0, |chunk| chunk.num_values().unsigned_abs());
+            4 * values + arrow_bytes(item.data_type(), items, chunks)
+        }
+        leaf => {
+            let texts = chunks.next().map_or(0, |chunk| {
+                let guess = || chunk.uncompressed_size().unsigned_abs().max(TEXT_BYTES * values);
+                text_bytes(chunk).unwrap_or_else(guess)
+            });
+            match leaf {
+                DataType::Boolean => values.div_ceil(8),
+                // An offset, and the text or bytes.
+                DataType::Utf8 | DataType::Binary => 4 * values + texts,
+                DataType::LargeUtf8 | DataType::LargeBinary => 8 * values + texts,
+                DataType::FixedSizeBinary(width) => u64::from(width.unsigned_abs()) * values,
+                number => number.primitive_width().unwrap_or(16) as u64 * values,
+            }
         }
     };
     // Which values are null.
-    width * values + rows.div_ceil(8)
+    bytes + values.div_ceil(8)
 }
 
 /// How long the texts of a column chunk are together, if the footer tells: the writer has counted them, or they are
@@ -378,13 +403,17 @@ impl ChunkReader for Parts {
 #[cfg(test)]
 mod tests {
     use arrow_array::types::Float64Type;
-    use arrow_array::{Array, BooleanArray, Float64Array, Int32Array, ListArray, StringArray, StructArray};
+    use arrow_array::{
+        Array, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray, Float64Array, Int32Array, Int64Array, ListArray,
+        StringArray, StructArray,
+    };
     use arrow_schema::Field;
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::ArrowReaderOptions;
     use parquet::file::properties::WriterProperties;
 
     use super::*;
+    use crate::types::IcebergType;
 
     const ALL: [&str; 6] = ["numbers", "pair", "few", "text", "flags", "list"];
 
@@ -428,8 +457,9 @@ mod tests {
     fn windows(file: &Bytes, columns: &[&str], rows: usize) -> Windows {
         let metadata = ArrowReaderMetadata::load(file, ArrowReaderOptions::default()).unwrap();
         let roots: Vec<_> = columns.iter().map(|name| metadata.schema().index_of(name).unwrap()).collect();
-        let mask = ProjectionMask::roots(metadata.parquet_schema(), roots);
-        Windows::new(metadata, &mask, reading(rows, 0))
+        let mask = ProjectionMask::roots(metadata.parquet_schema(), roots.iter().copied());
+        let schema = metadata.schema().project(&roots).unwrap();
+        Windows::new(metadata, &mask, &schema, reading(rows, 0))
     }
 
     /// Windows of `rows` rows, two at once, with readers of `open` bytes that stay.
@@ -557,7 +587,7 @@ mod tests {
         for (file, told) in [(&short, false), (&plain, true)] {
             let counted = windows(file, &["text"], 1000);
             assert_eq!(counted.all_rows(), Some(4000 * 54 + 500));
-            let uncounted = Windows::new(without_text_bytes(file), &ProjectionMask::all(), how);
+            let uncounted = Windows::new(without_text_bytes(file), &ProjectionMask::all(), &rows.schema(), how);
             assert_eq!(uncounted.all_rows().is_some(), told);
             assert!(uncounted.row_bytes() >= counted.row_bytes(), "{}", uncounted.row_bytes());
         }
@@ -578,7 +608,7 @@ mod tests {
             writer.write(&rows).unwrap();
             let file = Bytes::from(writer.into_inner().unwrap());
             let how = reading(1600, 0);
-            let windows = Windows::new(without_text_bytes(&file), &ProjectionMask::all(), how);
+            let windows = Windows::new(without_text_bytes(&file), &ProjectionMask::all(), &rows.schema(), how);
             assert_eq!(windows.all_rows(), None);
 
             let batches = read(&file, &windows);
@@ -586,6 +616,76 @@ mod tests {
             let taken = 2 * batches[0].column(0).to_data().get_slice_memory_size().unwrap();
             assert!(taken >= 2 * 200 * 2000);
             assert_eq!(windows.memory() >= taken, counted, "{} of {taken}", windows.memory());
+        }
+    }
+
+    /// A column of a table and what a window of it takes: as its type has it in Arrow, not as the file does, which has a
+    /// decimal of a few digits in four bytes. A column that was widened, or added since, takes as much as any other.
+    #[test]
+    fn a_window_counts_what_each_type_takes() {
+        const ROWS: i64 = 4000;
+        let named = "boolean int long float double date time timestamp timestamptz timestamp_ns timestamptz_ns string \
+                     uuid binary decimal(9,2) decimal(18,2) decimal(38,2) fixed[3] fixed[40]";
+        let types = named.split_whitespace().map(|name| IcebergType::named(name).arrow_type().unwrap());
+        let list = |item| DataType::List(Arc::new(Field::new_list_field(item, true)));
+        let pair = |ty| DataType::Struct(vec![Field::new("a", ty, true), Field::new("b", DataType::Utf8, true)].into());
+        let decimal = DataType::Decimal128(9, 2);
+        let nested = [list(DataType::Float64), pair(decimal.clone()), list(pair(decimal)), list(list(DataType::Int32))];
+        let table: Vec<_> = types.chain(nested).collect();
+        let widened = [(DataType::Int32, DataType::Int64), (DataType::Float32, DataType::Float64)];
+        let decimals = (DataType::Decimal128(9, 2), DataType::Decimal128(20, 2));
+        let in_file = table.iter().map(|ty| (Some(ty), ty));
+        let in_file = in_file.chain(widened.iter().chain([&decimals]).map(|(old, new)| (Some(old), new)));
+        for (old, new) in in_file.chain(table.iter().map(|ty| (None, ty))) {
+            let schema = |ty: &DataType| Arc::new(Schema::new(vec![Field::new("c", ty.clone(), true)]));
+            let first: ArrayRef = Arc::new(Int32Array::from_value(1, usize::try_from(ROWS).unwrap()));
+            let columns = old.map(|ty| ("c", column(ty, ROWS)));
+            let rows = RecordBatch::try_from_iter([("first", first)].into_iter().chain(columns)).unwrap();
+            let file = file(&rows);
+            let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default()).unwrap();
+            let read_columns =
+                ProjectionMask::roots(metadata.parquet_schema(), (1..rows.num_columns()).collect::<Vec<_>>());
+            let windows = Windows::new(metadata, &read_columns, &schema(new), reading(1000, 0));
+            let read = read(&file, &windows);
+            let window = crate::rows::align_batch(&read[0], &schema(new)).unwrap();
+            assert_eq!(window.num_rows(), 1000);
+            let taken = window.column(0).to_data().get_slice_memory_size().unwrap();
+            // A footer doesn't say how many lists there are in the lists of a column, so there may be fewer.
+            let said = windows.all_rows().unwrap() / 4;
+            assert!(said * 10 >= taken * 9 && said * 2 <= taken * 3, "{old:?} as {new}: {said}, not {taken}");
+        }
+    }
+
+    /// Values of any type, a seventh of them null.
+    fn column(ty: &DataType, rows: i64) -> ArrayRef {
+        let numbers = (0..rows).map(|i| (i % 7 > 0).then_some(i));
+        match ty {
+            DataType::List(item) => {
+                let items = column(item.data_type(), 3 * rows);
+                let lists = FixedSizeListArray::new(item.clone(), 3, items, None);
+                arrow_cast::cast(&lists, ty).unwrap()
+            }
+            DataType::Struct(fields) => {
+                let columns = fields.iter().map(|field| column(field.data_type(), rows)).collect();
+                Arc::new(StructArray::new(fields.clone(), columns, None))
+            }
+            DataType::FixedSizeBinary(width) => {
+                let bytes = numbers.map(|n| n.map(|n| vec![n.to_le_bytes()[0]; usize::try_from(*width).unwrap()]));
+                Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(bytes, *width).unwrap())
+            }
+            DataType::Decimal128(..) => {
+                let small = Int64Array::from_iter(numbers.map(|n| n.map(|n| n % 1000)));
+                arrow_cast::cast(&small, ty).unwrap()
+            }
+            DataType::Utf8 | DataType::LargeBinary => {
+                let texts = StringArray::from_iter(numbers.map(|n| n.map(|n| format!("{n:030}"))));
+                arrow_cast::cast(&texts, ty).unwrap()
+            }
+            DataType::Date32 | DataType::Float32 => {
+                let small = Int32Array::from_iter(numbers.map(|n| n.map(|n| i32::try_from(n).unwrap())));
+                arrow_cast::cast(&small, ty).unwrap()
+            }
+            ty => arrow_cast::cast(&Int64Array::from_iter(numbers), ty).unwrap(),
         }
     }
 

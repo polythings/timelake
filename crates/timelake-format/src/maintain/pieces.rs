@@ -7,6 +7,7 @@ use std::ops::Range;
 
 use super::plan::{MaintainOptions, is_small};
 use crate::Contract;
+use crate::error::{WriteError, WriteResult};
 use crate::sort::Hold;
 
 /// The most memory that a merge uses for its files, in target file sizes, unless `compact-memory` says otherwise.
@@ -166,6 +167,17 @@ impl<'a> Pieces<'a> {
         };
     }
 
+    /// An error if a file of a [`PieceStep::Merge`] had to be sorted and isn't. A merge doesn't notice that its input has
+    /// no order: read as it is, the file would leave old copies of readings behind, in a new file that says otherwise.
+    pub fn check_input(&self, file: usize, sorted: bool) -> WriteResult<()> {
+        if sorted || !self.files[file].to_sort {
+            return Ok(());
+        }
+        Err(WriteError::invalid(format!(
+            "a merge has lost the sorted rows of its file {file}: this is a bug in Timelake"
+        )))
+    }
+
     /// Whether there is room for all files, as far as their footers tell. Then their rows can be sorted at once, before
     /// they are asked for.
     pub fn have_room(&self) -> bool {
@@ -270,7 +282,13 @@ mod tests {
                     sorts += 1;
                     pieces.sorted((held <= room).then_some(held));
                 }
-                PieceStep::Merge(piece) => merged.push((piece.start, piece.end)),
+                PieceStep::Merge(piece) => {
+                    // Without its sorted rows, a file that needs them is an error.
+                    let unsorted = piece.clone().filter(|&file| pieces.check_input(file, false).is_err());
+                    assert!(unsorted.eq(piece.clone().filter(|&file| files[file].to_sort)));
+                    assert!(piece.clone().all(|file| pieces.check_input(file, true).is_ok()));
+                    merged.push((piece.start, piece.end));
+                }
                 PieceStep::Done => break,
             }
         }

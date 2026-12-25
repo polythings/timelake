@@ -40,9 +40,14 @@ pub(super) struct Input {
 }
 
 impl Input {
-    /// The file at `path` of `size` bytes, of which `columns` are read.
-    pub(super) fn new(path: String, size: u64, metadata: ArrowReaderMetadata, columns: &ProjectionMask) -> Self {
-        let windows = Windows::new(metadata.clone(), columns, WINDOW);
+    /// The file at `path` of `size` bytes, of which `columns` are read for a table with columns `schema`.
+    pub(super) fn new(
+        (path, size): (String, u64),
+        metadata: ArrowReaderMetadata,
+        columns: &ProjectionMask,
+        schema: &SchemaRef,
+    ) -> Self {
+        let windows = Windows::new(metadata.clone(), columns, schema, WINDOW);
         Self { path, size, metadata, windows, sorted: None, rows: None, next_group: 0 }
     }
 
@@ -104,7 +109,7 @@ impl Input {
         let indices = order.iter().map(|name| table.schema.index_of(name)).collect::<Result<Vec<_>, _>>()?;
         let schema = Arc::new(table.schema.project(&indices)?);
         let columns = key_columns(&self.metadata, order);
-        let mut keys = self.again(Windows::new(self.metadata.clone(), &columns, WINDOW));
+        let mut keys = self.again(Windows::new(self.metadata.clone(), &columns, &schema, WINDOW));
         if keys.memory() > room {
             return Ok(false);
         }

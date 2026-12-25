@@ -123,7 +123,8 @@ three times `target-file-size-bytes`. The merges of a run share the limit. What 
 - **Of a file in order: a compressed row group, some rows, and some open readers** (`timelake_format::windows`). Rows are
   read in windows of 20,000 in the engine and 8,192 in WebAssembly, or a half, a quarter, or an eighth of that where rows
   are wide. The engine holds three windows of a file, since it reads ahead, and the shared writer two. The footer tells
-  the size of all of this. Before, each file had a Parquet reader of all its columns, and each of these holds a
+  the size of all of this. Rows are counted in the types that the table's columns have in Arrow: a decimal of a few
+  digits has 16 bytes there and 4 in the file, and a column that the file lacks is as large as any other. Before, each file had a Parquet reader of all its columns, and each of these holds a
   decompressor, a page, and a dictionary, whatever the size of the file: with 24 files of 100 columns, that is 2,400 of
   each, and far more than the rows. Now columns are decoded one after the other. Without a reader that stays open, a page
   that is larger than a window is decompressed again for each window, and so is the dictionary. The engine keeps up to
@@ -186,6 +187,9 @@ fit any more, the ones so far are merged, up to the last commit that is complete
 The pieces are merged one after the other and committed together. If there is more than one, `more_to_compact` is set: the
 next run merges them. A file stays if it doesn't fit on its own, or if no two files next to each other fit. Nothing is
 merged across it, and the report names it (`files_too_large`), so that somebody can merge it where there is more memory.
+A merge doesn't notice that an input is out of order: it would keep older copies of readings, in a file that says that
+it's sorted. So a file that had to be sorted and comes to its merge without its sorted rows is an error, and debug builds
+check the order of every input.
 An append is answered either way. The next append looks at the footers of these files again, and reads no rows of them if
 they are in order.
 

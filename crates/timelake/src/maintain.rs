@@ -497,8 +497,7 @@ async fn rewrite_partition<'a>(
     writer: impl Fn() -> PartitionWriter<'a>,
     memory: &Memory,
 ) -> Result<Rewrite> {
-    let contract = table.contract();
-    let order = contract.write_order();
+    let order = table.contract().write_order();
     let opened = match open_group(table, files).await? {
         Ok(opened) => opened,
         Err(unmatched) => return Ok(Rewrite::Unmatched(unmatched)),
@@ -507,11 +506,24 @@ async fn rewrite_partition<'a>(
         files.iter().zip(&opened).map(|(e, file)| check_order(table, (e, file), &order, memory)).collect();
     let checked = futures::future::try_join_all(checked).await?;
     let _room = memory.room_for(&checked).await;
-    let mut pieces = Pieces::new(contract, checked.clone(), memory.bytes);
-    let at_once = if pieces.have_room() { sort_at_once(table, &opened, &checked, memory.bytes).await? } else { None };
+    let (merged, pieces) = merge_pieces(table, (&opened, &checked), writer, memory.bytes).await?;
+    let files_too_large = pieces.too_large().iter().map(|&i| files[i].data_file.file_path().to_string()).collect();
+    Ok(Rewrite::Done(Rewritten { merged, files_too_large, more_to_compact: pieces.more_to_compact() }))
+}
+
+/// Merges a group of files, `opened` and `checked`, in as many [`Pieces`] as `memory` bytes take.
+async fn merge_pieces<'t, 'a>(
+    table: &'t Table,
+    (opened, checked): (&[Opened], &[PieceFile]),
+    writer: impl Fn() -> PartitionWriter<'a>,
+    memory: usize,
+) -> Result<(Vec<Merged>, Pieces<'t>)> {
+    let order = table.contract().write_order();
+    let mut pieces = Pieces::new(table.contract(), checked.to_vec(), memory);
+    let at_once = if pieces.have_room() { sort_at_once(table, opened, checked, memory).await? } else { None };
     let mut sorted = at_once.unwrap_or_else(|| {
         pieces.compress();
-        files.iter().map(|_| None).collect()
+        opened.iter().map(|_| None).collect()
     });
     let mut merged = vec![];
     loop {
@@ -526,25 +538,25 @@ async fn rewrite_partition<'a>(
                 };
                 pieces.sorted(rows.as_ref().map(|rows| rows.held));
                 if rows.is_none() {
-                    // Nothing counts those that were sorted at once with this one.
-                    sorted.fill_with(|| None);
+                    // Nothing counts the files after this one that were sorted at the same time. Those before it do count:
+                    // they are merged next.
+                    sorted[file..].fill_with(|| None);
                 }
                 sorted[file] = rows;
             }
             PieceStep::Merge(inputs) => {
-                let read = |i: usize| match sorted[i].take() {
-                    Some(rows) => send_sorted(rows),
-                    None => read_ahead(opened[i].rows(table.schema())),
+                let read = |i: usize| {
+                    let rows = sorted[i].take();
+                    pieces.check_input(i, rows.is_some())?;
+                    Ok(rows.map_or_else(|| read_ahead(opened[i].rows(table.schema())), send_sorted))
                 };
-                let rows = inputs.clone().map(read).collect();
+                let rows = inputs.clone().map(read).collect::<Result<_>>()?;
                 let (files, rows_in, rows_out) = merge(table, rows, writer()).await?;
                 merged.push(Merged { inputs, files, rows_in, rows_out });
             }
-            PieceStep::Done => break,
+            PieceStep::Done => return Ok((merged, pieces)),
         }
     }
-    let files_too_large = pieces.too_large().iter().map(|&i| files[i].data_file.file_path().to_string()).collect();
-    Ok(Rewrite::Done(Rewritten { merged, files_too_large, more_to_compact: pieces.more_to_compact() }))
 }
 
 /// Opens `files`. If the columns of some can't be matched with the table's, it returns their paths instead.
@@ -640,6 +652,7 @@ async fn merge(
                 Step::Need(i) => {
                     let batch = inputs[i].recv().await.transpose()?;
                     merge.push(i, batch)?;
+                    debug_assert!(merge.is_sorted(i), "input {i} of a merge isn't sorted");
                 }
                 Step::Output(batch) => writer.write(&batch).await?,
                 Step::Done => return Ok::<_, Error>(()),
@@ -741,7 +754,7 @@ async fn open(table: &Table, columns: &TableColumns, file: &DataFile) -> Result<
     let loaded = ArrowReaderMetadata::load_async(&mut reader, ArrowReaderOptions::new()).await?;
     let found = columns.for_rewrite(loaded.metadata())?;
     Ok(found.map(|(metadata, columns)| {
-        let windows = Windows::new(metadata.clone(), &columns, WINDOW);
+        let windows = Windows::new(metadata.clone(), &columns, &table.schema(), WINDOW);
         Opened { reader, metadata, windows }
     }))
 }
@@ -769,8 +782,9 @@ impl Opened {
     /// Like [`Self::rows`], but only the columns `order`.
     fn keys(&self, schema: &SchemaRef, order: &[String]) -> Result<FileRows> {
         let indices = order.iter().map(|name| schema.index_of(name)).collect::<Result<Vec<_>, _>>()?;
-        let windows = Windows::new(self.metadata.clone(), &key_columns(&self.metadata, order), WINDOW);
-        Ok(FileRows { windows, ..self.rows(Arc::new(schema.project(&indices)?)) })
+        let schema = Arc::new(schema.project(&indices)?);
+        let windows = Windows::new(self.metadata.clone(), &key_columns(&self.metadata, order), &schema, WINDOW);
+        Ok(FileRows { windows, ..self.rows(schema) })
     }
 }
 
@@ -1232,7 +1246,9 @@ pub(crate) fn is_not_found(e: &Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::Float64Array;
+    use arrow::array::{ArrayRef, AsArray, Float64Array, TimestampMicrosecondArray};
+    use arrow::datatypes::{Float64Type, Int32Type, TimestampMicrosecondType};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     use super::*;
     use crate::append::AppendOptions;
@@ -1284,6 +1300,93 @@ mod tests {
             assert_eq!(some.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false, true, true]);
             read[1].memory = 3 * one;
             assert!(sorted(&read, 5 * one).await.is_none());
+        }
+    }
+
+    /// The rows of a device in a file of another engine, the newest time first, and `copies` of each, the newest first.
+    /// The value is the time from `T0` on, and the number of the copy, but null in the first row.
+    fn backwards(device: i32, times: i32, copies: i32) -> RecordBatch {
+        let rows = (0..times).rev().flat_map(|time| (0..copies).rev().map(move |copy| (time, copy)));
+        let (times, copies): (Vec<_>, Vec<_>) = rows.unzip();
+        let of: Vec<_> = times.iter().map(|time| (T0 + i64::from(*time), device, 0.0)).collect();
+        let values = times.iter().zip(&copies).enumerate();
+        let values = values.map(|(i, (time, copy))| (i > 0).then(|| f64::from(*time) + f64::from(*copy) / 10.0));
+        let written = TimestampMicrosecondArray::from_iter_values(copies.iter().map(|copy| i64::from(*copy)));
+        let of = batch(&of);
+        let columns = of.columns()[..2].iter().cloned();
+        let more: [ArrayRef; 2] = [Arc::new(values.collect::<Float64Array>()), Arc::new(written.with_timezone("UTC"))];
+        let names = [("time", false), ("device", true), ("value", true), ("_ingest_ts", false)];
+        let columns = names.into_iter().zip(columns.chain(more));
+        RecordBatch::try_from_iter_with_nullable(columns.map(|((name, nulls), column)| (name, column, nulls))).unwrap()
+    }
+
+    /// The device, the time from `T0` on, and the value of all rows in new files, as they are in them.
+    async fn rows_of(table: &Table, files: &[DataFile]) -> Vec<(i32, i64, Option<f64>)> {
+        let mut found = vec![];
+        for file in files {
+            let bytes = table.lake().storage().read(file.file_path()).await.unwrap();
+            for rows in ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap().build().unwrap() {
+                let rows = rows.unwrap();
+                let column = |name| rows.column_by_name(name).unwrap();
+                let times = column("time").as_primitive::<TimestampMicrosecondType>().values();
+                let devices = column("device").as_primitive::<Int32Type>().values();
+                let values = column("value").as_primitive::<Float64Type>();
+                let rows = devices.iter().zip(times).zip(values);
+                found.extend(rows.map(|((device, time), value)| (*device, time - T0, value)));
+            }
+        }
+        found
+    }
+
+    /// A file that is sorted and waits for the next one stays sorted if that one doesn't fit: because it was sorted at the
+    /// same time and holds more than is left, or because its compressed runs do.
+    #[tokio::test]
+    async fn a_file_that_is_ready_stays_sorted_if_the_next_one_does_not_fit() {
+        const FEW: i32 = 50;
+        const MANY: i32 = 60_000;
+        let (lake, _) = faulty_lake();
+        let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let day = sort_and_split(&table.schema(), table.contract(), &[backwards(1, 1, 1)], 0).unwrap()[0].0;
+        let table = crate::testing::append_unsorted(&table, day, backwards(1, FEW, 2)).await;
+        let table = crate::testing::append_unsorted(&table, day, backwards(2, MANY, 1)).await;
+        let (mut files, order) = (table.files().await.unwrap().to_vec(), table.contract().write_order());
+        files.sort_by_key(|e| e.sequence_number);
+        let opened = open_group(&table, &files).await.unwrap().unwrap();
+        let mut checked = vec![];
+        for (e, file) in files.iter().zip(&opened) {
+            checked.push(check_order(&table, (e, file), &order, &Memory::new(1 << 30)).await.unwrap());
+        }
+        assert!(checked.iter().all(|file| file.to_sort));
+        let held = async |file: &Opened, hold, room| {
+            let sorter = RunSorter::new(table.schema(), order.clone(), hold, RUNS, room);
+            sort(file.rows_to_sort(table.schema()), sorter, None).await.unwrap().unwrap().held
+        };
+        let rows = [0, 1].map(|i| held(&opened[i], Hold::Rows, usize::MAX));
+        let rows: usize = futures::future::join_all(rows).await.into_iter().sum();
+        let runs = held(&opened[1], Hold::Compressed, rows).await;
+        let value = |time: i32, times, copy| (time < times - 1).then(|| f64::from(time) + copy);
+        let last_copies = (0..FEW).map(|time| (1, i64::from(time), value(time, FEW, 0.1)));
+        let expected = last_copies.chain((0..MANY).map(|time| (2, i64::from(time), value(time, MANY, 0.0))));
+        let expected: Vec<_> = expected.collect();
+        // First, both are sorted at the same time, and there is a byte too little for the second one: each of its rows has
+        // a bit that says whether the value is null, and before, only those of the first batch had it. Then its runs have
+        // just enough room without the first file.
+        for (memory, at_once) in [(rows - 1, true), (runs, false)] {
+            // Whatever the footers say.
+            for file in &mut checked {
+                file.rows = at_once.then_some(1);
+            }
+            assert!(!at_once || sort_at_once(&table, &opened, &checked, memory).await.unwrap().is_some());
+            let uploads = Uploads::default();
+            let props = writer_properties(&table).unwrap();
+            let writer = || PartitionWriter::new(&table, day, &props, &uploads);
+            let (merged, pieces) = merge_pieces(&table, (&opened, &checked), writer, memory).await.unwrap();
+            uploads.send().await.unwrap();
+            assert_eq!(pieces.too_large(), [0; 0]);
+            let files: Vec<_> = merged.into_iter().flat_map(|merged| merged.files).collect();
+            let rows = rows_of(&table, &files).await;
+            let first = rows.iter().zip(&expected).position(|(row, expected)| row != expected);
+            assert!(rows == expected, "sorted at once: {at_once}, {} rows, others from {first:?} on", rows.len());
         }
     }
 

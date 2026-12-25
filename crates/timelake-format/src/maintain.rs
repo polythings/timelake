@@ -439,7 +439,7 @@ async fn rewrite<H: Host>(
         let footer = input_footer(host, table, e).await?;
         match columns.for_rewrite(&footer)? {
             Some((metadata, columns)) => {
-                inputs.push(Input::new(e.file.path.clone(), e.file.file_size, metadata, &columns));
+                inputs.push(Input::new((e.file.path.clone(), e.file.file_size), metadata, &columns, &table.schema));
             }
             None => unmatched.push(e.file.path.clone()),
         }
@@ -465,6 +465,9 @@ async fn rewrite<H: Host>(
                 inputs[file].sorted = rows;
             }
             PieceStep::Merge(piece) => {
+                for i in piece.clone() {
+                    pieces.check_input(i, inputs[i].sorted.is_some())?;
+                }
                 let out = PartitionFiles::new(host, table, partition)?;
                 merged.add(&files[piece.clone()], merge(host, table, &mut inputs[piece], out, report).await?);
             }
@@ -498,6 +501,7 @@ async fn merge<H: Host>(
                 Step::Need(i) => {
                     let batch = inputs[i].next(host, &table.schema).await?;
                     merge.push(i, batch)?;
+                    debug_assert!(merge.is_sorted(i), "input {i} of a merge isn't sorted");
                 }
                 Step::Output(batch) => out.write(&batch).await?,
                 Step::Done => return Ok(()),

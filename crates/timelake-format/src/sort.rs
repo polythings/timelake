@@ -209,10 +209,10 @@ impl UnsortedRun {
         group.close()?;
         let file = Bytes::from(file.into_inner()?.into_boxed_slice());
         let options = ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required);
-        let metadata = ArrowReaderMetadata::load(&file, options.with_schema(self.schema))?;
+        let metadata = ArrowReaderMetadata::load(&file, options.with_schema(self.schema.clone()))?;
         let window = WindowSize { rows: batch_rows, bytes: usize::MAX };
         let how = Reading { window, open, at_once: 2 };
-        Ok(SortedRun::File { file, windows: Windows::new(metadata, &ProjectionMask::all(), how) })
+        Ok(SortedRun::File { file, windows: Windows::new(metadata, &ProjectionMask::all(), &self.schema, how) })
     }
 
     /// The places of the rows in order.
@@ -356,7 +356,10 @@ impl MergedRuns {
     fn step(&mut self) -> WriteResult<Option<RecordBatch>> {
         loop {
             match self.merge.step()? {
-                Step::Need(i) => self.merge.push(i, self.runs[i].next().transpose()?)?,
+                Step::Need(i) => {
+                    self.merge.push(i, self.runs[i].next().transpose()?)?;
+                    debug_assert!(self.merge.is_sorted(i), "run {i} isn't sorted");
+                }
                 Step::Output(batch) => return Ok(Some(batch)),
                 Step::Done => return Ok(None),
             }
