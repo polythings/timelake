@@ -60,7 +60,10 @@ fn console(block: &[&str]) -> Vec<Step> {
 /// Runs `steps` one after the other in one shell, and returns what each one prints.
 fn run(steps: &[Step]) -> Vec<String> {
     let folder = tempfile::tempdir().unwrap();
-    let script: String = steps.iter().map(|step| format!("{}\necho; echo '{END}'\n", step.commands)).collect();
+    let mut script = String::new();
+    for step in steps {
+        writeln!(script, "{}\necho; echo '{END}'", step.commands).unwrap();
+    }
     let binaries = Path::new(env!("CARGO_BIN_EXE_timelake")).parent().unwrap().to_path_buf();
     let path = env::join_paths(iter::once(binaries).chain(env::split_paths(&env::var_os("PATH").unwrap()))).unwrap();
     let out = Command::new("bash")
@@ -90,7 +93,7 @@ fn pages() -> Vec<PathBuf> {
 #[test]
 fn recipes_print_what_their_pages_say() {
     let pages = pages();
-    assert!(!pages.is_empty());
+    assert_ne!(pages.len(), 0, "no recipes found");
     for page in pages {
         let steps = steps(&fs::read_to_string(&page).unwrap());
         assert!(steps.iter().any(|step| step.output.is_some()), "{}: nothing to compare", page.display());
