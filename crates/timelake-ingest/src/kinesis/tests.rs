@@ -22,7 +22,7 @@ use super::fake::FakeStream;
 use super::packed::pack;
 use super::stream::Problem;
 use super::*;
-use crate::config::{Config, InputConfig};
+use crate::config::{Config, InputConfig, PushConfig};
 
 /// Far longer than what is waited for takes.
 const SOON: Duration = Duration::from_secs(20);
@@ -157,7 +157,7 @@ impl Process {
     async fn start(served: &Served, config: Config, decoder: Option<Counts>) -> Self {
         let inputs = config.inputs.clone();
         let pipeline = Pipeline::open(config).await.unwrap();
-        let [InputConfig::Kinesis(kinesis)] = &inputs[..] else { panic!("{inputs:?}") };
+        let [InputConfig::Kinesis(kinesis), ..] = &inputs[..] else { panic!("{inputs:?}") };
         let mut reader = KinesisReader::new(&pipeline, kinesis.clone()).unwrap();
         let api = Api::new("plant", Some("eu-west-1"), kinesis.endpoint.as_deref()).unwrap();
         reader.stream = Arc::new(api.answered_by(HttpClient::new(served.clone())));
@@ -515,6 +515,50 @@ async fn records_of_a_stream_that_was_replaced_are_stored() {
     let letters = "SELECT count(*) FROM iot.r_dead_letter WHERE source IS NULL \
                    AND reason LIKE 'the stream was deleted and created again%'";
     assert_eq!(rows(&dir, letters).await, ["2"]);
+}
+
+/// A process has stored a batch, and ends before it can say so. The next one reads the batch again. A rule sees its
+/// rows once, whether the first process had that rule or not, also if the batch shared its append with one of another
+/// input. The records have no time of their own: theirs is when the stream got them, also the second time.
+#[tokio::test]
+async fn a_rule_sees_a_batch_that_is_read_again_once() {
+    const HOT: &str = "rules: [{name: hot, range: {column: value, max: 80}}]\n";
+    for (before, shares) in [(HOT, false), ("", false), ("", true)] {
+        let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
+        let config = |rules: &str, max_age| {
+            let mut config = config(&dir, "    format: line_protocol\n", rules);
+            config.buffer.max_age = max_age;
+            config.outputs.table.create.as_mut().unwrap().schema.push_str(", measurement:string");
+            let [InputConfig::Kinesis(kinesis)] = &mut config.inputs[..] else { panic!("{:?}", config.inputs) };
+            // No file is written after that of the batch.
+            kinesis.takeover_after = None;
+            kinesis.read_ahead = 1 << 20;
+            config.inputs.push(InputConfig::Push(PushConfig::default()));
+            config
+        };
+        let first = Process::start(&served, config(before, Duration::from_hours(1)), None).await;
+        if shares {
+            let other = Batch::new(Payload::Json(reading("b", 1, 95).into())).with_id("other");
+            first.pipeline.input("push").unwrap().push(other).unwrap();
+        }
+        // So large that it doesn't wait for others, with which the pipeline would wait for an hour.
+        served.stream.put("a", format!("m,device=a value=90\n# {}", "-".repeat(600 << 10)));
+        first.until("the record", |stats| stats.rows == if shares { 2 } else { 1 }).await;
+        assert_eq!(first.pipeline.stats().commits, 1, "{shares}");
+        first.reader.abort();
+        first.pipeline.close(SOON).await.unwrap();
+
+        let next = Process::start(&served, config(HOT, Duration::from_millis(100)), None).await;
+        served.stream.put("a", "m,device=a value=20");
+        next.until("the next record", |stats| stats.rows == 1).await;
+        let stats = next.pipeline.stats();
+        assert_eq!((stats.duplicates, stats.rule_unknown_times), (1, 0));
+        next.stop().await;
+        assert_eq!(rows(&dir, "SELECT count(*) FROM iot.r").await, [if shares { "3" } else { "2" }]);
+        let events = "SELECT state, device, value FROM iot.r_events JOIN iot.r USING (time, device, value) \
+                      ORDER BY time";
+        assert_eq!(rows(&dir, events).await, ["raised a 90.0", "cleared a 20.0"], "{before:?}, {shares}");
+    }
 }
 
 /// A process that can't reach the stream isn't ready, and the reason is in the statistics.

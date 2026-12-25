@@ -117,6 +117,12 @@ A later record for the same `(series key, time)` replaces the earlier one, in a 
 - If records bring the insertion time themselves, in the column `_ingest_ts`, it counts instead.
 - A table without the column for the insertion time (`ingest_time: false`) returns the row that was committed last.
 
+## Rules on a stream
+
+[Rules](/docs/ingestion#rules) look at the records of all shards as one source, so nothing changes for them when a shard is split or merged. Give all records of a device the same partition key: a rule looks at them in their order, and a late one raises nothing.
+
+A batch that is read again after a crash has the same records as the first time, and the rules look at each of its rows once, also if the pipeline had no rules the first time. A line of line protocol without a time gets the time at which the stream got it, not the time at which it is read.
+
 ## How far it has read
 
 Files next to the table say how far each shard was read, so the process needs no disk of its own, and there is no DynamoDB table. They are in `<table>/ingest/<pipeline>/positions/<table id>/<input>/`, as `v1.json`, `v2.json`, and so on, of which the newest two are kept. Timelake’s maintenance leaves them alone.
