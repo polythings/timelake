@@ -127,6 +127,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- `ORDER BY time DESC LIMIT k` left out rows without a time, which come first in that order, if another program had written
+  them into a file with other rows, and the k newest rows were in a newer partition.
+- On object storage, as many partitions as the machine has cores (`datafusion.execution.target_partitions`) counted as not
+  set, and a query used 4 times as many, or 32. The same for the smallest scan that is split into byte ranges, if it was
+  set to DataFusion's default. A number that the caller gives now counts, whatever it is. In Rust, a `SessionConfig` that
+  doesn't come from `Session::config()` keeps DataFusion's defaults
+  ([#429](https://github.com/polythings/timelake/issues/429)).
 - On the local disk, opening a table looked at every file in its `metadata/` directory, which took longer the more files
   there were. Only the files of its versions are looked at now
   ([#433](https://github.com/polythings/timelake/issues/433)).
@@ -647,6 +654,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- `ORDER BY time DESC, device LIMIT k` reads the newest time partitions first and stops there, as `ORDER BY time DESC LIMIT
+  k` does (setting `newest-first`). With a second sort column, it read the whole table
+  ([#419](https://github.com/polythings/timelake/issues/419)).
+- Such a query that finds few rows in the newest partition, for example because a device went silent, goes back in time 2,
+  4, 8, and so on partitions at once, instead of one after another
+  ([#421](https://github.com/polythings/timelake/issues/421)).
 - The first query of a table on object storage takes 2 requests fewer if it has no aggregates: it no longer looks for the
   table's rollups.
 - A retention of a raw table that is too short for one of its rollups is refused, when the rollup is created and when

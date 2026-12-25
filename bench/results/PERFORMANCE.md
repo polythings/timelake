@@ -3,6 +3,37 @@
 Measurements for the steps of the performance plan ([the milestone "Fast first queries on object storage"](../../spec/milestones/fast-first-queries.md)), newest first. Each step is
 measured from a laptop (M1 Pro) over the internet, against the numbers before it.
 
+## Newest rows by several columns, and of conditions that few rows meet (2026-12-24, #419, #421)
+
+The first query of a process, before → after, with the setting `newest-first` on. Debug builds on a laptop, with a local S3 server.
+A round trip is what a query takes longer if each request waits 200 ms, in units of these 200 ms, ±1. Every answer is the
+same as that of a scan of the whole table.
+
+| Query, with a limit | Requests | MB | Round trips |
+|---|--:|--:|--:|
+| **A second sort column** | | | |
+| The newest 10 readings of 10 days, by time and tag | 22 → 4 | 12.40 → 1.38 | 2 → 2 |
+| The same of one tag | 12 → 3 | 10.54 → 1.10 | 2 → 2 |
+| The newest 10 readings of 128 days, by time and tag | 42 → 3 | 1.95 → 0.13 | 2 → 2 |
+| The newest 30,000 of 128 days, a bit more than a day | 82 → 4 | 3.84 → 0.17 | 3 → 3 |
+| **Few rows qualify** | | | |
+| 10 alarms of a tag, which has 8 in 10 days | 12 → 12 | 10.54 → 10.54 | 11 → 4 |
+| 10 alarms, all in the oldest of 128 days | 130 → 130 | 6.11 → 6.11 | 132 → 8 |
+| 10 alarms, one every 8 days | 42 → 69 | 1.95 → 3.37 | 42 → 8 |
+| 10 readings of a tag that has been silent for 10 days | 13 → 17 | 0.58 → 0.77 | 12 → 5 |
+| 10 alarms in the second newest day | 4 → 5 | 0.17 → 0.22 | 3 → 3 |
+| 1,500 readings of a tag, which has 1,440 a day | 4 → 4 | 0.17 → 0.17 | 3 → 3 |
+
+- Without `newest-first`, a query reads every partition, in 2 to 5 round trips.
+- Reading more partitions at once costs bytes if the query ends early: up to about twice as many partitions as it needed.
+  If the second partition would have been enough, it's one partition more. How many it is varies a bit from run to run.
+- Repeated queries that need one or two partitions take as long as before: of six queries by time or by bucket, the
+  medians went from 57–157 ms to 56–152 ms, between 13% less and 6% more, with 1 to 4% less CPU time (10 turns with 10
+  queries each, on a busy machine).
+- A first version kept DataFusion from spreading the batches of each partition's scan over several streams. Then the
+  partitions could run beside each other, but queries that need only one took 17 to 65% longer. Now the batches are spread
+  as before, and what counts against the limit are the streams that read files.
+
 ## A store that throttles (2026-12-24, #42)
 
 `timelake_request_rate` `off` against `adaptive`, on a laptop: RustFS behind a proxy that adds 20 ms and answers 503 to
