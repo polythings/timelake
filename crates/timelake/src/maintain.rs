@@ -217,7 +217,7 @@ async fn after_lost_race(table: &Table, files: Option<&[LiveEntry]>, plan: usize
 
 /// The names of the partitions that `expired` files are in and `removed` ones aren't, oldest first.
 fn labels(table: &Table, expired: &[LiveEntry], removed: &[LiveEntry]) -> Vec<String> {
-    let of = |files: &[LiveEntry]| files.iter().filter_map(|f| file_partition(&f.data_file)).collect::<BTreeSet<_>>();
+    let of = |files: &[LiveEntry]| files.iter().filter_map(|f| table.partition_of(f)).collect::<BTreeSet<_>>();
     let label = |p: &i32| table.contract().chunk.map_or_else(|| p.to_string(), |chunk| chunk.label(*p));
     of(expired).difference(&of(removed)).map(label).collect()
 }

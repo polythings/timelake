@@ -86,7 +86,7 @@ The error that a data file “doesn’t tell which of its columns” is one of t
 
 ## Partitions that another program changed
 
-Timelake writes only to tables that are partitioned as their settings say: by the time column and `chunk-interval`, or not at all without a time column. If another program changed the partitioning or removed `chunk-interval`, or if it created the table with partitions of its own, appends and compaction stop with an error that says what the table is partitioned by. Queries go on, but if a row was written again in the other partitioning, their results are wrong, without an error: the row comes back twice, `latest` can return the old version, and rollups can count both ([#528](https://github.com/polythings/timelake/issues/528)). There are these ways out:
+Timelake writes only to tables that are partitioned as their settings say: by the time column and `chunk-interval`, or not at all without a time column. If another program changed the partitioning or removed `chunk-interval`, or if it created the table with partitions of its own, appends and compaction stop with an error that says what the table is partitioned by. Queries and rollups go on, and their results are right. They can take longer: Timelake then finds older versions of a row by the time and key bounds of the files instead of by partition, and a month’s file can overlap many days’ files. There are these ways out:
 
 - Set the partitioning or the setting back, with the program that changed it.
 - Write to the table with the program that partitioned it.
