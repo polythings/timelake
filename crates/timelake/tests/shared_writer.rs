@@ -2798,6 +2798,7 @@ async fn the_shared_retention_leaves_the_first_record_to_the_engine() {
 async fn a_rewritten_rollup_keeps_what_the_shared_retention_dropped() {
     use timelake_format::maintain::maintain;
 
+    common::away_from_midnight().await;
     let (dir, lake) = temp_lake();
     let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
     let create = |name: &str, width: &str| {

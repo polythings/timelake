@@ -1048,7 +1048,7 @@ pub(crate) async fn create(
     check_retention(name, def.width, interval, raw.name(), raw.contract())?;
     let mut definition = def.properties()?;
     let begun = begin_record(raw).await?;
-    let raw = begun.as_ref().unwrap_or(raw);
+    let raw = begun.as_ref().map_or(raw, |begun| &begun.table);
     // The first rollup begins the record. If there are others, and it can't begin, the shared writer's retention adds no
     // drop to it. One that begins later can lack those that only this rollup shows. So nothing says then that all drops
     // since now are recorded.

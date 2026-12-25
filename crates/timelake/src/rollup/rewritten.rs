@@ -244,6 +244,7 @@ async fn a_rewritten_rollup_keeps_what_a_drop_without_a_record_took() {
 /// After such a drop, a record begins that has only an earlier one.
 #[tokio::test]
 async fn a_rewritten_rollup_keeps_what_was_dropped_before_the_record_began() {
+    away_from_midnight().await;
     let begins = (property::DROPPED_BEFORE.to_string(), (days_ago(12) / 1000).to_string());
     check_created_without_a_record(async |store| change_properties(store, "iot.r", &[begins], &[]).await).await;
 }
