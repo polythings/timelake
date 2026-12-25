@@ -134,6 +134,8 @@ const QuerySchema = z.object({
   /** Seconds per run: the first run, then the repeats. Empty (or absent in the file) where it failed before a run finished. */
   times: z.array(z.number()).default([]),
   rows: z.number().nullable().optional(),
+  /** The sum of each of the answer's columns; null for text. */
+  sums: z.array(z.number().nullable()).nullable().optional(),
   /** Requests per run. */
   requests: z.array(z.number()).optional(),
   /** Bytes read from storage, per run. */
@@ -804,9 +806,11 @@ export function liveRows(run: Run): LiveRow[] {
       queryMedian: times.length ? median(times) : null,
       tooHigh: Math.max(
         0,
-        ...Object.keys(r.queries).map((query) => {
-          const same = run.queries.find((q) => q.system === r.system && q.reader === r.reader && q.query === query)
-          return excess(FAULTS, run.header, { ...same, ...r, query }, "live").first
+        ...Object.keys(r.queries).flatMap((query) => {
+          // A probe's answer isn't kept: its size is that of the same query at a checkpoint.
+          const same = run.queries.filter(isOk).filter((q) => engineOf(q) === engineOf(r) && q.query === query)
+          const probes = same.length > 0 ? same : [{ system: r.system, reader: r.reader, query }]
+          return probes.map((q) => excess(FAULTS, run.header, q, "live").first)
         }),
       ),
     }

@@ -50,9 +50,12 @@ function atMost(upTo: Affected["up_to_ms"][string] | undefined, values: number):
   return upTo?.find(([most]) => values <= most)?.[1] ?? Number.POSITIVE_INFINITY
 }
 
-/** How many seconds too long a query's times are at most: 0 where no fault of the list concerns it. */
+/**
+ * How many seconds too long a query's times are at most: 0 where no fault of the list concerns it, infinite where it
+ * isn't measured, or where the answer's size isn't known and the fault depends on it.
+ */
 export function excess(faults: Fault[], header: Header, q: Query, phase: Phase = "query"): Excess {
-  const values = (q.rows ?? 0) * (q.sums?.length ?? 1)
+  const values = q.rows != null && q.sums ? q.rows * q.sums.length : Number.POSITIVE_INFINITY
   const seconds = (runs: Fault["runs"]) =>
     faults
       .filter((f) => f.runs === runs && header.started.slice(0, 10) >= f.from)

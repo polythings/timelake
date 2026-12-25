@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test"
+import { expect, mock, test } from "bun:test"
 import { readFileSync, readdirSync } from "node:fs"
 import path from "node:path"
 
@@ -77,6 +77,8 @@ test("a check of the answer adds to every run, by the answer's size", () => {
 test("an answer or a machine that wasn't measured has no limit", () => {
   expect(excess(FAULTS, run, answer(501, 2))).toEqual({ first: Infinity, repeat: Infinity })
   expect(excess(FAULTS, { ...run, machine: "laptop" }, trend).first).toBe(Infinity)
+  expect(excess(FAULTS, run, { ...answer(5, 2), sums: undefined }).first).toBe(Infinity)
+  expect(excess(FAULTS, run, { ...answer(5, 2), rows: null }).first).toBe(Infinity)
 })
 
 test("the least first run is the time without the excess, but at least the best repeat", () => {
@@ -113,14 +115,35 @@ test("a factor is shown only if no fault could change it", () => {
   expect(shownRatio(row, { ...best, low: 0.05 }, show)).toBeNull()
 })
 
-test("the list names only workloads, readers, and queries of published runs", () => {
-  const runs = path.join(RESULTS, "runs")
-  const published = new Set()
-  for (const file of readdirSync(runs).filter((f) => f.endsWith(".jsonl"))) {
-    const [header, ...records] = readFileSync(path.join(runs, file), "utf8")
+/** The published runs as the benchmark wrote them: their header, and their other records. */
+const RUNS = readdirSync(path.join(RESULTS, "runs"))
+  .filter((file) => file.endsWith(".jsonl"))
+  .map((file) => {
+    const lines = readFileSync(path.join(RESULTS, "runs", file), "utf8")
       .trim()
       .split("\n")
-      .map((line) => JSON.parse(line))
+    const [header, ...records] = lines.map((line) => JSON.parse(line))
+    return { header, records }
+  })
+const LIST = JSON.parse(readFileSync(path.join(RESULTS, "faults.json"), "utf8"))
+
+test("the site marks every published time as the list says", async () => {
+  const site = path.resolve(import.meta.dirname, "../dashboard")
+  mock.module(Bun.resolveSync("server-only", site), () => ({}))
+  mock.module(Bun.resolveSync("next/cache", site), () => ({ cacheLife: () => {} }))
+  process.env.TIMELAKE_BENCH_RUNS = path.join(RESULTS, "runs")
+  const { loadRuns, FAULTS: used } = await import("../dashboard/lib/benchmarks.ts")
+  const shown = new Map((await loadRuns()).map((r) => [r.header.id, r]))
+  for (const { header, records } of RUNS) {
+    const queries = records.filter((r) => r.kind === "query" && r.system !== "reference")
+    const read = shown.get(header.id)
+    expect(read.queries.map((q) => excess(used, read.header, q))).toEqual(queries.map((q) => excess(LIST, header, q)))
+  }
+})
+
+test("the list names only workloads, readers, and queries of published runs", () => {
+  const published = new Set()
+  for (const { header, records } of RUNS) {
     for (const r of records) {
       const queries = r.kind === "query" ? [r.query] : r.kind === "live" ? Object.keys(r.queries) : []
       for (const workload of [header.workload, EVERY])
@@ -128,7 +151,7 @@ test("the list names only workloads, readers, and queries of published runs", ()
           published.add([r.kind, workload, `${r.system}+${r.reader}`, query].join(" "))
     }
   }
-  const named = JSON.parse(readFileSync(path.join(RESULTS, "faults.json"), "utf8")).flatMap((f) =>
+  const named = LIST.flatMap((f) =>
     f.affected.flatMap((a) =>
       a.reader.flatMap((reader) => a.query.map((query) => [a.phase, a.workload, reader, query].join(" "))),
     ),
