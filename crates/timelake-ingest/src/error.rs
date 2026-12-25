@@ -29,6 +29,15 @@ pub enum Error {
     /// From the engine: the lake or a table can't be opened or created.
     #[error(transparent)]
     Engine(#[from] timelake::Error),
+    /// An HTTP input can't listen at its address.
+    #[error("listening at {address}")]
+    Listen {
+        /// `listen`.
+        address: std::net::SocketAddr,
+        /// Why.
+        #[source]
+        source: std::io::Error,
+    },
     /// The pipeline was closed before everything in it was committed. The batches left out were
     /// not acknowledged ([`WaitError::Stopped`]); one of them may still have been committed.
     #[error("closed after {waited:?} with {batches} batches not committed")]
