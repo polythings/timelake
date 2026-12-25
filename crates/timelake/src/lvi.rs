@@ -64,3 +64,6 @@ pub(crate) async fn merged(base: &Table, delta: &RecordBatch) -> Result<Option<R
     parts.push(delta.clone());
     Ok(timelake_format::rows::merge_latest(&base.schema(), base.contract(), &parts)?)
 }
+
+#[cfg(test)]
+mod tests;

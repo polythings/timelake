@@ -606,6 +606,16 @@ async fn has_expired<S: Store>(host: &S, base: &TableState, e: WriteError) -> Wr
     if expired { Ok(()) } else { Err(e) }
 }
 
+/// The last-value index of `base`. Also `None` if its file is gone though `base` is the newest version: Iceberg's
+/// metadata doesn't name the file, so a program that removes orphan files takes it (#555). If the table has gone on, the
+/// file expired with `base`, and that stays an error, for [`has_expired`].
+async fn last_values<S: Store>(host: &S, base: &mut TableState) -> WriteResult<Option<RecordBatch>> {
+    match base.last_values(host).await {
+        Err(WriteError::NotFound(_)) if reload(host, base).await?.version <= base.version => Ok(None),
+        read => read,
+    }
+}
+
 /// The newest version of the table `base` is a version of, and every version listed. An error if the table
 /// was dropped or replaced, or if it can't be told.
 pub(crate) async fn find<S: Store>(host: &S, base: &TableState) -> WriteResult<(VersionId, BTreeSet<u64>)> {
@@ -931,14 +941,15 @@ async fn new_index<H: Host>(
     let index = match action {
         IndexAction::Keep => return Ok(NewIndex { location: base.last_value_index(), written: None }),
         IndexAction::Drop => None,
-        IndexAction::Extend(latest) => {
-            let mut parts: Vec<RecordBatch> = base.last_values(host).await?.into_iter().collect();
-            parts.push(latest.clone());
-            merge_latest(&base.schema, &base.contract, &parts)?
-        }
-        IndexAction::Trim(cutoff) => match (base.last_values(host).await?, &time_column) {
+        IndexAction::Extend(latest) => match last_values(host, base).await? {
+            Some(before) => merge_latest(&base.schema, &base.contract, &[before, latest.clone()])?,
+            // Without the one before, the new one would lack the series that aren't in this append.
+            None if base.last_value_index().is_some() => None,
+            None => merge_latest(&base.schema, &base.contract, std::slice::from_ref(latest))?,
+        },
+        IndexAction::Trim(cutoff) => match (last_values(host, base).await?, &time_column) {
             (Some(index), Some(time)) => Some(lvi::retain_since(&index, time, cutoff)?),
-            _ => return Ok(NewIndex { location: base.last_value_index(), written: None }),
+            _ => None,
         },
         IndexAction::Set(latest) => Some(latest.clone()),
     };

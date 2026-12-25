@@ -4072,6 +4072,43 @@ fn has_version(dir: &Path, version: u64) -> bool {
     files_under(dir).iter().any(|p| p.ends_with(format!("metadata/v{version}.metadata.json")))
 }
 
+/// Iceberg's metadata doesn't name the last-value index, so a program that removes orphan files deletes it, with the
+/// head. Then an append commits a version without one, since one with its own rows would leave out the other series.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_appends_go_on_without_a_deleted_index() {
+    for head in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let lake = open(dir.path());
+        let t = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..3).await;
+        lake.storage().delete(&t.last_value_index().unwrap()).await.unwrap();
+        if !head {
+            lake.storage().delete(&timelake_format::layout::head_uri(t.location())).await.unwrap();
+        }
+        let host = EngineHost::new(&lake);
+        let mut state = TableState::load(&&host, t.location()).await.unwrap();
+        for i in 3..5 {
+            state = shared_append(&host, &state, i).await.unwrap();
+            assert_eq!(state.last_value_index().is_some(), head, "append {i}, with the head: {head}");
+        }
+        assert_eq!(values(dir.path()).await, expected(0..5), "with the head: {head}");
+    }
+}
+
+/// The index of a version that has expired is gone as well. The table has a newer one then, which the append extends.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_append_extends_the_newest_index_if_its_own_has_expired() {
+    let dir = tempfile::tempdir().unwrap();
+    let lake = open(dir.path());
+    let t = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..3).await;
+    lake.storage().delete(&timelake_format::layout::head_uri(t.location())).await.unwrap();
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    thirty_more(dir.path().to_path_buf()).await;
+    let appended = shared_append(&host, &state, 3).await.unwrap();
+    assert!(appended.last_value_index().is_some());
+    assert_eq!(values(dir.path()).await, expected((0..4).chain(100..130)));
+}
+
 /// A writer that stood still until the version after its own was deleted goes on from the newest
 /// one: appends, and maintenance, which deletes nothing the table uses.
 #[tokio::test(flavor = "multi_thread")]
