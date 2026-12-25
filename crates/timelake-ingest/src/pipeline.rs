@@ -204,6 +204,13 @@ impl Pipeline {
         }
     }
 
+    /// Waits for the pipeline to end: it was closed, or it stopped by itself. [`Pipeline::close`] says
+    /// which.
+    pub async fn ended(&self) {
+        // The reason is for `close`.
+        let _ = self.shared.ended.clone().await;
+    }
+
     fn queue(&self) -> MutexGuard<'_, Option<Queue>> {
         self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }

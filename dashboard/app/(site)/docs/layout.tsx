@@ -1,6 +1,7 @@
 import { DocsSidebar } from "@/components/docs/docs-sidebar"
 import { OnThisPage } from "@/components/docs/on-this-page"
 import { DocsPager } from "@/components/docs/pager"
+import { ReleaseLine } from "@/components/docs/release"
 
 export default function DocsLayout({ children }: LayoutProps<"/docs">) {
   return (
@@ -9,6 +10,7 @@ export default function DocsLayout({ children }: LayoutProps<"/docs">) {
         <DocsSidebar />
       </aside>
       <div className="max-w-3xl min-w-0 flex-1">
+        <ReleaseLine />
         <article className="prose-docs min-w-0">
           {children}
           <DocsPager />

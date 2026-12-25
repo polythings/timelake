@@ -1,3 +1,4 @@
+import { Until } from "@/components/docs/release"
 import SETTINGS from "@/lib/settings.json"
 
 /** One setting as `timelake settings --json` prints it (generated from the registry in timelake-format). */
@@ -38,6 +39,10 @@ export function SettingsTable() {
                 <code>{s.name}</code>
                 <div className="mt-1 text-xs text-muted-foreground">
                   {s.kind}, since {s.since}
+                  <Until version={s.since}>
+                    <br />
+                    (not released yet)
+                  </Until>
                 </div>
               </td>
               <td>{d.value !== undefined ? <code>{d.value}</code> : (d.unset ?? d.derived)}</td>
