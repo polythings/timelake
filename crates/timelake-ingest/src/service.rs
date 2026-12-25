@@ -161,6 +161,12 @@ fn render(stats: &Stats) -> String {
             stats.rule_unknown_times,
         ),
         ("rule_errors_total", "counter", "Rows on which a rule's condition failed.", stats.rule_errors),
+        (
+            "failing_rules",
+            "gauge",
+            "Rules that can't work with the table's columns now.",
+            gauge(stats.failing_rules.len()),
+        ),
         ("failures_total", "counter", "Reads and writes of tables that failed and were tried again.", stats.failures),
         ("panics_total", "counter", "Batches whose records made the pipeline panic.", stats.panics),
         ("failing", "gauge", "1 while a table can't be read or written.", u64::from(stats.failing.is_some())),
