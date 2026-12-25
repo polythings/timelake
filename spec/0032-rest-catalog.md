@@ -3,14 +3,14 @@ number: 32
 title: REST catalog
 area: Integrations
 status: planned
-updated: 2026-12-23
+updated: 2026-12-24
 related: [2, 3, 27, 34, 35]
 issues: [129]
 ---
 
 # 32. REST catalog
 
-**Planned** · updated 2026-12-23 · milestones: [Any engine can attach](milestones/any-engine.md), [Technical preview](milestones/technical-preview.md)
+**Planned** · updated 2026-12-24 · milestones: [Any engine can attach](milestones/any-engine.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 3](0003-object-store-catalog.md), [spec 27](0027-rollups.md), [spec 34](0034-snowflake.md), [spec 35](0035-multitenancy.md)
 
 ## Summary
@@ -30,8 +30,8 @@ catalog. What a catalog we control *does* optimize is everything around those:
 | **Metadata latency** | Caches table metadata, manifests, and Puffin indexes in memory | Every reader re-fetches from object storage |
 | **Server-side scan planning** | Implements the Iceberg REST scan-planning endpoints using our series/time indexes, so any engine that delegates planning gets Timelake pruning | Engines only use min/max statistics |
 | **Maintenance triggers** | Emits commit events that drive compaction and rollup refresh as work arrives, with no polling or schedules | Cron schedules |
-| **Timelake state** | Stores hot-tier watermarks, rollup registry, retention policies, delete audit log, tenant configuration | Stored in table properties / snapshot summaries (works, but slower to query) |
-| **Security / multitenancy** | AuthN/Z, scoped credential vending (STS / presigned URLs), per-tenant quotas ([spec 35](0035-multitenancy.md)) | Whatever the third-party catalog offers |
+| **Timelake state** | Stores hot-tier watermarks, retention policies, delete audit log, tenant configuration; keeps rollup definitions in memory (below) | Stored in table properties / snapshot summaries (works, but slower to query) |
+| **Security / multitenancy** | AuthN/Z, scoped credential vending (STS / presigned URLs), per-tenant quotas ([spec 35](0035-multitenancy.md)); not in the first versions (below) | Whatever the third-party catalog offers |
 
 **Design constraints (to stay true to R13):**
 - **Implements the standard Iceberg REST spec.** DuckDB, Spark, Trino, PyIceberg, and Snowflake attach unchanged.
@@ -44,10 +44,19 @@ catalog. What a catalog we control *does* optimize is everything around those:
 - **Optional:** All Timelake features degrade gracefully on S3 Tables, Glue, Polaris, or Lakekeeper (right-hand column
   above).
 
-**Rollup definitions** are read and changed through the catalog when it is used, and stored in the table properties of
-the rollup and its source either way ([spec 27](0027-rollups.md), D32). The bucket is the catalog's only store, so the
-properties are its registry, and a definition works for an engine that never sees the catalog. A copy the catalog
-keeps in memory for speed is a cache of them.
+**Rollup definitions** are read and changed through the catalog when it is used, and stored in table properties either
+way ([spec 27](0027-rollups.md), D32). A definition is in the properties of the rollup's own table
+(`timelake.rollup-source`, `timelake.rollup-bucket`, `timelake.rollup-aggregates`), and the raw table only lists the
+names of its rollups, in `timelake.rollups`: a reader loads the raw table for the names, and then each rollup's table.
+The bucket is the catalog's only store, so the properties are its registry, and a definition works for an engine that
+never sees the catalog. A copy the catalog keeps in memory for speed is a cache of them.
+
+**Access rights** are a later step of the same catalog: authorization per namespace and table, scoped credentials, and
+quotas. The first versions have none of them. Whoever reaches the service with its token can do in every table what the
+service itself can. Until then, what stands in front of it is the address it listens on (this machine only, unless told
+otherwise), one bearer token for the whole service, and the network or proxy that the operator puts there. It gives its
+clients no credentials for the bucket: engines read and write data files with their own, so the bucket's policies decide
+about those.
 
 ### Build or extend
 
@@ -62,7 +71,7 @@ a library, and optional. The Apache-2.0 catalogs, as of December 2026:
 | Object storage as the only backend | No | No | Yes |
 | Serves tables as they are, next to writers that don't use the catalog | No: tables are registered, and later commits have to go through it | No, the same | Yes: both do the same conditional write |
 | In-process, as a library | A library in its repository, not on crates.io; it takes a store of its own kind | No (JVM) | Yes |
-| Authorization, credential vending, a UI, views, many warehouses | Yes | Most of it | No |
+| Authorization, credential vending, a UI, views, many warehouses | Yes | Most of it | Authorization and credential vending: not at first (above). The rest: no |
 
 The first two rows decide it. All of them commit by moving a pointer in their database, so a Timelake writer that
 commits to the bucket directly is invisible to them, and the two would disagree about the table's current version.
@@ -93,3 +102,4 @@ Timelake's tables can be registered there, with the reduced capabilities in the 
 - 2026-10-11: catalog design (SPEC.md §5, D2)
 - 2026-10-19: moved from SPEC.md into spec 4, then into this spec when the specs were regrouped one per feature.
 - 2026-12-23: build a focused catalog (D31, #105); where rollup definitions live (D32, #108).
+- 2026-12-24: access rights and scoped credentials are a later step; what stands in front of the service until then.

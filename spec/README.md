@@ -113,10 +113,10 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 32 | [REST catalog](0032-rest-catalog.md) | Planned | – | 2026-12-23 |
+| 32 | [REST catalog](0032-rest-catalog.md) | Planned | – | 2026-12-24 |
 | 33 | [DuckDB extension](0033-duckdb-extension.md) | Planned | – | 2026-10-12 |
 | 34 | [Snowflake connection](0034-snowflake.md) | Planned | – | 2026-11-30 |
-| 35 | [Multitenancy](0035-multitenancy.md) | Planned | – | 2026-10-16 |
+| 35 | [Multitenancy](0035-multitenancy.md) | Planned | – | 2026-12-24 |
 
 ### Services
 
