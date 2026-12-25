@@ -96,12 +96,21 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add bench/results/runs dashboard/data
           git diff --cached --quiet && { echo "no new runs"; exit 0; }
+          body=$RUNNER_TEMP/body.md
+          {
+            echo "Finished runs from the weekly benchmark (bench/results/runs) and the website's copy. Updated by each hourly collect; merge to publish them on timelake.dev/benchmarks."
+            echo
+            git diff --cached --name-only --diff-filter=A -- bench/results/runs | xargs bun dashboard/scripts/run-gaps.ts
+          } > "$body"
+          grep "^- " "$body" | sed 's/^- /::warning title=No results::/' || true
           git switch -c "$BRANCH"
           git commit -m "Bench: runs collected $(date -u +%F)"
           git push --force origin "HEAD:refs/heads/$BRANCH"
-          if [ -z "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
-            gh pr create --base main --head "$BRANCH" --title "Bench: new benchmark runs" \
-              --body "Finished runs from the weekly benchmark (bench/results/runs) and the website's copy. Updated by each hourly collect; merge to publish them on timelake.dev/benchmarks."
+          number=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')
+          if [ -n "$number" ]; then
+            gh api --silent --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$number" -F "body=@$body"
+          else
+            gh pr create --base main --head "$BRANCH" --title "Bench: new benchmark runs" --body-file "$body"
           fi
 
   missed:

@@ -64,7 +64,8 @@ GitHub Actions on `main` can assume to start it, run commands on it and read its
 2. **collect** (hourly, Monday to Friday): copy the finished run files that aren't in `bench/results/runs` yet from
    the bucket and, with the website's copy, push them to the `bench/runs` branch and keep one pull request open for
    them (`main` takes changes only through pull requests). Merging it publishes the runs. A run file already in the
-   repository is never replaced.
+   repository is never replaced. The pull request lists each system (or reader) of a run that has no results in it, with
+   the error, and the job shows the same as warnings.
 
 On Tuesdays and Fridays, the job "Look for a start that never came" fails if GitHub skipped the start of the day before.
 
