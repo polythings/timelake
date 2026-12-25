@@ -47,6 +47,26 @@ const DEEP: &[Kind] = &[
         name: "groups in ctes",
         sql: |n| ctes(n, |i| format!("SELECT max(device) AS device FROM c{i} GROUP BY device")),
     },
+    Kind {
+        name: "windows in ctes",
+        sql: |n| {
+            ctes(n, |i| {
+                format!("SELECT sum(device) OVER (PARTITION BY device ORDER BY device + {i}) AS device FROM c{i}")
+            })
+        },
+    },
+    Kind {
+        name: "limits in ctes",
+        sql: |n| ctes(n, |i| format!("SELECT device FROM c{i} ORDER BY device + {i} LIMIT 9")),
+    },
+    Kind {
+        name: "asof joins",
+        sql: |n| {
+            joined(n, |i| {
+                format!("ASOF JOIN iot.r t{i} MATCH_CONDITION (t.time >= t{i}.time) ON t.device = t{i}.device")
+            })
+        },
+    },
     Kind { name: "joins", sql: |n| joined(n, |i| format!("JOIN iot.r t{i} ON t.device = t{i}.device")) },
     Kind {
         name: "left joins",
@@ -266,7 +286,8 @@ fn one_query() {
     let given = |name: &str| std::env::var(name).unwrap();
     let kind = [DEEP, LONG, WRONG].into_iter().flatten().find(|k| k.name == given("DEEP_KIND")).unwrap().sql;
     let (_dir, lake) = common::temp_lake();
-    let session = Session::new(lake.clone());
+    // With one partition, everything runs in one task, and so on one stack.
+    let session = Session::with_config(lake.clone(), Session::config().with_target_partitions(1));
     let set = std::env::var("DEEP_LIMIT").map(|limit| format!("SET timelake.max_query_depth = {limit}"));
     block_on(async {
         let rows = common::batch(common::T0, 1, 1, 3, |device, _| f64::from(device));

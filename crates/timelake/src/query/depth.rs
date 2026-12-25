@@ -35,7 +35,7 @@ use crate::property;
 
 /// The default of `max-query-depth`: half of what runs with 2 MB of stack, since a query comes to a thread that has used
 /// some of it. In a debug build, DataFusion takes 4 to 7 times as much for each level.
-const DEFAULT_MAX_QUERY_DEPTH: u64 = if cfg!(debug_assertions) { 80 } else { 500 };
+const DEFAULT_MAX_QUERY_DEPTH: u64 = if cfg!(debug_assertions) { 100 } else { 500 };
 /// The stack that a statement of a few tokens or steps may need.
 const STACK: usize = 256 << 10;
 /// The stack that the parser and what it makes of a statement need for each operator or keyword.

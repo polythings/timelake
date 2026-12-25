@@ -538,7 +538,7 @@ pub static SETTINGS: &[Setting] = &[
         description: "A query with a plan of more levels than this ends with an error before it runs. Each operator in \
                       another one is a level, so a chain such as `a + b + c` has two. A join, a `GROUP BY`, or a filter \
                       on the result of another one is four. Every level takes some of a thread's stack, and a thread \
-                      that has none left ends the whole process: this is what half of 2 MB is enough for (80 in a debug \
+                      that has none left ends the whole process: this is what half of 2 MB is enough for (100 in a debug \
                       build, which takes more). Lists don't count. 0 is no limit.",
     },
     Setting {

@@ -136,7 +136,7 @@ setting turns this off: it changes no answer, and leaves out only requests that 
   so it is checked only if k is above the cap.
   The count is an upper bound: for a filter on one of many series, the rows of all count. So a default would refuse
   queries that return few rows. Rollup refreshes have no cap.
-- `max-query-depth` (default 500, 80 in a debug build) is on, since a thread without stack left ends the whole process.
+- `max-query-depth` (default 500, 100 in a debug build) is on, since a thread without stack left ends the whole process.
   - The parser reads a chain of operators in a loop, and makes a tree as deep as the chain is long. It's parsed and planned
     on a stack of the size it needs (`stacker`), and so are DataFusion's optimizer rules that go down a plan by themselves.
     DataFusion's own `recursive_protection` is on, and covers the other rules and all visitors.
