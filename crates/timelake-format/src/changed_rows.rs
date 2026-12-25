@@ -82,10 +82,10 @@ pub fn changed_times(
     Some(times)
 }
 
-/// A commit that changed rows.
+/// Rows that a commit changed. One that changed rows of several times has several of these.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Change {
-    /// Its sequence number.
+    /// The commit's sequence number.
     commit: i64,
     /// The time of the rows (ms since the epoch); `None` if it isn't known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,10 +152,8 @@ impl ChangedRows {
         };
         let sequences: HashMap<i64, i64> = history.iter().map(|(c, _)| (c.id, c.sequence)).collect();
         for (id, _) in Self::needed(known, history, expired).into_iter().rev() {
-            let times = times.get(&id).map(Vec::as_slice);
-            if times.is_none_or(|t| !t.is_empty()) {
-                next.changes.push(Change { commit: sequences[&id], time: times.and_then(whole_millis) });
-            }
+            let times = times.get(&id).map_or_else(|| vec![None], |t| whole_millis(t).into_iter().map(Some).collect());
+            next.changes.extend(times.into_iter().map(|time| Change { commit: sequences[&id], time }));
         }
         while next.changes.len() > MAX_CHANGES {
             let oldest = next.changes.remove(0);
@@ -175,11 +173,17 @@ impl ChangedRows {
     }
 }
 
-/// From the first to the last of `times` (µs), in whole milliseconds.
-fn whole_millis(times: &[Range<i64>]) -> Option<Range<i64>> {
-    let start = times.iter().map(|t| t.start).min()?;
-    let end = times.iter().map(|t| t.end).max()?;
-    Some(start.div_euclid(1000)..end.saturating_add(999).div_euclid(1000))
+/// `times` (µs) in whole milliseconds, sorted, with those that meet as one.
+fn whole_millis(times: &[Range<i64>]) -> Vec<Range<i64>> {
+    let whole = |t: &Range<i64>| t.start.div_euclid(1000)..t.end.saturating_add(999).div_euclid(1000);
+    let mut times: Vec<_> = times.iter().map(whole).collect();
+    times.sort_unstable_by_key(|t| (t.start, t.end));
+    times.dedup_by(|next, last| {
+        let meet = next.start <= last.end;
+        last.end = if meet { last.end.max(next.end) } else { last.end };
+        meet
+    });
+    times
 }
 
 /// Which rows of a table changed after a commit.
@@ -323,8 +327,8 @@ mod tests {
         assert_eq!(changed_times(OldRows::Changed, [Some(10..31), None], None), None);
         // Nothing says which files it was.
         assert_eq!(changed_times(OldRows::Changed, [], None), None);
-        assert_eq!(whole_millis(&[1_500..2_001, 4_000..5_000]), Some(1..5));
-        assert_eq!(whole_millis(&[-1..500, 600..1_001]), Some(-1..2));
+        assert_eq!(whole_millis(&[4_000..5_000, 1_500..2_001]), [1..3, 4..5]);
+        assert_eq!(whole_millis(&[600..1_001, -1..500, 200..300]), std::iter::once(-1..2).collect::<Vec<_>>());
     }
 
     #[test]
@@ -350,6 +354,18 @@ mod tests {
         assert_eq!(since(2, &now, Some(&second)).expired, [Some(day(3)), Some(day(6)), Some(day(9))]);
         assert_eq!(since(6, &now, Some(&second)).expired, [Some(day(9))]);
         assert!(!since(9, &now, Some(&second)).changed());
+    }
+
+    /// An overwrite can move a reading to another day. The record has both days, and not those between.
+    #[test]
+    fn each_time_that_a_commit_changed_is_recorded() {
+        let expired: HashSet<i64> = (1..=4).collect();
+        let changed = [day(9), day(2), day(3)].map(|t| t.start * 1000..t.end * 1000);
+        let times = HashMap::from([(3, changed.to_vec())]);
+        let known = ChangedRows::updated(None, &commits(6, 1, &[3]), &expired, &times).unwrap();
+        let now = commits(6, 5, &[]);
+        assert_eq!(since(1, &now, Some(&known)).expired, [Some(2 * DAY..4 * DAY), Some(day(9))]);
+        assert_eq!(since(3, &now, Some(&known)), Since::default());
     }
 
     #[test]

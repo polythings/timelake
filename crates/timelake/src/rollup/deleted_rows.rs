@@ -400,6 +400,7 @@ async fn buckets_that_another_process_replaced_first_are_computed_again() {
 /// the week stays: computed again, it would lose the days that were dropped. Queries on the raw table don't use it.
 #[tokio::test]
 async fn a_bucket_with_dropped_days_stays() {
+    away_from_midnight().await;
     let week = days_ago(0).div_euclid(DAY).rem_euclid(7) + 14;
     let days: Vec<i64> = (week - 6..=week).rev().chain([0]).collect();
     let store = before_retention(&WIDTHS, &format!("{}d", week - 3), &days, &[0]).await;

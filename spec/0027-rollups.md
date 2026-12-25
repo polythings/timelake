@@ -207,9 +207,10 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
   - **Which time:** that of the files the snapshot added and removed, by their time bounds, else by their partition, and
     for files with deletes that of the partition. If one of them has neither, any time can have changed.
   - **After expiry, the table's `timelake.changed-rows` tells.** Expiry writes it in the commit that removes the
-    snapshots, in both writers and by the same function: for each such commit its sequence number and the first and last
-    time of its files, up to which commit this goes, and that one's snapshot. It reads the manifests of expired
-    snapshots anyway, to find their files. Of more than 16 changes, the oldest become one, with the time between them.
+    snapshots, in both writers and by the same function: for each such commit its sequence number and the times of its
+    files (one for files whose times meet), up to which commit this goes, and that one's snapshot. It reads the
+    manifests of expired snapshots anyway, to find their files. Of more than 16 times, the oldest become one, with what
+    is between them.
     - The record begins with the first rollup of a table, or with the first maintenance after an upgrade, before anything
       has expired. Otherwise the first gap wouldn't show.
     - It is a property and no entry in the snapshot summary, which each commit would have to carry over: other programs

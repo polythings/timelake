@@ -269,6 +269,7 @@ async fn both_sides_of_a_rollback(store: Arc<FaultyStore>, back_to: i64, held: u
 /// Whatever the order of the commits, no bucket of rows that were rolled back stays (#405).
 #[tokio::test]
 async fn refreshes_from_before_and_after_a_rollback_leave_no_rolled_back_rows() {
+    away_from_midnight().await;
     // The rollup has rows that the rollback takes out, and starts over; or it has none of them, and goes on.
     for (reflected, back_to) in [(2, 0), (1, 1)] {
         let (healthy, snapshots) = three_snapshots(reflected).await;
