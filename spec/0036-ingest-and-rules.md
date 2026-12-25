@@ -155,23 +155,26 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   already are looked at too, since the process that committed them may have ended before it got to the rules. Rows that
   the state has seen are left out; the events that were found in them are in the state.
 - **A batch that is sent again is looked at as the table has it** (`stored.rs`). What is made of it the second time can
-  be something else: a record without a time gets that of its arrival, and a processor can join a table that has changed
-  since. An event would be about a row that isn't there. So the rules get the rows that the first commit added, which
-  the engine reads by the batch's id (`Table::rows_of_batch`), in the order in which they were sent: files are sorted by
-  time.
+  be something else: a record without a time gets that of its arrival, a processor can join a table that has changed
+  since or go by the clock, and the processors can be other ones after a restart. An event would be about a row that
+  isn't there, or missing. So the rules get the rows that the first commit added, which the engine reads by the batch's
+  id (`Table::rows_of_batch`), in the order in which they were sent: files are sorted by time. Rows that aren't among
+  those sent this time come before the first later one of their series.
   - They come from the files that the commit wrote, not from the table as it is now. Those are there as long as the
     commit's snapshot, also after a compaction, and have no rows of other batches: if the rules look at rows, each batch
     with an id is an append of its own.
-  - They are read only if the state doesn't have rows of the batch, or later ones, already. So a source that sends
-    thousands of batches again costs one more listing, unless a process ended between the rows and the state. Rows
-    without a time of their own always look new, since they have that of their arrival.
+  - Only the table can tell whether the rules have seen a batch: neither the rows that are made of it now nor the state
+    say what was stored. So a process reads each batch that comes again, but only once: it keeps the ids of the last
+    10,000 that it has shown to the rules. A source that sends thousands of batches again after a restart costs a few
+    requests for each, eight batches at a time.
+  - Of a batch without any rows this time, the table's newest version tells whether it has some of the first time. One
+    look is for all such batches of a flush.
   - If the snapshot has expired, or its files are gone, nobody can tell the batch's rows from others. The rules then
     look at the rows that were sent, without those that have the time of their arrival, because nobody can tell any
     more which time these have in the table. They have a counter of their own, since an event may be missing. Leaving
-    out the whole batch would lose events, if it comes again long after a process ended. Today this takes a snapshot
-    that expires between two steps of a commit, since a batch that the history doesn't have is written again. With ids
-    that are kept for longer than snapshots ([#48](https://github.com/polythings/timelake/issues/48)), it can happen
-    to every batch that comes late.
+    out the whole batch would lose events, if it comes again long after a process ended. The table knows ids for
+    longer than it keeps snapshots ([#48](https://github.com/polythings/timelake/issues/48)), so this can happen to
+    every batch that comes late.
   - A read that fails is repeated until it works, as an append is, and the batch isn't acknowledged before.
 - **Every incident is raised once and cleared once,** also with several processes on one state, of which any can end or be
   held up at any step (`journal.rs`; `rules/tests.rs` tries it out).
@@ -603,3 +606,5 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-25: a sweep goes by the table's newest version, and not by rows from the future; a batch sent again is looked
   at as the table has it; the events table is created at the start (review of #473)
 - 2026-12-25: the batches of a flush are one commit with their ids, and ids are known for 7 days (#48)
+- 2026-12-25: a batch that is sent again is read from the table also if its processors make other rows of it, or none
+  (#521)

@@ -479,6 +479,12 @@ mod tests {
         let (t, report) = t.maintain(MaintainOptions { expire: false, ..MaintainOptions::default() }).await.unwrap();
         assert_eq!(report.files_rewritten, 2);
 
+        let known = async |t: &Table| {
+            let ids = ["one", "two", "three"].map(String::from);
+            let mut known: Vec<_> = t.find_batches(&ids).await.unwrap().into_keys().collect();
+            known.sort();
+            known
+        };
         let rows = async |t: &Table, id: &str| {
             let rows = t.rows_of_batch(id).await.unwrap()?;
             let rows = arrow::compute::concat_batches(&t.schema(), &rows).unwrap();
@@ -495,6 +501,7 @@ mod tests {
             assert_eq!(rows(t, "one").await.unwrap(), ["2026-01-01T00:00:00Z 1 1.0", "2026-01-02T00:00:00Z 2 3.0"]);
             assert_eq!(rows(t, "two").await.unwrap(), ["2026-01-01T00:00:00Z 1 9.0", "2026-01-01T00:00:00Z 3 4.0"]);
             assert!(rows(t, "three").await.is_none());
+            assert_eq!(known(t).await, ["one", "two"]);
         }
 
         // At most the manifest list and the manifest, and of each of its two files the end and the rows.
@@ -511,7 +518,8 @@ mod tests {
         assert!(!is_about_a_missing_file(&error), "{error:?}");
         store.heal();
         assert!(rows(&reopened, "one").await.is_some());
-        // The files of an expired snapshot are deleted, also if this is a version from before that.
+        // The files of an expired snapshot are deleted, also if this is a version from before that. It knows that the
+        // table has the batch, and that isn't written again.
         let stale = crate::testing::reopen(&store).table("iot.r").await.unwrap();
         let live: Vec<_> = stale.files().await.unwrap().iter().map(|f| f.data_file.file_path().to_string()).collect();
         for path in store.paths().await {
@@ -519,7 +527,9 @@ mod tests {
                 store.delete(&path.as_str().into()).await.unwrap();
             }
         }
-        assert!(rows(&stale, "one").await.is_none());
+        assert_eq!((rows(&stale, "one").await, known(&stale).await), (None, ["one", "two"].map(String::from).to_vec()));
+        let (_, again) = stale.append(&[batch(&[(T0, 1, 1.0)])], named("one")).await.unwrap();
+        assert!(again.commit.duplicate);
     }
 
     #[tokio::test]

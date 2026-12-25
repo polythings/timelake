@@ -6,7 +6,7 @@ import { BackLink } from "@/components/back-link"
 import { ConcurrencyPanel } from "@/components/bench-detail/concurrency-panel"
 import { CostPanel } from "@/components/bench-detail/cost-panel"
 import { ENTRIES_TITLE, EntriesSection } from "@/components/bench-detail/entries-section"
-import { FailedPanel } from "@/components/bench-detail/failed-panel"
+import { FAILED_TITLE, FailedPanel } from "@/components/bench-detail/failed-panel"
 import { IngestContent } from "@/components/bench-detail/ingest"
 import { LivePanel } from "@/components/bench-detail/live-panel"
 import { MaintenancePanel } from "@/components/bench-detail/maintenance-panel"
@@ -27,6 +27,7 @@ import {
   latestByTarget,
   liveRows,
   loadRuns,
+  missing,
   sectionHistory,
   sections,
   type Section,
@@ -110,7 +111,7 @@ async function Results({ workload }: { workload: Workload }) {
   const live = latest.filter((r) => liveRows(r).length > 0)
   const concurrent = latest.filter((r) => r.concurrency.length > 0)
   const costs = latest.filter((r) => costRows(r).length > 0)
-  const failing = latest.filter((r) => failures(r).length > 0)
+  const failing = latest.filter((r) => missing(r).length > 0 || failures(r).length > 0)
   const queryTitle = (s: Section) =>
     // The suite's name without its query count, which the card gives.
     workload.suites.length > 1 ? `${s.suiteLabel.replace(/ \(.*\)$/, "")} · ${s.label}` : s.label
@@ -121,7 +122,7 @@ async function Results({ workload }: { workload: Workload }) {
     ...(live.length ? ["While ingesting"] : []),
     ...(concurrent.length ? ["Concurrent dashboards"] : []),
     ...(costs.length ? ["Cost"] : []),
-    ...(failing.length ? ["Failed or timed out"] : []),
+    ...(failing.length ? [FAILED_TITLE] : []),
     ENTRIES_TITLE,
     OVER_TIME_TITLE,
   ]
@@ -172,9 +173,9 @@ async function Results({ workload }: { workload: Workload }) {
         views={costs.map((r) => ({ run: r, node: <CostPanel run={r} /> }))}
       />
       <ResultSection
-        title="Failed or timed out"
+        title={FAILED_TITLE}
         note="Left out of the rankings above; each query's list says which readers it lost."
-        views={failing.map((r) => ({ run: r, node: <FailedPanel failed={failures(r)} /> }))}
+        views={failing.map((r) => ({ run: r, node: <FailedPanel missing={missing(r)} failed={failures(r)} /> }))}
       />
       <EntriesSection latest={latest} />
       <OverTime runs={runs} latest={latest} workload={workload} />

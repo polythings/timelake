@@ -4,10 +4,10 @@
 // of every HTTP request by a configurable time-to-first-byte (modelling S3 request latency), optionally caps each
 // response's throughput (S3 streams one request at roughly 50–90 MiB/s), and counts requests and response bytes.
 //
-//	s3proxy -listen :59100 -upstream localhost:59000 -admin :59101 -ttfb 20ms -mibps 50
-//	curl localhost:59101/stats            -> {"requests":N,"kinds":{"GET":N,...},"bytes":B,"uploaded":U,"ttfb_ms":20,...}
-//	curl -X POST 'localhost:59101/ttfb?ms=0'
-//	curl -X POST 'localhost:59101/mibps?v=0'   # 0: no cap
+//	s3proxy -listen :29100 -upstream localhost:29000 -admin :29101 -ttfb 20ms -mibps 50
+//	curl localhost:29101/stats            -> {"requests":N,"kinds":{"GET":N,...},"bytes":B,"uploaded":U,"ttfb_ms":20,...}
+//	curl -X POST 'localhost:29101/ttfb?ms=0'
+//	curl -X POST 'localhost:29101/mibps?v=0'   # 0: no cap
 //
 // -listen-uncounted adds a second listener with the same latency and throughput cap whose requests aren't
 // counted: readers that run alongside a measured phase (probes while a system ingests) use it, so the counts stay
@@ -41,10 +41,10 @@ var (
 var wait = time.Sleep
 
 func main() {
-	listen := flag.String("listen", ":59100", "proxy listen address")
+	listen := flag.String("listen", ":29100", "proxy listen address")
 	uncounted := flag.String("listen-uncounted", "", "listen address whose requests aren't counted (optional)")
-	upstream := flag.String("upstream", "localhost:59000", "S3 endpoint")
-	admin := flag.String("admin", ":59101", "stats/admin listen address")
+	upstream := flag.String("upstream", "localhost:29000", "S3 endpoint")
+	admin := flag.String("admin", ":29101", "stats/admin listen address")
 	ttfb := flag.Duration("ttfb", 20*time.Millisecond, "time to first byte added per request")
 	rate := flag.Int64("mibps", 0, "throughput cap per response in MiB/s (0: none)")
 	awsBucket := flag.String("aws-bucket", "", "real S3 or S3 Express bucket (AWS mode)")
@@ -54,7 +54,7 @@ func main() {
 	ttfbMs.Store(ttfb.Milliseconds())
 	mibps.Store(*rate)
 
-	// The admin port last: once it answers, the others are the proxy's (infra/ports.sh waits for it).
+	// The admin port last: once it answers, the others are the proxy's (infra/proxy.sh waits for it).
 	counting, probes := bind(*listen), bind(*uncounted)
 	go serveAdmin(bind(*admin))
 	if *awsBucket != "" {

@@ -53,6 +53,9 @@ pub(crate) trait Destination: fmt::Debug + Send + Sync {
     /// Appends `parts` in one commit, unless some are in the table already.
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError>;
 
+    /// Which of the parts `ids` the newest version of the table has.
+    async fn known(&self, ids: &[String]) -> Result<Vec<bool>, AppendError>;
+
     /// The rows of a part that is in the table, with the values they have there. `None` if they can't be told from
     /// others any more, since the table's history doesn't have that commit.
     async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError>;
@@ -135,6 +138,24 @@ impl Destination for LakeTable {
         let version = table.version();
         *self.lock() = table;
         Ok(if result.commit.duplicate { Appended::AllKnown(version) } else { Appended::Written(version) })
+    }
+
+    async fn known(&self, ids: &[String]) -> Result<Vec<bool>, AppendError> {
+        let known = self.lock().clone();
+        let newest = match known.refresh().await {
+            Ok(newest) => newest,
+            Err(e) => return Err(self.judge(e, &[]).await),
+        };
+        // The next append says what to do about another table with the name.
+        if newest.metadata().uuid() != known.metadata().uuid() {
+            return Ok(vec![false; ids.len()]);
+        }
+        let found = newest.find_batches(ids).await;
+        *self.lock() = newest;
+        match found {
+            Ok(found) => Ok(ids.iter().map(|id| found.contains_key(id)).collect()),
+            Err(e) => Err(self.judge(e, &[]).await),
+        }
     }
 
     async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
