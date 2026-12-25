@@ -7,7 +7,7 @@ use futures::StreamExt;
 
 use super::deleted_rows::{HOUR, change_rows, check_buckets, of_day, refresh_only, refreshed};
 use super::rewritten::rewrite_with;
-use super::tests::{before_retention, check_answers, create_rollup, days, days_ago, maintain, stored};
+use super::tests::{after_rollback, before_retention, check_answers, create_rollup, days, days_ago, maintain, stored};
 use super::*;
 use crate::testing::{
     Cut, FaultyStore, Op, answer, away_from_midnight, batch, change_metadata, faulty_lake, no_maintenance, opts,
@@ -122,6 +122,33 @@ async fn a_first_refresh_that_stopped_leaves_no_old_rows_out() {
             }
             crate::flush().await;
             assert_eq!(stored(&store, "r_hour").await, want, "{cut:?}");
+        }
+    }
+}
+
+/// `CREATE` stopped before it added a rollup to the list of `iot.r`. The table then went back to before the last refresh,
+/// and got late readings for dropped days. The buckets of those days stay, wherever the next refresh stops.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollup_that_is_in_no_list_keeps_dropped_days() {
+    let (healthy, want) = Box::pin(after_rollback()).await;
+    let t = reopen(&healthy).table("iot.r").await.unwrap();
+    let t = t.append(&[days(&[12, 10], 7, &[1])], no_maintenance()).await.unwrap().0;
+    update_properties(&t, |_| Ok((vec![], vec![property::ROLLUPS.into()]))).await.unwrap();
+    crate::flush().await;
+    let whole = healthy.fork();
+    whole.cut(None);
+    assert!(refresh_in_parts(Arc::clone(&whole)).await.unwrap().replaced);
+    let requests = whole.requests();
+    assert_eq!(stored(&whole, "r_hour").await, want[0]);
+    for request in 1..=requests {
+        for takes_effect in [false, true] {
+            let cut = Cut { request, takes_effect, stays_down: true };
+            let store = healthy.fork();
+            store.cut(Some(cut));
+            let _ = refresh_in_parts(Arc::clone(&store)).await;
+            store.cut(None);
+            refresh_in_parts(Arc::clone(&store)).await.unwrap();
+            assert_eq!(stored(&store, "r_hour").await, want[0], "{cut:?}");
         }
     }
 }

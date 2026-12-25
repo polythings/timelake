@@ -1373,7 +1373,7 @@ mod tests {
 
     /// The same table after the retention dropped three days, and after a rollback to before rows that the rollups
     /// have. Also what each of [`WIDTHS`] had before those rows.
-    async fn after_rollback() -> (Arc<FaultyStore>, Vec<String>) {
+    pub(super) async fn after_rollback() -> (Arc<FaultyStore>, Vec<String>) {
         let store = before_retention(&WIDTHS, "8d", &[12, 11, 0], &[12, 10, 0]).await;
         assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 3);
         let mut want = vec![];
