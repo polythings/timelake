@@ -157,7 +157,7 @@ pub(crate) struct LoadArgs {
 
 /// Where the rows go.
 pub(crate) enum Destination<'a> {
-    Table(Table),
+    Table(Box<Table>),
     /// A table that is created with the first commit, so that a file that can't be read leaves nothing behind.
     New {
         lake: &'a Lake,
@@ -344,13 +344,13 @@ impl<'a> Loader<'a> {
     /// The table, which is created if it is a new one.
     async fn table(&mut self) -> Result<Table> {
         let table = match &self.destination {
-            Destination::Table(table) => return Ok(table.clone()),
+            Destination::Table(table) => return Ok(table.as_ref().clone()),
             Destination::New { lake, name, columns, options } => {
                 lake.create_table(*name, &columns.schema, options.clone()).await?
             }
         };
         eprintln!("created {}", table.name());
-        self.destination = Destination::Table(table.clone());
+        self.destination = Destination::Table(Box::new(table.clone()));
         Ok(table)
     }
 
@@ -373,7 +373,7 @@ impl<'a> Loader<'a> {
             check_part(&table, &id, &part)?;
         }
         self.report(&r);
-        self.destination = Destination::Table(table);
+        self.destination = Destination::Table(Box::new(table));
         self.appends += 1;
         self.earlier_rows += self.pending_rows;
         self.pending_rows = 0;

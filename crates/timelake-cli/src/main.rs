@@ -210,7 +210,8 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Create { table, def } => create(&lake, &table, &def).await,
         Cmd::Append { table, files, load } => {
-            load::load_files(Destination::Table(lake.table(&table).await?), &files, &load).await
+            let table = Destination::Table(Box::new(lake.table(&table).await?));
+            Box::pin(load::load_files(table, &files, &load)).await
         }
         Cmd::Import { table, files, def, load } => import(&lake, &table, &files, &def, &load).await,
         Cmd::Sql(args) => sql(lake, args, started).await,
@@ -285,14 +286,14 @@ async fn create(lake: &Lake, table: &str, def: &TableDef) -> Result<()> {
 
 async fn import(lake: &Lake, name: &str, files: &[String], def: &TableDef, load: &LoadArgs) -> Result<()> {
     let destination = match lake.table(name).await {
-        Ok(table) => Destination::Table(table),
+        Ok(table) => Destination::Table(Box::new(table)),
         Err(timelake::Error::NotFound(_)) => {
             let columns = def.columns(files.first().map(String::as_str)).await?;
             Destination::New { lake, name, columns, options: def.options() }
         }
         Err(e) => return Err(e.into()),
     };
-    load::load_files(destination, files, load).await
+    Box::pin(load::load_files(destination, files, load)).await
 }
 
 async fn sql(lake: Lake, args: SqlArgs, started: Instant) -> Result<()> {
