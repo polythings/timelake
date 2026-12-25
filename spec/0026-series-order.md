@@ -56,7 +56,8 @@ contiguous stretch of time, and only the files that overlap merged in series ord
 
 ## Open questions and issues
 
-None open.
+- [#516](https://github.com/polythings/timelake/issues/516) No sort for a `UNION ALL` whose parts have no series, or no
+  time, in common
 
 ## History
 
