@@ -11,7 +11,9 @@ use timelake::arrow::compute::concat_batches;
 use timelake::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use timelake::datafusion::prelude::SessionContext;
 use timelake::text::{Misfit, is_read_as, parse};
-use timelake::{AppendOptions, AppendResult, Chunk, Contract, Lake, Table, TableOptions};
+use timelake::{
+    AppendOptions, AppendResult, Chunk, Contract, Error, Lake, MaintainReport, Table, TableOptions, format_duration,
+};
 
 use crate::ahead::{Ahead, Limits};
 use crate::files::{self, Input};
@@ -300,6 +302,8 @@ struct Loader<'a> {
     commits: usize,
     duplicates: usize,
     rows: usize,
+    /// Rows that the table's retention dropped after these commits.
+    dropped: u64,
 }
 
 impl<'a> Loader<'a> {
@@ -327,6 +331,7 @@ impl<'a> Loader<'a> {
             commits: 0,
             duplicates: 0,
             rows: 0,
+            dropped: 0,
         })
     }
 
@@ -424,6 +429,7 @@ impl<'a> Loader<'a> {
             check_part(&table, &id, &part)?;
         }
         self.report(&r);
+        self.dropped += r.maintenance.as_ref().map_or(0, rows_dropped);
         self.destination = Destination::Table(Box::new(table));
         self.appends += 1;
         self.earlier_rows += self.pending_rows;
@@ -458,9 +464,13 @@ impl<'a> Loader<'a> {
             Some(Err(e)) => format!(", maintenance failed (the append is committed): {e}"),
             None => String::new(),
         };
+        let dropped = match r.maintenance.as_ref().map_or(0, rows_dropped) {
+            0 => String::new(),
+            n => format!(", dropped {n} rows past the retention"),
+        };
         let duplicate = if r.commit.duplicate { " (duplicate batch, skipped)" } else { "" };
         eprintln!(
-            "  commit {}: {} rows, {} files, {:.1} MB, commit {:.0} ms{maintenance}{duplicate} [{:.1}s]",
+            "  commit {}: {} rows, {} files, {:.1} MB, commit {:.0} ms{maintenance}{dropped}{duplicate} [{:.1}s]",
             self.appends,
             r.rows,
             r.files,
@@ -485,6 +495,24 @@ impl<'a> Loader<'a> {
             self.rows as f64 / secs,
             table.version()
         );
+        if self.dropped > 0 {
+            let retention = table.contract().retention.map_or_else(|| "off now".to_owned(), format_duration);
+            eprintln!(
+                "{name}: the table's `retention` ({retention}) dropped {} rows that are older. To load rows that old, make it \
+                 longer first (timelake alter {name} --set retention=<duration>) or turn it off (--unset retention)",
+                self.dropped,
+                name = table.name(),
+            );
+        }
+    }
+}
+
+/// How many rows retention dropped in a run of maintenance, also if it couldn't refresh a rollup.
+fn rows_dropped(maintenance: &timelake::Result<MaintainReport>) -> u64 {
+    match maintenance {
+        Ok(report) => report.rows_dropped,
+        Err(Error::RollupNotRefreshed { report, .. }) => report.rows_dropped,
+        Err(_) => 0,
     }
 }
 

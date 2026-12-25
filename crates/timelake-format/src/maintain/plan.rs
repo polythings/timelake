@@ -207,6 +207,8 @@ pub struct MaintainReport {
     pub partitions_dropped: usize,
     /// Data files dropped by retention.
     pub files_dropped: usize,
+    /// Rows in them, with those of a series and time that a later row had replaced.
+    pub rows_dropped: u64,
     /// The partitions that count as dropped although they are there: Timelake 0.7.0 or older dropped them without a
     /// record, by what the rollups count, and rows arrived for them later. Their buckets in the rollups stay as they
     /// are, and queries on the raw table read its rows. Only the run that begins the record names them.
