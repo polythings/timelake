@@ -247,6 +247,15 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
 | Short windows (rate of change, flatline, z-score, hysteresis) | Small per-series state (last values, running stats) | Affinity via the source's partitioning (Kinesis shard / Kafka partition keyed by series), so one consumer sees a series in order. State is checkpointed with the source offset to object storage or the hot store, and restored on cold start. |
 | Absence of data (heartbeat, missing data) | "Last seen" per series | Can't be triggered by data that never arrives. A **scheduled sweep** (e.g. EventBridge every minute, or a timer in the container) checks the last-value index / hot store for overdue series. |
 
+### Today: the quick start's Lambda handler
+Until the library has a Lambda form, [`examples/aws-lambda`](../examples/aws-lambda) is it: one file that loads readings
+from Kinesis, SQS, and S3 with `Table.append` and the event's own batch id, so a batch that comes again while its id is
+remembered loads nothing twice. It opens the lake in every call, because with Timelake 0.7 and older several functions
+on one table can lose rows ([#256](https://github.com/polythings/timelake/issues/256)), and that makes it unlikely. What
+it can't read goes to `rejected/` in the lake bucket with the reason, before the rest commits, and never fails the
+batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it on AWS and checks every row ([spec
+44](0044-timebench.md)).
+
 ### Scaling
 - Horizontal.
 - Stateless stages scale freely.
@@ -282,6 +291,8 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
 - 2026-10-11: D11 accepted (SPEC.md §13)
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 35; specs regrouped one per feature, with milestones on the roadmap.
+- 2026-12-23: the quick start's Lambda handler is a tested file. The end-to-end run on AWS found #256: an idle
+  function's commits were lost.
 - 2026-12-23: the library: configuration, decoding, SQL processors, buffering, batch ids, dead letters, limits
 - 2026-12-23: processors see the whole client batch, and dead letters have the record as sent (review of #266)
 - 2026-12-23: other processes can commit to a pipeline's table (#256)
@@ -294,6 +305,8 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
 - 2026-12-24: the later of two copies of a row counts, also after a join and with an insertion time that records bring
 - 2026-12-24: rules: range, rate of change, flatline, missing data, and conditions in SQL; events table and state
 - 2026-12-25: serving HTTP is the crate `timelake-service`, shared with the REST catalog (spec 32)
+- 2026-12-25: the quick start's Lambda handler ran end to end on AWS with main (after #276 and #294): all 1,200,000
+  readings are there once, with the lake opened in each call and with it kept open.
 - 2026-12-25: D34 and D35 accepted
 - 2026-12-25: a sweep goes by the table's newest version, and not by rows from the future; a batch sent again is looked
   at as the table has it; the events table is created at the start (review of #473)
