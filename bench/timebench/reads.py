@@ -264,6 +264,8 @@ def run(workload: Workload, places: Sequence[Place], stream: Stream, state: str 
     }
     if "timelake" in chosen:
         header["builds"] = meta.builds(config.timelake_cli)
+    if config.timelake_settings:
+        header["reader_settings"] = dict(config.timelake_settings)
     if config.timelake_options:
         header["reader_options"] = dict(config.timelake_options)
     for record in (header, *records, {"kind": "end", "differing": differing(answers)}):
