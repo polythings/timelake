@@ -145,10 +145,25 @@ fn numbers_keep_their_value() {
     assert_eq!(one(&d, "d", "\"NaN\"").unwrap(), "NaN");
     assert_eq!(one(&d, "s", "1.10").unwrap(), "1.10");
     assert_eq!(one(&d, "s", r#"{"a": [1,  2]}"#).unwrap(), r#"{"a": [1,  2]}"#);
-    assert_eq!(one(&d, "s", r#""caf\u00e9 \n""#).unwrap().chars().next(), Some('c'));
     assert_eq!(one(&d, "b", "\"true\"").unwrap(), "true");
     assert!(one(&d, "b", "1").unwrap_err().ends_with("1 isn't true or false"));
     assert_eq!(one(&d, "i", "null").unwrap(), "");
+}
+
+#[test]
+fn a_text_can_have_escapes() {
+    let d = decoder("{}");
+    for (written, text) in [
+        (r#""""#, ""),
+        (r#""café""#, "café"),
+        (r#""caf\u00e9""#, "café"),
+        (r#""a \"b\"""#, r#"a "b""#),
+        (r#""a\\""#, r"a\"),
+        (r#""{\"a\": 1}""#, r#"{"a": 1}"#),
+    ] {
+        assert_eq!(one(&d, "device", written).unwrap(), text, "{written}");
+    }
+    assert!(one(&d, "device", r#""\ud800""#).unwrap_err().contains("not JSON text"));
 }
 
 /// A whole number that the column can't hold isn't the nearest one that it can. A fraction is
@@ -629,9 +644,9 @@ fn a_batch_that_takes_too_much_memory_is_rejected_whole() {
         assert!(whole.reason.contains("limits.max_held_bytes"), "{}", whole.reason);
         // Kept as it came: written out it would take as much.
         assert!(
-            payload.whole(&Budget::new(LIMIT)).len() < 2_000_000,
+            payload.whole(&mut Budget::new(LIMIT)).len() < 2_000_000,
             "{} bytes",
-            payload.whole(&Budget::new(LIMIT)).len()
+            payload.whole(&mut Budget::new(LIMIT)).len()
         );
     }
 }
@@ -725,7 +740,7 @@ fn a_payload_kept_as_arrow_has_each_batch_with_its_own_columns() {
         batch([("device", text("b")), ("v", text("2")), ("nope", union(vec![2]))]),
         batch([("v", text("3")), ("device", text("c")), ("nope", union(vec![3]))]),
     ];
-    let whole = Payload::Arrow(batches.to_vec()).whole(&Budget::new(LIMIT));
+    let whole = Payload::Arrow(batches.to_vec()).whole(&mut Budget::new(LIMIT));
     let (mut rest, mut kept) = (whole.as_ref(), vec![]);
     while !rest.is_empty() {
         kept.extend(StreamReader::try_new(&mut rest, None).unwrap().map(Result::unwrap));

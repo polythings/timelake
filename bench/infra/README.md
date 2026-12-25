@@ -29,9 +29,10 @@ Each run covers three storage targets, all on the same machine:
 
 All S3 traffic goes through `tools/s3proxy` in AWS mode:
 - Engines keep reading `s3://bench/...` over plain HTTP with dummy keys. The proxy maps that path to the real bucket and re-signs each request (SigV4; `CreateSession` for S3 Express).
-- It counts requests by kind (GET, HEAD, LIST, PUT, ...) and the bytes returned. Those counts give the per-query request cost. Probes that run while a system ingests use its uncounted listener (`:59102`), so the ingest counts are the writer's alone.
+- It counts requests by kind (GET, HEAD, LIST, PUT, ...) and the bytes returned. Those counts give the per-query request cost. Probes that run while a system ingests use its uncounted listener (`:29102`), so the ingest counts are the writer's alone.
 - Each client connection gets its own upstream TLS connection, so a fresh process pays the same connection setup it would pay talking to S3 directly.
-- `ports.sh` keeps Linux from giving the ports of the proxies and the database servers to outgoing connections, and starts the proxies: a stage ends with the proxy's message if one can't start.
+- `proxy.sh` starts the proxies: a stage ends with the proxy's message if one can't start.
+- The ports of the proxies and the database servers are below 32768. Linux gives outgoing connections the ports from there to 60999, and such a connection could have the port that a server needs.
 - `remote.sh direct` measures what the proxy itself adds, by running plain DuckDB straight against S3.
 
 ```bash
@@ -63,9 +64,15 @@ GitHub Actions on `main` can assume to start it, run commands on it and read its
 2. **collect** (hourly, Monday to Friday): copy the finished run files that aren't in `bench/results/runs` yet from
    the bucket and, with the website's copy, push them to the `bench/runs` branch and keep one pull request open for
    them (`main` takes changes only through pull requests). Merging it publishes the runs. A run file already in the
-   repository is never replaced.
+   repository is never replaced. The pull request lists each system (or reader) of a run that has no results in it, with
+   the error, and the job shows the same as warnings. The file of a run that broke off has no end record. It isn't
+   copied, and once it hasn't changed for a day, the job warns about it with its last record. To end the warning,
+   publish the file by hand (`bench/results/runs`), or delete it from the bucket.
 
-On Tuesdays and Fridays, the job "Look for a start that never came" fails if GitHub skipped the start of the day before.
+With each collect, the job "Look for a run that never came or broke off" (`weekly.sh missed`) looks at the newest start
+since the day before. It fails if the run left the mark `.failed` with its logs in the bucket, or if the instance has
+stopped and there is no mark at all. On Tuesdays and Fridays it also fails if there was no start, or only one that
+failed. `STACK=timelake-bench-weekly bench/infra/fetch.sh` copies the logs (and all run files).
 
 Same machine, workloads and pinned competitor versions every week, so the history shows Timelake's changes. Stopped,
 the instance costs only its 100 GB EBS volume.

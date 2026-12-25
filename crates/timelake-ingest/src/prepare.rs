@@ -20,6 +20,7 @@ use crate::commit::{Origin, Ready};
 use crate::config::{Config, InputConfig, PushConfig};
 use crate::dead_letter::Letter;
 use crate::decode::{self, Decoder, Place, Rejected, Whole, joined, together};
+use crate::destination::AppendError;
 use crate::error::{Error, Result, panic_message};
 use crate::gauge::Share;
 use crate::halves::Halves;
@@ -63,6 +64,15 @@ impl Steps {
 
     pub(crate) fn current(&self) -> Arc<Preparer> {
         self.current.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The rules for the schema `table` has, while batches are still read into the one that it had.
+    pub(crate) async fn rules_on(&self, table: &Table) -> Result<Option<Arc<Rules>>, AppendError> {
+        let rules = Rules::new(&self.lake, &self.config, &self.counters, table).await;
+        rules.map(|rules| rules.map(Arc::new)).map_err(|e| match e {
+            Error::Engine(e) => AppendError::Retry(e),
+            e => AppendError::Never(e.to_string()),
+        })
     }
 
     /// Reads batches into the schema `table` has from now on. Errs if the configuration doesn't
@@ -189,7 +199,7 @@ impl Preparer {
     /// fails, the halves are tried, until the messages at fault are alone: they only came together
     /// because they arrived at the same time. All of them share the memory that a batch may take.
     async fn messages(&self, source: &Source, messages: &[Message], origin: &Origin, room: &Arc<Room>) -> Prepared {
-        let (mut done, mut taken) = (vec![], 0);
+        let (mut done, mut failed, mut taken) = (vec![], vec![], 0);
         let mut halves = Halves::new(messages.len(), messages.len());
         while let Some(range) = halves.pop() {
             let some = &messages[range.clone()];
@@ -199,15 +209,18 @@ impl Preparer {
                     taken += held(&prepared.rows) + prepared.rejected.iter().map(Rejected::size).sum::<usize>();
                     done.push((range.start, prepared));
                 }
-                Err(Whole { records, reason }) if !halves.split(&range) => {
-                    let text = || messages[range.start].payload.whole(&Budget::after(0, room.clone()));
-                    let text = catch_unwind(AssertUnwindSafe(text))
-                        .unwrap_or_else(|panic| format!("can't be written: {}", panic_message(&*panic)).into());
-                    let rejected = vec![Rejected::whole(0, records, &reason, text)];
-                    done.push((range.start, Prepared { rejected, ..Prepared::default() }));
-                }
+                Err(whole) if !halves.split(&range) => failed.push((range.start, whole)),
                 Err(_) => {}
             }
+        }
+        // Written last, or their texts would take the room of messages that can be stored.
+        let mut budget = Budget::after(taken, room.clone());
+        for (first, Whole { records, reason }) in failed {
+            let text = || messages[first].payload.whole(&mut budget);
+            let text = catch_unwind(AssertUnwindSafe(text))
+                .unwrap_or_else(|panic| format!("can't be written: {}", panic_message(&*panic)).into());
+            let rejected = vec![Rejected::whole(0, records, &reason, text)];
+            done.push((first, Prepared { rejected, ..Prepared::default() }));
         }
         done.sort_unstable_by_key(|(first, _)| *first);
         let mut all = Prepared::default();

@@ -702,6 +702,10 @@ pub struct LimitsConfig {
     /// Batches decoded at the same time (default 4). Each may take an equal part of what one batch may
     /// take. One that needs more waits until everything before it is committed, and then has all of it.
     /// With 1, no batch has to wait, and none is decoded beside another.
+    ///
+    /// A batch that waits holds a thread of the runtime's blocking pool, and the commit that it waits for needs
+    /// one too. So tokio's `max_blocking_threads` (512 by default) has to be higher than this, or the pipeline
+    /// can stand still.
     pub max_decoding_batches: usize,
     /// How many records of one batch are looked for that a processor or a conversion of Arrow rows
     /// fails on (default 1,000). They are found by trying halves of the batch, which costs about

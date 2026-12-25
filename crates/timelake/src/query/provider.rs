@@ -1,7 +1,7 @@
 //! A Timelake table as a DataFusion table: pruned Parquet scans, or the last-value index.
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -38,7 +38,10 @@ use parquet::file::metadata::ParquetMetaData;
 use timelake_format::rows::ASCENDING;
 use timelake_format::{Contract, ReadDedupStrategy};
 
-use super::dedup::{DedupExec, Keep, RANK, Split, SplitBy, order_of_groups, overlapping_groups, series_values};
+use super::dedup::{
+    DedupExec, InOrder, Keep, RANK, Split, SplitBy, apart_in_time, may_lack_times, order_of_groups, overlapping_groups,
+    series_values, time_span,
+};
 use super::in_list::{InList, SplitInLists, access_plan, long_in_lists};
 use super::nested::with_nested_casts;
 use super::newest::{Newest, NewestFirstExec};
@@ -47,6 +50,7 @@ use super::scan_files::ScanFiles;
 use super::series_order::Order;
 use super::settings::{FILTER_PUSHDOWN, IN_LIST_PRUNING, READ_DEDUP, READ_DEDUP_STRATEGY};
 use super::stats::{FileStats, file_statistics};
+use crate::error::Error;
 use crate::storage::Storage;
 use crate::summary;
 use crate::table::{LiveEntry, Table};
@@ -137,8 +141,24 @@ impl TimelakeProvider {
         (source.table_provider.as_ref() as &dyn Any).downcast_ref()
     }
 
-    /// Plans the scan of `table`, the version this provider was planned with or a newer one with
-    /// the same schema, and counts what that considers and skips.
+    /// Where a query's columns, those at `projection` and in `filters`, are in the newer version `current`. An error if one
+    /// of them isn't the same column there: the query was planned with this version, and can mean another one by the name.
+    fn columns_in(&self, current: &Table, projection: Option<&Vec<usize>>, filters: &[Expr]) -> DfResult<Vec<usize>> {
+        let (planned, current) = (self.table.schema(), current.schema());
+        let find = |name: &str| match current.column_with_name(name) {
+            // The field id and the type are the same too.
+            Some((i, field)) if planned.field_with_name(name).is_ok_and(|planned| planned == field) => Ok(i),
+            _ => Err(DataFusionError::from(Error::Outdated(format!("the column {name} of {}", self.table.name())))),
+        };
+        for column in filters.iter().flat_map(Expr::column_refs) {
+            find(&column.name)?;
+        }
+        let read = projection.map_or_else(|| (0..planned.fields().len()).collect(), Clone::clone);
+        read.into_iter().map(|i| find(planned.field(i).name())).collect()
+    }
+
+    /// Plans the scan of `table`, the version this provider was planned with or a newer one that has the columns at
+    /// `projection` too, and counts what that considers and skips.
     async fn scan_version(
         &self,
         table: &Table,
@@ -354,17 +374,15 @@ impl<'a> Scan<'a> {
     async fn newest(&self, newest: Newest) -> DfResult<Arc<dyn ExecutionPlan>> {
         let Scan { table, .. } = *self;
         let files = table.files().await?;
-        let mut partitions: BTreeMap<Option<i32>, (i64, Vec<LiveEntry>)> = BTreeMap::new();
-        for f in files.iter().cloned() {
-            let entry = partitions.entry(crate::write::file_partition(&f.data_file)).or_insert((i64::MIN, vec![]));
-            entry.0 = entry.0.max(if newest.nulls_first && may_lack_times(table, &f) {
-                i64::MAX
-            } else {
-                time_bounds(table, &f).1
-            });
-            entry.1.push(f);
-        }
-        let mut partitions: Vec<(i64, Vec<LiveEntry>)> = partitions.into_values().collect();
+        let newest_time = |f: &LiveEntry| {
+            if newest.nulls_first && may_lack_times(table, f) { i64::MAX } else { time_span(table, f).1 }
+        };
+        let partition = |of_it: Vec<usize>| {
+            let last = of_it.iter().map(|&i| newest_time(&files[i])).max().unwrap_or(i64::MIN);
+            (last, of_it.into_iter().map(|i| files[i].clone()).collect())
+        };
+        let mut partitions: Vec<(i64, Vec<LiveEntry>)> =
+            apart_in_time(table, &files).into_iter().map(partition).collect();
         partitions.sort_by_key(|(newest, _)| std::cmp::Reverse(*newest));
         let scans = partitions
             .into_iter()
@@ -417,9 +435,7 @@ impl<'a> Scan<'a> {
             filters.iter().filter(|e| e.column_refs().iter().all(|c| keys.contains(&c.name))).cloned().collect();
         let keep = self.prune(files, &on_keys)?;
         let files = kept(files, &keep);
-        let schema = table.schema();
-        let key_indices = keys.iter().map(|k| schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
-        let overlapping = overlapping_groups(&schema, &key_indices, &files);
+        let overlapping = overlapping_groups(table, &files)?;
         let mut grouped = vec![false; files.len()];
         for &i in overlapping.iter().flatten() {
             grouped[i] = true;
@@ -503,7 +519,7 @@ impl<'a> Scan<'a> {
         let size = |f: &LiveEntry| f.data_file.file_size_in_bytes();
         let per_group = files.iter().map(size).sum::<u64>().div_ceil(n.max(1) as u64).max(1);
         match spread {
-            Spread::InTime => files.sort_by_cached_key(|f| time_bounds(table, f)),
+            Spread::InTime => files.sort_by_cached_key(|f| time_span(table, f)),
             Spread::BySize => files.sort_by_key(|f| std::cmp::Reverse(size(f))),
         }
         let mut groups: Vec<Vec<PartitionedFile>> = vec![vec![]; n];
@@ -699,12 +715,8 @@ const CONCURRENT_PARTITION_SCANS: usize = 16;
 /// Which of `files` could give a series' rows out of time order: they overlap another on the series
 /// and time, or aren't sorted.
 fn out_of_order(scan: &Scan<'_>, files: &[LiveEntry]) -> DfResult<Vec<bool>> {
-    let table = scan.table;
     let mut merge: Vec<bool> = files.iter().map(|f| !scan.in_key_order(f)).collect();
-    let schema = table.schema();
-    let keys = table.contract().sort_columns();
-    let key_indices = keys.iter().map(|k| schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
-    for &i in overlapping_groups(&schema, &key_indices, files).iter().flatten() {
+    for &i in overlapping_groups(scan.table, files)?.iter().flatten() {
         merge[i] = true;
     }
     Ok(merge)
@@ -720,7 +732,7 @@ fn around(
     if merged.is_empty() {
         return (merged, files, vec![]);
     }
-    let bounds = |f: &LiveEntry| time_bounds(table, f);
+    let bounds = |f: &LiveEntry| time_span(table, f);
     let (mut lo, mut hi) = merged.iter().map(bounds).fold((i64::MAX, i64::MIN), |(l, h), (a, b)| (l.min(a), h.max(b)));
     let mut rest = files;
     loop {
@@ -739,21 +751,6 @@ fn around(
     }
     let (before, after) = rest.into_iter().partition(|f| bounds(f).1 < lo);
     (merged, before, after)
-}
-
-/// The bounds of `f`'s time column (the widest where its manifest entry lacks them).
-pub(super) fn time_bounds(table: &Table, f: &LiveEntry) -> (i64, i64) {
-    let (lo, hi) = table.time_field_id().map_or((None, None), |id| f.time_bounds(id));
-    (lo.unwrap_or(i64::MIN), hi.unwrap_or(i64::MAX))
-}
-
-/// Whether rows of the file may have no time: the table allows it, and the file's manifest entry doesn't say that none is
-/// null.
-fn may_lack_times(table: &Table, f: &LiveEntry) -> bool {
-    let schema = table.schema();
-    let time = table.contract().time_column.as_ref().and_then(|time| schema.field_with_name(time).ok());
-    time.is_some_and(Field::is_nullable)
-        && table.time_field_id().is_some_and(|id| f.data_file.null_value_counts().get(&id) != Some(&0))
 }
 
 /// What [`Scan::select_files`] picks: the files to scan as they are, the groups of files to
@@ -887,6 +884,9 @@ impl Ranked {
         let read_schema = plan.schema();
         let mut ordering = rank_ordering(&read_schema, &order)?;
         ordering.push(PhysicalSortExpr::new(Arc::new(Column::new_with_schema(ROW, &read_schema)?), ASCENDING));
+        // A filter can fix a float in the order without telling its two zeros apart (#343).
+        let floats = order_of_groups(&read_schema, ordering.clone()) != ordering;
+        let plan = if floats { Arc::new(InOrder::new(plan, None)) } else { plan };
         let sorted = Arc::new(SortExec::new(ordering, plan).with_preserve_partitioning(true));
         project(sorted, read_schema.fields().len() - 1)
     }
@@ -930,11 +930,12 @@ impl TableProvider for TimelakeProvider {
             tokio::join!(self.table.is_stale(), self.scan_version(&self.table, state, projection, filters, limit));
         let (plan, counters) = if stale.map_err(|e| DataFusionError::External(Box::new(e)))? {
             let current = self.table.lake().load(self.table.name()).await?;
-            if current.schema() != self.table.schema() {
-                let name = self.table.name();
-                return Err(DataFusionError::Plan(format!("{name} changed while the query was planned; run it again")));
+            if current.schema() == self.table.schema() {
+                self.scan_version(&current, state, projection, filters, limit).await?
+            } else {
+                let projection = self.columns_in(&current, projection, filters)?;
+                self.scan_version(&current, state, Some(&projection), filters, limit).await?
             }
-            self.scan_version(&current, state, projection, filters, limit).await?
         } else {
             planned?
         };

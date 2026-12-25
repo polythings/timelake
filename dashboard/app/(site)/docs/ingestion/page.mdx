@@ -262,7 +262,7 @@ At `service.listen`, `127.0.0.1:9464` by default, it answers:
 
 - **`/health`** with 200 while the process runs
 - **`/ready`** with 200 while the pipeline can commit, and with 503 while a table can’t be read or written, or the service is stopping
-- **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, events of [rules](#rules), failures, and what the pipeline holds, and [for each stream](/docs/ingestion/kinesis#metrics) how far the table is behind it
+- **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, events of [rules](#rules), rules that lack a column, failures, what the pipeline holds, and [for each stream](/docs/ingestion/kinesis#metrics) how far the table is behind it
 
 These paths need no token, and show no data and nothing of the configuration.
 
@@ -286,6 +286,11 @@ A pipeline that stopped refuses new batches, `committed` and `close` return an e
 
 With `when_replaced: continue` under `outputs.table`, the pipeline goes on when its table was dropped and created again: the rows it holds and all later ones go into the new table, if they fit it and the configuration works with it. The default is `stop`, because somebody made the new table, perhaps for other data. With `continue`, nothing that is in the new table is lost, but it also gets the rows that were meant for the old one. It isn’t possible with a [Kinesis input](/docs/ingestion/kinesis#how-far-it-has-read). A batch that was written to the old table and is sent again is written to the new one too. While there is no table at all, the pipeline still stops.
 
+[Rules](#rules) don’t stop the pipeline:
+
+- **A rule reads a column that was dropped or renamed.** The records are stored, and the other rules go on. Nothing is compared with this one until the column is back or the configuration is changed. `stats().failing_rules` and the log have the reason, and `/metrics` has their number, `timelake_ingest_failing_rules`. A pipeline that is opened again does the same. A rule with a column that the table never had is an error when the pipeline opens.
+- **A column of the series key gets a wider type**, such as `long` instead of `int`. The same column of the [events table](#the-events-table) gets it too.
+
 ## Limits
 
 `push` refuses a batch at once if the pipeline already holds too much, before doing any work on it. Nothing of a refused batch is kept, so it can be sent again. The limits are set under `limits`:
@@ -300,11 +305,25 @@ With `when_replaced: continue` under `outputs.table`, the pipeline goes on when 
 
 `PushError::Full` means try later. `PushError::TooLarge` means the batch alone is over `max_held_bytes`, or over 1 GiB, the most one batch can have.
 
-**The process needs more memory than `max_held_bytes`**, which covers what waits for a commit, but not sorting and encoding the rows, or the compaction that runs after some commits. In a test on macOS with the defaults, over HTTP and with more requests than the pipeline could take, the highest peak was 1.4 GiB, so plan 2 GiB for a pipeline. With `max_held_bytes: 128MiB` the highest was 1.0 GiB, and as many rows were accepted. A higher limit lets more senders wait, and doesn’t make commits faster. [More numbers](https://github.com/polythings/timelake/issues/270#issuecomment-8043548235).
+**The process needs more memory than `max_held_bytes`.** Measured on Linux with 32 cores and the default settings, with more messages than the pipeline could take, in three runs of 90 seconds each:
 
-Rows can take far more memory than the text they came from: `{}` is a row of nulls, and [100,000 readings in one message](#records-inside-a-message) each get the fields around them. The pipeline counts while it reads, and stops at `max_held_bytes` (or 1 GiB) for one batch. A message that takes more is one dead letter, stored as it was sent. If a batch has several messages, those that still fit are stored, and each of the others is a dead letter. Rejected records count too, with their reason and their text. Values from `set` and the fields [around a record](#records-inside-a-message) count in each row. A compressed message in an [envelope](#records-inside-a-message) is rejected if it is over the same limit once it is decompressed. Arrow batches that you `push` count with all the memory that they keep; if you push a few rows of a large batch, the pipeline copies them.
+| Messages | Highest peak | With `MALLOC_ARENA_MAX=2` |
+|---|---|---|
+| Ordinary ones, 50,000 rows each | 1.8 GiB | 0.4 GiB |
+| The same, messages of under 1 MB that make rows of up to 1 GB, and messages of 1 MB that can’t be read, all at once | 5.4 GiB | 1.6 GiB |
 
-**A batch that needs more than its part waits.** Batches that are read at the same time share the limit: with the defaults, each of the four may take 64 MiB. One that needs more makes the pipeline commit everything that arrived before it, and then has the whole limit. The batches after it wait, too. So if most batches make more than 64 MiB of rows, send smaller ones, raise `max_held_bytes`, or lower `max_decoding_batches`. With 1, batches are read one after the other, and none has to wait for a commit.
+So plan 2 GiB for a process, or 6 GiB if anybody can send it anything. The peak has these parts:
+
+- **What the pipeline holds**, up to `limits.max_held_bytes`. While a column of one large message grows, it can take three times that for a moment.
+- **The engine’s [metadata cache](/docs/storage#metadata-cache)**, up to `timelake_metadata_cache_bytes` under `storage`, 256 MiB by default.
+- **Each commit:** sorting and encoding the rows, the last-value index, and the compaction that runs after some commits. None of them has a limit. Compaction reads a number of rows at a time, so it takes most for a dead-letter table with large messages. `max_held_bytes` is a limit for reading: the commit of a dead letter takes about nine times the message’s size on top ([#539](https://github.com/polythings/timelake/issues/539)).
+- **What the allocator keeps.** This is most of the peak on Linux with glibc: its allocator has up to eight pools for each core, and memory that is freed in one isn’t used by another. The environment variable `MALLOC_ARENA_MAX` sets how many pools it has at most. With 2, no fewer rows were taken in these tests. It does nothing with musl or on macOS.
+
+A higher `max_held_bytes` lets more senders wait, and doesn’t make commits faster. [All numbers](https://github.com/polythings/timelake/issues/526).
+
+Rows can take far more memory than the text they came from: `{}` is a row of nulls, and [100,000 readings in one message](#records-inside-a-message) each get the fields around them. The pipeline counts while it reads, and stops at `max_held_bytes` (or 1 GiB) for one batch. A message that takes more is one dead letter, stored as it was sent. If a batch has several messages, those that still fit are stored, and each of the others is a dead letter. Rejected records count too, with their reason and their text. Values from `set` and the fields [around a record](#records-inside-a-message) count in each row. What is [around records](#records-inside-a-message) is kept while they are read: a compressed message in its decompressed form, and 40 bytes for each field. A message for which that is over the same limit is rejected. Arrow batches that you `push` count with all the memory that they keep; if you push a few rows of a large batch, the pipeline copies them.
+
+**A batch that needs more than its part waits.** Batches that are read at the same time share the limit: with the defaults, each of the four may take 64 MiB. One that needs more makes the pipeline commit everything that arrived before it, and then has the whole limit. The batches after it wait, too. If most batches make more than 64 MiB of rows, send smaller ones, lower `max_decoding_batches`, or raise `max_held_bytes`. Twelve batches of 132 MB took 15 s with the defaults on a machine with 8 cores, 11 s with a `max_decoding_batches` of 2, which took no more memory, and 11 s with a `max_held_bytes` of 512 MiB, which took up to 0.4 GiB more. With a `max_decoding_batches` of 1, batches are read one after the other, and none has to wait for a commit. A program that runs the pipeline in a tokio runtime of its own needs `max_blocking_threads` (512 by default) to be higher than `max_decoding_batches`: a batch that waits holds one of these threads, and the commit needs one too.
 
 What a [processor](#processors) makes of a batch is counted only once it is there, so the pipeline can hold more than `max_held_bytes` for a while. It then refuses new batches until it is below the limit again. A query that makes many rows of a record, such as one with `unnest` or a join, therefore needs memory that the limit doesn’t cover. If the number of rows comes from the record, as in `unnest(range(0, n))`, whoever sends it decides how much: check the number in a `WHERE` first.
 
@@ -332,7 +351,7 @@ A value that a column can’t hold is rejected instead of being changed. `3.0` f
 Two kinds of values are rounded:
 
 - **Fractions in `float` and `double` columns** become the nearest value the type has, as in any program: `0.1` isn’t exact in either. That goes for numbers in JSON and in text. An Arrow column that already has a type isn’t rounded: a `Float64` value goes into a `float` column only if it has the same value there, and `0.1` doesn’t. Whole numbers are exact or rejected, so `9007199254740993` doesn’t fit a `double`, which has only the numbers next to it. Use a `long` or a `decimal` column for those.
-- **Times** are stored in microseconds, and finer digits are cut off.
+- **Times** in JSON, line protocol, and numbers are stored in microseconds, and finer digits are cut off. An Arrow column with finer digits, as `timestamp[ns]` or as text, is rejected.
 
 ### Records inside a message
 
@@ -469,9 +488,9 @@ Only rows of the same series make a row late. So what a device that was offline 
 - **The readings it kept, in their order:** each is looked at. The events are written when the readings arrive, with the times of the readings, however far other devices are ahead.
 - **What it measures now, and then what it kept:** the kept readings are late. They are stored and raise nothing.
 
-A batch that is sent again is looked at as the table has it, since the process that stored it may have ended before the rules got to it. For example, a record without a time keeps the time at which it first arrived. Rows that the rules have already looked at are late, so they change nothing.
+A batch that is sent again is looked at as the table has it, since the process that stored it may have ended before the rules got to it. For example, a record without a time keeps the time at which it first arrived. If a processor makes other rows of the batch this time, or none, because it goes by the clock or by a table that has changed, the rows of the first time count. Rows that the rules have already looked at are late, so they change nothing.
 
-Its rows can’t be told from others once its commit is no longer in [the table’s history](#where-the-guarantee-ends). The rules then look at the records that have a time of their own. Those without one are left out, because nobody can tell any more which time they have in the table. If the rules hadn’t seen them the first time, an event is missing. So they have a count of their own, `stats().rule_unknown_times`, and a warning in the log.
+Its rows can’t be told from others once its commit is no longer in [the table’s history](#where-the-guarantee-ends). The rules then look at the records that have a time of their own. Those without one are left out, because nobody can tell any more which time they have in the table. If the rules hadn’t seen them the first time, an event is missing. So they have a count of their own, `stats().rule_unknown_times`, and a warning in the log. A batch of which the processors leave no rows any more is acknowledged then as if it had never had some, and nothing counts it.
 
 ### The events table
 
@@ -521,7 +540,8 @@ On object storage, each flush with newer rows makes these requests besides those
 |---|---|
 | 1 PUT, 2 listings, 1 deletion | the state |
 | 1 listing, and a commit to the events table | the events, if something was found |
-| 1 listing, and about 5 GETs for each batch | batches that are sent again. The GETs are only for those with rows that the rules haven’t seen, or without a time |
+| about 5 GETs for each batch | batches that are sent again and that this process hasn’t shown to the rules yet |
+| 1 listing | all batches with an id of which the processors leave no rows: the table may have some of the first time |
 
 For example, a pipeline that gets rows all the time and commits them every 10 seconds, the default, writes 8,640 files and lists the folder 17,280 times a day. On S3, at $0.005 for 1,000 of these requests, that is about $4 a month. Deletions are free there. A larger `buffer.max_age` makes it less.
 

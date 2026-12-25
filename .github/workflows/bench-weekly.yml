@@ -8,7 +8,7 @@ name: Weekly benchmark
 
 # GitHub starts scheduled workflows late, or skips them, when it is busy, most of all on the full hour. Hence the odd
 # minutes. A start can still be hours late (in December 2026, 6 and 8 hours), and of the hourly collects about 4 a day
-# ran. "missed" fails the day after a start that never came.
+# ran. "missed" fails the day after a start that never came, and once a run has failed or broken off.
 on:
   schedule:
     - cron: "13 6 * * 1" # start weekly: Mondays 06:13 UTC
@@ -96,31 +96,41 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add bench/results/runs dashboard/data
           git diff --cached --quiet && { echo "no new runs"; exit 0; }
+          body=$RUNNER_TEMP/body.md
+          {
+            echo "Finished runs from the weekly benchmark (bench/results/runs) and the website's copy. Updated by each hourly collect; merge to publish them on timelake.dev/benchmarks."
+            echo
+            git diff --cached --name-only --diff-filter=A -- bench/results/runs | xargs bun dashboard/scripts/run-gaps.ts
+          } > "$body"
+          grep "^- " "$body" | sed 's/^- /::warning title=No results::/' || true
           git switch -c "$BRANCH"
           git commit -m "Bench: runs collected $(date -u +%F)"
           git push --force origin "HEAD:refs/heads/$BRANCH"
-          if [ -z "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
-            gh pr create --base main --head "$BRANCH" --title "Bench: new benchmark runs" \
-              --body "Finished runs from the weekly benchmark (bench/results/runs) and the website's copy. Updated by each hourly collect; merge to publish them on timelake.dev/benchmarks."
+          number=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')
+          if [ -n "$number" ]; then
+            gh api --silent --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$number" -F "body=@$body"
+          else
+            gh pr create --base main --head "$BRANCH" --title "Bench: new benchmark runs" --body-file "$body"
           fi
 
   missed:
-    name: Look for a start that never came
+    name: Look for a run that never came or broke off
     if: vars.BENCH_ROLE_ARN != '' && github.event.schedule == '43 * * * 1-5'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: read # list this workflow's runs
+      contents: read
+      id-token: write # assume the benchmark role in AWS
     steps:
-      - env:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.BENCH_ROLE_ARN }}
+          aws-region: us-east-2
+      - run: bench/infra/weekly.sh missed
+        env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          case "$(date -u +%u)" in 2 | 5) ;; *) echo "no start was due yesterday"; exit 0 ;; esac
-          since=$(date -u -d yesterday +%F)
-          for run in $(gh run list --workflow bench-weekly.yml --created ">=$since" --limit 100 --json databaseId --jq '.[].databaseId'); do
-            started=$(gh run view "$run" --json jobs --jq '.jobs[] | select(.name == "Start the run" and .conclusion != "skipped") | .name')
-            if [ -n "$started" ]; then echo "started by run $run"; exit 0; fi
-          done
-          echo "::error::GitHub skipped the start that was due on $since. Start it by hand: Actions, Weekly benchmark, Run workflow."
-          exit 1

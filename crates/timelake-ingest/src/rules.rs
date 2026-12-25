@@ -23,7 +23,7 @@ mod readings;
 mod state;
 mod stored;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -68,6 +68,8 @@ pub(crate) struct Rules {
     time: usize,
     readings: Vec<ReadingRule>,
     missing: Option<Missing>,
+    /// Also if none of the rules about missing data works with the table's columns now.
+    sweeps_every: Option<Duration>,
     events: Events,
     journal: Journal,
     /// `limits.max_rule_series`.
@@ -85,8 +87,9 @@ enum Looked {
 }
 
 impl Rules {
-    /// The rules of `config` on `table`, if it has any, with a table for their events. Errs if one can't
-    /// work with the table's columns, or the events table can't take their events ([`Error::Config`]).
+    /// The rules of `config` on `table`, if it has any, with a table for their events. Errs if one can't work with the
+    /// table's columns and never could, or the events table can't take their events ([`Error::Config`]). One that worked
+    /// with columns the table had before is left out, and [`Stats::failing_rules`](crate::Stats::failing_rules) says why.
     pub(crate) async fn new(
         lake: &Lake,
         config: &Config,
@@ -106,12 +109,30 @@ impl Rules {
         };
         let keys = contract.series_key.iter().map(position).collect::<Result<Vec<_>>>()?;
         let key_fields: Vec<FieldRef> = keys.iter().map(|key| schema.fields()[*key].clone()).collect();
+        let sweeps = config.rules.iter().filter_map(|rule| match &rule.kind {
+            RuleKind::MissingData(missing) => Some(missing.check_every),
+            _ => None,
+        });
+        let sweeps_every = sweeps.min();
         let events = config.events_table()?;
         let events = Events::new(lake.clone(), events, &config.name, table.name(), &key_fields, &config.rules)?;
         let compiler = Compiler { state: Session::new(lake.clone()).context().state(), schema: schema.clone() };
-        let mut readings = vec![];
+        let mut working = vec![];
+        let mut failing = BTreeMap::new();
         for (index, rule) in config.rules.iter().enumerate() {
-            readings.extend(compiler.reading_rule(index, rule).map_err(|why| wrong(rule, &why))?);
+            let Err(why) = compiler.try_on(rule) else {
+                working.push((index, rule));
+                continue;
+            };
+            let worked = |schema| compiler.for_schema(schema).try_on(rule).is_ok();
+            if !table.earlier_schemas()?.into_iter().any(worked) {
+                return Err(wrong(rule, &why));
+            }
+            failing.insert(rule.name.clone(), why);
+        }
+        let mut readings = vec![];
+        for (index, rule) in &working {
+            readings.extend(compiler.reading_rule(*index, rule).map_err(|why| wrong(rule, &why))?);
         }
         let rules = Self {
             lake: lake.clone(),
@@ -119,7 +140,8 @@ impl Rules {
             time: position(time)?,
             keys,
             readings,
-            missing: compiler.missing(&config.rules, &contract.series_key, time)?,
+            missing: compiler.missing(&working, &contract.series_key, time)?,
+            sweeps_every,
             journal: Journal::of(table, &config.name, events.log(), counters.clone())?,
             events,
             most_series: config.limits.max_rule_series,
@@ -128,23 +150,13 @@ impl Rules {
         };
         // Boxed, or everything that opens a pipeline would have this large future in its own.
         Box::pin(rules.events.create_table()).await?;
+        counters.failing_rules(failing);
         Ok(Some(rules))
     }
 
     /// Whether a rule looks at the rows of a commit.
     pub(crate) fn look_at_rows(&self) -> bool {
         !self.readings.is_empty()
-    }
-
-    /// For each of `batches`, whether its rows are news to the rules, going by their state of `part`.
-    pub(crate) async fn are_new(&self, part: &str, batches: &[Arc<[RecordBatch]>]) -> Result<Vec<bool>, AppendError> {
-        let known = self.journal.read(part).await?;
-        let now = Utc::now().timestamp_micros();
-        // What can't be told is found out by looking at the rows.
-        let are_new = batches.iter().map(|rows| guarded(|| self.is_new(rows, &known.state, now)).unwrap_or(true));
-        let are_new = are_new.collect();
-        self.journal.keep(part, known);
-        Ok(are_new)
     }
 
     /// The rows of a batch that was sent again and accepted at `received_at` (µs), as the table has them: `stored`,
@@ -156,7 +168,7 @@ impl Rules {
         received_at: i64,
     ) -> Vec<RecordBatch> {
         let found = guarded(|| match stored {
-            Some(stored) => self.found_again(sent, stored),
+            Some(stored) => self.found_again(sent, stored, received_at),
             None => self.with_times_of_their_own(sent, received_at),
         });
         found.unwrap_or_else(|why| {
@@ -234,13 +246,16 @@ impl Rules {
 
     /// How often to look for missing data, if a rule does.
     pub(crate) fn sweeps_every(&self) -> Option<Duration> {
-        self.missing.as_ref().map(|missing| missing.every)
+        self.sweeps_every
     }
 
     /// Looks for series without new rows. A series counts as heard of at `from` (µs) at the latest,
-    /// so that nothing is reported for the time in which the pipeline didn't run.
-    pub(crate) async fn sweep(&self, from: i64) -> Result<(), AppendError> {
-        let Some(missing) = &self.missing else { return Ok(()) };
+    /// so that nothing is reported for the time in which the pipeline didn't run. Returns the table instead if it has
+    /// another schema by now, which these rules may not work with.
+    pub(crate) async fn sweep(&self, from: i64) -> Result<Option<Table>, AppendError> {
+        if self.sweeps_every.is_none() {
+            return Ok(None);
+        }
         let mut refused = 0;
         loop {
             let mut known = self.journal.read(MISSING).await?;
@@ -249,8 +264,12 @@ impl Rules {
             let table = self.lake.table(&self.source).await?;
             if !self.is_for(&table) {
                 // Dropped and created again: the pipeline finds out with its next rows.
-                return Ok(());
+                return Ok(None);
             }
+            if table.schema() != self.schema {
+                return Ok(Some(table));
+            }
+            let Some(missing) = &self.missing else { return Ok(None) };
             let newest = missing.newest(&Session::new(self.lake.clone()), &self.source).await?;
             let before = known.state.clone();
             let found = missing.look_at(&newest, &mut known.state, from, Utc::now().timestamp_micros());
@@ -262,10 +281,10 @@ impl Rules {
             self.forget(known.state.shrink(self.most_series));
             if known.state == before {
                 self.journal.keep(MISSING, known);
-                return Ok(());
+                return Ok(None);
             }
             if self.journal.write(MISSING, known, events).await? {
-                return self.publish(MISSING).await;
+                return self.publish(MISSING).await.map(|()| None);
             }
             again(MISSING, &mut refused).await?;
         }
@@ -323,6 +342,17 @@ struct Compiler {
 }
 
 impl Compiler {
+    fn for_schema(&self, schema: SchemaRef) -> Self {
+        Self { state: self.state.clone(), schema }
+    }
+
+    /// Whether `rule` works with these columns, or why not.
+    fn try_on(&self, rule: &RuleConfig) -> Result<(), String> {
+        // One about missing data has only that.
+        self.filter(rule)?;
+        self.reading_rule(0, rule).map(drop)
+    }
+
     fn condition(&self, key: &str, sql: &str) -> Result<Condition, String> {
         let schema = DFSchema::try_from(self.schema.clone()).map_err(|e| e.to_string())?;
         Condition::new(&self.state, &schema, sql).map_err(|why| format!("{key}: {why}"))
@@ -360,25 +390,25 @@ impl Compiler {
     }
 
     /// Those of `rules` that are about missing data.
-    fn missing(&self, rules: &[RuleConfig], keys: &[String], time: &String) -> Result<Option<Missing>> {
+    fn missing(&self, rules: &[(usize, &RuleConfig)], keys: &[String], time: &String) -> Result<Option<Missing>> {
         let about = |rule: &RuleConfig| match &rule.kind {
             RuleKind::MissingData(missing) => Some(missing.clone()),
             _ => None,
         };
-        let Some(every) = rules.iter().filter_map(about).map(|missing| missing.check_every).min() else {
+        let about_missing = || rules.iter().filter_map(|(index, rule)| Some((*index, *rule, about(rule)?)));
+        if about_missing().next().is_none() {
             return Ok(None);
-        };
+        }
         // Only the columns that are used are read: once to learn which these are, and then for them.
         let mut used: BTreeSet<String> = keys.iter().chain([time]).cloned().collect();
-        for rule in rules.iter().filter(|rule| about(rule).is_some()) {
+        for (_, rule, _) in about_missing() {
             let filter = self.filter(rule).map_err(|why| wrong(rule, &why))?;
             used.extend(filter.iter().flat_map(Condition::columns));
         }
         let fields = self.schema.fields().iter().filter(|f| used.contains(f.name())).cloned().collect::<Vec<_>>();
-        let few = Self { state: self.state.clone(), schema: Arc::new(Schema::new(fields)) };
+        let few = self.for_schema(Arc::new(Schema::new(fields)));
         let mut compiled = vec![];
-        for (index, rule) in rules.iter().enumerate() {
-            let Some(missing) = about(rule) else { continue };
+        for (index, rule, missing) in about_missing() {
             let filter = few.filter(rule).map_err(|why| wrong(rule, &why))?;
             let after = duration_micros(missing.after);
             compiled.push(MissingData { index, name: rule.name.as_str().into(), filter, after });
@@ -386,7 +416,7 @@ impl Compiler {
         let position = |name: &String| few.schema.index_of(name).map_err(timelake::Error::from);
         let keys = keys.iter().map(position).collect::<Result<_, _>>()?;
         let (time, schema) = (position(time)?, few.schema);
-        Ok(Some(Missing { rules: compiled, every, keys, time, schema, unclear: AtomicUsize::new(0) }))
+        Ok(Some(Missing { rules: compiled, keys, time, schema, unclear: AtomicUsize::new(0) }))
     }
 }
 

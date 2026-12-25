@@ -3,7 +3,7 @@ number: 21
 title: Timelake reader
 area: Reading
 status: in-progress
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [0.1.0, unreleased]
 related: [1, 6, 12, 22, 27, 33]
 issues: [17, 32, 36, 56, 62, 285, 286, 291]
@@ -11,7 +11,7 @@ issues: [17, 32, 36, 56, 62, 285, 286, 291]
 
 # 21. Timelake reader
 
-**In progress** · updated 2026-12-24 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
+**In progress** · updated 2026-12-25 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 6](0006-last-value-index.md), [spec 12](0012-late-data-and-dedup.md), [spec 22](0022-block-cache.md), [spec 27](0027-rollups.md), [spec 33](0033-duckdb-extension.md)
 
 ## Summary
@@ -57,12 +57,25 @@ series as duplicates, and the last-value index can lack series.
 Timelake 0.7.0 and older go by the names. If a name of a key column, now or before, has also been another column's,
 their files can be in the order of that one and hold copies of a reading, though they name the key's sort order. So
 queries on such a table sort each file and remove its copies, except those whose footer has the key's field ids
-(`Contract::in_key_order`, [spec 19](0019-compaction.md)). If a name of any column has been another's, their last-value
-index can be wrong, and queries find the newest rows in the data files
-(`Contract::index_counts`, [spec 6](0006-last-value-index.md)). Both also hold if the metadata has lost a schema and
-can't tell, and if the settings of the key named other columns until `alter` set them back
-([spec 4](0004-table-contract.md), #342). Not yet: the default value of an added column for older rows, which are null
-instead (#291).
+(`Contract::in_key_order`, [spec 19](0019-compaction.md)). They also choose a row's partition by the time column's name,
+so two copies can lie in two partitions (#344, see below). If a name of any column has been another's, their last-value
+index can be wrong, and queries find the newest rows in the data files (`Contract::index_counts`, [spec
+6](0006-last-value-index.md)). All of this also holds if the metadata has lost a schema and can't tell, and if the
+settings of the key named other columns until `alter` set them back ([spec 4](0004-table-contract.md), #342). Not yet:
+the default value of an added column for older rows, which are null instead (#291).
+
+**Copies in two partitions:** two copies of a reading have the same time, so in a table that only Timelake 0.8.0 and
+newer write they are in the same partition. They needn't be if a name of the time column has moved (#344), or if another
+program has partitioned the table in another way (#528, [spec 4](0004-table-contract.md)). Then
+(`Table::partitions_tell_times`), queries tell by the files' time and key bounds which files can hold copies of the same
+readings, and read the newest rows first in steps of files that share no time with the others. A file without time
+bounds can share a time with every other one, so then there is one step. Where a partition's value is read as a time
+(what retention dropped, `timelake info`), a file counts as in that partition only if its bounds lie in it
+(`Table::partition_of`), and otherwise as in none. All other tables are planned by partition, as before.
+
+Bounds leave nulls out, and nulls are equal in a key. So two files that may both have nulls in a column can share a key,
+whatever their bounds on it are. If the time can be null, the files that may have rows without one are in one step. A
+file with NaN in a float column counts as having no bounds on it.
 
 **Files that aren't sorted by the key:** a scan takes a file as sorted if the order it names is by the key, not if it is
 the table's default one, which another program can change (#305), and if its footer says that Timelake wrote it: a sort
@@ -88,7 +101,8 @@ adapter.
 groups and filters take the two for equal. So a scan and the dedup merge declare their order only up to the first float
 column of the key: after it, time would start again inside a group, and an aggregation over sorted input would return
 the group twice. The merge itself still goes by the whole order, also where a filter (`level = 0`) makes DataFusion take
-the column for constant (#302). Queries by series on such a key therefore sort or hash.
+the column for constant (#302). So does the sort of a file that isn't in the order of the key: without the column, the
+copies of a reading wouldn't come one after the other (#343). Queries by series on such a key therefore sort or hash.
 
 **Counters:** a query counts what it read (`timelake sql --stats`, `Lake.sql_with_stats()`, `Session::sql_with_stats`):
 data files considered, pruned by the metadata's bounds, and opened, row groups read and pruned by statistics and bloom
@@ -113,7 +127,8 @@ setting turns this off: it changes no answer, and leaves out only requests that 
   function works on, since DataFusion's window operators don't ask the pool, and what `time_buckets` makes (8 bytes per
   bucket).
 - `query-timeout` (default off) counts loading tables, planning, optimizing, and running. At the deadline the plan's root stops
-  polling its input and drops it, which cancels requests and tasks.
+  polling its input and drops it, which cancels requests and tasks. A query that is planned again, because another program
+  changed its columns meanwhile ([spec 7](0007-table-head.md)), has one timeout for both plans.
 - `max-time-buckets` (default none) is checked on the optimized plan: the range of the time filters and of the files they
   leave, divided by the bucket width, and at most the files' rows. Counting what can exist rather than what was asked for
   keeps sparse tables and open-ended filters working. The series per bucket aren't counted; the memory limit covers them.
@@ -167,5 +182,9 @@ Structs, also in lists and maps, get the fields the table has now, a missing one
 - 2026-12-24: scans declare their order only up to the first float column (#302); columns are found by field id, by
   queries (#291) and by the browser reader (#287), which also reads nested columns whole (#303); fields inside maps and
   lists of any kind are cast by name (#371).
+- 2026-12-24: copies are found in other partitions after the time column's name moved (#344).
 - 2026-12-24: concurrent queries load a table once (#56).
 - 2026-12-24: only files in the key's own sort order count as sorted (#305); the last copy in a file counts (#315).
+- 2026-12-25: files in no order are sorted by all of it, also past a float column (#343).
+- 2026-12-25: copies are found in other partitions if another program partitioned the table in another way (#528).
+- 2026-12-25: copies with a null in the series key are found whatever the other series of their files are.

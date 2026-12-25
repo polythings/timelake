@@ -3,7 +3,7 @@
 //! properties (see [`property`]), so the contract travels with the table and other
 //! engines simply ignore it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
@@ -203,6 +203,9 @@ pub struct Contract {
     /// of the last-value index by name, and those inside a struct by name or position. True if
     /// [`Self::key_names_moved`] is.
     pub names_moved: bool,
+    /// The table's partition specs that aren't what the settings mean, by id, with what they are by
+    /// ([`Contract::check_partitioning`]).
+    pub other_partitionings: BTreeMap<i32, String>,
     /// Partitions entirely older than this are dropped by maintenance.
     pub retention: Option<Duration>,
     /// Compaction writes files of about this size.
@@ -243,6 +246,8 @@ pub struct Contract {
     pub head_format: Option<String>,
     /// Bytes the head may spend on optional sections (the last-value index).
     pub head_inline_bytes: u64,
+    /// The most bytes of manifests a shared writer that doesn't know the table's files reads for the head.
+    pub head_read_bytes: u64,
     /// The table format version (see [`crate::FORMAT_VERSION`]).
     pub format_version: FormatVersion,
     /// No snapshot expires before this time (milliseconds since the epoch).
@@ -284,6 +289,7 @@ impl Contract {
     const DEFAULT_COMPACT_COLD_AFTER: Duration = Duration::from_secs(3600);
     const DEFAULT_HEAD_FORMAT: &str = "arrow";
     const DEFAULT_HEAD_INLINE_BYTES: u64 = 1 << 20;
+    const DEFAULT_HEAD_READ_BYTES: u64 = 4 << 20;
     const DEFAULT_ROLLUP_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
     const DEFAULT_VERSION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
     const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_mins(1);
@@ -306,6 +312,7 @@ impl Contract {
             key_sort_orders: vec![],
             key_names_moved: false,
             names_moved: false,
+            other_partitionings: BTreeMap::new(),
             retention: p.duration(property::RETENTION)?,
             target_file_size: p.positive(property::TARGET_FILE_SIZE, Self::DEFAULT_TARGET_FILE_SIZE)?,
             row_group_rows: p.positive(property::ROW_GROUP_ROWS, Self::DEFAULT_ROW_GROUP_ROWS)?,
@@ -329,6 +336,7 @@ impl Contract {
                 s => Some(s.to_ascii_lowercase()),
             },
             head_inline_bytes: p.number(property::HEAD_INLINE_BYTES, Self::DEFAULT_HEAD_INLINE_BYTES)?,
+            head_read_bytes: p.number(property::HEAD_READ_BYTES, Self::DEFAULT_HEAD_READ_BYTES)?,
             format_version: p.get(property::FORMAT_VERSION).map_or(Ok(FormatVersion::UNVERSIONED), str::parse)?,
             keep_snapshots_until: p.optional_number(property::KEEP_SNAPSHOTS_UNTIL)?,
             rollups: p.list(property::ROLLUPS),
@@ -353,18 +361,44 @@ impl Contract {
     /// The contract in the `properties` of a table with `history`: its key columns under the names
     /// they have now, whatever the properties call them.
     pub fn of_table(properties: &HashMap<String, String>, history: &ColumnHistory) -> Result<Self> {
-        let contract = Self::from_properties(properties)?;
+        let mut contract = Self::from_properties(properties)?;
         let no_key = contract.sort_columns().is_empty() && contract.key_ids.is_none();
-        if no_key || contract.unknown_keys.is_some() {
-            return Ok(contract);
+        if !no_key && contract.unknown_keys.is_none() {
+            contract = history.resolve(&contract).unwrap_or_else(|why| Self { unknown_keys: Some(why), ..contract });
         }
-        Ok(history.resolve(&contract).unwrap_or_else(|why| Self { unknown_keys: Some(why), ..contract }))
+        contract.other_partitionings = history.other_partitionings(&contract);
+        Ok(contract)
     }
 
     /// Errors when Timelake can't tell which columns the key columns are, so must not write rows:
     /// it could take readings of two series for duplicates. The error says what to do.
     pub fn check_keys(&self) -> Result<()> {
         self.unknown_keys.as_ref().map_or(Ok(()), |why| Err(FormatError::new(why.clone())))
+    }
+
+    /// Errors when `spec`, the table's current partition spec, isn't the one that its settings mean, so that Timelake must
+    /// not write rows: another program changed it, or the settings, or made the table. Timelake knows only the times of
+    /// its chunks as partition values. In another partitioning, readers would skip files by them.
+    pub fn check_partitioning(&self, spec: i32) -> Result<()> {
+        self.other_partitioning(spec, "it is")
+    }
+
+    /// The same for the partition spec of a manifest. Merged with others, its files would be listed in the current one.
+    pub fn check_manifest_partitioning(&self, spec: i32) -> Result<()> {
+        self.other_partitioning(spec, "it has files that are")
+    }
+
+    fn other_partitioning(&self, spec: i32, subject: &str) -> Result<()> {
+        let Some(by) = self.other_partitionings.get(&spec) else { return Ok(()) };
+        let is = if by.is_empty() { "not partitioned".to_string() } else { format!("partitioned by {by}") };
+        let set = match (self.chunk, &self.time_column) {
+            (Some(chunk), Some(time)) => format!("partitions by {}({time})", chunk.transform_name()),
+            _ => "no partitions".to_string(),
+        };
+        Err(FormatError::new(format!(
+            "{subject} {is}, and its settings mean {set}. Timelake can read the table, but not write to it. Write with \
+             the program that partitioned it, set back what was changed, or copy the rows into a new table"
+        )))
     }
 
     /// Whether a data file that names `sort_order` in its manifest says that its rows are in the order of the key. Only
@@ -719,8 +753,8 @@ mod tests {
         assert_eq!(c.snapshot_retention, Duration::from_secs(3600));
         assert_eq!((c.min_snapshots, c.max_snapshots, c.compact_min_files), (5, 100, 8));
         assert_eq!(
-            (c.head_format.as_deref(), c.head_inline_bytes, c.format_version),
-            (Some("arrow"), 1 << 20, FormatVersion::UNVERSIONED)
+            (c.head_format.as_deref(), c.head_inline_bytes, c.head_read_bytes, c.format_version),
+            (Some("arrow"), 1 << 20, 4 << 20, FormatVersion::UNVERSIONED)
         );
         assert_eq!((c.compact_cold_after, c.read_dedup), (Some(Duration::from_hours(1)), false));
         let dedup = Contract::from_properties(&props(&[(property::DEDUP, "true")])).unwrap();
@@ -747,9 +781,10 @@ mod tests {
             (TARGET_FILE_SIZE, " 1024 "),
             (HEAD_FORMAT, "JSON"),
             (HEAD_INLINE_BYTES, "0"),
+            (HEAD_READ_BYTES, "4096"),
         ]))
         .unwrap();
-        assert_eq!((c.head_format.as_deref(), c.head_inline_bytes), (Some("json"), 0));
+        assert_eq!((c.head_format.as_deref(), c.head_inline_bytes, c.head_read_bytes), (Some("json"), 0, 4096));
         assert_eq!(c.sort_columns(), ["site", "device", "time"]);
         assert_eq!(c.chunk, Some(Chunk::Hour));
         assert!(c.dedup && !c.auto_maintain);

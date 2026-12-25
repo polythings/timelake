@@ -2,6 +2,7 @@
 //! array, next to the fields that all of them share.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::fmt;
 
 use base64::Engine as _;
@@ -29,14 +30,14 @@ pub(super) struct Nesting {
 pub(super) struct Found<'f> {
     /// The record, or where none was found, what was looked through.
     pub text: &'f [u8],
-    /// How to read it, or why it can't be.
-    pub layout: Result<&'f Layout, String>,
+    /// How to read it, or why it can't be. That is a copy of all values around it, so it is made for the first
+    /// record that needs it.
+    layout: &'f dyn Fn() -> Result<&'f Layout, String>,
     /// The objects it is in, the outermost first.
-    around: &'f [Around<'f>],
+    around: &'f [&'f Around<'f>],
 }
 
 /// An object that has a record in one of its fields.
-#[derive(Clone)]
 struct Around<'a> {
     field: &'a str,
     /// Whether the record is in an array there.
@@ -47,11 +48,18 @@ struct Around<'a> {
 /// A field that belongs to the records next to it.
 type Other<'a> = (Cow<'a, str>, &'a RawValue);
 
-impl Found<'_> {
+impl<'f> Found<'f> {
+    pub(super) fn layout(&self) -> Result<&'f Layout, String> {
+        (self.layout)()
+    }
+
     /// The record as if it had come alone, with everything that is around it: read again, it makes the
     /// same row.
     pub(super) fn alone(&self) -> Vec<u8> {
-        let mut text = vec![];
+        // Nearly: names can take a few bytes more or less than they did.
+        let others = self.around.iter().flat_map(|around| &around.others);
+        let size: usize = others.map(|(name, value)| name.len() + value.get().len() + 4).sum();
+        let mut text = Vec::with_capacity(size + self.text.len() + 64);
         for Around { field, listed, others } in self.around {
             text.push(b'{');
             for (name, value) in others {
@@ -93,15 +101,15 @@ impl Nesting {
         message: &Payload,
         layout: &Layout,
         budget: &Budget,
-        each: &mut dyn FnMut(usize, Found<'_>),
+        mut each: impl FnMut(usize, Found<'_>),
     ) -> Result<(), String> {
         let mut position = 0;
         let mut item = |n: usize, text: &[u8]| {
             if self.envelope.is_none() && self.records.is_none() {
-                return each(n, Found { text, layout: Ok(layout), around: &[] });
+                return each(n, Found { text, layout: &|| Ok(layout), around: &[] });
             }
             // An item can have several records, so its own position isn't theirs.
-            self.open(text, layout, budget, &mut |found| {
+            self.open(text, layout, budget.clone(), &mut |found| {
                 each(position, found);
                 position += 1;
             });
@@ -114,58 +122,70 @@ impl Nesting {
         Ok(())
     }
 
-    /// Calls `each` with the records in the JSON object `text`.
-    fn open(&self, text: &[u8], layout: &Layout, budget: &Budget, each: &mut dyn FnMut(Found<'_>)) {
-        let Some(envelope) = &self.envelope else { return self.list(text, layout, None, each) };
+    /// Calls `each` with the records in the JSON object `text`. What is kept of it meanwhile counts in `budget`.
+    fn open(&self, text: &[u8], layout: &Layout, mut budget: Budget, each: &mut dyn FnMut(Found<'_>)) {
+        let Some(envelope) = &self.envelope else { return self.list(text, layout, None, budget, each) };
         let field = &envelope.field;
-        let opened = taken_apart(text, field).and_then(|(message, others)| {
+        let opened = taken_apart(text, field, &mut budget).and_then(|(message, others)| {
             let message = message.ok_or_else(|| format!("the envelope has no field {field:?}"))?;
-            let message = unpacked(envelope, message, budget);
+            let message = unpacked(envelope, message, &mut budget);
             Ok((message.map_err(|why| format!("the envelope's field {field:?} {why}"))?, others))
         });
         let (message, others) = match opened {
             Ok(opened) => opened,
-            Err(reason) => return each(Found { text, layout: Err(reason), around: &[] }),
+            Err(reason) => return each(Found { text, layout: &|| Err(reason.clone()), around: &[] }),
         };
         let read = layout.with(others.iter().map(|(name, value)| (&**name, Value::read(value))));
-        let around = Around { field, listed: false, others };
+        let around = &Around { field, listed: false, others };
         // It was looked through once already, so the array can be read to its end.
         let _ = items(&message, |_, item| match &read {
-            Ok(layout) => self.list(item, layout, Some(&around), each),
-            Err(reason) => {
-                each(Found { text: item, layout: Err(reason.clone()), around: std::slice::from_ref(&around) });
-            }
+            Ok(layout) => self.list(item, layout, Some(around), budget.clone(), each),
+            Err(reason) => each(Found { text: item, layout: &|| Err(reason.clone()), around: &[around] }),
         });
     }
 
     /// Calls `each` with the records in the JSON object `text`, which is in `envelope`.
-    fn list(&self, text: &[u8], layout: &Layout, envelope: Option<&Around<'_>>, each: &mut dyn FnMut(Found<'_>)) {
-        let mut around: Vec<_> = envelope.cloned().into_iter().collect();
-        let alone = |layout| Found { text, layout, around: envelope.map_or(&[], std::slice::from_ref) };
-        let Some(field) = &self.records else { return each(alone(Ok(layout))) };
-        let (records, others) = match taken_apart(text, field) {
+    fn list(
+        &self,
+        text: &[u8],
+        layout: &Layout,
+        envelope: Option<&Around<'_>>,
+        mut budget: Budget,
+        each: &mut dyn FnMut(Found<'_>),
+    ) {
+        let mut alone = |layout: Result<&Layout, String>| {
+            each(Found { text, layout: &|| layout.clone(), around: envelope.as_slice() });
+        };
+        let Some(field) = &self.records else { return alone(Ok(layout)) };
+        let (records, others) = match taken_apart(text, field, &mut budget) {
             Ok((Some(records), others)) => (records.get(), others),
-            Ok((None, _)) => return each(alone(Ok(layout))),
-            Err(reason) => return each(alone(Err(reason))),
+            Ok((None, _)) => return alone(Ok(layout)),
+            Err(reason) => return alone(Err(reason)),
         };
         if records == "null" {
             // How some programs write an empty list.
             return;
         }
         if !records.starts_with('[') {
-            return each(alone(Err(format!("field {field:?} isn't an array of records"))));
+            return alone(Err(format!("field {field:?} isn't an array of records")));
         }
-        let read = layout.with(others.iter().map(|(name, value)| (&**name, Value::read(value))));
-        around.push(Around { field, listed: true, others });
+        let inner = &Around { field, listed: true, others };
+        let both = [envelope.unwrap_or(inner), inner];
+        let around = if envelope.is_some() { &both[..] } else { &both[1..] };
+        let read = OnceCell::new();
+        let fields = || inner.others.iter().map(|(name, value)| (&**name, Value::read(value)));
+        let layout = || read.get_or_init(|| layout.with(fields())).as_ref().map_err(String::clone);
         // It was looked through with the object it is in.
-        let _ = items(records.as_bytes(), |_, text| {
-            each(Found { text, layout: read.as_ref().map_err(String::clone), around: &around });
-        });
+        let _ = items(records.as_bytes(), |_, text| each(Found { text, layout: &layout, around }));
     }
 }
 
 /// The message in an envelope, which is a JSON text.
-fn unpacked<'a>(envelope: &EnvelopeConfig, message: &'a RawValue, budget: &Budget) -> Result<Cow<'a, [u8]>, String> {
+fn unpacked<'a>(
+    envelope: &EnvelopeConfig,
+    message: &'a RawValue,
+    budget: &mut Budget,
+) -> Result<Cow<'a, [u8]>, String> {
     let text = match message.get().as_bytes().first() {
         Some(b'"') => serde_json::from_str::<Text<'a>>(message.get()).map_err(|e| format!("isn't JSON text: {e}"))?.0,
         Some(b'{' | b'[') => return Ok(message.get().as_bytes().into()),
@@ -178,8 +198,7 @@ fn unpacked<'a>(envelope: &EnvelopeConfig, message: &'a RawValue, budget: &Budge
     let message = if envelope.compression == Compression::None {
         packed
     } else {
-        let mut budget = budget.anew();
-        let mut out = Limited::new(&mut budget);
+        let mut out = Limited::new(budget);
         let read = compression::reader(envelope.compression, &packed).and_then(|mut r| std::io::copy(&mut r, &mut out));
         match (read, out.over) {
             (Ok(_), _) => out.text,
@@ -191,33 +210,49 @@ fn unpacked<'a>(envelope: &EnvelopeConfig, message: &'a RawValue, budget: &Budge
     Ok(message.into())
 }
 
-/// The value of `field` in the JSON object `text`, and the other fields.
-fn taken_apart<'a>(text: &'a [u8], field: &str) -> Result<(Option<&'a RawValue>, Vec<Other<'a>>), String> {
-    struct Parts<'f>(&'f str);
+/// The value of `field` in the JSON object `text`, and the other fields, which count in `budget`: a field with an
+/// empty name takes 8 times its text.
+fn taken_apart<'a>(
+    text: &'a [u8],
+    field: &str,
+    budget: &mut Budget,
+) -> Result<(Option<&'a RawValue>, Vec<Other<'a>>), String> {
+    struct Parts<'f, 'b>(&'f str, &'b mut Budget);
 
-    impl<'de> Visitor<'de> for Parts<'_> {
-        type Value = (Vec<&'de RawValue>, Vec<Other<'de>>);
+    impl<'de> Visitor<'de> for Parts<'_, '_> {
+        type Value = Result<(Option<&'de RawValue>, Vec<Other<'de>>), String>;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("a JSON object")
         }
 
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let (mut found, mut others) = (vec![], vec![]);
+            let (mut found, mut others, mut wrong) = (None, vec![], None);
             while let Some((Text(name), value)) = map.next_entry::<Text<'de>, &'de RawValue>()? {
-                if name == self.0 { found.push(value) } else { others.push((name, value)) }
+                if wrong.is_some() {
+                    // Whether it is JSON at all matters more.
+                } else if name == self.0 {
+                    wrong = found.replace(value).map(|_| format!("field {:?} is given twice", quoted(self.0)));
+                } else {
+                    let other = (name, value);
+                    wrong = self.1.take(size(&other)).err();
+                    others.push(other);
+                }
             }
-            Ok((found, others))
+            Ok(wrong.map_or(Ok((found, others)), Err))
         }
     }
 
     let text = std::str::from_utf8(text).map_err(|_| "not UTF-8 text")?;
     let mut json = serde_json::Deserializer::from_str(text);
-    let parts = json.deserialize_map(Parts(field)).and_then(|parts| json.end().map(|()| parts));
-    let (found, others) = parts.map_err(|e| format!("not a JSON object: {e}"))?;
-    match found[..] {
-        [] => Ok((None, others)),
-        [value] => Ok((Some(value), others)),
-        _ => Err(format!("field {:?} is given twice", quoted(field))),
-    }
+    let parts = json.deserialize_map(Parts(field, budget)).and_then(|parts| json.end().map(|()| parts));
+    parts.map_err(|e| format!("not a JSON object: {e}"))?
+}
+
+/// Bytes that a field takes besides the message. A name with escapes is a copy.
+fn size((name, _): &Other<'_>) -> usize {
+    /// The least that an allocation takes.
+    const ALLOCATION: usize = 32;
+    let copied = if let Cow::Owned(name) = name { ALLOCATION + name.capacity() } else { 0 };
+    size_of::<Other<'_>>() + copied
 }

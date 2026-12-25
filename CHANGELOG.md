@@ -77,6 +77,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   it begins and when it ends, an event goes to the table `<table>_events`, before the batch is acknowledged. Several
   processes can take the rows of one source: each incident is raised once and cleared once, also if one of them ends.
 - `Table::rows_of_batch` in Rust returns the rows that the append with a batch id wrote, while the table's history has it.
+  `Table::has_batch` says whether it does, which is also so when the files are gone by now.
+- `Table::earlier_schemas` in Rust returns the schemas that the table had before the one it has now.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog. It
   keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request. So
   far it serves the configuration, namespaces, tables, and commits to a table, while Timelake's own writers commit to the
@@ -87,6 +89,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a table's
   newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
   `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.
+- `timelake import` and `append` say how many rows the table's `retention` dropped after their commits, and how to keep
+  them ([#477](https://github.com/polythings/timelake/issues/477)). A load of old data into a table with a retention
+  looked like any other, and the table was empty after it. The report of `maintain` has the number as `rows_dropped`
+  (`rowsDropped` in TypeScript).
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
@@ -158,6 +164,18 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- Appends and compaction on a table that another program partitioned, or whose partitioning or `chunk-interval` it
+  changed, are an error that says so, in the engine and in the TypeScript client
+  ([#318](https://github.com/polythings/timelake/issues/318)). They panicked, or wrote files with a partition value by
+  which other engines skip them, such as the day as the number of a bucket.
+- Queries on such a table gave a row twice if it had been written again in the other partitioning, `latest` could return
+  the old version, and rollups counted both, without an error
+  ([#528](https://github.com/polythings/timelake/issues/528)). Queries now look for older versions by the files' time
+  and key bounds if the table's metadata has a partitioning that isn't Timelake's. A rollup that an earlier release
+  filled from such rows keeps the wrong sums: drop it and create it again.
+- A row with a null in its series key that was written twice came back twice until compaction removed the older version,
+  if the other series in the two files were apart, and a rollup could count both. Queries went by the lowest and highest
+  value in each file, which leave nulls out ([#538](https://github.com/polythings/timelake/pull/538)).
 - A warehouse is in the folder that you name ([#323](https://github.com/polythings/timelake/issues/323)). If the path had
   a space, `%`, `#`, `?`, `{`, `}`, or a letter such as `ü`, Timelake wrote to another folder beside it, whose name had
   the encoded character: `/data/my lake` became `/data/my%20lake`. The tables' metadata has the path as it is now, too,
@@ -170,6 +188,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   another Iceberg catalog, lost everything in it. Now such a drop is an error and deletes nothing, and so is creating a
   table in such a directory ([#352](https://github.com/polythings/timelake/issues/352)). What Timelake itself left
   there is still deleted.
+- A process that had read a table never found a column that another program renamed or added since, if all its queries
+  named that column: each stopped with "No field named …" until the process was restarted
+  ([#369](https://github.com/polythings/timelake/issues/369)). If a query can't be planned, the reader now looks for a
+  newer version of its tables, and plans it again if there is one. A query that names other columns also works at once
+  after such a change, and Python and the CLI plan it again if it names one that changed. Until now, it stopped with
+  "changed while the query was planned; run it again" the first time. Rust: `Session::sql` returns a plan, whose error is
+  now `Error::Outdated`. `Session::sql_with_stats` and the new `latest_with_stats` plan again.
 - `ORDER BY time DESC LIMIT k` left out rows without a time, which come first in that order, if another program had written
   them into a file with other rows, and the k newest rows were in a newer partition.
 - On object storage, as many partitions as the machine has cores (`datafusion.execution.target_partitions`) counted as not
@@ -183,6 +208,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - On the local disk, the head of an older version could replace that of a newer one if a process committed twice in a
   short time. No answer was wrong, but each load of the table read the manifests until the next commit. On object stores,
   that could happen if more than five writers wrote their heads at the same time.
+- The AWS quick start's Lambda handler dropped messages that weren't JSON and fields missing from a batch's first
+  message, and one value of the wrong type failed its whole batch until Lambda gave it up. It now loads what fits and
+  keeps the rest, with the reason, under `rejected/` in the lake bucket. It also opens the lake again in every call,
+  because with 0.7.0 and older a function kept warm through a pause can lose what it appends afterwards (#256, below).
+  If you deployed the handler, take the
+  [new file](https://timelake.dev/docs/quick-start/aws/setup#the-function-code) and set `TIMELAKE_REJECTED`.
 - In a checkout, `uv sync` builds the Python package again when only `Cargo.lock`, a `Cargo.toml`, or the version of Rust
   changed. Until now, a benchmark or a test could go on with the build from before an update of dependencies.
 - Python: a query whose rows don't have the types of its result is a `RuntimeError` that names the column. pyarrow would
@@ -248,6 +279,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   enough, unless Timelake 0.7.0 or older, or another program, wrote to the rollup or compacted the raw table in between.
   Until then, or until the rollup is created again, `REFRESH` and `maintain` fail with the column's name, and
   `timelake info` on the rollup shows the reason (#292).
+- Rollups: after another program gave a column of the raw table a wider type, such as `long` for `int`, a refresh failed
+  at the first value that only the wider type has. The rollup's column now gets the wider type, too.
 - Rollups: after another program wrote to a rollup, as Spark's `rewrite_data_files` does, a refresh could replace buckets
   of dropped partitions with ones of late readings, and rows that a rollback had taken out of the raw table stayed. The
   next refresh now computes such a rollup again, but for the buckets of dropped partitions. That needs a rollup that this
@@ -295,9 +328,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   says what to do. 0.7.0 and older also go by name when they write. If a name of any
   column has gone to another column, their last-value index can lack series or have values in the wrong column, so
   queries find the newest rows in the data files. If it was the name of a key column, their data files can be sorted by
-  the wrong column and hold copies of readings, so queries also sort each file and remove the copies. Both take longer,
-  the second until `timelake maintain` has rewritten the files, each of them once.
-  Both also happen after `timelake alter` has set `series-key` or `time-column` back that another program had changed
+  the wrong column and hold copies of readings, so queries also sort each file and remove the copies. If it was the time
+  column's, a copy can also lie in another time partition, so queries look for copies by the files' bounds
+  ([#344](https://github.com/polythings/timelake/issues/344)). All of this takes longer, the sorting until `timelake
+  maintain` has rewritten the files, each of them once.
+  It also happens after `timelake alter` has set `series-key` or `time-column` back that another program had changed
   ([#342](https://github.com/polythings/timelake/issues/342)).
   The same goes for a table whose metadata has lost an old schema, whatever changed in it, since the names in it can't
   be checked any more. Some programs remove old schemas when they clean up.
@@ -417,9 +452,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
     head can make queries fail because of missing files, or readers that don't list the files read the old table, until
     the new table's next commit (#397). And the snapshot expiry of a process with 0.7.0 that has the old table open can
     delete all metadata files of the new one: stop such processes before you create the table again.
-- Readers over plain HTTPS and in browsers could take an outdated head for the newest version if the versions after it had
-  expired, and only writers for JavaScript runtimes that hadn't read the table's files had committed since. Such a writer
-  now deletes the head then.
+- A table that several `TableWriter`s write to, or one that is opened for each append, as in a function, had no head most
+  of the time, or an outdated one, which made each first query slower. Readers over plain HTTPS and in browsers could even
+  take an outdated head for the newest version if the versions after it had expired. A writer that finds no head of the
+  newest version now writes one with its commit. It reads what was added since the outdated head, or all manifests if
+  there is none, up to the new table setting `head-read-bytes` (4 MiB; `0` reads nothing) (#428).
 - A metadata file above the newest version that can't be read is an error that names it.
 - `create_table` could say "already exists" of the table that it had just created, if the store client sent the write
   twice. It reads the file back now. If a table is there without its version hint, as after a create that crashed, it
@@ -428,6 +465,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   writers committed and expired before the writer looked: its files were deleted, or its rows added twice. The store's
   client no longer repeats this write after a server error; the writer does, after it has looked for its file. It sends
   none later than 3 minutes after the first, as before.
+- **A commit whose metadata write arrived twice** was also taken for lost if other writers had built on it, expiry had
+  deleted that version and its snapshot, and another writer as far behind had put its own file under the number, all
+  before the first one looked ([#518](https://github.com/polythings/timelake/issues/518)). Its files were then deleted
+  while the table used them: queries failed with a missing file, and what a compaction had merged was gone. An append
+  also wrote its rows a second time. The writer now goes by sequence numbers, which a table gives only once, and by the
+  version after its own. If neither tells, the commit ends in "commit outcome unknown", and nothing is deleted. That can
+  also happen now to a writer that was idle while an expiry was cut short halfway through its deletes.
 - A commit whose metadata write timed out, or lost its connection, ended in "commit outcome unknown" at once. If the file
   isn't there, the write is now sent again, for up to 30 seconds. The JavaScript writer sends it up to 5 times after any
   error, which adds up to 1.5 seconds of waiting. A `Store` of your own for the JavaScript writer must not repeat
@@ -475,6 +519,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   both `0.0` and `-0.0` (#302). SQL takes the two for equal, but the files are in the order of their bits, so a group's rows
   weren't next to each other as the plan assumed. Such a query on a float key now sorts or hashes its rows, which takes
   longer.
+- A query that filters such a float for zero (`level = 0`) could return several copies of a reading if a data file wasn't
+  sorted by the key, as those of other programs ([#343](https://github.com/polythings/timelake/issues/343)).
 - A query failed on a data file of another engine that has Parquet offset indexes for only some columns, once its footer
   came from the head or from the lake's cache. The indexes the reader drops are left out of the copy.
 - A lake at an Azure URL that names the container before the account
@@ -736,6 +782,23 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- The TypeScript client's writer waits for less after a commit. It writes the version hint and the head at once, and
+  encodes a head once instead of three times ([#460](https://github.com/polythings/timelake/issues/460)). The expiry of
+  snapshots that runs with an append from time to time reads 8 manifests at a time, not one
+  ([#479](https://github.com/polythings/timelake/issues/479)).
+- **An append keeps the values of its rows as they are, or is an error.** Text and rows from JavaScript could change on
+  the way without one. These now fail, with the column and the value in the message, and nothing is written
+  ([#464](https://github.com/polythings/timelake/issues/464)):
+  - Text with more digits than the column has: `"1.239"` for a `decimal(10,2)` (was stored as 1.24), a time with
+    nanoseconds (cut off), a time of day for a `date` (left out), and a whole number that a `double` or `float` can't
+    hold, such as `"9007199254740993"`. Fractions still become the nearest `double` or `float`.
+  - Numbers in JavaScript objects: `1.7` for a `bigint` (was stored as 1) and `1.239` for a `decimal(10,2)` (1.23).
+  - Insertion times that you give in `_ingest_ts` with nanoseconds.
+
+  Text may now write a whole number as `1.0` or `2e3`. In JavaScript objects, ISO strings keep their microseconds instead
+  of milliseconds only, and a number or a boolean for a `string` column is stored as its text instead of being an error.
+  A number for a `date` column is an error now; it was read as days since 1970, not as milliseconds as in a time column.
+  A number for a time inside of a struct, a list, or a map is milliseconds, too; it was read as microseconds.
 - Queries that start together on a table that nothing has loaded yet, such as the panels of a dashboard, load it once,
   with its manifests, last-value index, and Parquet footers. Each query sent these requests itself ([#56](https://github.com/polythings/timelake/issues/56)).
 - An append no longer fails because other writers committed first ten times in a row, which with several busy writers can

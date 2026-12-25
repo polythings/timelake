@@ -1149,8 +1149,6 @@ GONE = "not found|HTTP 404|no version of the table"
 """What an error says about a file that was deleted."""
 REFUSED = "(ValueError|RuntimeError: External error: invalid): column .* can't be written to the table's"
 """What this version says if it can't convert a column."""
-OUTDATED = r"RuntimeError: (Schema error: No field named|Error during planning: .* changed while the query was planned)"
-"""What a process says that has planned a query with an older version of the table."""
 
 
 @dataclass(frozen=True)
@@ -1322,7 +1320,6 @@ KNOWN = (
         release=(0, 7, 0),
         lasting=True,
     ),
-    Known(369, "a running process misses new names", "main$", "", "changed", never, says=OUTDATED),
     Known(
         372,
         "a map's keys as JSON",

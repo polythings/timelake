@@ -100,6 +100,8 @@ export interface MaintainReport {
   filesUnmatched: string[]
   partitionsDropped: number
   filesDropped: number
+  /** Rows of the files that retention dropped, with those that a later row for the same series and time had replaced. */
+  rowsDropped: number
   /** Always empty here: the engine finds out what Timelake 0.7.0 dropped, the WebAssembly writer doesn't. */
   partitionsTakenForDropped: string[]
   /** Always 0 here: the engine refreshes rollups, the WebAssembly writer doesn't. */
@@ -281,8 +283,8 @@ function rowsJson(rows: readonly Record<string, unknown>[]): string {
  * Appends run the engine's write path: rows aligned to the table's schema, given an insertion
  * time, sorted by series and time, deduplicated within the append, and written as one Parquet file
  * per time partition, then committed with the last-value index and the head updated. Timestamps
- * in rows are Dates, ISO strings, or epoch milliseconds (millisecond precision); pass an Arrow
- * IPC stream for microseconds.
+ * in rows are Dates, ISO strings (up to microseconds), or epoch milliseconds. A value that its
+ * column can't hold as it is, such as 1.7 for a `bigint`, is an error.
  */
 export class TableWriter {
   readonly location: string

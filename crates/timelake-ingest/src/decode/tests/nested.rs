@@ -179,15 +179,24 @@ fn a_message_can_not_fill_the_memory() {
     let limits = LimitsConfig { max_held_bytes: 1 << 20, ..LimitsConfig::default() };
     let decoder =
         |yaml: &str| Decoder::new("test", &config(yaml), timelake::parse_schema(SCHEMA).unwrap(), &limits).unwrap();
-    // The one that is too large when it is decompressed is rejected alone.
-    let d = decoder("{envelope: {field: payload, compression: gzip}}");
-    let bomb = envelope(&gzip(&vec![b' '; 2 << 20]));
-    let good = envelope(&gzip(b"{}")).replace("topic", "device");
-    let out =
-        d.decode(&[Message::new(Payload::Ndjson(format!("{bomb}\n{good}").into()))], 0, &mut Budget::new(1 << 20));
-    let out = out.unwrap();
-    assert!(out.rejected[0].reason.contains("limits.max_held_bytes"), "{:?}", out.rejected);
-    assert_eq!(positions(&out), [1]);
+    // One that is too large when it is decompressed is rejected alone, and so is one with too much around its records.
+    let d = decoder("{envelope: {field: payload, compression: gzip}, records: readings, unknown_fields: ignore}");
+    let around = |fields: usize, more: &str| format!(r#"{{{}"readings": [{{}}]{more}}}"#, r#""":0,"#.repeat(fields));
+    let good = envelope(&gzip(around(10, "").as_bytes())).replace("topic", "device");
+    for (what, bomb) in [
+        ("spaces", envelope(&gzip(&vec![b' '; 2 << 20]))),
+        ("fields", envelope(&gzip(around(30_000, "").as_bytes()))),
+        (
+            "fields of the envelope",
+            envelope(&gzip(b"{}")).replacen('{', &format!("{{{}", r#""":0,"#.repeat(30_000)), 1),
+        ),
+        ("a text and fields", envelope(&gzip(around(10_000, &" ".repeat(700_000)).as_bytes()))),
+    ] {
+        let messages = [Message::new(Payload::Ndjson(format!("{bomb}\n{good}").into()))];
+        let out = d.decode(&messages, 0, &mut Budget::new(1 << 20)).unwrap();
+        assert!(out.rejected[0].reason.contains("limits.max_held_bytes"), "{what}: {:?}", out.rejected);
+        assert_eq!((positions(&out), out.rejected.len()), (vec![1], 1), "{what}");
+    }
 
     let d = decoder("records: readings");
     let list = |device: &str, record: &str, n: usize| {

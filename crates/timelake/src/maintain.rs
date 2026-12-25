@@ -168,6 +168,7 @@ async fn retention(
             Ok((table, _)) => {
                 report.partitions_dropped += partitions;
                 report.files_dropped += removed.len();
+                report.rows_dropped += removed.iter().map(|f| f.data_file.record_count()).sum::<u64>();
                 report.rollup_rows_skipped += rows_rollups_lack(&table, &removed).await;
                 return Ok((table, held));
             }
@@ -200,7 +201,7 @@ async fn after_lost_race(table: &Table, files: Option<&[LiveEntry]>, plan: usize
 
 /// The names of the partitions that `expired` files are in and `removed` ones aren't, oldest first.
 fn labels(table: &Table, expired: &[LiveEntry], removed: &[LiveEntry]) -> Vec<String> {
-    let of = |files: &[LiveEntry]| files.iter().filter_map(|f| file_partition(&f.data_file)).collect::<BTreeSet<_>>();
+    let of = |files: &[LiveEntry]| files.iter().filter_map(|f| table.partition_of(f)).collect::<BTreeSet<_>>();
     let label = |p: &i32| table.contract().chunk.map_or_else(|| p.to_string(), |chunk| chunk.label(*p));
     of(expired).difference(&of(removed)).map(label).collect()
 }
@@ -744,8 +745,8 @@ async fn delete_listed(
 /// Deletes the metadata files that [`Pruning`] says, of the versions `listed`, from `table`, which this run
 /// committed. Each request goes out right after a look at the version committed: a drop deletes that too,
 /// and one by Timelake 0.7.0 leaves the names to the next table. What stays leads up to the newest version: a
-/// file that can't be read or deleted keeps those above it. The error is noted in `failed`. Returns how many were
-/// deleted.
+/// file that can't be read or deleted keeps those above it. The ones below still go, unlike after a manifest that
+/// can't be read, since no other file depends on them. The error is noted in `failed`. Returns how many were deleted.
 async fn prune_metadata_files(table: &Table, listed: &BTreeSet<u64>, failed: &mut FirstError<Error>) -> usize {
     let storage = table.lake().storage();
     let uri = |version| metadata_uri(table.location(), version);
@@ -1284,13 +1285,14 @@ mod tests {
         let mut o = opts();
         o.properties.insert(crate::property::RETENTION.into(), "30d".into());
         let t = small_files(&lake.create_table("iot.r", &schema(), o).await.unwrap(), 0, 2).await;
+        let rows = t.files().await.unwrap().iter().map(|f| f.data_file.record_count()).sum();
         let options = || MaintainOptions { expire: false, ..MaintainOptions::default() };
         let mut held = store.hold(Op::Put, &metadata_uri("", t.version() + 1));
         let version = t.version();
         let run = tokio::spawn(async move { t.maintain_this(options()).await });
         held.arrived().await;
         let (_, first) = reopen(&store).table("iot.r").await.unwrap().maintain(options()).await.unwrap();
-        assert_eq!((first.partitions_dropped, first.files_dropped), (1, 2));
+        assert_eq!((first.partitions_dropped, first.files_dropped, first.rows_dropped), (1, 2, rows));
         held.release();
         let (after, report) = run.await.unwrap().unwrap();
         assert_eq!((report.is_noop(), after.version()), (true, version), "{report:?}");
@@ -1564,6 +1566,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Runs an expiry of a table of 6 appends, and an append by another writer right after the commit. Returns the
+    /// store and the expiry's result. No request to read `unreadable` gets through, and after the append no request
+    /// to read a manifest, if `then`.
+    async fn expiry_with_unreadable(
+        saved: &Arc<FaultyStore>,
+        unreadable: Option<&str>,
+        then: bool,
+    ) -> (Arc<FaultyStore>, Result<MaintainReport>) {
+        let store = saved.fork();
+        let old = reopen(&store).table("iot.r").await.unwrap();
+        if let Some(path) = unreadable {
+            store.fail(Op::Get, path);
+        }
+        let committed = metadata_uri("", old.version() + 1);
+        let mut held = store.hold(Op::List, "iot/r/metadata");
+        let mut expiry = tokio::spawn(async move { old.maintain(expire_only()).await.map(|(_, report)| report) });
+        loop {
+            tokio::select! {
+                result = &mut expiry => return (store, result.unwrap()),
+                _ = held.arrived() => {
+                    let there = store.paths().await.iter().any(|path| path.ends_with(&committed));
+                    if there {
+                        let newest = reopen(&store).table("iot.r").await.unwrap();
+                        newest.append(&[batch(&[(T0 + 6, 1, 1.0)])], no_maintenance()).await.unwrap();
+                        crate::flush().await;
+                        if then {
+                            store.fail(Op::Get, ".avro");
+                        }
+                    }
+                    let next = if there { None } else { Some(store.hold(Op::List, "iot/r/metadata")) };
+                    held.release();
+                    let Some(next) = next else { return (store, expiry.await.unwrap()) };
+                    held = next;
+                }
+            }
+        }
+    }
+
+    /// A manifest list or manifest that can't be read ends an expiry before it deletes anything, though it reads
+    /// several at a time: those of its own version before it commits, and, if another writer has committed since,
+    /// those of the newest version after.
+    #[tokio::test]
+    async fn an_expiry_that_fails_to_read_deletes_nothing() {
+        let (lake, saved) = faulty_lake();
+        table_of(&lake, 1.0, 6).await;
+        let (store, result) = expiry_with_unreadable(&saved, None, false).await;
+        assert!(result.unwrap().objects_deleted > 0 && !store.deleted().is_empty());
+        let there = saved.paths().await;
+        let manifests: Vec<_> = there.iter().filter(|path| path.contains(".avro")).collect();
+        assert!(manifests.len() > 5, "{manifests:?}");
+        for path in &manifests {
+            let (store, result) = expiry_with_unreadable(&saved, Some(path), false).await;
+            assert!(result.is_err(), "{path}: {result:?}");
+            assert_eq!(store.deleted(), Vec::<String>::new(), "{path}");
+        }
+        let (store, result) = expiry_with_unreadable(&saved, None, true).await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(store.deleted(), Vec::<String>::new());
+        let committed = store.paths().await.into_iter().any(|path| path.ends_with(&metadata_uri("", 9)));
+        assert!(committed, "it failed after its commit");
     }
 
     /// Writes the metadata file of version `from` as those of the versions `to`.

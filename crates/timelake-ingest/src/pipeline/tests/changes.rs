@@ -22,14 +22,17 @@ async fn alter(dir: &TempDir, change: impl FnOnce(&mut Value)) {
     std::fs::write(directory(dir, "r").join("metadata/version-hint.text"), (version + 1).to_string()).unwrap();
 }
 
-/// Gives the table a new schema, made from its fields.
+/// Gives the table a new schema, made from the fields that it has now.
 async fn alter_fields(dir: &TempDir, change: impl FnOnce(&mut Vec<Value>)) {
     alter(dir, |metadata| {
-        let mut schema = metadata["schemas"].as_array().unwrap().last().unwrap().clone();
-        let id = schema["schema-id"].as_i64().unwrap() + 1;
+        let current = metadata["current-schema-id"].clone();
+        // They are written in any order.
+        let schemas = metadata["schemas"].as_array_mut().unwrap();
+        let mut schema = schemas.iter().find(|s| s["schema-id"] == current).unwrap().clone();
+        let id = schemas.iter().filter_map(|s| s["schema-id"].as_i64()).max().unwrap() + 1;
         schema["schema-id"] = json!(id);
         change(schema["fields"].as_array_mut().unwrap());
-        metadata["schemas"].as_array_mut().unwrap().push(schema);
+        schemas.push(schema);
         metadata["current-schema-id"] = json!(id);
         metadata["last-column-id"] = json!(100);
     })
@@ -77,6 +80,10 @@ impl Destination for Watched {
 
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
         self.table.append(parts).await
+    }
+
+    async fn known(&self, ids: &[String]) -> Result<Vec<bool>, AppendError> {
+        self.table.known(ids).await
     }
 
     async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
@@ -356,4 +363,128 @@ async fn a_dead_letter_table_may_be_a_time_series() {
     let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
     assert_eq!(commit(&pipeline, ndjson(&["bad".into()])).await.rejected, 1);
     assert_eq!(count(&dir, "SELECT count(*) FROM iot.r_dead_letter WHERE payload = 'bad'").await, 1);
+}
+
+fn with_columns(dir: &TempDir, more: &str, columns: &str, key: &str) -> Config {
+    let mut config = config(dir, more);
+    let create = config.outputs.table.create.as_mut().unwrap();
+    (create.schema, create.series_key) = (columns.into(), vec![key.into()]);
+    config
+}
+
+/// Gives a column another type.
+async fn alter_type(dir: &TempDir, column: &str, to: &str) {
+    alter_fields(dir, |fields| {
+        fields.iter_mut().filter(|f| f["name"] == column).for_each(|f| f["type"] = json!(to));
+    })
+    .await;
+}
+
+/// The columns of the series key are in the events table, too. The series stay the same ones: an incident that began
+/// before ends after.
+#[tokio::test]
+async fn a_wider_column_of_the_series_key_gets_wider_in_the_events_table() {
+    let hot = "rules: [{name: hot, range: {column: value, max: 80}}]\n";
+    for (from, to, first) in
+        [("int", "long", "7"), ("float", "double", "0.5"), ("decimal(4,1)", "decimal(20,1)", "0.5")]
+    {
+        for reopened in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let config = || with_columns(&dir, hot, &format!("time:timestamptz, unit:{from}, value:double"), "unit");
+            let row = |unit: &str, s: u32, value: u32| {
+                format!(r#"{{"time": "2026-01-01T00:00:{s:02}Z", "unit": {unit}, "value": {value}}}"#)
+            };
+            let mut pipeline = Pipeline::open(config()).await.unwrap();
+            commit(&pipeline, ndjson(&[row(first, 1, 90)])).await;
+            alter_type(&dir, "unit", to).await;
+            if reopened {
+                pipeline = Pipeline::open(config()).await.unwrap();
+            }
+            commit(&pipeline, ndjson(&[row(first, 2, 91)])).await;
+            let large = if from == "int" { "3000000000" } else { "1000000.5" };
+            let done = commit(&pipeline, ndjson(&[row(first, 3, 20), row(large, 3, 90)])).await;
+            assert_eq!((done.rows, done.rejected), (2, 0), "{to}: {done:?}");
+            let events = "SELECT count(*) FROM iot.r_events WHERE state =";
+            assert_eq!(count(&dir, &format!("{events} 'raised'")).await, 2, "{to}, {reopened}");
+            assert_eq!(count(&dir, &format!("{events} 'cleared' AND unit < 100")).await, 1, "{to}, {reopened}");
+            assert_eq!(count(&dir, &format!("{events} 'raised' AND unit > 100000")).await, 1, "{to}, {reopened}");
+            assert!(pipeline.stats().failing_rules.is_empty());
+        }
+    }
+}
+
+/// A pipeline of another table, whose column is still the narrow one, can write to the same events table.
+#[tokio::test]
+async fn a_wider_column_of_the_events_table_takes_narrower_values() {
+    let dir = TempDir::new().unwrap();
+    let hot = "rules: [{name: hot, range: {column: value, max: 80}}]\n";
+    for (table, unit, value) in [("wide", "long", "3000000000"), ("narrow", "int", "7")] {
+        let mut config = with_columns(&dir, hot, &format!("time:timestamptz, unit:{unit}, value:double"), "unit");
+        config.outputs.table.name = format!("iot.{table}").parse().unwrap();
+        config.outputs.events.table = Some("iot.events".parse().unwrap());
+        let row = format!(r#"{{"time": "2026-01-01T00:00:01Z", "unit": {value}, "value": 90}}"#);
+        commit(&Pipeline::open(config).await.unwrap(), ndjson(&[row])).await;
+    }
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.events WHERE unit IN (7, 3000000000)").await, 2);
+}
+
+/// Another program drops or renames a column that no record has and that some rules read. The readings go on, and so do
+/// the other rules, and a rule works again once its column is back.
+#[tokio::test]
+async fn a_rule_whose_column_is_gone_is_left_out_with_the_reason() {
+    let rules = "rules:
+  - {name: odd, range: {column: extra, max: 80}}
+  - {name: hot, range: {column: value, max: 80}}
+  - {name: unknown, sql: {when: extra IS NULL AND value > 80}}
+  - {name: silent, where: extra IS NULL, missing_data: {after: 2h}}
+  - {name: gone, missing_data: {after: 3h}}\n";
+    let dir = TempDir::new().unwrap();
+    let config = || with_columns(&dir, rules, "time:timestamptz, device:string, value:double, extra:double", "device");
+    let read = |minute: u32, value: u32| {
+        ndjson(&[format!(r#"{{"time": "2026-01-01T00:{minute:02}:00Z", "device": "a", "value": {value}}}"#)])
+    };
+    let raised = "SELECT count(*) FROM iot.r_events WHERE state = 'raised' AND rule";
+    let failing = |pipeline: &Pipeline| pipeline.stats().failing_rules.into_keys().collect::<Vec<_>>();
+    let pipeline = Pipeline::open(config()).await.unwrap();
+    commit(&pipeline, read(1, 1)).await;
+    assert_eq!(failing(&pipeline), [""; 0]);
+    alter_fields(&dir, |fields| fields.retain(|f| f["name"] != "extra")).await;
+    // Nothing is sent, and still the other rule about missing data is looked at.
+    pipeline.sweep().await.unwrap();
+    assert_eq!(
+        (count(&dir, &format!("{raised} = 'gone'")).await, count(&dir, &format!("{raised} = 'silent'")).await),
+        (1, 0)
+    );
+    for minute in [2, 3] {
+        assert_eq!(commit(&pipeline, read(minute, 1)).await.rows, 1);
+    }
+    let again = Pipeline::open(config()).await.unwrap();
+    commit(&again, read(4, 85)).await;
+    for pipeline in [&pipeline, &again] {
+        assert_eq!(failing(pipeline), ["odd", "silent", "unknown"]);
+        assert_eq!(pipeline.stats().failing_rules["odd"], "the table has no column \"extra\"");
+        assert_eq!(pipeline.stats().failing, None);
+    }
+    assert_eq!(
+        (count(&dir, &format!("{raised} = 'hot'")).await, count(&dir, &format!("{raised} = 'unknown'")).await),
+        (1, 0)
+    );
+
+    alter_fields(&dir, |fields| {
+        fields.push(json!({"id": 100, "name": "extra", "required": false, "type": "double"}));
+    })
+    .await;
+    again.sweep().await.unwrap();
+    assert_eq!(count(&dir, &format!("{raised} = 'silent'")).await, 1);
+    commit(&again, read(5, 20)).await;
+    commit(&again, read(6, 90)).await;
+    assert_eq!(failing(&again), [""; 0]);
+    assert_eq!(count(&dir, &format!("{raised} = 'unknown'")).await, 1);
+
+    // One that never worked is a mistake.
+    let mut wrong = config();
+    wrong.rules[0].name = "other".into();
+    wrong.rules[1].filter = Some("nothing > 1".into());
+    let why = Pipeline::open(wrong).await.unwrap_err().to_string();
+    assert!(why.starts_with("rule \"hot\": where:"), "{why}");
 }

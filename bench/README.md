@@ -12,6 +12,7 @@ timebench lives here for now and may move to its own repository: only its Timela
 |---|---|---|
 | **`timebench`**: a workload streamed into each system, then its queries before and after each system's maintenance | `uv run timebench run …` | `results/runs/` (the history), `timebench report` |
 | **Weekly regression run** on a fixed AWS instance | `.github/workflows/bench-weekly.yml` → `infra/weekly.sh` | `results/runs/` |
+| **The Kinesis quick start on AWS**, end to end, every row checked | `e2e/kinesis.py` | `results/e2e/` |
 | **A stream of small reads** on the tables of a run | `uv run timebench reads …` | `results/reads/` |
 | **Many writers** on one table, every row checked | `uv run timebench writers …` | `results/writers/` |
 | **Phase 0 engine comparison**: DuckDB, DataFusion, Polars, Iceberg and Vortex over static files | `run.py` | [`results/BASELINE.md`](results/BASELINE.md), [`OBJECT_STORAGE.md`](results/OBJECT_STORAGE.md), [`VORTEX.md`](results/VORTEX.md) |
@@ -80,7 +81,7 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   | `reference` | a local Parquet file per commit | none | the same | `duckdb`, rows that arrived twice removed |
 
   The database servers run in Docker at pinned versions: `infra/servers.sh up` starts them (data in
-  `data/servers/`, ports 55432, 58123, 59900/58812, 58181, 58182), and `eval "$(infra/servers.sh env)"` sets the
+  `data/servers/`, ports 25432, 28123, 29900/28812, 28181, 28182), and `eval "$(infra/servers.sh env)"` sets the
   variables the adapters read (`BENCH_TIMESCALEDB_DSN`, `BENCH_CLICKHOUSE_URL`, ...; all in `timebench/config.py`,
   read once per process). A system missing a setting fails its ingest and the run goes on. Each dataset gets its own
   schema or database that runs drop; QuestDB holds one dataset at a time. `influxdb3` tuned runs with
@@ -88,7 +89,7 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   most 432 files). With
   `BENCH_SERVERS` set to `infra/servers.sh`, a run starts each system's server just before that system's turn and
   stops it after, so one server uses the machine at a time; the run file records each server's version.
-- **Targets** (`--target`): `local` (tables under `data/lakes/`), or S3 through `tools/s3proxy` on `localhost:59100`:
+- **Targets** (`--target`): `local` (tables under `data/lakes/`), or S3 through `tools/s3proxy` on `localhost:29100`:
   `s3` for a local RustFS, `aws-s3` / `aws-s3x` for real buckets (`infra/`). TimescaleDB ignores the target.
 - **Reusing tables** (`--reuse`): query the tables an earlier run left on the target, at the given checkpoints, and run
   the concurrent dashboards if asked, without ingesting (servers start as in a full run). `TIMEBENCH_TIMELAKE_OPTIONS=key=value,...` adds storage
@@ -147,9 +148,12 @@ uv run timebench history --workload tsbs-iot                  # one line per run
 How many requests and bytes an append, a merge, or a query takes doesn't depend on the machine, so a small run catches
 an extra metadata read or a lost pruning step. CI compares every change with `baselines/`:
 ```bash
+export TIMEBENCH_TIMELAKE_SETTINGS=timelake.version_check_interval=1h
 uv run timebench run iiot --scale tiny --target s3 --systems timelake --readers timelake --runs 1
 uv run timebench gate latest             # fails if a count differs; --update makes the run the baseline
 ```
+The setting makes that true for a query's second run, too: if the first one took longer than `version-check-interval`
+(1 s by default), the second one would look for a newer version of each table.
 Queries must take exactly the baseline's requests; other counts may be 2% off, or 3 requests or 4 KB where that is more.
 In four CI runs of one commit, the requests of ingest differed by 0.3%. Fewer than that fails too: commit the new baseline with the change that explains it. The run
 file and the counts are in the CI job's log and artifact, so a baseline can be updated without running it here.
@@ -162,6 +166,49 @@ the Python package's library and of the command line, and their commit, if the b
 them, as `infra/remote.sh` does. Commit the runs worth keeping: they are the history the website charts (it reads a copy in
 `dashboard/data/runs`, refreshed by `bun dashboard/scripts/sync-results.ts`). The runs before 2026-10-15 were
 converted from the v0 scripts' result files.
+
+## The Kinesis quick start, end to end
+```bash
+uv run python bench/e2e/kinesis.py estimate                # what a run costs at most
+AWS_PROFILE=timelake AWS_REGION=us-east-2 uv run python bench/e2e/kinesis.py run --minutes 10
+```
+Deploys [`examples/aws-lambda`](../examples/aws-lambda), the handler the [quick
+start](https://timelake.dev/docs/quick-start/aws/kinesis) shows, in one CloudFormation stack (`timelake-e2e`: a bucket, a
+stream, the function, its image, log, and role), and sends it readings from synthetic devices. Some records are sent
+twice, some can't be read, and every eighth call of each copy of the function fails after its commit (`e2e/chaos.py`),
+so Lambda sends its batch again. The run passes if the table holds every reading exactly once with its value, every
+unreadable record was kept, and batches did come again. It reports how long readings took to be appended, commits,
+attempts, retries, cold starts, S3 requests, and cost at list prices, and deletes the stack (`--keep` leaves it; `down`
+deletes it later). `--wheel` tests a Timelake built from a checkout instead of the release on PyPI. With `--keep-lake`
+each copy of the function keeps the lake open between its calls, instead of opening it in every one.
+
+The run needs Docker, to build the image. To build it on another machine:
+```bash
+uv run python bench/e2e/kinesis.py deploy                                    # the stack; prints its repository
+uv run python bench/e2e/kinesis.py context --to image --wheel dist/….whl     # copy this folder to the other machine
+docker build --platform linux/arm64 --provenance=false -t REPOSITORY:COMMIT image && docker push REPOSITORY:COMMIT
+uv run python bench/e2e/kinesis.py run --minutes 10 --image REPOSITORY:COMMIT
+```
+
+Results of 10 minutes of readings from 2,000 devices, 4 shards, and up to 4 copies of the function:
+
+| | Timelake 0.7.0, lake kept open | main at 49af0a57, lake opened in each call | main at 49af0a57, lake kept open |
+| --- | --- | --- | --- |
+| Readings in the table | 821,160 of 1,200,000 ([#256](https://github.com/polythings/timelake/issues/256)) | all 1,200,000, each once | all 1,200,000, each once |
+| Unreadable records kept | 299 of 299 | 299 of 299 | 299 of 299 |
+| Batches that came again and were skipped | 45 | 134 | 104 |
+| Commit, p50 and p95 | 67 and 305 ms | 394 and 1,175 ms | 154 and 1,003 ms |
+| Commits that needed more than one attempt | 33 of 458, at most 3 attempts | 532 of 957, at most 5 attempts | 370 of 743, at most 6 attempts |
+| S3 requests | 11,735 | 78,882 | 29,123 |
+| Cost at list prices | $0.05 | $0.15 | $0.09 |
+| Lag from sending to the commit, p50 | 4 s | 673 s, see below | 212 s, see below |
+
+The lags of the two newer runs say nothing about Timelake: the laptop that sent the readings was overloaded and fell 902
+and 448 seconds behind the clock (`behind_s`), so the function waited for records. Their other numbers compare with the
+first run's only roughly for the same reason, since the records came in bursts. What the runs do show is that no reading
+is lost, and that half of the commits lose a race with only four writers
+([#443](https://github.com/polythings/timelake/issues/443) and
+[#428](https://github.com/polythings/timelake/issues/428) are about that).
 
 ## A stream of small reads
 ```bash
@@ -243,7 +290,7 @@ says which Timelake ran. `commit` and `versions` don't: the builds were unpacked
 2026-12-24 say it in `build`.
 
 `TIMEBENCH_PROXY`, `TIMEBENCH_PROXY_ADMIN`, and `TIMEBENCH_S3_SETUP` (the store itself) give other addresses than
-`localhost:59100`, `localhost:59101`, and `localhost:59000`, so that runs can share a machine.
+`localhost:29100`, `localhost:29101`, and `localhost:29000`, so that runs can share a machine.
 
 ## Orders of events around a commit
 ```bash
@@ -341,16 +388,13 @@ networking, new connections opened several at a time stall about 200 ms in their
 in every first-run time. On Linux the container works as well.
 ```bash
 RUSTFS_ACCESS_KEY=benchkey RUSTFS_SECRET_KEY=benchsecret123 \
-  rustfs server --address 127.0.0.1:59000 --console-address 127.0.0.1:59001 data/rustfs &
-# Linux: docker run -d --name timelake-bench-rustfs -p 59000:9000 -v timelake-bench-rustfs:/data \
+  rustfs server --address 127.0.0.1:29000 --console-address 127.0.0.1:29001 data/rustfs &
+# Linux: docker run -d --name timelake-bench-rustfs -p 29000:9000 -v timelake-bench-rustfs:/data \
 #   -e RUSTFS_ACCESS_KEY=benchkey -e RUSTFS_SECRET_KEY=benchsecret123 rustfs/rustfs:latest
-.bin/s3proxy -listen :59100 -listen-uncounted :59102 -upstream localhost:59000 -admin :59101 -ttfb 20ms &
+.bin/s3proxy -listen :29100 -listen-uncounted :29102 -upstream localhost:29000 -admin :29101 -ttfb 20ms &
 uv run timebench run tsbs-iot --scale small --target s3 --ttfb-ms 20 --mibps 50
 ```
-On Linux, an outgoing connection can have one of these ports by chance ("address already in use"). To keep them free
-until the next restart: `source infra/ports.sh && reserve_ports` (uses `sudo`).
-
-Create the bucket `bench` first (any S3 client against `localhost:59000`). `--ttfb-ms` is the latency the proxy adds
+Create the bucket `bench` first (any S3 client against `localhost:29000`). `--ttfb-ms` is the latency the proxy adds
 before each response, `--mibps` caps each response's throughput (S3 serves one request at roughly 50–90 MiB/s;
 `0` for no cap), so request sizes and concurrency matter as they do on S3. Both default to 0, and every S3 run sets
 both and records them, so a run never inherits the last one's.

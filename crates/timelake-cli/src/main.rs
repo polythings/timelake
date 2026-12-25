@@ -15,7 +15,6 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use timelake::arrow::array::RecordBatch;
 use timelake::arrow::datatypes::SchemaRef;
-use timelake::datafusion::prelude::DataFrame;
 use timelake::{Error, Lake, MaintainOptions, MaintainReport, MaintainSteps, Session, TableName, UpgradeOptions};
 
 use crate::load::{Destination, LoadArgs, TableDef};
@@ -219,7 +218,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Import { table, files, def, load } => import(&lake, &table, &files, &def, &load).await,
         Cmd::Sql(args) => sql(lake, args, started).await,
-        Cmd::Latest { table, format } => print_df(Session::new(lake).latest(&table).await?, format).await,
+        Cmd::Latest { table, format } => {
+            let result = Session::new(lake).latest_with_stats(&table).await?;
+            print_batches(result.schema, &result.batches, format)
+        }
         Cmd::Maintain { tables, no_compact, no_retention, no_expire, no_rollups } => {
             let steps = MaintainSteps {
                 compact: !no_compact,
@@ -317,15 +319,13 @@ async fn sql(lake: Lake, args: SqlArgs, started: Instant) -> Result<()> {
         return bench::run(&session, &sql, runs, started.elapsed().as_secs_f64(), args.proxy_admin.as_deref()).await;
     }
     for statement in session.parse(&sql)? {
+        let result = session.execute_with_stats(statement).await?;
+        print_batches(result.schema, &result.batches, args.format)?;
         if args.stats {
-            let result = session.execute_with_stats(statement).await?;
-            print_batches(result.schema, &result.batches, args.format)?;
             match args.format {
                 Format::Json => eprintln!("{}", serde_json::to_string(&result.stats)?),
                 _ => eprintln!("{}", result.stats),
             }
-        } else {
-            print_df(session.execute(statement).await?, args.format).await?;
         }
     }
     Ok(())
@@ -425,7 +425,7 @@ fn maintained(r: &MaintainReport) -> String {
     };
     format!(
         "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), \
-         dropped {} partitions ({} files), refreshed {} rollups ({} rows{skipped}), expired {} snapshots, deleted {} \
+         dropped {} partitions ({} files, {} rows), refreshed {} rollups ({} rows{skipped}), expired {} snapshots, deleted {} \
          objects{waiting}{kept}{outside} in {:.2}s",
         r.partitions_compacted,
         r.files_rewritten,
@@ -435,6 +435,7 @@ fn maintained(r: &MaintainReport) -> String {
         info::megabytes(r.bytes_rewritten),
         r.partitions_dropped,
         r.files_dropped,
+        r.rows_dropped,
         r.rollups_refreshed,
         r.rollup_rows,
         r.snapshots_expired,
@@ -476,11 +477,6 @@ async fn duckdb(lake: &Lake, table: &str) -> Result<()> {
 
 /// Prints a result. A result without rows keeps its columns (a header, an empty table); a statement without columns
 /// (`SET`) prints nothing.
-async fn print_df(df: DataFrame, format: Format) -> Result<()> {
-    let schema = std::sync::Arc::new(df.schema().as_arrow().clone());
-    print_batches(schema, &df.collect().await?, format)
-}
-
 fn print_batches(schema: SchemaRef, batches: &[RecordBatch], format: Format) -> Result<()> {
     let mut out = std::io::stdout().lock();
     if schema.fields().is_empty() && !matches!(format, Format::None) {
@@ -525,6 +521,7 @@ mod tests {
     fn maintenance_lines_say_what_each_step_did() {
         let r = MaintainReport {
             files_dropped: 3,
+            rows_dropped: 40,
             bytes_rewritten: 2_500_000,
             more_to_compact: true,
             objects_deleted: 7,
@@ -535,7 +532,7 @@ mod tests {
         };
         let line = maintained(&r);
         assert!(line.contains("2.5 MB read; more to compact, run again)"), "{line}");
-        assert!(line.contains("dropped 0 partitions (3 files)"), "{line}");
+        assert!(line.contains("dropped 0 partitions (3 files, 40 rows)"), "{line}");
         let deleted = "deleted 7 objects (5 more once no running query can need them), kept 2 due for deletion but";
         assert!(line.contains(deleted), "{line}");
         assert!(line.contains("still in use, left 1 no longer used in another store in "), "{line}");

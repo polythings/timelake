@@ -7,9 +7,9 @@
 //! [`commit`] uploads every file of a snapshot (manifests, manifest list, last-value index) at
 //! once, then writes `vN+1.metadata.json` only if absent, and lists the metadata files to make sure
 //! that the version is the table's ([`NewVersion`]). When another writer got there first, it loads
-//! the table again and tries on top of it. It writes the version hint after the commit and waits
-//! for it (the engine writes it in the background); a failure there is ignored, as readers don't
-//! rely on it.
+//! the table again and tries on top of it. The version hint and the head are written after the
+//! commit, both at once ([`TableState::write_pointers`]), and the writer waits for them (the engine
+//! writes them in the background); a failure there is ignored, as readers don't rely on them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Display};
@@ -22,17 +22,17 @@ use lakekit_core::StoreError;
 
 use crate::error::{WriteError, WriteResult};
 use crate::iceberg::{
-    DataFile, Entry, ManifestContext, ManifestFile, ManifestWrite, Status, manifest_file, write_manifest,
-    write_manifest_list,
+    DataFile, Entry, ManifestContext, ManifestFile, ManifestWrite, Status, manifest_file, read_manifest_list,
+    write_manifest, write_manifest_list,
 };
 use crate::layout::{
-    hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri, metadata_version,
+    last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri, metadata_version,
 };
 use crate::lvi;
 use crate::metadata::{NewSnapshot, TimelakeMetadata};
 use crate::rows::merge_latest;
 use crate::store::{Host, Store, uuid_v4};
-use crate::table::TableState;
+use crate::table::{TableState, live};
 use crate::{Contract, property, summary};
 
 mod dropped;
@@ -492,7 +492,8 @@ pub struct CommitInfo {
 // The shared write path's commit.
 
 /// Commits `change` on top of the newest version, retrying on conflicts. `props` go into the
-/// snapshot summary.
+/// snapshot summary. The caller then writes the hint and the head ([`TableState::write_pointers`]),
+/// which can have the footers of the files that it added.
 pub async fn commit<H: Host, S: BuildHasher>(
     host: &H,
     base: TableState,
@@ -568,13 +569,16 @@ pub(crate) async fn reload<S: Store>(host: &S, base: &TableState) -> WriteResult
         && let Ok(mut there) = TableState::load_version(host, &base.location, base.version).await
         && there.id().table_uuid != base.id().table_uuid
     {
-        if there.live_files(host).await.is_ok() {
-            let _ = there.write_head(host).await;
-        }
+        let _ = there.write_head(host).await;
         table = there;
     }
     let newest = table.id();
-    if newest.table_uuid == base.id().table_uuid { Ok(table) } else { Err(replaced(base, Some(&newest))) }
+    if newest.table_uuid != base.id().table_uuid {
+        return Err(replaced(base, Some(&newest)));
+    }
+    // What the others have changed since is less than what an older head may lack.
+    table.goes_on_from(base);
+    Ok(table)
 }
 
 /// The error of a writer that finds another table's version as the `newest` one.
@@ -629,12 +633,9 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
     let (put, failure) = put_version(host, &uri, next.version, &bytes).await;
     let snapshot = next.metadata.current_snapshot_id().filter(|id| !base.metadata.has_snapshot(*id));
     let new = NewVersion { id: next.id(), snapshot: snapshot.map(|id| (id, base.metadata.next_sequence_number())) };
-    let (landed, refused) = (put == Put::Landed, put == Put::Refused);
+    let landed = put == Put::Landed;
     let mut check = Check::new(base.id(), new, put);
-    let Outcome { verdict, newest } = match settle(host, base, &mut check).await {
-        Err(_) if refused => return Ok(false),
-        outcome => outcome.map_err(|e| unknown(e.to_string()))?,
-    };
+    let Outcome { verdict, newest } = settle(host, base, &mut check).await.map_err(|e| unknown(e.to_string()))?;
     if landed && matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
         // Nobody reads it, unless the table's files were deleted by hand: then nothing newer is there.
         let removed = remove_own(host, &uri, &bytes).await;
@@ -647,8 +648,6 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
         Verdict::Outdated => Ok(false),
         Verdict::Replaced => Err(replaced(base, newest.as_ref())),
         Verdict::Dropped => Err(dropped(&base.location)),
-        // Only which version to go on from.
-        Verdict::Unknown(_) if refused => Ok(false),
         Verdict::Unknown(doubt) => {
             let failure = failure.map_or_default(|e| format!(" ({e})"));
             let other =
@@ -754,6 +753,9 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
         return result.map(|_| None);
     };
 
+    // The head needs them. It goes without if they can't be read.
+    let max_bytes = if table.contract.head_format.is_some() { table.contract.head_read_bytes } else { 0 };
+    let _ = base.find_files(host, max_bytes).await;
     table.files = base.files.as_ref().map(|files| {
         let removed: HashSet<&str> = change.removed().iter().map(|e| e.file.path.as_str()).collect();
         let mut next: Vec<Entry> = change
@@ -779,7 +781,6 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
     let live: HashSet<&str> = table.files.iter().flatten().map(|e| e.file.path.as_str()).collect();
     table.footers = base.footers.clone();
     table.footers.retain(|path, _| live.contains(path.as_str()));
-    let _ = host.put(&hint_uri(&table.location), table.version.to_string().into_bytes()).await;
     Ok(Some((table, snapshot_id)))
 }
 
@@ -800,6 +801,8 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
     let index = new_index(host, base, action, snapshot_id, uploads).await?;
     let list_uri = manifest_list_uri(&base.location, snapshot_id, uuid_v4(host));
     let list = write_manifest_list(&manifests, snapshot_id, base.metadata.current_snapshot_id(), sequence_number)?;
+    // As a reader gets them, with their sequence numbers.
+    let manifests = read_manifest_list(&list)?;
     uploads.push((list_uri.clone(), list));
     let puts = uploads.iter().map(|(uri, bytes)| host.put(uri, bytes.clone()));
     futures_util::future::try_join_all(puts).await?;
@@ -829,14 +832,15 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
         metadata = metadata.with_property(&key, &value)?;
     }
     // Loaded first: metadata this Timelake can't load is never committed.
-    Ok((TableState::from_metadata(&base.location, base.version + 1, metadata)?, index))
+    let table = TableState::from_metadata(&base.location, base.version + 1, metadata)?;
+    Ok((TableState { manifest_list: manifests.into(), ..table }, index))
 }
 
 /// Writes a manifest of the added files, then carries the base snapshot's manifests over or
-/// rewrites them, as [`manifest_plan`] says.
+/// rewrites them, as [`manifest_plan`] says. `base` knows its files if it has to read them for that.
 async fn write_manifests<H: Host>(
     host: &H,
-    base: &TableState,
+    base: &mut TableState,
     change: &Change<DataFile, Entry>,
     snapshot_id: i64,
     uploads: &mut Vec<(String, Vec<u8>)>,
@@ -877,13 +881,16 @@ async fn write_manifests<H: Host>(
         new.push(write("added", &entries)?);
     }
 
-    let current = base.manifests(host).await?;
+    let current = base.manifests(host).await?.to_vec();
+    let partitioned = current.iter().try_for_each(|m| base.contract.check_manifest_partitioning(m.partition_spec_id));
+    partitioned.map_err(|e| WriteError::invalid(format!("{}: {e}", base.location)))?;
     let removed: HashSet<&str> = change.removed().iter().map(|e| e.file.path.as_str()).collect();
     let ManifestPlan::Rewrite { merge } = manifest_plan(removed.len(), current.len(), new.len()) else {
         new.extend(current);
         return Ok(new);
     };
     let loaded = futures_util::future::try_join_all(current.iter().map(|m| TableState::manifest(host, m))).await?;
+    base.files.get_or_insert_with(|| live(loaded.iter().flatten()).cloned().collect());
     let rewritten = rewrite_manifests(loaded.iter().map(Vec::as_slice), &removed, merge)
         .map_err(|e| WriteError::Conflict(format!("{}: {e}", base.location)))?;
     let entry = |e: &Entry, status: Status, snapshot: i64| ManifestWrite {
