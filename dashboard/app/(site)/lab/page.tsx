@@ -239,7 +239,7 @@ async function StaticCharts() {
       <Idea
         n={9}
         title="Every query, every engine"
-        note="All 17 queries against every engine as one picture: a square per pair in the engine's color, as bright as it is fast (the fastest on each query is full strength). Hover a square for its time. A system read through another engine is drawn at half strength."
+        note='All 17 queries against every engine as one picture: a square per pair in the engine&apos;s color, as bright as it is fast (the fastest on each query is full strength). Hover a square for its time: "at most" stands where the benchmark measured too long. A system read through another engine is drawn at half strength.'
       >
         <div className="flex flex-col gap-6 rounded-md border bg-card p-6">
           <EngineLegend run={run} />

@@ -6,9 +6,9 @@ import { BackLink } from "@/components/back-link"
 import { Badge } from "@/components/ui/badge"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { type Affected, EVERY, type Fault, type Phase } from "@/lib/bench-faults"
-import { READERS, SYSTEM_INFO, engineLabel, systemLabel } from "@/lib/bench-systems"
+import { READERS, SYSTEM_INFO, engineLabel, systemLabel, systemOf } from "@/lib/bench-systems"
 import { BENCHMARKS, type Status } from "@/lib/benchmark-catalog"
-import { FAULTS } from "@/lib/benchmarks"
+import { FAULTS, REFERENCE } from "@/lib/benchmarks"
 import { formatCompact, formatTime } from "@/lib/format"
 import { REPO_URL } from "@/lib/site"
 
@@ -38,7 +38,7 @@ function H2({ id, children }: { id?: string; children: React.ReactNode }) {
 const FAULT_TEXT: Record<string, { title: string; text: string }> = {
   "import-while-timed": {
     title: "A library was loaded while the clock ran",
-    text: "This concerns first runs only. After each query, the harness looks at the first value of the answer. If that is a time with a time zone, PyArrow, which holds the answer, first loads another library (pandas), once per process. InfluxDB's answers load it whatever their first value is. We measured by how much with Industrial IoT. The rows for TSBS take that over, until we have measured them.",
+    text: "This concerns first runs only. After each query, the harness looks at the first value of the answer. If that is a time with a time zone, PyArrow, which holds the answer, first loads another library (pandas), once per process. InfluxDB's answers load it whatever their first value is.",
   },
   "answer-checked-while-timed": {
     title: "The answer was checked while the clock ran",
@@ -81,7 +81,10 @@ function FaultTable({ fault }: { fault: Fault }) {
               <TableCell className="font-medium">{workloadName(a.workload)}</TableCell>
               <TableCell className="text-muted-foreground">{PHASES[a.phase]}</TableCell>
               <TableCell className="min-w-44 whitespace-normal text-muted-foreground">
-                {a.reader.map((r) => engineLabel(r)).join(", ")}
+                {a.reader
+                  .filter((r) => systemOf(r) !== REFERENCE)
+                  .map((r) => engineLabel(r))
+                  .join(", ")}
               </TableCell>
               <TableCell className="min-w-44 whitespace-normal text-muted-foreground">
                 {a.query.includes(EVERY) ? "All" : a.query.join(", ")}

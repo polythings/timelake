@@ -241,7 +241,7 @@ const INGESTED = "ingested"
 const MAIN_CHECKPOINTS = ["maintained", INGESTED]
 
 /** The system whose answers the others are checked against; it keeps the right answers and isn't ranked. */
-const REFERENCE = "reference"
+export const REFERENCE = "reference"
 
 export const targetLabel = (target: string) => TARGETS[target] ?? target
 
