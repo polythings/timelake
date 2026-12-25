@@ -6,6 +6,7 @@ use timelake_format::value::Choice as _;
 use timelake_format::{AutoMaintainBy, Chunk};
 
 use super::*;
+use crate::testing::commits::tag;
 use crate::testing::{FaultyStore, answer, batch, faulty_lake, no_maintenance, opts, reopen, schema};
 use crate::{Lake, Session, property};
 
@@ -244,6 +245,42 @@ async fn a_cold_partition_is_merged_in_a_table_with_few_snapshots() {
             n += 1;
             t = t.append(&[batch(&[(now + n, 2, 1.0)])], AppendOptions::default()).await.unwrap().0;
         }
+    }
+}
+
+/// A tag on an old snapshot, in a table that keeps few of them: the commit that made something due has expired, and the
+/// tagged one, which is older, is still listed. The append that made it due ended before its maintenance, and only every
+/// second one after it does any. It is done all the same.
+#[tokio::test]
+async fn a_tag_does_not_keep_maintenance_from_being_done() {
+    for what in [What::Merge, What::Cold, What::Backfill, What::Rollup] {
+        let now = now();
+        let (store, t) = what.before(AutoMaintainBy::OneAppend, now).await;
+        let t = tag(&t, "backup").await;
+        let tagged = t.current_snapshot().unwrap().sequence_number();
+        let settings = [(property::MIN_SNAPSHOTS, Some("1")), (property::MAX_SNAPSHOTS, Some("5"))];
+        t.set_properties(&settings).await.unwrap();
+        let (mut t, _) = append_nth(&reopen(&store).table("iot.r").await.unwrap(), 1, now).await;
+        let (mut n, mut refreshed) = (1, false);
+        loop {
+            let old = t.files().await.unwrap().iter().filter(|e| e.sequence_number <= tagged).count();
+            let done = match what {
+                What::Backfill => old == 0,
+                What::Rollup => refreshed,
+                _ => old <= 1,
+            };
+            if done {
+                break;
+            }
+            assert!(n <= 80, "{what:?}");
+            t = append(&t, now + n).await;
+            let rows = [batch(&[(now + n + 1, 2, 1.0)])];
+            let (next, result) = t.append(&rows, AppendOptions::default()).await.unwrap();
+            refreshed = result.maintenance.is_some_and(|report| report.unwrap().rollups_refreshed > 0);
+            (t, n) = (next, n + 2);
+        }
+        let listed: Vec<_> = t.metadata().snapshots().map(|s| s.sequence_number()).collect();
+        assert!(listed.contains(&tagged) && !listed.contains(&(tagged + 1)), "{what:?}: {listed:?}, {tagged}");
     }
 }
 
