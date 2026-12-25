@@ -1,13 +1,18 @@
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::Arc;
 
+use rand::rngs::StdRng;
+use rand::seq::{IndexedRandom, SliceRandom};
+use rand::{RngExt, SeedableRng};
 use timelake::arrow::array::{
     Array, ArrayRef, AsArray, DictionaryArray, Int32Array, Int64Array, StringArray, StructArray, UnionArray,
     new_null_array,
 };
 use timelake::arrow::compute::cast;
 use timelake::arrow::datatypes::{
-    DataType, Field, Float64Type, Int32Type, Int64Type, Schema, TimestampMicrosecondType, UnionFields,
+    DataType, Field, Float64Type, Int32Type, Int64Type, Schema, TimestampMicrosecondType, TimestampNanosecondType,
+    UnionFields,
 };
 use timelake::arrow::ipc::reader::StreamReader;
 use timelake::arrow::ipc::writer::{DictionaryHandling, IpcWriteOptions, StreamWriter};
@@ -41,6 +46,10 @@ fn json(decoder: &Decoder, text: &str) -> Decoded {
 
 fn ndjson(decoder: &Decoder, text: &[u8]) -> Decoded {
     decode(decoder, &Payload::Ndjson(Bytes::copy_from_slice(text)))
+}
+
+fn line_protocol(lines: impl Into<Bytes>) -> Payload {
+    Payload::LineProtocol { lines: lines.into(), unit: EpochUnit::Nanos }
 }
 
 /// The single record's value in `column`, or why it was rejected.
@@ -344,9 +353,114 @@ fn a_line_without_a_field_that_has_a_column_makes_no_row() {
     let payload = Payload::LineProtocol { lines: lines.into(), unit: EpochUnit::Nanos };
     let out = decode(&decoder("{unknown_fields: ignore}"), &payload);
     assert_eq!((&out.records[..], out.ignored, &out.rejected[..]), (&[0, 3][..], 2, &[][..]));
-    // It is a mistake otherwise.
+    // It is a mistake otherwise, of the first two lines together: they are one point.
     let out = decode(&decoder("{rename: {measurement: device}}"), &payload);
-    assert_eq!((out.records.len(), out.ignored, out.rejected.len()), (0, 0, 4));
+    let rejected: Vec<_> = out.rejected.iter().map(|r| r.records).collect();
+    assert_eq!((out.records.len(), out.ignored, rejected), (0, 0, vec![2, 1, 1]));
+}
+
+/// The example of Telegraf's `system` input, whose lines are one point.
+#[test]
+fn lines_of_one_point_are_one_row() {
+    let schema = "time:timestamptz, measurement:string, host:string, load1:double, uptime:long, uptime_format:string";
+    let lines = "system,host=w load1=3.72 1748000000000000000\nsystem,host=v uptime=5i 1748000000000000000\n\
+                 system,host=w uptime=1249632i 1748000000000000000\n\
+                 system,host=w uptime_format=\"14 days, 11:07\" 1748000000000000000";
+    let shown = |yaml: &str| {
+        let out = decode(&decoder(&format!("{{schema: '{schema}'{yaml}}}")), &line_protocol(lines));
+        assert_eq!(out.rejected, []);
+        let columns = out.rows[0].project(&[2, 3, 4, 5]).unwrap();
+        let table = pretty_format_batches(&[columns]).unwrap().to_string();
+        let cells = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let rows: Vec<_> = table.lines().skip(3).map(cells).filter(|line| line.starts_with('|')).collect();
+        (rows, out.records, out.joined)
+    };
+    let (rows, records, joined) = shown("");
+    assert_eq!(rows, ["| v | | 5 | |", "| w | 3.72 | 1249632 | 14 days, 11:07 |"]);
+    assert_eq!((records, joined), (vec![1, 0], BTreeMap::from([(1, vec![2, 3])])));
+    let (rows, records, joined) = shown(", join_lines: false");
+    assert_eq!(rows, ["| w | 3.72 | | |", "| v | | 5 | |", "| w | | 1249632 | |", "| w | | | 14 days, 11:07 |"]);
+    assert_eq!((records, joined), (vec![0, 1, 2, 3], BTreeMap::new()));
+}
+
+/// The lines that are sent again would replace the row of the others.
+#[test]
+fn a_point_is_rejected_with_all_its_lines() {
+    let yaml = format!("{{rename: {{temp: value, measurement: device}}, schema: '{SCHEMA}'}}");
+    for (bad, why) in [
+        ("m count=x", "bad field value"),
+        ("m count=1.5", "column \"count\": 1.5 isn't a whole number"),
+        ("m nope=1", "field \"nope\" has no column"),
+        // Another name for the same column, which would lose one of the two.
+        ("m temp=2", "column \"value\" has two values"),
+        ("m count=1,count=2", "column \"count\" has two values"),
+    ] {
+        for lines in [["m value=1 5", "n value=1 5", bad], [bad, "n value=1 5", "m value=1 5"]] {
+            let sent = lines.map(|line| if line == bad { format!("{line} 5") } else { line.into() });
+            let out = decode(&decoder(&yaml), &line_protocol(sent.join("\n")));
+            let [rejected] = &out.rejected[..] else { panic!("{:?}", out.rejected) };
+            assert!(rejected.reason.contains(why), "{why}: {}", rejected.reason);
+            if why == "bad field value" {
+                // Nobody can say which point it is a line of.
+                assert_eq!((rows(&out), rejected.records, &rejected.payload[..]), (2, 1, b"m count=x 5".as_slice()));
+                continue;
+            }
+            assert_eq!((rows(&out), rejected.record, rejected.records), (1, Some(0), 2));
+            assert_eq!(rejected.payload, format!("{}\n{}", sent[0], sent[2]));
+            assert_eq!(out.count(), 3);
+        }
+    }
+}
+
+/// Whatever the lines are, a table gets what `InfluxDB` would have: the last value of each field of
+/// each point.
+#[test]
+fn points_have_the_last_value_of_each_field() {
+    let schema = "time:timestamptz_ns, m:string, a:string, b:string, x:long, y:long, z:long";
+    let decoder = decoder(&format!("{{rename: {{measurement: m}}, schema: '{schema}', unknown_fields: ignore}}"));
+    let mut rng = StdRng::seed_from_u64(424);
+    let (mut joined, mut ignored) = (0, 0);
+    for _ in 0..500 {
+        let mut lines = String::new();
+        let (mut points, mut left_out) = (BTreeMap::<_, [Option<i64>; 3]>::new(), 0);
+        for _ in 0..rng.random_range(1..30) {
+            let (measurement, time) = (*["p", "q"].choose(&mut rng).unwrap(), rng.random_range(1..3_i64));
+            let (a, b) = (rng.random_bool(0.5), rng.random_bool(0.5));
+            let mut tags = [if a { ",a=1" } else { "" }, if b { ",b=1" } else { "" }];
+            tags.shuffle(&mut rng);
+            let mut fields: Vec<_> = (0..4).filter(|_| rng.random_bool(0.4)).collect();
+            if fields.is_empty() {
+                fields.push(3);
+            }
+            let values: Vec<_> = fields.into_iter().map(|f| (f, rng.random_range(0..100_i64))).collect();
+            let set: Vec<_> = values.iter().map(|(f, v)| format!("{}={v}i", ["x", "y", "z", "none"][*f])).collect();
+            writeln!(lines, "{measurement}{} {} {time}", tags.concat(), set.join(",")).unwrap();
+            let stored: Vec<_> = values.into_iter().filter(|(f, _)| *f < 3).collect();
+            if stored.is_empty() {
+                left_out += 1;
+                continue;
+            }
+            let point = points.entry((measurement.to_string(), a, b, time)).or_default();
+            for (f, v) in stored {
+                point[f] = Some(v);
+            }
+        }
+        let out = decode(&decoder, &line_protocol(lines.clone()));
+        assert_eq!((rows(&out), out.ignored, &out.rejected[..]), (points.len(), left_out, &[][..]), "{lines}");
+        assert_eq!(out.count(), lines.lines().count());
+        let batch = &out.rows[0];
+        for row in 0..batch.num_rows() {
+            let tag = |c: usize| batch.column(c).is_valid(row);
+            let measurement = batch.column(1).as_string::<i32>().value(row).to_string();
+            let time = batch.column(0).as_primitive::<TimestampNanosecondType>().value(row);
+            let field = |c: usize| tag(c).then(|| batch.column(c).as_primitive::<Int64Type>().value(row));
+            let key = (measurement, tag(2), tag(3), time);
+            assert_eq!([field(4), field(5), field(6)], points[&key], "{key:?} of\n{lines}");
+        }
+        joined += out.joined.len();
+        ignored += left_out;
+    }
+    assert!(joined > 1_000 && ignored > 500, "{joined} joined, {ignored} ignored");
 }
 
 /// Records found at fault later are taken from the payload again, whatever form it has.
@@ -371,11 +485,11 @@ fn a_payload_gives_its_records_back() {
         (Payload::Arrow(vec![arrow_batch(), arrow_batch()]), vec![1, 6], vec![&b, &c]),
         (Payload::ArrowIpc(ipc.into()), vec![2, 5], vec![&c, &b]),
     ] {
-        let alone: Vec<_> = positions.chunks(1).collect();
+        let alone: Vec<_> = positions.iter().map(|p| vec![*p]).collect();
         assert_eq!(payload.records_at(&alone, LIMIT).unwrap(), expected, "{payload:?}");
         // Records that weren't told apart are one text, with a line for each.
         let text = expected.iter().map(|r| r.trim_end()).collect::<Vec<_>>().join("\n");
-        let together = payload.records_at(&[&positions], LIMIT).unwrap();
+        let together = payload.records_at(&[positions], LIMIT).unwrap();
         assert_eq!(together.iter().map(|t| t.trim_ascii_end()).collect::<Vec<_>>(), [text.as_bytes()], "{payload:?}");
     }
 }
@@ -393,16 +507,18 @@ fn a_batch_that_takes_too_much_memory_is_rejected_whole() {
         (Payload::Ndjson("{}\n".repeat(5_000).into()), 5_000),
         (Payload::Json(format!("[{}{{}}]", "{},".repeat(4_999)).into()), 5_000),
         (Payload::Ndjson("x\n".repeat(200_000).into()), 200_000),
-        (Payload::LineProtocol { lines: "m c1=1\n".repeat(5_000).into(), unit: EpochUnit::Nanos }, 5_000),
+        (line_protocol((0..5_000).map(|i| format!("m c1=1 {i}\n")).collect::<Vec<_>>().concat()), 5_000),
+        // One row, but its lines are kept until all are read.
+        (line_protocol("m c1=1\n".repeat(LIMIT / 60)), LIMIT / 60),
         (Payload::Arrow(vec![nothing(3), nothing(1 << 40)]), (1 << 40) + 3),
         (Payload::Arrow(vec![RecordBatch::try_from_iter(repeated).unwrap()]), 1_000),
     ] {
-        assert!(payload.size() < 500_000, "{} bytes", payload.size());
+        assert!(payload.size() < 2_000_000, "{} bytes", payload.size());
         let whole = wide.decode(&payload, 0, &mut Budget::new(LIMIT)).unwrap_err();
         assert_eq!(whole.records, records);
         assert!(whole.reason.contains("limits.max_held_bytes"), "{}", whole.reason);
         // Kept as it came: written out it would take as much.
-        assert!(payload.whole(LIMIT).len() < 500_000, "{} bytes", payload.whole(LIMIT).len());
+        assert!(payload.whole(LIMIT).len() < 2_000_000, "{} bytes", payload.whole(LIMIT).len());
     }
 }
 

@@ -58,7 +58,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   repository, not on crates.io yet.
 - `timelake-ingest` takes batches by HTTP too: JSON, newline-delimited JSON, Arrow IPC, and InfluxDB line protocol, with
   gzip or zstd. A request is answered once its rows are committed, with 429 when the pipeline is full, and with 503 when
-  the commit takes too long. It listens on localhost by default, and other addresses need a bearer token.
+  the commit takes too long. It listens on localhost by default, and other addresses need a bearer token. Lines of one
+  request with the same measurement, tags, and time make one row, as in InfluxDB.
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and

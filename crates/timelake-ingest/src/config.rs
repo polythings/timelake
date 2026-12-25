@@ -224,26 +224,38 @@ impl fmt::Debug for Secret {
 }
 
 /// How records become rows.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct DecodeConfig {
     /// The columns records are read as, `name:type,…` as in `timelake create --schema`. The
     /// default is the table's columns; processors that rename or compute columns need it.
-    #[serde(default)]
     pub schema: Option<String>,
     /// Fields named differently in the records: `record field: column`.
-    #[serde(default)]
     pub rename: BTreeMap<String, String>,
     /// Values for columns a record doesn't have, such as `site: plant-1`.
-    #[serde(default)]
     pub set: BTreeMap<String, Value>,
     /// What to do with a field that has no column.
-    #[serde(default)]
     pub unknown_fields: UnknownFields,
     /// The unit of times given as numbers since the epoch. Without it they are rejected, since a
     /// wrong guess would store wrong times.
-    #[serde(default)]
     pub time_unit: Option<EpochUnit>,
+    /// Make one row of the lines of line protocol in a batch that have the same measurement, tags, and
+    /// time, as `InfluxDB` does (the default). Of several values for a field, the last counts. With `false`
+    /// each line is a row, and in a table with `dedup` on the last one replaces the others.
+    pub join_lines: bool,
+}
+
+impl Default for DecodeConfig {
+    fn default() -> Self {
+        Self {
+            schema: None,
+            rename: BTreeMap::new(),
+            set: BTreeMap::new(),
+            unknown_fields: UnknownFields::default(),
+            time_unit: None,
+            join_lines: true,
+        }
+    }
 }
 
 /// What happens to a record with a field that has no column.
