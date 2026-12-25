@@ -186,7 +186,7 @@ jobs:
         run: bun run --cwd packages/timelake-client check:wasm
       - run: bun test scripts
       - name: Website runs match bench/results/runs
-        run: bun dashboard/scripts/sync-results.ts && git diff --exit-code dashboard/data/runs
+        run: bun dashboard/scripts/sync-results.ts && git diff --exit-code dashboard/data
       # Vercel builds the site on every push, without the files in .vercelignore; build it here in the same way, so a
       # change that breaks it fails CI. The last step, since the other files are gone afterwards.
       - name: Website builds from the files that Vercel gets
