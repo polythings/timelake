@@ -1159,6 +1159,37 @@ async fn review_a_batch_that_comes_again_after_a_failure_counts_once() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The batches of a flush are appended one by one, and the rules look at them together. A rule that failed on them looks
+/// at all of them again, also if they come again meanwhile.
+#[tokio::test]
+async fn a_retry_has_the_rows_of_all_batches_of_a_flush() {
+    let rule = "rules: [{name: r, range: {column: value, max: 80, count: 4}}]\n";
+    for comes_again in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let flush = async |pipeline: &Pipeline| {
+            // With and without an id.
+            for (minute, id) in [(1, Some("one")), (2, None), (3, Some("three")), (4, Some("four"))] {
+                let batch = ndjson(&[reading("a", minute, 90.0)]);
+                pipeline.push(if let Some(id) = id { batch.with_id(id) } else { batch }).unwrap();
+            }
+            pipeline.flush().await.unwrap();
+        };
+        let pipeline = Pipeline::open(config(&dir, rule)).await.unwrap();
+        rules_of(&pipeline).fail(u32::MAX);
+        flush(&pipeline).await;
+        assert_eq!((pipeline.stats().commits, events(&dir).await.len()), (4, 0));
+        let pipeline = Pipeline::open(config(&dir, rule)).await.unwrap();
+        if comes_again {
+            rules_of(&pipeline).fail(u32::MAX);
+            flush(&pipeline).await;
+            rules_of(&pipeline).fail(0);
+        }
+        let left = rules_of(&pipeline).retry_all(Otherwise::Keep).await.unwrap();
+        rules_of(&pipeline).publish(WHOLE).await.unwrap();
+        assert_eq!((left, events(&dir).await.len()), (0, 1), "comes again: {comes_again}");
+    }
+}
+
 /// Two processes, failures, restarts, and batches that come again, with and without ids. Each row counts once.
 #[tokio::test]
 async fn review_each_row_counts_once_in_any_order_of_failures() {
@@ -1350,4 +1381,113 @@ fn review_a_failed_commit_counts_once_wherever_a_process_ends() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A pipeline without rules has appended batches of several parts together, or each by itself. Then it gets a rule, and
+/// some come again. What the rule finds is the same: it judges the rows of a batch in the state of its part, and none of
+/// other batches.
+#[tokio::test]
+async fn batches_that_shared_an_append_come_again_as_if_each_had_its_own() {
+    let rules = [
+        "range: {column: value, max: 80}",
+        "range: {column: value, max: 80, count: 3}",
+        "per: [], range: {column: value, max: 80, count: 3}",
+        "settle: 0s, too_often: {when: value > 80, count: 3, within: 1h}",
+        "settle: 0s, late_rows: count, too_often: {when: value > 80, count: 3, within: 1h}",
+        "settle: 0s, expected: {start: value > 80, expect: value = 2, within: 30s}",
+    ];
+    // Part, device, minute, value.
+    let before = [
+        ("p1", "a", 1, 90.0),
+        ("p2", "b", 2, 90.0),
+        ("p1", "a", 3, 91.0),
+        ("p2", "b", 4, 92.0),
+        ("p1", "a", 5, 93.0),
+        ("p2", "b", 6, 94.0),
+    ];
+    let later = [("p1", "a", 20, 2.0), ("p2", "b", 21, 2.0), ("p1", "a", 40, 2.0), ("p2", "b", 41, 2.0)];
+    let (mut wrong, mut found_any) = (vec![], 0);
+    for (rule, has_parts) in rules.iter().flat_map(|rule| [(rule, false), (rule, true)]) {
+        let batch = |(part, device, minute, value): (&str, &str, u32, f64)| {
+            let batch = ndjson(&[reading(device, minute * 60, value)]).with_id(format!("{minute}"));
+            if has_parts { batch.with_partition(part) } else { batch }
+        };
+        for again in [&before[..], &before[..1], &before[5..]] {
+            let mut found = vec![];
+            for together in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
+                for one in before {
+                    pipeline.push(batch(one)).unwrap();
+                    if !together {
+                        pipeline.flush().await.unwrap();
+                    }
+                }
+                pipeline.flush().await.unwrap();
+                assert_eq!(pipeline.stats().commits, if together { 1 } else { 6 });
+                let with_rule = format!("rules: [{{name: r, {rule}}}]\n");
+                let pipeline = Pipeline::open(config(&dir, &with_rule)).await.unwrap();
+                let receipts: Vec<_> = again.iter().map(|one| pipeline.push(batch(*one)).unwrap()).collect();
+                pipeline.flush().await.unwrap();
+                for receipt in receipts {
+                    assert!(receipt.committed().await.unwrap().duplicate);
+                }
+                for one in later {
+                    commit(&pipeline, batch(one)).await;
+                }
+                found.push(events(&dir).await);
+            }
+            found_any += usize::from(!found[0].is_empty());
+            if found[0] != found[1] {
+                wrong.push(format!("{rule}, parts: {has_parts}, {} again: {found:#?}", again.len()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(found_any >= 12, "{found_any}");
+}
+
+/// Reading an append for each of its batches would take the memory of all their rows as many times.
+#[tokio::test]
+async fn batches_that_shared_an_append_are_not_read_when_they_come_again() {
+    let dir = TempDir::new().unwrap();
+    let batch = |n: usize| {
+        let lines: Vec<_> = (0..20).map(|second| reading(&format!("d{n}"), second, 90.0)).collect();
+        ndjson(&lines).with_id(n.to_string())
+    };
+    let push_all = async |pipeline: &Pipeline| {
+        let receipts: Vec<_> = (0..400).map(|n| pipeline.push(batch(n)).unwrap()).collect();
+        pipeline.flush().await.unwrap();
+        for receipt in receipts {
+            receipt.committed().await.unwrap();
+        }
+        pipeline.stats()
+    };
+    let without = push_all(&Pipeline::open(config(&dir, "")).await.unwrap()).await;
+    assert_eq!(without.commits, 1);
+    let (pipeline, table) = open_faulty(&dir, HOT, Fault::None).await;
+    let stats = push_all(&pipeline).await;
+    assert_eq!((stats.commits, stats.duplicates), (0, 400));
+    assert_eq!((table.looked_up.load(Ordering::SeqCst), table.rows_read.load(Ordering::SeqCst)), (400, 0));
+    assert_eq!(events(&dir).await.len(), 400);
+}
+
+/// The table has the time at which a record without one arrived first, and doesn't say which rows were whose.
+#[tokio::test]
+async fn rows_without_a_time_of_a_batch_that_shared_an_append_are_counted() {
+    let dir = TempDir::new().unwrap();
+    let batches = [("one", "m,device=a value=90 1767225600\nm,device=b value=95"), ("two", "m,device=c value=96")];
+    let push_all = async |pipeline: &Pipeline| {
+        for (id, lines) in batches {
+            pipeline.push(protocol(id, lines)).unwrap();
+        }
+        pipeline.flush().await.unwrap();
+        pipeline.stats()
+    };
+    let mut without = with_lines(&dir);
+    without.rules.clear();
+    assert_eq!(push_all(&Pipeline::open(without).await.unwrap()).await.commits, 1);
+    let stats = push_all(&Pipeline::open(with_lines(&dir)).await.unwrap()).await;
+    assert_eq!((stats.duplicates, stats.rule_unknown_times, stats.rule_skips), (2, 2, 0));
+    assert_eq!(events(&dir).await, ["0 raised hot a 0 90.0"]);
 }

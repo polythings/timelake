@@ -271,51 +271,50 @@ fn a_clock_set_back_does_not_reorder_batches() {
     assert_eq!(times, [100, 105, 106, 107, 108, 200]);
 }
 
-/// Without a commit per id a flush is one commit, and a batch sent again is written again. Queries
-/// still return each row once.
+/// The batches of a flush are one commit, each known by its own id. Sent again among others, only the
+/// others are written.
 #[tokio::test]
-async fn a_flush_can_be_one_commit_on_a_table_with_dedup() {
+async fn a_flush_is_one_commit_with_the_ids_of_its_batches() {
     let dir = TempDir::new().unwrap();
-    let more = "buffer: {max_age: 1h, commit_per_batch_id: false}";
-    let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
-    for commits in [1, 2] {
-        let receipts = [1, 2, 3].map(|s| {
-            let batch = ndjson(&[record("a", s)]).with_id(s.to_string());
-            pipeline.push(batch).unwrap()
-        });
+    let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
+    for (sent, new, commits) in [(vec![1, 2, 3], 3, 1), (vec![1, 2, 3], 0, 1), (vec![2, 4, 3, 5], 2, 2)] {
+        let push = |s: &u32| pipeline.push(ndjson(&[record("a", *s)]).with_id(s.to_string())).unwrap();
+        let receipts: Vec<_> = sent.iter().map(push).collect();
         pipeline.flush().await.unwrap();
+        let mut written = 0;
         for receipt in receipts {
             let done = receipt.committed().await.unwrap();
-            assert_eq!((done.rows, done.duplicate), (1, false));
+            assert_eq!(done.duplicate, done.rows == 0);
+            written += done.rows;
         }
-        assert_eq!(pipeline.stats().commits, commits);
+        assert_eq!((written, pipeline.stats().commits), (new, commits), "{sent:?}");
     }
-    assert_eq!((stored(&dir).await, count(&dir, "SELECT count(*) FROM iot.r").await), (6, 3));
-
-    let mut no_dedup = config(&dir, more);
-    no_dedup.outputs.table.name = "iot.other".parse().unwrap();
-    no_dedup.outputs.table.create.as_mut().unwrap().series_key = vec![];
-    let error = Pipeline::open(no_dedup).await.unwrap_err().to_string();
-    assert!(error.contains("commit_per_batch_id") && error.contains("iot.other"), "{error}");
+    assert_eq!(stored(&dir).await, 5);
 }
 
-/// The engine keeps the copy of a row that arrived last. So a batch sent again after its rows were
-/// corrected undoes the correction, unless its id is known.
+/// The engine keeps the copy of a row that arrived last, also within a flush. So a batch sent again after its rows were
+/// corrected undoes the correction, unless it has an id.
 #[tokio::test]
-async fn a_batch_sent_again_undoes_a_correction_only_without_its_id() {
-    for (commit_per_batch_id, expected) in [(true, 2), (false, 1)] {
+async fn a_batch_sent_again_undoes_a_correction_only_without_an_id() {
+    for (has_id, together, expected) in [(true, true, 2), (true, false, 2), (false, true, 1), (false, false, 1)] {
         let dir = TempDir::new().unwrap();
-        let more = format!("buffer: {{max_age: 1h, commit_per_batch_id: {commit_per_batch_id}}}");
-        let pipeline = Pipeline::open(config(&dir, &more)).await.unwrap();
+        let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
         let batch = |id: &str, value: u8| {
             let row = format!(r#"{{"time": "2026-01-01T00:00:00Z", "device": "a", "value": {value}}}"#);
-            Batch::new(Payload::Json(row.into())).with_id(id)
+            let batch = Batch::new(Payload::Json(row.into()));
+            if has_id { batch.with_id(id) } else { batch }
         };
-        for batch in [batch("one", 1), batch("correction", 2), batch("one", 1)] {
+        pipeline.push(batch("one", 1)).unwrap();
+        pipeline.flush().await.unwrap();
+        for batch in [batch("correction", 2), batch("one", 1)] {
             pipeline.push(batch).unwrap();
-            pipeline.flush().await.unwrap();
+            if !together {
+                pipeline.flush().await.unwrap();
+            }
         }
-        assert_eq!(count(&dir, "SELECT CAST(value AS BIGINT) FROM iot.r").await, expected, "{more}");
+        pipeline.flush().await.unwrap();
+        let value = count(&dir, "SELECT CAST(value AS BIGINT) FROM iot.r").await;
+        assert_eq!(value, expected, "id: {has_id}, one flush: {together}");
     }
 }
 
@@ -338,7 +337,6 @@ async fn two_processes_write_a_redelivered_batch_once() {
 
 /// The other process sends the batch again after the snapshot that recorded its id expired.
 #[tokio::test]
-#[ignore = "known gap: the engine looks for a batch id only in the snapshots a table still has (#48)"]
 async fn two_processes_write_a_batch_redelivered_after_expiry_once() {
     let dir = TempDir::new().unwrap();
     let mut config = config(&dir, "");
@@ -420,6 +418,8 @@ struct Faulty {
     reached: Semaphore,
     /// How often the rows of a batch were asked for, and what the table says to that.
     looked_up: AtomicUsize,
+    /// How many rows it gave as answers.
+    rows_read: AtomicUsize,
     history: Mutex<History>,
 }
 
@@ -482,11 +482,14 @@ impl Destination for Faulty {
     async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
         let asked = self.looked_up.fetch_add(1, Ordering::SeqCst);
         let history = *self.history.lock().unwrap();
-        match history {
+        let rows = match history {
             History::FailsOnce if asked == 0 => Err(timelake::Error::Invalid("the store is down".into()).into()),
             History::Expired => Ok(None),
             _ => self.table.rows(id).await,
-        }
+        };
+        let count = rows.as_ref().ok().and_then(Option::as_ref).into_iter().flatten().map(RecordBatch::num_rows).sum();
+        self.rows_read.fetch_add(count, Ordering::SeqCst);
+        rows
     }
 }
 
@@ -503,6 +506,7 @@ async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) -> (Pipeline,
         attempts: AtomicUsize::new(0),
         reached: Semaphore::new(0),
         looked_up: AtomicUsize::new(0),
+        rows_read: AtomicUsize::new(0),
         history: Mutex::default(),
     });
     (Pipeline::start(&lake, config, &table, destination.clone()).await.unwrap(), destination)

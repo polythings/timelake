@@ -270,7 +270,7 @@ impl Rules {
     }
 
     /// The rows of a batch that was sent again and accepted at `received_at` (µs), as the table has them: `stored`,
-    /// or `None` if they can't be told from others any more. In the order of `sent`, which `stored` has lost.
+    /// or `None` if they can't be told from others. In the order of `sent`, which `stored` has lost.
     pub(crate) fn as_stored(
         &self,
         sent: &[RecordBatch],

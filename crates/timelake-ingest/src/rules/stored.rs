@@ -43,7 +43,7 @@ impl Rules {
     }
 
     /// `sent` without the rows that have the time of their arrival, `received_at` (µs). The table has them with the
-    /// time of their first arrival, and nobody can tell any more which one that is. The others brought their time, and
+    /// time of their first arrival, and nobody can tell which one that is. The others brought their time, and
     /// are looked at as they are here.
     pub(super) fn with_times_of_their_own(
         &self,
@@ -62,8 +62,9 @@ impl Rules {
         if left_out > 0 {
             tracing::warn!(
                 pipeline = %self.counters.pipeline, table = %self.source,
-                "the rules don't look at {left_out} rows without a time of their own: their batch was sent again after \
-                 the table's history had lost its commit, so nobody can tell which times they have in the table. If the \
+                "the rules don't look at {left_out} rows without a time of their own: their batch was sent again, \
+                 and nobody can tell which times they have in the table: its commit had other batches, too, or isn't in \
+                 the table's history any more. If the \
                  rules hadn't seen them the first time, an event is missing"
             );
             add(&self.counters.rule_unknown_times, left_out);
