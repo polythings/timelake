@@ -25,6 +25,7 @@ mod limits;
 mod memory;
 mod messages;
 mod order;
+mod rules;
 
 const LONG: Duration = Duration::from_secs(60);
 /// Far longer than what is waited for takes, for tests that would otherwise wait for a bug.
@@ -413,6 +414,20 @@ struct Faulty {
     fault: Fault,
     attempts: AtomicUsize,
     reached: Semaphore,
+    /// How often the rows of a batch were asked for, and what the table says to that.
+    looked_up: AtomicUsize,
+    history: Mutex<History>,
+}
+
+/// What a table says when it is asked for the rows of a batch that it has.
+#[derive(Clone, Copy, Debug, Default)]
+enum History {
+    #[default]
+    Kept,
+    /// Nothing the first time, for a reason that passes.
+    FailsOnce,
+    /// The snapshot expired since the batch was found.
+    Expired,
 }
 
 #[async_trait]
@@ -448,16 +463,32 @@ impl Destination for Faulty {
         self.reached.add_permits(1);
         std::future::pending().await
     }
+
+    async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
+        let asked = self.looked_up.fetch_add(1, Ordering::SeqCst);
+        let history = *self.history.lock().unwrap();
+        match history {
+            History::FailsOnce if asked == 0 => Err(timelake::Error::Invalid("the store is down".into()).into()),
+            History::Expired => Ok(None),
+            _ => self.table.rows(id).await,
+        }
+    }
 }
 
 async fn open_faulty(dir: &TempDir, more: &str, fault: Fault) -> (Pipeline, Arc<Faulty>) {
-    let (lake, config) = (lake(dir), config(dir, more));
+    start_faulty(dir, config(dir, more), fault).await
+}
+
+async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) -> (Pipeline, Arc<Faulty>) {
+    let lake = lake(dir);
     let table = open_table(&lake, &config.outputs.table).await.unwrap();
     let destination = Arc::new(Faulty {
         table: LakeTable::new(table.clone(), config.outputs.table.when_replaced),
         fault,
         attempts: AtomicUsize::new(0),
         reached: Semaphore::new(0),
+        looked_up: AtomicUsize::new(0),
+        history: Mutex::default(),
     });
     (Pipeline::start(&lake, config, &table, destination.clone()).await.unwrap(), destination)
 }
@@ -987,6 +1018,10 @@ impl Destination for Remembering {
         let rows = parts.iter().flat_map(|p| &p.rows).map(RecordBatch::num_rows).sum();
         self.rows.fetch_add(rows, Ordering::SeqCst);
         Ok(Appended::Written(1))
+    }
+
+    async fn rows(&self, _: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
+        Ok(None)
     }
 }
 

@@ -91,10 +91,85 @@ async fn there_may_be_nothing_to_drop() {
     let (lake, store) = faulty_lake();
     lake.drop_table("iot.r").await.unwrap();
     assert_eq!(files(&store).await, Vec::<String>::new());
-    // What an append that crashed right after somebody deleted the table left behind.
-    lake.storage().write(&format!("{LOCATION}/data/a.parquet"), Bytes::from("?")).await.unwrap();
+    // What a drop by Timelake 0.7.0 left that was cut short, or an append that crashed right after it.
+    let left = put_files(&store, &["metadata/timelake-head", LEFT]).await;
+    assert_eq!(files(&store).await, left);
     lake.drop_table("iot.r").await.unwrap();
     assert_eq!(files(&store).await, Vec::<String>::new());
+    // It isn't in the way of a table either.
+    put_files(&store, &["metadata/timelake-head", LEFT]).await;
+    let t = table_with(&lake, opts(), 0..2).await;
+    there(&store, &t, "beside what was left").await;
+}
+
+/// A data file of Timelake's.
+const LEFT: &str = "data/time_day=2026-01-01/01941f29-7c00-7000-8000-0123456789ab.parquet";
+
+/// Puts files at the table's location, with a number in each, as a version hint has; returns their names, sorted.
+async fn put_files(store: &Arc<FaultyStore>, names: &[&str]) -> Vec<String> {
+    let lake = reopen(store);
+    for name in names {
+        lake.storage().write(&format!("{LOCATION}/{name}"), Bytes::from("5")).await.unwrap();
+    }
+    files(store).await
+}
+
+/// The files of another program stay, also those that look like Timelake's, and no table is created beside them:
+/// the next drop would delete them with it.
+#[tokio::test]
+async fn files_of_another_program_are_not_dropped() {
+    let iceberg = [
+        "metadata/00005-0b0a7f63-6d0e-4a0c-9a43-0b8f5f3d9c11.metadata.json",
+        "metadata/0b0a7f63-6d0e-4a0c-9a43-0b8f5f3d9c11-m0.avro",
+        "metadata/version-hint.text",
+        "data/time_day=2026-01-01/00000-0-0b0a7f63-6d0e-4a0c-9a43-0b8f5f3d9c11.parquet",
+    ];
+    for foreign in [&iceberg[..], &["readings.parquet"], &["data/readings.parquet", LEFT], &["_delta_log/0.json"]] {
+        let (lake, store) = faulty_lake();
+        let before = put_files(&store, foreign).await;
+        for lake in [&lake, &reopen(&store)] {
+            let dropped = lake.drop_table("iot.r").await.unwrap_err().to_string();
+            assert!(dropped.contains("iot.r: there is no such table, but files of another program"), "{dropped}");
+            let created = lake.create_table("iot.r", &schema(), opts()).await.unwrap_err().to_string();
+            assert!(created.contains("iot.r: another program's files are where the table would be"), "{created}");
+        }
+        assert_eq!(files(&store).await, before);
+        nothing_there(&store).await;
+    }
+}
+
+/// What an ingestion pipeline keeps beside a table goes with the table, and isn't in the way of the next one.
+#[tokio::test]
+async fn the_files_of_a_pipeline_are_dropped_with_the_table() {
+    let folder = "ingest/gateways/rules/0b8f1c9e-6d1c-4c52-8f43-0d5c1f4a7e21/_all";
+    let kept = [format!("{folder}/v7.parquet"), format!("{folder}/v8.parquet")];
+    let kept = kept.each_ref().map(String::as_str);
+    let (lake, store) = faulty_lake();
+    table_with(&lake, opts(), 0..2).await;
+    put_files(&store, &kept).await;
+    lake.drop_table("iot.r").await.unwrap();
+    assert_eq!(files(&store).await, ["metadata/v4.metadata.json", "metadata/version-hint.text"]);
+
+    // Of a table that Timelake 0.7.0 dropped, which leaves no marker.
+    let (lake, store) = faulty_lake();
+    put_files(&store, &kept).await;
+    table_with(&lake, opts(), 0..2).await;
+    let (lake, store) = faulty_lake();
+    put_files(&store, &kept).await;
+    lake.drop_table("iot.r").await.unwrap();
+    assert_eq!(files(&store).await, [""; 0]);
+}
+
+/// The files that a file manager leaves say nothing about a directory.
+#[tokio::test]
+async fn hidden_files_are_in_nobodys_way() {
+    let (lake, store) = faulty_lake();
+    let hidden = put_files(&store, &[".DS_Store", "data/.DS_Store"]).await;
+    lake.drop_table("iot.r").await.unwrap();
+    assert_eq!(files(&store).await, hidden);
+    table_with(&lake, opts(), 0..2).await;
+    lake.drop_table("iot.r").await.unwrap();
+    assert_eq!(files(&store).await, ["metadata/v4.metadata.json", "metadata/version-hint.text"]);
 }
 
 /// A table dropped and created again since the writer loaded it is another table: nothing is written to

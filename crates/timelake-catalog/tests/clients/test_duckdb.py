@@ -36,12 +36,17 @@ def duck() -> Iterator[duckdb.DuckDBPyConnection]:
         yield connection
 
 
+def attach(duck: duckdb.DuckDBPyConnection, catalog: str) -> None:
+    """Attaches the warehouse as `lake`."""
+    duck.execute(f"ATTACH '' AS lake (TYPE iceberg, ENDPOINT '{catalog}', AUTHORIZATION_TYPE 'none')")
+
+
 def text(rows: list[tuple[object, ...]]) -> list[tuple[str, ...]]:
     return [tuple(str(value) for value in row) for row in rows]
 
 
 def test_reads_what_timelake_reads(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Warehouse) -> None:
-    duck.execute(f"ATTACH '' AS lake (TYPE iceberg, ENDPOINT '{catalog}', AUTHORIZATION_TYPE 'none')")
+    attach(duck, catalog)
     assert duck.execute("SELECT table_schema, table_name FROM information_schema.tables").fetchall() == [
         ("iot", "readings")
     ]
@@ -55,3 +60,22 @@ def test_sends_the_token(duck: duckdb.DuckDBPyConnection, guarded: str) -> None:
     duck.execute(f"CREATE SECRET catalog (TYPE iceberg, TOKEN '{TOKEN}')")
     duck.execute(f"ATTACH '' AS lake (TYPE iceberg, ENDPOINT '{guarded}', SECRET catalog)")
     assert duck.execute("SELECT count(*) FROM lake.iot.readings").fetchone() == (4,)
+
+
+def test_inserts(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Warehouse) -> None:
+    attach(duck, catalog)
+    duck.execute("INSERT INTO lake.iot.readings VALUES (TIMESTAMPTZ '2026-01-01 00:02:00+00', 1, 4.0)")
+    assert warehouse.rows(COUNTS) == [("1", "3", "8.0"), ("2", "2", "21.0")]
+    # A later version of a row wins, whoever wrote it.
+    duck.execute("INSERT INTO lake.iot.readings VALUES (TIMESTAMPTZ '2026-01-01 00:02:00+00', 1, 5.0)")
+    assert warehouse.rows(COUNTS) == [("1", "3", "9.0"), ("2", "2", "21.0")]
+    warehouse.timelake("maintain", "iot.readings")
+    assert text(duck.execute(COUNTS.replace("iot.", "lake.iot.")).fetchall()) == warehouse.rows(COUNTS)
+
+
+def test_row_level_deletes_are_refused(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Warehouse) -> None:
+    attach(duck, catalog)
+    before = warehouse.rows(COUNTS)
+    with pytest.raises(duckdb.Error, match="marks rows as deleted"):
+        duck.execute("DELETE FROM lake.iot.readings WHERE value = 1.5")
+    assert warehouse.rows(COUNTS) == before

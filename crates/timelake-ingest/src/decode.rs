@@ -26,8 +26,8 @@ use crate::halves::Halves;
 use crate::memory::{Budget, values_of};
 use crate::payload::{Message, Payload};
 use nested::Nesting;
-pub(crate) use original::count;
 use original::text;
+pub(crate) use original::{count, json_lines};
 use points::{Points, Record, grouped};
 use rows::{Layout, Rows, Value, readable, shorten};
 

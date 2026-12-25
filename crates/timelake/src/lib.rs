@@ -30,6 +30,8 @@ mod block_cache;
 mod cache;
 mod commit;
 mod error;
+mod external;
+mod flights;
 mod footer;
 pub mod head;
 mod info;
@@ -47,6 +49,7 @@ mod table;
 #[cfg(test)]
 mod testing;
 mod upgrade;
+mod warehouse;
 mod write;
 
 pub use append::{AppendOptions, AppendResult};
