@@ -41,12 +41,13 @@ class MaintainReport(TypedDict):
 
     ``more_to_compact`` says compaction left files a later run merges: a group of more files than one merge reads
     was merged in parts. ``files_unmatched`` has the files compaction left alone because it can't match their columns
-    with the table's for certain. ``rollup_rows_skipped`` counts rows that rollups will never have, since retention
-    dropped them or the rest of their bucket before a refresh saw them. It goes by the files, so rows that they do have
-    count too once compaction has merged both. ``objects_waiting`` counts files of expired snapshots that stay for
-    running queries until ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files
-    that were due for deletion but stay because the newest version uses them: listed by an expiry that was cut short or
-    gave up before it published, or by a writer with an outdated version.
+    with the table's for certain. ``rows_dropped`` counts the rows of the files that retention dropped, also those that
+    a later row for the same series and time had replaced. ``rollup_rows_skipped`` counts rows that rollups will never
+    have, since retention dropped them or the rest of their bucket before a refresh saw them. It goes by the files, so
+    rows that they do have count too once compaction has merged both. ``objects_waiting`` counts files of expired
+    snapshots that stay for running queries until ``expired-file-retention`` has passed; a later run deletes them.
+    ``objects_kept`` counts files that were due for deletion but stay because the newest version uses them: listed by an
+    expiry that was cut short or gave up before it published, or by a writer with an outdated version.
     ``objects_outside`` counts files no snapshot uses any more that are in another store than the table: they are left
     alone. ``seconds`` is the time the run took.
     """
@@ -61,6 +62,7 @@ class MaintainReport(TypedDict):
     files_unmatched: list[str]
     partitions_dropped: int
     files_dropped: int
+    rows_dropped: int
     rollups_refreshed: int
     rollup_rows: int
     rollup_rows_skipped: int

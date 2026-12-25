@@ -415,7 +415,7 @@ fn maintained(r: &MaintainReport) -> String {
     };
     format!(
         "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), \
-         dropped {} partitions ({} files), refreshed {} rollups ({} rows{skipped}), expired {} snapshots, deleted {} \
+         dropped {} partitions ({} files, {} rows), refreshed {} rollups ({} rows{skipped}), expired {} snapshots, deleted {} \
          objects{waiting}{kept}{outside} in {:.2}s",
         r.partitions_compacted,
         r.files_rewritten,
@@ -425,6 +425,7 @@ fn maintained(r: &MaintainReport) -> String {
         info::megabytes(r.bytes_rewritten),
         r.partitions_dropped,
         r.files_dropped,
+        r.rows_dropped,
         r.rollups_refreshed,
         r.rollup_rows,
         r.snapshots_expired,
@@ -515,6 +516,7 @@ mod tests {
     fn maintenance_lines_say_what_each_step_did() {
         let r = MaintainReport {
             files_dropped: 3,
+            rows_dropped: 40,
             bytes_rewritten: 2_500_000,
             more_to_compact: true,
             objects_deleted: 7,
@@ -525,7 +527,7 @@ mod tests {
         };
         let line = maintained(&r);
         assert!(line.contains("2.5 MB read; more to compact, run again)"), "{line}");
-        assert!(line.contains("dropped 0 partitions (3 files)"), "{line}");
+        assert!(line.contains("dropped 0 partitions (3 files, 40 rows)"), "{line}");
         let deleted = "deleted 7 objects (5 more once no running query can need them), kept 2 due for deletion but";
         assert!(line.contains(deleted), "{line}");
         assert!(line.contains("still in use, left 1 no longer used in another store in "), "{line}");

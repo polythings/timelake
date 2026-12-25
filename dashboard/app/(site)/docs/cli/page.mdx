@@ -72,6 +72,8 @@ timelake import iot.readings readings/*.parquet --time-column time --series-key 
 
 A value that would change is an error that names the file, the row, and the column, for example `1.239` for a `decimal(10,2)`, a time with nanoseconds, or a later `0012` in a column that was guessed to be a number. The rows of earlier commits stay in the table. If there are none yet, `import` doesn’t create the table. Zeros at the start of a number are an exception, as in `007.5`: in a number column that isn’t part of the series key, they are dropped, and the command says so.
 
+**Retention.** The maintenance after a commit also drops rows that are older than the table’s [`retention`](/docs/settings), those that were just loaded among them. The command says how many rows went, and with which setting. To load older rows, make the retention longer first, or turn it off (`timelake alter <table> --unset retention`).
+
 ## sql
 
 Run SQL given as an argument or on stdin. Several statements separated by `;` run in order. Besides queries, it runs `CREATE`, `DROP`, and `REFRESH MATERIALIZED ROLLUP` (see [Rollups](/docs/rollups)).
@@ -114,7 +116,7 @@ timelake maintain iot.readings --no-expire
 | `--no-expire` | Skip snapshot expiry and file cleanup. |
 | `--no-rollups` | Skip refreshing the tables' [rollups](/docs/rollups). |
 
-Each table gets a line saying what each step did: partitions and files compacted, rows, duplicates removed and megabytes read, partitions and files dropped, rollups refreshed (and up to how many rows they will never have, [counted by file](/docs/rollups#refresh)), snapshots expired, objects deleted, files that wait for `expired-file-retention` before a later run deletes them, and files that were due for deletion but kept because the newest version uses them (listed by an expiry that was cut short or gave up before it published, or by a writer with an outdated version). One merge reads at most 24 files; when a partition needed more, the line ends its compaction part with "more to compact, run again".
+Each table gets a line saying what each step did: partitions and files compacted, rows, duplicates removed and megabytes read, partitions, files, and rows dropped, rollups refreshed (and up to how many rows they will never have, [counted by file](/docs/rollups#refresh)), snapshots expired, objects deleted, files that wait for `expired-file-retention` before a later run deletes them, and files that were due for deletion but kept because the newest version uses them (listed by an expiry that was cut short or gave up before it published, or by a writer with an outdated version). One merge reads at most 24 files; when a partition needed more, the line ends its compaction part with "more to compact, run again".
 
 ### Files that compaction leaves alone
 

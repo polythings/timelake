@@ -468,7 +468,7 @@ def test_a_rollup_that_cannot_be_refreshed(lake: timelake.Lake, table: timelake.
     done = table.append(readings(minutes=1, value=200.0))
     assert done["rows"] == 5
     assert "iot.hourly was not refreshed" in done["maintenance_error"]
-    assert done["maintenance"]["partitions_dropped"] == 0
+    assert (done["maintenance"]["partitions_dropped"], done["maintenance"]["rows_dropped"]) == (0, 0)
 
 
 def test_a_rollup_that_cannot_be_refreshed_after_an_unknown_outcome(tmp_path: Path) -> None:

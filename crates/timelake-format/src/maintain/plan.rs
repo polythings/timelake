@@ -193,6 +193,8 @@ pub struct MaintainReport {
     pub partitions_dropped: usize,
     /// Data files dropped by retention.
     pub files_dropped: usize,
+    /// Rows in them, with those of a series and time that a later row had replaced.
+    pub rows_dropped: u64,
     /// Rollups that took new rows.
     pub rollups_refreshed: usize,
     /// Rows appended to them.

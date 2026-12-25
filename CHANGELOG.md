@@ -70,6 +70,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where
   other machines reach it. In the repository, not on crates.io yet
   ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+- `timelake import` and `append` say how many rows the table's `retention` dropped after their commits, and how to keep
+  them ([#477](https://github.com/polythings/timelake/issues/477)). A load of old data into a table with a retention
+  looked like any other, and the table was empty after it. The report of `maintain` has the number as `rows_dropped`
+  (`rowsDropped` in TypeScript).
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
