@@ -398,7 +398,8 @@ pub static SETTINGS: &[Setting] = &[
         since: "0.5.0",
         description: "Inline maintenance rewrites a partition whole (sorted, duplicates removed) once the table holds \
                       data newer than the partition's end by this much and the partition has two small files, \
-                      whether the append touched it or not. `off` leaves it to the size tiers.",
+                      whether the append touched it or not. Rows from the future count as rows of now. `off` leaves \
+                      it to the size tiers.",
     },
     Setting {
         name: "read-dedup",
