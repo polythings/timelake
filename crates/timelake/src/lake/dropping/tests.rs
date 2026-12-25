@@ -292,7 +292,7 @@ async fn requests_for_kept_lists_of_files() {
     }
     let [(_, without), (lists, with)] = requests[..] else { unreachable!() };
     // Three more to find out what the table uses, as beside its own lists.
-    assert_eq!((lists, without, with), (3, 4, 4 + 3 + 3));
+    assert_eq!((lists, without, with), (3, 5, 5 + 3 + 3));
 }
 
 /// A table dropped without its files can be taken back: with its last metadata as the version after the marker, it is

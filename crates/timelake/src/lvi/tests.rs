@@ -9,7 +9,7 @@ use arrow::datatypes::Float64Type;
 use crate::query::QueryResult;
 use crate::testing::commits::{append, devices, rows, table_with};
 use crate::testing::{FaultyStore, Op, T0, append_without_index, batch, faulty_lake, no_maintenance, opts, reopen};
-use crate::{MaintainOptions, MaintainReport, Session, Table, UpgradeOptions};
+use crate::{MaintainOptions, MaintainReport, Session, Table, UpgradeOptions, property};
 
 /// A table with a row of each of five devices.
 async fn table() -> (Arc<FaultyStore>, Table) {
@@ -93,7 +93,9 @@ async fn appends_go_on_without_a_deleted_index() {
 #[tokio::test]
 async fn an_append_extends_the_newest_index_if_its_own_has_expired() {
     let (lake, store) = faulty_lake();
-    let first = table_with(&lake, crate::testing::commits::expiring(1), 0..5).await;
+    let mut options = crate::testing::commits::expiring(1);
+    options.properties.insert(property::EXPIRED_FILE_RETENTION.into(), "0s".into());
+    let first = table_with(&lake, options, 0..5).await;
     crate::flush().await;
     let storage = lake.storage();
     storage.delete(&timelake_format::layout::head_uri(first.location())).await.unwrap();

@@ -340,6 +340,12 @@ impl Table {
         self
     }
 
+    /// This version for reads of its data files, whether it has a last-value index or not.
+    pub(crate) fn without_index(mut self) -> Self {
+        self.version.index_gone = Arc::new(AtomicBool::new(true));
+        self
+    }
+
     /// This version, read from or written to its metadata file with this `ETag`.
     pub(crate) fn read_from(mut self, e_tag: ETag) -> Self {
         self.version.metadata_file = MetadataFile { e_tag, confirmed: true };

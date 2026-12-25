@@ -128,12 +128,20 @@ async fn maintain_rows(
         *table = Box::pin(compact(table, opts, report)).await?;
     }
     // After compaction, so that it reads fewer files. An index that queries wouldn't read isn't built.
-    if opts.index && table.contract().index_counts() && lacks_index(table).await? {
-        let built = Box::pin(build_index(table)).await?;
-        (*table, report.index_bytes_read) = built;
-        report.index_built = true;
+    if opts.index && table.contract().index_counts() {
+        *table = Box::pin(add_index(table, report)).await?;
     }
     Ok(())
+}
+
+/// Builds the last-value index if the table has none, and returns the version that has one.
+async fn add_index(table: &Table, report: &mut MaintainReport) -> Result<Table> {
+    if !lacks_index(table).await? {
+        return Ok(table.clone());
+    }
+    let (table, bytes) = build_index(table).await?;
+    (report.index_built, report.index_bytes_read) = (true, bytes);
+    Ok(table)
 }
 
 /// What the retention of `table` drops now, up to `keep_from`, and those files.

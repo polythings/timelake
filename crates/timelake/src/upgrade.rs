@@ -303,7 +303,7 @@ async fn newest_rows(table: &Table) -> Result<(RecordBatch, u64)> {
         return Err(Error::invalid(format!("{} has no time column", table.name())));
     };
     let session = Session::new(table.lake().clone());
-    let found = session.read_newest_rows(table.clone().deduplicated(), time_column).await?;
+    let found = session.read_newest_rows(table.clone().without_index().deduplicated(), time_column).await?;
     let schema = table.schema();
     let rows = found.batches.iter().map(|b| align_batch(b, &schema)).collect::<Result<Vec<_>, _>>()?;
     let latest = latest_per_series(&schema, table.contract(), &rows)?;

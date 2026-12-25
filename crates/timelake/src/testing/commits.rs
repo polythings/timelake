@@ -38,7 +38,7 @@ pub(crate) async fn table_with(lake: &Lake, o: TableOptions, rows: Range<i32>) -
 }
 
 pub(crate) async fn expire(table: &Table) -> Table {
-    let only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+    let only = MaintainOptions { compact: false, retention: false, index: false, ..MaintainOptions::default() };
     table.maintain(only).await.unwrap().0
 }
 
