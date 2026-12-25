@@ -306,10 +306,16 @@ happens around the append. The table is on an S3 server in memory (`timebench/s3
 one of its requests while something else happens: other processes commit, enough of them for the metadata file of the
 writer's version to be deleted, the writer ends, an answer is lost, or the table is dropped and created again. One order
 after the other does that at the writer's first request, its second, and so on. In the end others commit, and a new
-process reads the table. A few groups are about what a dropped table's writer has left beside the new one. Two are about
-maintenance: `retention` holds a process that drops old partitions while others append a reading of a new series as old,
-and `restart` refreshes a rollup after a rollback of its table, beside a refresh that began before the rollback. These
-also compare the last-value index with the rows. Every process is a real one with the Python package
+process reads the table. A few groups are about what a dropped table's writer has left beside the new one.
+
+If the table was dropped and its files kept (`keep…` and `over…`), PyIceberg reads the last version of it right after the
+drop, and all that this version refers to must be there until the end: manifests, data files, the last-value index, and
+older metadata files. The writer appends (`fresh/keep` and others), expires old versions (`expiring/keep`), compacts
+(`compactor`), or creates the table (`creator`). In `keeper`, it is the drop that is held.
+
+Two groups are about maintenance: `retention` holds a process that drops old partitions while others append a reading of
+a new series as old, and `restart` refreshes a rollup after a rollback of its table, beside a refresh that began before
+the rollback. These also compare the last-value index with the rows. Every process is a real one with the Python package
 (`timebench/orders_process.py`).
 
 With `--writer js`, the writer and a process that opens the table late are JavaScript, with `TableWriter` and `Lake` of

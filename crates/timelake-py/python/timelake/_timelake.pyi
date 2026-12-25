@@ -111,8 +111,14 @@ class Lake:
     def tables(self) -> list[str]:
         """Names of all tables as ``"namespace.table"``, without dropped ones."""
 
-    def drop_table(self, name: str) -> None:
+    def drop_table(self, name: str, keep_files: bool = False) -> None:
         """Deletes a table and its files. Dropping a table that doesn't exist does nothing.
+
+        It deletes everything in the table's directory, also what a ``DROP TABLE`` in another engine left there.
+
+        With ``keep_files``, it deletes nothing, as such a ``DROP TABLE``: the table is gone for all readers and
+        writers, and its files stay, and take up storage, until a drop without ``keep_files``. A new table under the
+        name neither reads nor deletes them.
 
         A marker and the version hint stay in its directory. By them, a process that still writes to the table
         notices the drop, and the next table created under the name goes on from the marker's version number.
@@ -123,7 +129,9 @@ class Lake:
 
         Raises:
             ValueError: There is no such table, but files of another program where it would be. They stay.
-            ConflictError: The table changed all the time while it was being dropped; it is still there.
+            ConflictError: The table changed all the time while it was being dropped; it is still there. Or it was
+                dropped, but another process created a new table under the name before its files were deleted: they are
+                still there, or may be. The message says which.
             RuntimeError: "commit outcome unknown": the table may have been dropped or not.
         """
 
