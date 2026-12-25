@@ -79,6 +79,9 @@ mod tests {
     use crate::{Lake, MaintainOptions, Session, TableOptions, parse_schema};
 
     const HOUR: i64 = 3_600_000_000;
+    /// Whether a filter keeps the rows of a device.
+    type Keeps = fn(i64) -> bool;
+
     /// A device that the narrower type has no number for.
     const LARGE: i64 = 3_000_000_000;
 
@@ -116,7 +119,7 @@ mod tests {
             let table = lake.table("iot.r").await.unwrap();
             assert_eq!(table.schema().field(1).data_type(), &DataType::Int64, "{what}");
             let select = "SELECT device, CAST(date_part('hour', time) AS int) AS hour, value FROM iot.r";
-            let filters: [(&str, fn(i64) -> bool); 5] = [
+            let filters: [(&str, Keeps); 5] = [
                 ("device IS NOT NULL", |_| true),
                 ("device = 1", |device| device == 1),
                 ("device > 1", |device| device > 1),

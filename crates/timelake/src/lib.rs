@@ -71,7 +71,7 @@ pub use timelake_format::contract::{Chunk, Contract, TableOptions};
 pub use timelake_format::name::{DEFAULT_NAMESPACE, TableName};
 pub use timelake_format::rows::{align_batch, latest_per_series};
 pub use timelake_format::{
-    IcebergType, bounds, contract, format_duration, parse_duration, property, settings, summary,
+    IcebergType, bounds, contract, format_duration, parse_duration, property, settings, summary, text,
 };
 pub use upgrade::{DEFAULT_KEEP_SNAPSHOTS, UpgradeOptions, UpgradeReport, UpgradeStep};
 #[doc(hidden)]

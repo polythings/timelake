@@ -437,11 +437,13 @@ async fn a_rule_whose_column_is_gone_is_left_out_with_the_reason() {
   - {name: gone, missing_data: {after: 3h}}\n";
     let dir = TempDir::new().unwrap();
     let config = || with_columns(&dir, rules, "time:timestamptz, device:string, value:double, extra:double", "device");
-    let hot = |s: u32| ndjson(&[format!(r#"{{"time": "2026-01-01T00:00:{s:02}Z", "device": "a", "value": {s}}}"#)]);
+    let read = |minute: u32, value: u32| {
+        ndjson(&[format!(r#"{{"time": "2026-01-01T00:{minute:02}:00Z", "device": "a", "value": {value}}}"#)])
+    };
     let raised = "SELECT count(*) FROM iot.r_events WHERE state = 'raised' AND rule";
     let failing = |pipeline: &Pipeline| pipeline.stats().failing_rules.into_keys().collect::<Vec<_>>();
     let pipeline = Pipeline::open(config()).await.unwrap();
-    commit(&pipeline, hot(1)).await;
+    commit(&pipeline, read(1, 1)).await;
     assert_eq!(failing(&pipeline), [""; 0]);
     alter_fields(&dir, |fields| fields.retain(|f| f["name"] != "extra")).await;
     // Nothing is sent, and still the other rule about missing data is looked at.
@@ -450,11 +452,11 @@ async fn a_rule_whose_column_is_gone_is_left_out_with_the_reason() {
         (count(&dir, &format!("{raised} = 'gone'")).await, count(&dir, &format!("{raised} = 'silent'")).await),
         (1, 0)
     );
-    for s in [2, 3] {
-        assert_eq!(commit(&pipeline, hot(s)).await.rows, 1);
+    for minute in [2, 3] {
+        assert_eq!(commit(&pipeline, read(minute, 1)).await.rows, 1);
     }
     let again = Pipeline::open(config()).await.unwrap();
-    commit(&again, hot(85)).await;
+    commit(&again, read(4, 85)).await;
     for pipeline in [&pipeline, &again] {
         assert_eq!(failing(pipeline), ["odd", "silent", "unknown"]);
         assert_eq!(pipeline.stats().failing_rules["odd"], "the table has no column \"extra\"");
@@ -471,8 +473,8 @@ async fn a_rule_whose_column_is_gone_is_left_out_with_the_reason() {
     .await;
     again.sweep().await.unwrap();
     assert_eq!(count(&dir, &format!("{raised} = 'silent'")).await, 1);
-    commit(&again, hot(20)).await;
-    commit(&again, hot(90)).await;
+    commit(&again, read(5, 20)).await;
+    commit(&again, read(6, 90)).await;
     assert_eq!(failing(&again), [""; 0]);
     assert_eq!(count(&dir, &format!("{raised} = 'unknown'")).await, 1);
 
