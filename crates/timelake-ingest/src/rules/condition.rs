@@ -38,6 +38,14 @@ impl Condition {
         }
     }
 
+    /// The condition `sql` in a session of its own, for tests.
+    #[cfg(test)]
+    pub(super) fn alone(schema: &DFSchema, sql: &str) -> Result<Self, String> {
+        let folder = tempfile::tempdir().unwrap();
+        let lake = timelake::Lake::open(folder.path().to_str().unwrap(), std::collections::HashMap::new()).unwrap();
+        Self::new(&Session::new(lake), schema, sql)
+    }
+
     /// The columns it is about.
     pub(super) fn columns(&self) -> impl Iterator<Item = String> + '_ {
         self.expr.column_refs().into_iter().map(|column| column.name.clone())
@@ -93,9 +101,6 @@ fn changing_function(expr: &Expr) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
-    use timelake::Lake;
     use timelake::arrow::array::{Array, Int64Array, StringArray};
 
     use super::*;
@@ -109,9 +114,7 @@ mod tests {
 
     fn condition(sql: &str) -> Result<Condition, String> {
         let schema = DFSchema::try_from(rows().schema()).unwrap();
-        let folder = tempfile::tempdir().unwrap();
-        let lake = Lake::open(folder.path().to_str().unwrap(), HashMap::new()).unwrap();
-        Condition::new(&Session::new(lake), &schema, sql)
+        Condition::alone(&schema, sql)
     }
 
     /// A row the condition fails on counts for nothing, and takes no other row with it.
