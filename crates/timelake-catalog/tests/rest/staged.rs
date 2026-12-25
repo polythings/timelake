@@ -1,16 +1,18 @@
 //! Creating a table with its first rows: the client asks what the table will be (`stage-create`), writes its files, and
 //! commits all of it (`assert-create`).
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use iceberg::spec::TableMetadata;
 use serde_json::{Value, json};
+use timelake::{AppendOptions, BatchId, BatchNumber, MaintainOptions, Table};
 
 use crate::creates::{TABLES, body, by_device, empty};
 use crate::foreign::{self, Writes};
 use crate::store::{Fault, FaultyStore};
-use crate::{Client, TABLE, append, error, message, options, rows, schema};
+use crate::{Client, TABLE, append, batch, error, message, options, rows, schema};
 
 /// What the catalog says that `iot.r` will be.
 async fn stage(client: &Client, properties: &Value) -> Value {
@@ -47,6 +49,65 @@ fn create(staged: &Value, snapshot: Option<&Value>) -> Value {
 async fn snapshot(store: &Arc<FaultyStore>, staged: &Value, rows: &[(i64, i32, f64)], writes: Writes) -> Value {
     let metadata: TableMetadata = serde_json::from_value(staged.clone()).unwrap();
     foreign::snapshot(&store.lake(), &metadata, rows, "append", writes).await
+}
+
+/// Which batches a table has is said in its properties and snapshots, and in files that those name. A table that is
+/// created through the catalog has none, whatever the one before it under the name had, and one can't be given to it.
+#[tokio::test]
+async fn a_new_table_knows_no_batches() {
+    let (store, client) = empty().await;
+    let mut properties = by_device();
+    properties["timelake.snapshot-retention"] = "0s".into();
+    properties["timelake.min-snapshots"] = "1".into();
+    for own in ["timelake.ingest-state", "timelake.batch-id-record"] {
+        let mut properties = properties.clone();
+        properties[own] = "{}".into();
+        let (status, answer) = client.post(TABLES, &body("r", &properties)).await;
+        assert_eq!((status, error(&answer)), (400, "BadRequestException"), "{answer}");
+        assert!(message(&answer).contains("set by Timelake itself"), "{answer}");
+    }
+
+    // A process that has all of these tables open, one after the other, and numbers its batches.
+    let lake = store.lake();
+    let send = async |table: &Table, number: u64| {
+        let batch_id = BatchId { id: format!("n{number}"), number: Some(BatchNumber { of: "north".into(), number }) };
+        let options = AppendOptions { batch_ids: vec![batch_id], ..AppendOptions::default() };
+        let (table, report) = table.append(&[batch(&[(100, 9, 9.0)])], options).await.unwrap();
+        (table, report.commit.duplicate)
+    };
+    for (is_staged, drop) in [
+        (false, "?purgeRequested=false"),
+        (true, "?purgeRequested=false"),
+        (false, "?purgeRequested=true"),
+        (true, "?purgeRequested=true"),
+        (false, ""),
+    ] {
+        let case = format!("staged: {is_staged}, then {drop}");
+        if is_staged {
+            let staged = stage(&client, &properties).await;
+            let first = snapshot(&store, &staged, &[(0, 1, 1.0)], Writes::Data).await;
+            assert_eq!(client.post(TABLE, &create(&staged, Some(&first))).await.0, 200, "{case}");
+        } else {
+            assert_eq!(client.post(TABLES, &body("r", &properties)).await.0, 200, "{case}");
+        }
+        let mut table = lake.table("iot.r").await.unwrap();
+        assert_eq!(table.batch_number("north"), None, "{case}");
+        let ids = ["n1", "n2", "n3"].map(String::from);
+        assert_eq!(table.find_batches(&ids).await.unwrap(), HashMap::new(), "{case}");
+        for number in 1..=3 {
+            let (next, is_duplicate) = send(&table, number).await;
+            assert!(!is_duplicate, "{case}, {number}");
+            table = next.maintain(MaintainOptions::default()).await.unwrap().0;
+        }
+        // It knows its own, also those whose snapshots have expired.
+        let known = table.metadata().properties();
+        assert!(
+            known.contains_key("timelake.ingest-state") && known.contains_key("timelake.batch-id-record"),
+            "{case}"
+        );
+        assert!(send(&table, 2).await.1, "{case}");
+        assert_eq!(client.delete(&format!("{TABLE}{drop}")).await.0, 204, "{case}");
+    }
 }
 
 /// A Timelake table: the same as one that is created without rows, and everybody goes on with it.

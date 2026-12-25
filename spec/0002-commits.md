@@ -6,7 +6,7 @@ status: done
 updated: 2026-12-25
 versions: [0.1.0, 0.2.0, unreleased]
 related: [1, 3, 11]
-issues: [26, 39, 47, 48, 312, 518]
+issues: [26, 39, 312, 518]
 ---
 
 # 2. Commits
@@ -204,11 +204,72 @@ interface has no `ETag`s, so beside the LIST it also reads version N's metadata 
 instead of 57 ms, nearly all of it the LIST ([#312](https://github.com/polythings/timelake/issues/312), with the
 measurements).
 
-**Idempotency.** A batch can carry an ID that is recorded in the snapshot summary. An append whose ID is in the history
-of the current snapshot is a no-op and reports 0 rows. The ID is known as long as that snapshot is kept: by default for
-an hour, and at most 100 commits. So after an unknown outcome, a retry with the same ID leaves the rows in the table once
-unless the first commit landed and its snapshot has expired by then
-([#48](https://github.com/polythings/timelake/issues/48)).
+**Idempotency.** An append carries the ID of its batch, or the IDs of several, and commits them with the rows
+(`timelake_format::batch_ids`). Each attempt looks for them in the version it builds on: none known, commit; all known,
+a duplicate, which does nothing; some known, an error that lists those, and nothing is written, since only the caller
+knows which row belongs to which batch.
+
+- **Where they are.** One ID is in the snapshot's summary (`timelake.batch-id`). Several are in a Parquet file of their
+  own, `metadata/batch-ids-<uuid>.parquet`, which the summary names (`timelake.batch-ids`): hundreds of IDs in a summary
+  would be in the metadata file, and so in every reader's way, for as long as the snapshot is kept. The file goes out
+  with the data, so an append with several IDs makes one request more than one with one, and none one after another.
+- **After expiry.** An expiry moves the IDs of the snapshots that go to the table's record, a file that a table property
+  names (`timelake.batch-id-record`), in the same commit. It keeps an ID for `batch-id-retention` (7 days) after its
+  commit, `max-batch-ids` (100,000) at most, and 4 MB of IDs at most: every process that appends with IDs reads it once
+  after each expiry. The oldest go first. `batch-id-retention: off` keeps no record.
+- **Which count.** Those of the current snapshot and its ancestors. The record has the sequence number of each ID's
+  snapshot. The ID counts if that snapshot is in the history, or was when it expired: it isn't among the history's
+  numbers and missing there, nor in the rollbacks that the table remembers (`timelake.rolled-back`). So it doesn't matter
+  who rolled the table back. The next expiry takes the others out of the record.
+- **Only the newest version says that an ID is known.** A writer's version can be from long ago, and another process may
+  have dropped the table since, or rolled it back. So before an append ends for a known ID, the writer looks for the
+  newest version (one LIST), and if there is a newer one, for the IDs in it. A new ID costs nothing more.
+- **Files.** The record before, and the one an expiry is about to write, are on the list of expired files before the
+  commit, so an expiry that stops anywhere leaves nothing for good, and forgets nothing. A writer that finds a file of
+  IDs missing has an outdated version, and goes on from the newest.
+- **A file that another program deleted.** Iceberg's metadata doesn't name these files, so a program that removes orphan
+  files takes them. If one is missing in the newest version, too, an append fails with `BatchIdsLost`, which names it,
+  unless every batch is known by the other files, or has a number that its input hasn't reached. `Table::maintain` and
+  the shared writer's `maintain` (with `expire`) look for such files, one LIST if the table names any, and write an
+  empty file under the same name, since the summary of a snapshot can't be changed. They look at the newest version
+  after that, as an expiry may have taken the file out of use. The maintenance after an append doesn't
+  look.
+- **Mixed versions.** Timelake 0.7.0 doesn't know the record or the files: its expiry forgets the IDs of the snapshots
+  that it removes, and its appends don't find those in files.
+- Considered: IDs in table properties, or in the summary of each snapshot, carried on. Both are in the metadata file that
+  every open reads and every commit writes.
+
+**State that is carried on.** Snapshot summary properties whose names start with `timelake.ingest.` are the state of an
+ingestion, such as the offsets of a stream (`timelake_format::ingest_state`). Every commit takes them over from the
+snapshots before it: appends, compaction, and retention, of both writers.
+
+- A commit by another engine doesn't have them; the next one of Timelake's takes them from the newest ancestor that has
+  any. That one can expire first, whoever runs the expiry, so every commit also puts the state into the table property
+  `timelake.ingest-state`, with the sequence number of its snapshot. Other engines keep properties that they don't know.
+- The property counts only if no snapshot of the history has a state, and if its snapshot is in the history: a snapshot
+  that a rollback took out is above the history's oldest one and missing in it, or in the rollbacks that the table
+  remembers, as for the record of IDs.
+- A rollback by Timelake writes the property as well, with the state of the snapshot that it goes back to.
+- What is left: a rollback to a snapshot of another engine, or one by another engine, once the snapshots below have
+  expired. Nothing says then what the version that is left had, so it has no state.
+
+**The number of a batch.** An ID is known for a limited time. A sender that numbers its batches can pass the number with
+the name of its input (`BatchId::number`, Python's `batch_number`; the writer for JavaScript runtimes keeps the numbers
+and has no option for them yet). The last number of each input is part of the state that is carried on
+(`timelake.ingest.batch-number.<input>`), and each attempt looks at it where it looks for the IDs: that number and every
+lower one are known, whatever the ID, without a limit.
+
+- **Order.** An input has to append its batches in the order of their numbers, so it has one append on its way at a time.
+  A late one with a lower number would be taken for a duplicate, and its rows left out. The table can't tell the two
+  apart. It does say the last number after a duplicate (`Table::batch_number`), so a caller can notice.
+- **Together with IDs.** A batch counts as known if its ID or its number is. The error for an append of which some
+  batches are known names all of those by their IDs.
+- **Size.** 35 bytes, the digits, and the name, for each input and snapshot, and once in the property. With 100 inputs
+  with names of 20 characters and 100 snapshots, that is about 600 KB in the metadata file.
+- **Inputs that are gone stay.** Taking out what hasn't moved for longer than `batch-id-retention` would bring back the
+  fault that numbers are there to prevent: an append that stood still for longer than that would be written twice.
+- Considered: the numbers in a file of their own, as with the IDs. Every append would read one more file, and the numbers
+  are few. Only in the property, not in the summaries: a rollback couldn't take the number back.
 
 ### Two-step commit (P4, built 2026-10-13)
 
@@ -256,8 +317,6 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 ## Open questions and issues
 
 - [#39](https://github.com/polythings/timelake/issues/39) Commit: specify how each pair of concurrent operations resolves
-- [#47](https://github.com/polythings/timelake/issues/47) Commit: carry Timelake state forward on every commit, compaction included
-- [#48](https://github.com/polythings/timelake/issues/48) Commit: batch-id idempotency ends when snapshots expire
 
 ## History
 
@@ -288,3 +347,6 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   since. Its manifests were then deleted while the table used them, and an append wrote its rows twice (#518).
 - 2026-12-25: tests kill a process at every request of an append, a compaction, a retention, and an expiry (#26).
 - 2026-12-25: a writer whose table was dropped without its files leaves its version there if the drop kept it (#507).
+- 2026-12-25: an append takes the IDs of several batches, and a table knows them after their snapshots have expired
+  (#48). The state of an ingestion is carried on by every commit (#47). A batch can have a number, which a table knows
+  without a time limit (#48).

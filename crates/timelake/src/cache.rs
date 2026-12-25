@@ -2,7 +2,7 @@
 //! Parquet footers) by path, and recently loaded table versions by name.
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -13,6 +13,7 @@ use bytes::Bytes;
 use iceberg::spec::{DataFile, ManifestFile};
 use parquet::file::metadata::ParquetMetaData;
 use serde::Serialize;
+use timelake_format::batch_ids::BatchIdRecord;
 
 use crate::TableName;
 use crate::flights::Flights;
@@ -93,6 +94,10 @@ pub(crate) enum MetadataFile {
     LastValues(RecordBatch),
     /// A last-value index as a head carries it: with the columns of the head's version of the table.
     HeadLastValues(RecordBatch),
+    /// The batch ids of one append.
+    BatchIds(Arc<HashSet<String>>),
+    /// Those of expired snapshots.
+    BatchIdRecord(Arc<BatchIdRecord>),
     /// A data file's footer as heads carry it (see `footer.rs`), which takes a fraction of a decoded one's memory.
     EncodedFooter(Bytes),
     /// A data file's footer as scans read it. Kept in place of the encoded one, not beside it.
@@ -107,6 +112,9 @@ const DATA_FILE_BYTES: usize = 512;
 const COUNT_BYTES: usize = 24;
 const BOUND_BYTES: usize = 128;
 
+/// What a batch id takes besides its text, in a set or in the record.
+const BATCH_ID_BYTES: usize = 48;
+
 impl MetadataFile {
     /// About how much memory it takes, in bytes.
     pub(crate) fn weight(&self) -> u64 {
@@ -114,6 +122,8 @@ impl MetadataFile {
             Self::ManifestList(files) => files.iter().map(manifest_file_bytes).sum(),
             Self::Manifest(entries) => entries.iter().map(|e| data_file_bytes(&e.data_file)).sum(),
             Self::LastValues(rows) | Self::HeadLastValues(rows) => rows.columns().iter().map(|c| column_bytes(c)).sum(),
+            Self::BatchIds(ids) => ids.iter().map(|id| BATCH_ID_BYTES + id.len()).sum(),
+            Self::BatchIdRecord(record) => record.len() * BATCH_ID_BYTES + record.id_bytes(),
             Self::EncodedFooter(bytes) => bytes.len(),
             Self::Footer(footer) => footer.weight(),
         };

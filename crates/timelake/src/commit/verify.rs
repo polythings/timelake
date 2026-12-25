@@ -12,6 +12,7 @@ use timelake_format::layout::metadata_uri;
 use super::PutResult;
 use crate::TableName;
 use crate::error::{Error, Result};
+use crate::maintain::is_not_found;
 use crate::storage::{ETag, Storage};
 use crate::table::Table;
 
@@ -134,7 +135,7 @@ pub(crate) async fn find(base: &Table) -> Result<(VersionId, BTreeSet<u64>)> {
 /// hasn't arrived yet, or failed, or with settings that keep metadata files longer than snapshots. A load
 /// can then take `base` for the newest version, as the next one is gone. Any other `e` is returned.
 pub(super) async fn has_expired(base: &Table, e: Error) -> Result<Option<VersionId>> {
-    if !matches!(e, Error::ObjectStore(object_store::Error::NotFound { .. })) {
+    if !is_not_found(&e) && !matches!(e, Error::BatchIdsLost(_)) {
         return Err(e);
     }
     let (newest, _) = find(base).await?;

@@ -93,7 +93,28 @@ This holds if every process that writes to the table, or drops it, has a Timelak
 
 ### Batch ids
 
-Appends carrying a batch id first check whether any retained snapshot already has that id; if so, the append is a no-op and its data files are never uploaded.
+An append can carry the id of the batch that its rows are, or the ids of several. They are committed with the rows, all of them or none. Every attempt to commit looks for them in the version it builds on, so also after a lost race:
+
+- **The table has none of them:** the rows and the ids are committed.
+- **It has all of them:** the append is a duplicate and does nothing.
+- **It has some of them:** nothing is written, and the error names those. The writer appends the rows of the others: which row belongs to which batch, only it knows.
+
+The id of one batch is in the summary of its snapshot. Several are in a small Parquet file in the table’s `metadata` directory (`batch-ids-….parquet`), which the summary names. Before snapshots expire, their ids move to the table’s record, one more such file, which the table property `timelake.batch-id-record` names. The record keeps an id for 7 days after its commit (`batch-id-retention`), 100,000 ids at most (`max-batch-ids`), and 4 MB of ids at most. The oldest go first. Readers never load these files. A writer that uses ids keeps those it has read, so an append reads only what others have added since.
+
+- **After a rollback** by Timelake or another engine, the batches committed since then aren’t in the table any more, and can be appended again. An id in the record has the sequence number of its snapshot, which says whether that is in the table’s history.
+- **If another program deletes one of these files,** nobody can tell which batches were in it. An append with an id fails then, names the file, and writes nothing, unless the other files have the id. An append without one isn’t affected, and a batch with a [number](#batch-numbers) above the last one of its input isn’t either. `timelake maintain` puts an empty file in its place and says so. The batches that were in it count as new from then on: if one is sent again, it is written twice.
+
+#### Batch numbers
+
+A batch can have a number beside its id: the name of its input, and the batch’s place among those of the input. The table keeps the last number of each input. A batch with that number or a lower one is known, whatever its id, and **without a time limit**: also when its id is forgotten and every snapshot from back then has expired, and for a process that stood still for days between its check and its commit.
+
+- **An input appends its batches in the order of their numbers,** one after the other. A batch that comes after one with a higher number counts as a duplicate, also if the table never had it. Numbers can be left out. After a duplicate, the writer has the newest version of the table, and [`batch_number`](/docs/python) says the last number in it: if that is higher than expected, the input is out of order, or another process has gone on with it.
+- **A rollback lowers the number,** as it takes the rows out, so they can be appended again. A table that is dropped and created again has none.
+- **Size:** about 40 bytes and the name for each input, in every snapshot that the table keeps, and once more in its properties. Every reader loads them, so a number is for each input, not for each device. 100 inputs with names of 20 characters take about 600 KB with the 100 snapshots that a table keeps at most by default. With many inputs, lower [`max-snapshots`](/docs/settings), or give their batches ids alone, which readers don’t load. The number of an input stays when the input is no longer used: an append of it can still be on its way.
+
+#### The state of an ingestion
+
+The numbers are part of a state that an ingestion can keep in the table, such as the offsets up to which it has read a stream: snapshot properties whose names start with `timelake.ingest.` go on to every later snapshot, also those of maintenance and of other writers, until an append sets a new value. Other engines’ commits don’t copy them. The next commit of Timelake takes them from the newest snapshot before it that has some, or, once that one has expired, from a table property (`timelake.ingest-state`), which every commit of Timelake writes.
 
 The engine and the WebAssembly writer follow one set of rules for all of this, defined once in `timelake-format`: what goes in the snapshot summary, what happens to the last-value index, which manifests are carried over or rewritten, how a conditional write is judged, and how long to wait before a retry. Each does its own requests around them.
 
