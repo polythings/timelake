@@ -191,6 +191,41 @@ async fn the_clock_does_not_tell_what_a_missed_commit_could_deny() {
     }
 }
 
+/// The same once there is no record of the commit any more: the rule comes too late to its rows, or never looks at them.
+#[tokio::test]
+async fn the_clock_does_not_tell_what_a_commit_could_deny_that_is_gone() {
+    let answer = "settle: 1s, expected: {start: value = 1, expect: value = 2, within: 15s}";
+    for (per, otherwise) in
+        [("per: [site], ", Otherwise::Keep), ("per: [site], ", Otherwise::Forget), ("", Otherwise::Forget)]
+    {
+        let (kind, _, log) = alone(&format!("{{name: r, {per}{answer}}}"), "{}").await;
+        kind.commit("one", &[row(1, "a", 1.0)]).await;
+        fail(&kind, 0, u32::MAX);
+        kind.commit("two", &[row(5, "a", 2.0)]).await;
+        for _ in 0..5 {
+            kind.rules.look_at_clock(WHOLE, i64::MIN).await.unwrap();
+        }
+        if otherwise == Otherwise::Keep {
+            fail(&kind, 0, 0);
+            // Another group: the rule has gone on, so the rows that it missed are late.
+            let other = Row { site: "y", ..row(6, "a", 3.0) };
+            kind.commit("three", &[other]).await;
+        }
+        kind.rules.retry(WHOLE, otherwise).await.unwrap();
+        fail(&kind, 0, 0);
+        // `settle` is over.
+        let later = || Utc::now().timestamp_micros() + 60 * SECOND;
+        kind.rules.look(&kind.rules.journal, WHOLE, &[], &[], later()).await.unwrap();
+        kind.rules.publish(WHOLE).await.unwrap();
+        assert_eq!((log.lines(), skipped(&kind)), (vec![], 0), "{per}{otherwise:?}");
+        // The next wait is one again.
+        kind.commit("four", &[row(100, "a", 1.0)]).await;
+        kind.rules.look(&kind.rules.journal, WHOLE, &[], &[], later()).await.unwrap();
+        kind.rules.publish(WHOLE).await.unwrap();
+        assert_eq!(log.lines().len(), 1, "{per}{otherwise:?}");
+    }
+}
+
 /// A run of bad rows isn't one if the rule has missed what came between them.
 #[tokio::test]
 async fn a_missed_commit_ends_a_run_that_was_no_incident() {

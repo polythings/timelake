@@ -160,6 +160,11 @@ impl Whole {
         self.skipped.iter().any(|skipped| skipped.rule.as_ref() == rule && !skipped.waits())
     }
 
+    /// Whether there is a commit that `rule` can look at again.
+    pub(super) fn has_skipped(&self, rule: &Arc<str>) -> bool {
+        self.skipped.iter().any(|skipped| skipped.rule.as_ref() == Some(rule))
+    }
+
     /// Whether `rule` has to look at an earlier commit first, or all rules, for `None`.
     pub(super) fn waits(&self, rule: Option<&Arc<str>>) -> bool {
         self.skipped.iter().any(|skipped| skipped.rule.as_ref() == rule && skipped.waits())

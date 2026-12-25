@@ -487,6 +487,15 @@ impl Rules {
         let rules: BTreeMap<&str, &ReadingRule> =
             self.readings.iter().filter(|rule| !waits(Some(&rule.name))).map(|rule| (&*rule.name, rule)).collect();
         for (name, series) in state.series.iter_mut().chain(&mut state.groups) {
+            // Also in a commit that there is no record of any more there can be a row that ends a wait.
+            for (rule, last) in &series.behind {
+                let is_gone = *last == i64::MIN || !state.whole.has_skipped(rule);
+                if let Some((rule, memory)) = rules.get(&**rule).zip(series.rules.get_mut(rule)).filter(|_| is_gone) {
+                    let before = memory.clone();
+                    rule.check.go_on_after_missed_rows(memory);
+                    found.changed |= *memory != before;
+                }
+            }
             for (rule, memory) in &mut series.rules {
                 if memory.waits.is_none() && memory.joined.is_none() {
                     continue;
