@@ -230,9 +230,14 @@ mostly only added a file.
 - **One snapshot id for all attempts,** as the manifests' entries name it. An attempt begins only once the one before is
   known to have failed. The check compares the manifest list, too: if the newest version had the snapshot with that of an
   earlier attempt, the outcome would be unknown, and nothing would be deleted.
-- **Files of a lost attempt** that the next one can't use are deleted once the race is lost, and the rest when the commit
-  ends. If the process stops before that, they stay. No snapshot uses them, so they only take space. Nothing deletes such
-  files yet ([#50](https://github.com/polythings/timelake/issues/50)).
+- **After "already exists",** when the file read back is another writer's, the attempt doesn't look for the newest
+  version: the next one does. If that has the commit's snapshot, the commit is done. That is the case of a write that was
+  doubled on the way, whose version has expired since, and whose number another writer has taken. The writer looks once
+  more before it reports that the time is up.
+- **Files of a lost attempt** that the next one doesn't use are deleted beside the next one, once the newest version is
+  known not to have the snapshot, and the rest when the commit ends. If the process stops before that, they stay. No
+  snapshot uses them, so they only take space. Nothing deletes such files yet
+  ([#50](https://github.com/polythings/timelake/issues/50)).
 
 The engine doesn't keep anything yet: it reads manifests through its cache of metadata files, so it saves the requests,
 and not the writes.

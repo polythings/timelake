@@ -514,10 +514,15 @@ pub async fn commit<H: Host, S: BuildHasher>(
             written.into_iter().filter(|uri| !used.iter().any(|manifest| manifest.path == *uri)).collect()
         }
     };
-    if !unused.is_empty() {
-        let _ = host.delete(&unused).await;
-    }
+    delete_unused(host, &unused).await;
     result
+}
+
+/// Deletes metadata files that no version of the table uses. A failure only wastes space.
+async fn delete_unused<H: Host>(host: &H, uris: &[String]) {
+    if !uris.is_empty() {
+        let _ = host.delete(uris).await;
+    }
 }
 
 /// [`commit`], with the URIs of the metadata files in `written` that are left: those that the next version of the table
@@ -532,30 +537,34 @@ async fn commit_written<H: Host, S: BuildHasher>(
     let (mut base, mut kept) = (base, Kept::default());
     let mut attempts = Attempts::new(host, &base);
     loop {
+        if let Some(snapshot_id) = kept.committed_in(&base.metadata) {
+            // The table uses what that attempt has written, and only its files say which of it.
+            written.clear();
+            let info = attempts.ended(host, &base, snapshot_id, false);
+            return Ok((base, info));
+        }
         if let Some(id) = change.batch_id(props)
             && base.metadata.history_has_batch(id)
         {
-            let info = CommitInfo {
-                snapshot_id: base.metadata.current_snapshot_id().unwrap_or_default(),
-                version: base.version,
-                attempts: attempts.made,
-                duration: attempts.elapsed(host),
-                duplicate: true,
-            };
+            let info = attempts.ended(host, &base, base.metadata.current_snapshot_id().unwrap_or_default(), true);
             return Ok((base, info));
         }
-        if let Some((table, snapshot_id)) = attempt_commit(host, &mut base, change, props, (&mut kept, written)).await?
-        {
-            let info = CommitInfo {
-                snapshot_id,
-                version: table.version,
-                attempts: attempts.made,
-                duration: attempts.elapsed(host),
-                duplicate: false,
-            };
+        // Now that the newest version doesn't have it, the attempt before is known to have failed. Its files are deleted
+        // beside this one, which takes longer.
+        let unused: Vec<String> = written.extract_if(.., |uri| !kept.has(uri)).collect();
+        let attempt = attempt_commit(host, &mut base, change, props, (&mut kept, written));
+        let (committed, ()) = futures_util::future::join(attempt, delete_unused(host, &unused)).await;
+        if let Some((table, snapshot_id)) = committed? {
+            let info = attempts.ended(host, &table, snapshot_id, false);
             return Ok((table, info));
         }
-        base = attempts.lost(host, &base).await?;
+        base = match attempts.lost(host, &base).await {
+            Ok(newest) => newest,
+            Err(e) => match reload(host, &base).await {
+                Ok(newest) if kept.committed_in(&newest.metadata).is_some() => newest,
+                _ => return Err(e),
+            },
+        };
     }
 }
 
@@ -569,6 +578,12 @@ pub(crate) struct Attempts {
 impl Attempts {
     pub(crate) fn new<H: Host>(host: &H, table: &TableState) -> Self {
         Self { started_ms: host.now_ms(), limit: table.contract.commit_timeout, made: 1 }
+    }
+
+    /// How the commit went that made `table` the newest version, or found that it is in it.
+    fn ended<H: Host>(&self, host: &H, table: &TableState, snapshot_id: i64, duplicate: bool) -> CommitInfo {
+        let duration = self.elapsed(host);
+        CommitInfo { snapshot_id, version: table.version, attempts: self.made, duration, duplicate }
     }
 
     fn elapsed<H: Host>(&self, host: &H) -> Duration {
@@ -667,12 +682,14 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
         snapshot: snapshot.map(|id| (id, base.metadata.next_sequence_number())),
         manifest_list: snapshot.and_then(|_| next.metadata.manifest_list()),
     };
-    let (landed, refused) = (put == Put::Landed, put == Put::Refused);
+    if put == Put::Refused {
+        // Another writer's file is there. The next attempt loads the newest version, and finds this commit in it if the
+        // write was doubled on the way: then it landed, expired, and another writer has put its file under the name.
+        return Ok(false);
+    }
+    let landed = put == Put::Landed;
     let mut check = Check::new(base.id(), new, put);
-    let Outcome { verdict, newest } = match settle(host, base, &mut check).await {
-        Err(_) if refused => return Ok(false),
-        outcome => outcome.map_err(|e| unknown(e.to_string()))?,
-    };
+    let Outcome { verdict, newest } = settle(host, base, &mut check).await.map_err(|e| unknown(e.to_string()))?;
     if landed && matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
         // Nobody reads it, unless the table's files were deleted by hand: then nothing newer is there.
         let removed = remove_own(host, &uri, &bytes).await;
@@ -685,8 +702,6 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
         Verdict::Outdated => Ok(false),
         Verdict::Replaced => Err(replaced(base, newest.as_ref())),
         Verdict::Dropped => Err(dropped(&base.location)),
-        // Only which version to go on from.
-        Verdict::Unknown(_) if refused => Ok(false),
         Verdict::Unknown(doubt) => {
             let failure = failure.map_or_default(|e| format!(" ({e})"));
             let other =
@@ -747,9 +762,8 @@ async fn remove_own<H: Host>(host: &H, uri: &str, bytes: &[u8]) -> WriteResult<(
     Ok(())
 }
 
-/// One attempt: writes the snapshot's files and publishes it. `None` if another writer committed
-/// this version first. This attempt's files are deleted, but for the manifests that it `kept` for the next one. With an
-/// unknown outcome ([`publish`]), nothing is deleted. The files that it leaves are added to `written`.
+/// One attempt: writes the snapshot's files and publishes it. `None` if another writer committed this version first. The
+/// files that it has written go to `written`, but for those that only the version it committed uses.
 async fn attempt_commit<H: Host, S: BuildHasher>(
     host: &H,
     base: &mut TableState,
@@ -781,12 +795,7 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
     }
     .await;
     let Ok(Some((mut table, index))) = result else {
-        if !matches!(result, Err(WriteError::CommitUnknown(_))) {
-            let (left, unused): (Vec<_>, Vec<_>) =
-                uploads.into_iter().map(|(uri, _)| uri).partition(|uri| kept.has(uri));
-            written.extend(left);
-            let _ = host.delete(&unused).await;
-        }
+        written.extend(uploads.into_iter().map(|(uri, _)| uri));
         return result.map(|_| None);
     };
     written.extend(uploads.into_iter().map(|(uri, _)| uri).filter(|uri| kept.has(uri)));

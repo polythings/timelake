@@ -45,6 +45,11 @@ impl Kept {
         })
     }
 
+    /// The snapshot's id if the table with `metadata` has it: then an attempt was committed.
+    pub(super) fn committed_in(&self, metadata: &Metadata) -> Option<i64> {
+        self.snapshot_id.filter(|id| metadata.has_snapshot(*id))
+    }
+
     /// The manifest of the files added, if an attempt has written it.
     pub(super) fn added(&self) -> Option<&ManifestFile> {
         self.added.as_ref()

@@ -4127,6 +4127,38 @@ async fn shared_version_put_twice_that_expired_is_an_unknown_outcome() {
     assert_eq!(values(dir.path()).await, expected((0..5).chain([100])));
 }
 
+/// The store got the writer's version twice, and refused the second. Until the writer reads it back, the version has
+/// expired, and a writer that was as far behind has put its own under the number. The newest version has the snapshot,
+/// so the commit is done. That holds also if there is no time for another attempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_version_put_twice_whose_name_another_one_has_is_a_commit() {
+    for timeout in ["1m", "0s"] {
+        let (dir, lake) = temp_lake();
+        // The first two of 35 snapshots expire, and all old metadata files with them.
+        let t = expiring_table(&lake, 33, 4).await;
+        let settings = [("commit-timeout", Some(timeout)), ("write.metadata.previous-versions-max", Some("1"))];
+        let t = t.set_properties(&settings).await.unwrap();
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        host.faults.metadata_put.store(METADATA_LANDS_THEN_LOSES, Ordering::Relaxed);
+        let ours = dir.path().join(format!("iot/r/metadata/v{}.metadata.json", state.version + 1));
+        let (path, late) = (ours.clone(), ours.with_file_name("late"));
+        std::fs::copy(ours.with_file_name(format!("v{}.metadata.json", state.version)), &late).unwrap();
+        let more = thirty_more(dir.path().into());
+        host.faults.after_metadata_put.set(async move {
+            more.await;
+            assert!(!path.exists(), "it has expired");
+            std::fs::rename(late, path).unwrap();
+        });
+        let state = shared_append(&host, &state, 4).await.unwrap();
+        assert!(state.version > 30, "the newest version, not {}", state.version);
+        std::fs::remove_file(ours).unwrap();
+        assert_eq!(values(dir.path()).await, expected((0..5).chain(100..130)), "once, {timeout}");
+        shared_append(&host, &state, 5).await.unwrap();
+        assert_eq!(values(dir.path()).await, expected((0..6).chain(100..130)), "{timeout}");
+    }
+}
+
 /// The writer's own file refused its put, and then the check fails. The commit may be the table's, so nothing
 /// that it references is deleted, whether or not the store works again right after.
 #[tokio::test(flavor = "multi_thread")]
@@ -4526,20 +4558,24 @@ impl Days {
     }
 }
 
-/// Checks what the manifests of `iot.r` say: the same of a file in each snapshot, and the sequence number of a snapshot
-/// for what it has added. No manifest and no data file is there that nothing uses.
+/// Checks what the manifests of `iot.r` say: the snapshot that has them first and its sequence number, and the same of a
+/// file in each snapshot. No manifest and no data file is there that nothing uses.
 async fn check_manifests(dir: &Path, case: &str) {
     let lake = open(dir);
     let (t, host) = (lake.table("iot.r").await.unwrap(), EngineHost::new(&lake));
     let (mut files, mut used) = (HashMap::new(), HashSet::new());
-    for snapshot in t.metadata().snapshots() {
+    let mut snapshots: Vec<_> = t.metadata().snapshots().collect();
+    snapshots.sort_by_key(|s| s.sequence_number());
+    for (i, snapshot) in snapshots.into_iter().enumerate() {
         let list = lake.storage().read(snapshot.manifest_list()).await.unwrap();
         used.insert(snapshot.manifest_list().to_string());
         used.extend(snapshot.summary().additional_properties.get(summary::LAST_VALUE_INDEX).cloned());
         for manifest in read_manifest_list(&list).unwrap() {
             let (by, number) = (manifest.added_snapshot_id, manifest.sequence_number);
-            if by == snapshot.snapshot_id() {
-                assert_eq!(number, snapshot.sequence_number(), "{case}: {}", manifest.path);
+            // The first snapshot can have some of snapshots that have expired.
+            if by == snapshot.snapshot_id() || i > 0 && !used.contains(&manifest.path) {
+                let first = (snapshot.snapshot_id(), snapshot.sequence_number());
+                assert_eq!((by, number), first, "{case}: {}", manifest.path);
             }
             for e in TableState::manifest(&&host, &manifest).await.unwrap() {
                 let numbers = (e.snapshot_id, e.sequence_number, e.file_sequence_number);
