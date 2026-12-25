@@ -266,7 +266,7 @@ impl Committer {
 
     /// What the table knows `batch` by, if it came with an id.
     fn key(&self, batch: &Ready) -> Option<Arc<str>> {
-        let Origin { input, id, .. } = &batch.origin;
+        let Origin { input, id, .. } = &*batch.origin;
         id.as_deref().map(|id| batch_key(&self.pipeline, input, id).into())
     }
 
