@@ -12,6 +12,7 @@ import os
 import queue
 import subprocess
 import sys
+import threading
 from contextlib import suppress
 from typing import IO, TYPE_CHECKING, Any, TypeAlias, TypeVar, cast
 
@@ -74,8 +75,24 @@ def python(script: Path, args: Sequence[str], engine: Path | None = None) -> Pro
     return Process([sys.executable, str(script), *args], {"PYTHONPATH": str(engine)} if engine else None)
 
 
+def end_with_parent() -> None:
+    """Makes this process end as soon as the one that started it has ended, also if that one was killed.
+
+    Otherwise it could stay for good: it waits to hand its results to a queue that nobody reads any more, and can't see
+    that, since it has both ends of the queue's pipe itself.
+    """
+    if parent := mp.parent_process():
+
+        def watch() -> None:
+            parent.join()
+            os._exit(1)  # not sys.exit: that would wait for the queue
+
+        threading.Thread(target=watch, daemon=True).start()
+
+
 def _work(started: Started[T], todo: mp.Queue[str | None], done: mp.Queue[tuple[str, list[T]]]) -> None:
     """Checks groups from a queue until it ends, in a process of its own."""
+    end_with_parent()
     with started() as check:
         for group in iter(todo.get, None):
             done.put((group, check(group)))

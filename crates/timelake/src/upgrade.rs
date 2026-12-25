@@ -211,7 +211,7 @@ async fn plan(table: &Table, opts: &UpgradeOptions) -> Result<Vec<UpgradeStep>> 
 
 /// Builds the last-value index from the data and commits it. Rows that others append meanwhile are read as well, and
 /// everything once more if others took rows out.
-async fn build_index(table: &Table) -> Result<Table> {
+pub(crate) async fn build_index(table: &Table) -> Result<Table> {
     let mut table = table.clone();
     let mut latest = newest_rows(&table).await?;
     for attempt in 1..=MAX_ATTEMPTS {

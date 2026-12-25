@@ -217,8 +217,8 @@ class System(ABC):
         raise NotImplementedError(msg)
 
     @abstractmethod
-    def append(self, table: str, data: pa.Table) -> None:
-        """Commits one batch."""
+    def append(self, table: str, data: pa.Table) -> dict[str, float] | None:
+        """Commits one batch; what else the commit did, if the system says so (``CommitRecord.work``)."""
 
     @abstractmethod
     def maintain(self) -> None:
@@ -309,7 +309,7 @@ def database_name(place: Place) -> str:
 
 def server_storage(nbytes: int) -> StorageStats:
     """What a database server's tables take on its disk, where it has no files to count."""
-    return {"objects": None, "bytes": nbytes, "data_files": 0, "data_bytes": nbytes}
+    return {"objects": None, "bytes": nbytes, "data_files": 0, "data_bytes": nbytes, "expiring_bytes": 0}
 
 
 def store_options(place: Place, options: Callable[[S3Endpoint], dict[str, str]]) -> dict[str, str]:

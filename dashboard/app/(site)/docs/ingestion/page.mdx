@@ -10,7 +10,7 @@ The library is in the repository and not on crates.io yet:
 cargo add timelake-ingest --git https://github.com/polythings/timelake
 ```
 
-It takes batches from the program it runs in. Inputs that listen on HTTP or read from MQTT, Kafka, or Kinesis, a `timelake ingest` command, and rules are [planned](/spec/0036-ingest-and-rules).
+It takes batches from the program it runs in, and by [HTTP](#http). Inputs that read from MQTT, Kafka, or Kinesis, a `timelake ingest` command, and rules are [planned](/spec/0036-ingest-and-rules).
 
 ## A pipeline
 
@@ -54,7 +54,7 @@ println!("{} rows, {} rejected", done.rows, done.rejected);
 pipeline.close(Duration::from_secs(30)).await?;
 ```
 
-A payload is `Payload::Json` (one object, or an array of them), `Payload::Ndjson` (one object per line), `Payload::ArrowIpc` (an Arrow IPC stream) or `Payload::Arrow` (record batches).
+A payload is `Payload::Json` (one object, or an array of them), `Payload::Ndjson` (one object per line), `Payload::LineProtocol` ([InfluxDB’s](#influxdb-line-protocol)), `Payload::ArrowIpc` (an Arrow IPC stream), or `Payload::Arrow` (record batches).
 
 `push` doesn’t wait. `push_when_ready` on an input waits while the pipeline is full, for sources that can be read more slowly. `flush` commits what was accepted so far without waiting for the buffer. `stats` returns counts, and as `failing` the failure being retried or the reason the pipeline stopped.
 
@@ -121,6 +121,114 @@ A longer `max_age` makes fewer commits and larger files, and senders wait longer
 
 A write that fails is tried again until it works, with waits from 0.2 to 30 seconds. Nothing is dropped meanwhile: the pipeline fills up and refuses new batches. The same goes for a lake table that a processor joins and that can’t be read.
 
+## HTTP
+
+An input of type `http` takes batches by `POST` and answers once they are committed:
+
+```yaml
+inputs:
+  - type: http
+    name: gateways
+    listen: 127.0.0.1:8080
+    token: ${INGEST_TOKEN}
+```
+
+```rust
+use timelake_ingest::{HttpServer, config::InputConfig};
+
+let InputConfig::Http(http) = config.inputs[0].clone() else { unreachable!() };
+let pipeline = Pipeline::open(config).await?;
+let server = HttpServer::bind(&pipeline, http).await?;
+server.serve(shutdown_signal()).await;
+// Commits the batches whose requests weren't answered in time.
+pipeline.close(Duration::from_secs(60)).await?;
+```
+
+Once `shutdown_signal()` resolves, `serve` takes no new connections and answers the requests it has. It returns after `read_timeout`, `ack_timeout`, and 5 s together at the latest, and closes the connections that are left.
+
+```bash
+curl http://127.0.0.1:8080/ingest --data-binary @readings.ndjson \
+  -H "Authorization: Bearer $INGEST_TOKEN" \
+  -H "Content-Type: application/x-ndjson" \
+  -H "Idempotency-Key: gateway-3-000042"
+```
+
+```json
+{"rows": 1000, "rejected": 0, "ignored": 0, "duplicate": false}
+```
+
+| Setting | Default | |
+|---|---|---|
+| `listen` | 127.0.0.1:8080 | The address. Only this machine reaches the default |
+| `path` | /ingest | Where batches are posted |
+| `token` | none | The bearer token requests need. An address that other machines reach requires one |
+| `allow_anonymous` | false | Listen on such an address without a token, for example behind a proxy that checks requests |
+| `max_body` | 32 MiB | The largest body, after decompression |
+| `ack_timeout` | 25 s | How long a request waits for the commit. It has to be longer than `buffer.max_age`. Keep it below the client’s own timeout |
+| `read_timeout` | 30 s | How long a client may take to send the headers of a request, and then its body, and how long it may read nothing of an answer. A connection without a request is closed after the same time |
+| `max_connections` | 512 | How many connections may be open, and so how many requests can wait for their commit at the same time. Further ones wait until one is closed, without an answer. Each connection takes a file handle, so `ulimit -n` has to be higher. On macOS it is 256 unless you raise it |
+
+The server speaks HTTP/1.1 without TLS. Put a proxy in front of an input that listens on an address other than localhost:
+
+- Without TLS, the token can be read on the way.
+- A client needs no token to hold one of the `max_connections` for about `read_timeout`. A single one that keeps opening that many keeps the others out.
+
+The content type says how the body is read: `application/json`, `application/x-ndjson`, `application/vnd.apache.arrow.stream`, or `text/plain` for InfluxDB line protocol. Bodies can be compressed (`Content-Encoding: gzip` or `zstd`). `Idempotency-Key` is the [batch’s id](#batch-ids), up to 256 ASCII characters.
+
+| Answer | Meaning | Send it again? |
+|---|---|---|
+| 200 | Committed. Rejected records are counted, and the first 20 reasons listed | No |
+| 422 | Every record was rejected; they are in the dead-letter table | No |
+| 400, 401, 403, 415, 431 | The request can’t be read, isn’t allowed, or has more than 64 KiB of headers | After correcting it |
+| 400 at `/api/v2/write` | Also if some lines were rejected. The others are written | Only the rejected lines, corrected |
+| 408 | The body took longer than `read_timeout` to arrive. Nothing was kept | Yes |
+| 413 | The body is over `max_body` or `limits.max_held_bytes` | In smaller parts |
+| 429 | The pipeline is full. Nothing was kept | Yes, later |
+| 503 | Not committed within `ack_timeout`, or the pipeline is stopping. The batch may still be committed | Yes, with the same key |
+| None | The client’s own timeout was shorter, or the connection was closed. The batch may still be committed | Yes, with the same key |
+
+The token is checked first. The pipeline’s limits are checked next, before the body is read, and again while it is read and decompressed. The rest of a refused body is thrown away.
+
+Without a `token`, requests from web pages (those with an `Origin` header) are refused, since any page open in a browser on the same machine could send them.
+
+### InfluxDB line protocol
+
+Clients that write to InfluxDB, such as Telegraf, can write to an HTTP input at `/api/v2/write`. It takes `?precision=ns` (the default), `us`, `ms`, or `s`, and `Authorization: Token …`; `org` and `bucket` are ignored. It answers 204, or 400 if any line was rejected. The other lines are written then, and the answer lists the first 20 reasons.
+
+Each tag and field goes to the column of its name, the measurement to the column `measurement`, and the time to the column `time` (`rename` changes these names). A line without a time gets the time it arrived.
+
+Lines of one request with the same measurement, tags, and time are one point, and make one row with the fields of all of them. Telegraf writes some points this way, for example those of its inputs `system` and `cpu`. If two of the lines have the same field, the later value counts. `join_lines: false` under `decode` makes a row of each line instead, for a table with `dedup` off that should keep all values.
+
+**Put the measurement, and every tag that tells series apart, into the series key.** A table with `dedup` on, the default with a series key, keeps one row for each series key and time:
+
+```yaml
+outputs:
+  table:
+    name: iot.readings
+    create:
+      schema: "time:timestamptz, measurement:string, site:string, device:string, value:double"
+      time_column: time
+      series_key: [measurement, site, device]
+```
+
+A line is rejected if
+
+- its measurement, or one of its tags or fields, has no column, unless `unknown_fields` is `ignore`;
+- it has two values for a column, such as a tag and a field of the same name, or a tag called `time`;
+- its time would go into a column that isn’t a timestamp, where nothing would say in which unit it is.
+
+The other lines of the same point are rejected with it, as one dead letter, since a line that is corrected and sent alone would replace the row of the others. Only a line that isn’t line protocol is rejected alone: nothing says which point it belongs to.
+
+A text can have newlines in it, so one without its end quote takes the lines after it with it, and they are rejected as one.
+
+This differs from InfluxDB:
+
+- **All fields of a point have to be in one request.** InfluxDB adds the fields of a later request to the point. Here a row from a later request replaces the whole row, and the fields it doesn’t have are null ([#426](https://github.com/polythings/timelake/issues/426)). Telegraf sends up to `metric_batch_size` lines per request, so now and then the lines of a point are in two requests. Its [`merge` aggregator](https://github.com/influxdata/telegraf/tree/master/plugins/aggregators/merge) joins them into one line before they are sent.
+- **Times closer than a microsecond are the same time** in a `timestamptz` column. Two points that are a nanosecond apart are two points, and only the last is kept.
+- **With `unknown_fields: ignore`**, a measurement or a tag without a column is left out, and lines that differ in nothing else replace each other. A line none of whose fields has a column makes no row. `stats().ignored` counts such lines, and so does `ignored` in the answer at the input’s own path.
+
+**Set the client’s timeout above `buffer.max_age`.** An answer comes after the commit, 10 s later by default, and Telegraf gives up after 5 s unless its `timeout` says otherwise. It then sends the lines again. These clients give no batch id, so the lines are also written again, and only a table with `dedup` on returns them once ([above](#where-the-guarantee-ends)).
+
 ## When the table changes
 
 Another program can change the table while the pipeline runs. The pipeline sees a new schema with its next commit. The batches that are sent after that commit was acknowledged are read into it, and those before may be. A record with a field that has no column any more is then a dead letter, as at any other time.
@@ -166,6 +274,7 @@ By default records have the table’s columns. `decode` changes how an input rea
 | `rename` | `field: column` for fields named differently in the records |
 | `set` | `column: value` for columns a record doesn’t have |
 | `unknown_fields` | `reject` (default) or `ignore` fields without a column |
+| `join_lines` | `true` (default) or `false`: whether lines of [line protocol](#influxdb-line-protocol) with the same measurement, tags, and time become one row |
 | `time_unit` | `s`, `ms`, `us` or `ns`: the unit of times given as numbers. Without it they are rejected |
 
 A value that a column can’t hold is rejected instead of being changed. `3.0` fits an `int` column and `3.7` doesn’t; `1.005` doesn’t fit a `decimal(6,2)`. Text is read as a number, a time (RFC 3339, UTC unless it says otherwise), a date, a UUID, or base64 bytes, as the column needs. A date is only a date: `2026-01-01T23:00:00-05:00` doesn’t fit a `date` column, since the day depends on the time zone. A time of day needs a colon, so `1345` isn’t one. Objects and arrays fit only string columns, as their JSON text.

@@ -24,6 +24,7 @@ import pyarrow as pa
 
 from timebench import BENCH, meta
 from timebench.cost import PRICES, requests_cost
+from timebench.process import end_with_parent
 from timebench.results import append_jsonl
 from timebench.s3 import S3Endpoint
 from timebench.systems import package_versions, store_options
@@ -255,6 +256,7 @@ class Writer:
 
 def write(job: Job, number: int, results: Queue[Appends]) -> None:
     """One writer process: appends until the time is up, then reports."""
+    end_with_parent()
     writer = Writer(job, number)
     try:
         writer.run()

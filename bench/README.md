@@ -128,6 +128,16 @@ uv run timebench history --workload tsbs-iot                  # one line per run
 - Cost: on AWS targets, every query, ingest and maintenance record carries `usd` (its requests at S3 list prices,
   `timebench/cost.py`), and ingest and maintenance of systems on S3 `storage_usd_month` (not database servers or S3
   Tables, whose storage isn't billed at S3's prices). Machines aren't priced yet.
+- Storage: `bytes` is everything that is there after a phase, files the tables no longer use included. `expiring_bytes`
+  is how much of it, at least, the system deletes by itself, with the run's settings and no further command. For Timelake,
+  those are files that wait for `expired-file-retention` (an hour by default) and go with the next expiry after it, but
+  not the ones that kept snapshots still use. For ClickHouse, they are parts that a merge replaced (8 minutes); runs
+  before 2026-12-25 leave them out of `bytes`. It is 0 for a system whose old files stay until someone cleans up. The
+  monthly cost leaves this part out, for every system: a run writes days of data in less than an hour, so all the files
+  that wait are still there.
+- Slowest commits: `slowest_commits` has the five that took longest, with their number, stage, and table, the CPU time
+  they used (a slow commit with little of it waited), and what the commit did besides appending, for systems that say so
+  (Timelake's maintenance report).
 
 ### Request and byte counts (`gate`)
 How many requests and bytes an append, a merge, or a query takes doesn't depend on the machine, so a small run catches
@@ -155,10 +165,13 @@ uv run timebench run iiot --scale tiny --target s3 --systems timelake,iceberg --
 uv run timebench reads iiot --scale tiny --target s3 --ttfb-ms 20 --mibps 50
 ```
 Dashboards and APIs send many small reads, not a few big queries. `timebench reads` draws 1,000 (`--reads`) from a seed
-and sends them, one after the other, to each system that an earlier run left tables of. By default 85% ask for one
-series' latest value, 5% for every series' latest value, 9% for one series' last hour, and 1% for a long range
-(`--mix`; the queries are in `queries/<suite>_reads`). Some series are asked for far more often than others: the r-th
-most popular one in proportion to 1 / r^1.1 (`--zipf`).
+and sends them, one after the other, to each system that an earlier run left tables of. By default 84% ask for one
+series' latest value, 1% for a machine's last 10 alarms, 5% for every series' latest value, 9% for one series' last
+hour, and 1% for a long range (`--mix`; the queries are in `queries/<suite>_reads`). Some series are asked for far more
+often than others: the r-th most popular one in proportion to 1 / r^1.1 (`--zipf`).
+
+To compare with results from before the alarms were added, use `--mix latest=85,latest-all=5,hour=9,range=1`. The
+reads of the other three kinds are the same with both mixes.
 
 One process keeps its reader open for the whole stream (`kept`), as a backend does. The first 100 reads (`--fresh`) also
 run in a new process each (`fresh`), as in a function that starts for every request: their times include opening the
@@ -262,13 +275,16 @@ uv run timebench compat --quick                       # those that CI runs
 uv run timebench compat --tables nan --heads arrow    # some; --list says what they are
 uv run timebench compat --release 0.6.0               # beside another version than the last release
 uv run timebench compat --engine DIR                  # another build of the Python package
+uv run timebench compat --partitions 32               # as on a machine with up to 8 cores, such as CI's
 ```
 An upgrade doesn't reach every process at once, so this version and the last release use the same tables for a while.
 The command lets each of the two read, append to, and maintain what the other has written, for many kinds of tables,
 each form of the table head, and several orders of who does what, such as "append, query, append again" in one process,
-after which a head carries what the query has cached. The answers must be those worked out from the rows: all rows,
-counts, filters, statistics per day, the newest rows, and the latest row of each series. A rollup must give the answers
-of the same query of the table itself, by this version. The TypeScript clients of both versions read the tables too.
+after which a head carries what the query has cached. With the head `json`, queries use 4 partitions. With the others,
+the engine chooses by the number of cores, 32 or more. The answers must be those worked out from the rows: all rows,
+counts, filters, statistics per day, the newest rows (of all, or of a device that has stopped sending), and the latest
+row of each series. A rollup must give the answers of the same query of the table itself, by this version. The
+TypeScript clients of both versions read the tables too.
 After each write, PyIceberg reads the files, so a row that a version loses or changes shows at that step, and the next
 steps go on from what is in the files.
 
@@ -291,7 +307,9 @@ Three groups of orders are about more than taking turns:
   keep the buckets of dropped days, and the table must not count them. In `kept-changed…`, another program also deletes
   readings, before or after a drop. The rollup must lose what was deleted of the days that the table still
   has, and keep the buckets of dropped days. Or it writes the rollup's own rows into new files, as its compaction
-  would. No bucket may change by that, although its snapshot doesn't say what the rollup was computed from.
+  would. No bucket may change by that, although its snapshot doesn't say what the rollup was computed from. If 0.7.0
+  may have dropped partitions, of which there is no record, this version may also refuse to use the rollup, with the
+  reason, as long as it deletes nothing.
 - **Tables that are dropped and created again** (`dropped…`) while the last release has the old one open and goes on
   writing. If this version drops the table, everything in the next one must stay right. If 0.7.0 drops it, a late
   writer with 0.7.0 can hide the next table or delete its metadata, and this version can't repair that. The orders check
