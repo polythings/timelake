@@ -95,7 +95,8 @@ class Lake:
         Raises:
             FileExistsError: The table already exists. If the call that created it stopped before it wrote the
                 version hint, which readers that can't list need, this one has written it.
-            ValueError: The name, schema, chunk, retention or a property value is invalid.
+            ValueError: The name, schema, chunk, retention or a property value is invalid, or there is no table, but
+                files of another program where it would be.
             RuntimeError: "commit outcome unknown": the table may have been created or not. Create it again:
                 ``FileExistsError`` means that it is there.
         """
@@ -121,6 +122,7 @@ class Lake:
         process has created a new table under the name since: it would be dropped, with its rows.
 
         Raises:
+            ValueError: There is no such table, but files of another program where it would be. They stay.
             ConflictError: The table changed all the time while it was being dropped; it is still there.
             RuntimeError: "commit outcome unknown": the table may have been dropped or not.
         """
