@@ -14,9 +14,16 @@ Times are wall time of the request in workerd on a laptop (M1 Pro), local R2 inc
 | append, fresh isolate | 10,000 | 253 ms | 12 MiB (10 MiB) | 1 file |
 | append, fresh isolate | 100,000 | 673 ms | 37 MiB (36 MiB) | 1 file |
 | 60 appends with inline maintenance, one isolate | 1,000 each | median 18 ms, max 197 ms | 16 MiB (13 MiB) | 56 files compacted inline |
-| `maintain({ maxBytes: 64 MiB })`, fresh isolate | 1,371,000 | 2,736 ms | 95 MiB (80 MiB) | 38 files (47 MiB) merged, among them a day of 24 files of 50,000 rows |
+| `maintain({ maxBytes: 64 MiB })`, fresh isolate | 1,371,000 | 2,736 ms | 95 MiB (80 MiB) | 38 files (47 MiB) merged, among them a day of 24 files of 50,000 rows (1.2 MiB each) |
 
 Afterwards the bucket is copied to disk and the engine reads 1,371,000 rows, as written.
+
+**The memory of compaction depends on the data**, and the 95 MiB belong to small files: the noise of these doubles is
+rounded to a few digits, so they take 1.2 MiB for 50,000 rows. A merge holds a part of each column of each file, and
+the dictionaries. On 2026-12-24, 24 files of 48,000 rows with 7 random doubles, 3 MiB each, took WebAssembly's memory
+to 439 MiB (285 MiB heap, in Bun), far more than a Worker has. Appends of 10,000 rows with 50 random doubles go past
+128 MiB in the first compaction, which merges 8 files. Nothing limits that yet
+([#448](https://github.com/polythings/timelake/issues/448)).
 
 ## How memory came down
 
