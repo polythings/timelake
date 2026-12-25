@@ -124,7 +124,7 @@ test("a table that JavaScript writes is read from its head", async () => {
   expect(t.lastStats.requests).toBe(3)
 
   // A writer that finds none reads the table's files for a new one.
-  rmSync(path.join(fx.dir, "iot/heads/metadata/timelake-head"))
+  rmSync(path.join(fx.dir, "lake/iot/heads/metadata/timelake-head"))
   const other = new TableWriter(dirStore(fx.dir), fx.url, "iot.heads")
   await other.append([{ time: Date.parse("2026-01-01T00:00:01Z"), device: 8 }])
   const again = new Lake(fx.url).table("iot.heads")
