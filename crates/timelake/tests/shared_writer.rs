@@ -6474,38 +6474,85 @@ async fn append_as_another_engine(dir: &tempfile::TempDir, values: std::ops::Ran
     });
 }
 
-/// The first commit after those of another engine carries the numbers on, whichever writer makes it. So they are known
-/// when it is the only snapshot left.
+/// What the other writer does after a batch with a number.
+#[derive(Clone, Copy, Debug)]
+enum After {
+    Append,
+    Merge,
+    Expiry,
+    Maintain,
+}
+
+/// One writer commits a batch with a number. Whatever the other one does then, the number is still known, also once the
+/// snapshot of that batch has expired, and also if another engine has committed between the two.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_first_commit_after_another_engine_carries_the_numbers_on() {
-    for (engine_appends, engine_expires) in [(true, true), (true, false), (false, true), (false, false)] {
-        let case = format!("the engine appends: {engine_appends}, and expires: {engine_expires}");
+async fn each_writer_carries_the_numbers_of_the_other_on() {
+    use After::{Append, Expiry, Maintain, Merge};
+    let steps = [vec![Append], vec![Append, Merge, Expiry, Append], vec![Merge], vec![Maintain], vec![Expiry, Append]];
+    for ((engine_first, another_engine), steps) in [(true, true), (true, false), (false, true), (false, false)]
+        .into_iter()
+        .flat_map(|c| steps.iter().map(move |s| (c, s)))
+    {
+        let case = format!("the engine first: {engine_first}, another engine: {another_engine}, then {steps:?}");
         let (dir, lake) = temp_lake();
         let t = lake.create_table("iot.r", &schema(), forgetful()).await.unwrap();
-        let options = AppendOptions { batch_ids: numbered(1), ..no_maintenance() };
-        t.append(&[value(1)], options).await.unwrap();
-        append_as_another_engine(&dir, 10..12).await;
-
         let host = EngineHost::new(&lake);
-        let load = async || TableState::load(&&host, t.location()).await.unwrap();
-        if engine_appends {
-            append_values(open(dir.path()).table("iot.r").await.unwrap(), 12..13).await;
-        } else {
-            shared_append(&host, &load().await, 12).await.unwrap();
-        }
-        let expire = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
-        if engine_expires {
-            open(dir.path()).table("iot.r").await.unwrap().maintain(expire).await.unwrap();
+        let newest = async || open(dir.path()).table("iot.r").await.unwrap();
+        let send = async |engine: bool, i: i32, batch_ids: Vec<BatchId>| {
+            let duplicate = if engine {
+                let options = AppendOptions { batch_ids, ..no_maintenance() };
+                newest().await.append(&[value(i)], options).await.unwrap().1.commit.duplicate
+            } else {
+                let options = SharedAppend { batch_ids, ..shared_no_maintenance() };
+                let state = TableState::load(&&host, t.location()).await.unwrap();
+                append(&&host, state, &[value(i)], &options).await.unwrap().1.commit.duplicate
+            };
             timelake::flush().await;
-        } else {
-            timelake_format::maintain::maintain(&&host, load().await, &expire).await.unwrap();
+            duplicate
+        };
+        assert!(!send(engine_first, 1, numbered(1)).await && !send(engine_first, 2, vec![]).await, "{case}");
+        let mut rows = vec![1, 2];
+        if another_engine {
+            append_as_another_engine(&dir, 3..5).await;
+            rows.extend([3, 4]);
         }
-        let expired = open(dir.path()).table("iot.r").await.unwrap();
-        assert_eq!(expired.metadata().snapshots().count(), 1, "{case}");
-        assert_eq!(expired.batch_number("plant/line 1"), Some(1), "{case}");
-        let options = AppendOptions { batch_ids: numbered(1), ..no_maintenance() };
-        assert!(expired.append(&[value(1)], options).await.unwrap().1.commit.duplicate, "{case}");
-        assert_eq!(values(dir.path()).await, expected([1, 10, 11, 12].into_iter()), "{case}");
+        for (i, step) in (10..).zip(steps) {
+            let all = MaintainOptions::default();
+            let maintained = match step {
+                Append => {
+                    assert!(!send(!engine_first, i, vec![]).await, "{case}");
+                    rows.push(i);
+                    None
+                }
+                Merge => Some(MaintainOptions { retention: false, expire: false, ..all }),
+                Expiry => Some(MaintainOptions { compact: false, retention: false, ..all }),
+                Maintain => Some(all),
+            };
+            if let Some(options) = maintained {
+                if engine_first {
+                    let state = TableState::load(&&host, t.location()).await.unwrap();
+                    timelake_format::maintain::maintain(&&host, state, &options).await.unwrap();
+                } else {
+                    newest().await.maintain(options).await.unwrap();
+                    timelake::flush().await;
+                }
+            }
+            assert_eq!(newest().await.batch_number("plant/line 1"), Some(1), "{case}: after step {step:?}");
+        }
+        // Whoever expires it, the snapshot with the number goes.
+        for engine in [false, true] {
+            let options = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+            if engine {
+                newest().await.maintain(options).await.unwrap();
+                timelake::flush().await;
+            } else {
+                let state = TableState::load(&&host, t.location()).await.unwrap();
+                timelake_format::maintain::maintain(&&host, state, &options).await.unwrap();
+            }
+            assert_eq!(newest().await.metadata().snapshots().count(), 1, "{case}");
+            assert!(send(engine, 1, numbered(1)).await && send(!engine, 1, numbered(1)).await, "{case}: {engine}");
+        }
+        assert_eq!(values(dir.path()).await, expected(rows.into_iter()), "{case}");
     }
 }
 
