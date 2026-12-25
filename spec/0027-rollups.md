@@ -222,6 +222,13 @@ one recomputes the same buckets.
     `timelake.rollup-created-after`: the sequence number of the raw table's snapshot when it was created. Other programs
     keep it, as they lose only what is in summaries. If the raw table's `timelake.by-field-id-after` isn't higher, this
     version made all commits since then that did more than add rows, and it records what it drops.
+  - A drop has no record in one case: the shared writer made it on a table with rollups and without a record. It leaves
+    the first one to the engine, since an earlier release can have dropped partitions, too, and it doesn't look for
+    those. A record that begins later goes by the rollups that can be used, and one that is out of use can be the only
+    one with the dropped rows. So a rollup gets `timelake.rollup-created-after` only if there was a record when it was
+    created. The first rollup of a table begins it. With others from an earlier release, `CREATE` looks for what was
+    dropped, as a refresh does. If that can't be told, because the others are out of use, the new rollup goes without
+    the property, and is never started over after another program wrote to it.
   - `timelake rollback` can set a table to any snapshot, also to one that isn't behind the current one. Then "created
     after the drop" doesn't mean that the rollup never had those rows. So the number counts only if
     `timelake.rolled-back` doesn't have it. And a refresh that reads an older snapshot than the one with that number
@@ -241,7 +248,8 @@ one recomputes the same buckets.
   - The number, and the record of a refresh, are those of one raw table. If that is dropped and created again under its
     name, they say nothing about the new one: #427.
   - The first commit of a new rollup says that it reflects nothing, if there are more. So one whose first refresh stopped
-    isn't taken for such a rollup.
+    isn't taken for such a rollup. The next refresh computes all its buckets, also those of late readings for dropped
+    partitions. One that starts over says the same, but that one is in the raw table's list.
 - **Columns that are others now** (#292). A definition names columns, and Iceberg tells them apart by field id: another
   program can rename a column, or swap two names. So a refresh records the ids behind the names in the snapshot summary,
   next to `timelake.rollup-source-snapshot`, in the form of `timelake.key-field-ids` ([spec 4](0004-table-contract.md)):
