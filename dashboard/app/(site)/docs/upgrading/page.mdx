@@ -19,18 +19,29 @@ Timelake 0.3.0 wrote the format as `2`; it reads as 0.2.0, so those tables need 
 
 ### What works across versions
 
-- **Any Timelake reads and writes older formats.** A table written by an older version, or by another Iceberg engine, is used as it is, only slower if it lacks a head or a last-value index.
+- **Any Timelake reads and writes older formats.** A table written by an older version, or by another Iceberg engine, is used as it is, only slower if it lacks a head or a last-value index. There are three exceptions:
+  - A table that Timelake 0.7.0 or older created with a time column such as `event-time`, whose name has other characters than letters, digits, and `_`, can’t be maintained or upgraded by any version. Copy its rows into a new table.
+  - A rollup with `time_weighted_mean` from 0.7.0 isn’t used or refreshed. [Drop it and create it again](/docs/rollups#a-rollup-that-cant-be-refreshed).
+  - A table on which another program has given a setting a value that Timelake doesn’t know can’t be opened. The error names the setting.
 - **A newer patch format** (0.2.0 → 0.2.1) is compatible: older Timelakes still read and write the table.
 - **A newer minor format** (0.2 → 0.3) is not: an older Timelake refuses to read or write the table, with a message to upgrade Timelake. It could otherwise give wrong answers, or break what the newer format relies on (for example, by not updating the head).
 - **From 1.0,** a minor bump only stops older writers, and a major bump also stops older readers.
 - **A rollup with a function that an older Timelake doesn't know** keeps that version from maintaining the table: `maintain` ends with an error that names the function. Its appends and queries still work. Run maintenance with the newer version.
 - **Other engines** (DuckDB, Spark, PyIceberg) read every format: the Iceberg metadata is standard.
 
-So upgrade every reader and writer of a table before you upgrade the table.
+### Upgrade every process first
+
+Upgrade every program that reads or writes a table before you upgrade the table, and before you drop one. The table format doesn’t keep Timelake 0.7.0 and older out, and they can do harm beside newer versions:
+
+- **They can lose rows and delete files that the table uses.** They don’t check whether a version they wrote is the table’s. A process that was idle while others wrote can report rows as written that aren’t in the table, and its maintenance can delete files of the others.
+- **They can’t read what a newer version leaves of a dropped table.** As long as such a name is in the lake, `SHOW TABLES` fails in 0.7.0 for the whole lake, and its `create_table` says that the table exists. If it still has the dropped table open, its rows go to the next table with that name, or are lost.
+- **They go by column names.** After another program has changed a table’s columns, they can write [wrong values for good](#columns-that-another-program-changed).
+
+[Limitations](/docs/limitations) has the details.
 
 ### Tables with a retention and rollups
 
-Timelake 0.7 and older drop partitions without a record of how far. Later versions need it: a reading that arrives for a dropped day must not replace that day’s buckets in the rollups. The first `timelake upgrade` or `timelake maintain` with the new version finds out from the files and the rollups, and records it. If the table’s first day has no row that was inserted before the day was over, as after a load of older data, it reads each rollup once for that.
+Timelake 0.7 and older drop partitions without a record of how far. Later versions need it: a reading that arrives for a dropped day must not replace that day’s buckets in the rollups. The first `timelake upgrade` or `timelake maintain` with the new version finds out from the files and the rollups, and records it. If the table’s first day has no row that was inserted before the day was over, as after a load of older data, it compares that day’s rows with what each rollup counts, and reads the rest of the rollup only if some are missing.
 
 **Run one of the two before you make a table’s retention longer or remove it.** After that, only the rollups can tell which days were dropped: they count more rows for those than the table has.
 
@@ -38,6 +49,7 @@ It can still miss days that were dropped, if no day is missing in the table by t
 
 - Rows arrived again for the first dropped day, or for an even older one, and 0.7.0 refreshed the rollup with them. The rollup then counts no more rows for its first day than the table has, so it looks as if nothing was dropped.
 - At least as many rows arrived again for the last dropped day as it had.
+- None of the table’s rollups has a `count(*)`, and a few rows arrived again for the first dropped day. A rollup without any `count` only shows that a bucket had a row, and one with `count(temperature)` only how many rows had a temperature. So these few can be as many as it shows.
 
 Later readings for such a day then replace its buckets.
 
@@ -57,13 +69,14 @@ Other programs can add, widen, rename, and drop the columns of an Iceberg table.
 | renamed a column | null in older rows | right, under the old name in the CLI | work | both fail | fails |
 | added a column | right | fails | fail | right | right |
 | added a field to a struct | right, but see [Limitations](/docs/limitations) | fails in Python | fail | both fail | fails |
+| dropped a field inside a struct, list, or map, and added another | right, but in a map the new one has the old one’s values | the new one has the old one’s values | work | work, with the same wrong values | **writes the old values into the new field for good** |
 
 None of the wrong values come with an error. The best way on is a newer version of Timelake, which knows columns by their field ids. If you have to stay with 0.7.0:
 
 - **`latest` in Python** takes the values of the index by their place and with the new types. So after a column got a wider type or was dropped, its results are wrong for every program that reads them, also if none writes. Use `sql` until the table is right again.
 - **If a column was added or got a wider type,** run `timelake upgrade --no-compact TABLE` once, and restart the programs that read or write the table. They hold the old index in memory.
 - **If a column was renamed or dropped,** or a struct got a field, don’t run `timelake upgrade`, and don’t change a setting of the table: afterwards, `latest` and every append fail. Once another program has committed a snapshot, such as an append, `latest` gives what queries give, and appends work, since that snapshot has no last-value index.
-- **After a swap,** or if a new column has the name of a dropped one, append without maintenance (`timelake append --no-maintain`, or `maintain=False` in Python), and don’t run `maintain`.
+- **After a swap,** or if a new column has the name of a dropped one or a new field took the place of a dropped one, append without maintenance (`timelake append --no-maintain`, or `maintain=False` in Python), and don’t run `maintain`.
 
 If the renamed column is part of the key, 0.7.0 can also [lose rows](/docs/settings#key-columns-that-another-program-renamed).
 
@@ -76,7 +89,9 @@ The same goes for the settings that name the key columns, on a table with [dedup
 
 In a test with 12 readings of four devices, compaction removed 3 of them in the first case and 8 in the second. Newer versions stop with an error that has the command to [set them back](/docs/settings#key-columns-that-another-program-renamed).
 
-So upgrade every reader and writer of a table before another program changes its columns or these settings. The table format doesn’t keep older versions out.
+If another program changed the default sort order of the table and wrote files in it, 0.7.0 merges them as if they were sorted by the key. Its queries can then return duplicates, and its compaction can write them into new files. A newer version sorts such files first, and its first `timelake maintain` removes the duplicates. That run [rewrites every file of 0.7.0 and older](/docs/settings#key-columns-that-another-program-renamed), as it does if the name of a key column has gone to another column.
+
+So upgrade every reader and writer of a table before another program changes its columns, these settings, or its sort order. The table format doesn’t keep older versions out.
 
 ### Rollups and other programs
 

@@ -2,6 +2,7 @@
 //! read or doesn't fit as a [`Rejected`] with the reason.
 
 mod ipc;
+mod line_protocol;
 mod number;
 mod original;
 mod rows;
@@ -67,6 +68,8 @@ pub(crate) struct Decoded {
     /// The position of each row's record in the batch.
     pub records: Vec<usize>,
     pub rejected: Vec<Rejected>,
+    /// Records left out because nothing in them has a column, as `unknown_fields: ignore` wants it.
+    pub ignored: usize,
 }
 
 /// Reads one input's records.
@@ -120,18 +123,26 @@ impl Decoder {
     }
 
     /// The rows of `payload` and the records that make none, or why it is rejected as a whole: its
-    /// records can't be told apart, or take more than `budget`.
-    pub(crate) fn decode(&self, payload: &Payload, budget: &mut Budget) -> Result<Decoded, Whole> {
+    /// records can't be told apart, or take more than `budget`. `received_at` (µs) is the time of
+    /// line protocol that brings none.
+    pub(crate) fn decode(&self, payload: &Payload, received_at: i64, budget: &mut Budget) -> Result<Decoded, Whole> {
         let unreadable = |reason| Whole { records: 1, reason };
         match payload {
             Payload::Json(body) => {
                 let mut records = Records::new(self, budget);
-                items(body, |position, record| records.add(position, record)).map_err(unreadable)?;
+                items(body, |position, record| records.add(position, record, json)).map_err(unreadable)?;
                 records.finish()
             }
             Payload::Ndjson(body) => {
                 let mut records = Records::new(self, budget);
-                lines(body).for_each(|(position, record)| records.add(position, record));
+                lines(body).for_each(|(position, record)| records.add(position, record, json));
+                records.finish()
+            }
+            Payload::LineProtocol { lines, unit } => {
+                let mut records = Records::new(self, budget);
+                for (position, line) in line_protocol::lines(lines) {
+                    records.add(position, line, |layout, line| layout.line(line, *unit, received_at));
+                }
                 records.finish()
             }
             // Its buffers have a budget of their own, since the rows made from them take their place.
@@ -243,7 +254,12 @@ impl Decoder {
     }
 }
 
-/// Builds rows of JSON records.
+/// A JSON record is a row, whatever is in it: which of its fields are values can't be told.
+fn json<'r>(layout: &Layout, record: &'r [u8]) -> Result<Option<Vec<Value<'r>>>, String> {
+    layout.json(record).map(Some)
+}
+
+/// Builds rows of records that came as text.
 struct Records<'d> {
     decoder: &'d Decoder,
     budget: &'d mut Budget,
@@ -259,14 +275,22 @@ impl<'d> Records<'d> {
         Self { decoder, budget, rows: Rows::new(&decoder.layout), out: Decoded::default(), count: 0, over: None }
     }
 
-    fn add(&mut self, position: usize, record: &[u8]) {
+    fn add<'r>(
+        &mut self,
+        position: usize,
+        record: &'r [u8],
+        read: impl FnOnce(&Layout, &'r [u8]) -> Result<Option<Vec<Value<'r>>>, String>,
+    ) {
         self.count += 1;
         if self.over.is_some() {
             return;
         }
         let layout = &self.decoder.layout;
         let mut bytes = layout.row_width();
-        let row = layout.read(record);
+        let Some(row) = read(layout, record).transpose() else {
+            self.out.ignored += 1;
+            return;
+        };
         // Counted before the row is added, which may be a text for each of its columns.
         bytes += row.as_ref().map_or(0, |row| row.iter().map(Value::text_len).sum());
         self.over = self.budget.take(bytes).err();

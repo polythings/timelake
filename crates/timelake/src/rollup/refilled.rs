@@ -62,7 +62,7 @@ impl Values {
         let Ok(ids) = field_ids(def, raw, rollup) else { return vec![] };
         let schema = raw.schema();
         let nullable = |name: &str| {
-            schema.field_with_name(name).is_ok_and(|f| f.is_nullable())
+            schema.field_with_name(name).is_ok_and(arrow::datatypes::Field::is_nullable)
                 && raw.contract().time_column.as_deref() != Some(name)
         };
         let counts = def.aggregates.iter().zip(&ids.source.aggregates).filter(|(a, _)| is_count(a)).enumerate();

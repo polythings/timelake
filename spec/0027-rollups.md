@@ -147,28 +147,35 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
       from before its end was never dropped, and none after it was. The bounds in the lists of files are enough to see
       that, and in a table that gets its readings as they are measured, it goes for the first partition already. A table
       from before 0.5 has no insertion times, and one that history was loaded into has late ones.
-    - **The counts.** For the partitions that this leaves, the first look reads each rollup once. If it counts more rows
-      than the partition has, that one was dropped. For buckets wider than a partition, it compares the rows of the whole
-      bucket. Without a `count` in the rollup, each of its rows stands for one. Copies of a reading count once in a
-      rollup: where files can have some, by their bounds and footers, and that makes the difference, the look reads the partition's times, too.
+    - **The counts.** For the partitions that this leaves, the look compares the rollups' counts with the rows. If a
+      rollup counts more than the partition has, that one was dropped. For buckets wider than a partition, it compares
+      the rows of the whole bucket. A `count` of a column that can be null is also compared with the values there, by
+      the null counts in the lists of files. Without a `count` in the rollup, each of its rows stands for one. Copies of
+      a reading count once in a rollup: where files can have some, by their bounds and footers, and that makes the
+      difference, the look reads the partition's times, too.
   - If the first of these partitions has all its rows, and no missing one shows a drop, there was none: retention drops
-    the oldest first. Else, the drop reached to the newest with fewer rows than the rollup counts, those without any row
-    included. A table has its record after that, so none pays twice.
+    the oldest first. So the look reads the counts of that one first, and the others only if rows are missing there.
+    Then, the drop reached to the newest with fewer rows than the rollup counts, those without any row included. A table
+    has its record after that, so none pays twice. One that gets no record (below) reads the counts of one partition for
+    each rollup, in each run with a late reading for a partition like these.
   - Rows that another program deleted look the same in those partitions. If a snapshot from after the rollup's last
     refresh is still there and says so, the partition isn't taken for dropped. If none is, it is: queries on the raw
     table read its rows then, which is right in both cases, and the bucket stays as it was. The report of the
     maintenance names each such partition (`partitions_taken_for_dropped`), and creating the rollup again gives it
-    buckets without the deleted rows.
+    buckets without the deleted rows. A value that a newer copy of its reading doesn't have looks like a deleted one,
+    too, if compaction merged the two before the rollup's refresh.
   - `timelake upgrade` writes the record as a step of its own, before the steps that change data. If it stops halfway,
     the next run finds it done.
   - So these cases are left, each until there is a record, while the retention has been made longer or removed. In the
-    first two, a late reading replaces a bucket in a rollup, and for buckets narrower than a partition, queries on the
+    first three, a late reading replaces a bucket in a rollup, and for buckets narrower than a partition, queries on the
     raw table count what the rollup still has of that partition:
     - Rows arrived late for the first partition that 0.7.0 dropped, or for one from before all others, such as a reading
       of a device with a wrong clock, and 0.7.0 refreshed the rollup with them. The rollup counts no more rows there than
       there are. So nothing seems to be dropped, unless a partition is missing.
     - At least as many rows arrived since the last refresh as were dropped, for the last partition that 0.7.0 dropped, or
       for the rest of its bucket if buckets are longer. The record ends before it.
+    - No rollup has a `count(*)`, and a few rows arrived late for the first partition that was dropped. They are as many
+      as the rollup shows: one for each of its rows, or the values that it counts of a column that is often null.
     - The other way round, readings stay out of the rollups that could take them: an outage began right after the
       dropped partitions and reached into the next bucket of a rollup wider than a partition. That bucket counts as cut, so
       the record ends with the outage. Or a table only has rollups with buckets wider than a partition: if the drop ended
@@ -181,8 +188,9 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
   - A bucket wider than a partition can also begin with one that no row was ever in, such as the week in which a table
     was created. Routing and a refresh for a reading older than the retention take it for dropped until there is a
     record. The look compares the rows, and records that nothing was dropped.
-  - There is no record if a file is in no partition, if a rollup can't be read, or if the raw table went back from what
-    a rollup reflects and nothing else shows a drop. The next maintenance or refresh looks again then.
+  - There is no record if a file is in no partition, if a rollup can't be read or is out of use, or if the raw table
+    went back from what a rollup reflects, and nothing else shows a drop. A rollup that is out of use can be rolled back
+    to a version that isn't, and is to be looked at then. The next maintenance or refresh looks again then.
   - A drop by 0.7.0 or older after the record, beside a newer release, isn't noticed. A late reading for that time
     replaces the bucket.
   - For the same reason, compaction leaves partitions past the retention as they are. Merging them would be wasted work
