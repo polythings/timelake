@@ -125,7 +125,7 @@ Before a batch goes to the table, a file says which records are in it. After a c
 
 Each batch costs one file and one listing. With `buffer.max_age` at 10 s, its default, that is about 8,600 of each a day, which is about $0.09 a day on S3, or less than $3 a month. While nothing arrives, a file is written every 15 s with the defaults: one and a half times `max_age`, but at least a third and at most half of `takeover_after`. With `takeover_after: never`, for a pipeline that has only one process, it is one an hour.
 
-The files belong to the names of the pipeline and the input, to the table, and to the stream. If one of them is another one, reading begins at `start`. **Dropping the table forgets how far the stream was read**: the files are deleted with it, and a new table of the same name begins at `start`, too. The same goes for a stream that was deleted and created again: what was read of the first one is still stored, and what nobody had read is lost with it, which the log says. So `outputs.table.when_replaced: continue` isn’t possible with a Kinesis input.
+The files belong to the names of the pipeline and the input, to the table, and to the stream. If one of them is another one, reading begins at `start`. **Dropping the table forgets how far the stream was read**: the files are deleted with it, and a new table of the same name begins at `start`, too. So `outputs.table.when_replaced: continue` isn’t possible with a Kinesis input. Reading also begins at `start` for a stream that was deleted and created again: what was read of the first one is still stored, and what nobody had read is lost with it, which the log says.
 
 ### Where it begins
 
