@@ -6260,10 +6260,13 @@ async fn shared_batches_that_only_the_record_has_after_an_attempt_are_an_unknown
 }
 
 /// Another engine goes back to a tag. The batches since aren't in the table any more, although the record has those whose
-/// snapshots had expired. Both writers write them again, also after an expiry by either.
+/// snapshots had expired. Both writers write them again, also after an expiry by either. If the other engine has expired
+/// the last of those snapshots as well, no log says that it was the table's, so the record of rollbacks doesn't have it.
 #[tokio::test(flavor = "multi_thread")]
 async fn both_writers_forget_batches_that_another_engine_rolled_back() {
-    for expiry in ["none", "by the engine", "by the shared writer"] {
+    let expiries = ["none", "by the engine", "by the shared writer"];
+    for (expiry, theirs) in expiries.into_iter().flat_map(|expiry| [(expiry, false), (expiry, true)]) {
+        let case = format!("expiry: {expiry}, after one by the other engine: {theirs}");
         let (dir, lake) = temp_lake();
         let t = expiring_table(&lake, 1, 0).await;
         let host = EngineHost::new(&lake);
@@ -6287,7 +6290,11 @@ async fn both_writers_forget_batches_that_another_engine_rolled_back() {
             metadata["refs"]["main"]["snapshot-id"] = snapshot.clone();
             metadata["current-snapshot-id"] = snapshot.clone();
             let log = json!({"snapshot-id": snapshot, "timestamp-ms": metadata["last-updated-ms"]});
-            metadata["snapshot-log"].as_array_mut().unwrap().push(log);
+            metadata["snapshot-log"].as_array_mut().unwrap().push(log.clone());
+            if theirs {
+                metadata["snapshots"].as_array_mut().unwrap().retain(|s| s["snapshot-id"] == snapshot);
+                metadata["snapshot-log"] = json!([log]);
+            }
         });
         if expiry != "none" {
             let after = append_values(newest().await, 10..11).await;
@@ -6305,7 +6312,7 @@ async fn both_writers_forget_batches_that_another_engine_rolled_back() {
                 timelake_format::maintain::maintain(&&host, load().await, &expire_only()).await.unwrap();
             }
         }
-        assert_eq!(newest().await.metadata().snapshots().count(), if expiry == "none" { 2 } else { 1 });
+        assert_eq!(newest().await.metadata().snapshots().count(), if expiry == "none" && !theirs { 2 } else { 1 });
         for id in 1..5 {
             // Each writer sends two of them first.
             let new = Ok(id == 1);
@@ -6315,10 +6322,10 @@ async fn both_writers_forget_batches_that_another_engine_rolled_back() {
             } else {
                 (engine_sends(dir.path(), &[id]).await, ours().await)
             };
-            assert_eq!((first, second), (new, Ok(true)), "{id}, expiry: {expiry}");
+            assert_eq!((first, second), (new, Ok(true)), "{id}, {case}");
         }
         let more = if expiry == "none" { 0..0 } else { 10..11 };
-        assert_eq!(values(dir.path()).await, expected((1..5).chain(more)), "expiry: {expiry}");
+        assert_eq!(values(dir.path()).await, expected((1..5).chain(more)), "{case}");
 
         // They are in the record once, with the snapshot that has their rows.
         append_values(newest().await, 11..12).await;
@@ -6329,7 +6336,7 @@ async fn both_writers_forget_batches_that_another_engine_rolled_back() {
         }
         for id in 1..5 {
             let ours = shared_sends(&host, load().await, &[id]).await.map(|(_, duplicate)| duplicate);
-            assert_eq!((ours, engine_sends(dir.path(), &[id]).await), (Ok(true), Ok(true)), "{id}, again: {expiry}");
+            assert_eq!((ours, engine_sends(dir.path(), &[id]).await), (Ok(true), Ok(true)), "{id}, again, {case}");
         }
     }
 }
