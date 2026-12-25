@@ -40,6 +40,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Limits for queries, as session settings, all off by default: `memory-limit` with `spill-to-disk` (a query that needs
   more memory uses temporary files, or fails with an error instead of taking the process down), `query-timeout`, and
   `max-time-buckets` (a query for more time buckets fails before it reads data). `Error::LimitExceeded` in Rust.
+- A query that is too deep is an error, and no longer ends the whole process: thousands of `a + b + …`, `UNION`s, or
+  common table expressions that read each other used up the stack of the thread. The setting `max-query-depth` limits the
+  levels of the plan, 500 by default. Longer queries run than before, since they're parsed and planned with a stack of the
+  size they need: 5,000 `OR`s, or 1,900 `UNION ALL`s. Rules of `timelake-ingest` go by the limit, too (#559).
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
   compares every row with what was sent. One case lets a writer wait while another commits 150 times.
 - Storage option `timelake_request_rate`: when the store throttles (429 or 503), all requests of the lake slow down, and

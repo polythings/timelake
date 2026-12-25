@@ -62,7 +62,8 @@ pub use info::{ColumnInfo, PartitionInfo, RollupInfo, SnapshotInfo, TableInfo};
 pub use lake::Lake;
 pub use maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 pub use query::{
-    QueryResult, QueryStats, RollupStatement, ScanStats, Session, SessionSettings, Statement, session_key,
+    QueryResult, QueryStats, RollupStatement, ScanStats, Session, SessionSettings, Statement, plan_query, session_key,
+    with_stack_for,
 };
 pub use rollup::RollupRefresh;
 pub use schema::parse_schema;
