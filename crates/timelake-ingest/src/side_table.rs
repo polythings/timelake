@@ -4,8 +4,8 @@
 use std::sync::{Mutex, PoisonError};
 
 use timelake::arrow::array::RecordBatch;
-use timelake::arrow::datatypes::SchemaRef;
-use timelake::{AppendOptions, Lake, Table, TableName, TableOptions};
+use timelake::arrow::datatypes::{DataType, SchemaRef};
+use timelake::{AppendOptions, Lake, Table, TableName, TableOptions, widens};
 
 use crate::destination::AppendError;
 use crate::error::{Error, Result};
@@ -30,6 +30,9 @@ pub(crate) struct Needs {
     pub optional: Vec<String>,
     /// How the table is created. `dedup` and the series key matter for one that is there too.
     pub options: TableOptions,
+    /// Whether a column that is there with a narrower type gets that of `schema`. The rows are made of those of
+    /// another table then, in which a program can give a column a wider type.
+    pub follows: bool,
     /// What goes wrong if `dedup` is the other way round.
     pub dedup: &'static str,
 }
@@ -61,7 +64,7 @@ impl SideTable {
             })?,
             found => found?,
         };
-        self.needs.met_by(&table).map_err(Error::Config)
+        self.needs.met_by(&self.widened(table).await?).map_err(Error::Config)
     }
 
     /// Appends `rows` as one commit. The same `id` again writes nothing, and returns `false`.
@@ -84,8 +87,28 @@ impl SideTable {
             Err(timelake::Error::NotFound(_)) => self.create().await?,
             found => found?,
         };
+        let table = self.widened(table).await?;
         self.needs.met_by(&table).map_err(AppendError::Never)?;
         Ok(table)
+    }
+
+    async fn widened(&self, table: Table) -> timelake::Result<Table> {
+        if !self.needs.follows {
+            return Ok(table);
+        }
+        let schema = table.schema();
+        let narrower = self.needs.schema.fields().iter().filter(|wanted| {
+            schema.field_with_name(wanted.name()).is_ok_and(|now| widens(now.data_type(), wanted.data_type()))
+        });
+        let wanted: Vec<_> = narrower.map(|field| (field.name().as_str(), field.data_type().clone())).collect();
+        if wanted.is_empty() {
+            return Ok(table);
+        }
+        match table.widen_columns(&wanted).await {
+            // Another pipeline can have made one of them wider still, and `met_by` says if it isn't that.
+            Err(timelake::Error::Invalid(_)) => self.lake.table(&self.name).await,
+            widened => widened,
+        }
     }
 
     async fn create(&self) -> timelake::Result<Table> {
@@ -108,7 +131,9 @@ impl Needs {
             return refuse(format!("has dedup {has}, so {}; name another table", self.dedup));
         }
         for column in self.schema.fields() {
-            if !schema.field_with_name(column.name()).is_ok_and(|f| f.data_type() == column.data_type()) {
+            // A wider column takes the rows, too: another pipeline can have needed it.
+            let takes = |has: &DataType| has == column.data_type() || self.follows && widens(column.data_type(), has);
+            if !schema.field_with_name(column.name()).is_ok_and(|f| takes(f.data_type())) {
                 return refuse(format!("has no column {:?} of type {}", column.name(), column.data_type()));
             }
         }

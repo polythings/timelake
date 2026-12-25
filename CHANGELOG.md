@@ -70,6 +70,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   processes can take the rows of one source: each incident is raised once and cleared once, also if one of them ends.
 - `Table::rows_of_batch` in Rust returns the rows that the append with a batch id wrote, while the table's history has it.
   `Table::has_batch` says whether it does, which is also so when the files are gone by now.
+- `Table::earlier_schemas` in Rust returns the schemas that the table had before the one it has now.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog.
   It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
   So far it serves the configuration, namespaces, tables, commits to a table, and drops, while Timelake's own writers
@@ -84,6 +85,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a table's
   newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
   `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.
+- `timelake import` and `append` say how many rows the table's `retention` dropped after their commits, and how to keep
+  them ([#477](https://github.com/polythings/timelake/issues/477)). A load of old data into a table with a retention
+  looked like any other, and the table was empty after it. The report of `maintain` has the number as `rows_dropped`
+  (`rowsDropped` in TypeScript).
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
@@ -158,7 +163,15 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Appends and compaction on a table that another program partitioned, or whose partitioning or `chunk-interval` it
   changed, are an error that says so, in the engine and in the TypeScript client
   ([#318](https://github.com/polythings/timelake/issues/318)). They panicked, or wrote files with a partition value by
-  which other engines skip them, such as the day as the number of a bucket. Queries read such a table as before.
+  which other engines skip them, such as the day as the number of a bucket.
+- Queries on such a table gave a row twice if it had been written again in the other partitioning, `latest` could return
+  the old version, and rollups counted both, without an error
+  ([#528](https://github.com/polythings/timelake/issues/528)). Queries now look for older versions by the files' time
+  and key bounds if the table's metadata has a partitioning that isn't Timelake's. A rollup that an earlier release
+  filled from such rows keeps the wrong sums: drop it and create it again.
+- A row with a null in its series key that was written twice came back twice until compaction removed the older version,
+  if the other series in the two files were apart, and a rollup could count both. Queries went by the lowest and highest
+  value in each file, which leave nulls out ([#538](https://github.com/polythings/timelake/pull/538)).
 - A warehouse is in the folder that you name ([#323](https://github.com/polythings/timelake/issues/323)). If the path had
   a space, `%`, `#`, `?`, `{`, `}`, or a letter such as `ü`, Timelake wrote to another folder beside it, whose name had
   the encoded character: `/data/my lake` became `/data/my%20lake`. The tables' metadata has the path as it is now, too,
@@ -262,6 +275,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   enough, unless Timelake 0.7.0 or older, or another program, wrote to the rollup or compacted the raw table in between.
   Until then, or until the rollup is created again, `REFRESH` and `maintain` fail with the column's name, and
   `timelake info` on the rollup shows the reason (#292).
+- Rollups: after another program gave a column of the raw table a wider type, such as `long` for `int`, a refresh failed
+  at the first value that only the wider type has. The rollup's column now gets the wider type, too.
 - Rollups: after another program wrote to a rollup, as Spark's `rewrite_data_files` does, a refresh could replace buckets
   of dropped partitions with ones of late readings, and rows that a rollback had taken out of the raw table stayed. The
   next refresh now computes such a rollup again, but for the buckets of dropped partitions. That needs a rollup that this
@@ -309,9 +324,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   says what to do. 0.7.0 and older also go by name when they write. If a name of any
   column has gone to another column, their last-value index can lack series or have values in the wrong column, so
   queries find the newest rows in the data files. If it was the name of a key column, their data files can be sorted by
-  the wrong column and hold copies of readings, so queries also sort each file and remove the copies. Both take longer,
-  the second until `timelake maintain` has rewritten the files, each of them once.
-  Both also happen after `timelake alter` has set `series-key` or `time-column` back that another program had changed
+  the wrong column and hold copies of readings, so queries also sort each file and remove the copies. If it was the time
+  column's, a copy can also lie in another time partition, so queries look for copies by the files' bounds
+  ([#344](https://github.com/polythings/timelake/issues/344)). All of this takes longer, the sorting until `timelake
+  maintain` has rewritten the files, each of them once.
+  It also happens after `timelake alter` has set `series-key` or `time-column` back that another program had changed
   ([#342](https://github.com/polythings/timelake/issues/342)).
   The same goes for a table whose metadata has lost an old schema, whatever changed in it, since the names in it can't
   be checked any more. Some programs remove old schemas when they clean up.

@@ -38,6 +38,7 @@ use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge};
 use crate::storage::Uploads;
 use crate::table::{LiveEntry, Table};
 use crate::upgrade::build_index;
+use crate::widen::widens;
 use crate::write::file_partition;
 use crate::{format_duration, parse_duration, property, summary};
 
@@ -224,7 +225,7 @@ pub(crate) fn changed(raw: &Table, files: &[LiveEntry], after: Option<i64>, widt
 /// nothing then.
 pub(crate) fn partitions(table: &Table, files: &[LiveEntry]) -> Option<Ranges> {
     table.contract().chunk?;
-    let partitions: Option<HashSet<i32>> = files.iter().map(|f| file_partition(&f.data_file)).collect();
+    let partitions: Option<HashSet<i32>> = files.iter().map(|f| table.partition_of(f)).collect();
     partitions?.into_iter().map(|p| partition_times(table, p)).collect::<Option<_>>().map(merge)
 }
 
@@ -242,7 +243,7 @@ fn dropped_spans(raw: &Table, files: &[LiveEntry]) -> Ranges {
     // The oldest file of each partition, by when it was committed.
     let mut partitions = BTreeMap::new();
     for f in files {
-        let Some(partition) = file_partition(&f.data_file) else { return vec![] };
+        let Some(partition) = raw.partition_of(f) else { return vec![] };
         let first = partitions.entry(partition).or_insert(f.sequence_number);
         *first = f.sequence_number.min(*first);
     }
@@ -683,6 +684,7 @@ async fn compute(
         let frame = crate::query::rollup_frame(&session, raw, def, ranges.as_deref())?;
         if i == 0 {
             same_states(&rollup, frame.schema().as_arrow())?;
+            rollup = as_wide_as(rollup, frame.schema().as_arrow()).await?;
         }
         let batches = frame.collect().await?;
         pending.extend(batches.into_iter().filter(|b| b.num_rows() > 0));
@@ -846,7 +848,9 @@ async fn record_dropped(raw: &Table, end: i64) -> Result<(Table, bool)> {
 }
 
 /// Whether `newer`, a later version of `raw`, still has a file of each partition from before `raw` was committed. One
-/// that has only newer files may have been dropped and begun again.
+/// that has only newer files may have been dropped and begun again. This compares the partitions' values, whatever they
+/// mean: by [`Table::partition_of`], all files whose value isn't their time would count as one partition, and one of them
+/// that is left would hide that another is gone.
 async fn has_partitions_of(newer: &Table, raw: &Table) -> Result<bool> {
     let Some(snapshot) = raw.current_snapshot().filter(|_| newer.version() != raw.version()) else { return Ok(true) };
     let files = newer.files().await?;
@@ -950,7 +954,7 @@ async fn dropped_unrecorded(raw: &Table) -> Result<Dropped> {
         // retention count as dropped.
         let past = kept_from.filter(|_| gone_back).unwrap_or(-FAR);
         let is_past = |f: &LiveEntry| {
-            let times = file_partition(&f.data_file).and_then(|p| partition_times(raw, p));
+            let times = raw.partition_of(f).and_then(|p| partition_times(raw, p));
             times.is_some_and(|times| times.end <= past)
         };
         let is_known = |f: &&LiveEntry| after.is_none_or(|r| f.sequence_number <= r) && !is_past(f);
@@ -1025,6 +1029,17 @@ fn same_states(rollup: &Table, computed: &arrow::datatypes::Schema) -> Result<()
         }
     }
     Ok(())
+}
+
+/// `rollup` with the types of `computed` for the columns whose raw column got a wider one since, by this or another
+/// program: it couldn't take every value otherwise.
+async fn as_wide_as(rollup: Table, computed: &arrow::datatypes::Schema) -> Result<Table> {
+    let stored = rollup.schema();
+    let wider = computed.fields().iter().filter(|field| {
+        stored.field_with_name(field.name()).is_ok_and(|now| widens(now.data_type(), field.data_type()))
+    });
+    let wider: Vec<_> = wider.map(|field| (field.name().as_str(), field.data_type().clone())).collect();
+    if wider.is_empty() { Ok(rollup) } else { rollup.widen_columns(&wider).await }
 }
 
 /// The struct field names in a state's type, nested: what tells its layouts apart. (Whole types
@@ -1127,8 +1142,8 @@ mod tests {
 
     use super::*;
     use crate::testing::{
-        Cut, FaultyStore, Op, answer, append_by_sort_order, append_without_index, away_from_midnight, batch,
-        change_metadata, faulty_lake, no_maintenance, opts, reopen, schema,
+        Cut, FaultyStore, Op, T0, answer, append_by_sort_order, append_unsorted, append_without_index,
+        away_from_midnight, batch, change_metadata, faulty_lake, no_maintenance, opts, reopen, schema,
     };
     use crate::{MaintainOptions, MaintainReport, Session, TableOptions, UpgradeOptions, UpgradeStep};
 
@@ -1767,6 +1782,32 @@ mod tests {
         })
         .await;
         crate::flush().await;
+    }
+
+    /// The value of a partition needn't be a time, here after another program had changed the partitioning and set it
+    /// back. A dropped partition is noticed all the same, though other files that don't tell their times are left.
+    #[tokio::test]
+    async fn a_dropped_partition_is_noticed_if_its_value_is_no_time() {
+        let (lake, store) = faulty_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        change_metadata(&t, |metadata| {
+            let specs = metadata["partition-specs"].as_array_mut().unwrap();
+            specs.push(serde_json::json!({"spec-id": 1, "fields": []}));
+        })
+        .await;
+        let mut raw = reopen(&store).table("iot.r").await.unwrap();
+        for device in [1, 2] {
+            raw = append_unsorted(&raw, Some(device), batch(&[(T0, device, 1.0)])).await;
+        }
+        let files = raw.files().await.unwrap();
+        assert!(files.iter().all(|f| raw.partition_of(f).is_none()));
+
+        let newer = append_unsorted(&raw, Some(3), batch(&[(T0, 3, 1.0)])).await;
+        assert!(has_partitions_of(&newer, &raw).await.unwrap());
+        let removed = files.iter().filter(|f| file_partition(&f.data_file) == Some(1)).cloned().collect();
+        let change = Change::Delete { removed, lvi_cutoff: None, dropped_before: None };
+        let (newer, _) = commit(&newer, change, HashMap::new(), Uploads::default()).await.unwrap();
+        assert!(!has_partitions_of(&newer, &raw).await.unwrap());
     }
 
     /// Rows that another program deleted from the oldest day look like a dropped day with late readings. As long as its
