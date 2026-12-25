@@ -18,7 +18,7 @@ use self::reading::{Arrived, Gap, Pace, Taken, time};
 use self::stream::Record;
 use crate::commit;
 use crate::config::{KinesisConfig, OnGap, StreamStart};
-use crate::error::{Error, PushError, Result};
+use crate::error::{Error, Result};
 use crate::numbered::Numbered;
 use crate::payload::{Batch, Message, Payload};
 use crate::pipeline::{Input, LeftAlone, Pipeline};
@@ -173,6 +173,9 @@ impl KinesisReader {
     }
 }
 
+/// About what a packed record takes in memory on its way to the table, besides its data.
+const PACKED_TAKES: usize = 400;
+
 /// The way into a pipeline.
 #[derive(Clone)]
 struct ToPipeline {
@@ -191,15 +194,41 @@ struct Decoding<D: ?Sized = dyn RecordDecoder> {
 }
 
 impl ToPipeline {
-    fn messages(&self, taken: &Taken) -> Vec<Message> {
-        // Whoever looks for records that are missing finds the reason with the dead letters.
-        let gaps = taken.gaps.iter().map(|gap| Message {
+    /// Whoever looks for records that are missing finds the reason with the dead letters.
+    fn gaps(taken: &Taken) -> Vec<Message> {
+        let gap = |gap: &Gap| Message {
             unusable: Some(gap.to_string()),
             ..Message::new(Payload::Raw(Bytes::new())).with_source(gap.shard.as_str())
-        });
-        let mut messages: Vec<_> = gaps.collect();
-        for arrived in &taken.records {
-            match unpack(&arrived.record.data) {
+        };
+        taken.gaps.iter().map(gap).collect()
+    }
+
+    /// The records of `taken` as they were sent, none of which can be read because of `why`.
+    fn refused(taken: &Taken, why: &str) -> Vec<Message> {
+        let mut messages = Self::gaps(taken);
+        messages.extend(taken.records.iter().map(|Arrived { shard, record, .. }| {
+            Message {
+                unusable: Some(why.into()),
+                ..Message::new(Payload::Raw(record.data.clone()))
+                    .with_source(format!("{}/{}", shard.id, record.sequence_number))
+            }
+        }));
+        messages
+    }
+
+    /// What `taken` holds, or why that is too much: a few bytes can be a packed record, and each takes far more than that
+    /// before anybody has read it.
+    fn messages(&self, taken: &Taken) -> Result<Vec<Message>, String> {
+        let unpacked: Vec<_> = taken.records.iter().map(|arrived| unpack(&arrived.record.data)).collect();
+        let (count, limit) = (unpacked.iter().flatten().map(Vec::len).sum::<usize>(), self.input.place().memory);
+        if count.saturating_mul(PACKED_TAKES) > limit {
+            return Err(format!(
+                "{count} records are packed in it, and take more than {limit} bytes in memory (limits.max_held_bytes)"
+            ));
+        }
+        let mut messages = Self::gaps(taken);
+        for (arrived, unpacked) in taken.records.iter().zip(unpacked) {
+            match unpacked {
                 None => {
                     let Record { sequence_number, partition_key, data, .. } = &arrived.record;
                     messages.push(self.message(arrived, sequence_number, partition_key.as_str().into(), data));
@@ -216,7 +245,7 @@ impl ToPipeline {
                 })),
             }
         }
-        messages
+        Ok(messages)
     }
 
     fn message(
@@ -272,12 +301,15 @@ impl ToPipeline {
 
 impl Output for ToPipeline {
     fn commit(&self, id: String, taken: Arc<Taken>, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>> {
-        let messages = self.messages(&taken);
         let in_parts = taken.records.len() > 1;
-        if messages.is_empty() {
+        let messages = match self.messages(&taken) {
             // Nothing was packed in them.
-            return future::ready(Ok(0)).boxed();
-        }
+            Ok(messages) if messages.is_empty() => return future::ready(Ok(0)).boxed(),
+            Ok(messages) => messages,
+            // The table can have it, from a time with a higher limit. If not, it comes in parts.
+            Err(_) if in_parts => vec![],
+            Err(why) => Self::refused(&taken, &why),
+        };
         let decoded = self.decoder.as_ref().map(|_| messages.iter().filter_map(|message| message.source.clone()));
         let decoded: Vec<_> = decoded.into_iter().flatten().collect();
         let this = self.clone();
@@ -285,15 +317,8 @@ impl Output for ToPipeline {
             // The rules see the stream as a whole. A shard has no part of its own there, since its keys move to
             // others when it is split or merged.
             let claim: Arc<dyn commit::Claim> = Arc::new(claim);
-            let batch = |messages: Vec<_>| Batch {
-                claim: Some(claim.clone()),
-                ..Batch::from_iter(messages).with_id(id.as_str())
-            };
-            let mut done = this.input.commit(batch(messages), in_parts).await;
-            if let Err(why @ PushError::TooLarge { .. }) = &done {
-                // One record, in which so many are packed that they take too much before they are read.
-                done = this.input.commit(batch(Self::refused(&taken, &why.to_string())), false).await;
-            }
+            let batch = Batch { claim: Some(claim), ..Batch::from_iter(messages).with_id(id) };
+            let done = this.input.commit(batch, in_parts).await;
             if !matches!(done, Ok(Err(LeftAlone::TooLarge))) {
                 this.forget(&decoded);
             }

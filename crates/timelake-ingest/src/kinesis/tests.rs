@@ -419,6 +419,24 @@ async fn records_that_take_too_much_memory_together_are_stored() {
     assert_eq!(rows(&dir, "SELECT CAST(max(value) AS INT) FROM iot.r").await, ["10000"]);
 }
 
+/// A packed record can have few bytes, and takes far more in memory. If there are too many in one record, that is a dead
+/// letter as it was sent, and the next one is stored.
+#[tokio::test]
+async fn a_record_with_too_many_packed_ones_is_a_dead_letter() {
+    let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
+    let packed = pack(&vec![("a", None, &b""[..]); 100_000]);
+    assert!(packed.len() < 1 << 20);
+    served.stream.put("a", packed);
+    served.stream.put("a", reading("a", 1, 1));
+    let config = config(&dir, "", "limits: {max_held_bytes: 32MiB}\n");
+    let process = Process::start(&served, config, None).await;
+    process.until("both records", |stats| (stats.rows, stats.rejected) == (1, 1)).await;
+    process.stop().await;
+    let sql = "SELECT count(*) FROM iot.r_dead_letter WHERE reason LIKE '100000 records are packed in it, and take more \
+               than 33554432 bytes in memory%'";
+    assert_eq!(rows(&dir, sql).await, ["1"]);
+}
+
 /// The stream is deleted and created again. What was read of the first one counts.
 #[tokio::test]
 async fn records_of_a_stream_that_was_replaced_are_stored() {

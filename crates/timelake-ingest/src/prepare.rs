@@ -186,7 +186,12 @@ impl Preparer {
         let Batch { messages, id, partition, claim, too_large } = batch;
         let source = &self.sources[input];
         let origin = Arc::new(Origin { input: source.name.clone(), id, partition, received_at, claim });
-        let prepared = self.messages(source, &messages, &origin, &Arc::new(room), too_large.is_some()).await;
+        let in_parts = too_large.is_some();
+        let prepared = if in_parts && messages.is_empty() {
+            None
+        } else {
+            self.messages(source, &messages, &origin, &Arc::new(room), in_parts).await
+        };
         let unread = too_large.filter(|_| prepared.is_none());
         let Prepared { rows, rejected, ignored } = prepared.unwrap_or_default();
         let letter = |rejected: Rejected| {
