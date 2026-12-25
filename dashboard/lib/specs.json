@@ -135,11 +135,11 @@
     "title": "Appends",
     "area": "Writing",
     "status": "done",
-    "updated": "2026-12-24",
+    "updated": "2026-12-25",
     "versions": ["0.1.0", "0.5.0", "0.6.0", "0.7.0", "unreleased"],
     "summary": "An append takes Arrow batches, aligns them to the table's schema, sorts them by (partition, series…, time), keeps the last of equal keys, writes Parquet in the table's layout and commits it, then runs inline maintenance. Writers batch rows and commit every few seconds or megabytes; batch IDs make retries safe.",
     "related": [2, 5, 12, 14, 15, 19],
-    "issues": [54, 67],
+    "issues": [54, 67, 464],
     "milestones": ["v0", "javascript-writes", "real-data", "technical-preview"]
   },
   {
@@ -161,7 +161,7 @@
     "title": "Writes from WebAssembly",
     "area": "Writing",
     "status": "done",
-    "updated": "2026-12-01",
+    "updated": "2026-12-25",
     "versions": ["0.6.0", "unreleased"],
     "summary": "Append to and maintain tables from Cloudflare Workers and other JavaScript runtimes: the shared write path (rows, file writer, Iceberg manifests, commits, maintenance) in `timelake-format`, driven by `@timelake/client` through a store. Built and measured in workerd.",
     "related": [2, 7, 19],
@@ -464,7 +464,7 @@
     "versions": ["unreleased"],
     "summary": "A library-first pipeline for ingestion with in-stream rules (thresholds, flatlines, heartbeats, anomalies), deployable embedded, on Lambda, as a container or at the edge, writing alarms to an events table and real-time sinks.",
     "related": [2, 11, 14, 37, 42],
-    "issues": [48, 109, 110, 270, 426, 446, 450],
+    "issues": [48, 109, 110, 113, 270, 426, 446, 450, 482, 483, 484, 485, 486, 488, 490],
     "milestones": ["fresh-data", "technical-preview"]
   },
   {
@@ -472,12 +472,12 @@
     "slug": "0037-data-to-events",
     "title": "Data to events",
     "area": "Services",
-    "status": "planned",
-    "updated": "2026-10-13",
-    "versions": [],
+    "status": "in-progress",
+    "updated": "2026-12-25",
+    "versions": ["unreleased"],
     "summary": "Typed events produced from data (rules, SQL definitions, pass-through) and published at least once to any event system, in-stream or triggered by commits, with the events table as the durable record.",
     "related": [36, 39],
-    "issues": [113],
+    "issues": [109, 110, 113, 487, 489],
     "milestones": ["fresh-data", "technical-preview"]
   },
   {

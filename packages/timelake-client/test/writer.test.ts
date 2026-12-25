@@ -156,6 +156,19 @@ test("bigints beyond 2^53 are written exactly", async () => {
   }
 })
 
+test("values are written as they are, or not at all", async () => {
+  const schema = ["--schema", "time:timestamptz,price:decimal(10,2),n:long,name:string"]
+  fx.cli("create", "iot.exact", ...schema, "--time-column", "time")
+  const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.exact")
+  const time = "2026-01-01T00:00:00.123456Z"
+  for (const row of [{ price: 1.239 }, { price: "1.239" }, { n: 1.7 }, { time: "2026-01-01T00:00:00.1234567Z" }])
+    await expect(writer.append([{ time, ...row }])).rejects.toThrow(/can't be stored/)
+  await expect(writer.append([{ time: 0 }, { time: "1767571200" }])).rejects.toThrow(/time.*no quotes/)
+  await writer.append([{ time, price: "1.23", n: 2, name: 5 }])
+  const rows = fx.sql("SELECT CAST(time AS VARCHAR) AS time, CAST(price AS VARCHAR) AS price, n, name FROM iot.exact")
+  expect(rows).toEqual([{ time, price: "1.23", n: 2, name: "5" }])
+})
+
 test("bad rows are rejected before anything is written", async () => {
   const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.readings")
   await expect(writer.append([{ time: Date.now(), tags_id: 1, nope: 1 }])).rejects.toThrow(/don't fit the table.*nope/)

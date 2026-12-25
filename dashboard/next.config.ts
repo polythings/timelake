@@ -31,6 +31,9 @@ const nextConfig: NextConfig = {
   ],
   turbopack: {
     rules: {
+      // Example code the docs show (components/docs/source-file.tsx).
+      "*.py": { type: "text" },
+      Dockerfile: { type: "text" },
       "*.css": {
         loaders: ["@tailwindcss/turbopack"],
         as: "*.css",
