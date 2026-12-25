@@ -661,6 +661,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- The TypeScript client's writer waits for less after a commit. It writes the version hint and the head at once, and
+  encodes a head once instead of three times ([#460](https://github.com/polythings/timelake/issues/460)). The expiry of
+  snapshots that runs with an append from time to time reads 8 manifests at a time, not one.
 - `ORDER BY time DESC, device LIMIT k` reads the newest time partitions first and stops there, as `ORDER BY time DESC LIMIT
   k` does (setting `newest-first`). With a second sort column, it read the whole table
   ([#419](https://github.com/polythings/timelake/issues/419)).

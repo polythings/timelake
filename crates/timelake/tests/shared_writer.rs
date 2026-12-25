@@ -4287,16 +4287,37 @@ async fn requests_in_a_row_of_an_append() {
         ([opened, committed.load(Ordering::Relaxed), began.elapsed().as_secs()], merged)
     };
     // To the version: the data file, the manifest list and the last-value index of before, the new ones with the
-    // manifest, and the version. After it: its check, the hint, the look at the stored head, and the new head.
-    assert_eq!(append_one(10, false).await, ([1, 5, 9], 0));
+    // manifest, and the version. After it: its check, the look at the stored head beside the hint, and the new head. To
+    // go on from a head that isn't the newest, or without one, it reads manifests before that look.
+    assert_eq!(append_one(10, false).await, ([1, 5, 8], 0));
     let outdated = std::fs::read(&head).unwrap();
     append_one(11, false).await;
     std::fs::write(&head, &outdated).unwrap();
     assert_eq!(append_one(12, false).await, ([2, 7, 11], 0), "a head that is one version behind");
     std::fs::remove_file(&head).unwrap();
     assert_eq!(append_one(13, false).await, ([2, 7, 11], 0), "no head");
-    assert_eq!(append_one(14, true).await, ([1, 5, 31], 8), "a merge");
-    assert_eq!(append_one(15, true).await, ([1, 5, 9], 0), "nothing to merge");
+    assert_eq!(append_one(14, true).await, ([1, 5, 29], 8), "a merge");
+    assert_eq!(append_one(15, true).await, ([1, 5, 8], 0), "nothing to merge");
+}
+
+/// The manifests of all snapshots, which are 100 by default, are read several at a time. A request takes a second, as
+/// above.
+#[tokio::test(start_paused = true)]
+async fn an_expiry_reads_manifests_at_once() {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    let (dir, lake) = temp_lake();
+    let mut o = opts();
+    o.properties.insert(property::MAX_SNAPSHOTS.into(), "40".into());
+    let t = append_values(lake.create_table("iot.r", &schema(), o).await.unwrap(), 0..64).await;
+    let host = EngineHost::new(&open(dir.path()));
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    host.faults.seconds.store(1, Ordering::Relaxed);
+    let began = tokio::time::Instant::now();
+    let expire_only = SharedMaintain { compact: false, retention: false, ..SharedMaintain::default() };
+    let report = maintain(&&host, state, &expire_only).await.unwrap().1;
+    // One after another, it took 150.
+    assert_eq!((report.snapshots_expired, began.elapsed().as_secs()), (24, 31));
 }
 
 /// With a head from before a compaction, a writer reads the manifests that the compaction and later commits have
