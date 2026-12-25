@@ -821,6 +821,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `groupby-orderby-limit`: 254 → 115 ms.
 - Appends to tables with many series extend the last-value index by merging it with the append's newest rows instead
   of sorting both: a 100,000-row append to a table of 1,000,000 series takes 171 ms instead of 264 ms.
+- Sorting an append takes a third to a tenth of the time, and half of it for rows that come in order already: the rows go
+  into buckets by partition and series, and only the times in a bucket are sorted. The engine copies the sorted columns
+  with several threads
+  ([#515](https://github.com/polythings/timelake/issues/515)).
 - When several rollups could answer a query, the widest is used. A rollup answers time-weighted averages, integrals
   and counters only where it holds 32 readings or more per row, `m4` and gaps at 4: daily time-weighted means from a
   1-minute rollup of one-second readings took 3.6 s, against 2.0 s from the readings, and now read the readings.
