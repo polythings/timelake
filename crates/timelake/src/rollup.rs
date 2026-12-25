@@ -1241,8 +1241,8 @@ mod tests {
     use crate::commit::{Change, commit};
     use crate::storage::Uploads;
     use crate::testing::{
-        Cut, FaultyStore, Op, answer, append_by_sort_order, append_without_index, batch, change_metadata, faulty_lake,
-        no_maintenance, opts, reopen, schema,
+        Cut, FaultyStore, Op, answer, append_by_sort_order, append_without_index, away_from_midnight, batch,
+        change_metadata, faulty_lake, no_maintenance, opts, reopen, schema,
     };
     use crate::{MaintainOptions, MaintainReport, Session, TableOptions, UpgradeOptions, UpgradeStep};
 
@@ -1293,6 +1293,7 @@ mod tests {
         reflected: &[i64],
         lacking: &[i64],
     ) -> Arc<FaultyStore> {
+        away_from_midnight().await;
         with_rows(rollups, retention, &days(reflected, 0, &[1, 2]), &days(lacking, 1, &[1, 2])).await
     }
 
@@ -1650,10 +1651,11 @@ mod tests {
     }
 
     /// The first maintenance of a table from an earlier release writes down up to where that one dropped partitions, or
-    /// that it dropped none: later refreshes don't look any more. If only a bucket wider than a partition tells, that is
-    /// at the end of this bucket, or at the first partition with rows that came in time.
+    /// that it dropped none: later refreshes don't look any more. If only a bucket wider than a partition tells, that
+    /// is at the end of this bucket, or at the first partition with rows that came in time.
     #[tokio::test]
     async fn a_first_record_tells_which_partitions_were_dropped() {
+        away_from_midnight().await;
         // The day that a week begins with, and the retention that drops its first three days.
         let week = days_ago(0).div_euclid(DAY).rem_euclid(7) + 14;
         let long = "3650d".to_string();
@@ -1695,6 +1697,7 @@ mod tests {
     /// another day of it doesn't replace what the rollup has.
     #[tokio::test]
     async fn a_week_that_an_earlier_release_cut_stays() {
+        away_from_midnight().await;
         let week = days_ago(0).div_euclid(DAY).rem_euclid(7) + 14;
         let whole: Vec<i64> = (week - 6..=week).rev().collect();
         let store = before_retention(&WIDTHS[2..], &format!("{}d", week - 3), &whole, &[0]).await;
@@ -1717,6 +1720,7 @@ mod tests {
     /// table count its rows alone. Also if a refresh of that release has put a reading into the rollups already.
     #[tokio::test]
     async fn late_readings_do_not_hide_which_days_were_dropped() {
+        away_from_midnight().await;
         // The day that a week begins with. It, the two before it, and the two after it are dropped.
         let week = days_ago(0).div_euclid(DAY).rem_euclid(7) + 14;
         let reflected: Vec<i64> = (0..=week + 2).rev().collect();
@@ -1849,10 +1853,11 @@ mod tests {
     }
 
     /// Rows that another program deleted from the oldest day look like a dropped day with late readings. As long as its
-    /// snapshot tells, or if a row that is left came in time, the day isn't taken for one. Else, it is: the buckets stay,
-    /// and queries on the raw table count its rows alone.
+    /// snapshot tells, or if a row that is left came in time, the day isn't taken for one. Else, it is: the buckets
+    /// stay, and queries on the raw table count its rows alone.
     #[tokio::test]
     async fn a_day_with_deleted_rows_is_only_taken_for_a_dropped_one_if_nothing_tells() {
+        away_from_midnight().await;
         for (expired, live) in [(false, false), (true, false), (true, true)] {
             let case = format!("expired: {expired}, in time: {live}");
             let came = |rows: RecordBatch| if live { in_time(&rows) } else { rows };
@@ -1887,6 +1892,7 @@ mod tests {
     /// for the record, and a late reading for one of them goes into the rollups without a look.
     #[tokio::test]
     async fn a_table_whose_rows_came_in_time_does_not_read_its_rollups_for_the_record() {
+        away_from_midnight().await;
         let (rows, today) = (in_time(&days(&[14, 13, 0], 0, &[1, 2])), in_time(&days(&[0], 1, &[1, 2])));
         let store = with_rows(&WIDTHS[..2], "3650d", &rows, &today).await;
         maintain(&store).await.unwrap();
@@ -1926,6 +1932,64 @@ mod tests {
             let reads = |folder: &str| read.iter().any(|path| path.contains(folder));
             assert_eq!((reads("iot/r_hour/data"), reads("iot/r_day/data")), (!recorded, !recorded), "{read:?}");
             assert!(!reads("iot/r/data"), "{read:?}");
+        }
+    }
+
+    /// A rollup can count a column that is often null, and nothing else. Then a few late readings are as many as it
+    /// counts of a dropped day. So the look compares that count with the values there, each reading's once. A day that
+    /// has all its values wasn't dropped.
+    #[tokio::test]
+    async fn counts_of_a_column_are_compared_with_its_values() {
+        away_from_midnight().await;
+        let without_value = |rows: &RecordBatch| {
+            let null = arrow::array::new_null_array(&DataType::Float64, rows.num_rows());
+            RecordBatch::try_new(rows.schema(), vec![rows.column(0).clone(), rows.column(1).clone(), null]).unwrap()
+        };
+        let none = |ages: &[i64], device: i32| without_value(&days(ages, 20, &[device]));
+        let value = days(&[14, 13], 20, &[1]);
+        for (dropped, twice, late) in [
+            (true, false, vec![none(&[14, 13], 1), none(&[14, 13], 2)]),
+            (true, false, vec![value.clone(), value, none(&[14, 13], 2)]),
+            (false, false, vec![none(&[14], 1)]),
+            (false, true, vec![none(&[14], 1)]),
+        ] {
+            let case = format!("dropped: {dropped}, twice: {twice}, {} late", late.len());
+            let ages = [14, 13, 12, 11, 0];
+            let (rows, others) = (days(&ages, 0, &[1, 2]), without_value(&days(&ages, 1, &[1, 2])));
+            let store = with_rows(&[], "3650d", &rows, &others).await;
+            let mut t = reopen(&store).table("iot.r").await.unwrap();
+            if twice {
+                t = t.append(&[rows], no_maintenance()).await.unwrap().0;
+            }
+            let sql = "SELECT time_bucket(INTERVAL '1 day', time) AS bucket, device, max(value) AS total,
+                       count(value) AS n FROM iot.r GROUP BY 1, device";
+            answer(&Session::new(t.lake().clone()), &format!("CREATE MATERIALIZED ROLLUP iot.r_day AS {sql}"))
+                .await
+                .unwrap();
+            if dropped {
+                t = t.refresh().await.unwrap().set_properties(&[("retention", Some("12d"))]).await.unwrap();
+                assert_eq!(t.maintain(MaintainOptions::default()).await.unwrap().1.partitions_dropped, 2);
+            }
+            crate::flush().await;
+            without_record(&store).await;
+            t = reopen(&store).table("iot.r").await.unwrap();
+            t = t.set_properties(&[("retention", None)]).await.unwrap();
+            for rows in late {
+                t = t.append(&[rows], no_maintenance()).await.unwrap().0;
+            }
+            crate::flush().await;
+            let before = stored(&store, "r_day").await;
+            let report = maintain(&store).await.unwrap();
+            let taken: Vec<_> = [14, 13].map(|age| crate::Chunk::Day.label(day_number(age))).to_vec();
+            assert_eq!(report.partitions_taken_for_dropped, if dropped { taken } else { vec![] }, "{case}");
+            let end = if dropped { days_ago(12) } else { floor(-FAR, 1000) };
+            let raw = reopen(&store).table("iot.r").await.unwrap();
+            assert_eq!(raw.contract().dropped_before, Some(end), "{case}");
+            assert_eq!(stored(&store, "r_day").await, before, "{case}");
+            let (routed, unrouted) = (Session::new(raw.lake().clone()), Session::new(raw.lake().clone()));
+            unrouted.sql("SET timelake.rollup_routing = false").await.unwrap();
+            let sql = format!("{sql} ORDER BY 1, 2");
+            assert_eq!(answer(&routed, &sql).await.unwrap(), answer(&unrouted, &sql).await.unwrap(), "{case}");
         }
     }
 
@@ -2066,6 +2130,7 @@ mod tests {
     /// devices send what they kept, the rollups take it.
     #[tokio::test]
     async fn readings_from_an_outage_after_a_drop_are_computed() {
+        away_from_midnight().await;
         // The day that a week begins with.
         let week = days_ago(0).div_euclid(DAY).rem_euclid(7) + 35;
         let reflected: Vec<i64> = (week - 6..=week).rev().chain([0]).collect();
@@ -2092,6 +2157,7 @@ mod tests {
     /// and take what arrives for the other days. The week can't, and stays.
     #[tokio::test]
     async fn the_rollup_that_tells_most_says_where_a_drop_ended() {
+        away_from_midnight().await;
         let week = days_ago(0).div_euclid(DAY).rem_euclid(7) + 14;
         let reflected: Vec<i64> = [week, week - 1, week - 2].into_iter().chain((0..=week - 7).rev()).collect();
         let rollups = [WIDTHS[0], WIDTHS[2]];
@@ -2117,6 +2183,7 @@ mod tests {
     /// of them is refreshed. Here the hours show that days are gone, and the week doesn't.
     #[tokio::test]
     async fn what_one_rollup_shows_counts_for_all() {
+        away_from_midnight().await;
         // The day that a week begins with. It and the next one are dropped.
         let week = days_ago(0).div_euclid(DAY).rem_euclid(7) + 14;
         let reflected: Vec<i64> = (0..=week).rev().collect();
@@ -2189,6 +2256,7 @@ mod tests {
     /// recorded.
     #[tokio::test]
     async fn refreshes_look_through_a_rollup_once_at_most() {
+        away_from_midnight().await;
         let week = days_ago(0).div_euclid(DAY).rem_euclid(7) + 14;
         let days_of_weeks: Vec<i64> = (0..=week).rev().collect();
         for (rollups, end) in [(&WIDTHS[..1], week - 3), (&WIDTHS[2..], week - 7)] {
@@ -2245,6 +2313,7 @@ mod tests {
     /// a week begins with it, the count of its bucket tells.
     #[tokio::test]
     async fn a_day_without_readings_in_a_backfill_is_not_taken_for_a_dropped_one() {
+        away_from_midnight().await;
         // The day that a week begins with.
         let week = days_ago(0).div_euclid(DAY).rem_euclid(7) + 14;
         for (rollups, off) in [(&WIDTHS[..2], week), (&WIDTHS[..], week - 2), (&WIDTHS[..], week), (&WIDTHS[2..], week)]

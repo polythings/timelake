@@ -175,7 +175,7 @@ async fn miscounted(
     }
     for (bucket, counted) in crate::query::counted(rollup, &[&counts.name], FAR).await? {
         if let Some(unit) = chunk.value(bucket).ok().and_then(unit_of) {
-            rows.entry(unit.start).or_insert((unit.end, 0, 0)).2 += counted;
+            rows.entry(unit.start).or_insert((unit.end, 0, 0)).2 += counted[0];
         }
     }
     let other = rows.into_iter().filter(|(start, (_, there, counted))| *start >= from && there != counted);

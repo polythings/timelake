@@ -35,6 +35,7 @@ async fn raw(dir: &Path) -> Table {
 
 /// `iot.r` with time partitions of a `chunk`, and a rollup of its count and sum for each of `widths` (`1h`, `7d`).
 async fn lake_with_rollups(chunk: &str, widths: &[&str]) -> tempfile::TempDir {
+    common::away_from_midnight().await;
     let (dir, lake) = temp_lake();
     let mut o = opts();
     o.chunk = Some(chunk.parse().unwrap());

@@ -12,7 +12,7 @@ use super::tests::{
     without_record,
 };
 use super::*;
-use crate::testing::{FaultyStore, answer, change_metadata, no_maintenance, opts, reopen, schema};
+use crate::testing::{FaultyStore, answer, away_from_midnight, change_metadata, no_maintenance, opts, reopen, schema};
 use crate::{MaintainOptions, Session, TableOptions};
 
 /// Another program commits to rollup `iot.<name>`, and leaves its rows as they are.
@@ -224,6 +224,34 @@ async fn a_rewritten_rollup_costs_the_others_no_late_reading() {
     assert_eq!(stored(&store, "r_hour").await, answer(&session, computed).await.unwrap());
 }
 
+/// With a rollup that is out of use, there is no record, so each maintenance with a late reading looks for dropped
+/// days. If the first day has all its rows, it only reads the counts of that one: one file, while the rollup has some
+/// of each month.
+#[tokio::test]
+async fn without_a_record_a_look_reads_the_counts_of_one_day() {
+    let ages: Vec<_> = (0..=40).rev().collect();
+    let store = before_retention(&WIDTHS[..2], "3650d", &ages, &[0]).await;
+    maintain(&store).await.unwrap();
+    without_record(&store).await;
+    by_an_earlier_release(&store).await;
+    change_properties(&store, "iot.r_day", &[], &[property::ROLLUP_CREATED_AFTER]).await;
+    rewrite(&store, "r_day").await;
+    for (age, device) in [(1, 3), (2, 4)] {
+        append(&store, &[age], device).await;
+        let raw = reopen(&store).table("iot.r").await.unwrap();
+        let read = store.read().len();
+        assert!(begin_record(&raw).await.unwrap().is_none());
+        let read = store.read().split_off(read);
+        let counts: HashSet<_> = read.iter().filter(|path| path.contains("iot/r_hour/data")).collect();
+        assert_eq!(counts.len(), 1, "{read:?}");
+        assert!(!read.iter().any(|path| path.contains("iot/r/data")), "{read:?}");
+        check_out_of_use(&store, &WIDTHS[1..2], "the other one").await;
+        let hours = reopen(&store).table("iot.r_hour").await.unwrap();
+        assert!(hours.files().await.unwrap().len() > 1);
+        check_answers(&store, "a late reading").await;
+    }
+}
+
 async fn current(store: &Arc<FaultyStore>) -> i64 {
     reopen(store).table("iot.r").await.unwrap().metadata().current_snapshot_id().unwrap()
 }
@@ -300,8 +328,8 @@ async fn create_both(store: &Arc<FaultyStore>) {
     crate::flush().await;
 }
 
-/// The rollups have the days 14 and 13, as in `want`. After another program rewrote them, they are out of use, and still
-/// have them.
+/// The rollups have the days 14 and 13, as in `want`. After another program rewrote them, they are out of use, and
+/// still have them.
 async fn check_kept(store: &Arc<FaultyStore>, want: &[String]) {
     let day = chrono::DateTime::from_timestamp_micros(days_ago(14)).unwrap().format("%Y-%m-%d").to_string();
     assert!(want.iter().all(|rows| rows.contains(&day)), "{want:?}");
@@ -313,8 +341,8 @@ async fn check_kept(store: &Arc<FaultyStore>, want: &[String]) {
     assert_eq!(first_days(store).await, want);
 }
 
-/// Instead of creating such a rollup again, it can be rolled back to its version from before the other program. That has
-/// the record, and loses nothing.
+/// Instead of creating such a rollup again, it can be rolled back to its version from before the other program. That
+/// has the record, and loses nothing.
 #[tokio::test]
 async fn a_rewritten_rollup_can_be_rolled_back() {
     let (store, want) = dropped().await;
@@ -340,6 +368,7 @@ async fn a_rewritten_rollup_can_be_rolled_back() {
 /// a record of that. If there can't be, the rollup is out of use.
 #[tokio::test]
 async fn a_rewritten_rollup_keeps_a_week_that_retention_has_cut() {
+    away_from_midnight().await;
     // The day that a week begins with.
     let week = days_ago(0).div_euclid(DAY).rem_euclid(7) + 14;
     for recorded in [true, false] {

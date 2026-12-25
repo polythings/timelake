@@ -10,16 +10,17 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use super::changed::told_by_snapshots;
-use super::{Definition, RollupFunction, partition_times};
+use super::columns::field_ids;
+use super::{Aggregate, Definition, RollupFunction, partition_times};
 use crate::Chunk;
 use crate::error::Result;
 use crate::ranges::Ranges;
 use crate::table::{LiveEntry, Table};
 use crate::write::file_partition;
 
-/// From here on, retention has dropped nothing of `raw`, whose live files are `files`: the first partition that has a row
-/// from before its end, or the one that is open now. Retention only drops partitions that have ended, all their rows
-/// at once, and the oldest first. So a row that came in time shows that no drop has reached it. That goes by the
+/// From here on, retention has dropped nothing of `raw`, whose live files are `files`: the first partition that has a
+/// row from before its end, or the one that is open now. Retention only drops partitions that have ended, all their
+/// rows at once, and the oldest first. So a row that came in time shows that no drop has reached it. That goes by the
 /// insertion times. `None` if the table has no partitions.
 pub(super) fn kept_since(raw: &Table, files: &[LiveEntry]) -> Option<i64> {
     let chunk = raw.contract().chunk?;
@@ -41,6 +42,40 @@ pub(super) fn labels(raw: &Table, files: &[LiveEntry], end: i64) -> Vec<String> 
     values.dedup();
     let before = values.into_iter().filter(|value| chunk.start_micros(*value).is_ok_and(|start| start < end));
     before.map(|value| chunk.label(value)).collect()
+}
+
+/// What a rollup counts of some time: the rows, and for each of its [`Values`] how many there were.
+type Counts = Vec<u64>;
+
+/// A column of the raw table that can be null, whose values a rollup counts. A few rows with a value there can be as
+/// many as it counts, so rows don't compare with that.
+struct Values {
+    /// The place of the count among those of the rollup.
+    count: usize,
+    column: String,
+    id: i32,
+}
+
+impl Values {
+    /// Those that `rollup` counts. A column that isn't what it was tells nothing.
+    fn of(raw: &Table, (rollup, def): (&Table, &Definition)) -> Vec<Self> {
+        let Ok(ids) = field_ids(def, raw, rollup) else { return vec![] };
+        let schema = raw.schema();
+        let nullable = |name: &str| {
+            schema.field_with_name(name).is_ok_and(|f| f.is_nullable())
+                && raw.contract().time_column.as_deref() != Some(name)
+        };
+        let counts = def.aggregates.iter().zip(&ids.source.aggregates).filter(|(a, _)| is_count(a)).enumerate();
+        let values = counts.filter_map(|(count, (a, id))| {
+            let column = a.column.clone().filter(|name| nullable(name))?;
+            Some(Self { count, column, id: (*id)? })
+        });
+        values.collect()
+    }
+}
+
+fn is_count(aggregate: &Aggregate) -> bool {
+    aggregate.function == RollupFunction::Count
 }
 
 /// The rows that a table has, to compare with those that its rollups count.
@@ -74,19 +109,26 @@ impl<'a> Rows<'a> {
         after: i64,
         shown: Option<i64>,
     ) -> Result<Option<Range<i64>>> {
-        let counted = self.counted(rollup, def).await?;
-        let mut counted: Vec<_> = counted.into_iter().map(|((start, end), rows)| (start..end, rows)).collect();
-        counted.retain(|(time, _)| shown.is_none_or(|end| end <= time.start));
+        let values = Values::of(self.raw, (rollup, def));
         let mut found = None;
-        if shown.is_none() && !counted.is_empty() {
-            let (first, rows) = counted.remove(0);
-            if !self.lacks(&first, rows, after).await? {
+        if shown.is_none() {
+            // Most often, that's the answer, and nothing else is read. A table that gets no record for another reason
+            // comes here again and again.
+            let mut first = self.counted((rollup, def), &values, self.end_of_first(rollup, def).await?).await?;
+            if first.is_empty() {
+                first = self.counted((rollup, def), &values, self.kept).await?;
+            }
+            let Some((first, counts)) = first.into_iter().next() else { return Ok(None) };
+            if !self.lacks(&first, (&counts, &values), after).await? {
                 return Ok(None);
             }
             found = Some(first);
         }
-        for (time, rows) in counted.into_iter().rev() {
-            if self.lacks(&time, rows, after).await? {
+        let mut counted = self.counted((rollup, def), &values, self.kept).await?;
+        let after_that = shown.or_else(|| found.as_ref().map(|first| first.end));
+        counted.retain(|(time, _)| after_that.is_none_or(|end| end <= time.start));
+        for (time, counts) in counted.into_iter().rev() {
+            if self.lacks(&time, (&counts, &values), after).await? {
                 found = Some(time);
                 break;
             }
@@ -94,50 +136,82 @@ impl<'a> Rows<'a> {
         Ok(found.map(|time| time.start..time.end.min(self.kept)))
     }
 
-    /// How many rows `rollup` counts in each partition that can have been dropped, or in each bucket that begins with
-    /// one if buckets are longer. A bucket that reaches into the next partition is left out.
-    async fn counted(&self, rollup: &Table, def: &Definition) -> Result<BTreeMap<(i64, i64), u64>> {
-        let counts = def.aggregates.iter().filter(|a| a.function == RollupFunction::Count).map(|a| a.name.as_str());
-        let buckets = crate::query::counted(rollup, &counts.collect::<Vec<_>>(), self.kept).await?;
-        let mut counted = BTreeMap::new();
-        for (start, rows) in buckets {
+    /// Where the first partition ends that `rollup` has rows of, or the first bucket if those are longer. That is
+    /// `kept` if a bucket reaches into the next partition, or if the time bounds of its files don't tell.
+    async fn end_of_first(&self, rollup: &Table, def: &Definition) -> Result<i64> {
+        let Some(id) = rollup.time_field_id() else { return Ok(self.kept) };
+        let first = rollup.files().await?.iter().map(|f| f.time_bounds(id).0).min().flatten();
+        let end = first.and_then(|first| {
+            let partition = partition_times(self.raw, self.chunk.value(first).ok()?)?;
+            let bucket = first.saturating_add(def.width);
+            let whole = partition.contains(&(bucket - 1)) || def.width > partition.end - partition.start;
+            whole.then_some(partition.end.max(bucket))
+        });
+        Ok(end.map_or(self.kept, |end| end.min(self.kept)))
+    }
+
+    /// What `rollup` counts in each partition that begins before `until` and can have been dropped, or in each bucket
+    /// that begins with one if buckets are longer. A bucket that reaches into the next partition is left out.
+    async fn counted(
+        &self,
+        (rollup, def): (&Table, &Definition),
+        values: &[Values],
+        until: i64,
+    ) -> Result<Vec<(Range<i64>, Counts)>> {
+        let counts: Vec<_> = def.aggregates.iter().filter(|a| is_count(a)).map(|a| a.name.as_str()).collect();
+        let buckets = crate::query::counted(rollup, &counts, until).await?;
+        let mut counted = BTreeMap::<_, Counts>::new();
+        for (start, counts) in buckets {
             let end = start.saturating_add(def.width);
             let Some(partition) = self.chunk.value(start).ok().and_then(|value| partition_times(self.raw, value))
             else {
                 continue;
             };
-            if def.width > partition.end - partition.start {
-                counted.insert((start, end), rows);
+            let time = if def.width > partition.end - partition.start {
+                (start, end)
             } else if end <= partition.end {
-                *counted.entry((partition.start, partition.end)).or_insert(0) += rows;
+                (partition.start, partition.end)
+            } else {
+                continue;
+            };
+            let sums = counted.entry(time).or_insert_with(|| vec![0; values.len() + 1]);
+            // The first are the rows.
+            for (sum, i) in sums.iter_mut().zip(std::iter::once(0).chain(values.iter().map(|v| v.count + 1))) {
+                *sum += counts[i];
             }
         }
-        Ok(counted)
+        Ok(counted.into_iter().map(|((start, end), counts)| (start..end, counts)).collect())
     }
 
-    /// Whether the partitions that reach into `time` have fewer than `counted` readings, those that a rollup up to date
-    /// with commit `after` had, and no snapshot shows that another program deleted some.
-    async fn lacks(&self, time: &Range<i64>, counted: u64, after: i64) -> Result<bool> {
-        let inside =
-            || (0..self.files.len()).filter(|&i| self.times[i].start < time.end && time.start < self.times[i].end);
-        let rows = |i: usize| self.files[i].data_file.record_count();
-        if inside().map(rows).sum::<u64>() >= counted {
-            // Copies of readings count once in a rollup. There are none if its files had as many rows as it counts.
-            let seen = inside().filter(|&i| self.files[i].sequence_number <= after).map(rows).sum::<u64>();
-            if seen == counted {
-                return Ok(false);
-            }
-            let files: Vec<_> = inside().map(|i| self.files[i].clone()).collect();
-            if crate::query::sure_readings(self.raw, &files).await? >= counted {
-                return Ok(false);
-            }
-            let start = inside().map(|i| self.times[i].start).min().unwrap_or(time.start);
-            let end = inside().map(|i| self.times[i].end).max().unwrap_or(time.end);
-            if crate::query::readings_in(self.raw, start..end).await? >= counted {
-                return Ok(false);
+    /// Whether the partitions that reach into `time` have fewer readings than `counts`, those that a rollup up to date
+    /// with commit `after` had, or fewer with one of `values`, and no snapshot shows that another program deleted some.
+    async fn lacks(&self, time: &Range<i64>, (counts, values): (&Counts, &[Values]), after: i64) -> Result<bool> {
+        for (counted, values) in counts.iter().zip(std::iter::once(None).chain(values.iter().map(Some))) {
+            if self.has_fewer(time, *counted, values, after).await? {
+                let deleted = told_by_snapshots(self.raw, after).await?;
+                return Ok(!deleted.iter().any(|t| t.start < time.end && time.start < t.end));
             }
         }
-        let deleted = told_by_snapshots(self.raw, after).await?;
-        Ok(!deleted.iter().any(|t| t.start < time.end && time.start < t.end))
+        Ok(false)
+    }
+
+    async fn has_fewer(&self, time: &Range<i64>, counted: u64, values: Option<&Values>, after: i64) -> Result<bool> {
+        let inside: Vec<_> = (0..self.files.len())
+            .filter(|&i| self.times[i].start < time.end && time.start < self.times[i].end)
+            .collect();
+        let files: Vec<_> = inside.iter().map(|&i| self.files[i].clone()).collect();
+        let id = values.map(|v| v.id);
+        let most = |f: &LiveEntry| f.values(id).unwrap_or(f.data_file.record_count());
+        if files.iter().map(most).sum::<u64>() < counted {
+            return Ok(true);
+        }
+        // Copies of readings count once in a rollup. There are none if its files had as many rows as it counts.
+        let seen: Option<u64> = files.iter().filter(|f| f.sequence_number <= after).map(|f| f.values(id)).sum();
+        if seen == Some(counted) || crate::query::sure_readings(self.raw, &files, id).await? >= counted {
+            return Ok(false);
+        }
+        let start = inside.iter().map(|&i| self.times[i].start).min().unwrap_or(time.start);
+        let end = inside.iter().map(|&i| self.times[i].end).max().unwrap_or(time.end);
+        Ok(crate::query::readings_in(self.raw, start..end, values.map(|v| v.column.as_str())).await? < counted)
     }
 }

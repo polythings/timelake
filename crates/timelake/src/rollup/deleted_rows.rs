@@ -20,8 +20,8 @@ use super::*;
 use crate::commit::{Change, commit};
 use crate::storage::Uploads;
 use crate::testing::{
-    FaultyStore, Op, answer, append_without_index, batch, change_metadata, faulty_lake, no_maintenance, opts, reopen,
-    schema,
+    FaultyStore, Op, answer, append_without_index, away_from_midnight, batch, change_metadata, faulty_lake,
+    no_maintenance, opts, reopen, schema,
 };
 use crate::{MaintainOptions, MaintainReport, Session, TableOptions};
 
@@ -33,6 +33,7 @@ type Reading = (i64, i32, f64);
 /// Table `iot.r` with a reading an hour of the devices 1 and 2 for each of the days `ages`, and each of [`WIDTHS`],
 /// which have them all. A file has the readings of one day and one device.
 pub(super) async fn refreshed(ages: &[i64]) -> Arc<FaultyStore> {
+    away_from_midnight().await;
     let (lake, store) = faulty_lake();
     let o = TableOptions { chunk: Some("1d".parse().unwrap()), ..opts() };
     let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
