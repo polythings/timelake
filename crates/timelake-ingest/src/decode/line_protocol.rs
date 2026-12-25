@@ -309,6 +309,7 @@ mod tests {
     fn a_line_does_not_take_the_next_one_with_it() {
         for first in [
             "# the 5\" pipe",
+            "# size=\"5 inch",
             "  # a \"b c",
             "# from C:\\data\\",
             "\t#",
@@ -357,7 +358,7 @@ mod tests {
     #[test]
     fn every_line_comes_back() {
         let mut rng = StdRng::seed_from_u64(54);
-        let blanks = ["", " ", "\t", "\r", "# 5\" pipe", " # C:\\", "#\"\\\"", "# m v=1"];
+        let blanks = ["", " ", "\t", "\r", "# 5\" pipe", "# size=\"5", " # C:\\", "#\"\\\"", "# m v=1"];
         for _ in 0..3_000 {
             let (mut body, mut expected, mut number) = (String::new(), vec![], 0);
             for _ in 0..rng.random_range(1..8) {

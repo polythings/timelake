@@ -166,7 +166,7 @@ async fn no_line_takes_another_one_with_it() {
     let s = Service::with_table(MEASURED, "measurement, device", "", FAST).await;
     let write = |lines: &'static str| answer(s.post("/api/v2/write?precision=s", "text/plain", lines));
     let good = r#"m,device=a value=1 1
-# the 5" pipe
+# size="5 inch
 m,device=b value=1 1
   # from C:\data\
  m,device=5" value=1 1
