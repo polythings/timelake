@@ -271,7 +271,8 @@ async fn a_second_rollup_begins_the_record() {
     drop_three_days(&store).await;
     append(&store, &[11], 1).await;
     rewrite(&store, "r_hour").await;
-    assert_eq!(maintain(&store).await.unwrap().rollups_refreshed, 2);
+    // The other one has nothing to write: the late reading is from a dropped day.
+    assert_eq!(maintain(&store).await.unwrap().rollups_refreshed, 1);
     assert_eq!(has(&store).await, want);
     check_answers(&store, "a second rollup").await;
 }
