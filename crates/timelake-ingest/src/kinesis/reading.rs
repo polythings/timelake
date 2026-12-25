@@ -352,7 +352,7 @@ impl<S: Stream> Reading<S> {
         }
     }
 
-    /// Starts the calls that are due, as far as there is room. A shard is read once those that it came
+    /// Starts the calls that are due, as far as there is room. A shard is read once all those that it came
     /// from are at their end, so that the records of a key stay in their order. Which those are is known
     /// from the list, and also which of the records that are packed together belong to the shard: so one that
     /// isn't in the list yet has to wait. Returns when the next call is due.
@@ -365,9 +365,11 @@ impl<S: Stream> Reading<S> {
         let mut ready = vec![];
         let to_ask = |open: &Open| open.asked.is_none() && !open.is_read() && open.shard.is_known();
         for (id, open) in self.shards.iter().filter(|(_, open)| to_ask(open)) {
-            let parents: Vec<_> = open.shard.parents.iter().filter_map(|parent| self.shards.get(parent)).collect();
-            if parents.iter().all(|parent| parent.is_read()) {
-                let after = parents.iter().map(|parent| (parent.position.inserted, parent.position.complete_until));
+            // Not only its parents: when a batch is read again, one without records counts as read before those that it
+            // was made from are.
+            let before = self.before(&open.shard);
+            if before.iter().all(|before| before.is_read()) {
+                let after = before.iter().map(|before| (before.position.inserted, before.position.complete_until));
                 let after = after.reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
                 ready.push((open.due, id.clone(), after));
             }
@@ -417,15 +419,23 @@ impl<S: Stream> Reading<S> {
     /// record was read of a shard that this one was made from, this one counts from its first record on.
     fn place(&self, id: &str) -> From {
         let Some(open) = self.shards.get(id) else { return From::Oldest };
-        let (mut before, mut seen) = (open.shard.parents.iter().collect::<Vec<_>>(), BTreeSet::new());
-        while let (From::Time(_), Some(id)) = (&open.position.from, before.pop()) {
-            let Some(parent) = self.shards.get(id).filter(|_| seen.insert(id)) else { continue };
-            if matches!(parent.position.from, From::After(_)) {
-                return From::Oldest;
-            }
-            before.extend(&parent.shard.parents);
+        let had_records = |before: &Open| matches!(before.position.from, From::After(_));
+        match &open.position.from {
+            From::Time(_) if self.before(&open.shard).into_iter().any(had_records) => From::Oldest,
+            from => from.clone(),
         }
-        open.position.from.clone()
+    }
+
+    /// The shards that `shard` was made from, those that these were made from, and so on, as far as they are known.
+    fn before(&self, shard: &Shard) -> Vec<&Open> {
+        let (mut found, mut ids, mut seen) = (vec![], shard.parents.iter().collect::<Vec<_>>(), BTreeSet::new());
+        while let Some(id) = ids.pop() {
+            if let Some(open) = self.shards.get(id).filter(|_| seen.insert(id)) {
+                ids.extend(&open.shard.parents);
+                found.push(open);
+            }
+        }
+        found
     }
 
     /// Asks for the list of shards.

@@ -367,7 +367,6 @@ impl Output for Writer {
 /// A value that was put into the stream.
 #[derive(Clone, Debug)]
 struct Put {
-    shard: String,
     arrived_at: i64,
     /// The latest time of the records up to this one, of the shard and of those that it was made from. A start at a
     /// time is a place, the first record of that time or a later one, so this one lies behind it if this time isn't
@@ -442,7 +441,7 @@ impl World {
         let values = all.entry(key.into()).or_default();
         let (shard, Record { arrived_at, .. }) = put(values.len().to_string());
         let latest = self.stream.latest(&shard).unwrap();
-        values.push(Put { shard, arrived_at, latest });
+        values.push(Put { arrived_at, latest });
     }
 
     fn process(&self, harms: &[(usize, Harm)], random: Option<StdRng>, store_fails: f64) -> Running {
