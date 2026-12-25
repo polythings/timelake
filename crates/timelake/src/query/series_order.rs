@@ -12,7 +12,9 @@ use datafusion::config::ConfigOptions;
 use datafusion::datasource::provider_as_source;
 use datafusion::error::Result as DfResult;
 use datafusion::logical_expr::expr::Sort;
-use datafusion::logical_expr::{Aggregate, BinaryExpr, Extension, LogicalPlan, Operator, Window};
+use datafusion::logical_expr::{
+    Aggregate, BinaryExpr, Extension, LogicalPlan, Operator, Projection, SubqueryAlias, Window,
+};
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion::prelude::Expr;
 
@@ -92,18 +94,26 @@ fn in_time_order(aggregate: Aggregate, options: &ConfigOptions) -> DfResult<Tran
     let marked = if SERIES_ORDER.session(options) == Some(Setting::Segments) {
         mark_all(LogicalPlan::clone(input), &wants)?
     } else {
-        let mut ways = times.iter().map(|time| way_to_scan(input, column_of(time)?));
-        let way = ways.next().flatten().filter(|way| ways.all(|other| other.as_ref() == Some(way)));
-        let marked = match &way {
-            Some(way) => mark_at(LogicalPlan::clone(input), &way.children, &wants)?,
-            None => Transformed::no(LogicalPlan::clone(input)),
+        let mut origins = times.iter().map(|time| origin_of(input, column_of(time)?));
+        let origin = origins.next().flatten().filter(|time| time.role == Role::Time);
+        let origin = origin.filter(|time| origins.all(|other| other.as_ref() == Some(time)));
+        let marked = match &origin {
+            Some(time) if time.order != RowOrder::New => mark_at(LogicalPlan::clone(input), &time.children, &wants)?,
+            _ => Transformed::no(LogicalPlan::clone(input)),
         };
-        if way.is_some_and(|way| way.keeps_order) || is_in_time_order(input) {
+        if origin.as_ref().is_some_and(|time| time.order == RowOrder::Kept) || is_in_time_order(input) {
             marked
         } else {
             let sets = aggregate.group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_)));
-            let groups = if sets { vec![] } else { aggregate.group_expr.iter().map(|e| unalias(e).clone()).collect() };
-            let node = InTimeOrder { input: marked.data, time: time.clone(), groups };
+            let groups: Vec<Expr> =
+                if sets { vec![] } else { aggregate.group_expr.iter().map(|e| unalias(e).clone()).collect() };
+            let over_scan = origin.as_ref().is_some_and(|time| time.order == RowOrder::Joined);
+            let (input, mut series) = match origin {
+                Some(time) => with_series(marked.data, &time)?,
+                None => (marked.data, vec![]),
+            };
+            series.retain(|column| !groups.contains(column));
+            let node = InTimeOrder { input, time: time.clone(), groups, series, over_scan };
             Transformed::yes(LogicalPlan::Extension(Extension { node: Arc::new(node) }))
         }
     };
@@ -111,6 +121,47 @@ fn in_time_order(aggregate: Aggregate, options: &ConfigOptions) -> DfResult<Tran
         let Aggregate { group_expr, aggr_expr, schema, .. } = aggregate;
         Ok(LogicalPlan::Aggregate(Aggregate::try_new_with_schema(Arc::new(input), group_expr, aggr_expr, schema)?))
     })
+}
+
+/// `plan` and its columns with the series of the readings whose `time` is a column of it. Where the rows are in a new
+/// order, columns that it leaves out are added at the end: sorted by the series first, a group that mixes series is the
+/// error that it is without the sort, and not a number without a meaning. A join would have to put them together for
+/// queries that need no sort, too, so there they stay out.
+fn with_series(plan: LogicalPlan, time: &Origin) -> DfResult<(LogicalPlan, Vec<Expr>)> {
+    let (plan, series) = match plan {
+        LogicalPlan::Projection(p) if time.order == RowOrder::New => {
+            let below = Origin { children: time.children[1..].to_vec(), ..time.clone() };
+            let passed: HashSet<&Column> = p.expr.iter().filter_map(column_of).collect();
+            let missing = series_columns(&p.input, &below).into_iter().filter(|column| !passed.contains(column));
+            let missing: Vec<Expr> =
+                missing.enumerate().map(|(i, column)| Expr::Column(column).alias(format!("{SERIES}{i}"))).collect();
+            let plan = Projection::try_new(p.expr.into_iter().chain(missing).collect(), p.input)?;
+            (LogicalPlan::Projection(plan), None)
+        }
+        LogicalPlan::SubqueryAlias(a) => {
+            let below = Origin { children: time.children[1..].to_vec(), ..time.clone() };
+            let (input, _) = with_series(Arc::unwrap_or_clone(a.input), &below)?;
+            (LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(Arc::new(input), a.alias)?), None)
+        }
+        plan => {
+            let series = series_columns(&plan, time);
+            (plan, Some(series))
+        }
+    };
+    let series = series.unwrap_or_else(|| series_columns(&plan, time));
+    Ok((plan, series.into_iter().map(Expr::Column).collect()))
+}
+
+/// The name of a column that [`with_series`] adds, before its number.
+const SERIES: &str = "__timelake_series_";
+
+/// The columns of `plan` that are the series key of the table that `time` comes from.
+fn series_columns(plan: &LogicalPlan, time: &Origin) -> Vec<Column> {
+    let schema = plan.schema();
+    let is_series = |position: &usize| {
+        origin_at(plan, *position).is_some_and(|o| o.role == Role::Series && o.children == time.children)
+    };
+    (0..schema.fields().len()).filter(is_series).map(|i| Column::from(schema.qualified_field(i))).collect()
 }
 
 /// `window` with the Timelake scans under it read in series order, if it goes through each series in the order of time.
@@ -166,55 +217,96 @@ fn mark(node: LogicalPlan, wants: &Wants<'_>) -> Transformed<LogicalPlan> {
     Transformed::yes(LogicalPlan::TableScan(scan))
 }
 
-/// The way from a plan down to the Timelake scan whose time a column of the plan is.
-#[derive(Debug, PartialEq, Eq)]
-struct Way {
-    /// Which child to take at each plan on the way.
+/// Where a column of a plan comes from: a Timelake scan below it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Origin {
+    /// Which child to take at each plan on the way down to the scan.
     children: Vec<usize>,
-    /// Whether every plan on the way hands the rows on as they come. A join may not: it can split them by its keys, or
-    /// collect them to stream the other side.
-    keeps_order: bool,
+    /// What the column is there.
+    role: Role,
+    /// What the way up does to the order of the rows.
+    order: RowOrder,
 }
 
-/// The way from `plan` to the scan whose time `column` of it is; `None` if it is another column, or if a plan on the way
-/// makes new rows or puts them in an order of its own.
-fn way_to_scan(plan: &LogicalPlan, column: &Column) -> Option<Way> {
-    way_from(plan, plan.schema().index_of_column(column).ok()?)
+/// What a column is in the table that a scan reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    Time,
+    Series,
+    Other,
 }
 
-/// [`way_to_scan`], for the column at `position`.
-fn way_from(plan: &LogicalPlan, position: usize) -> Option<Way> {
-    let on = |child: usize, input: &LogicalPlan, position: usize| {
-        let mut way = way_from(input, position)?;
-        way.children.insert(0, child);
-        Some(way)
+/// The order of a scan's rows further up in the plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RowOrder {
+    /// Every plan on the way hands them on as they come.
+    Kept,
+    /// There is a join, which may split them by its keys, or collect them to stream the other side.
+    Joined,
+    /// They are other rows, or in an order of their own.
+    New,
+}
+
+/// Where `column` of `plan` comes from; `None` if it is computed, or not of a table's data files.
+fn origin_of(plan: &LogicalPlan, column: &Column) -> Option<Origin> {
+    origin_at(plan, plan.schema().index_of_column(column).ok()?)
+}
+
+/// [`origin_of`], for the column at `position`.
+fn origin_at(plan: &LogicalPlan, position: usize) -> Option<Origin> {
+    let from = |child: usize, order: RowOrder, input: &LogicalPlan, position: usize| {
+        let mut origin = origin_at(input, position)?;
+        origin.children.insert(0, child);
+        origin.order = origin.order.max(order);
+        Some(origin)
     };
     match plan {
         LogicalPlan::TableScan(scan) => {
             let provider = TimelakeProvider::of_scan(scan).filter(|p| p.kind() == Kind::Data)?;
-            let is_time =
-                provider.table().contract().time_column.as_ref() == Some(plan.schema().field(position).name());
-            is_time.then_some(Way { children: vec![], keeps_order: true })
+            let (contract, name) = (provider.table().contract(), plan.schema().field(position).name());
+            let role = match () {
+                () if contract.time_column.as_ref() == Some(name) => Role::Time,
+                () if contract.series_key.contains(name) => Role::Series,
+                () => Role::Other,
+            };
+            Some(Origin { children: vec![], role, order: RowOrder::Kept })
         }
         LogicalPlan::Projection(p) => {
-            on(0, &p.input, p.input.schema().index_of_column(column_of(&p.expr[position])?).ok()?)
+            let position = p.input.schema().index_of_column(column_of(&p.expr[position])?).ok()?;
+            from(0, RowOrder::Kept, &p.input, position)
         }
-        LogicalPlan::Filter(f) => on(0, &f.input, position),
-        LogicalPlan::SubqueryAlias(a) => on(0, &a.input, position),
+        LogicalPlan::Filter(f) => from(0, RowOrder::Kept, &f.input, position),
+        LogicalPlan::SubqueryAlias(a) => from(0, RowOrder::Kept, &a.input, position),
         LogicalPlan::Join(join) => {
             let left = join.left.schema().fields().len();
-            let way = match join.join_type {
-                JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => on(1, &join.right, position),
-                _ if position < left => on(0, &join.left, position),
+            match join.join_type {
+                JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
+                    from(1, RowOrder::Joined, &join.right, position)
+                }
+                _ if position < left => from(0, RowOrder::Joined, &join.left, position),
                 JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => None,
-                _ => on(1, &join.right, position - left),
-            };
-            way.map(|way| Way { keeps_order: false, ..way })
+                _ => from(1, RowOrder::Joined, &join.right, position - left),
+            }
         }
         LogicalPlan::Extension(e) if e.node.as_any().is::<AsofJoin>() => {
             let left = e.node.inputs()[0];
-            (position < left.schema().fields().len()).then(|| on(0, left, position))?
+            (position < left.schema().fields().len()).then(|| from(0, RowOrder::Kept, left, position))?
         }
+        LogicalPlan::Extension(e) if e.node.as_any().is::<InTimeOrder>() => {
+            from(0, RowOrder::New, e.node.inputs()[0], position)
+        }
+        // A DISTINCT is one, too.
+        LogicalPlan::Aggregate(a) => {
+            let position = a.input.schema().index_of_column(column_of(a.group_expr.get(position)?)?).ok()?;
+            from(0, RowOrder::New, &a.input, position)
+        }
+        LogicalPlan::Window(w) if position < w.input.schema().fields().len() => {
+            from(0, RowOrder::New, &w.input, position)
+        }
+        LogicalPlan::Sort(sort) => from(0, RowOrder::New, &sort.input, position),
+        LogicalPlan::Limit(limit) => from(0, RowOrder::New, &limit.input, position),
+        // The first of them stands for all.
+        LogicalPlan::Union(union) => from(0, RowOrder::New, union.inputs.first()?, position),
         _ => None,
     }
 }
@@ -437,6 +529,7 @@ mod tests {
             format!("{r} ORDER BY time LIMIT 1000000"),
             format!("{r} LIMIT 1000000"),
             format!("{r} WHERE time < {half} UNION ALL {r} WHERE time >= {half}"),
+            format!("{r} WHERE value < 4 UNION ALL {r} WHERE value >= 4"),
             "SELECT device, time, value, lead(value) OVER (PARTITION BY device ORDER BY time) AS n FROM iot.r".into(),
             "SELECT device, time, value, row_number() OVER (ORDER BY value) AS n FROM iot.r".into(),
             "SELECT device, date_bin('1 second', time) AS time, avg(value) AS value FROM iot.r GROUP BY 1, 2".into(),
@@ -492,7 +585,7 @@ mod tests {
         }
     }
 
-    /// Groups that hold several series have no single signal. Read from a table, that is an error, as without a join.
+    /// Groups that hold several series have no single signal. That is an error, also if the rows have to be sorted.
     #[tokio::test]
     async fn groups_of_several_series_are_an_error() {
         let (lake, _) = one_small_file().await;
@@ -503,9 +596,13 @@ mod tests {
                 "SELECT device % 1 AS all, integral(time, value) FROM iot.r GROUP BY 1",
                 "SELECT site, integral(time, value) FROM iot.r JOIN (VALUES (1, 'x'), (2, 'x')) t(d, site) ON device = d
                  GROUP BY site",
+                "SELECT integral(time, value) FROM (SELECT DISTINCT * FROM iot.r)",
+                "SELECT site, integral(time, value) FROM (SELECT DISTINCT iot.r.*, site FROM iot.r
+                 JOIN (VALUES (1, 'x'), (2, 'x')) t(d, site) ON device = d) s GROUP BY site",
             ] {
-                let err = answer(&s, sql).await.unwrap_err().to_string();
-                assert!(err.contains("overlap in time"), "{partitions} partitions, {sql}: {err}");
+                let got = answer(&s, sql).await.map_err(|e| e.to_string());
+                let is_error = got.as_ref().is_err_and(|e| e.contains("overlap in time"));
+                assert!(is_error, "{partitions} partitions, {sql}: {got:?}");
             }
         }
     }

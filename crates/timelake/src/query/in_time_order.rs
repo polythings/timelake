@@ -51,6 +51,11 @@ pub(super) struct InTimeOrder {
     pub(super) time: Expr,
     /// Empty if there is one group, or if the aggregate has several sets of them.
     pub(super) groups: Vec<Expr>,
+    /// The columns with the series of the rows, as far as they are known, that aren't in the groups: the time counts
+    /// within each series, so that a group that has several shows it.
+    pub(super) series: Vec<Expr>,
+    /// Whether the rows are those of a scan in series order, joined with others.
+    pub(super) over_scan: bool,
 }
 
 impl UserDefinedLogicalNodeCore for InTimeOrder {
@@ -67,7 +72,7 @@ impl UserDefinedLogicalNodeCore for InTimeOrder {
     }
 
     fn expressions(&self) -> Vec<Expr> {
-        std::iter::once(&self.time).chain(&self.groups).cloned().collect()
+        std::iter::once(&self.time).chain(&self.groups).chain(&self.series).cloned().collect()
     }
 
     fn prevent_predicate_push_down_columns(&self) -> HashSet<String> {
@@ -75,16 +80,18 @@ impl UserDefinedLogicalNodeCore for InTimeOrder {
     }
 
     fn fmt_for_explain(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let order: Vec<String> = self.series.iter().chain([&self.time]).map(ToString::to_string).collect();
         let groups: Vec<String> = self.groups.iter().map(ToString::to_string).collect();
-        write!(f, "InTimeOrder: {}, groups [{}]", self.time, groups.join(", "))
+        write!(f, "InTimeOrder: {}, groups [{}]", order.join(", "), groups.join(", "))
     }
 
     fn with_exprs_and_inputs(&self, mut exprs: Vec<Expr>, mut inputs: Vec<LogicalPlan>) -> DfResult<Self> {
-        if exprs.len() != self.groups.len() + 1 || inputs.len() != 1 {
-            return internal_err!("rows in the order of their time have one input, a time, and groups");
+        if exprs.len() != 1 + self.groups.len() + self.series.len() || inputs.len() != 1 {
+            return internal_err!("rows in the order of their time have one input, a time, groups, and a series");
         }
+        let series = exprs.split_off(1 + self.groups.len());
         let groups = exprs.split_off(1);
-        Ok(Self { input: inputs.swap_remove(0), time: exprs.swap_remove(0), groups })
+        Ok(Self { input: inputs.swap_remove(0), time: exprs.swap_remove(0), groups, series, ..self.clone() })
     }
 
     fn necessary_children_exprs(&self, output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
@@ -112,17 +119,24 @@ impl ExtensionPlanner for InTimeOrderPlanner {
             return internal_err!("rows in the order of their time have one input");
         };
         let physical = |e: &Expr| planner.create_physical_expr(e, logical.schema(), session, planning_ctx);
-        let groups = node.groups.iter().map(physical).collect::<DfResult<_>>()?;
-        let needs = Needs { time: physical(&node.time)?, groups, partitions: session.config().target_partitions() };
+        let needs = Needs {
+            time: physical(&node.time)?,
+            groups: node.groups.iter().map(physical).collect::<DfResult<_>>()?,
+            series: node.series.iter().map(physical).collect::<DfResult<_>>()?,
+            over_scan: node.over_scan,
+            partitions: session.config().target_partitions(),
+        };
         Ok(Some(Arc::new(InTimeOrderExec::new(Arc::clone(input), needs))))
     }
 }
 
-/// What an [`InTimeOrderExec`] is for: rows in the order of `time` within each of `groups`.
+/// What an [`InTimeOrderExec`] is for: rows in the order of `time` within each of `groups`, and there in each `series`.
 #[derive(Clone, Debug)]
 struct Needs {
     time: Arc<dyn PhysicalExpr>,
     groups: Vec<Arc<dyn PhysicalExpr>>,
+    series: Vec<Arc<dyn PhysicalExpr>>,
+    over_scan: bool,
     /// How many partitions it has at least.
     partitions: usize,
 }
@@ -139,7 +153,7 @@ struct InTimeOrderExec {
 
 impl InTimeOrderExec {
     fn new(input: Arc<dyn ExecutionPlan>, needs: Needs) -> Self {
-        let as_read = in_series_order(input.as_ref());
+        let as_read = needs.over_scan && in_series_order(input.as_ref());
         let mut properties = Arc::clone(input.properties());
         if properties.output_partitioning().partition_count() < needs.partitions {
             let partitioning = Partitioning::UnknownPartitioning(needs.partitions);
@@ -148,16 +162,17 @@ impl InTimeOrderExec {
         Self { input, needs, as_read, properties }
     }
 
-    /// The order it needs: that of the time, or if the input has it already, group after group, each by the time.
+    /// The order it needs: that of the time in each series, or if the input has it already, group after group.
     fn order(&self) -> Option<LexRequirement> {
         let ascending = SortOptions { descending: false, nulls_first: false };
         let time = PhysicalSortRequirement::new(Arc::clone(&self.needs.time), Some(ascending));
-        let groups = self.needs.groups.iter().map(|group| PhysicalSortRequirement::new(Arc::clone(group), None));
-        let by_group = LexRequirement::new(groups.chain([time.clone()]));
+        let any = |e: &Arc<dyn PhysicalExpr>| PhysicalSortRequirement::new(Arc::clone(e), None);
+        let in_series: Vec<_> = self.needs.series.iter().map(any).chain([time]).collect();
+        let by_group = LexRequirement::new(self.needs.groups.iter().map(any).chain(in_series.clone()));
         let has = |order: &LexRequirement| {
             self.input.equivalence_properties().ordering_satisfy_requirement(order.clone()).unwrap_or(false)
         };
-        by_group.filter(has).or_else(|| LexRequirement::new([time]))
+        by_group.filter(has).or_else(|| LexRequirement::new(in_series))
     }
 }
 
@@ -183,19 +198,20 @@ fn in_series_order(plan: &dyn ExecutionPlan) -> bool {
     if keeps_order {
         return in_series_order(plan.children()[0].as_ref());
     }
-    // The parts of one scan: a subquery's own `UNION ALL` has no scan in series order below it.
+    // The parts of one scan.
     plan.is::<EmptyExec>()
         || plan.is::<UnionExec>() && plan.children().iter().all(|part| in_series_order(part.as_ref()))
 }
 
 impl DisplayAs for InTimeOrderExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Needs { time, groups, .. } = &self.needs;
+        let Needs { time, groups, series, .. } = &self.needs;
         if self.as_read {
             return write!(f, "InTimeOrderExec: {time}, as read");
         }
+        let order: Vec<String> = series.iter().chain([time]).map(ToString::to_string).collect();
         let groups: Vec<String> = groups.iter().map(ToString::to_string).collect();
-        write!(f, "InTimeOrderExec: {time}, groups [{}]", groups.join(", "))
+        write!(f, "InTimeOrderExec: {}, groups [{}]", order.join(", "), groups.join(", "))
     }
 }
 
@@ -245,7 +261,8 @@ impl ExecutionPlan for InTimeOrderExec {
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
     ) -> DfResult<TreeNodeRecursion> {
-        apply_expression_roots(self.needs.groups.iter().chain([&self.needs.time]), f)
+        let Needs { time, groups, series, .. } = &self.needs;
+        apply_expression_roots(groups.iter().chain(series).chain([time]), f)
     }
 
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> DfResult<SendableRecordBatchStream> {
