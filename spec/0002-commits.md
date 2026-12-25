@@ -299,6 +299,10 @@ gave up had only been unlucky ten times, and its caller had to send the rows aga
 - Dropping a table, and the reads that start over because another process changed what they read, still try ten times.
 - Considered: more attempts, or longer waits after several lost races. Longer waits let others go first, and don't change
   when to give up.
+- Measured on S3 with 8 and 16 writers, each in a process of its own: a wait that doesn't grow (5 to 50 ms, or 0 to 250),
+  and one that shrinks again after four attempts. None was better by more than two rounds of the same shape differ, and
+  each sent more requests in at least three of four cases
+  ([#557](https://github.com/polythings/timelake/issues/557) has the numbers). So the wait stays as it is.
 
 ### What a lost attempt leaves to the next one (2026-12-25)
 
