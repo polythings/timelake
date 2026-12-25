@@ -80,7 +80,7 @@ pub async fn assert_usable(lake: &Lake) {
 /// What another engine does to a table's columns, as they are in its metadata.
 pub type Change = fn(&mut Vec<Value>);
 
-/// Commits a new schema for `iot.r` made from its fields, the way another engine does.
+/// Commits a new schema for `table` made from its fields, the way another engine does.
 pub fn change_fields(dir: &tempfile::TempDir, table: &Table, change: Change) {
     change_metadata(dir, table, |metadata| {
         let schemas = metadata["schemas"].as_array().unwrap();
@@ -94,14 +94,15 @@ pub fn change_fields(dir: &tempfile::TempDir, table: &Table, change: Change) {
     });
 }
 
-/// Commits changed metadata for `iot.r`, which `table` is the newest version of.
+/// Commits changed metadata for the table that `table` is the newest version of.
 pub fn change_metadata(dir: &tempfile::TempDir, table: &Table, change: impl FnOnce(&mut Value)) {
-    let file = |version: u64| dir.path().join(format!("iot/r/metadata/v{version}.metadata.json"));
+    let folder = dir.path().join(table.name().to_string().replace('.', "/")).join("metadata");
+    let file = |version: u64| folder.join(format!("v{version}.metadata.json"));
     let version = table.version();
     let mut metadata: Value = serde_json::from_slice(&std::fs::read(file(version)).unwrap()).unwrap();
     change(&mut metadata);
     std::fs::write(file(version + 1), metadata.to_string()).unwrap();
-    std::fs::write(dir.path().join("iot/r/metadata/version-hint.text"), (version + 1).to_string()).unwrap();
+    std::fs::write(folder.join("version-hint.text"), (version + 1).to_string()).unwrap();
 }
 
 pub async fn rows(s: &Session, sql: &str) -> Vec<RecordBatch> {

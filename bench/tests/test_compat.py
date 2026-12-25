@@ -102,6 +102,28 @@ def test_a_file_that_a_refused_maintenance_deletes_is_noticed(
     ]
 
 
+def test_a_rollup_may_go_out_of_use_after_a_drop_without_a_record_if_its_buckets_stay(
+    cases: compat.Cases, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = compat.Case(cases, "rewritten-history-half", "arrow", "kept-changed")
+    cases.bucket.restore({})
+    for step in ("create", "append", "maintain", "cut:medium", "append", "maintain"):
+        assert case.step("main", step)
+    assert case.step("other", "change")
+    error = {"error": f"ValueError: {compat.OUT_OF_USE}"}
+    monkeypatch.setattr(cases.process("main"), "call", lambda *_: error)
+    assert not case.unrecorded
+    assert case.step("main", "maintain")
+    assert [p.what[:43] for p in case.result.wrong] == ["out of use, although every drop is recorded"]
+    case.unrecorded, case.result.problems = True, []
+    assert case.step("main", "maintain")
+    assert case.result.problems == []
+    assert case.history
+    del case.history.buckets[min(case.history.buckets)]
+    assert case.step("main", "maintain")
+    assert [p.step for p in case.result.problems] == ["changed, rollup files after maintain"]
+
+
 def test_maintenance_that_fails_after_an_append_is_noticed(cases: compat.Cases) -> None:
     case = compat.Case(cases, "automatic", "arrow", "cached")
     cases.bucket.restore({})
@@ -399,8 +421,6 @@ def test_a_known_issue_explains_only_what_follows_from_it(
         ("main: rekeyed, arrow, changed-back-merged: changed back, check days", [ONE_DAY | {"n": 3}], [ONE_DAY], 407),
         ("main: rekeyed, arrow, changed-back-merged: changed back, check days", [ONE_DAY | {"n": 1}], [ONE_DAY], 0),
         ("main: rekeyed, arrow, changed-back-merged: changed back, check days", [OTHER_DAY | {"n": 3}], [ONE_DAY], 0),
-        ("main: swapped-rollup, arrow: changed, check rollup", [ONE_DAY | {"total": 9.0}], [ONE_DAY], 292),
-        ("main: swapped-rollup, arrow: changed, check rollup", [ONE_DAY | {"n": 1}], [ONE_DAY], 0),
         ("release: wider, arrow: changed, check latest", [{"temp": 0.0}], [{"temp": 1.0}], 400),
     ],
 )
@@ -481,12 +501,6 @@ SHOWN = {
     277: ("day", "arrow", "dropped-unmarked", shown("main", "hidden, check latest", OTHER, ONE)),
     400: ("wider", "arrow", "changed", shown("release", "changed, check latest", OTHER, ONE)),
     288: ("added-field", "arrow", "changed", compat.Problem("main", "changed, append", CANT)),
-    292: (
-        "swapped-rollup",
-        "arrow",
-        "changed",
-        shown("main", "changed, check rollup table", ONE_DAY, ONE_DAY | {"total": 9.0}),
-    ),
     342: ("rekeyed", "arrow", "changed-back", shown("release", "changed back, check count", OTHER, ONE)),
     406: ("rekeyed", "arrow", "changed-back", shown("main", "changed back, check latest", OTHER, ONE)),
     407: ("rekeyed", "arrow", "changed-back-merged", shown("main", "changed back, check count", OTHER, ONE)),
@@ -496,12 +510,6 @@ SHOWN = {
     370: ("history-day", "arrow", "kept-late", shown("main", "check days", OTHER, ONE)),
     374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
     372: ("numbers", "arrow", "cached", compat.Problem("release's client", "check rows", NO_KEYS)),
-    409: (
-        "rewritten-history-week",
-        "arrow",
-        "kept-changed",
-        shown("main", "changed, rollup files after maintain", ONE_DAY, ONE_DAY | {"n": 4}),
-    ),
 }
 """How each known issue shows: the table, its head, and the order, and who does what wrong.
 
