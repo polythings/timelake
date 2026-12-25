@@ -10,7 +10,8 @@ use super::rewritten::rewrite_with;
 use super::tests::{check_answers, create_rollup, days, days_ago, stored};
 use super::*;
 use crate::testing::{
-    Cut, FaultyStore, Op, answer, batch, change_metadata, faulty_lake, no_maintenance, opts, reopen, schema,
+    Cut, FaultyStore, Op, answer, away_from_midnight, batch, change_metadata, faulty_lake, no_maintenance, opts,
+    reopen, schema,
 };
 use crate::{MaintainOptions, Session, TableOptions};
 
