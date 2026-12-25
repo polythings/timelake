@@ -127,6 +127,11 @@ export interface MaintainReport {
   objectsKept: number
   /** Files no snapshot uses any more in another store than the table, where another engine added them from: left alone. */
   objectsOutside: number
+  /**
+   * Files with batch ids that another program had deleted, now replaced by empty ones: the batches that were in them
+   * count as new. Only a run by itself looks for them, not the maintenance after an append.
+   */
+  batchIdFilesLost: number
   /** Time the run took. */
   seconds: number
   /** The table version after maintenance. */
