@@ -6,6 +6,10 @@
 //! snapshot it reflects. A refresh recomputes the buckets covered by raw data files committed since
 //! then and appends them; dedup on read keeps the newest copy of each bucket.
 
+mod columns;
+#[cfg(test)]
+mod rewritten;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::ops::Range;
@@ -14,7 +18,9 @@ use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::DataType;
+use futures::StreamExt;
 use timelake_format::history::Commit;
+use timelake_format::rollup::RollupFieldIds;
 use timelake_format::{Chunk, Contract, duration_micros};
 
 use crate::TableName;
@@ -22,12 +28,17 @@ use crate::alter::{update_properties, with_properties};
 use crate::append::AppendOptions;
 use crate::commit::{Change, commit, publish_retrying, rebase};
 use crate::error::{Error, Result};
+use crate::info::RollupInfo;
 use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge};
 use crate::storage::Uploads;
 use crate::table::{LiveEntry, Table};
+use crate::upgrade::build_index;
 use crate::write::file_partition;
 use crate::{format_duration, parse_duration, property, summary};
+
+use columns::CREATE_AGAIN;
+pub(crate) use columns::field_ids;
 
 /// Rows a refresh appends per commit, at most about.
 const ROWS_PER_COMMIT: usize = 1 << 20;
@@ -87,6 +98,18 @@ impl Definition {
     }
 }
 
+/// What `table` is a rollup of; `None` if it isn't one.
+pub(crate) async fn info(table: &Table) -> Result<Option<RollupInfo>> {
+    let Ok(def) = Definition::of(table) else { return Ok(None) };
+    let problem = match table.lake().load(&def.source).await {
+        Ok(raw) => refreshable(&def, &raw, table).err(),
+        Err(e) => Some(e),
+    };
+    let problem = problem.map(|e| e.to_string());
+    let width = Duration::from_micros(u64::try_from(def.width).unwrap_or_default());
+    Ok(Some(RollupInfo { source: def.source.to_string(), bucket: format_duration(width), problem }))
+}
+
 /// What of its raw table a refreshed rollup reflects, as its snapshot summary records it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reflects {
@@ -95,6 +118,8 @@ pub(crate) enum Reflects {
     Nothing,
     /// The raw table's snapshot with this id and sequence number.
     Snapshot { id: i64, sequence: i64 },
+    /// Nothing tells: another program wrote to the rollup last, and didn't carry the record over.
+    Unknown,
 }
 
 impl Reflects {
@@ -104,19 +129,21 @@ impl Reflects {
 
     /// What `rollup` reflects; `None` if it was never refreshed.
     pub(crate) fn of(rollup: &Table) -> Option<Self> {
-        let sequence: i64 = rollup.summary_value(summary::ROLLUP_SOURCE_SEQUENCE)?.parse().ok()?;
+        rollup.current_snapshot()?;
+        let sequence = rollup.summary_value(summary::ROLLUP_SOURCE_SEQUENCE).and_then(|s| s.parse().ok());
         let id = rollup.summary_value(summary::ROLLUP_SOURCE_SNAPSHOT).and_then(|s| s.parse().ok());
-        match id {
-            Some(id) if sequence >= 0 => Some(Self::Snapshot { id, sequence }),
-            _ => Some(Self::Nothing),
-        }
+        Some(match (id, sequence) {
+            (_, None) => Self::Unknown,
+            (Some(id), Some(sequence)) if sequence >= 0 => Self::Snapshot { id, sequence },
+            _ => Self::Nothing,
+        })
     }
 
     /// The raw table's data files committed after this sequence number are new to the rollup;
     /// `None` when all are.
     pub(crate) fn sequence(self) -> Option<i64> {
         match self {
-            Self::Nothing => None,
+            Self::Nothing | Self::Unknown => None,
             Self::Snapshot { sequence, .. } => Some(sequence),
         }
     }
@@ -124,7 +151,7 @@ impl Reflects {
     /// The snapshot summary properties that record this.
     fn record(self) -> HashMap<String, String> {
         let (id, sequence) = match self {
-            Self::Nothing => (Self::NOTHING.0.to_string(), Self::NOTHING.1.to_string()),
+            Self::Nothing | Self::Unknown => (Self::NOTHING.0.to_string(), Self::NOTHING.1.to_string()),
             Self::Snapshot { id, sequence } => (id.to_string(), sequence.to_string()),
         };
         HashMap::from([
@@ -135,10 +162,15 @@ impl Reflects {
 }
 
 /// Whether the raw table snapshot `rollup` reflects is in the history of `raw`'s current snapshot.
-/// `false` after a rollback past it: the rollup may hold rows the raw table no longer has. When
-/// expiry has removed the snapshots in between, the table's record of rollbacks tells.
+/// `false` after a rollback past it: the rollup may hold rows the raw table no longer has. So it may
+/// if nothing tells what it reflects. When expiry has removed the snapshots in between, the table's
+/// record of rollbacks tells.
 pub(crate) fn in_history(raw: &Table, rollup: &Table) -> bool {
-    let Some(Reflects::Snapshot { id, sequence }) = Reflects::of(rollup) else { return true };
+    let (id, sequence) = match Reflects::of(rollup) {
+        Some(Reflects::Snapshot { id, sequence }) => (id, sequence),
+        Some(Reflects::Unknown) => return false,
+        Some(Reflects::Nothing) | None => return true,
+    };
     let metadata = raw.metadata();
     let mut snapshot = metadata.current_snapshot();
     while let Some(s) = snapshot {
@@ -186,10 +218,15 @@ pub(crate) fn changed(raw: &Table, files: &[LiveEntry], after: Option<i64>, widt
 /// The time that the partitions `files` of `table` are in cover. `None` if one of them is in none: retention drops
 /// nothing then.
 pub(crate) fn partitions(table: &Table, files: &[LiveEntry]) -> Option<Ranges> {
-    let chunk = table.contract().chunk?;
+    table.contract().chunk?;
     let partitions: Option<HashSet<i32>> = files.iter().map(|f| file_partition(&f.data_file)).collect();
-    let span = |p| Some(chunk.start_micros(p).ok()?..chunk.end_micros(p).ok()?);
-    partitions?.into_iter().map(span).collect::<Option<_>>().map(merge)
+    partitions?.into_iter().map(|p| partition_times(table, p)).collect::<Option<_>>().map(merge)
+}
+
+/// The time that a partition of `table` covers.
+fn partition_times(table: &Table, partition: i32) -> Option<Range<i64>> {
+    let chunk = table.contract().chunk?;
+    Some(chunk.start_micros(partition).ok()?..chunk.end_micros(partition).ok()?)
 }
 
 /// The times that `raw` may have dropped, by its live `files`: those without a partition, each up to the partition
@@ -396,7 +433,15 @@ pub(crate) async fn rows_rollups_lack(raw: &Table, dropped: &[LiveEntry]) -> u64
 
 /// The start of the first bucket that `rollup` can still take rows of `files`, a part of the files of `raw`, for.
 /// `None` if it has all of them, or has them left out for good, since `raw` has dropped other rows of their buckets.
-fn lacks_from(raw: &Table, rollup: &Table, width: i64, files: &[LiveEntry]) -> Option<i64> {
+fn lacks_from(raw: &Table, (rollup, def): (&Table, &Definition), files: &[LiveEntry]) -> Option<i64> {
+    if files.is_empty() {
+        return None;
+    }
+    if field_ids(def, raw, rollup).is_err() {
+        // The rollup that is created in its place needs all rows.
+        return Some(i64::MIN);
+    }
+    let width = def.width;
     // After a rollback, it is computed again from all there is.
     let after = in_history(raw, rollup).then(|| Reflects::of(rollup).and_then(Reflects::sequence)).flatten();
     let taken_from = after.and(raw.contract().dropped_before).map_or(i64::MIN, |t| ceil(t, width));
@@ -426,7 +471,7 @@ pub(crate) async fn lacking(raw: &Table, mode: RollupRefresh, expired: &[LiveEnt
     let lacking = names(raw).map(|rollup| async move {
         let from = match listed(raw, raw.lake().table(&rollup).await) {
             Ok(Some((t, _))) if mode == RollupRefresh::Due && t.contract().rollup_refresh_interval.is_none() => None,
-            Ok(Some((t, def))) => lacks_from(raw, &t, def.width, expired),
+            Ok(Some((t, def))) => lacks_from(raw, (&t, &def), expired),
             Ok(None) => None,
             Err(_) => Some(i64::MIN),
         };
@@ -482,7 +527,7 @@ async fn to_refresh(raw: &Table, mode: RollupRefresh, expired: &[LiveEntry]) -> 
             Ok(rollup) => {
                 let (t, def) = rollup?;
                 let last_chance =
-                    t.contract().rollup_refresh_interval.is_some() && lacks_from(raw, &t, def.width, expired).is_some();
+                    t.contract().rollup_refresh_interval.is_some() && lacks_from(raw, (&t, &def), expired).is_some();
                 (def.width, last_chance, unsure(raw, &t, def.width).await.unwrap_or(true))
             }
             // The refresh finds out what is wrong with it.
@@ -543,46 +588,93 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
         let recorded = if unsure(&raw, &rollup, def.width).await? { begin_record(&raw).await? } else { None };
         recorded.unwrap_or(raw)
     };
+    let ids = refreshable(&def, &raw, &rollup)?;
     let Some(snapshot) = raw.current_snapshot() else { return Ok(done) };
     let (snapshot_id, sequence) = (snapshot.snapshot_id(), snapshot.sequence_number());
+    let reflected = Reflects::of(&rollup);
     // Raw files committed after this sequence number are new to the rollup (all for `None`).
-    let mut after = Reflects::of(&rollup).and_then(Reflects::sequence);
-    if !in_history(&raw, &rollup) {
-        // The raw table went back (a rollback): start over, recording that nothing is reflected
-        // yet, so routing reads the raw table until the rollup is computed again.
-        let removed = rollup.files().await?.to_vec();
-        let change = Change::Delete { removed, lvi_cutoff: Some(i64::MAX), dropped_before: None };
-        rollup = commit(&rollup, change, Reflects::Nothing.record(), Uploads::default()).await?.0;
-        after = None;
-    } else if after.is_some_and(|r| r >= sequence) {
+    let mut after = reflected.and_then(Reflects::sequence);
+    // The raw table went back (a rollback): the rollup has rows that it hasn't. Or nothing tells whether it has.
+    let rolled_back = !in_history(&raw, &rollup);
+    // Timelake 0.7.0 or older, or another program, wrote to one of the tables, and mixed up no columns.
+    let unsaid = rollup.summary_value(summary::ROLLUP_FIELD_IDS).is_none() || after < Some(raw.by_field_id_after());
+    if !rolled_back && !unsaid && after.is_some_and(|r| r >= sequence) {
         return Ok(done);
     }
+    if created_after(&rollup).is_some_and(|created| sequence < created) {
+        // The raw table went back to before the rollup was created, so it can get rows that were dropped in between.
+        rollup = update_properties(&rollup, |rollup| {
+            let created = created_after(rollup).map_or(sequence, |created| created.min(sequence));
+            Ok((vec![(property::ROLLUP_CREATED_AFTER.into(), created.to_string())], vec![]))
+        })
+        .await?;
+    }
     let files = raw.files().await?;
-    let changed = changed(&raw, &files, after, def.width);
+    let mut buckets = if rolled_back { None } else { changed(&raw, &files, after, def.width) };
     // A bucket the raw table has dropped rows of stays as an earlier refresh computed it: computed again, from a
     // reading that arrived late, it would lose the rest. The first refresh takes what there is.
-    let from = after.and(raw.contract().dropped_before).filter(|end| *end > -FAR).map(|end| ceil(end, def.width));
-    if let Some(from) = from {
+    let dropped = raw.contract().dropped_before.filter(|end| *end > -FAR && was_complete(&raw, &rollup));
+    let from = dropped.map(|end| ceil(end, def.width));
+    if let (Some(from), Some(after)) = (from, after) {
         done.skipped = rows_before(&raw, &files, after, from).await?;
     }
-    let windows: Vec<Option<Range<i64>>> = match (changed, from) {
+    if rolled_back {
+        rollup = start_over(&rollup, from).await?;
+        after = None;
+        buckets = changed(&raw, &files, None, def.width);
+    }
+    if reflected.is_some()
+        && after.is_none()
+        && rollup.last_value_index().is_none()
+        && !rollup.files().await?.is_empty()
+    {
+        // Starting over took it, also in an earlier run that stopped after that. In an empty rollup, the next append
+        // begins it.
+        rollup = build_index(&rollup).await?;
+    }
+    let windows: Vec<Option<Range<i64>>> = match (buckets, from) {
         (Some(ranges), Some(from)) => each(windows(&starting_at(ranges, from), def.width)),
         (Some(ranges), None) => each(windows(&ranges, def.width)),
         // No time bounds on a changed file: recompute everything, in one query.
         (None, from) => vec![from.map(|from| from..i64::MAX)],
     };
-    let record = Reflects::Snapshot { id: snapshot_id, sequence }.record();
-    if windows.is_empty() && done.skipped > 0 {
+    let mut record = Reflects::Snapshot { id: snapshot_id, sequence }.record();
+    record.insert(summary::ROLLUP_FIELD_IDS.into(), ids.to_string());
+    if windows.is_empty() && (done.skipped > 0 || reflected.is_some() && (unsaid || after.is_none())) {
         // Nothing to compute, but recorded, so that the next refresh doesn't look at these rows again.
         let nothing = Change::Delete { removed: vec![], lvi_cutoff: None, dropped_before: None };
         commit(&rollup, nothing, record, Uploads::default()).await?;
         return Ok(done);
     }
-    let session = crate::query::refresh_session(lake, raw.name(), name).await?;
-    let mut pending: Vec<RecordBatch> = vec![];
+    done.rows = compute(rollup, &raw, &def, &windows, record).await?;
+    Ok(done)
+}
+
+/// Whether a refresh of `rollup` has finished before. A first one that stopped after some of its commits has recorded that
+/// the rollup reflects nothing. So does one that starts over. But [`create`] adds a rollup to the list of `raw` only once
+/// all of its rows are there.
+fn was_complete(raw: &Table, rollup: &Table) -> bool {
+    match Reflects::of(rollup) {
+        None => false,
+        Some(Reflects::Nothing) => raw.contract().rollups.contains(&rollup.name().to_string()),
+        Some(Reflects::Snapshot { .. } | Reflects::Unknown) => true,
+    }
+}
+
+/// Computes the buckets of `rollup` in `windows` (all for `None`) from `raw`, and appends them. With the last ones goes
+/// `record`, what the rollup reflects then. Returns the number of rows.
+async fn compute(
+    mut rollup: Table,
+    raw: &Table,
+    def: &Definition,
+    windows: &[Option<Range<i64>>],
+    record: HashMap<String, String>,
+) -> Result<u64> {
+    let session = crate::query::refresh_session(raw.lake(), raw.name(), rollup.name()).await?;
+    let (mut pending, mut rows) = (Vec::<RecordBatch>::new(), 0);
     for (i, window) in windows.iter().enumerate() {
         let ranges = window.clone().map(|w| vec![w]);
-        let frame = crate::query::rollup_frame(&session, &raw, &def, ranges.as_deref())?;
+        let frame = crate::query::rollup_frame(&session, raw, def, ranges.as_deref())?;
         if i == 0 {
             same_states(&rollup, frame.schema().as_arrow())?;
         }
@@ -594,33 +686,113 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
             continue;
         }
         // Only the last commit records the raw snapshot: until then, the rollup's record still
-        // names the older snapshot, so the buckets written so far count as changed.
-        let properties = if last { record.clone() } else { HashMap::new() };
+        // names the older snapshot, so the buckets written so far count as changed. The first one of
+        // a new rollup says that it reflects nothing: without a record, it would be another program's.
+        let mut properties = record.clone();
+        if !last {
+            properties.extend(Reflects::Nothing.record());
+            properties.retain(|_, _| rollup.current_snapshot().is_none());
+        }
         let (next, result) =
             rollup.append(&std::mem::take(&mut pending), AppendOptions { properties, ..Default::default() }).await?;
         rollup = next;
-        done.rows += u64::try_from(result.rows).unwrap_or(u64::MAX);
+        rows += u64::try_from(result.rows).unwrap_or(u64::MAX);
     }
-    Ok(done)
+    Ok(rows)
+}
+
+/// Takes the buckets from `from` on (all of them for `None`) out of `rollup`, and records that it reflects nothing yet:
+/// routing reads the raw table until the rollup is computed again. The buckets before that stay, since the raw table
+/// has dropped rows of them. The last-value index goes: buckets that another process adds meanwhile stay too, and it
+/// wouldn't have them.
+async fn start_over(rollup: &Table, from: Option<i64>) -> Result<Table> {
+    let from = from.unwrap_or(-FAR);
+    let id = rollup.time_field_id();
+    let bounds = |f: &LiveEntry| id.map_or((None, None), |id| f.time_bounds(id));
+    let files = rollup.files().await?;
+    let removed: Vec<_> = files.iter().filter(|f| bounds(f).1.is_none_or(|last| last >= from)).cloned().collect();
+    let first = removed.iter().map(|f| bounds(f).0.unwrap_or(-FAR)).min().filter(|first| *first < from);
+    let mut rollup = rollup.clone();
+    if let Some(first) = first {
+        // Some of the files hold buckets of both kinds. Those that stay are written again before the files go, so that
+        // a run that stops in between has only written them twice.
+        let mut kept = crate::query::rows_in(&rollup, first..from).await?;
+        let (mut pending, mut rows) = (vec![], 0);
+        while let Some(batch) = kept.next().await {
+            let batch = batch?;
+            rows += batch.num_rows();
+            pending.push(batch);
+            if rows >= ROWS_PER_COMMIT {
+                rollup = write_again(&rollup, &std::mem::take(&mut pending)).await?;
+                rows = 0;
+            }
+        }
+        rollup = write_again(&rollup, &pending).await?;
+    }
+    let change = Change::Delete { removed, lvi_cutoff: None, dropped_before: None };
+    Ok(commit(&rollup, change, Reflects::Nothing.record(), Uploads::default()).await?.0)
+}
+
+/// Appends rows that `rollup` already has, without maintenance: it would merge them into the files they are from.
+async fn write_again(rollup: &Table, rows: &[RecordBatch]) -> Result<Table> {
+    Ok(rollup.append(rows, AppendOptions { maintain: Some(false), ..Default::default() }).await?.0)
+}
+
+/// The field ids of the columns of `rollup`, defined by `def`, if it can be refreshed from `raw`. Otherwise an error
+/// that says why not. If another program wrote to the rollup last, a refresh has to start it over. So there has to be a
+/// record then of all partitions that `raw` has dropped since the rollup got its first rows.
+fn refreshable(def: &Definition, raw: &Table, rollup: &Table) -> Result<RollupFieldIds> {
+    let ids = field_ids(def, raw, rollup)?;
+    if Reflects::of(rollup) != Some(Reflects::Unknown) || drops_are_recorded(raw, rollup) {
+        return Ok(ids);
+    }
+    let (name, raw) = (rollup.name(), raw.name());
+    Err(Error::invalid(format!(
+        "rollup {name}: another program wrote to it last, so nothing tells which rows of {raw} it has. To compute it \
+         again could lose buckets, since partitions of {raw} can have been dropped without a record after it was \
+         created{CREATE_AGAIN}, and copy its rows to another table first if you need the old ones"
+    )))
+}
+
+/// Whether `raw` has a record of each partition that was dropped since `rollup` was created. If there was one then, this
+/// version has added each drop to it. An earlier release or another program can drop some without a word, but not
+/// without a commit that [`Table::by_field_id_after`] knows of. If the rollup was created from a snapshot that a
+/// rollback took out of the history, it can have rows that were dropped on the way to the current one.
+fn drops_are_recorded(raw: &Table, rollup: &Table) -> bool {
+    let recorded = |created| raw.by_field_id_after() <= created && !raw.contract().rolled_back.contains(created);
+    raw.contract().dropped_before.is_some() && created_after(rollup).is_some_and(recorded)
+}
+
+/// The sequence number of the raw table's snapshot that `rollup` was created from, or of the oldest one that a refresh
+/// has read since. `None` if an earlier release created it, or if the raw table had no record of drops then.
+fn created_after(rollup: &Table) -> Option<i64> {
+    rollup.metadata().properties().get(property::ROLLUP_CREATED_AFTER)?.parse().ok()
 }
 
 /// Whether the next refresh of `rollup` has to know what an earlier release dropped of `raw`, which has no record of
-/// it: one of the rows it would take is older than a time without a partition, or than the retention.
+/// it: one of the rows it would take is older than a time without a partition, or than the retention. After a rollback
+/// of `raw`, it takes all rows.
 async fn unsure(raw: &Table, rollup: &Table, width: i64) -> Result<bool> {
-    if raw.contract().dropped_before.is_some() || !in_history(raw, rollup) {
+    if raw.contract().dropped_before.is_some() {
         return Ok(false);
     }
-    let Some(after) = Reflects::of(rollup).and_then(Reflects::sequence) else { return Ok(false) };
+    let Some(reflected) = Reflects::of(rollup) else { return Ok(false) };
+    if reflected == Reflects::Unknown {
+        // [`refreshable`] goes by the record alone.
+        return Ok(false);
+    }
     let files = raw.files().await?;
-    let Some(oldest) = oldest_changed(raw, &files, after, width) else { return Ok(false) };
+    let after = reflected.sequence().filter(|_| in_history(raw, rollup));
+    let oldest = if in_history(raw, rollup) { oldest_changed(raw, &files, after, width) } else { Some(i64::MIN) };
+    let Some(oldest) = oldest else { return Ok(false) };
     let past = raw.contract().kept_from(chrono::Utc::now().timestamp_micros()).is_some_and(|t| oldest < t);
-    Ok(past || dropped_spans(raw, &files).iter().any(|span| span.end > oldest))
+    Ok(past || after.is_some() && dropped_spans(raw, &files).iter().any(|span| span.end > oldest))
 }
 
 /// The start of the oldest bucket of `width` that `files` of `raw` committed after sequence number `after` have rows
-/// in.
-fn oldest_changed(raw: &Table, files: &[LiveEntry], after: i64, width: i64) -> Option<i64> {
-    changed(raw, files, Some(after), width).map_or(Some(i64::MIN), |ranges| ranges.first().map(|r| r.start))
+/// in (all files for `None`).
+fn oldest_changed(raw: &Table, files: &[LiveEntry], after: Option<i64>, width: i64) -> Option<i64> {
+    changed(raw, files, after, width).map_or(Some(i64::MIN), |ranges| ranges.first().map(|r| r.start))
 }
 
 /// The newest of `buckets`, of `width`, that `rollup` has and `raw` dropped, up to where the drop may have ended: the
@@ -648,9 +820,9 @@ async fn last_dropped(
     Ok(Some(start..end))
 }
 
-/// Records that retention dropped the partitions of `raw` before `end` (`-FAR` if it dropped none), unless a record says
-/// more by now. Others can have committed since: if a partition of `raw` is gone, `end` doesn't tell all, and nothing is
-/// recorded. Returns the newest version.
+/// Records that retention dropped the partitions of `raw` before `end` (`-FAR` if it dropped none), unless a record
+/// says more by now. Others can have committed since: if a partition of `raw` is gone, `end` doesn't tell all, and
+/// nothing is recorded. Returns the newest version.
 async fn record_dropped(raw: &Table, end: i64) -> Result<Table> {
     let millis = end.div_euclid(1000).to_string();
     let published = publish_retrying(raw, |base| {
@@ -721,29 +893,44 @@ enum Dropped {
 /// What `raw` has dropped, judged by what is stored: a rollup has a bucket of a time that no file has a partition for.
 /// It is unclear if the rollup reflects none of the files that have it now, which can be a late reading alone, or one
 /// that compaction has merged with the others. Or if a bucket wider than a partition begins where there is none: no row
-/// was ever in that one, or they were dropped.
+/// was ever in that one, or they were dropped. If `raw` went back from what the rollup reflects, such a bucket can also
+/// have been rolled back, so only the times before today's retention count.
 async fn dropped_unrecorded(raw: &Table) -> Result<Dropped> {
     let files = raw.files().await?;
-    let Some(sequence) = raw.current_snapshot().map(|s| s.sequence_number()) else { return Ok(Dropped::Unclear) };
+    let newest = raw.metadata().last_sequence_number();
     let spans = dropped_spans(raw, &files);
+    let kept_from = raw.contract().kept_from(chrono::Utc::now().timestamp_micros());
     let (mut dropped, mut unclear) = (vec![], false);
     for name in names(raw) {
         let Some(rollup) = rollup_of(raw, raw.lake().table(&name).await)? else { continue };
-        let width = Definition::width(&rollup)?;
-        let reflected = Reflects::of(&rollup).and_then(Reflects::sequence);
-        let Some(reflected) = reflected.filter(|r| *r <= sequence && in_history(raw, &rollup)) else {
+        if Reflects::of(&rollup) == Some(Reflects::Unknown) {
+            // [`refreshable`] decides on it alone. The others take late readings by what they show themselves.
             unclear = true;
             continue;
+        }
+        let width = Definition::width(&rollup)?;
+        // `raw` can be older than what the rollup reflects, and says nothing then.
+        let reflected = Reflects::of(&rollup).filter(|r| r.sequence().is_none_or(|r| r <= newest));
+        let gone_back = !in_history(raw, &rollup);
+        let after = reflected.and_then(Reflects::sequence).filter(|_| !gone_back);
+        // If it starts over, it doesn't tell which partitions were dropped and begun again. So all those past the
+        // retention count as dropped.
+        let past = kept_from.filter(|_| gone_back).unwrap_or(-FAR);
+        let is_past = |f: &LiveEntry| {
+            let times = file_partition(&f.data_file).and_then(|p| partition_times(raw, p));
+            times.is_some_and(|times| times.end <= past)
         };
-        let known: Vec<_> = files.iter().filter(|f| f.sequence_number <= reflected).cloned().collect();
-        let Some(times) = partitions(raw, &known) else {
+        let is_known = |f: &&LiveEntry| after.is_none_or(|r| f.sequence_number <= r) && !is_past(f);
+        let known: Vec<_> = files.iter().filter(is_known).cloned().collect();
+        let Some(times) = reflected.and_then(|_| partitions(raw, &known)) else {
             unclear = true;
             continue;
         };
         let cut = cut_buckets(raw, &known, width);
-        dropped.extend(last_dropped(raw, &rollup, &spans, whole_buckets(&spans, width), width).await?);
-        let kept_from = raw.contract().kept_from(chrono::Utc::now().timestamp_micros());
-        let late = |t: &i64| oldest_changed(raw, &files, reflected, width).is_some_and(|oldest| oldest < *t);
+        if after.is_some() {
+            dropped.extend(last_dropped(raw, &rollup, &spans, whole_buckets(&spans, width), width).await?);
+        }
+        let late = |t: &i64| gone_back || oldest_changed(raw, &files, after, width).is_some_and(|oldest| oldest < *t);
         if let Some(kept_from) = kept_from.filter(late) {
             // The partition of a late row this old was dropped too, if the rollup has older rows of it.
             let gaps = complement(&times, -FAR, kept_from);
@@ -754,7 +941,7 @@ async fn dropped_unrecorded(raw: &Table) -> Result<Dropped> {
         if dropped.is_empty() && !unclear {
             let mut buckets = whole_buckets(&complement(&times, -FAR, FAR), width);
             buckets.extend(cut);
-            unclear = crate::query::has_time_in(&rollup, merge(buckets)).await?;
+            unclear = after.is_none() || crate::query::has_time_in(&rollup, merge(buckets)).await?;
         }
     }
     Ok(match drop_ended(&dropped) {
@@ -773,13 +960,13 @@ fn drop_ended(buckets: &[Range<i64>]) -> Option<i64> {
 }
 
 /// The rows of `files` committed after sequence number `after` that are older than `until`.
-async fn rows_before(raw: &Table, files: &[LiveEntry], after: Option<i64>, until: i64) -> Result<u64> {
+async fn rows_before(raw: &Table, files: &[LiveEntry], after: i64, until: i64) -> Result<u64> {
     let Some(id) = raw.time_field_id() else { return Ok(0) };
     let old = files.iter().filter(|f| f.time_bounds(id).0.is_none_or(|lo| lo < until)).cloned();
     let (whole, partly): (Vec<_>, Vec<_>) = old.partition(|f| f.time_bounds(id).1.is_some_and(|hi| hi < until));
-    let mut rows = rows_after(&whole, after);
-    if rows_after(&partly, after) > 0 {
-        let partly = partly.into_iter().filter(|f| after.is_none_or(|s| f.sequence_number > s)).collect();
+    let mut rows = rows_after(&whole, Some(after));
+    if rows_after(&partly, Some(after)) > 0 {
+        let partly = partly.into_iter().filter(|f| f.sequence_number > after).collect();
         rows += crate::query::rows_older_than(&raw.clone().with_files(std::sync::Arc::new(partly)), until).await?;
     }
     Ok(rows)
@@ -827,7 +1014,19 @@ pub(crate) async fn create(
     properties.retain(|key, _| key == property::ROLLUP_REFRESH_INTERVAL);
     let interval = Contract::from_properties(&properties)?.rollup_refresh_interval;
     check_retention(name, def.width, interval, raw.name(), raw.contract())?;
-    lake.create_table_with(name, schema, opts, def.properties()?).await?;
+    let mut definition = def.properties()?;
+    // Boxed, or the future of every statement has its size.
+    let begun = Box::pin(begin_record(raw)).await?;
+    let raw = begun.as_ref().unwrap_or(raw);
+    // The first rollup begins the record. If there are others, and it can't begin, the shared writer's retention adds no
+    // drop to it. One that begins later can lack those that only this rollup shows. So nothing says then that all drops
+    // since now are recorded.
+    if raw.contract().dropped_before.is_some() || raw.contract().rollups.is_empty() {
+        let last = raw.metadata().last_sequence_number();
+        let created_after = raw.current_snapshot().map_or(last, |snapshot| snapshot.sequence_number());
+        definition.insert(property::ROLLUP_CREATED_AFTER.into(), created_after.to_string());
+    }
+    lake.create_table_with(name, schema, opts, definition).await?;
     // Compute before registering, so appends to the raw table meanwhile don't start a second full
     // refresh; what they add counts as changed until the next refresh.
     let rows = refresh(lake, name, Some(raw), RollupRefresh::Always).await?.rows;
@@ -879,10 +1078,11 @@ pub(crate) async fn drop(lake: &Lake, name: &TableName) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::Arc;
 
     use arrow::array::AsArray;
-    use arrow::datatypes::Int64Type;
+    use arrow::datatypes::{Int32Type, Int64Type};
     use futures::StreamExt;
 
     use super::*;
@@ -903,26 +1103,26 @@ mod tests {
         assert_eq!(floor(-1, 60), -60);
     }
 
-    const DAY: i64 = MIN_WINDOW_MICROS;
+    pub(super) const DAY: i64 = MIN_WINDOW_MICROS;
 
     /// The start of the day `age` days ago.
-    fn days_ago(age: i64) -> i64 {
+    pub(super) fn days_ago(age: i64) -> i64 {
         floor(chrono::Utc::now().timestamp_micros(), DAY) - age * DAY
     }
 
     /// A row of each of `devices` for each of the days `ages`, at a `minute`.
-    fn days(ages: &[i64], minute: i64, devices: &[i32]) -> RecordBatch {
+    pub(super) fn days(ages: &[i64], minute: i64, devices: &[i32]) -> RecordBatch {
         let row = |(age, device): (&i64, &i32)| (days_ago(*age) + minute * 60_000_000, *device, f64::from(*device));
         let rows: Vec<_> =
             ages.iter().flat_map(|age| devices.iter().map(move |device| (age, device))).map(row).collect();
         batch(&rows)
     }
 
-    const WIDTHS: [(&str, &str); 3] = [("r_hour", "1 hour"), ("r_day", "1 day"), ("r_week", "7 days")];
+    pub(super) const WIDTHS: [(&str, &str); 3] = [("r_hour", "1 hour"), ("r_day", "1 day"), ("r_week", "7 days")];
 
     /// Table `iot.r` with a `retention`, and `rollups`, which have the rows of the days `reflected` and lack those of
     /// the days `lacking`.
-    async fn before_retention(
+    pub(super) async fn before_retention(
         rollups: &[(&str, &str)],
         retention: &str,
         reflected: &[i64],
@@ -943,7 +1143,7 @@ mod tests {
         store
     }
 
-    fn create_rollup(name: &str, width: &str) -> String {
+    pub(super) fn create_rollup(name: &str, width: &str) -> String {
         format!(
             "CREATE MATERIALIZED ROLLUP iot.{name} AS SELECT time_bucket(INTERVAL '{width}', time) AS bucket, device,
              sum(value) AS total, count(*) AS n FROM iot.r GROUP BY 1, device"
@@ -951,11 +1151,11 @@ mod tests {
     }
 
     /// Maintenance of `iot.r` by another process.
-    async fn maintain(store: &Arc<FaultyStore>) -> Result<MaintainReport> {
+    pub(super) async fn maintain(store: &Arc<FaultyStore>) -> Result<MaintainReport> {
         maintain_with(store, MaintainOptions::default()).await
     }
 
-    async fn maintain_with(store: &Arc<FaultyStore>, options: MaintainOptions) -> Result<MaintainReport> {
+    pub(super) async fn maintain_with(store: &Arc<FaultyStore>, options: MaintainOptions) -> Result<MaintainReport> {
         let t = reopen(store).table("iot.r").await?;
         let done = t.maintain(options).await;
         crate::flush().await;
@@ -963,7 +1163,7 @@ mod tests {
     }
 
     /// Makes `iot.r` a table that only an earlier release has written.
-    async fn without_record(store: &Arc<FaultyStore>) {
+    pub(super) async fn without_record(store: &Arc<FaultyStore>) {
         let t = reopen(store).table("iot.r").await.unwrap();
         let t = update_properties(&t, |_| Ok((vec![], vec![property::DROPPED_BEFORE.into()]))).await.unwrap();
         assert_eq!(t.contract().dropped_before, None);
@@ -971,7 +1171,7 @@ mod tests {
     }
 
     /// The rows of rollup `iot.<name>`.
-    async fn stored(store: &Arc<FaultyStore>, name: &str) -> String {
+    pub(super) async fn stored(store: &Arc<FaultyStore>, name: &str) -> String {
         let sql = format!("SELECT bucket, device, total, n FROM iot.{name} ORDER BY 1, 2");
         answer(&Session::new(reopen(store)), &sql).await.unwrap()
     }
@@ -986,8 +1186,142 @@ mod tests {
         stored(&store, name).await
     }
 
+    /// The same table after the retention dropped three days, and after a rollback to before rows that the rollups
+    /// have. Also what each of [`WIDTHS`] had before those rows.
+    async fn after_rollback() -> (Arc<FaultyStore>, Vec<String>) {
+        let store = before_retention(&WIDTHS, "8d", &[12, 11, 0], &[12, 10, 0]).await;
+        assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 3);
+        let mut want = vec![];
+        for (name, _) in WIDTHS {
+            want.push(stored(&store, name).await);
+        }
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        let snapshot = t.metadata().current_snapshot_id().unwrap();
+        let t = t.append(&[days(&[1, 0], 2, &[1, 2])], no_maintenance()).await.unwrap().0;
+        let t = t.maintain(MaintainOptions { expire: false, ..MaintainOptions::default() }).await.unwrap().0;
+        assert_ne!(stored(&store, "r_hour").await, want[0]);
+        t.rollback(snapshot).await.unwrap();
+        crate::flush().await;
+        (store, want)
+    }
+
+    /// Late readings have begun dropped partitions again, there is no record, and the rollups start over. The retention
+    /// says that the partitions are past it, so their buckets stay. By their files, these partitions can look as old as
+    /// all others: the table was empty when the late readings came, or came with others, or compaction or another
+    /// program has written the others anew.
+    #[tokio::test]
+    async fn rollups_that_start_over_keep_days_that_late_readings_began_again() {
+        for order in ["later", "first", "together", "compacted"] {
+            for late in [&[10][..], &[12, 11, 10]] {
+                let case = format!("{order}, {late:?}");
+                let (store, want) = Box::pin(after_rollback()).await;
+                without_record(&store).await;
+                let t = reopen(&store).table("iot.r").await.unwrap();
+                let (late, today) = (days(late, 7, &[1]), [days(&[0], 0, &[1, 2]), days(&[0], 1, &[1, 2])]);
+                let batches = match order {
+                    "later" | "compacted" => vec![vec![late]],
+                    "first" => vec![vec![late], today.to_vec()],
+                    _ => vec![[&today[..], &[late]].concat()],
+                };
+                let mut t = if order == "first" || order == "together" { without_rows(&t).await } else { t };
+                for rows in batches {
+                    t = t.append(&rows, no_maintenance()).await.unwrap().0;
+                }
+                if order == "compacted" {
+                    t = t.append(&[days(&[0], 0, &[1, 2])], no_maintenance()).await.unwrap().0;
+                    let o = MaintainOptions { retention: false, expire: false, ..MaintainOptions::default() };
+                    let o = MaintainOptions { rollups: RollupRefresh::Never, ..o };
+                    assert!(t.maintain(o).await.unwrap().1.files_rewritten > 0);
+                }
+                crate::flush().await;
+                maintain(&store).await.unwrap();
+                for ((name, _), want) in WIDTHS.iter().zip(want) {
+                    assert_eq!(stored(&store, name).await, want, "{name}, {case}");
+                }
+                check_answers(&store, &case).await;
+            }
+        }
+    }
+
+    /// `table` after a commit that took all of its files out.
+    async fn without_rows(table: &Table) -> Table {
+        let removed = table.files().await.unwrap().to_vec();
+        let change = Change::Delete { removed, lvi_cutoff: None, dropped_before: None };
+        commit(table, change, HashMap::new(), Uploads::default()).await.unwrap().0
+    }
+
+    /// The first refresh of a rollup takes all rows, also those from before a recorded drop, which came again after it.
+    /// If it stops after some of its commits, the next one does the same.
+    #[tokio::test]
+    async fn a_first_refresh_that_stopped_leaves_no_old_rows_out() {
+        let store = before_retention(&[], "8d", &[12, 11, 1], &[0]).await;
+        assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 2);
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        let t = t.set_properties(&[("retention", None)]).await.unwrap();
+        assert!(t.contract().dropped_before.is_some());
+        t.append(&[days(&[12, 11], 3, &[1])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        for (name, width) in &WIDTHS[..2] {
+            answer(&Session::new(reopen(&store)), &create_rollup(name, width)).await.unwrap();
+            crate::flush().await;
+            let want = stored(&store, name).await;
+            // As it was after a commit with one of the days. Only a rollup that has all rows is in the table's list.
+            let lake = reopen(&store);
+            let raw = lake.table("iot.r").await.unwrap();
+            let raw = update_properties(&raw, |_| Ok((vec![], vec![property::ROLLUPS.into()]))).await.unwrap();
+            let rollup = start_over(&lake.table(&format!("iot.{name}")).await.unwrap(), None).await.unwrap();
+            let (def, record) = (Definition::of(&rollup).unwrap(), Reflects::Nothing.record());
+            compute(rollup, &raw, &def, &[Some(days_ago(0)..days_ago(0) + DAY)], record).await.unwrap();
+            crate::flush().await;
+            assert_ne!(stored(&store, name).await, want);
+
+            let sql = format!("REFRESH MATERIALIZED ROLLUP iot.{name}");
+            answer(&Session::new(reopen(&store)), &sql).await.unwrap();
+            crate::flush().await;
+            assert_eq!(stored(&store, name).await, want, "{name}");
+        }
+    }
+
+    /// Another process adds buckets to a rollup while it starts over. Its last-value index has every series that has a
+    /// bucket then.
+    #[tokio::test]
+    async fn buckets_added_while_a_rollup_starts_over_are_in_its_index() {
+        let store = before_retention(&WIDTHS[..1], "3650d", &[2, 1], &[0]).await;
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        let snapshot = t.metadata().snapshots().map(|s| (s.sequence_number(), s.snapshot_id())).min().unwrap().1;
+        maintain_with(&store, MaintainOptions { expire: false, ..MaintainOptions::default() }).await.unwrap();
+        reopen(&store).table("iot.r").await.unwrap().rollback(snapshot).await.unwrap();
+        crate::flush().await;
+
+        let mut delete = store.hold(Op::Put, "iot/r_hour/metadata/v");
+        let run = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { maintain(&store).await }
+        });
+        delete.arrived().await;
+        let s = Session::new(reopen(&store));
+        let others = "SELECT bucket, arrow_cast(device + 10, 'Int32') AS device, total, n FROM iot.r_hour";
+        let others = s.sql(others).await.unwrap().collect().await.unwrap();
+        s.lake().table("iot.r_hour").await.unwrap().append(&others, no_maintenance()).await.unwrap();
+        crate::flush().await;
+        delete.release();
+        run.await.unwrap().unwrap();
+
+        let s = Session::new(reopen(&store));
+        assert!(s.lake().table("iot.r_hour").await.unwrap().last_value_index().is_some());
+        let devices = |rows: Vec<RecordBatch>| -> BTreeSet<i32> {
+            let of = |rows: &RecordBatch| {
+                rows.column_by_name("device").unwrap().as_primitive::<Int32Type>().values().to_vec()
+            };
+            rows.iter().flat_map(of).collect()
+        };
+        let latest = s.latest("iot.r_hour").await.unwrap().collect().await.unwrap();
+        let stored = s.sql("SELECT device FROM iot.r_hour").await.unwrap().collect().await.unwrap();
+        assert_eq!(devices(latest), devices(stored));
+    }
+
     /// Queries on `iot.r` give what its rows give.
-    async fn check_answers(store: &Arc<FaultyStore>, case: &str) {
+    pub(super) async fn check_answers(store: &Arc<FaultyStore>, case: &str) {
         let (routed, unrouted) = (Session::new(reopen(store)), Session::new(reopen(store)));
         unrouted.sql("SET timelake.rollup_routing = false").await.unwrap();
         for width in ["1 hour", "1 day", "2 days"] {
@@ -1019,18 +1353,12 @@ mod tests {
         }
     }
 
-    /// Any of the requests can fail, whether that one takes effect or not, and whether the run stops there or goes on.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_run_that_fails_on_the_way_costs_rollups_no_rows() {
-        let healthy = before_retention(&WIDTHS, "8d", &[12, 11, 0], &[12, 10, 0]).await;
-        let mut want = vec![];
-        for (name, _) in WIDTHS {
-            want.push(complete(&healthy, name).await);
-        }
+    /// Any of the requests of the next maintenance of `healthy` can fail, whether that one takes effect or not, and
+    /// whether the run stops there or goes on. Returns the report of a run in which none does.
+    async fn completes_after_any(healthy: &Arc<FaultyStore>, want: Vec<String>) -> MaintainReport {
         let (whole, want) = (healthy.fork(), Arc::new(want));
         whole.cut(None);
         let report = maintain(&whole).await.unwrap();
-        assert_eq!((report.partitions_dropped, report.rollups_refreshed, report.rollup_rows_skipped), (3, 3, 0));
         let ways = [(false, true), (true, true), (false, false), (true, false)];
         let cuts = (1..=whole.requests()).flat_map(|request| ways.map(|way| (request, way)));
         let runs = futures::stream::iter(cuts).map(|(request, (takes_effect, stays_down))| {
@@ -1038,6 +1366,25 @@ mod tests {
             tokio::spawn(completes_after(healthy.fork(), cut, Arc::clone(&want)))
         });
         runs.buffer_unordered(8).for_each(|run| async { run.unwrap() }).await;
+        report
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_fails_on_the_way_costs_rollups_no_rows() {
+        let healthy = before_retention(&WIDTHS, "8d", &[12, 11, 0], &[12, 10, 0]).await;
+        let mut want = vec![];
+        for (name, _) in WIDTHS {
+            want.push(complete(&healthy, name).await);
+        }
+        let report = completes_after_any(&healthy, want).await;
+        assert_eq!((report.partitions_dropped, report.rollups_refreshed, report.rollup_rows_skipped), (3, 3, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_after_a_rollback_that_fails_costs_rollups_no_rows() {
+        let (healthy, want) = Box::pin(after_rollback()).await;
+        let report = completes_after_any(&healthy, want).await;
+        assert_eq!((report.partitions_dropped, report.rollups_refreshed, report.rollup_rows_skipped), (0, 3, 0));
     }
 
     /// The report and the message of maintenance that couldn't refresh a rollup.
