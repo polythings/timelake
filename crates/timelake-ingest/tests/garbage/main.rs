@@ -223,11 +223,12 @@ async fn memory_for_all(pipeline: &Pipeline, batches: Vec<Batch>) -> (usize, Vec
 /// A message of 1.4 MB has a text of 100 kB beside 100,000 readings, and would make rows of 10 GB. Reading
 /// it ends at the limit. It is a dead letter as it was sent, and the message that came with it is stored.
 async fn one_text_for_many_readings(lake: &Lake, warehouse: &str) {
-    // Commits nothing by itself, so that reading and writing are measured one after the other.
+    // Commits nothing by itself, so that reading and writing are measured one after the other. The engine's cache
+    // of metadata has a limit of its own. It keeps the newest dead letter of each input with every version.
     let yaml = format!(
         "name: nested\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}\n\
          inputs: [{{name: push, type: push, decode: {{records: readings}}}}]\nbuffer: {{max_age: 1h, max_bytes: {HELD}}}\n\
-         limits: {{max_held_bytes: {HELD}}}"
+         limits: {{max_held_bytes: {HELD}}}\nstorage: {{timelake_metadata_cache_bytes: '{MIB}'}}"
     );
     let pipeline = Pipeline::open(Config::from_yaml(&yaml).unwrap()).await.unwrap();
     let message = |readings: usize, end: &str| {
@@ -247,16 +248,22 @@ async fn one_text_for_many_readings(lake: &Lake, warehouse: &str) {
     assert!(read < 4 * HELD, "{} KiB", read / 1024);
     // What a dead letter takes until it is in a Parquet file has nothing to do with the rows it would make.
     assert!(written < broken + HELD, "{} KiB, and {} KiB for a broken one", written / 1024, broken / 1024);
-    // 28 messages of 128 kB, each for 200 MB of rows: as one batch, and as a batch each. The limit holds for
-    // all that are read at the same time.
-    let messages: Vec<_> = (0..28).map(|_| Message::new(Payload::Json(message(2_000, "]}").into()))).collect();
-    let (alone, done) = memory_for_all(&pipeline, vec![messages.iter().cloned().collect()]).await;
-    assert_eq!((done[0].rows, done[0].rejected), (0, 28), "{:?}", done[0].rejections);
-    let each = messages.into_iter().map(|message| std::iter::once(message).collect()).collect();
-    let (together, done) = memory_for_all(&pipeline, each).await;
-    assert!(done.iter().all(|done| (done.rows, done.rejected) == (0, 1)), "{done:?}");
-    println!("28 messages: {} KiB as one batch, {} KiB as a batch each", alone / 1024, together / 1024);
-    assert!(alone < 5 * HELD && together < 6 * HELD, "{} KiB, and {} KiB", alone / 1024, together / 1024);
+    // 28 messages of 128 kB, each for 200 MB of rows: as one batch, and as a batch each. The limit holds for the
+    // one that goes on beyond its share, which can take three times as much while its rows grow. Meanwhile three
+    // others can have a share each. The rest is what messages of that size take that can't be read at all.
+    let batches = |end: &str| -> [Vec<Batch>; 2] {
+        let messages: Vec<_> = (0..28).map(|_| Message::new(Payload::Json(message(2_000, end).into()))).collect();
+        [vec![messages.iter().cloned().collect()], messages.into_iter().map(Batch::from).collect()]
+    };
+    for (broken, large) in batches("").into_iter().zip(batches("]}")) {
+        let n = large.len();
+        let (least, _) = memory_for_all(&pipeline, broken).await;
+        let (most, done) = memory_for_all(&pipeline, large).await;
+        let sums = (done.iter().map(|one| one.rows).sum::<usize>(), done.iter().map(|one| one.rejected).sum::<usize>());
+        assert_eq!(sums, (0, 28), "{done:?}");
+        println!("28 messages in {n} batches: {} KiB, and {} KiB for broken ones", most / 1024, least / 1024);
+        assert!(most < least + 5 * HELD, "{} KiB, and {} KiB for broken ones", most / 1024, least / 1024);
+    }
     pipeline.close(Duration::from_secs(60)).await.unwrap();
 
     let sql = "SELECT payload FROM iot.r_dead_letter WHERE pipeline = 'nested' AND length(payload) > 1000000 AND \
