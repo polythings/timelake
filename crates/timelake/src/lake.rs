@@ -24,6 +24,7 @@ use iceberg::spec::{
 use crate::TableName;
 use crate::alter::property_key;
 use crate::cache::{Caches, MetadataCacheStats, MetadataFile, Seen};
+use crate::commit::queue::Queues;
 use crate::commit::{BaseFile, dropped, look};
 use crate::contract::{Chunk, Contract, TableOptions, format_duration};
 use crate::error::{Error, Result};
@@ -105,6 +106,7 @@ struct LakeInner {
     warning: Option<String>,
     caches: Caches,
     head_codecs: Codecs,
+    commit_queues: Queues,
 }
 
 impl Lake {
@@ -130,6 +132,7 @@ impl Lake {
                 root: root.to_string(),
                 warning,
                 head_codecs: Codecs::default(),
+                commit_queues: Queues::default(),
             }),
         }
     }
@@ -634,6 +637,17 @@ impl Lake {
         self.caches().tables.insert_unless(table.name().clone(), seen, |old| old.version.is_newer(table));
         // One that is still running can come to an older version. If this one leaves the cache, nobody joins that.
         self.caches().loading.tables.forget(table.name());
+    }
+
+    /// The queues of this lake's commits.
+    pub(crate) fn commit_queues(&self) -> &Queues {
+        &self.inner.commit_queues
+    }
+
+    /// The newest version of `table` that this lake has seen, if it's a newer one.
+    pub(crate) fn newer(&self, table: &Table) -> Option<Table> {
+        let seen = self.caches().tables.get(table.name())?;
+        seen.version.is_newer(table).then(|| Table::cached(self.clone(), seen.version.clone()))
     }
 
     /// Forgets the version of `name` this process has seen, so the next load is a cold one.
