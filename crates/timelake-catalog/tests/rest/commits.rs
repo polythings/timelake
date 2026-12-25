@@ -70,6 +70,17 @@ async fn main_moves_only_when_the_commit_says_from_where() {
     let (status, answer) = client.post(TABLE, &json!({"requirements": [], "updates": [back]})).await;
     assert_eq!(status, 400);
     assert!(message(&answer).contains("assert-ref-snapshot-id"), "{answer}");
+    // The last one counts, and each is looked at.
+    let stay = json!({"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": id(&second)});
+    let mut append = foreign::append(&client, &store.lake(), &[(2, 1, 3.0)]).await;
+    append["requirements"] = json!([]);
+    append["updates"].as_array_mut().unwrap().push(back.clone());
+    for commit in [json!({"requirements": [], "updates": [stay, back]}), append] {
+        let (status, answer) = client.post(TABLE, &commit).await;
+        assert_eq!(status, 400, "{answer}");
+        assert!(message(&answer).contains("assert-ref-snapshot-id"), "{answer}");
+    }
+    assert_eq!(rows(&store).await, "|0|1|1.0|\n|1|1|2.0|");
     let rollback = json!({"requirements": [requirement_main(Some(id(&second)))], "updates": [back]});
     assert_eq!(client.post(TABLE, &rollback).await.0, 200);
     assert_eq!(rows(&store).await, "|0|1|1.0|");

@@ -1,10 +1,16 @@
 //! What another engine can't do to a Timelake table, and what it is told.
 
+use std::sync::Arc;
+
 use serde_json::{Value, json};
-use timelake::Session;
+use timelake::arrow::array::{Array, ArrayRef, RecordBatch, TimestampMicrosecondArray};
+use timelake::arrow::datatypes::{Field, Schema};
+use timelake::{AppendOptions, Session, TableOptions, property};
+use timelake_format::INGEST_TIME_COLUMN;
 
 use crate::foreign::{self, Writes};
-use crate::{Client, TABLE, append, batch, error, message, requirement_main, rows, setup};
+use crate::store::FaultyStore;
+use crate::{Client, T0, TABLE, append, batch, error, message, options, requirement_main, rows, schema, setup};
 
 fn updates(updates: &Value) -> Value {
     json!({"requirements": [], "updates": updates})
@@ -209,6 +215,62 @@ async fn rewriting_a_file_cant_bring_old_values_back() {
     let (status, answer) = client.post(TABLE, &commit).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(rows(&store).await, "|0|1|2.0|\n|1|1|3.0|");
+}
+
+/// Rows with the time of their insertion: with it, that decides which version of a row counts, whichever was committed
+/// later.
+fn inserted_at(second: i64, rows: &[(i64, i32, f64)]) -> RecordBatch {
+    let batch = batch(rows);
+    let at = TimestampMicrosecondArray::from_value(T0 + second * 1_000_000, rows.len()).with_timezone("UTC");
+    let mut fields = batch.schema().fields().to_vec();
+    fields.push(Arc::new(Field::new(INGEST_TIME_COLUMN, at.data_type().clone(), false)));
+    let columns = batch.columns().iter().cloned().chain([Arc::new(at) as ArrayRef]).collect();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+}
+
+/// Two writers at once: the later insertion of a row is committed first. If an engine removes its file, the older one
+/// must not show.
+#[tokio::test]
+async fn removing_a_file_cant_bring_an_older_insertion_back() {
+    let store = Arc::new(FaultyStore::default());
+    let options = TableOptions { ingest_time: Some(true), ..options() };
+    let mut table = store.lake().create_table("iot.r", &schema(), options).await.unwrap();
+    let client = Client::new(store.lake());
+    for (second, value) in [(2, 2.0), (1, 1.0)] {
+        let options = AppendOptions { maintain: Some(false), ..AppendOptions::default() };
+        table = table.append(&[inserted_at(second, &[(0, 1, value)])], options).await.unwrap().0;
+    }
+    assert_eq!(rows(&store).await, "|0|1|2.0|");
+    let commit = foreign::rewrite(&client, &store.lake(), &oldest_file(&table).await, &[]).await;
+    let (status, answer) = client.post(TABLE, &commit).await;
+    assert_eq!((status, error(&answer)), (400, "BadRequestException"), "{answer}");
+    assert!(message(&answer).contains("timelake maintain"), "{answer}");
+    assert_eq!(rows(&store).await, "|0|1|2.0|");
+}
+
+/// Files that one append or compaction of Timelake wrote have one sequence number, and by their bounds they may share
+/// rows. They don't, so each can be rewritten or removed.
+#[tokio::test]
+async fn files_of_one_commit_can_be_removed() {
+    for ingest_time in [false, true] {
+        let store = Arc::new(FaultyStore::default());
+        let mut options = TableOptions { ingest_time: Some(ingest_time), ..options() };
+        for (setting, value) in [(property::TARGET_FILE_SIZE, "1"), (property::ROW_GROUP_ROWS, "2")] {
+            options.properties.insert(setting.into(), value.into());
+        }
+        let table = store.lake().create_table("iot.r", &schema(), options).await.unwrap();
+        let client = Client::new(store.lake());
+        // By device and time: (1, 0) and (1, 5), then (1, 9) and (2, 1).
+        let table = append(&table, &[(0, 1, 1.0), (5, 1, 2.0), (9, 1, 3.0), (1, 2, 4.0)]).await.unwrap();
+        let files = table.files().await.unwrap();
+        assert_eq!((files.len(), files[0].sequence_number), (2, files[1].sequence_number));
+        let first = files.iter().find(|f| f.data_file.lower_bounds().values().any(|v| v.to_string() == "1"));
+        let first = first.unwrap().data_file.file_path().to_string();
+        let commit = foreign::rewrite(&client, &store.lake(), &first, &[]).await;
+        let (status, answer) = client.post(TABLE, &commit).await;
+        assert_eq!(status, 200, "{ingest_time}: {answer}");
+        assert_eq!(store.lake().table("iot.r").await.unwrap().files().await.unwrap().len(), 1);
+    }
 }
 
 /// The last-value index covers every row. One that a snapshot only claims to have wouldn't, and with another writer's

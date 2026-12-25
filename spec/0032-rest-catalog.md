@@ -151,8 +151,10 @@ as after any other commit.
   another partitioning or in the partition of another time, or have rows without a required column, as far as the
   manifests say;
 - with `dedup`, remove or rewrite a file while other files may have versions of its rows. Rows that stay in a rewritten
-  file are committed again and would win over later ones, and without a row's newest version an older one would show.
-  After a compaction there is one version of each row, and the change is accepted;
+  file are committed again and would win over later ones, and without a row's newest version an older one would show. In a
+  table with insertion times that can also be one committed later: of two writers at once, the first to insert may be the
+  last to commit. After a compaction there is one version of each row, and the change is accepted. What another engine
+  wrote twice in one commit isn't seen (#502);
 - delete or replace rows of a table with rollups, which would keep them, or write to a rollup;
 - write Timelake's keys into a snapshot's summary, such as a last-value index that doesn't have the new rows;
 - call a snapshot an append that removes files, since rollups and the last-value index go by what a snapshot says it does;
@@ -203,6 +205,9 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
 ## Open questions and issues
 
 - [#129](https://github.com/polythings/timelake/issues/129) timelake-catalog: an Iceberg REST catalog service
+- [#502](https://github.com/polythings/timelake/issues/502) Compare a commit's manifest list with its parent's: what it
+  leaves out, and manifests of other snapshots, aren't noticed
+- [#503](https://github.com/polythings/timelake/issues/503) A repeated commit whose snapshot has expired gets 409
 - [#481](https://github.com/polythings/timelake/issues/481) Maintenance: build the last-value index again after another
   engine's commit
 

@@ -143,35 +143,44 @@ impl Commit {
     }
 
     /// Errors if the commit would drop what another writer committed: moving `main` takes either
-    /// `assert-ref-snapshot-id`, checked before, or a new snapshot on top of the current one. Nor can it remove the
-    /// snapshot that `main` stays at.
+    /// `assert-ref-snapshot-id`, checked before, or a new snapshot on top of the current one. That goes for each time it
+    /// moves it. Nor can it remove the snapshot that `main` stays at.
     fn check_main(&self, name: &TableName, metadata: &TableMetadata) -> Result<()> {
         let asserted = self
             .requirements
             .iter()
             .any(|r| matches!(r, TableRequirement::RefSnapshotIdMatch { r#ref, .. } if r#ref == MAIN_BRANCH));
-        let moved = self.updates.iter().find_map(|u| match u {
+        let moves = self.updates.iter().filter_map(|u| match u {
             TableUpdate::SetSnapshotRef { ref_name, reference } if ref_name == MAIN_BRANCH => {
                 Some(reference.snapshot_id)
             }
             _ => None,
         });
+        let targets: Vec<i64> = moves.collect();
         let current = metadata.current_snapshot_id();
-        if moved.is_none() && self.removed().any(|id| Some(id) == current) {
+        if targets.is_empty() && self.removed().any(|id| Some(id) == current) {
             return Err(Error::BadRequest(format!("{name}: the commit removes the current snapshot")));
         }
-        let Some(target) = moved.filter(|_| !asserted) else { return Ok(()) };
-        match self.snapshots().find(|s| s.snapshot_id() == target) {
-            Some(new) if new.parent_snapshot_id() == current => Ok(()),
-            Some(_) => {
-                Err(Error::CommitFailed(format!("{name}: the table has a newer snapshot than the commit's parent")))
-            }
-            None if current == Some(target) => Ok(()),
-            None => Err(Error::BadRequest(format!(
-                "{name}: a commit that moves {MAIN_BRANCH} to another snapshot must say which one it replaces \
-                 (assert-ref-snapshot-id)"
-            ))),
+        if asserted {
+            return Ok(());
         }
+        for target in targets {
+            match self.snapshots().find(|s| s.snapshot_id() == target) {
+                Some(new) if new.parent_snapshot_id() == current => {}
+                Some(_) => {
+                    let why = "the table has a newer snapshot than the commit's parent";
+                    return Err(Error::CommitFailed(format!("{name}: {why}")));
+                }
+                None if current == Some(target) => {}
+                None => {
+                    return Err(Error::BadRequest(format!(
+                        "{name}: a commit that moves {MAIN_BRANCH} to another snapshot must say which one it replaces \
+                         (assert-ref-snapshot-id)"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The table's next metadata, or `None` if the commit changes nothing.

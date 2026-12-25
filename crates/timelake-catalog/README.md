@@ -40,7 +40,8 @@ What Timelake couldn't read or write afterwards is refused with 400 and the reas
 - row-level deletes (merge-on-read), which DuckDB writes for `DELETE` and `UPDATE`. Set
   `write.delete.mode=copy-on-write` in engines that have a choice;
 - other partitioning, other sorting, or a changed series key or time column;
-- in a table with `dedup`, rewriting a file while others may have versions of its rows. Run `timelake maintain` first;
+- in a table with `dedup`, rewriting or removing a file while others may have versions of its rows. Run
+  `timelake maintain` first;
 - deleting rows of a table with rollups.
 
 Tables have a column `_ingest_ts` unless they were created with `--no-ingest-time`. Other engines have to write it: the

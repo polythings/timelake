@@ -5,6 +5,7 @@
 //!
 //! Tables without Timelake settings are plain Iceberg tables, and only what this catalog itself relies on is checked.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use iceberg::TableUpdate;
@@ -303,24 +304,37 @@ fn check_snapshot(base: &Table, snapshot: &Snapshot) -> Verdict {
 }
 
 /// Whether removing data files would bring old versions of rows back. Of the rows with one series and time, a table with
-/// dedup keeps the one committed last. So a rewritten file must have no newer versions of its rows in other files, since
-/// the rows left in it are committed again and would win over those; and a removed one no older versions that stay in the
-/// table.
+/// dedup keeps the one inserted last, and without insertion times, or if they are equal, the one committed last.
+///
+/// - A rewritten file must have no newer versions of its rows in other files: the rows left in it are committed again,
+///   and could win over those.
+/// - A removed one must have no older versions of its rows that stay in the table. In an order by commits, those are in
+///   files committed before it. With insertion times they can be in any other file: of two writers at once, the one that
+///   inserted first can commit second.
+///
+/// Files with the same sequence number don't count. Those that Timelake wrote have no row in common, though their bounds
+/// can overlap: an append keeps one version of each row, and a compaction that writes several files has merged them, and
+/// leaves no file of the same commit beside them. If another engine wrote two versions in one commit, they can't be told
+/// apart by the manifests, in two files as little as in one.
 async fn check_versions(base: &Table, entries: &[ManifestEntryRef]) -> timelake::Result<Verdict> {
     let removed: HashSet<&str> = entries.iter().filter(|e| !e.is_alive()).map(|e| e.file_path()).collect();
     if !base.contract().dedup || removed.is_empty() {
         return Ok(Ok(()));
     }
     let rewrites = entries.iter().any(|e| e.status() == ManifestStatus::Added);
+    let by_insertion = base.contract().ingest_time_column.is_some();
     let schema = base.metadata().current_schema();
     let key: Vec<i32> = base.contract().sort_columns().iter().filter_map(|c| schema.field_id_by_name(c)).collect();
     let files = base.files().await?;
     let is_removed = |f: &LiveEntry| removed.contains(f.data_file.file_path());
     for old in files.iter().filter(|f| is_removed(f)) {
         let brings_back = |f: &&LiveEntry| {
-            let newer = rewrites && f.sequence_number > old.sequence_number;
-            let older = !is_removed(f) && f.sequence_number < old.sequence_number;
-            (newer || older) && may_share_rows(&old.data_file, &f.data_file, &key)
+            let counts = match f.sequence_number.cmp(&old.sequence_number) {
+                Ordering::Less => !is_removed(f),
+                Ordering::Equal => false,
+                Ordering::Greater => rewrites || by_insertion && !is_removed(f),
+            };
+            counts && may_share_rows(&old.data_file, &f.data_file, &key)
         };
         if let Some(other) = files.iter().find(brings_back) {
             return Ok(Err(format!(
