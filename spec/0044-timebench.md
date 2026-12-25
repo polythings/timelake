@@ -221,4 +221,5 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-12-24: results name the build of Timelake by its SHA-256: all builds between two releases have one version.
 - 2026-12-24: the newest rows that meet a condition, which 0.7.0 gets wrong on object storage (#416): in `timebench compat` a silent device and rare alarms, in `timebench reads` a machine's last alarms.
 - 2026-12-24: runs record how much of the storage the system deletes by itself later, and their five slowest commits (#436).
+- 2026-12-24: CI and the runs on AWS reserve the benchmark's ports, which an outgoing connection could hold by chance.
 - 2026-12-24: for the slowest commits, runs on Linux record what the machine waited for (#436).
