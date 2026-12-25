@@ -3,7 +3,7 @@ number: 2
 title: Commits
 area: Tables and storage
 status: done
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [0.1.0, 0.2.0, unreleased]
 related: [1, 3, 11]
 issues: [26, 39, 47, 48, 312]
@@ -11,7 +11,7 @@ issues: [26, 39, 47, 48, 312]
 
 # 2. Commits
 
-**Done** · updated 2026-12-24 · versions 0.1.0, 0.2.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
+**Done** · updated 2026-12-25 · versions 0.1.0, 0.2.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 3](0003-object-store-catalog.md), [spec 11](0011-appends.md)
 
 ## Summary
@@ -203,6 +203,29 @@ makes the one conditional write of `vN+1.metadata.json`. The version hint is upd
 243 ms on S3 from a laptop, and the whole v0 ingest 1,307 → 795 s
 ([`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md)).
 
+### How long a writer keeps trying (2026-12-25)
+
+Only one writer can commit the version after N. One that lost waits 5 to 50 ms for each attempt so far, at most ten times
+that, and tries again on the newest version. It fails with a conflict once `commit-timeout` has passed since the commit
+began, a minute by default, and has deleted what it wrote by then. Until 0.7.0 it gave up after ten attempts, which says
+little about time. In a simulation with 30 ms per request and 8 writers, each a second after its last append, that was
+after 4 to 5.5 seconds, while other appends took up to 14 seconds with their maintenance and were fine. The one that
+gave up had only been unlucky ten times, and its caller had to send the rows again.
+
+- **0s** is one attempt, for a caller that would rather try again itself.
+- It bounds when an attempt begins, not when it ends: the one under way is finished, so a commit takes up to one attempt
+  longer.
+- A process with a time limit of its own, such as a serverless function, needs a value well below that. If the process is
+  stopped first, its files stay behind.
+- It holds for every commit: appends, each step of maintenance, rollup refreshes, changes of settings and columns, and
+  the writer for JavaScript runtimes. The maintenance in an append makes commits of its own, which count from their own
+  start. None of them gives up earlier. A merge whose files another writer has replaced ends at the next attempt anyway,
+  and one that is still of use would throw away the files it has written. In the simulation above, a merge needed 2
+  attempts on average, and a minute is enough for about a hundred.
+- Dropping a table, and the reads that start over because another process changed what they read, still try ten times.
+- Considered: more attempts, or longer waits after several lost races. Longer waits let others go first, and don't change
+  when to give up.
+
 ### iceberg-rust's write support (Q7, answered 2026-10-11)
 
 Append and read are solid and DuckDB-compatible on v2 and v3. Replace, row-delta, delete writers, branch commits,
@@ -245,3 +268,4 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   versions. Writers then had to find out which of the files above were the old one's, and deleted them, with a late
   delete hitting the new table (#274), and an old writer's version or head hiding it (#51, #277). Now they delete no
   version but their own.
+- 2026-12-25: a commit keeps trying for a time (`commit-timeout`), not ten times.

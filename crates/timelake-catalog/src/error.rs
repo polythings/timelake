@@ -18,7 +18,16 @@ pub enum Error {
     /// The table doesn't exist.
     #[error("Table does not exist: {0}")]
     NoSuchTable(String),
-    /// Object storage failed.
+    /// The table isn't as the client's requirements say, or another writer committed first. The change isn't in the table.
+    #[error("{0}")]
+    CommitFailed(String),
+    /// Nobody can tell whether the commit went through: it may be in the table. Its files must stay.
+    #[error("Commit outcome unknown: {0}")]
+    CommitStateUnknown(String),
+    /// The API has it, and this catalog doesn't.
+    #[error("{0}")]
+    Unsupported(String),
+    /// Object storage failed, and nothing was changed.
     #[error("{0}")]
     Unavailable(String),
     /// The catalog can't read what is in the bucket.
@@ -32,7 +41,9 @@ impl Error {
         match self {
             Self::BadRequest(_) => 400,
             Self::NoSuchNamespace(_) | Self::NoSuchTable(_) => 404,
-            Self::Internal(_) => 500,
+            Self::Unsupported(_) => 406,
+            Self::CommitFailed(_) => 409,
+            Self::CommitStateUnknown(_) | Self::Internal(_) => 500,
             Self::Unavailable(_) => 503,
         }
     }
@@ -43,8 +54,26 @@ impl Error {
             Self::BadRequest(_) => "BadRequestException",
             Self::NoSuchNamespace(_) => "NoSuchNamespaceException",
             Self::NoSuchTable(_) => "NoSuchTableException",
+            Self::CommitFailed(_) => "CommitFailedException",
+            Self::CommitStateUnknown(_) => "CommitStateUnknownException",
+            Self::Unsupported(_) => "UnsupportedOperationException",
             Self::Internal(_) => "InternalServerError",
             Self::Unavailable(_) => "ServiceUnavailableException",
+        }
+    }
+}
+
+impl Error {
+    /// The engine's errors, as a commit meets them.
+    pub(crate) fn of_commit(e: timelake::Error) -> Self {
+        use timelake::Error as E;
+        match e {
+            E::CommitUnknown(what) => Self::CommitStateUnknown(without_answer(&what)),
+            E::Conflict(what) => Self::CommitFailed(what),
+            // What the client asks for, and not what is in the bucket, which was read before.
+            E::Invalid(why) => Self::BadRequest(why),
+            e @ (E::Format(_) | E::Iceberg(_) | E::Arrow(_)) => Self::BadRequest(without_answer(&e.to_string())),
+            e => e.into(),
         }
     }
 }
