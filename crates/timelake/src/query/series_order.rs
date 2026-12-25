@@ -650,6 +650,23 @@ mod tests {
         }
     }
 
+    /// A rollup's refresh, which has as many partitions as the machine has cores, and several functions with one state.
+    #[tokio::test]
+    async fn a_small_table_has_a_rollup() {
+        let (lake, _) = one_small_file().await;
+        let s = with_partitions(&lake, 4).await;
+        let aggregates = "SELECT time_bucket(INTERVAL '1 hour', time) AS hour, device, integral(time, value) AS area,
+                          time_weighted_mean(time, value) AS mean, counter_diff(time, value) AS grew FROM iot.r";
+        answer(&s, &format!("CREATE MATERIALIZED ROLLUP iot.r_hour AS {aggregates} GROUP BY 1, 2")).await.unwrap();
+        answer(&s, "REFRESH MATERIALIZED ROLLUP iot.r_hour").await.unwrap();
+        let sql = format!("{aggregates} GROUP BY 1, 2 ORDER BY 1, 2");
+        assert!(answer(&s, &format!("EXPLAIN {sql}")).await.unwrap().contains("r_hour"));
+        let from_rollup = answer(&s, &sql).await.unwrap();
+        s.sql("SET timelake.rollup_routing = false").await.unwrap();
+        assert_eq!(from_rollup, answer(&s, &sql).await.unwrap());
+        assert_eq!(from_rollup.lines().count(), 4 + 2 * 17, "60,000 seconds are 17 hours\n{from_rollup}");
+    }
+
     /// Rows are only sorted where the plan has none in their order: not under a filter, new columns, a bucket, or a join
     /// with a table of tags. `segments` never sorts, so that a query fails instead.
     #[tokio::test]
