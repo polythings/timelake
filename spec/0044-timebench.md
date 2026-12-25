@@ -225,4 +225,5 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-12-24: runs record how much of the storage the system deletes by itself later, and their five slowest commits (#436).
 - 2026-12-24: CI and the runs on AWS reserve the benchmark's ports, which an outgoing connection could hold by chance.
 - 2026-12-24: for the slowest commits, runs on Linux record what the machine waited for (#436).
+- 2026-12-25: a system without results in a run is named on the website, with the error, and in the pull request with new runs. ClickHouse and QuestDB had been missing from the `iiot` runs with default settings since 2026-10-22.
 - 2026-12-25: the Kinesis quick start lost nothing on AWS with main, in two runs (`bench/results/e2e/`).
