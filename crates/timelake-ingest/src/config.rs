@@ -489,6 +489,11 @@ impl Default for LimitsConfig {
 }
 
 impl LimitsConfig {
+    /// How many rows all series of a part together remember for `late_rows: count`.
+    pub(crate) fn all_occurrences(&self) -> usize {
+        self.max_rule_series.saturating_mul(10)
+    }
+
     /// Bytes one batch may take, as received and once it is decoded. An Arrow array of text holds
     /// 2 GiB, and a dead letter may be a whole batch in base64.
     pub(crate) fn max_batch_bytes(&self) -> usize {
@@ -593,7 +598,7 @@ impl Config {
         if [self.dead_letter_table()?, self.outputs.table.name.clone()].contains(&self.events_table()?) {
             return Err(Error::config("outputs.events.table: must not be the output table or the dead-letter table"));
         }
-        rules::validate(&self.rules, self.buffer.max_age, self.limits.max_occurrences)?;
+        rules::validate(&self.rules, self.buffer.max_age, &self.limits)?;
         for (key, zero) in [
             ("buffer.max_age", self.buffer.max_age.is_zero()),
             ("buffer.max_bytes", self.buffer.max_bytes == 0),

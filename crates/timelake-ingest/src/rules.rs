@@ -85,6 +85,8 @@ pub(crate) struct Rules {
     most_series: usize,
     /// `limits.max_occurrences`.
     most_occurrences: usize,
+    /// For all series of a part together.
+    all_occurrences: usize,
     /// For each part of the source that this process has looked at: when the clock changes something next (µs).
     due: Mutex<HashMap<String, i64>>,
     /// For each part, the newest state that was there when somebody looked at all of them.
@@ -172,6 +174,7 @@ impl Rules {
             names: config.rules.iter().map(|rule| rule.name.as_str().into()).collect(),
             most_series: config.limits.max_rule_series,
             most_occurrences: config.limits.max_occurrences,
+            all_occurrences: config.limits.all_occurrences(),
             due: Mutex::default(),
             seen: Mutex::default(),
             tried: Mutex::default(),
@@ -269,7 +272,7 @@ impl Rules {
         let Found { events, skipped, failed, changed } = found;
         let mut count = events.len();
         let skipped_commits = if changed || state.whole != before {
-            let events = self.finish(part, state, events)?;
+            let events = self.finish(part, state, events).map_err(timelake::Error::from)?;
             count = events.iter().map(RecordBatch::num_rows).sum();
             let skipped_commits = state.whole.count_skipped();
             if !journal.write(part, known, events).await? {
@@ -298,9 +301,27 @@ impl Rules {
 
     /// Forgets what there are too many of, and makes the rows of the events table for `events` and for what ends with
     /// that.
-    fn finish(&self, part: &str, state: &mut State, mut events: Vec<Event>) -> Result<Vec<RecordBatch>, AppendError> {
+    fn finish(&self, part: &str, state: &mut State, mut events: Vec<Event>) -> Result<Vec<RecordBatch>, ArrowError> {
+        if state.is_over(self.most_series, self.all_occurrences) {
+            let before = state.clone();
+            match guarded(|| Ok(self.forget_some(part, state))) {
+                Ok(more) => events.extend(more),
+                Err(why) => {
+                    *state = before;
+                    tracing::error!(
+                        pipeline = %self.counters.pipeline, part,
+                        "the rules can't forget what there are too many of, and remember more: {why}"
+                    );
+                }
+            }
+        }
+        self.events.rows(part, events, &mut state.whole)
+    }
+
+    /// Forgets series and rows of which there are too many. Returns the events with which their incidents end.
+    fn forget_some(&self, part: &str, state: &mut State) -> Vec<Event> {
         let mut forgotten = state.shrink(self.most_series);
-        let (mut told, mut incidents) = (vec![], 0);
+        let (mut events, mut told, mut incidents) = (vec![], vec![], 0);
         for Forgotten { name, is_group, series } in &mut forgotten {
             for (rule, memory) in &mut series.rules {
                 let Some((index, telling)) = self.telling(rule, *is_group) else { continue };
@@ -318,10 +339,8 @@ impl Rules {
                 forgotten.len(), self.most_series
             );
         }
-        if self.readings.iter().any(|rule| rule.counts_late_rows) {
-            state.shrink_occurrences(self.most_series.saturating_mul(10));
-        }
-        Ok(self.events.rows(part, events, &mut state.whole).map_err(timelake::Error::from)?)
+        state.shrink_occurrences(self.all_occurrences);
+        events
     }
 
     /// The position of the rule named `name` in the configuration, and the way out for its events.
@@ -469,7 +488,7 @@ impl Rules {
             let silent = missing.look_at(&newest, &mut known.state, from, Utc::now().timestamp_micros());
             let Silent { events, unclear, unwatched } = silent.map_err(timelake::Error::from)?;
             self.say_unclear(missing, unclear, unwatched);
-            let events = self.finish(MISSING, &mut known.state, events)?;
+            let events = self.finish(MISSING, &mut known.state, events).map_err(timelake::Error::from)?;
             if events.is_empty() && known.state == before {
                 self.journal.keep(MISSING, known);
                 return Ok(());

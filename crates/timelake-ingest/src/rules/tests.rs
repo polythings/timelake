@@ -33,6 +33,7 @@ use super::*;
 
 mod kinds;
 mod limits;
+mod review;
 
 /// The id of the table, for the journals.
 const TABLE: &str = "t";

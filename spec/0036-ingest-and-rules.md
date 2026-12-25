@@ -361,10 +361,10 @@ remembered besides. Not without a word:
 (D47): a batch comes again if a process ended between storing the state and acknowledging, and a device may send a row
 twice. So the state has the time and a hash of all values, without the insertion time, of the newest 1,000 occurrences
 of each group and rule (`limits.max_occurrences`), and in all ten times as many as `max_rule_series` allows series
-(D56), since 100,000 series with 1,000 each would be more than fits into memory. The hash is of the row as the table
-has it, also for a batch that is
-sent again. Beyond that limit, the time of the newest one that was forgotten is the border: a row that isn't later than
-it doesn't count, and `stats().rule_skips` says so. So an occurrence can be left out, if it is older than the 1,000
+(D56), since 100,000 series with 1,000 each would be more than fits into memory. A rule whose `count` is over the limit
+for all could never be reached, so that is an error when the pipeline opens. The hash is of the row as the table
+has it, also for a batch that is sent again. Beyond that limit, the time of the newest one that was forgotten is the
+border: a row that isn't later than it doesn't count, and `stats().rule_skips` says so. So an occurrence can be left out, if it is older than the 1,000
 newest, and none ever counts twice. Remembering the ids of batches instead wouldn't do: not every batch has one, and a
 sender can cut the same rows differently the second time.
 

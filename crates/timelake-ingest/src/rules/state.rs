@@ -175,16 +175,26 @@ impl State {
         forgotten
     }
 
+    /// Whether there are more than `most` series or groups, or more than `most_occurrences` of the rows that are
+    /// remembered since each may count only once.
+    pub(super) fn is_over(&self, most: usize, most_occurrences: usize) -> bool {
+        self.series.len().max(self.groups.len()) > most || self.count_occurrences() > most_occurrences
+    }
+
+    fn count_occurrences(&self) -> usize {
+        let all = self.series.values().chain(self.groups.values()).flat_map(|series| series.rules.values());
+        all.map(|memory| memory.waits.as_ref().map_or(0, |waits| waits.hashes.len())).sum()
+    }
+
     /// Forgets the oldest of the rows that are remembered since each may count only once, until there are at
     /// most `most`. They don't count from then on.
     pub(super) fn shrink_occurrences(&mut self, most: usize) {
-        let remembered = |memory: &Memory| memory.waits.as_ref().map_or(0, |waits| waits.hashes.len());
-        let all = || self.series.values().chain(self.groups.values()).flat_map(|series| series.rules.values());
-        let count: usize = all().map(remembered).sum();
+        let count = self.count_occurrences();
         if count <= most {
             return;
         }
-        let waits = all().filter_map(|memory| memory.waits.as_ref()).filter(|waits| !waits.hashes.is_empty());
+        let all = self.series.values().chain(self.groups.values()).flat_map(|series| series.rules.values());
+        let waits = all.filter_map(|memory| memory.waits.as_ref()).filter(|waits| !waits.hashes.is_empty());
         let mut times: Vec<i64> = waits.flat_map(|waits| waits.times.iter().copied()).collect();
         let extra = (count - most).saturating_add(most / 10).min(count) - 1;
         let (_, border, _) = times.select_nth_unstable(extra);

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use super::{duration, optional_duration};
+use super::{LimitsConfig, duration, optional_duration};
 use crate::error::{Error, Result};
 
 /// A rule: a condition that is looked for in the rows that were committed, in each series by itself.
@@ -268,8 +268,8 @@ impl TryFrom<Keys> for RuleConfig {
     }
 }
 
-/// Checks what types alone don't. `max_age` is `buffer.max_age`, and `most` is `limits.max_occurrences`.
-pub(super) fn validate(rules: &[RuleConfig], max_age: Duration, most: usize) -> Result<()> {
+/// Checks what types alone don't. `max_age` is `buffer.max_age`.
+pub(super) fn validate(rules: &[RuleConfig], max_age: Duration, limits: &LimitsConfig) -> Result<()> {
     let mut names = HashSet::new();
     for rule in rules {
         if rule.name.is_empty() {
@@ -278,7 +278,7 @@ pub(super) fn validate(rules: &[RuleConfig], max_age: Duration, most: usize) -> 
         if !names.insert(&rule.name) {
             return Err(Error::config(format!("rules: two rules are named {:?}", rule.name)));
         }
-        if let Some(wrong) = wrong(&rule.kind, max_age).or_else(|| rule.wrong(most)) {
+        if let Some(wrong) = wrong(&rule.kind, max_age).or_else(|| rule.wrong(limits)) {
             return Err(Error::config(format!("rule {:?}: {wrong}", rule.name)));
         }
     }
@@ -292,7 +292,7 @@ impl RuleConfig {
     }
 
     /// Why the settings that every rule can have don't go together with its kind.
-    fn wrong(&self, most: usize) -> Option<String> {
+    fn wrong(&self, limits: &LimitsConfig) -> Option<String> {
         let twice = self
             .per
             .iter()
@@ -308,12 +308,16 @@ impl RuleConfig {
         if self.settle.is_some() && !self.is_about_rows() && self.min_interval.is_zero() {
             return Some("settle: only too_often, expected, and min_interval wait for something".into());
         }
-        match &self.kind {
-            RuleKind::TooOften(rule) if rule.count as usize > most => {
-                Some(format!("too_often.count: must be at most limits.max_occurrences ({most})"))
-            }
-            _ => None,
+        let RuleKind::TooOften(TooOftenRule { count, .. }) = &self.kind else { return None };
+        let (count, most) = (*count as usize, limits.max_occurrences);
+        if count > most {
+            return Some(format!("too_often.count: must be at most limits.max_occurrences ({most})"));
         }
+        // No series can ever have so many of them if not even one has a place for all.
+        let most = limits.all_occurrences();
+        (self.late_rows == LateRows::Count && count > most).then(|| {
+            format!("too_often.count: must be at most {most} with late_rows: count, 10 times limits.max_rule_series")
+        })
     }
 }
 

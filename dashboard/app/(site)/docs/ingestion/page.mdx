@@ -294,7 +294,7 @@ With `when_replaced: continue` under `outputs.table`, the pipeline goes on when 
 | `max_held_batches` | 10,000 | Batches accepted and not committed |
 | `max_bad_records` | 1,000 | How many records of a batch are looked for that [a query fails on](#when-a-query-fails-on-a-value) |
 | `max_rule_series` | 100,000 | Series that the [rules](#rules) remember, for each part of a source, and as many groups of series |
-| `max_occurrences` | 1,000 | Rows that a rule with [`late_rows: count`](#rows-that-come-too-often) remembers for each series or group. All of them together remember at most 10 for each series that `max_rule_series` allows |
+| `max_occurrences` | 1,000 | Rows that a rule with [`late_rows: count`](#rows-that-come-too-often) remembers for each series or group. All of them together remember at most 10 for each series that `max_rule_series` allows, and no `count` can be more than that |
 
 `PushError::Full` means try later. `PushError::TooLarge` means the batch alone is over `max_held_bytes`, or over 1 GiB, the most one batch can have.
 

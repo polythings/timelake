@@ -236,8 +236,11 @@ impl Waits {
         self.border.is_none_or(|border| time > border)
     }
 
-    /// Forgets rows up to the time `border`. None of them counts any more.
+    /// Forgets rows up to the time `border`, if this remembers which ones it has seen. None of them counts any more.
     pub(super) fn forget_up_to(&mut self, border: i64) {
+        if self.hashes.is_empty() {
+            return;
+        }
         let old = self.times.partition_point(|time| *time <= border);
         self.times.drain(..old);
         self.hashes.drain(..old);
@@ -360,6 +363,13 @@ mod tests {
         // Those with the time of the border go together.
         assert!(waits.see(7, 1, 3));
         assert_eq!((&waits.times[..], waits.border), (&[6, 7][..], Some(5)));
+    }
+
+    #[test]
+    fn a_rule_that_does_not_remember_rows_has_none_to_forget() {
+        let mut waits = Waits { times: vec![1, 2], ..Waits::default() };
+        waits.forget_up_to(1);
+        assert_eq!(waits, Waits { times: vec![1, 2], ..Waits::default() });
     }
 
     /// What waits must come to an end, and each event `raised` is followed by one `cleared`.
