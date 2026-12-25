@@ -39,6 +39,23 @@ fn open(url: &str) -> Lake {
     Lake::open(url, options).unwrap()
 }
 
+/// The key of an object has the characters that were given.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs an S3-compatible server"]
+async fn a_prefix_can_have_any_character() {
+    for name in ["a b", "a%20b", "a#b", "a?b=c&d", "a+b", "ü"] {
+        let location = format!("{}/{name}", prefix("characters"));
+        let lake = open(&location);
+        assert_usable(&lake).await;
+        assert_eq!(lake.table("iot.readings").await.unwrap().location(), format!("{location}/iot/readings"));
+        // The names in a listing are those that were written.
+        let table = open(&location).table("iot.readings").await.unwrap();
+        assert_eq!(lake.all_tables().await.unwrap(), [table.name().clone()], "{name}");
+        let files = lake.storage().list(table.location()).await.unwrap();
+        assert!(files.iter().all(|file| file.uri.starts_with(&location)), "{name}");
+    }
+}
+
 /// Appends each batch until it is in the table, and returns the versions its commits made.
 async fn write(lake: Lake, writer: i64) -> Vec<u64> {
     let mut table = lake.table("iot.readings").await.unwrap();

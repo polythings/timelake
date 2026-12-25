@@ -2,22 +2,12 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+mod common;
+
 use std::path::Path;
 use std::process::Command;
 
-/// Runs `timelake -w <warehouse> <args…>` and returns stdout and stderr; panics if it fails.
-fn timelake(warehouse: &Path, args: &[&str]) -> (String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_timelake"))
-        .arg("--warehouse")
-        .arg(warehouse)
-        .args(args)
-        .env_remove("TIMELAKE_WAREHOUSE")
-        .output()
-        .unwrap();
-    let (stdout, stderr) = (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap());
-    assert!(out.status.success(), "timelake {args:?} failed:\n{stderr}");
-    (stdout, stderr)
-}
+use common::{failing, timelake};
 
 #[test]
 fn create_import_query_maintain() {
@@ -269,16 +259,26 @@ fn upgrade_and_rollback() {
     assert!(out.contains("is current again"), "{out}");
 }
 
-/// Runs `timelake -w <warehouse> <args…>`, expecting it to fail; returns stdout and stderr.
-fn failing(warehouse: &Path, args: &[&str]) -> (String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_timelake")).arg("-w").arg(warehouse).args(args).output().unwrap();
-    assert!(!out.status.success(), "{args:?} succeeded");
-    (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
-}
-
 /// Runs `timelake -w <warehouse> <args…>`, expecting it to fail; returns stderr.
 fn fails(warehouse: &Path, args: &[&str]) -> String {
     failing(warehouse, args).1
+}
+
+#[test]
+fn a_warehouse_is_in_the_folder_that_was_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("readings.csv");
+    std::fs::write(&csv, "time,device,value\n2026-01-01T00:00:00Z,1,1.5\n").unwrap();
+    let import = ["import", "iot.r", csv.to_str().unwrap(), "--time-column", "time", "--series-key", "device"];
+    let [folder, encoded] = ["my lake", "my%20lake"].map(|name| dir.path().join(name));
+    timelake(&folder, &import);
+    assert!(folder.join("iot/r/metadata").is_dir() && !encoded.exists());
+
+    // Timelake 0.7.0 would have written it to the other folder.
+    std::fs::rename(&folder, &encoded).unwrap();
+    let (out, err) = timelake(&folder, &["ls"]);
+    assert_eq!(out.trim(), "iot.r");
+    assert!(err.starts_with("Warning: the tables are in ") && err.lines().count() == 1, "{err}");
 }
 
 #[test]
