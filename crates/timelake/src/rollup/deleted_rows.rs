@@ -529,7 +529,8 @@ async fn rows_of_a_file_with_deletes_leave_their_buckets() {
         let rollup = reopen(&store).table("iot.r_hour").await.unwrap();
         let def = Definition::of(&rollup).unwrap();
         let outdated = outdated_buckets(&raw, &raw.files().await.unwrap(), (&rollup, &def)).await.unwrap();
-        assert_eq!(outdated, partitioned.then(|| vec![days_ago(11)..days_ago(10)]), "{case}");
+        let day = days_ago(11)..days_ago(10);
+        assert_eq!(outdated.as_deref(), partitioned.then_some(std::slice::from_ref(&day)), "{case}");
         refresh_only(&store).await;
         check_buckets(&store, &case).await;
         check_answers(&store, &case).await;

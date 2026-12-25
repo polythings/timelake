@@ -643,7 +643,7 @@ impl RefreshOf<'_> {
         for attempt in 1..=MAX_ATTEMPTS {
             // If another refresh finished first, what is left to do starts at its record. The raw table is loaded again
             // then: it can have gone back to an earlier version meanwhile.
-            let (mut done, finished) = self.attempt(raw.filter(|_| attempt == 1)).await?;
+            let (mut done, finished) = Box::pin(self.attempt(raw.filter(|_| attempt == 1))).await?;
             if let Some(newer) = done.recorded.take() {
                 recorded = Some(newer.after(recorded));
             }

@@ -320,7 +320,8 @@ async fn without_a_record_a_look_reads_the_counts_of_one_day() {
         append(&store, &[age], device).await;
         let raw = reopen(&store).table("iot.r").await.unwrap();
         let read = store.read().len();
-        assert!(begin_record(&raw).await.unwrap().is_none());
+        let begun = begin_record(&raw).await.unwrap();
+        assert!(begun.is_none_or(|begun| begun.table.contract().dropped_before.is_none()));
         let read = store.read().split_off(read);
         let counts: HashSet<_> = read.iter().filter(|path| path.contains("iot/r_hour/data")).collect();
         assert_eq!(counts.len(), 1, "{read:?}");

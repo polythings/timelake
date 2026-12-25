@@ -81,7 +81,7 @@ pub(crate) async fn commit(
     props: HashMap<String, String>,
     data: Uploads,
 ) -> Result<(Table, CommitInfo)> {
-    let result = commit_if_it_holds(table, &change, &props, &data).await;
+    let result = Box::pin(commit_if_it_holds(table, &change, &props, &data)).await;
     data.abort().await;
     match result? {
         Outcome::Committed(table, info) => Ok((table, info)),
