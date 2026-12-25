@@ -145,10 +145,25 @@ fn numbers_keep_their_value() {
     assert_eq!(one(&d, "d", "\"NaN\"").unwrap(), "NaN");
     assert_eq!(one(&d, "s", "1.10").unwrap(), "1.10");
     assert_eq!(one(&d, "s", r#"{"a": [1,  2]}"#).unwrap(), r#"{"a": [1,  2]}"#);
-    assert_eq!(one(&d, "s", r#""caf\u00e9 \n""#).unwrap().chars().next(), Some('c'));
     assert_eq!(one(&d, "b", "\"true\"").unwrap(), "true");
     assert!(one(&d, "b", "1").unwrap_err().ends_with("1 isn't true or false"));
     assert_eq!(one(&d, "i", "null").unwrap(), "");
+}
+
+#[test]
+fn a_text_can_have_escapes() {
+    let d = decoder("{}");
+    for (written, text) in [
+        (r#""""#, ""),
+        (r#""café""#, "café"),
+        (r#""caf\u00e9""#, "café"),
+        (r#""a \"b\"""#, r#"a "b""#),
+        (r#""a\\""#, r"a\"),
+        (r#""{\"a\": 1}""#, r#"{"a": 1}"#),
+    ] {
+        assert_eq!(one(&d, "device", written).unwrap(), text, "{written}");
+    }
+    assert!(one(&d, "device", r#""\ud800""#).unwrap_err().contains("not JSON text"));
 }
 
 /// A whole number that the column can't hold isn't the nearest one that it can. A fraction is

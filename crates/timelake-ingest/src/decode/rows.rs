@@ -59,6 +59,8 @@ impl<'a> Value<'a> {
     pub(super) fn read(raw: &'a RawValue) -> Result<Self, String> {
         let text = raw.get();
         Ok(match text.as_bytes().first() {
+            // Whoever found the value has checked it, so without an escape its text is what the quotes are around.
+            Some(b'"') if !text.contains('\\') => Self::Text(text[1..text.len() - 1].into()),
             Some(b'"') => {
                 let Text(s) = serde_json::from_str(text).map_err(|e| format!("not JSON text: {e}"))?;
                 Self::Text(s)
