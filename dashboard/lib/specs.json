@@ -464,7 +464,7 @@
     "versions": ["unreleased"],
     "summary": "A library-first pipeline for ingestion with in-stream rules (thresholds, flatlines, heartbeats, anomalies), deployable embedded, on Lambda, as a container or at the edge, writing alarms to an events table and real-time sinks.",
     "related": [2, 11, 14, 37, 42],
-    "issues": [48, 109, 110, 270, 426],
+    "issues": [48, 109, 110, 270, 426, 446, 450],
     "milestones": ["fresh-data", "technical-preview"]
   },
   {

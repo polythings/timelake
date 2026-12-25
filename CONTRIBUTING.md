@@ -31,6 +31,8 @@ Found a security problem? Don't open an issue: report it privately as [SECURITY.
 - **Comments explain why, not what.** Don't restate the code. Do explain a non-obvious choice, a workaround, or a
   number that came from a measurement.
 - **No long comments.** If an explanation needs a page, it belongs in a spec or the docs. Link to it from the code.
+- **The docs describe `main`,** and say so above every page. A sentence that is only true until the next release goes
+  into `<Until version="0.8.0">` (`dashboard/components/docs/release.tsx`), and disappears with that release.
 
 ```rust
 // Bad: restates the code.
