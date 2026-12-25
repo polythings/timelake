@@ -80,3 +80,21 @@ async fn the_messages_of_a_batch_share_its_limit() {
     let letters = "SELECT count(DISTINCT payload) FROM iot.r_dead_letter WHERE length(payload) > 100000";
     assert_eq!(count(&dir, letters).await, 6);
 }
+
+/// 25,000 rows that take too much make a text that doesn't. It is written last, with the room that is left: none
+/// here, so it stays Arrow.
+#[tokio::test]
+async fn what_can_be_stored_has_room_before_the_text_of_what_can_not() {
+    let dir = TempDir::new().unwrap();
+    let more = "buffer: {max_bytes: 1MiB}\nlimits: {max_held_bytes: 1MiB}\n";
+    let pipeline = Pipeline::open(config(&dir, &(push_input("      records: readings\n") + more))).await.unwrap();
+    let devices = DictionaryArray::new(Int8Array::from(vec![0; 25_000]), Arc::new(StringArray::from(vec!["d"; 1])));
+    let rows = RecordBatch::try_from_iter([("device", Arc::new(devices) as ArrayRef)]).unwrap();
+    let readings: Vec<_> = (0..7).map(|n| format!(r#"{{"time": "2026-01-01T00:00:0{n}Z"}}"#)).collect();
+    let good = format!(r#"{{"device": "{}", "readings": [{}]}}"#, "x".repeat(100_000), readings.join(","));
+    let batch: Batch = [Payload::Arrow(vec![rows]), Payload::Json(good.into())].map(Message::new).into_iter().collect();
+    let done = commit(&pipeline, batch).await;
+    assert_eq!((done.rows, done.rejected), (7, 25_000), "{:?}", done.rejections);
+    let letters = "SELECT count(*) FROM iot.r_dead_letter WHERE length(payload) BETWEEN 25000 AND 100000";
+    assert_eq!(count(&dir, letters).await, 1);
+}

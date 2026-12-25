@@ -2,6 +2,7 @@
 //! takes no more memory or time than it may.
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+mod around;
 mod costly;
 
 use std::collections::HashMap;
@@ -188,10 +189,13 @@ fn bombs() -> Vec<Payload> {
     ]
 }
 
-/// The most memory (bytes) that `messages` take, sent as one batch: until they are read, and until they are
-/// committed.
-async fn memory_for(pipeline: &Pipeline, messages: &[&str]) -> (usize, usize, Committed) {
-    let batch: Batch = messages.iter().map(|text| Message::new(Payload::Json((*text).to_owned().into()))).collect();
+/// `messages` as one batch.
+fn json(messages: &[&str]) -> Batch {
+    messages.iter().map(|text| Message::new(Payload::Json((*text).to_owned().into()))).collect()
+}
+
+/// The most memory (bytes) that `batch` takes: until it is read, and until it is committed.
+async fn memory_for(pipeline: &Pipeline, batch: Batch) -> (usize, usize, Committed) {
     let before = MEMORY.current_usage();
     MEMORY.reset_peak_usage();
     let receipt = pipeline.push(batch).unwrap();
@@ -237,10 +241,10 @@ async fn one_text_for_many_readings(lake: &Lake, warehouse: &str) {
         format!(r#"{{"time": "2026-01-01T00:00:00Z", "device": "{device}", "readings": [{readings}{end}"#)
     };
     // As large, but it can't be read at all.
-    let (_, broken, done) = memory_for(&pipeline, &[&message(100_000, "")]).await;
+    let (_, broken, done) = memory_for(&pipeline, json(&[&message(100_000, "")])).await;
     assert_eq!((done.rows, done.rejected), (0, 1), "{:?}", done.rejections);
     let (large, small) = (message(100_000, "]}"), message(3, "]}"));
-    let (read, written, done) = memory_for(&pipeline, &[&large, &small]).await;
+    let (read, written, done) = memory_for(&pipeline, json(&[&large, &small])).await;
     assert_eq!((done.rows, done.rejected), (3, 1), "{:?}", done.rejections);
     let rejection = &done.rejections[0];
     assert!(rejection.message == 0 && rejection.reason.contains("limits.max_held_bytes"), "{rejection:?}");
@@ -343,4 +347,6 @@ async fn garbage_is_answered_within_the_memory_limit() {
     // copies of what it writes.
     assert!(most < 100 * MIB, "{} MiB", most / MIB);
     one_text_for_many_readings(&lake, &warehouse).await;
+    around::much_around_the_records(&warehouse, bombs()).await;
+    around::many_messages_that_are_written_out(&lake, &warehouse).await;
 }

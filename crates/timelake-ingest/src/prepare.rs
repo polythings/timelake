@@ -185,7 +185,7 @@ impl Preparer {
     /// fails, the halves are tried, until the messages at fault are alone: they only came together
     /// because they arrived at the same time. All of them share the memory that a batch may take.
     async fn messages(&self, source: &Source, messages: &[Message], origin: &Origin, room: &Arc<Room>) -> Prepared {
-        let (mut done, mut taken) = (vec![], 0);
+        let (mut done, mut failed, mut taken) = (vec![], vec![], 0);
         let mut halves = Halves::new(messages.len(), messages.len());
         while let Some(range) = halves.pop() {
             let some = &messages[range.clone()];
@@ -195,15 +195,18 @@ impl Preparer {
                     taken += held(&prepared.rows) + prepared.rejected.iter().map(Rejected::size).sum::<usize>();
                     done.push((range.start, prepared));
                 }
-                Err(Whole { records, reason }) if !halves.split(&range) => {
-                    let text = || messages[range.start].payload.whole(&Budget::after(0, room.clone()));
-                    let text = catch_unwind(AssertUnwindSafe(text))
-                        .unwrap_or_else(|panic| format!("can't be written: {}", panic_message(&*panic)).into());
-                    let rejected = vec![Rejected::whole(0, records, &reason, text)];
-                    done.push((range.start, Prepared { rejected, ..Prepared::default() }));
-                }
+                Err(whole) if !halves.split(&range) => failed.push((range.start, whole)),
                 Err(_) => {}
             }
+        }
+        // Written last, or their texts would take the room of messages that can be stored.
+        let mut budget = Budget::after(taken, room.clone());
+        for (first, Whole { records, reason }) in failed {
+            let text = || messages[first].payload.whole(&mut budget);
+            let text = catch_unwind(AssertUnwindSafe(text))
+                .unwrap_or_else(|panic| format!("can't be written: {}", panic_message(&*panic)).into());
+            let rejected = vec![Rejected::whole(0, records, &reason, text)];
+            done.push((first, Prepared { rejected, ..Prepared::default() }));
         }
         done.sort_unstable_by_key(|(first, _)| *first);
         let mut all = Prepared::default();

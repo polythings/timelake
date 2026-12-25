@@ -386,7 +386,7 @@ impl Records<'_, '_> {
             Payload::Json(_) | Payload::Ndjson(_) => {
                 let room = self.budget.anew();
                 return self.nesting.records(payload, layout, &room, &mut |n, found| {
-                    let row = || found.layout.clone().and_then(|layout| layout.json(found.text).map(Some));
+                    let row = || found.layout().and_then(|layout| layout.json(found.text).map(Some));
                     self.add(place(n), row, || found.alone());
                 });
             }

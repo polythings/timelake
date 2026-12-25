@@ -124,18 +124,29 @@ impl Payload {
         over.map_or(Ok(texts.into_iter().map(Bytes::from).collect()), Err)
     }
 
-    /// All of it: the body, or the text of Arrow batches that came without one. Repeated values
-    /// can make a text far larger than the batches; those are kept as Arrow.
-    pub(crate) fn whole(&self, budget: &Budget) -> Bytes {
+    /// All of it: the body, or the text of Arrow batches that came without one, which counts in `budget`. Repeated
+    /// values can make a text far larger than the batches. Those without room are kept as Arrow, which takes about
+    /// as much as they did when they arrived.
+    pub(crate) fn whole(&self, budget: &mut Budget) -> Bytes {
         match self {
             Self::Json(body)
             | Self::Ndjson(body)
             | Self::ArrowIpc(body)
             | Self::LineProtocol { lines: body, .. }
             | Self::Raw(body) => body.clone(),
-            Self::Arrow(batches) => text(batches, &mut budget.clone()).unwrap_or_else(|_| {
-                write_ipc(batches, vec![]).map_or_else(|e| format!("can't be written: {e}").into(), Bytes::from)
-            }),
+            Self::Arrow(batches) => {
+                // A text that ends at the limit is dropped, and doesn't count.
+                let mut left = budget.clone();
+                match text(batches, &mut left) {
+                    Ok(text) => {
+                        *budget = left;
+                        text
+                    }
+                    Err(_) => {
+                        write_ipc(batches, vec![]).map_or_else(|e| format!("can't be written: {e}").into(), Bytes::from)
+                    }
+                }
+            }
         }
     }
 }

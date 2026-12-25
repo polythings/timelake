@@ -112,7 +112,10 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     that doesn't fit is refused. A few Arrow rows of a large batch are then copied, so that they don't keep all of it.
   - While it is decoded, before each step that makes something of what the client sent: a record's row, the values of an
     Arrow batch written out with the defaults of its other columns, a dead letter's text. One batch may take as much as
-    all of them together, and at most 1 GiB. A batch over that is one dead letter, as it was received.
+    all of them together, and at most 1 GiB. A batch over that is one dead letter, as it was received. What is around
+    the records of a JSON message may take as much again while they are read: the decompressed message, and each field
+    next to them. An Arrow message has no text of its own, so the texts of all that fail in a batch share the limit, and
+    one without room is stored as Arrow.
   - When it is ready to be committed, with what its rows and dead letters keep in memory. This can go over the limit,
     and then keeps later batches out.
 

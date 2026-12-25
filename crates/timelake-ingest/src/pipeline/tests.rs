@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use tempfile::TempDir;
-use timelake::arrow::array::{ArrayRef, AsArray, Float64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+use timelake::arrow::array::{
+    ArrayRef, AsArray, DictionaryArray, Float64Array, Int8Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+};
 use timelake::arrow::datatypes::{Int64Type, Schema};
 use timelake::{AppendOptions, MaintainOptions, Session, TableOptions};
 use tokio::runtime::Runtime;
