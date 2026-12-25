@@ -65,4 +65,4 @@ Append to and maintain tables from Cloudflare Workers and other JavaScript runti
 - 2026-12-24: a table that a Worker writes to needs `timelake maintain` elsewhere until a merge stays within its limits (#448).
 - 2026-12-25: whole numbers, decimals, dates, and times in JavaScript objects reach the shared write path as text, which
   reads them exactly or not at all. Before, `1.7` for a `bigint` was stored as 1, and times lost their microseconds
-  (#464).
+  (#464). A time that is a number in quotes stays an error, since nobody knows whether it counts seconds.

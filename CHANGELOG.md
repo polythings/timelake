@@ -719,7 +719,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   - Insertion times that you give in `_ingest_ts` with nanoseconds.
 
   Text may now write a whole number as `1.0` or `2e3`. In JavaScript objects, ISO strings keep their microseconds instead
-  of milliseconds only, and a number for a `string` column is stored as its text instead of being an error.
+  of milliseconds only, and a number or a boolean for a `string` column is stored as its text instead of being an error.
+  A number for a `date` column is an error now; it was read as days since 1970, not as milliseconds as in a time column.
 - `ORDER BY time DESC, device LIMIT k` reads the newest time partitions first and stops there, as `ORDER BY time DESC LIMIT
   k` does (setting `newest-first`). With a second sort column, it read the whole table
   ([#419](https://github.com/polythings/timelake/issues/419)).
