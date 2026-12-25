@@ -248,6 +248,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   enough, unless Timelake 0.7.0 or older, or another program, wrote to the rollup or compacted the raw table in between.
   Until then, or until the rollup is created again, `REFRESH` and `maintain` fail with the column's name, and
   `timelake info` on the rollup shows the reason (#292).
+- Rollups: after another program gave a column of the raw table a wider type, such as `long` for `int`, a refresh failed
+  at the first value that only the wider type has. The rollup's column now gets the wider type, too.
 - Rollups: after another program wrote to a rollup, as Spark's `rewrite_data_files` does, a refresh could replace buckets
   of dropped partitions with ones of late readings, and rows that a rollback had taken out of the raw table stayed. The
   next refresh now computes such a rollup again, but for the buckets of dropped partitions. That needs a rollup that this

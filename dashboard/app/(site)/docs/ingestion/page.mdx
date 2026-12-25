@@ -405,7 +405,7 @@ Only rows of the same series make a row late. So what a device that was offline 
 
 A batch that is sent again is looked at as the table has it, since the process that stored it may have ended before the rules got to it. For example, a record without a time keeps the time at which it first arrived. If a processor makes other rows of the batch this time, or none, because it goes by the clock or by a table that has changed, the rows of the first time count. Rows that the rules have already looked at are late, so they change nothing.
 
-Its rows can’t be told from others once its commit is no longer in [the table’s history](#where-the-guarantee-ends). The rules then look at the records that have a time of their own. Those without one are left out, because nobody can tell any more which time they have in the table. If the rules hadn’t seen them the first time, an event is missing. So they have a count of their own, `stats().rule_unknown_times`, and a warning in the log.
+Its rows can’t be told from others once its commit is no longer in [the table’s history](#where-the-guarantee-ends). The rules then look at the records that have a time of their own. Those without one are left out, because nobody can tell any more which time they have in the table. If the rules hadn’t seen them the first time, an event is missing. So they have a count of their own, `stats().rule_unknown_times`, and a warning in the log. A batch of which the processors leave no rows any more is acknowledged then as if it had never had some, and nothing counts it.
 
 ### The events table
 

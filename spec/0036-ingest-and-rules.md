@@ -168,7 +168,9 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
     10,000 that it has shown to the rules. A source that sends thousands of batches again after a restart costs a few
     requests for each, eight batches at a time.
   - Of a batch without any rows this time, the table's newest version tells whether it has some of the first time. One
-    look is for all such batches of a flush.
+    look is for all such batches of a flush. If the table's history has forgotten the batch
+    ([#48](https://github.com/polythings/timelake/issues/48)), it is acknowledged like one that never had rows. The
+    rules may have missed those that the table has then, and no counter says so.
   - If the snapshot has expired, or its files are gone, nobody can tell the batch's rows from others. The rules then
     look at the rows that were sent, without those that have the time of their arrival, because nobody can tell any
     more which time these have in the table. They have a counter of their own, since an event may be missing. Leaving

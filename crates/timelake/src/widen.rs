@@ -224,7 +224,7 @@ mod tests {
         assert_goes_on(&lake, &store, vec![(0, 1, 1.0), (1, 2, 2.0)], "after an append and a compaction").await;
     }
 
-    /// The column is one of a rollup's groups.
+    /// The column is one of a rollup's groups, which gets the wider type with the next refresh.
     #[tokio::test]
     async fn a_rollup_reads_right_afterwards() {
         let (lake, store) = faulty_lake();
@@ -252,6 +252,38 @@ mod tests {
             answer(&Session::new(lake.clone()), "REFRESH MATERIALIZED ROLLUP iot.r_hour").await.unwrap();
             for sql in [read, grouped] {
                 assert_eq!(cells(lake, sql).await, ["1 11.0 3", "2 4.0 1", "3000000000 16.0 1"], "{sql}");
+            }
+        }
+    }
+
+    /// A rollup's maximum is stored with the column's type, and 0.7 is another number as a float.
+    #[tokio::test]
+    async fn a_rollup_stores_values_of_the_wider_type() {
+        let (lake, store) = faulty_lake();
+        let schema = parse_schema("time:timestamptz, device:int, ratio:float").unwrap();
+        let t = lake.create_table("iot.r", &schema, opts()).await.unwrap();
+        let session = Session::new(lake.clone());
+        let select = "SELECT time_bucket(INTERVAL '1 hour', time) AS bucket, device, max(ratio) AS top FROM iot.r \
+                      GROUP BY 1, device";
+        answer(&session, &format!("CREATE MATERIALIZED ROLLUP iot.r_hour AS {select}")).await.unwrap();
+        let row = |ratio: f64| {
+            let rows = batch(&[(T0, 1, ratio)]);
+            let columns = [("time", 0), ("device", 1), ("ratio", 2)];
+            RecordBatch::try_from_iter(columns.map(|(name, i)| (name, rows.column(i).clone()))).unwrap()
+        };
+        let t = t.append(&[row(0.5)], no_maintenance()).await.unwrap().0;
+        answer(&session, "REFRESH MATERIALIZED ROLLUP iot.r_hour").await.unwrap();
+        let t = t.widen_columns(&[("ratio", DataType::Float64)]).await.unwrap();
+        let grouped = format!("SELECT device, top FROM ({select})");
+        for (append, top) in [(None, "1 0.5"), (Some(0.7), "1 0.7")] {
+            if let Some(ratio) = append {
+                t.append(&[row(ratio)], no_maintenance()).await.unwrap();
+                answer(&session, "REFRESH MATERIALIZED ROLLUP iot.r_hour").await.unwrap();
+            }
+            crate::flush().await;
+            for lake in [&lake, &reopen(&store)] {
+                assert_eq!(cells(lake, "SELECT device, top FROM iot.r_hour").await, [top]);
+                assert_eq!(cells(lake, &grouped).await, [top]);
             }
         }
     }
@@ -306,7 +338,12 @@ mod tests {
                     {
                         let of = |value: f64| if column == "unit" { value.trunc() } else { value };
                         let expected = values.iter().filter(|value| keeps(&of(**value), &of(limit))).count();
-                        let sql = format!("SELECT count(*) FROM iot.r WHERE {column} {operator} {}", of(limit));
+                        // A bare number is a double, which has no exact value for most decimals.
+                        let limit = match column {
+                            "price" => format!("CAST('{limit}' AS decimal(20, 1))"),
+                            _ => of(limit).to_string(),
+                        };
+                        let sql = format!("SELECT count(*) FROM iot.r WHERE {column} {operator} {limit}");
                         assert_eq!(cells(lake, &sql).await, [expected.to_string()], "{sql}, compacted: {compacted}");
                     }
                 }
