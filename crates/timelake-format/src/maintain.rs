@@ -775,7 +775,8 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     }
     // Expiry keeps the current snapshot: its files, index and footers stay.
     let (last_values, footers) = (table.last_values.clone(), table.footers.clone());
-    let table = Box::new(TableState { files, last_values, footers, ..next });
+    let manifest_list = table.manifest_list.clone();
+    let table = Box::new(TableState { files, manifest_list, last_values, footers, ..next });
     Ok(Expiry::Published { table, snapshots: ids.len(), outside })
 }
 
@@ -1004,7 +1005,7 @@ impl Manifests {
         }
         let list = table.metadata.manifest_list()?;
         if !self.lists.contains_key(&list) {
-            self.lists.insert(list.clone(), table.manifests(host).await.ok()?);
+            self.lists.insert(list.clone(), table.manifests(host).await.ok()?.to_vec());
         }
         let manifests = &self.lists[&list];
         let unread: Vec<_> = manifests.iter().filter(|m| !self.entries.contains_key(&m.path)).collect();

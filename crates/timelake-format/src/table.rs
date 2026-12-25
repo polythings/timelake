@@ -5,6 +5,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -18,12 +19,17 @@ use crate::commit::{
 use crate::error::{WriteError, WriteResult};
 use crate::head::content::{Contents, HeadBuilder, footer_order};
 use crate::head::{Header, MAX_HEADER, built_in};
-use crate::iceberg::{Entry, ManifestContent, ManifestFile, Status, read_manifest, read_manifest_list};
+use crate::iceberg::{Entry, ManifestFile};
 use crate::layout::{head_uri, metadata_prefix, metadata_uri, metadata_version};
 use crate::lvi;
 use crate::metadata::{Metadata, TimelakeMetadata};
 use crate::store::Store;
 use crate::{Contract, summary};
+
+mod files;
+
+pub use files::EarlierFiles;
+pub(crate) use files::live;
 
 /// A table at one committed version.
 #[derive(Clone, Debug)]
@@ -40,6 +46,10 @@ pub struct TableState {
     pub contract: Contract,
     /// The live files, when known (from the head, or derived by a commit).
     pub files: Option<Vec<Entry>>,
+    /// The files of an earlier version, from an outdated head: with those, fewer manifests are read for this one's.
+    pub earlier: Option<EarlierFiles>,
+    /// The current snapshot's manifests, when known.
+    pub manifest_list: OnceLock<Vec<ManifestFile>>,
     /// The last-value index, when known (inline in the head, or written by a commit).
     pub last_values: Option<RecordBatch>,
     /// Footers of data files (path → footer bytes), carried from head to head.
@@ -65,8 +75,15 @@ impl TableState {
         let Some(head) = head?.and_then(|bytes| decode_head(location, &bytes).ok()) else {
             return Self::load_version(host, location, newest).await;
         };
-        // Otherwise the head is of a version committed since, or an older one, or of a dropped table.
-        if head.version == newest { Ok(head) } else { Self::load_version(host, location, newest).await }
+        if head.version == newest {
+            return Ok(head);
+        }
+        // The head is of a version committed since, or an older one, or of a dropped table.
+        let mut table = Self::load_version(host, location, newest).await?;
+        if head.version < newest && head.id().table_uuid == table.id().table_uuid {
+            table.earlier = EarlierFiles::of(head);
+        }
+        Ok(table)
     }
 
     /// Version `version` from its metadata file (without the head).
@@ -96,6 +113,8 @@ impl TableState {
             metadata,
             contract,
             files: None,
+            earlier: None,
+            manifest_list: OnceLock::new(),
             last_values: None,
             footers: BTreeMap::new(),
             confirmed: true,
@@ -108,23 +127,6 @@ impl TableState {
         Ok(TableColumns::new(&self.schema, &self.metadata.column_history()?, mapping.as_deref()))
     }
 
-    /// The current snapshot's manifests. A table with delete files (row-level deletes another
-    /// engine wrote) is an error: the shared write path would carry them over as data, or
-    /// compact deleted rows back in.
-    pub async fn manifests<S: Store>(&self, host: &S) -> WriteResult<Vec<ManifestFile>> {
-        let Some(list) = self.metadata.manifest_list() else { return Ok(vec![]) };
-        let bytes = host.get(&list).await?.ok_or_else(|| WriteError::NotFound(list.clone()))?;
-        let manifests = read_manifest_list(&bytes)?;
-        if let Some(m) = manifests.iter().find(|m| m.content == ManifestContent::Deletes) {
-            return Err(WriteError::invalid(format!(
-                "{}: the table has delete files ({}), which Timelake doesn't apply; compact them away with the engine \
-                 that wrote them first",
-                self.location, m.path
-            )));
-        }
-        Ok(manifests)
-    }
-
     /// The summary of the newest snapshot, `None` before the first one, with a `total-records` that can be relied on: its
     /// own if it says that there are rows, and otherwise that of the manifest list, if that has one.
     pub(crate) async fn summary<S: Store>(&self, host: &S) -> WriteResult<Option<HashMap<String, String>>> {
@@ -134,24 +136,6 @@ impl TableState {
             count_rows(&mut summary, self.manifests(host).await?.iter().map(ManifestCounts::from));
         }
         Ok(Some(summary))
-    }
-
-    /// The entries of `manifest`.
-    pub async fn manifest<S: Store>(host: &S, manifest: &ManifestFile) -> WriteResult<Vec<Entry>> {
-        let bytes = host.get(&manifest.path).await?.ok_or_else(|| WriteError::NotFound(manifest.path.clone()))?;
-        Ok(read_manifest(manifest, &bytes)?)
-    }
-
-    /// The live files, read from the manifests unless known.
-    pub async fn live_files<S: Store>(&mut self, host: &S) -> WriteResult<&[Entry]> {
-        if self.files.is_none() {
-            // All at once, as a commit that merges them reads them.
-            let manifests = self.manifests(host).await?;
-            let read = manifests.iter().map(|m| Self::manifest(host, m));
-            let entries = futures_util::future::try_join_all(read).await?;
-            self.files = Some(live(entries.iter().flatten()).cloned().collect());
-        }
-        Ok(self.files.as_deref().unwrap_or_default())
     }
 
     /// The last-value index location recorded in the current snapshot.
@@ -174,9 +158,9 @@ impl TableState {
     /// leave the older head; readers notice it is behind the listing and skip it. (The engine
     /// replaces a head with a conditional PUT instead, so it never moves back.) One of a dropped
     /// table is replaced whatever its version is. A writer that opened the table without a head of
-    /// its version reads the table's files here, from the manifests, and knows them from then on. If
-    /// they can't be read, a head that it would replace is deleted: readers then go by the metadata
-    /// files.
+    /// its version doesn't know the table's files, and reads manifests for them, up to the table's
+    /// `head-read-bytes`. If that isn't enough, or fails, a head that it would replace is deleted:
+    /// readers then go by the metadata files.
     pub async fn write_head<S: Store>(&mut self, host: &S) -> WriteResult<()> {
         let uri = head_uri(&self.location);
         let Some(codec) = self.contract.head_format.as_deref().and_then(built_in) else {
@@ -184,7 +168,7 @@ impl TableState {
             return Ok(host.delete(&[uri]).await?);
         };
         // Before the look at the stored head, so that another writer has less time to replace it after that.
-        let known = self.live_files(host).await.map(|_| ());
+        let found = self.find_files(host, self.contract.head_read_bytes).await;
         let stored = host.get_range(&uri, 0, MAX_HEADER).await.ok();
         let keep = match stored.as_ref().and_then(|prefix| Header::parse(prefix).map(|h| h.version)) {
             Some(version) => match version.cmp(&self.version) {
@@ -201,11 +185,12 @@ impl TableState {
         if keep {
             return Ok(());
         }
-        if known.is_err() && stored.is_some() {
-            host.delete(std::slice::from_ref(&uri)).await?;
-        }
-        known?;
-        let files = self.files.as_deref().unwrap_or_default();
+        let Some(files) = &self.files else {
+            if stored.is_some() {
+                host.delete(&[uri]).await?;
+            }
+            return found.map(|_| ());
+        };
         let budget = self.contract.head_inline_bytes;
         let mut head = HeadBuilder::new(self.version, codec, self.metadata.to_json(), files, budget)?;
         if let Some(index) = &self.last_values {
@@ -250,11 +235,6 @@ impl TableState {
         }
         Ok(host.get(&uri).await?.is_some_and(|file| is_table(&table_uuid, &file) == Some(true)))
     }
-}
-
-/// The files among manifest `entries` that are in the table. The others only record a removal.
-pub(crate) fn live<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> impl Iterator<Item = &'a Entry> {
-    entries.into_iter().filter(|e| e.status != Status::Deleted)
 }
 
 /// The newest version of the table at `location`, by a listing.

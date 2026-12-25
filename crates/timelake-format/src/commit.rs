@@ -22,8 +22,8 @@ use lakekit_core::StoreError;
 
 use crate::error::{WriteError, WriteResult};
 use crate::iceberg::{
-    DataFile, Entry, ManifestContext, ManifestFile, ManifestWrite, Status, manifest_file, write_manifest,
-    write_manifest_list,
+    DataFile, Entry, ManifestContext, ManifestFile, ManifestWrite, Status, manifest_file, read_manifest_list,
+    write_manifest, write_manifest_list,
 };
 use crate::layout::{
     hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri, metadata_version,
@@ -678,6 +678,10 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
         return result.map(|_| None);
     };
 
+    // The head needs them. It goes without if they can't be read.
+    let (hint, version) = (hint_uri(&table.location), table.version.to_string().into_bytes());
+    let max_bytes = if table.contract.head_format.is_some() { table.contract.head_read_bytes } else { 0 };
+    let _ = futures_util::future::join(host.put(&hint, version), base.find_files(host, max_bytes)).await;
     table.files = base.files.as_ref().map(|files| {
         let removed: HashSet<&str> = change.removed().iter().map(|e| e.file.path.as_str()).collect();
         let mut next: Vec<Entry> = change
@@ -703,7 +707,6 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
     let live: HashSet<&str> = table.files.iter().flatten().map(|e| e.file.path.as_str()).collect();
     table.footers = base.footers.clone();
     table.footers.retain(|path, _| live.contains(path.as_str()));
-    let _ = host.put(&hint_uri(&table.location), table.version.to_string().into_bytes()).await;
     Ok(Some((table, snapshot_id)))
 }
 
@@ -724,6 +727,8 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
     let index = new_index(host, base, action, snapshot_id, uploads).await?;
     let list_uri = manifest_list_uri(&base.location, snapshot_id, uuid_v4(host));
     let list = write_manifest_list(&manifests, snapshot_id, base.metadata.current_snapshot_id(), sequence_number)?;
+    // As a reader gets them, with their sequence numbers.
+    let manifests = read_manifest_list(&list)?;
     uploads.push((list_uri.clone(), list));
     let puts = uploads.iter().map(|(uri, bytes)| host.put(uri, bytes.clone()));
     futures_util::future::try_join_all(puts).await?;
@@ -751,7 +756,8 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
         metadata = metadata.with_property(&key, &value)?;
     }
     // Loaded first: metadata this Timelake can't load is never committed.
-    Ok((TableState::from_metadata(&base.location, base.version + 1, metadata)?, index))
+    let table = TableState::from_metadata(&base.location, base.version + 1, metadata)?;
+    Ok((TableState { manifest_list: manifests.into(), ..table }, index))
 }
 
 /// Writes a manifest of the added files, then carries the base snapshot's manifests over or
@@ -799,7 +805,7 @@ async fn write_manifests<H: Host>(
         new.push(write("added", &entries)?);
     }
 
-    let current = base.manifests(host).await?;
+    let current = base.manifests(host).await?.to_vec();
     let removed: HashSet<&str> = change.removed().iter().map(|e| e.file.path.as_str()).collect();
     let ManifestPlan::Rewrite { merge } = manifest_plan(removed.len(), current.len(), new.len()) else {
         new.extend(current);
