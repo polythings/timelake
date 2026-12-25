@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use iceberg::spec::{Operation, SnapshotRef};
-use timelake_format::changed_rows::OldRows;
+use timelake_format::changed_rows::{OldRows, oldest_left};
 use timelake_format::settings::PREFIX;
 use tokio::sync::OnceCell;
 
@@ -69,8 +69,14 @@ impl<'a> Taken<'a> {
             let reflected =
                 |f: &&LiveEntry| f.sequence_number <= after && times(self.raw, f).is_some_and(|t| reaches(&t));
             let files = commit.before.iter().filter(reflected).cloned().collect();
-            if have(self.raw, files, counted, column).await? {
-                return Ok(true);
+            match have(self.raw, files, counted, column).await {
+                // Another program can have deleted files that only old snapshots have. Then this one tells nothing.
+                Err(e) if is_not_found(&e) => {}
+                had => {
+                    if had? {
+                        return Ok(true);
+                    }
+                }
             }
         }
         Ok(false)
@@ -108,23 +114,38 @@ impl<'a> Taken<'a> {
     ) -> Option<Commit> {
         let operation = &snapshot.summary().operation;
         let left: HashSet<_> = files.iter().map(|f| f.data_file.file_path()).collect();
-        let gone = before.iter().filter(|f| !left.contains(f.data_file.file_path()));
-        let old = |t: &Range<i64>| t.start < self.until;
-        let times_of_gone: Ranges = gone.filter_map(|f| times(self.raw, f)).filter(old).collect();
-        if times_of_gone.is_empty() || *operation == Operation::Replace && by_timelake(snapshot) {
+        let old = before.iter().filter_map(|f| Some((f, times(self.raw, f).filter(|t| t.start < self.until)?)));
+        let old: Vec<_> = old.collect();
+        let gone = old.iter().filter(|(f, _)| !left.contains(f.data_file.file_path()));
+        let gone: Vec<_> = gone.cloned().collect();
+        if gone.is_empty() || *operation == Operation::Replace && by_timelake(snapshot) {
             return None;
         }
-        // The retention drops whole partitions, the oldest first.
-        let last = times_of_gone.iter().map(|t| t.start).max();
-        let is_rest = |f: &LiveEntry| times(self.raw, f).is_some_and(|t| Some(t.start) <= last);
-        let (said, before_it) = (&snapshot.summary().additional_properties, &parent.summary().additional_properties);
-        let rows = OldRows::after(operation.as_str(), said, Some(before_it));
-        let by_another = rows == OldRows::Changed || rows == OldRows::Removed && files.iter().any(is_rest);
         Some(Commit {
-            times: times_of_gone,
-            can_be_drop: *operation == Operation::Delete && !by_another,
-            before: before.iter().filter(|f| times(self.raw, f).is_some_and(|t| old(&t))).cloned().collect(),
+            can_be_drop: *operation == Operation::Delete && !self.is_by_another(parent, &gone, (snapshot, files)),
+            times: gone.into_iter().map(|(_, times)| times).collect(),
+            before: old.into_iter().map(|(f, _)| f.clone()).collect(),
         })
+    }
+
+    /// Whether another program than Timelake made `snapshot`, with its `files`, from `parent`, by a delete that took
+    /// out `gone`: its summary says so, or it left a file that a retention would have taken as well ([`oldest_left`]).
+    fn is_by_another(
+        &self,
+        parent: &SnapshotRef,
+        gone: &[(&LiveEntry, Range<i64>)],
+        (snapshot, files): (&SnapshotRef, &[LiveEntry]),
+    ) -> bool {
+        let (said, before) = (snapshot.summary(), &parent.summary().additional_properties);
+        match OldRows::after(said.operation.as_str(), &said.additional_properties, Some(before)) {
+            OldRows::Kept => false,
+            OldRows::Changed => true,
+            OldRows::Removed => {
+                let last = gone.iter().map(|(_, times)| times.start).max();
+                let left = files.iter().filter_map(|f| Some((times(self.raw, f)?.start, f.sequence_number)));
+                oldest_left(gone.iter().map(|(f, _)| f.sequence_number), left).is_some_and(|first| Some(first) <= last)
+            }
+        }
     }
 }
 
@@ -240,17 +261,34 @@ pub(super) mod tests {
         takes: impl Fn(usize) -> bool,
         rest: &[RecordBatch],
     ) {
-        replace_as(store, (operation, None), takes, rest).await;
+        replace_as(store, (operation, false), takes, rest).await;
     }
 
-    /// 0.7.0 drops the oldest day. It keeps the last-value index if the snapshot before has one.
-    pub(in super::super) async fn drop_day(store: &Arc<FaultyStore>) {
-        replace_as(store, ("delete", Some(summary::LAST_VALUE_INDEX)), |_| true, &[]).await;
+    /// 0.7.0 drops the files of the oldest day that `takes` says. It keeps the last-value index if there is one.
+    pub(in super::super) async fn drop_files(store: &Arc<FaultyStore>, takes: impl Fn(usize) -> bool) {
+        replace_as(store, ("delete", true), takes, &[]).await;
     }
 
+    async fn drop_day(store: &Arc<FaultyStore>) {
+        drop_files(store, |_| true).await;
+    }
+
+    /// 0.7.0 compacts the files of the oldest day that `takes` says, or another day, into one with the readings `rest`.
+    /// Its engine keeps the last-value index, its shared writer doesn't.
+    pub(in super::super) async fn compact(
+        store: &Arc<FaultyStore>,
+        keeps_index: bool,
+        takes: impl Fn(usize) -> bool,
+        rest: &[RecordBatch],
+    ) {
+        replace_as(store, ("replace", keeps_index), takes, rest).await;
+    }
+
+    /// A commit without an entry of Timelake, but for the last-value index if it `keeps_index`. The files of a
+    /// "replace" get the sequence number of the newest that it takes.
     async fn replace_as(
         store: &Arc<FaultyStore>,
-        (operation, entry): (&str, Option<&str>),
+        (operation, keeps_index): (&str, bool),
         takes: impl Fn(usize) -> bool,
         rest: &[RecordBatch],
     ) {
@@ -260,18 +298,23 @@ pub(super) mod tests {
             files.iter().filter(|f| file_partition(&f.data_file) == Some(day_number(OLD))).cloned().collect();
         removed.sort_by_key(|f| f.sequence_number);
         let removed: Vec<_> = removed.into_iter().enumerate().filter(|(i, _)| takes(*i)).map(|(_, f)| f).collect();
-        assert!(!removed.is_empty());
+        assert!(operation == "replace" || !removed.is_empty());
         let uploads = Uploads::default();
-        let added = new_files(&t, rest, 0, &uploads).await;
-        let sequence_numbers = vec![t.metadata().last_sequence_number() + 1; added.len()];
+        let mut added = vec![];
+        for rows in rest {
+            added.extend(new_files(&t, std::slice::from_ref(rows), 0, &uploads).await);
+        }
+        let newest = removed.iter().map(|f| f.sequence_number).max().filter(|_| operation == "replace");
+        let sequence_number = newest.unwrap_or(t.metadata().last_sequence_number() + 1);
+        let sequence_numbers = vec![sequence_number; added.len()];
         let change = Change::Replace { removed, added, sequence_numbers };
         let (t, _) = commit(&t, change, HashMap::new(), uploads).await.unwrap();
         change_metadata(&t, |metadata| {
             let id = metadata["current-snapshot-id"].clone();
             let mut snapshots = metadata["snapshots"].as_array_mut().unwrap().iter_mut();
-            let summary = snapshots.find(|s| s["snapshot-id"] == id).unwrap()["summary"].as_object_mut().unwrap();
-            summary.retain(|key, _| !key.starts_with("timelake.") || Some(key.as_str()) == entry);
-            summary.insert("operation".into(), json!(operation));
+            let entries = snapshots.find(|s| s["snapshot-id"] == id).unwrap()["summary"].as_object_mut().unwrap();
+            entries.retain(|key, _| !key.starts_with(PREFIX) || keeps_index && key == summary::LAST_VALUE_INDEX);
+            entries.insert("operation".into(), json!(operation));
         })
         .await;
         crate::flush().await;
@@ -323,6 +366,64 @@ pub(super) mod tests {
             }
             append(&store, days(&[OLD], 2, &[9])).await;
             assert_eq!(is_taken_for_dropped(&store).await, want, "{case}");
+        }
+    }
+
+    /// 0.7.0 begins to drop two days, and late readings are committed before it has. It tries again with the same
+    /// files. So the late ones are left, in one of these days, perhaps merged by a compaction. Another program that
+    /// leaves a file as old as the ones it takes did no such thing.
+    #[tokio::test]
+    async fn a_drop_can_leave_later_files() {
+        type Files = fn(usize) -> bool;
+        let cases: [(&str, Files, bool); 5] = [
+            ("late in the day", |i| i < 2, true),
+            ("late in the day before", |_| true, true),
+            ("late, and compacted", |i| i < 2, true),
+            ("another program leaves an older file", |i| i == 1, false),
+            ("another program leaves a file of the same age", |i| i < 2, false),
+        ];
+        for (case, takes, want) in cases {
+            let store = table(&[days(&[OLD, 0], 0, &[1, 2, 3]), days(&[OLD, 0], 0, &[4, 5, 6])]).await;
+            compact(&store, false, |_| false, &[]).await;
+            match case {
+                "late in the day" => append(&store, days(&[OLD], 1, &[1, 2, 3, 4])).await,
+                "late in the day before" => append(&store, days(&[OLD + 1], 1, &[1])).await,
+                "late, and compacted" => {
+                    append(&store, days(&[OLD], 1, &[1, 2])).await;
+                    append(&store, days(&[OLD], 1, &[3, 4])).await;
+                    compact(&store, false, |i| i >= 2, &[days(&[OLD], 1, &[1, 2, 3, 4])]).await;
+                }
+                "another program leaves a file of the same age" => {
+                    compact(&store, false, |i| i == 1, &[day(&[4]), day(&[5, 6])]).await;
+                }
+                _ => {}
+            }
+            drop_files(&store, takes).await;
+            let t = reopen(&store).table("iot.r").await.unwrap();
+            assert_eq!(t.last_value_index(), None, "{case}");
+            append(&store, days(&[OLD], 2, &[9])).await;
+            assert_eq!(is_taken_for_dropped(&store).await, want, "{case}");
+        }
+    }
+
+    /// Another program deleted a file that only an old snapshot has, but not the snapshot. Then maintenance goes on,
+    /// and that snapshot tells nothing.
+    #[tokio::test]
+    async fn a_missing_file_of_an_old_snapshot_tells_nothing() {
+        // For the first, the footers tell how many readings there were. For the second, their times are needed.
+        for others in [[1, 2, 3, 4], [3, 4, 5, 6]] {
+            for missing in [false, true] {
+                let store = table(&[days(&[OLD, 0], 0, &[1, 2, 3, 4]), days(&[OLD, 0], 0, &others)]).await;
+                let t = reopen(&store).table("iot.r").await.unwrap();
+                let files = t.files().await.unwrap();
+                let old = files.iter().find(|f| file_partition(&f.data_file) == Some(day_number(OLD))).unwrap();
+                replace(&store, "overwrite", |_| true, &[day(&[3, 4])]).await;
+                append(&store, days(&[OLD], 1, &[9])).await;
+                if missing {
+                    t.lake().storage().delete_once(&[old.data_file.file_path().to_owned()]).await.unwrap();
+                }
+                assert_eq!(is_taken_for_dropped(&store).await, missing, "{others:?}, missing: {missing}");
+            }
         }
     }
 

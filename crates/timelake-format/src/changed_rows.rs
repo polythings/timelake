@@ -1,8 +1,8 @@
 //! Which commits changed or removed rows that a table had ([`property::CHANGED_ROWS`]).
 //!
 //! A rollup has the rows that its raw table had at one commit (spec 27). Rows that were added since show by their
-//! files. That another program deleted or overwrote rows doesn't: the files that are left can be old ones. The snapshots
-//! tell, as long as they are there. So expiry writes down what it takes away with them.
+//! files. That another program deleted or overwrote rows doesn't: the files that are left can be old ones. The
+//! snapshots tell, as long as they are there. So expiry writes down what it takes away with them.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -26,7 +26,8 @@ const OF_OTHERS: [&str; 3] = ["changed-partition-count", "engine-name", "iceberg
 /// What a commit did to the rows that a table had before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OldRows {
-    /// They are all there, perhaps in other files, or retention dropped partitions. A rollup keeps the buckets of those.
+    /// They are all there, perhaps in other files, or retention dropped partitions. A rollup keeps the buckets of
+    /// those.
     Kept,
     /// Some were deleted or overwritten, or it can't be told.
     Changed,
@@ -38,8 +39,10 @@ pub enum OldRows {
 impl OldRows {
     /// Judges a snapshot by its `operation`, its `summary`, and that of its `parent`, if it's still there.
     ///
-    /// Only retention commits a `delete` in Timelake. Every snapshot of a later release has an entry of its own in its
-    /// summary, and one of 0.7.0 if the table has a last-value index.
+    /// Only retention commits a `delete` in Timelake. A release after 0.7.0 leaves an entry of its own in each
+    /// snapshot. 0.7.0 does if the snapshot before has a last-value index, which it keeps, and no other program does.
+    /// There is often none: a commit of another program loses it, as does a compaction by the shared writer of 0.7.0,
+    /// and later appends don't make a new one.
     pub fn after<S: BuildHasher, T: BuildHasher>(
         operation: &str,
         summary: &HashMap<String, String, S>,
@@ -56,23 +59,23 @@ impl OldRows {
     }
 }
 
-/// The start of the oldest partition that a retention would have dropped as well, had it dropped later ones: one that has
-/// a file which was there when the retention began. `gone` has the sequence numbers of the files that a commit removed,
-/// and `left` the start of the partition of each file that the table has afterwards, with its sequence number.
+/// The start of the oldest partition that a retention would have dropped as well, had it dropped later ones: one that
+/// has a file which was there when the retention began. `gone` has the sequence numbers of the files that a commit
+/// removed, and `left` the start of the partition of each file that the table has afterwards, with its sequence number.
 ///
 /// Timelake 0.7.0 takes all files that the partitions past the retention have when it begins. If another commit comes
-/// first, it tries again with the same ones. So it can leave files that are newer than all it takes, but none that is as
-/// old as one of them. Compaction doesn't change that: it gives a file the sequence number of the newest that it
+/// first, it tries again with the same ones. So it can leave files that are newer than all it takes, but none that is
+/// as old as one of them. Compaction doesn't change that: it gives a file the sequence number of the newest that it
 /// replaces, and if it replaces one that the retention is to take, the retention fails.
 pub fn oldest_left(gone: impl IntoIterator<Item = i64>, left: impl IntoIterator<Item = (i64, i64)>) -> Option<i64> {
     let newest = gone.into_iter().max()?;
     left.into_iter().filter(|(_, sequence)| *sequence <= newest).map(|(start, _)| start).min()
 }
 
-/// The time (µs since the epoch) of the rows that a commit changed, which did `rows`: none if it changed none, `None` if
-/// it can't be told. `files` is the time of the rows in each file it added or removed (`None` if it isn't known), and
-/// the file's sequence number. `left` has the start of the partition of each file that the table has afterwards, and its
-/// sequence number: of each partition, the lowest is enough.
+/// The time (µs since the epoch) of the rows that a commit changed, which did `rows`: none if it changed none, `None`
+/// if it can't be told. `files` is the time of the rows in each file it added or removed (`None` if it isn't known),
+/// and the file's sequence number. `left` has the start of the partition of each file that the table has afterwards,
+/// and its sequence number: of each partition, the lowest is enough.
 ///
 /// If nothing tells who removed files, what was before [`oldest_left`] counts as dropped by retention.
 pub fn changed_times(
