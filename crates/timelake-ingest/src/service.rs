@@ -228,25 +228,30 @@ fn streams(stats: &Stats, out: &mut String) {
         stream.behind.iter().map(move |(shard, behind)| (format!("input=\"{input}\",shard=\"{shard}\""), *behind))
     });
     for (name, kind, help, values) in [
-        ("connected", "gauge", "1 while the stream answers.", of_input(|s| u64::from(s.connected))),
         (
-            "reading",
+            "connected",
+            "gauge",
+            "1 while the service that the input reads from answers.",
+            of_input(|s| u64::from(s.connected)),
+        ),
+        (
+            "stream_reading",
             "gauge",
             "1 while this process reads the stream, and not another.",
             of_input(|s| u64::from(s.reads)),
         ),
         (
-            "gaps_total",
+            "stream_gaps_total",
             "counter",
             "Times that the stream had deleted records before they were read.",
             of_input(|s| s.gaps),
         ),
-        ("behind_seconds", "gauge", "How far the table is behind the shard.", behind.collect()),
+        ("stream_behind_seconds", "gauge", "How far the table is behind the shard.", behind.collect()),
     ] {
         if values.is_empty() {
             continue;
         }
-        let name = format!("timelake_ingest_stream_{name}");
+        let name = format!("timelake_ingest_{name}");
         let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n");
         for (labels, value) in values {
             let _ = writeln!(out, "{name}{{{labels}}} {}", value.as_secs_f64());

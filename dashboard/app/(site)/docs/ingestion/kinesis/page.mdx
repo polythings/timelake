@@ -183,7 +183,7 @@ The [service](/docs/ingestion#as-a-service) has these at `/metrics`, with the in
 | Metric | |
 |---|---|
 | `timelake_ingest_stream_reading` | 1 while this process reads the stream, 0 while it waits |
-| `timelake_ingest_stream_connected` | 1 while the stream answers |
+| `timelake_ingest_connected` | 1 while the stream answers |
 | `timelake_ingest_stream_behind_seconds` | For each `shard`, how far the table is behind it. A process that waits has none |
 | `timelake_ingest_stream_gaps_total` | How often records were lost since the process started |
 
