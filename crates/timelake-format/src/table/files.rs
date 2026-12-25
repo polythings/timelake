@@ -3,9 +3,9 @@
 //! The table's manifests name them all, so reading them costs more the larger the table is. A writer that found an
 //! outdated head knows the files of that version, though, and so does one that lost a race. The snapshots since then
 //! say what they changed. If every manifest of that version is still in use, its files are too, and only the manifests
-//! added since are read: one for each append. If a commit has merged or rewritten some, the manifests that the snapshots
-//! in between added or removed files with are read, each found by the snapshot's manifest list. The counters of the
-//! current manifest list have to agree with the result, or all manifests are read.
+//! added since are read: one for each append. If a commit has merged or rewritten some, the manifests that the
+//! snapshots in between added or removed files with are read, each found by the snapshot's manifest list. The counters
+//! of the current manifest list have to agree with the result, or all manifests are read.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
