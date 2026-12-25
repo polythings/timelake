@@ -692,6 +692,41 @@ async fn a_time_to_begin_at_is_a_place_in_the_stream() {
     }
 }
 
+/// The first process has decided to begin at the newest record, and ends. Then the shard is split, twice, before a
+/// record was read, and the list has the new shards only some seconds later. They don't begin at their own newest
+/// record, or what came before they were found would be missing.
+#[tokio::test(start_paused = true)]
+async fn what_arrives_after_a_start_at_the_newest_record_counts_also_in_new_shards() {
+    for ends in [true, false] {
+        let mut world = World::new(1, Duration::from_hours(24), 1);
+        world.starts_at_the_newest = true;
+        world.put("a");
+        tokio::time::sleep(10 * SECOND).await;
+        // After the first file, as in the next test.
+        let harms = [(9, Harm::Ends)];
+        let first = world.process(if ends { &harms } else { &[] }, None, 0.0);
+        tokio::time::sleep(20 * SECOND).await;
+        assert_eq!((first.task.is_finished(), world.table.rows.lock().unwrap().len()), (ends, 0));
+        assert!(world.objects.list(None).count().await > 0);
+        world.stream.set(1_000, Faults { old_list: 1.0, ..Faults::default() });
+        for split in [true, false, true, false, false, false, false] {
+            if split {
+                let open = world.stream.open_shards();
+                world.stream.split(&open.iter().find(|shard| world.stream.has(&shard.id, "a")).unwrap().id);
+            }
+            world.put("a");
+            tokio::time::sleep(SECOND).await;
+        }
+        let second = world.process(&[], None, 0.0);
+        tokio::time::sleep(3 * TAKEOVER).await;
+        world.settle().await;
+        assert_eq!((world.check(), world.table.gaps.lock().unwrap().clone()), (0, vec![]));
+        let there: Vec<_> = world.table.rows.lock().unwrap().iter().map(|row| row.value).collect();
+        assert_eq!(there, (1..8).collect::<Vec<_>>(), "the first process has ended: {ends}");
+        world.stop(vec![first, second]).await;
+    }
+}
+
 /// The first process ends before it has read anything. What it was to read is deleted when the next one comes.
 #[tokio::test(start_paused = true)]
 async fn what_was_there_at_the_first_start_and_is_deleted_is_a_gap() {

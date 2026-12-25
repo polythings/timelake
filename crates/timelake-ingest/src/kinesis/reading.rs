@@ -596,9 +596,13 @@ mod tests {
     }
 
     fn reading(stream: &Arc<FakeStream>, clock: &Clock, positions: &Shards) -> Reading<FakeStream> {
+        reading_from(stream, clock, positions, &From::Oldest)
+    }
+
+    fn reading_from(stream: &Arc<FakeStream>, clock: &Clock, positions: &Shards, start: &From) -> Reading<FakeStream> {
         let pace = Pace { every: SECOND, ahead: 40 << 20 };
         let description = FakeStream::describe(stream).unwrap();
-        Reading::new(stream.clone(), pace, clock.clone(), description, positions, &From::Oldest)
+        Reading::new(stream.clone(), pace, clock.clone(), description, positions, start)
     }
 
     /// Reads until `enough` says so.
@@ -692,6 +696,48 @@ mod tests {
             all
         };
         assert_eq!(of(&again), of(&taken), "{:?}", data(&again));
+    }
+
+    /// Whether a record of the shard before it was read is known from the positions, whoever has read it, and also
+    /// when the stream doesn't have that shard any more.
+    #[tokio::test(start_paused = true)]
+    async fn a_shard_after_one_with_records_counts_from_its_first_one_for_the_next_process_too() {
+        for (known, gone) in [(true, false), (false, false), (true, true)] {
+            let (stream, clock) = stream(1, 240 * SECOND);
+            let begins = clock.now() + 1_000;
+            let start = From::Time(begins);
+            let (parent, _) = stream.put_at("a", "1", begins + 5);
+            let mut first = reading_from(&stream, &clock, &Shards::new(), &start);
+            until(&mut first, Reading::has_more).await;
+            stream.split(&parent);
+            // The list has the new shards later, so the first process ends without them.
+            stream.set(1_000, Faults { old_list: 1.0, ..Faults::default() });
+            until(&mut first, |reading| reading.shards[&parent].position.ended).await;
+            let mut stored = positions(&first);
+            assert_eq!(stored.len(), 1);
+            let (child, _) = stream.put_at("a", "2", begins - 3);
+            tokio::time::sleep(10 * SECOND).await;
+            if known {
+                until(&mut first, |reading| reading.knows(&child)).await;
+                stored.extend(first.found().into_iter().filter(|(id, _)| *id != parent));
+                assert!(stored[&child].waits);
+            }
+            if gone {
+                tokio::time::sleep(200 * SECOND).await;
+                stream.put("a", "3");
+                tokio::time::sleep(60 * SECOND).await;
+                assert!(FakeStream::shards(&stream).unwrap().iter().all(|shard| shard.id != parent));
+            }
+            let mut second = reading_from(&stream, &clock, &stored, &start);
+            until(&mut second, |reading| reading.knows(&child) && reading.listed.is_some()).await;
+            assert_eq!(second.place(&child), From::Oldest, "known: {known}, gone: {gone}");
+            until(&mut second, Reading::has_more).await;
+            until(&mut second, |reading| !reading.taken.records.is_empty()).await;
+            let taken = second.take();
+            assert_eq!(data(&taken), [if gone { b"3" } else { b"2" }]);
+            // The stream has deleted the record then, and that is told.
+            assert_eq!(taken.gaps.iter().any(|gap| gap.shard == child), gone, "{:?}", taken.gaps);
+        }
     }
 
     /// The process that found the gap can end before it has told anybody.

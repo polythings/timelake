@@ -125,7 +125,7 @@ The files belong to the names of the pipeline and the input, to the table, and t
 
 ### Where it begins
 
-With `start: oldest`, the default, the first process reads what the stream still has. If the stream is older than the time for which it keeps records, that is everything but the oldest minute, since the stream deletes that while the process begins. With `newest`, or a time, records that arrived before aren’t read. `start` is only used when there are no files yet. To read a stream once more, give the input another name.
+With `start: oldest`, the default, the first process reads what the stream still has. If the stream is older than the time for which it keeps records, that is everything but the oldest minute, since the stream deletes that while the process begins. With a time, records that arrived before it aren’t read. `newest` is the time at which the first process starts, by its own clock. Kinesis gives records only an approximate time, so some that arrived within a few milliseconds before can be read, too. `start` is only used when there are no files yet. To read a stream once more, give the input another name.
 
 ### More than one process
 
