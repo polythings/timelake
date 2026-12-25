@@ -4516,6 +4516,7 @@ dependencies = [
  "lakekit-core",
  "object_store",
  "parquet",
+ "percent-encoding",
  "polythings-iceberg",
  "rand 0.10.5",
  "serde",
