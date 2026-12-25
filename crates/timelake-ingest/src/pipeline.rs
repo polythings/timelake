@@ -56,6 +56,15 @@ struct Shared {
     counters: Arc<Counters>,
 }
 
+/// What `worker` comes to, or `None` if that takes longer than `limit`. `after` gets the rest of the time.
+async fn within<T>(limit: Duration, worker: impl Future<Output = T>, after: impl Future<Output = ()>) -> Option<T> {
+    let started = Instant::now();
+    let ended = tokio::time::timeout(limit, worker).await.ok()?;
+    // How the worker ended doesn't depend on whether this ends in time.
+    let _ = tokio::time::timeout(limit.saturating_sub(started.elapsed()), after).await;
+    Some(ended)
+}
+
 /// The way to the worker, and when the last batch on it arrived.
 #[derive(Debug)]
 struct Queue {
@@ -219,17 +228,12 @@ impl Pipeline {
         drop(self.queue().take());
         // Whoever waits for room learns that there won't be any.
         self.shared.gauge.wake();
-        let finish = async {
-            let ended = self.shared.ended.clone().await;
-            // Commits are done; this is for readers' shortcuts.
-            timelake::flush().await;
-            ended
-        };
-        match tokio::time::timeout(limit, finish).await {
-            Ok(Ok(())) => {}
-            Ok(Err(Failed::Stopped(why))) => return Err(Error::Stopped(why.to_string())),
-            Ok(Err(Failed::Panicked(message))) => std::panic::resume_unwind(Box::new(message.to_string())),
-            Err(_) => {
+        // Once the worker has ended, the commits are done, and the flush is for readers' shortcuts.
+        match within(limit, self.shared.ended.clone(), timelake::flush()).await {
+            Some(Ok(())) => {}
+            Some(Err(Failed::Stopped(why))) => return Err(Error::Stopped(why.to_string())),
+            Some(Err(Failed::Panicked(message))) => std::panic::resume_unwind(Box::new(message.to_string())),
+            None => {
                 // Counted before stopping, which gives the memory of what is left back.
                 self.shared.abandoned.get_or_init(|| self.shared.gauge.held().batches);
                 self.shared.worker.abort();
