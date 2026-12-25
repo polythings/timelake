@@ -19,9 +19,6 @@ use crate::side_table::{Needs, SideTable};
 pub(crate) const SCHEMA: &str = "received_at:timestamptz, pipeline:string, input:string, source:string, \
                       batch_id:string, record:long, records:long, reason:string, payload:string, encoding:string";
 
-/// The columns a letter may have no value for.
-const NULLS: [&str; 3] = ["source", "batch_id", "record"];
-
 /// Rejected records and where they came from.
 #[derive(Clone, Debug)]
 pub(crate) struct Letter {
@@ -50,7 +47,7 @@ impl DeadLetters {
         let needs = Needs {
             key: "outputs.dead_letter.table",
             schema: timelake::parse_schema(SCHEMA)?,
-            optional: vec!["batch_id".into(), "record".into()],
+            optional: vec!["source".into(), "batch_id".into(), "record".into()],
             options: TableOptions {
                 time_column: Some("received_at".into()),
                 series_key: vec!["pipeline".into(), "input".into()],
