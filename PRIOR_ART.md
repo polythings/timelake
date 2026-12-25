@@ -38,6 +38,7 @@ Methods we adopted or plan to, and implemented ourselves.
 | A time window's first, smallest, largest and last points (`m4`) | [Apache IoTDB](https://iotdb.apache.org) (the time-window `M4` function) | Apache-2.0 | `query/m4.rs`; [spec 31](spec/0031-m4.md) |
 | Splitting object-store reads into parallel requests of a few MiB | Durner, Leis, Neumann, "Exploiting Cloud Object Storage for High-Performance Analytics" (VLDB 2023) | Paper | `block_cache.rs` (`timelake_cache_request_bytes`); #65 |
 | Lowering the rate of requests that a store throttles, and raising it slowly after (AIMD) | Chiu, Jain, "Analysis of the Increase and Decrease Algorithms for Congestion Avoidance in Computer Networks" (1989); [Lance](https://github.com/lance-format/lance), for object stores | Paper; Apache-2.0 | `rate_limit.rs` (`timelake_request_rate`); #42 |
+| Leaving the rows of an append where they are if they come in order | [skade](https://codeberg.org/nordisk/skade) | Apache-2.0 | `timelake-format`'s `order.rs`; #185 |
 | How commit operations work (rewrite, row delta, branches, expiry) | [Iceberg Java](https://github.com/apache/iceberg), [iceberg-cpp](https://github.com/apache/iceberg-cpp), [iceberg-go](https://github.com/apache/iceberg-go) | Apache-2.0 | References to learn from and test oracles (D13, `spikes/iceberg-write`); our commit layer is our own code |
 
 ### Third-party files
