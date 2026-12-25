@@ -239,7 +239,7 @@ rule_engine: { look_every: 5s, backlog: 10m }
 | `missing_data` | also `repeat`, `never_sent`, `count_from: row` or `arrival` | `raised`, again with each `repeat`, `cleared` |
 | `enough_rows` | `count`, `span`, `all_of`, `max_delay`, `after_delay: restart` or `keep` | `fired` |
 | `window_complete` | `every`, `offset`, `all_of` | `fired` |
-| `schedule` | `cron`, five fields in UTC | `fired` |
+| `schedule` | `cron`, five fields in UTC, and `spread` | `fired` |
 
 Every rule can also have:
 - `per`: the columns of the series key that name its group. The default is all of them, so a group is one series. Rows
@@ -275,6 +275,11 @@ arrive and with what is due, not with the quiet series.
 - Several processes wake for the same deadline. One stores the next state; the others read it, and nothing is due.
 - Without a running process, `Pipeline::sweep()` handles whatever is due, in all parts of the source.
 - While an input says that it is behind, no deadline of its parts is acted on: the rows may be on their way.
+
+**A schedule for many series** has all its events in one second: 100,000 for 100,000 series. What that costs the state,
+the events table, and a queue that takes ten messages at a time is measured before the kind is done. `spread: 5m` is
+for when it is too much: each group has a place of its own within that time, made from its name. The event keeps the
+time of the tick.
 
 **After a long stop** (D38), one event stands for what was missed. Ticks and windows that were due become one event
 that says how many. For rows more than `backlog` (10 minutes) behind the clock, the events of a rule and group are held
@@ -342,6 +347,11 @@ as `<table>/ingest/<pipeline>/rule-sets/<name>/v<number>.json`:
   A process that finds newer ones there reads those first, so no change is undone.
 - **The rules of the YAML file are a rule set too,** `_file` (D51). It is stored when the pipeline opens, if it differs
   from the newest one. So the process that opened last decides, and one that still runs with an older file follows it.
+- **No secrets.** Only rules are stored, never `outputs` or any other part of the file. `${NAME}` in a rule or a
+  setting is an error, in the YAML file as in a rule set: its value would be stored in the bucket, and `params` goes
+  into every event.
+- **A rule set names sinks, and can't define any.** Only the YAML file says where events go. So nobody with the token
+  for rules can make the service send to an address of their own. A rule that names an unknown sink is left out.
 - **A rule that was away begins anew,** also if it comes back as it was. Each rule set says since which of its versions
   a rule has been there without a break. If that is later than the version that the state was made with, what the state
   remembers of the rule doesn't count. So it doesn't matter whether anybody looked at rows meanwhile.
@@ -380,7 +390,7 @@ saves nothing if every series is in every commit. How long the upload to S3 take
 
 **A table that is created again** under its old name is another table. Today both have the same files, so a process
 that still knows the old one can take the next number, and the new one then forgets its open incidents. The folder of
-the state gets the table's id, `rules/<table id>/<part>/`, so that the two never meet. Dropping a table removes all of
+the state gets the table's id, `rules/<table-id>/<part>/`, so that the two never meet. Dropping a table removes all of
 `ingest/`, the rule sets included; the rules of the YAML file are stored again when the pipeline opens.
 
 **When a shard is split or merged** (D41), the memory of a series moves to the part through which its rows arrive. A
@@ -390,6 +400,11 @@ the old part. Nobody has to tell the pipeline what was split, so it also works w
 topic. The Kinesis input ([#450](https://github.com/polythings/timelake/issues/450)) reads all shards in one process
 with one state, and doesn't need it. AWS Lambda does: there, each shard has a part. The source has to send the rows of
 a series through one part at a time, as Kinesis and Kafka do with a key.
+
+That isn't so for a rule whose group is larger than what the source keeps together, such as `per: [site, pump]` with a
+stream that is split by device. The memory of a group would move back and forth with each batch. So the state counts
+the moves of a group. With the third one within an hour, the rule is set aside, and the reason names the group and the
+parts.
 
 **Rows of other writers** (D42). `rule_engine.tables` names the tables that rules look at, and how: `rows: pushed`, as
 they pass through the pipeline (the default for its own table), or `rows: committed`, commit by commit, whoever wrote
@@ -447,7 +462,7 @@ of the decisions below.
 | R1 | A rule that can't run any more is set aside, and rows go on (review of [#473](https://github.com/polythings/timelake/issues/473)) | planned | [#484](https://github.com/polythings/timelake/issues/484) |
 | R2 | Beyond the limit of series: nothing raised twice, and it shows | planned | [#482](https://github.com/polythings/timelake/issues/482) |
 | R3 | A rule that was away begins anew | planned | [#484](https://github.com/polythings/timelake/issues/484) |
-| R4 | A process of a dropped table leaves the new one's state alone | planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| R4 | A process of a dropped table leaves the new one's state alone | in #473 | [#482](https://github.com/polythings/timelake/issues/482) |
 | R5 | The events table takes a key column that got wider ([spec 37](0037-data-to-events.md)) | planned | [#482](https://github.com/polythings/timelake/issues/482) |
 | R6 | A commit that a rule failed on is recorded, and looked at again | planned | [#482](https://github.com/polythings/timelake/issues/482) |
 
@@ -529,4 +544,4 @@ Planned for 100,000 series with three rules each in one process, a commit every 
 - 2026-12-25: serving HTTP is the crate `timelake-service`, shared with the REST catalog (spec 32)
 - 2026-12-25: D34 and D35 accepted
 - 2026-12-25: the design of the rules' second part: triggers, groups, rule sets, other writers' rows, and moving state;
-  with what the review of #473 left for it (R1 to R5)
+  with what the review of #473 left for it (R1 to R6)

@@ -77,11 +77,16 @@ outputs:
 
 - **The events table is the outbox.** The state says that an event exists, the table keeps it, and then it is sent. A
   batch of rows is acknowledged once its events are in the table, and doesn't wait for a sink.
-- **How far a sink got** is a numbered file for each sink and part, `<table>/ingest/<pipeline>/sinks/<sink>/<part>/`:
-  the `seq` up to which everything was sent, and later ones that were sent, too. It is written after sending, at most
-  once a second. A process that ends before that sends some events again, with the same `id`.
+- **How far a sink got** is a numbered file for each sink and part,
+  `<table>/ingest/<pipeline>/sinks/<table-id>/<sink>/<part>/`: the `seq` up to which everything was sent, and later
+  ones that were sent, too. It is written after sending, at most once a second. A process that ends before that sends
+  some events again, with the same `id`. The folder has the table's id, as that of the rules' state has: a table that
+  is created again must not believe that its events were sent.
 - **One process sends** the events of a part to a sink, or two would send everything twice and mix the order. It holds
-  the file as the Kinesis input holds its positions, and another one takes over when it falls silent.
+  the file as the Kinesis input holds its positions, and another one takes over when it falls silent. One that was only
+  slow and comes back finds that out: it checks before each round that it still holds the file, and stops sending if
+  not. A round that was under way meanwhile can send events that the other one sends too. The worst is a doubled event
+  with the same `id`; none is left out.
 - **From memory or from the table.** New events are sent from memory. After a start, or if more than `max_unsent`
   (10,000) wait, they are read from the table by `part` and `seq`. The limit is about memory: rules and rows go on.
   Events that the table's retention removes before they were sent are lost, and the log says so before that.
@@ -96,9 +101,13 @@ outputs:
   leave out ids that it has seen.
 - **Webhook:** an HTTP POST with the headers and the HMAC-SHA256 signature of the [Standard
   Webhooks](https://www.standardwebhooks.com) specification. Status 2xx is success, and 400, 413, and 422 are refusals.
-  Anything else, no answer included, is tried again.
+  Anything else, no answer included, is tried again. Redirects are not followed, and count as a failure: the signed
+  event would go to another host.
 - **CloudEvents** in JSON is the envelope: `id` is the event's, `source` the pipeline and table, `type`
   `dev.timelake.rule.raised` or the other states, `subject` the series or group, and `data` the event's row.
+- **How long it takes.** Rules look at rows after their commit. So an event is out after up to `buffer.max_age` (10 s
+  by default), the commit, the state, the events table, and the sending. A shorter `max_age` makes that faster and
+  costs more commits. The docs are to give the measured times, and what a shorter one costs.
 - **On AWS Lambda** nothing runs between two calls. So a function waits for `Pipeline::deliver()` before it returns,
   and a scheduled sweep sends what is left.
 - **Sinks that need a cloud's SDK** are features of the crate, off by default.
