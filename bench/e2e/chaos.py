@@ -1,15 +1,21 @@
 """The quick start's handler with failures added: some calls fail after their commit, as a timeout would.
 
 Lambda then sends the same batch again, although its rows are in the table: the redelivery that batch ids are for.
+With ``LAKE=kept``, each copy also keeps the lake open between its calls, as the handler's comment suggests for
+Timelake after 0.7: what it knows of the table is then old whenever other copies have committed.
 """
 
 from __future__ import annotations
 
+import functools
 import itertools
 import os
 from typing import Any
 
 import handler
+
+if os.environ.get("LAKE") == "kept":
+    vars(handler)["lake"] = functools.cache(handler.lake)  # where the handler's functions look it up
 
 CALLS = itertools.count(1)
 """Calls of this copy of the function."""

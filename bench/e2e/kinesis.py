@@ -5,6 +5,12 @@
     uv run python bench/e2e/kinesis.py run --wheel dist/….whl      a Timelake built from this checkout (Linux, arm64)
     uv run python bench/e2e/kinesis.py down                        delete the stack a broken run left
 
+To build the image on another machine than the one that sends the readings:
+
+    uv run python bench/e2e/kinesis.py deploy                      the stack without the function; prints its repository
+    uv run python bench/e2e/kinesis.py context --to DIR            what to build the image from, with --wheel as above
+    uv run python bench/e2e/kinesis.py run --image URI             the run, with the image that was pushed there
+
 Devices behind gateways send readings through Kinesis Data Streams to ``examples/aws-lambda``. Some records are sent
 twice, some can't be read, and some calls fail after their commit (``chaos.py``). The run passes if the table holds
 every reading exactly once with its value and every unreadable record was kept. Results: ``bench/results/e2e/``.
@@ -45,7 +51,8 @@ EXAMPLE = HERE.parent.parent / "examples" / "aws-lambda"
 RESULTS = HERE.parent / "results" / "e2e"
 STACK = "timelake-e2e"
 TAG = {"Key": "purpose", "Value": STACK}
-TABLE = "iot.readings"
+INSTALL = "RUN pip install --no-cache-dir timelake boto3"
+"""The line of the example's Dockerfile that installs Timelake."""
 SCHEMA = pa.schema(
     [
         ("time", pa.timestamp("us", tz="UTC")),
@@ -83,10 +90,28 @@ def estimate(args: argparse.Namespace) -> dict[str, float]:
     return {**{k: round(v, 3) for k, v in parts.items()}, "total": round(sum(parts.values()), 2)}
 
 
+def write_context(folder: Path, wheel: Path | None) -> None:
+    """Writes what the image is built from to ``folder``: the example with ``chaos.py`` added, and ``wheel``."""
+    folder.mkdir(parents=True, exist_ok=True)
+    shutil.copy(EXAMPLE / "handler.py", folder)
+    shutil.copy(HERE / "chaos.py", folder)
+    dockerfile = (EXAMPLE / "Dockerfile").read_text() + "COPY chaos.py ${LAMBDA_TASK_ROOT}/\n"
+    if wheel:
+        if INSTALL not in dockerfile:
+            msg = f"the example's Dockerfile has no line {INSTALL!r} to install {wheel.name} instead"
+            raise ValueError(msg)
+        shutil.copy(wheel, folder)
+        dockerfile = dockerfile.replace(
+            INSTALL, f"COPY {wheel.name} /tmp/\nRUN pip install --no-cache-dir /tmp/{wheel.name} boto3"
+        )
+    (folder / "Dockerfile").write_text(dockerfile)
+
+
 class Cloud:
     """The run's stack and the AWS clients that use it."""
 
-    def __init__(self) -> None:
+    def __init__(self, table: str = "iot.readings") -> None:
+        self.table = table
         self.session = boto3.Session()
         self.cfn = self.session.client("cloudformation")
         self.outputs: dict[str, str] = {}
@@ -119,10 +144,14 @@ class Cloud:
         command += ["--capabilities", "CAPABILITY_IAM", "--no-fail-on-empty-changeset"]
         command += ["--tags", f"{TAG['Key']}={TAG['Value']}", "--parameter-overrides", *overrides]
         subprocess.run(command, check=True)
+        self.read_outputs()
+
+    def read_outputs(self) -> None:
+        """Takes the names of the stack's resources from it."""
         stack = self.stack()
         if stack is None:
-            msg = f"{STACK} is gone"
-            raise RuntimeError(msg)
+            msg = f"there is no stack {STACK} (kinesis.py deploy makes it)"
+            raise SystemExit(msg)
         self.outputs = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
 
     def push_image(self, wheel: Path | None) -> str:
@@ -131,16 +160,7 @@ class Cloud:
         auth = self.client("ecr").get_authorization_token()["authorizationData"][0]
         with tempfile.TemporaryDirectory() as tmp:
             context = Path(tmp)
-            shutil.copy(EXAMPLE / "handler.py", context)
-            shutil.copy(HERE / "chaos.py", context)
-            dockerfile = (EXAMPLE / "Dockerfile").read_text() + "COPY chaos.py ${LAMBDA_TASK_ROOT}/\n"
-            if wheel:
-                shutil.copy(wheel, context)
-                dockerfile = dockerfile.replace(
-                    "RUN pip install --no-cache-dir timelake boto3",
-                    f"COPY {wheel.name} /tmp/\nRUN pip install --no-cache-dir /tmp/{wheel.name} boto3",
-                )
-            (context / "Dockerfile").write_text(dockerfile)
+            write_context(context, wheel)
             # Credentials for the push go in a throwaway file, not in the user's Docker configuration.
             login = context / "docker-config"
             login.mkdir()
@@ -246,7 +266,7 @@ def drain(cloud: Cloud, plan: Plan, timeout: float = 600) -> bool:
     """Waits until the table holds as many readings as were sent and all junk is kept."""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        count = cloud.lake().sql(f"SELECT count(*) AS n FROM {TABLE}").to_pylist()[0]["n"]
+        count = cloud.lake().sql(f"SELECT count(*) AS n FROM {cloud.table}").to_pylist()[0]["n"]
         kept = len(rejected(cloud, plan)["ids"])
         print(f"{count:,} of {plan.rows:,} rows, {kept} of {len(plan.bad)} unreadable records", flush=True)
         if count >= plan.rows and kept >= len(plan.bad):
@@ -257,7 +277,7 @@ def drain(cloud: Cloud, plan: Plan, timeout: float = 600) -> bool:
 
 def rejected(cloud: Cloud, plan: Plan) -> dict[str, Any]:
     """The junk found among the kept rejects, and how many rejects there are."""
-    lines = [json.loads(line) for body in cloud.objects("rejected/") for line in body.splitlines()]
+    lines = [json.loads(line) for body in cloud.objects(f"rejected/{cloud.table}/") for line in body.splitlines()]
     text = "\n".join(
         r["body"] if "body" in r else gzip.decompress(base64.b64decode(r["body_base64"])).decode() for r in lines
     )
@@ -371,17 +391,17 @@ def settled_s3_requests(cloud: Cloud, since: float, timeout: float = 900) -> dic
 def verify(cloud: Cloud, plan: Plan, shards: dict[str, str]) -> dict[str, Any]:
     """Compares the table with the plan, shard by shard, and measures how long readings took to be appended."""
     columns = "device_id, time, temp, humidity"
-    checked = plan.check(cloud.lake().sql(f"SELECT {columns} FROM {TABLE}"))
+    checked = plan.check(cloud.lake().sql(f"SELECT {columns} FROM {cloud.table}"))
     missing: Counter[str] = Counter()
     for key, rows in checked.pop("missing_by_key").items():
         missing[shards[key]] += rows
     lag = "CAST(to_unixtime(_ingest_ts) - to_unixtime(time) AS DOUBLE)"
-    lags = cloud.lake().sql(f"SELECT {lag} AS s, to_unixtime(time) AS sent FROM {TABLE}")
+    lags = cloud.lake().sql(f"SELECT {lag} AS s, to_unixtime(time) AS sent FROM {cloud.table}")
     seconds = lags["s"].to_numpy()
     steady = seconds[lags["sent"].to_numpy() >= plan.start + plan.seconds // 2]
-    stored = cloud.lake(read_dedup="false").sql(f"SELECT count(*) AS n FROM {TABLE}").to_pylist()[0]["n"]
+    stored = cloud.lake(read_dedup="false").sql(f"SELECT count(*) AS n FROM {cloud.table}").to_pylist()[0]["n"]
     junk = rejected(cloud, plan)
-    info = cloud.lake().table(TABLE).info()
+    info = cloud.lake().table(cloud.table).info()
     return {
         **checked,
         "missing_by_shard": dict(sorted(missing.items())),
@@ -414,6 +434,13 @@ def cost(
     }
 
 
+def build_of(args: argparse.Namespace) -> str:
+    """The Timelake that the function runs."""
+    if args.image:  # without the repository, whose name has the account's number
+        return f"image {args.image.rpartition(':')[2]}"
+    return args.wheel.name if args.wheel else f"PyPI {newest_release()}"
+
+
 def newest_release() -> str:
     """The Timelake version ``pip install timelake`` gets."""
     with urllib.request.urlopen("https://pypi.org/pypi/timelake/json") as response:
@@ -437,18 +464,28 @@ def passed(check: dict[str, Any], log: dict[str, Any], *, failures: bool) -> boo
     )
 
 
+def stack_settings(args: argparse.Namespace) -> dict[str, int]:
+    """The stack's parameters that don't depend on the image."""
+    return {"Shards": args.shards, "WindowSeconds": args.window, "MemorySize": args.memory}
+
+
 def run(args: argparse.Namespace) -> bool:
-    """Deploys, sends, checks, and measures; the caller deletes the stack."""
-    cloud = Cloud()
-    if cloud.stack():
+    """Deploys, sends, checks, and measures, then deletes the stack."""
+    cloud = Cloud(args.table)
+    if args.image:
+        cloud.read_outputs()
+    elif cloud.stack():
         msg = f"{STACK} exists already: delete it first (kinesis.py down)"
         raise SystemExit(msg)
     try:
-        settings = {"Shards": args.shards, "WindowSeconds": args.window, "MemorySize": args.memory}
-        cloud.deploy(**settings)
-        image = cloud.push_image(args.wheel)
-        cloud.lake().create_table(TABLE, SCHEMA, time_column="time", series_key=["device_id"])
-        cloud.deploy(**settings, ImageUri=image, FailEvery=args.fail_every)
+        settings = stack_settings(args)
+        image = args.image
+        if not image:
+            cloud.deploy(**settings)
+            image = cloud.push_image(args.wheel)
+        cloud.lake().create_table(cloud.table, SCHEMA, time_column="time", series_key=["device_id"])
+        lake = "kept" if args.keep_lake else "opened"
+        cloud.deploy(**settings, ImageUri=image, FailEvery=args.fail_every, Table=cloud.table, Lake=lake)
         plan = Plan(int(time.time()) + 5, args.devices, args.minutes * 60)
         started = time.time()
         sent, shards = send(cloud, plan)
@@ -462,9 +499,15 @@ def run(args: argparse.Namespace) -> bool:
         ok = drained and passed(check, log, failures=args.fail_every > 0)
         result = {
             "started": dt.datetime.fromtimestamp(started, dt.UTC).isoformat(timespec="seconds"),
-            "timelake": args.wheel.name if args.wheel else f"PyPI {newest_release()}",
+            "timelake": build_of(args),
             "commit": meta.commit(),
-            "settings": {**settings, "devices": args.devices, "minutes": args.minutes, "fail_every": args.fail_every},
+            "settings": {
+                **settings,
+                "devices": args.devices,
+                "minutes": args.minutes,
+                "fail_every": args.fail_every,
+                "lake": lake,
+            },
             "passed": ok,
             "sent": sent,
             "check": check,
@@ -488,7 +531,7 @@ def run(args: argparse.Namespace) -> bool:
 def main() -> None:
     """Parses the command line and runs the command."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["estimate", "run", "down"])
+    parser.add_argument("command", choices=["estimate", "deploy", "context", "run", "down"])
     parser.add_argument("--minutes", type=int, default=10, help="how long devices send (default 10)")
     parser.add_argument("--devices", type=int, default=2000, help="each sends a reading a second (default 2000)")
     parser.add_argument("--shards", type=int, default=4, help="functions that commit at once (default 4)")
@@ -496,16 +539,29 @@ def main() -> None:
     parser.add_argument("--memory", type=int, default=1024, help="the function's memory in MB (default 1024)")
     parser.add_argument("--fail-every", type=int, default=8, help="each copy's Nth calls fail after their commit (8)")
     parser.add_argument("--wheel", type=Path, help="a manylinux arm64 wheel to test instead of the release on PyPI")
+    parser.add_argument("--image", help="an image pushed to the stack's repository already, tagged with its commit")
+    parser.add_argument("--to", type=Path, help="the folder for what the image is built from (context)")
+    parser.add_argument("--table", default="iot.readings", help="a new name for a second run on one stack (--keep)")
+    parser.add_argument("--keep-lake", action="store_true", help="keep the lake open while a copy is warm")
     parser.add_argument("--max-usd", type=float, default=5, help="refuse a run whose estimate is higher (default 5)")
     parser.add_argument("--keep", action="store_true", help="leave the stack up after the run")
     args = parser.parse_args()
     if args.command == "down":
         Cloud().down()
         return
+    if args.command == "context":
+        if not args.to:
+            parser.error("context needs --to")
+        write_context(args.to, args.wheel)
+        return
     guess = estimate(args)
     print("estimated cost at most, in dollars:", json.dumps(guess), flush=True)
     if guess["total"] > args.max_usd:
         sys.exit(f"more than --max-usd {args.max_usd}")
+    if args.command == "deploy":
+        cloud = Cloud()
+        cloud.deploy(**stack_settings(args))
+        print(cloud.outputs["RepositoryUri"])
     if args.command == "run" and not run(args):
         sys.exit("FAILED")
 

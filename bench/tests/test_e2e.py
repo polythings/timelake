@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
+import importlib
 import json
 import re
 from typing import TYPE_CHECKING
 
+import chaos
 import handler
 import pyarrow as pa
-from kinesis import by_copy, passed
+from kinesis import build_of, by_copy, passed, write_context
 from plant import Plan
 
 import timelake
@@ -85,3 +88,35 @@ def test_a_version_two_copies_made_fails_the_run() -> None:
     assert passed(check, {**log, "versions_twice": 0}, failures=True)
     assert not passed(check, {**log, "versions_twice": 1}, failures=True)
     assert not passed({**check, "missing": 1}, {**log, "versions_twice": 0}, failures=True)
+
+
+def test_what_the_image_is_built_from(tmp_path: Path) -> None:
+    """The quick start's own image with the failures added, or with a wheel in place of the release."""
+    write_context(tmp_path / "release", None)
+    release = (tmp_path / "release" / "Dockerfile").read_text()
+    assert "pip install --no-cache-dir timelake boto3" in release
+    assert {f.name for f in (tmp_path / "release").iterdir()} == {"Dockerfile", "handler.py", "chaos.py"}
+
+    wheel = tmp_path / "timelake-0.7.0-cp310-abi3-linux_aarch64.whl"
+    wheel.touch()
+    write_context(tmp_path / "build", wheel)
+    build = (tmp_path / "build" / "Dockerfile").read_text()
+    assert f"pip install --no-cache-dir /tmp/{wheel.name} boto3" in build
+    assert "install --no-cache-dir timelake" not in build
+    assert (tmp_path / "build" / wheel.name).exists()
+
+
+def test_results_name_the_build_but_not_the_account() -> None:
+    args = argparse.Namespace(image="123456789012.dkr.ecr.us-east-2.amazonaws.com/timelake-e2e:061e5d8e", wheel=None)
+    assert build_of(args) == "image 061e5d8e"
+
+
+def test_a_copy_can_keep_its_lake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TIMELAKE_WAREHOUSE", str(tmp_path))
+    monkeypatch.setattr(handler, "lake", handler.lake)  # put back after the test
+    monkeypatch.setenv("LAKE", "opened")
+    importlib.reload(chaos)
+    assert handler.lake() is not handler.lake()
+    monkeypatch.setenv("LAKE", "kept")
+    importlib.reload(chaos)
+    assert handler.lake() is handler.lake()

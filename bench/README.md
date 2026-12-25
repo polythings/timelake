@@ -176,8 +176,16 @@ twice, some can't be read, and every eighth call of each copy of the function fa
 so Lambda sends its batch again. The run passes if the table holds every reading exactly once with its value, every
 unreadable record was kept, and batches did come again. It reports how long readings took to be appended, commits,
 attempts, retries, cold starts, S3 requests, and cost at list prices, and deletes the stack (`--keep` leaves it; `down`
-deletes it later). `--wheel` tests a Timelake built from a checkout instead of the release on PyPI. It needs Docker, to
-build the image.
+deletes it later). `--wheel` tests a Timelake built from a checkout instead of the release on PyPI. With `--keep-lake`
+each copy of the function keeps the lake open between its calls, instead of opening it in every one.
+
+The run needs Docker, to build the image. To build it on another machine:
+```bash
+uv run python bench/e2e/kinesis.py deploy                                    # the stack; prints its repository
+uv run python bench/e2e/kinesis.py context --to image --wheel dist/….whl     # copy this folder to the other machine
+docker build --platform linux/arm64 --provenance=false -t REPOSITORY:COMMIT image && docker push REPOSITORY:COMMIT
+uv run python bench/e2e/kinesis.py run --minutes 10 --image REPOSITORY:COMMIT
+```
 
 ## A stream of small reads
 ```bash

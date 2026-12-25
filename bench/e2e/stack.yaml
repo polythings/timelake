@@ -23,6 +23,14 @@ Parameters:
     Type: String
     Default: "0"
     Description: Which calls of each copy of the function fail after their commit, 0 for none (bench/e2e/chaos.py).
+  Table:
+    Type: String
+    Default: iot.readings
+  Lake:
+    Type: String
+    Default: opened
+    AllowedValues: [opened, kept]
+    Description: Whether a copy of the function opens the lake in every call or keeps it (bench/e2e/chaos.py).
 
 Conditions:
   HasImage: !Not [!Equals [!Ref ImageUri, ""]]
@@ -103,9 +111,10 @@ Resources:
       Environment:
         Variables:
           TIMELAKE_WAREHOUSE: !Sub "s3://${Bucket}/warehouse"
-          TIMELAKE_TABLE: iot.readings
+          TIMELAKE_TABLE: !Ref Table
           TIMELAKE_REJECTED: !Sub "s3://${Bucket}/rejected"
           FAIL_EVERY: !Ref FailEvery
+          LAKE: !Ref Lake
 
   Mapping:
     Type: AWS::Lambda::EventSourceMapping
