@@ -38,13 +38,19 @@ start() {
   echo "$name: started ($image)"
 }
 
-# wait_for <name> <command...>: until the command succeeds
+# wait_for <name> <command...>: until the command succeeds. After SERVERS_WAIT seconds (120), it says which server didn't
+# come up, and the end of its log. The command needs a time limit of its own.
 wait_for() {
-  local name=$1
+  local name=$1 end=$((SECONDS + ${SERVERS_WAIT:-120}))
   shift
-  for _ in $(seq 120); do "$@" > /dev/null 2>&1 && return; sleep 1; done
-  echo "$name didn't come up" >&2
-  return 1
+  while ! "$@" > /dev/null 2>&1; do
+    if [ $SECONDS -ge $end ]; then
+      echo "$name didn't come up. The end of its log:" >&2
+      docker logs --tail 20 "timelake-bench-$name" >&2 || true
+      return 1
+    fi
+    sleep 1
+  done
 }
 
 up() {
@@ -53,23 +59,24 @@ up() {
       start timescaledb $TIMESCALEDB -p 25432:5432 -e POSTGRES_PASSWORD=bench -e POSTGRES_DB=bench \
         -v "$DIR/timescaledb:/var/lib/postgresql"
       # Over TCP: the server that initializes the database listens on the socket only, then restarts.
-      wait_for timescaledb docker exec timelake-bench-timescaledb pg_isready -q -h 127.0.0.1 -U postgres
+      wait_for timescaledb docker exec timelake-bench-timescaledb pg_isready -q -t 5 -h 127.0.0.1 -U postgres
       ;;
     clickhouse)
       start clickhouse $CLICKHOUSE -p 28123:8123 --ulimit nofile=262144:262144 -e CLICKHOUSE_PASSWORD=bench \
         -v "$DIR/clickhouse:/var/lib/clickhouse"
-      wait_for clickhouse curl -sf http://localhost:28123/ping
+      wait_for clickhouse curl -sf -m 5 http://localhost:28123/ping
       ;;
     questdb)
       start questdb $QUESTDB -p 29900:9000 -p 28812:8812 -v "$DIR/questdb:/var/lib/questdb"
-      wait_for questdb curl -sf http://localhost:29900/
+      # Not its first page: that redirects without saying that no body follows, and curl waits for one.
+      wait_for questdb curl -sf -m 5 "http://localhost:29900/exec?query=select%201"
       ;;
     influxdb3 | influxdb3-defaults)
       local port=28181 limit=(--query-file-limit $INFLUXDB_FILE_LIMIT)
       [ "$1" = influxdb3-defaults ] && port=28182 limit=()
       start "$1" $INFLUXDB -p $port:8181 -v "$DIR/$1:/var/lib/influxdb3" -- influxdb3 serve --node-id bench \
         --object-store file --data-dir /var/lib/influxdb3/data --without-auth ${limit[@]+"${limit[@]}"}
-      wait_for "$1" curl -sf http://localhost:$port/health
+      wait_for "$1" curl -sf -m 5 http://localhost:$port/health
       ;;
     *) echo "unknown server $1 (${ALL[*]})" >&2; return 1 ;;
   esac

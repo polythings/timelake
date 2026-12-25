@@ -100,6 +100,7 @@ echo "$1" >> calls
 case $1 in
   inspect) [ -e options ] && echo "$(cat options) true" ;;
   rm) rm -f options ;;
+  logs) echo "no space left on device" ;;
   run)
     while [ "$1" != --label ]; do shift; done
     echo "${2#options=}" > options
@@ -108,11 +109,16 @@ esac
 """
 
 
-def test_a_server_is_started_again_only_if_its_options_changed(tmp_path: Path) -> None:
-    for name, program in {"docker": DOCKER, "curl": "#!/bin/sh\n"}.items():
+def servers(tmp_path: Path, curl: str = "") -> dict[str, str]:
+    """The environment for ``servers.sh`` with stand-ins for Docker and curl."""
+    for name, program in {"docker": DOCKER, "curl": f"#!/bin/sh\n{curl}"}.items():
         (tmp_path / name).write_text(program)
         (tmp_path / name).chmod(0o755)
-    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "BENCH_SERVERS_DIR": str(tmp_path / "data")}
+    return {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "BENCH_SERVERS_DIR": str(tmp_path / "data")}
+
+
+def test_a_server_is_started_again_only_if_its_options_changed(tmp_path: Path) -> None:
+    env = servers(tmp_path)
 
     def runs() -> int:
         subprocess.run(["bash", INFRA / "servers.sh", "up", "questdb"], cwd=tmp_path, env=env, check=True)
@@ -123,6 +129,33 @@ def test_a_server_is_started_again_only_if_its_options_changed(tmp_path: Path) -
     assert "-p 29900:9000" in options.read_text()
     options.write_text(options.read_text().replace("29900", "59900"))
     assert (runs(), runs()) == (2, 2)
+
+
+# Answers the second request. The first one has no answer, however long curl waits.
+ANSWERS_LATER = """
+echo "$*" >> asked
+[ "$(wc -l < asked)" -gt 1 ] && exit
+case $* in *"-m "*) exit 28 ;; esac
+exec sleep 60
+"""
+
+
+@pytest.mark.parametrize("server", ["clickhouse", "questdb", "influxdb3"])
+def test_a_server_that_never_answers_is_asked_again(tmp_path: Path, server: str) -> None:
+    """Without a time limit, it was waited for as long as it kept the connection."""
+    env = servers(tmp_path, ANSWERS_LATER)
+    subprocess.run(["bash", INFRA / "servers.sh", "up", server], cwd=tmp_path, env=env, check=True, timeout=30)
+    assert len((tmp_path / "asked").read_text().splitlines()) == 2
+
+
+def test_a_server_that_does_not_come_up_is_named(tmp_path: Path) -> None:
+    env = {**servers(tmp_path, "exit 7"), "SERVERS_WAIT": "1"}
+    up = ["bash", INFRA / "servers.sh", "up", "questdb", "influxdb3"]
+    done = subprocess.run(up, cwd=tmp_path, env=env, check=False, timeout=30, capture_output=True, text=True)
+    assert done.returncode == 1
+    assert "questdb didn't come up" in done.stderr
+    assert "no space left on device" in done.stderr
+    assert "influxdb3" not in done.stdout
 
 
 def test_no_port_can_be_an_outgoing_connections() -> None:
