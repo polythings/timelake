@@ -657,24 +657,42 @@ async fn a_first_start_misses_nothing_that_was_deleted_before() {
     }
 }
 
+/// Splits the shard with the key `a`, or merges the first two shards.
+fn change(stream: &FakeStream, change: char) {
+    let mut open = stream.open_shards();
+    if change == 's' {
+        stream.split(&open.iter().find(|shard| stream.has(&shard.id, "a")).unwrap().id);
+    } else {
+        open.sort_unstable_by_key(|shard| shard.hashes);
+        stream.merge(&open[0].id, &open[1].id);
+    }
+}
+
 /// The shortest form of what history 6534 found. Of the records behind the first one that counts, some arrived a few
 /// ms before the start by their own times. They belong to the batch each time it is read, in one answer or in several,
-/// and also if the shard was split in between.
+/// and also if shards were split and merged in between.
 #[tokio::test(start_paused = true)]
 async fn a_time_to_begin_at_is_a_place_in_the_stream() {
-    // How many records there are before each split. Between two in the same place, a shard has none.
-    let splits: [&[usize]; 5] = [&[], &[1], &[2], &[2, 2], &[3]];
-    for (splits, (first, second)) in splits.into_iter().flat_map(|splits| [(splits, (1, 1_000)), (splits, (1_000, 1))])
-    {
+    // What happens to the shards before each record. All that come and go before the same one are empty.
+    let all: [[&str; 4]; 10] = [
+        ["", "", "", ""],
+        ["", "s", "", ""],
+        ["", "", "s", ""],
+        ["", "", "ss", ""],
+        ["", "", "", "s"],
+        ["", "", "sm", ""],
+        ["", "", "ssm", ""],
+        ["", "", "ssmm", ""],
+        ["", "s", "sm", "m"],
+        ["", "", "sms", "m"],
+    ];
+    for (changes, (first, second)) in all.into_iter().flat_map(|all| [(all, (1, 1_000)), (all, (1_000, 1))]) {
         for at in 0..60 {
             let mut world = World::new(1, Duration::from_hours(24), 1);
             world.start = From::Time(START + 60_000);
             tokio::time::sleep(61 * SECOND).await;
-            for (n, ms) in [-9, 5, -3, 7].into_iter().enumerate() {
-                for _ in splits.iter().filter(|before| **before == n) {
-                    let open = world.stream.open_shards();
-                    world.stream.split(&open.iter().find(|shard| world.stream.has(&shard.id, "a")).unwrap().id);
-                }
+            for (before, ms) in changes.into_iter().zip([-9, 5, -3, 7]) {
+                before.chars().for_each(|one| change(&world.stream, one));
                 world.put_at("a", START + 60_000 + ms);
             }
             world.stream.set(first, Faults::default());
@@ -685,8 +703,42 @@ async fn a_time_to_begin_at_is_a_place_in_the_stream() {
             world.settle().await;
             assert_eq!((world.check(), world.table.gaps.lock().unwrap().clone()), (0, vec![]));
             let there: BTreeSet<_> = world.table.rows.lock().unwrap().iter().map(|row| row.value).collect();
-            assert_eq!(there, BTreeSet::from([1, 2, 3]), "split at {splits:?}, ended at step {at}");
+            assert_eq!(there, BTreeSet::from([1, 2, 3]), "{changes:?}, ended at step {at}");
             world.stop(vec![one, two]).await;
+        }
+    }
+}
+
+/// The shards that others were made from are deleted before the next process comes, whether the first one has seen
+/// them or not. Those are read then, and don't wait for what is gone.
+#[tokio::test(start_paused = true)]
+async fn a_shard_does_not_wait_for_deleted_ones() {
+    for (changes, live) in ["s", "ss", "sm", "ssm", "ssmm"].into_iter().flat_map(|all| [(all, true), (all, false)]) {
+        for at in 0..40 {
+            let world = World::new(1, Duration::from_mins(4), 1);
+            world.put("a");
+            if live {
+                changes.chars().for_each(|one| change(&world.stream, one));
+            }
+            let first = world.process(&[(at, Harm::Ends)], None, 0.0);
+            tokio::time::sleep(20 * SECOND).await;
+            // One that hasn't come that far stops as somebody wants it to.
+            first.stop.notify_one();
+            tokio::time::sleep(20 * SECOND).await;
+            if !live {
+                changes.chars().for_each(|one| change(&world.stream, one));
+            }
+            tokio::time::sleep(Duration::from_mins(5)).await;
+            world.put("a");
+            let open: BTreeSet<_> = world.stream.open_shards().into_iter().map(|shard| shard.id).collect();
+            let listed = world.stream.shards().unwrap();
+            assert!(listed.iter().all(|shard| open.contains(&shard.id)), "{listed:?}");
+            let second = world.process(&[], None, 0.0);
+            world.settle().await;
+            assert_eq!(world.check(), 0);
+            let newest = world.table.rows.lock().unwrap().iter().map(|row| row.value).max();
+            assert_eq!(newest, Some(1), "{changes}, seen: {live}, ended at step {at}");
+            world.stop(vec![first, second]).await;
         }
     }
 }
@@ -710,8 +762,7 @@ async fn what_arrives_after_a_start_at_the_newest_record_counts_also_in_new_shar
         world.stream.set(1_000, Faults { old_list: 1.0, ..Faults::default() });
         for split in [true, false, true, false, false, false, false] {
             if split {
-                let open = world.stream.open_shards();
-                world.stream.split(&open.iter().find(|shard| world.stream.has(&shard.id, "a")).unwrap().id);
+                change(&world.stream, 's');
             }
             world.put("a");
             tokio::time::sleep(SECOND).await;
