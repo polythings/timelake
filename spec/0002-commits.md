@@ -6,7 +6,7 @@ status: done
 updated: 2026-12-25
 versions: [0.1.0, 0.2.0, unreleased]
 related: [1, 3, 11]
-issues: [26, 39, 47, 48, 312]
+issues: [26, 39, 47, 48, 312, 518]
 ---
 
 # 2. Commits
@@ -58,10 +58,10 @@ is never written.
 - What stays open with a write that was doubled on the way: before the writer reads the file back, others have committed
   so much that expiry has deleted it, and one more writer, as far behind, has put its own version under the number,
   which it hasn't removed yet. The check still looks for the commit's snapshot in the table's newest version, which it
-  reads in any case, to go on from it. If that has expired, too, the commit counts as a lost race: its rows are written
-  twice, and its manifests, which later snapshots use, are deleted. A change without a snapshot counts as lost even if
-  the table's log has an entry of the same millisecond: another writer's can have that, too. A rollback is then made
-  again, and takes out what others appended since.
+  reads in any case, to go on from it. If that has expired, too, the commit counts as a lost race
+  ([what that takes, and what is lost](#a-write-that-arrived-twice-and-expired-known-and-open)). A change without a
+  snapshot counts as lost even if the table's log has an entry of the same millisecond: another writer's can have that,
+  too. A rollback is then made again, and takes out what others appended since.
 - Clients that repeat: `object_store` sends a conditional PUT again after any 5xx (not after a timeout). The engine has a
   second client without that, on the same connections, which also sends the deletes of metadata files, those of expiry
   ([spec 20](0020-maintenance.md)) as well as those of the check below. `write_if_absent` for other objects goes through
@@ -264,6 +264,42 @@ was 37% higher than with every writer merging.
 The engine doesn't keep anything yet: it reads manifests through its cache of metadata files, so it saves the requests,
 and not the writes.
 
+### A write that arrived twice, and expired (known and open)
+
+A commit that is in the table can be taken for a lost race. It takes no store that answers wrongly. All of this has to
+happen, in this order ([#518](https://github.com/polythings/timelake/issues/518)):
+
+1. Two writers, A and B, both build on version N.
+2. A sends N+1. Something on the way sends the request again, because it got no answer to the first one: a load balancer,
+   or an SDK under a store of the user's own. The store creates the file, so A's commit is in the table. It refuses the
+   second request, and A gets that answer: "already exists".
+3. A now reads the file back, which is its next request. Before that arrives, others commit so much that an expiry deletes
+   the file of version N+1 (more than 20 commits later, `write.metadata.previous-versions-max`) and A's snapshot as well
+   (an hour later, or more than 100 commits, by default). So A has to stand still for that long: a function that is frozen
+   between two calls, or a laptop that sleeps.
+4. B has stood still for as long. It sends its own N+1, and the store creates it, as the name is free. B's check finds the
+   newer versions, and B deletes its file again, a few requests later.
+5. Between these requests of B's, A's read arrives. It finds another writer's file.
+6. A reads the newest version, which doesn't have its snapshot. So A takes the race for lost.
+
+If the store also fails when A reads the newest version in step 6, A's snapshot needn't have expired: the engine takes
+that for a lost race, and the shared writer if it fails twice in a row.
+
+What it costs:
+
+- A deletes the manifests and the manifest list of its attempt. The shared writer keeps the manifests that its next attempt
+  uses. Until another commit has merged them, the newest snapshot names a manifest that isn't there, so queries and
+  compaction fail with "not found". The data files stay, but nothing lists them any more: the rows of the commit, or
+  those of all files so far if the commit had merged the manifests.
+- An append then commits its rows again. If the manifest of its first attempt is still there, the table has them twice.
+  Queries of a table with `dedup` return them once.
+- A compaction doesn't find the files that it merged, and ends. It deletes the file that it wrote, and the table uses that
+  one. **Those rows are lost** once the files that it replaced have expired.
+
+Why the outcome isn't just unknown whenever the snapshot is missing: a writer that was idle for an hour and then loses a
+race finds that every time, since the winner's snapshot has expired. The metadata log and the sequence numbers of the
+newest version could tell most of these cases apart. That is #518.
+
 ### iceberg-rust's write support (Q7, answered 2026-10-11)
 
 Append and read are solid and DuckDB-compatible on v2 and v3. Replace, row-delta, delete writers, branch commits,
@@ -282,6 +318,7 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 - [#39](https://github.com/polythings/timelake/issues/39) Commit: specify how each pair of concurrent operations resolves
 - [#47](https://github.com/polythings/timelake/issues/47) Commit: carry Timelake state forward on every commit, compaction included
 - [#48](https://github.com/polythings/timelake/issues/48) Commit: batch-id idempotency ends when snapshots expire
+- [#518](https://github.com/polythings/timelake/issues/518) Commit: a write that arrived twice, whose snapshot has expired, is taken for a lost race
 
 ## History
 
@@ -308,3 +345,4 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   version but their own.
 - 2026-12-25: a commit keeps trying for a time (`commit-timeout`), not ten times.
 - 2026-12-25: in the shared writer, an attempt after a lost race uses the manifests of the one before it (#443).
+- 2026-12-25: what a write that arrived twice can still cost is written down (#518).
