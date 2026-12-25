@@ -81,7 +81,7 @@ enum Cmd {
     },
     /// Bring tables to the current format: format version, last-value index, sorted and compacted
     /// files, head object. Each step is a commit; no snapshot expires for --keep-snapshots, so
-    /// `rollback` undoes it. All tables if none given.
+    /// `rollback` brings back the rows and files from before. All tables if none given.
     Upgrade {
         tables: Vec<String>,
         /// Only show what would change.

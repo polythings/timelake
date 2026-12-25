@@ -1,8 +1,9 @@
-//! Bringing a table to the current format (`timelake upgrade`) and undoing it (`rollback`).
+//! Bringing a table to the current format (`timelake upgrade`), and back to an earlier snapshot (`rollback`).
 //!
 //! Every step is an ordinary commit, so nothing is lost: the previous snapshots stay readable, and the upgrade first
 //! sets `timelake.keep-snapshots-until` so none of them expires for a while ([`DEFAULT_KEEP_SNAPSHOTS`] unless told
-//! otherwise). Within that time, [`Table::rollback`] returns the table to the snapshot it had before the upgrade.
+//! otherwise). Within that time, [`Table::rollback`] returns the table to the snapshot it had before the upgrade. Its
+//! properties stay as the upgrade set them.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -106,7 +107,7 @@ pub struct UpgradeReport {
     pub steps: Vec<UpgradeStep>,
     /// The version before the upgrade.
     pub version_before: u64,
-    /// The snapshot before the upgrade: pass it to [`Table::rollback`] to undo it.
+    /// The snapshot before the upgrade: [`Table::rollback`] to it brings back the table's rows and files.
     pub snapshot_before: Option<i64>,
     /// No snapshot expires before this time (milliseconds since the epoch), unless the upgrade
     /// had nothing to do.
@@ -116,7 +117,9 @@ pub struct UpgradeReport {
 impl Table {
     /// Brings the table to the current format ([`FORMAT_VERSION`]) and layout, without losing
     /// data: every step is a commit, and no snapshot expires for `opts.keep_snapshots`, so
-    /// [`Table::rollback`] to `report.snapshot_before` undoes it. Returns the new version.
+    /// [`Table::rollback`] to `report.snapshot_before` brings back the rows and files from before. The properties that
+    /// it set stay, such as the record of what retention dropped: that is true of the earlier snapshot, too. Returns
+    /// the new version.
     pub async fn upgrade(&self, opts: &UpgradeOptions) -> Result<(Table, UpgradeReport)> {
         let table = self.refresh().await?;
         rows_writable(&table)?;

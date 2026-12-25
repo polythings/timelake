@@ -151,7 +151,7 @@ No rows are lost, but such a file stays small: later runs leave it alone too, an
 
 ## upgrade
 
-Bring tables to the current format: record the format version, build a missing last-value index, rewrite unsorted or small files, write the head. Every step is a commit, and no snapshot expires for `--keep-snapshots`, so `rollback` undoes it. All tables if none are given. See [Upgrading](/docs/upgrading).
+Bring tables to the current format: record the format version, build a missing last-value index, rewrite unsorted or small files, write the head. Every step is a commit, and no snapshot expires for `--keep-snapshots`, so `rollback` brings back the rows and files from before. All tables if none are given. See [Upgrading](/docs/upgrading).
 
 ```bash
 timelake upgrade --dry-run
@@ -191,7 +191,7 @@ timelake settings iot.readings --json
 
 ## rollback
 
-Make an earlier snapshot current again: `timelake rollback <table> <snapshot id>`. The ids are in `timelake info`; `upgrade` prints the command that undoes it.
+Make an earlier snapshot current again: `timelake rollback <table> <snapshot id>`. The ids are in `timelake info`; `upgrade` prints the command for the one from before it.
 
 ## info
 

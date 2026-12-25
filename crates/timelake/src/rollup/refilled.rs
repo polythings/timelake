@@ -346,6 +346,20 @@ mod tests {
         assert_eq!((late.table.version(), first.table.version()), (raw.version() + 1, raw.version() + 1));
     }
 
+    /// Readings can arrive for another dropped partition while the record is written. It counts as dropped, too.
+    #[tokio::test]
+    async fn partitions_that_begin_again_while_the_record_is_written_are_named() {
+        let store = refilled().await;
+        let raw = reopen(&store).table("iot.r").await.unwrap();
+        let mut gate = store.hold(Op::Put, "iot/r/metadata/v");
+        let first = tokio::spawn(async move { begin_record(&raw).await });
+        gate.arrived().await;
+        append(&store, days(&[OLD - 1], 1, &[1])).await;
+        gate.release();
+        let first = first.await.unwrap().unwrap().unwrap();
+        assert_eq!(first.refilled, [label(OLD), label(OLD - 1)]);
+    }
+
     /// The report of an upgrade says what the record holds, not what the plan said: readings can arrive for another
     /// dropped partition in between, or another run can write the record first.
     #[tokio::test]

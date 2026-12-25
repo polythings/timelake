@@ -36,8 +36,9 @@ ordinary commits that `timelake rollback` can undo.
   dropped before there was a record of it ([spec 27](0027-rollups.md)), builds a missing last-value index, rewrites
   unsorted or small files and writes the head. Each step is an ordinary commit, older snapshots stay for 7 days
   (`--keep-snapshots`, table property `timelake.keep-snapshots-until`), and `--dry-run` shows the plan. **`timelake
-  rollback <table> <snapshot>`** (`Table.rollback()`) undoes it. Upgrading doesn't add columns (`_ingest_ts`): a table's
-  columns are fixed at creation until schema evolution exists.
+  rollback <table> <snapshot>`** (`Table.rollback()`) brings back the rows and files from before. The properties stay,
+  and what they say about retention is true of the earlier snapshot, too. Upgrading doesn't add columns
+  (`_ingest_ts`): a table's columns are fixed at creation until schema evolution exists.
 - **Beside the last release:** an upgrade doesn't reach every process at once, so two versions use the same tables for a
   while. `timebench compat` ([spec 44](0044-timebench.md)) lets this version and the last release append to, maintain, and
   read the same tables in turns, for 16 kinds of tables and each form of the head, and compares every answer with the
