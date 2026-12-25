@@ -791,6 +791,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- The TypeScript client's writer waits for less after a commit. It writes the version hint and the head at once, and
+  encodes a head once instead of three times ([#460](https://github.com/polythings/timelake/issues/460)). The expiry of
+  snapshots that runs with an append from time to time reads 8 manifests at a time, not one
+  ([#479](https://github.com/polythings/timelake/issues/479)).
 - **An append keeps the values of its rows as they are, or is an error.** Text and rows from JavaScript could change on
   the way without one. These now fail, with the column and the value in the message, and nothing is written
   ([#464](https://github.com/polythings/timelake/issues/464)):

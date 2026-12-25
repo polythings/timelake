@@ -18,7 +18,7 @@ use crate::commit::{Attempts, Change, MAX_ATTEMPTS, commit, find, publish, reloa
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
 use crate::iceberg::{DataFile, Entry, ManifestFile, read_manifest, read_manifest_list, time_partition};
-use crate::layout::{expired_files_prefix, hint_uri, in_store, metadata_uri, table_location};
+use crate::layout::{expired_files_prefix, in_store, metadata_uri, table_location};
 use crate::merge::{Merge, MergeOptions, Step};
 use crate::metadata::{SnapshotRef, TimelakeMetadata};
 use crate::name::TableName;
@@ -40,6 +40,8 @@ pub use plan::*;
 
 /// The batches that the merge hands the writer: smaller than in the engine, since a Worker has 128 MB.
 const MERGED_BATCH: WindowSize = WindowSize { rows: 8 * 1024, bytes: 4 << 20 };
+/// How many manifest lists or manifests expiry reads at once. Of a table with 10,000 files, a manifest can have 3 MiB.
+const MANIFESTS_AT_ONCE: usize = 8;
 /// How many footers planning reads at once.
 const FOOTERS_AT_ONCE: usize = 16;
 
@@ -94,7 +96,8 @@ async fn retention<H: Host>(host: &H, mut table: TableState, report: &mut Mainta
         let rows_dropped = removed.iter().map(|e| e.file.record_count).sum::<u64>();
         let change = Change::Delete { removed, lvi_cutoff: Some(kept_from), dropped_before };
         match commit(host, newest.clone(), &change, &HashMap::<String, String>::new()).await {
-            Ok((table, _)) => {
+            Ok((mut table, _)) => {
+                table.write_pointers(host).await;
                 report.partitions_dropped += partitions;
                 report.files_dropped += files_dropped;
                 report.rows_dropped = report.rows_dropped.saturating_add(rows_dropped);
@@ -328,7 +331,7 @@ async fn merge_groups<H: Host>(
     match committed {
         Ok((mut table, _)) => {
             table.footers.extend(footers);
-            let _ = table.write_head(host).await;
+            table.write_pointers(host).await;
             Ok((Some(table), unmatched))
         }
         Err(e) => {
@@ -530,8 +533,7 @@ async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainRepor
                 report.snapshots_expired += snapshots;
                 report.objects_waiting += run.lists.waiting();
                 report.objects_outside += outside;
-                let _ = host.put(&hint_uri(&table.location), table.version.to_string().into_bytes()).await;
-                let _ = table.write_head(host).await;
+                table.write_pointers(host).await;
                 clean_up(host, &table, true, run, report).await?;
                 return Ok(*table);
             }
@@ -718,8 +720,9 @@ impl<H: Host> Listed<'_, H> {
 /// Deletes the metadata files that [`Pruning`] says, of the versions `listed`, from `table`, which
 /// this run committed. Each request goes out right after a look at the version committed: a drop deletes
 /// that too, and one by Timelake 0.7.0 leaves the names to the next table. What stays leads up to the
-/// newest version: a file that can't be read or deleted keeps those above it. The error is noted in `failed`.
-/// Returns how many were deleted.
+/// newest version: a file that can't be read or deleted keeps those above it. The ones below still go, unlike after
+/// a manifest that can't be read, since no other file depends on them. The error is noted in `failed`. Returns how
+/// many were deleted.
 async fn prune_metadata_files<H: Host>(
     host: &H,
     table: &TableState,
@@ -839,33 +842,45 @@ impl Manifests {
         snapshots: &[SnapshotRef],
         missing: Missing,
     ) -> WriteResult<HashSet<String>> {
-        let absent =
-            |snapshot: i64, uri: &str| missing.check(snapshot, uri).map_err(|e| WriteError::NotFound(e.to_string()));
+        let read = async |snapshot: i64, uri: &str| match host.get(uri).await? {
+            Some(bytes) => Ok(Some(bytes)),
+            None => missing.check(snapshot, uri).map(|()| None).map_err(|e| WriteError::NotFound(e.to_string())),
+        };
         let mut out = HashSet::new();
+        let new = snapshots.iter().filter(|s| !self.lists.contains_key(&s.manifest_list));
+        let mut lists =
+            stream::iter(new.map(async |s| (s, read(s.id, &s.manifest_list).await))).buffered(MANIFESTS_AT_ONCE);
+        let mut read_lists = vec![];
+        while let Some((s, bytes)) = lists.next().await {
+            if let Some(bytes) = bytes? {
+                read_lists.push((s.manifest_list.clone(), read_manifest_list(&bytes)?));
+            }
+        }
+        drop(lists);
+        self.lists.extend(read_lists);
+        // Each manifest once, with the first of the snapshots that have it.
+        let mut manifests = vec![];
         for s in snapshots {
             out.insert(s.manifest_list.clone());
             out.extend(s.last_value_index.clone());
-            if !self.lists.contains_key(&s.manifest_list) {
-                let Some(bytes) = host.get(&s.manifest_list).await? else {
-                    absent(s.id, &s.manifest_list)?;
-                    continue;
-                };
-                self.lists.insert(s.manifest_list.clone(), read_manifest_list(&bytes)?);
-            }
-            for m in &self.lists[&s.manifest_list] {
-                if !out.insert(m.path.clone()) {
-                    continue;
+            for m in self.lists.get(&s.manifest_list).into_iter().flatten() {
+                if out.insert(m.path.clone()) {
+                    manifests.push((s.id, m));
                 }
-                if !self.files.contains_key(&m.path) {
-                    let Some(bytes) = host.get(&m.path).await? else {
-                        absent(s.id, &m.path)?;
-                        continue;
-                    };
-                    self.files.insert(m.path.clone(), live_files(m, &bytes)?);
-                }
-                out.extend(self.files[&m.path].iter().cloned());
             }
         }
+        let new = manifests.iter().filter(|(_, m)| !self.files.contains_key(&m.path));
+        let mut bytes =
+            stream::iter(new.map(async |&(id, m)| (m, read(id, &m.path).await))).buffered(MANIFESTS_AT_ONCE);
+        let mut read_files = vec![];
+        while let Some((m, bytes)) = bytes.next().await {
+            if let Some(bytes) = bytes? {
+                read_files.push((m.path.clone(), live_files(m, &bytes)?));
+            }
+        }
+        drop(bytes);
+        self.files.extend(read_files);
+        out.extend(manifests.iter().filter_map(|(_, m)| self.files.get(&m.path)).flatten().cloned());
         Ok(out)
     }
 }
