@@ -97,6 +97,37 @@ Rows that come in order take up to 17% longer here (0.15 ms for 100,000 rows), s
 to see whether they are. As they aren't copied after that, the step as a whole takes about 40% less. Fewer than 128 rows are
 compared as before, and take up to 0.8 µs longer.
 
+**Small appends, the step alone:** median in µs, before (`43e52e43`) → after, with ten doubles a row. Six rounds of 4,500
+calls for each build. Runs: `runs/sort-small.jsonl`.
+
+| Rows as they come | 1 | 10 | 50 | 100 | 127 | 128 | 200 | 500 | 1,000 | 2,000 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| a reading of each series | 8.2 → 5.1 | 9.7 → 6.6 | 11.1 → 7.6 | 13.6 → 8.7 | 14.6 → 9.4 | 14.5 → 9.4 | 17.4 → 11.3 | 27.3 → 18.3 | 43.6 → 29.8 | 99.7 → 53.0 |
+| each series once, random order | 8.3 → 5.1 | 9.7 → 10.2 | 13.4 → 13.7 | 18.3 → 18.5 | 21.1 → 21.3 | 21.2 → 19.8 | 29.5 → 25.3 | 63.0 → 47.5 | 129.4 → 84.1 | 305.2 → 185.2 |
+| 10 series, in turns | 8.3 → 5.1 | 9.6 → 6.6 | 13.5 → 13.8 | 18.8 → 19.1 | 21.6 → 22.0 | 21.5 → 16.7 | 30.5 → 19.9 | 68.8 → 31.9 | 135.7 → 50.9 | 315.9 → 111.4 |
+| one series, in order | 8.3 → 5.1 | 9.6 → 6.6 | 11.2 → 7.9 | 13.7 → 9.1 | 14.8 → 9.9 | 14.8 → 9.8 | 17.9 → 11.9 | 28.4 → 19.4 | 45.5 → 31.9 | 101.9 → 56.7 |
+| random series and times | 8.3 → 5.1 | 9.8 → 10.2 | 13.1 → 13.5 | 18.0 → 18.3 | 21.8 → 22.0 | 21.4 → 20.5 | 29.2 → 26.7 | 74.5 → 65.2 | 180.1 → 120.8 | 417.7 → 243.5 |
+| two days | 8.3 → 5.1 | 12.0 → 12.4 | 15.4 → 15.8 | 21.2 → 21.6 | 23.7 → 24.1 | 24.0 → 19.8 | 32.4 → 23.5 | 67.2 → 36.5 | 138.3 → 57.3 | 315.4 → 122.1 |
+
+- From 128 rows on, the new sort takes less time for all six kinds of rows. Fewer rows are compared as before. If they
+  aren't in order, that takes up to 0.4 µs longer (5% for 10 rows).
+- In a first measurement, rows that weren't in order took 13 µs longer up to 127 rows, and up to 10 µs longer for 200
+  (`runs/sort-small-first.jsonl`). The step asked for the number of cores before it looked at the number of rows. On Linux,
+  that reads files and takes 12 µs. Now it only asks from 32,768 rows on.
+
+**Small appends, whole:** 200 rows with ten doubles each to a table on the local disk, from Python and without maintenance.
+Before is the main that this version of the branch contains (`ece65886`), measured as two builds in turns with it to show
+the noise. Medians of 24 rounds, each the median of 350 appends. Runs: `runs/sort-appends.jsonl`, the last group.
+
+| Order of the series | Before | The same build again | After |
+|---|---:|---:|---:|
+| in order | 5.32 ms (5.16 to 5.90) | 5.31 ms (5.09 to 5.76) | 5.26 ms (4.96 to 5.46), −1% |
+| random | 5.35 ms (4.97 to 6.12) | 5.37 ms (5.08 to 5.67) | 5.30 ms (5.03 to 5.70), −1% |
+
+So small appends aren't slower. The four groups before it in the file have fewer rounds and compare with `43e52e43`. The
+last two of them also have three other changes from main in the later build. Their medians for 10 to 1,000 rows are between
+3% less and 4% more time.
+
 **Whole loads:** the files and the command from above, six runs of each. An idle QuestDB container was on the machine by
 mistake during these runs (1% of one core, 0.5 GB). Runs: `runs/sort-loads.jsonl`.
 

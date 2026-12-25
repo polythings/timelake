@@ -554,8 +554,10 @@ fn each_at_once<T: Send>(
     rows: usize,
     make: impl Fn(usize) -> Result<T, ArrowError> + Sync,
 ) -> Result<Vec<T>, ArrowError> {
-    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(n);
-    if threads < 2 || rows < 32 * 1024 {
+    // Asking for the cores reads files on Linux, which takes longer than sorting a small append.
+    let cores = || std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = if rows < 32 * 1024 { 1 } else { cores().min(n) };
+    if threads < 2 {
         return (0..n).map(make).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
