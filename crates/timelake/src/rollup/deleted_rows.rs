@@ -173,7 +173,7 @@ async fn reads_raw_rows(store: &Arc<FaultyStore>) -> bool {
     let store = store.fork();
     let s = Session::new(reopen(&store));
     answer(&s, "SELECT time_bucket(INTERVAL '1 day', time) AS b, count(*) FROM iot.r GROUP BY b").await.unwrap();
-    store.read().iter().any(|path| path.starts_with("iot/r/data"))
+    store.read().iter().any(|path| path.contains("iot/r/data"))
 }
 
 /// What another program did: the readings it took out, and those it added.
@@ -388,7 +388,7 @@ async fn buckets_that_another_process_replaced_first_are_computed_again() {
         held.release();
         run.await.unwrap();
         crate::flush().await;
-        let computed_again = store.deleted().iter().any(|path| path.starts_with("iot/r_hour/data"));
+        let computed_again = store.deleted().iter().any(|path| path.contains("iot/r_hour/data"));
         assert_eq!(computed_again, same);
         check_buckets(&store, &format!("the same buckets: {same}")).await;
         check_answers(&store, "after both").await;

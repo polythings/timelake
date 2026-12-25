@@ -46,7 +46,7 @@ async fn roll_back(store: &Arc<FaultyStore>, snapshot: i64) {
 
 /// The files of `iot.r_hour` that were deleted.
 fn deleted(store: &FaultyStore) -> usize {
-    store.deleted().iter().filter(|path| path.starts_with("iot/r_hour/data")).count()
+    store.deleted().iter().filter(|path| path.contains("iot/r_hour/data")).count()
 }
 
 /// A refresh fails at any of its requests, whether that one takes effect or not, and whether the store works again

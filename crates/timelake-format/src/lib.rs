@@ -172,6 +172,7 @@ pub mod property {
     pub const ROLLUP_AGGREGATES: &str = "timelake.rollup-aggregates";
     /// On a rollup: the sequence number of the raw table's snapshot when the rollup was created, 0 if there was none.
     pub const ROLLUP_CREATED_AFTER: &str = "timelake.rollup-created-after";
+    /// On a rollup: the UUID of its raw table, which another table with the same name hasn't.
     pub const ROLLUP_SOURCE_UUID: &str = "timelake.rollup-source-uuid";
     /// On a rollup: inline maintenance of the raw table refreshes the rollup once its last refresh
     /// is this old, or `off`.
