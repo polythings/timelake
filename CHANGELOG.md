@@ -806,11 +806,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 - With several writers on a table, one append does the maintenance that is due. Before, each writer merged the same files
   at the same time, and one of the merges could be committed. If the append whose turn it is fails or its process ends,
-  another one takes over after 16 appends or 10 minutes. Nothing changes with one writer. In a simulation of the
-  TypeScript client with 4 and 8 writers, half of the appends took about half as long. With 8 writers, one in a hundred
-  took longer than before, by 7 to 19%, since one append does the merge. Writers with 0.7.0 on the same table still do
-  all that they find due. The new table setting `auto-maintain-by` is `one-append`, or `every-append` for the behavior of
-  before ([#443](https://github.com/polythings/timelake/issues/443)).
+  another one takes over after 16 appends or 10 minutes. Nothing changes with one writer. On S3 with 8 writers that
+  append every few seconds, the median append took 41 to 45% less time, the 99th percentile was 21 to 28% lower, and an
+  append sent less than half as many requests. For writers that never pause, the median is 36 to 54% lower, and the 99th
+  percentile 5 to 26% higher. Writers with 0.7.0 on the same table still do all that they find due. The new table setting
+  `auto-maintain-by` is `one-append`, or `every-append` for the behavior of before
+  ([#443](https://github.com/polythings/timelake/issues/443)).
 - The TypeScript client's writer keeps the manifests it has written when another writer commits first, and uses them in
   its next attempt. Before, each attempt of a commit that merges manifests read and wrote them all again
   ([#443](https://github.com/polythings/timelake/issues/443)).
