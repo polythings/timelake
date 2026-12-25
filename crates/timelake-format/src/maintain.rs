@@ -20,7 +20,7 @@ use parquet::file::reader::{ChunkReader, Length};
 
 use crate::append::PartitionFiles;
 use crate::bounds::{self, Bound};
-use crate::commit::{Attempts, Change, MAX_ATTEMPTS, commit, find, publish, reload, still_there};
+use crate::commit::{Attempts, Change, MAX_ATTEMPTS, Published, commit, find, publish, reload, still_there};
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
 use crate::iceberg::{DataFile, Entry, ManifestFile, read_manifest, read_manifest_list, time_partition};
@@ -782,7 +782,9 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     }
     // Loaded first: metadata this Timelake can't load is never committed.
     let next = TableState::from_metadata(&table.location, table.version + 1, metadata)?;
-    if !publish(host, table, &next).await? {
+    // Without a snapshot of its own, one that was refused and is in the table all the same does no harm: what it expired
+    // isn't due any more.
+    if !matches!(publish(host, table, &next).await?, Published::Yes) {
         return Ok(Expiry::Lost);
     }
     // Expiry keeps the current snapshot: its files, index and footers stay.

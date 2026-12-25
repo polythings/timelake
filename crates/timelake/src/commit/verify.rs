@@ -82,7 +82,7 @@ pub(super) async fn confirm(
 ) -> Result<Confirmed> {
     let unknown = |e: String| Error::CommitUnknown(format!("{} v{}: {e}", next.name(), next.version()));
     let PutResult { put, failure, .. } = put;
-    let (landed, refused) = (put == Put::Landed, put == Put::Refused);
+    let landed = put == Put::Landed;
     let snapshot = next.current_snapshot().filter(|s| base.metadata().snapshot_by_id(s.snapshot_id()).is_none());
     let new = NewVersion {
         id: next.id(),
@@ -90,10 +90,7 @@ pub(super) async fn confirm(
         manifest_list: snapshot.map(|s| s.manifest_list().to_string()),
     };
     let mut check = Check::new(base.id(), new, put);
-    let Outcome { verdict, newest } = match settle(base, base_tag, &mut check).await {
-        Err(_) if refused => return Ok(Confirmed::Lost { newest: None }),
-        outcome => outcome.map_err(|e| unknown(e.to_string()))?,
-    };
+    let Outcome { verdict, newest } = settle(base, base_tag, &mut check).await.map_err(|e| unknown(e.to_string()))?;
     if landed && matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
         // Nobody reads it, unless the table's files were deleted by hand: then nothing newer is there.
         let removed = remove_own(next.lake().storage(), &metadata_uri(next.location(), next.version()), bytes).await;
@@ -108,8 +105,6 @@ pub(super) async fn confirm(
         Verdict::Outdated => Ok(Confirmed::Lost { newest }),
         Verdict::Replaced => Err(replaced(base, newest.as_ref())),
         Verdict::Dropped => Err(dropped(base.name())),
-        // Only which version to go on from.
-        Verdict::Unknown(_) if refused => Ok(Confirmed::Lost { newest: None }),
         Verdict::Unknown(doubt) => {
             let failure = failure.map_or_default(|e| format!(" ({e})"));
             let other = newest
@@ -331,17 +326,20 @@ mod tests {
     }
 
     /// Expiry has committed, and its deletes haven't arrived yet, or failed. The writer's version is still
-    /// there, and the one after it, which refuses the put: a lost race, though the newest version says
-    /// nothing about either any more. If only the writer's own version is left, the put lands. That can't be
-    /// told from a commit that expired, but the next try finds the number taken. If the manifest list of its
-    /// version is gone, too, a writer that only opened the table doesn't get that far: that says the same.
+    /// there, and the one after it, which refuses the put. The newest version says nothing about either any more.
+    /// The one after those was built on the version that refused it, so it is a lost race. Without that one, the
+    /// writer's own version could have landed there, and expired. If only the version it began with is left, the put
+    /// lands. Neither can be told from a commit that expired, so the writer goes on from the newest version. If the
+    /// manifest list of its version is gone, too, a writer that only opened the table doesn't get that far: that says
+    /// the same.
     #[tokio::test]
     async fn an_idle_writer_whose_version_expiry_has_not_deleted_yet() {
-        let cases = [(true, "off"), (false, "off"), (true, "1h"), (false, "1h")]
+        let cases = [2, 3, 4]
             .into_iter()
-            .flat_map(|(next, retention)| [(next, retention, false), (next, retention, true)]);
-        for (next_is_there, retention, only_opened) in cases {
-            let case = format!("the next version is there: {next_is_there}, {retention}, only opened: {only_opened}");
+            .flat_map(|left| [(left, "off", false), (left, "off", true), (left, "1h", false), (left, "1h", true)]);
+        for (last_left, retention, only_opened) in cases {
+            let case = format!("versions 2 to {last_left} are left, {retention}, only opened: {only_opened}");
+            let tells = last_left == 4;
             let (lake, store) = faulty_lake();
             let mut o = expiring(1);
             o.properties.insert(property::EXPIRED_FILE_RETENTION.into(), retention.into());
@@ -351,8 +349,9 @@ mod tests {
                 t = reopen(&store).table("iot.r").await.unwrap();
             }
             append(&lake.table("iot.r").await.unwrap(), 1).await.unwrap();
+            append(&reopen(&store).table("iot.r").await.unwrap(), 50).await.unwrap();
             crate::flush().await;
-            let left: Vec<_> = (2..=if next_is_there { 3 } else { 2 }).map(|v| metadata_uri(t.location(), v)).collect();
+            let left: Vec<_> = (2..=last_left).map(|v| metadata_uri(t.location(), v)).collect();
             let files = futures::future::join_all(left.iter().map(|uri| lake.storage().read(uri))).await;
             let newest = thirty_more(&store).await.version();
             for (uri, file) in left.iter().zip(files) {
@@ -361,9 +360,10 @@ mod tests {
             let one = || AppendOptions { batch_id: Some("b".into()), ..no_maintenance() };
             let row = [batch(&[(T0 + 2, 2, 2.0)])];
             let mut appended = t.append(&row, one()).await;
-            if !next_is_there && (!only_opened || retention == "1h") {
+            if !tells && (!only_opened || retention == "1h") {
                 assert!(matches!(appended, Err(Error::CommitUnknown(_))), "{case}: {appended:?}");
-                assert_eq!(t.caught_up().await.version(), newest);
+                t = t.caught_up().await;
+                assert_eq!(t.version(), newest);
                 appended = t.append(&row, one()).await;
             }
             let (table, _) = appended.unwrap_or_else(|e| panic!("{case}: {e}"));
@@ -373,15 +373,13 @@ mod tests {
             assert_eq!(again.version(), newest + 2, "{case}");
             let settings = [("min-snapshots", Some("2"))];
             let mut set = t.set_properties(&settings).await;
-            if !next_is_there && only_opened && retention == "off" {
+            if !tells && only_opened && retention == "off" {
                 // The appends noticed that files of the snapshot had expired. This reads none of them.
                 assert!(matches!(set, Err(Error::CommitUnknown(_))), "{case}: {set:?}");
-                // Made in the same millisecond, the change is the same file again, and as unclear.
-                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-                set = t.set_properties(&settings).await;
+                set = t.caught_up().await.set_properties(&settings).await;
             }
             assert_eq!(set.unwrap_or_else(|e| panic!("{case}: {e}")).version(), newest + 3, "{case}");
-            assert_eq!(devices(&store).await, rows((0..4).chain(100..130)), "{case}");
+            assert_eq!(devices(&store).await, rows((0..4).chain([50]).chain(100..130)), "{case}");
         }
     }
 
@@ -804,6 +802,79 @@ mod tests {
             assert!(paths.iter().any(|path| path.ends_with(name)), "{name} is deleted");
         }
         assert_eq!(devices(&store).await, rows((0..5).chain([100])));
+    }
+
+    /// A table gives each sequence number to one snapshot, which [`Check`] goes by: the last one never goes down.
+    #[tokio::test]
+    async fn no_change_gives_a_sequence_number_again() {
+        let (lake, store) = faulty_lake();
+        let t = table_with(&lake, expiring(1), 0..3).await;
+        let first = t.metadata().snapshots().min_by_key(|s| s.sequence_number()).unwrap().snapshot_id();
+        let last = |t: &Table| t.metadata().last_sequence_number();
+        let t = t.rollback(first).await.unwrap();
+        assert_eq!((last(&t), t.current_snapshot().unwrap().sequence_number()), (3, 1));
+        let t = expire(&t).await;
+        assert_eq!(last(&t), 3);
+        assert!(t.metadata().snapshots().count() < 3);
+        let t = append(&t, 9).await.unwrap();
+        assert_eq!((last(&t), t.current_snapshot().unwrap().sequence_number()), (4, 4));
+        assert_eq!(devices(&store).await, [0, 9]);
+    }
+
+    /// A version put twice, as above, but a writer that is as far behind has put its own under the number by the time it
+    /// is read, and not removed it yet. "Already exists" and another writer's file look like a lost race. The outcome is
+    /// unknown all the same, whether the snapshot has expired as well (#518), or the check fails. A compaction would
+    /// delete the only copy of its rows, and an append write them again.
+    #[tokio::test]
+    async fn a_version_put_twice_is_an_unknown_outcome_with_another_writers_in_its_place() {
+        for (compacts, expired) in [(false, true), (false, false), (true, true), (true, false)] {
+            let case = format!("compaction: {compacts}, the snapshot expired: {expired}");
+            let (lake, store) = faulty_lake();
+            let mut o = expiring(if expired { 1 } else { 3 });
+            o.properties.insert(property::METADATA_PREVIOUS_VERSIONS_MAX.into(), "1".into());
+            let t = table_with(&lake, o, 0..8).await;
+            let storage = lake.storage();
+            let [base, own] = [t.version(), t.version() + 1].map(|v| metadata_uri(t.location(), v));
+            // Another change of the same version.
+            let mut behind: serde_json::Value = serde_json::from_slice(&storage.read(&base).await.unwrap()).unwrap();
+            behind["last-updated-ms"] = (behind["last-updated-ms"].as_i64().unwrap() + 7).into();
+
+            let file = "/v10.metadata.json";
+            store.fail(Op::SendTwice, file);
+            let mut read = store.hold(Op::Get, file);
+            let write = async {
+                let compact = MaintainOptions { retention: false, expire: false, ..MaintainOptions::default() };
+                if compacts { t.maintain(compact).await.map(|(t, _)| t) } else { append(&t, 8).await }
+            };
+            let (written, ()) = tokio::join!(write, async {
+                read.arrived().await;
+                // A compaction looks for a newer version first.
+                while !store.paths().await.iter().any(|path| path.ends_with(file)) {
+                    let next = store.hold(Op::Get, file);
+                    read.release();
+                    read = next;
+                    read.arrived().await;
+                }
+                store.heal();
+                let mut t = append(&reopen(&store).table("iot.r").await.unwrap(), 100).await.unwrap();
+                for retention in ["1000d", "2000d", "3000d"] {
+                    t = t.set_properties(&[("retention", Some(retention))]).await.unwrap();
+                }
+                expire(&t).await;
+                crate::flush().await;
+                assert!(!storage.exists(&own).await.unwrap(), "{case}");
+                storage.write(&own, serde_json::to_vec(&behind).unwrap().into()).await.unwrap();
+                let mut listing = store.hold(Op::List, "iot/r/metadata");
+                read.release();
+                listing.arrived().await;
+                if !expired {
+                    store.cut(Some(Cut { request: 1, takes_effect: false, stays_down: false }));
+                }
+                listing.release();
+            });
+            assert!(matches!(written, Err(Error::CommitUnknown(_))), "{case}: {written:?}");
+            assert_eq!(devices(&store).await, rows((0..if compacts { 8 } else { 9 }).chain([100])), "{case}");
+        }
     }
 
     /// The writer's own file refused its put, and then the check fails. The commit may be the table's, so

@@ -554,17 +554,14 @@ async fn commit_written<H: Host, S: BuildHasher>(
         // beside this one, which takes longer.
         let unused: Vec<String> = written.extract_if(.., |uri| !kept.has(uri)).collect();
         let attempt = attempt_commit(host, &mut base, change, props, (&mut kept, written));
-        let (committed, ()) = futures_util::future::join(attempt, delete_unused(host, &unused)).await;
-        if let Some((table, snapshot_id)) = committed? {
-            let info = attempts.ended(host, &table, snapshot_id, false);
-            return Ok((table, info));
-        }
-        base = match attempts.lost(host, &base).await {
-            Ok(newest) => newest,
-            Err(e) => match reload(host, &base).await {
-                Ok(newest) if kept.committed_in(&newest.metadata).is_some() => newest,
-                _ => return Err(e),
-            },
+        let (ended, ()) = futures_util::future::join(attempt, delete_unused(host, &unused)).await;
+        base = match ended? {
+            Attempt::Committed(table, snapshot_id) => {
+                let info = attempts.ended(host, &table, snapshot_id, false);
+                return Ok((*table, info));
+            }
+            Attempt::Lost(None) => attempts.lost(host, &base).await?,
+            Attempt::Lost(Some(new)) => after_refusal(host, &base, new, &mut attempts).await?,
         };
     }
 }
@@ -668,11 +665,22 @@ pub(crate) async fn find<S: Store>(host: &S, base: &TableState) -> WriteResult<(
     }
 }
 
-/// Publishes `next`, built on `base`, unless a version with its number is there; `false` if the
-/// writer lost the race. The version counts only once a [`Check`] after the put confirms it. An
-/// outcome that can't be told is [`WriteError::CommitUnknown`]: nothing that `next` references may
-/// be deleted then.
-pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableState) -> WriteResult<bool> {
+/// How publishing a version went.
+pub(crate) enum Published {
+    /// It is the table's.
+    Yes,
+    /// Another writer published one of its number first.
+    Lost,
+    /// Another writer's file is there under its name. Nearly always, that means the same. But if the write was doubled on
+    /// the way, the version can have landed and expired before that. The newest version, which the next attempt loads,
+    /// tells ([`after_refusal`]).
+    Refused(NewVersion),
+}
+
+/// Publishes `next`, built on `base`, unless a version with its number is there. The version counts only once a
+/// [`Check`] after the put confirms it. An outcome that can't be told is [`WriteError::CommitUnknown`]: nothing that
+/// `next` references may be deleted then.
+pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableState) -> WriteResult<Published> {
     let uri = metadata_uri(&next.location, next.version);
     let bytes = next.metadata.to_json().into_bytes();
     let unknown = |e: String| WriteError::CommitUnknown(format!("{uri}: {e}"));
@@ -684,13 +692,12 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
         manifest_list: snapshot.and_then(|_| next.metadata.manifest_list()),
     };
     if put == Put::Refused {
-        // Another writer's file is there. The next attempt loads the newest version, and finds this commit in it if the
-        // write was doubled on the way: then it landed, expired, and another writer has put its file under the name.
-        return Ok(false);
+        return Ok(Published::Refused(new));
     }
     let landed = put == Put::Landed;
     let mut check = Check::new(base.id(), new, put);
-    let Outcome { verdict, newest } = settle(host, base, &mut check).await.map_err(|e| unknown(e.to_string()))?;
+    let outcome = settle(host, base, &mut check).await.map_err(|e| unknown(e.to_string()))?;
+    let verdict = outcome.verdict;
     if landed && matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
         // Nobody reads it, unless the table's files were deleted by hand: then nothing newer is there.
         let removed = remove_own(host, &uri, &bytes).await;
@@ -698,17 +705,51 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
             removed.map_err(|e| unknown(format!("the table was dropped, and removing this version failed: {e}")))?;
         }
     }
-    match verdict {
+    Ok(if is_committed(base, &uri, outcome, failure)? { Published::Yes } else { Published::Lost })
+}
+
+/// Whether the version at `uri`, built on `base`, is one of the table's, by the `outcome` of its check. `failure` is what
+/// the store answered when it was sent.
+fn is_committed(base: &TableState, uri: &str, outcome: Outcome, failure: Option<StoreError>) -> WriteResult<bool> {
+    let newest = outcome.newest.as_ref();
+    match outcome.verdict {
         Verdict::Committed => Ok(true),
         Verdict::Outdated => Ok(false),
-        Verdict::Replaced => Err(replaced(base, newest.as_ref())),
+        Verdict::Replaced => Err(replaced(base, newest)),
         Verdict::Dropped => Err(dropped(&base.location)),
         Verdict::Unknown(doubt) => {
             let failure = failure.map_or_default(|e| format!(" ({e})"));
             let other =
-                newest.map_or_default(|newest| format!(". {}", other_table(&base.location, &base.id(), Some(&newest))));
-            Err(unknown(format!("can't tell whether the version is one of the table's: {doubt}{failure}{other}")))
+                newest.map_or_default(|newest| format!(". {}", other_table(&base.location, &base.id(), Some(newest))));
+            let doubt = format!("can't tell whether the version is one of the table's: {doubt}{failure}{other}");
+            Err(WriteError::CommitUnknown(format!("{uri}: {doubt}")))
         }
+    }
+}
+
+/// The newest version of the table, loaded after another writer's file [refused](Published::Refused) version `new`, built
+/// on `base`: to try again on, or with the commit in it. An error if the time for more attempts is up, or if nothing shows
+/// what became of `new`.
+async fn after_refusal<H: Host>(
+    host: &H,
+    base: &TableState,
+    new: NewVersion,
+    attempts: &mut Attempts,
+) -> WriteResult<TableState> {
+    let uri = metadata_uri(&base.location, new.id.version);
+    let unknown = |e: WriteError| WriteError::CommitUnknown(format!("{uri}: {e}"));
+    let (newest, failed) = match attempts.lost(host, base).await {
+        Ok(newest) => (Ok(newest), None),
+        Err(e) => (reload(host, base).await, Some(e)),
+    };
+    let mut check = match &newest {
+        Ok(newest) => Check::refused(base.id(), new, newest.version, &newest.metadata),
+        Err(_) => Check::new(base.id(), new, Put::Refused),
+    };
+    let outcome = settle(host, base, &mut check).await.map_err(unknown)?;
+    match (is_committed(base, &uri, outcome, None)?, failed) {
+        (false, Some(e)) => Err(e),
+        _ => newest.map_err(unknown),
     }
 }
 
@@ -763,15 +804,24 @@ async fn remove_own<H: Host>(host: &H, uri: &str, bytes: &[u8]) -> WriteResult<(
     Ok(())
 }
 
-/// One attempt: writes the snapshot's files and publishes it. `None` if another writer committed this version first. The
-/// files that it has written go to `written`, but for those that only the version it committed uses.
+/// How an attempt to commit ended.
+enum Attempt {
+    /// With this version, which has the snapshot of this id.
+    Committed(Box<TableState>, i64),
+    /// Another writer committed the version first. If its file [refused](Published::Refused) this one, the newest version
+    /// has to show that.
+    Lost(Option<NewVersion>),
+}
+
+/// One attempt: writes the snapshot's files and publishes it. The files that it has written go to `written`, but for
+/// those that only the version it committed uses.
 async fn attempt_commit<H: Host, S: BuildHasher>(
     host: &H,
     base: &mut TableState,
     change: &Change<DataFile, Entry>,
     props: &HashMap<String, String, S>,
     (kept, written): (&mut Kept, &mut Vec<String>),
-) -> WriteResult<Option<(TableState, i64)>> {
+) -> WriteResult<Attempt> {
     let snapshot_id = kept.snapshot_id(host, &base.metadata);
     let sequence_number = base.metadata.next_sequence_number();
     let mut uploads: Vec<(String, Vec<u8>)> = vec![];
@@ -785,19 +835,26 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
         let (there, prepared) = futures_util::future::join(look(), prepare).await;
         let (next, index) = match prepared {
             // An idle writer's version may have expired long ago.
-            _ if !there => return Ok(None),
+            _ if !there => return Ok(Err(None)),
             Ok(prepared) => prepared,
             Err(e) => {
                 has_expired(host, base, e).await?;
-                return Ok(None);
+                return Ok(Err(None));
             }
         };
-        Ok::<_, WriteError>(publish(host, base, &next).await?.then_some((next, index)))
+        Ok::<_, WriteError>(match publish(host, base, &next).await? {
+            Published::Yes => Ok((next, index)),
+            Published::Lost => Err(None),
+            Published::Refused(new) => Err(Some(new)),
+        })
     }
     .await;
-    let Ok(Some((mut table, index))) = result else {
-        written.extend(uploads.into_iter().map(|(uri, _)| uri));
-        return result.map(|_| None);
+    let (mut table, index) = match result {
+        Ok(Ok(published)) => published,
+        failed => {
+            written.extend(uploads.into_iter().map(|(uri, _)| uri));
+            return failed.map(|lost| Attempt::Lost(lost.err().flatten()));
+        }
     };
     written.extend(uploads.into_iter().map(|(uri, _)| uri).filter(|uri| kept.has(uri)));
 
@@ -829,7 +886,7 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
     let live: HashSet<&str> = table.files.iter().flatten().map(|e| e.file.path.as_str()).collect();
     table.footers = base.footers.clone();
     table.footers.retain(|path, _| live.contains(path.as_str()));
-    Ok(Some((table, snapshot_id)))
+    Ok(Attempt::Committed(Box::new(table), snapshot_id))
 }
 
 /// Uploads the files of the new snapshot (recorded in `uploads` first), and makes the metadata of

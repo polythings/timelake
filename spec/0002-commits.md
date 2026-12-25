@@ -35,14 +35,15 @@ store of the user's own. So unless the write says that it created `vN+1.metadata
 
 - Its own bytes: the write landed.
 - After "already exists" from the first request:
-  - Another file: another writer's. The race is lost, however far the table is by now.
+  - Another file: another writer's. The race is lost, unless the write was doubled on the way, and the first one landed,
+    was built on, and was deleted by expiry before a writer as far behind put its own file there. The check below
+    decides.
   - No file: it's gone again. If the write was doubled on the way, it was the writer's own, and has expired since. The
-    check below decides.
+    check decides.
 - After a write with no clear answer (a server error, a timeout, a lost connection), which may have landed, or may land
   later:
   - No file: it sends the write again after a wait. From here on, "already exists" isn't clear either.
-  - Another file: this proves nothing yet. The version can have landed, been built on, and been deleted by expiry before
-    the writer read it. The check below decides.
+  - Another file: this proves nothing yet, for the same reason. The check decides.
 - It can't be read: the check decides.
 
 When the check can't tell either, or there is still no file after the last try, the commit fails as "commit outcome
@@ -55,13 +56,10 @@ is never written.
   repeated the write after server errors with these limits, and one request without an answer took up to 30 seconds, the
   default timeout. The shared writer, which may run where time is short, sends it up to 5 times and waits 1.5 seconds in
   all.
-- What stays open with a write that was doubled on the way: before the writer reads the file back, others have committed
-  so much that expiry has deleted it, and one more writer, as far behind, has put its own version under the number,
-  which it hasn't removed yet. The check still looks for the commit's snapshot in the table's newest version, which it
-  reads in any case, to go on from it. If that has expired, too, the commit counts as a lost race
-  ([what that takes, and what is lost](#a-write-that-arrived-twice-and-expired-known-and-open)). A change without a
-  snapshot counts as lost even if the table's log has an entry of the same millisecond: another writer's can have that,
-  too. A rollback is then made again, and takes out what others appended since.
+- One thing stays open with a write that was doubled on the way. A change without a snapshot counts as lost if another
+  writer's file refused it, even if the table's log has an entry of the same millisecond: another writer's can have that,
+  too. If the change was in the table all the same, it's made again. That changes nothing, except with a rollback: it
+  takes out what others appended since.
 - Clients that repeat: `object_store` sends a conditional PUT again after any 5xx (not after a timeout). The engine has a
   second client without that, on the same connections, which also sends the deletes of metadata files, those of expiry
   ([spec 20](0020-maintenance.md)) as well as those of the check below. `write_if_absent` for other objects goes through
@@ -127,9 +125,13 @@ version listed beside the one written:
 | any | newer, of another table | The table was dropped and created again (a conflict), if the marker right before the first version of the other table is there. Without one: unknown. | The same. |
 | gone, or another file | none | The table was dropped without a marker ("not found", or a conflict if other versions are there). A second listing and a read of version N have to agree. | The same if another table's N+1 is there. Otherwise unknown: ours may still land. |
 
-A write that another writer's file refused is a lost race in every row, unless M has our snapshot, or the table was
-dropped. The check then only finds M, or that the table is gone. If it can't, that isn't an unknown outcome: the writer
-loads the table again.
+If another writer's file refused the write at once, the last column holds, with one difference: an N+1 in M's log is a
+lost race, also with our `last-updated-ms`. And one more thing tells, whatever the answer to the write was: if M has
+given no snapshot our sequence number yet (its `last-sequence-number` is lower), the write isn't the table's.
+
+If M doesn't tell, N+2 may, where it hasn't been deleted yet: it was built on the table's N+1, so its log lists that one,
+and its snapshots have the one of N+1. Only then is the outcome unknown. It is unknown, too, if the listing or M can't
+be read.
 
 A lost race removes the writer's metadata file, if it is there, and tries again on M. A dropped or replaced table
 removes it too, and the commit fails: a change is never rebased onto another table.
@@ -157,11 +159,14 @@ removes it too, and the commit fails: a change is never rebased onto another tab
   has expired since, or the change adds no snapshot (settings, expiry). And the write has to have landed under a number
   that expiry freed, or its answer was lost. After it, a handle goes on from the newest version of its table (Python,
   `timelake-ingest`; the JavaScript writer loads the table again), so the next commit ends otherwise.
-- An idle writer whose version N hasn't been deleted yet: expiry has committed, and versions N and N+1 are still there
-  until its deletes arrive, or until the next expiry if they failed or the settings keep metadata files longer than
-  snapshots. The write is refused, and M says nothing about N+1 any more. As the write was sent once, and the file read
-  back is another writer's, that is a lost race. If the file is deleted between the refusal and the read, and M doesn't
-  tell, the outcome is unknown.
+- An idle writer whose version N hasn't been deleted yet: expiry has committed, and versions N, N+1, and N+2 are still
+  there until its deletes arrive, or until the next expiry if they failed or the settings keep metadata files longer
+  than snapshots. The write is refused, and M says nothing about N+1 any more, but N+2 does: a lost race
+  ([#317](https://github.com/polythings/timelake/issues/317)). If the deletes were cut short, and N+2 is gone while N
+  and N+1 are left, the outcome is unknown.
+- A sequence number belongs to one snapshot. Each commit with a snapshot gives the next one, and `last-sequence-number`
+  never goes down: a rollback, which adds no snapshot, and an expiry keep it. A table that was created again starts from
+  0, but has another `table-uuid`, which is compared first.
 - Considered for that writer: a client that repeats, and a comparison of times. The race is lost if the file that refused
   the write, and all that M knows of, have an older `last-updated-ms` than our version. That is unsafe with clocks that
   differ: a writer ahead of the others would take a commit that landed and expired for lost, write its rows twice, and
@@ -246,10 +251,12 @@ mostly only added a file.
 - **One snapshot id for all attempts,** as the manifests' entries name it. An attempt begins only once the one before is
   known to have failed. The check compares the manifest list, too: if the newest version had the snapshot with that of an
   earlier attempt, the outcome would be unknown, and nothing would be deleted.
-- **After "already exists",** when the file read back is another writer's, the attempt doesn't look for the newest
-  version: the next one does. If that has the commit's snapshot, the commit is done. That is the case of a write that was
-  doubled on the way, whose version has expired since, and whose number another writer has taken. The writer looks once
-  more before it reports that the time is up.
+- **After "already exists",** when the file read back is another writer's, the attempt asks for no listing: the next one
+  loads the newest version anyway, and the check judges by that, with the rules above. Only if that one doesn't tell, it
+  reads version N+2. If the commit is in the table, it's done. That is the case of a write that was doubled on the way,
+  whose version has expired since, and whose number another writer has taken. If the time for attempts is up, the writer
+  loads the newest version once more for the check, before it reports that. An expiry has no snapshot of its own, so it
+  just begins again on the newest version.
 - **Files of a lost attempt** that the next one doesn't use are deleted beside the next one, once the newest version is
   known not to have the snapshot, and the rest when the commit ends. If the process stops before that, they stay. No
   snapshot uses them, so they only take space. Nothing deletes such files yet
@@ -263,42 +270,6 @@ was 37% higher than with every writer merging.
 
 The engine doesn't keep anything yet: it reads manifests through its cache of metadata files, so it saves the requests,
 and not the writes.
-
-### A write that arrived twice, and expired (known and open)
-
-A commit that is in the table can be taken for a lost race. It takes no store that answers wrongly. All of this has to
-happen, in this order ([#518](https://github.com/polythings/timelake/issues/518)):
-
-1. Two writers, A and B, both build on version N.
-2. A sends N+1. Something on the way sends the request again, because it got no answer to the first one: a load balancer,
-   or an SDK under a store of the user's own. The store creates the file, so A's commit is in the table. It refuses the
-   second request, and A gets that answer: "already exists".
-3. A now reads the file back, which is its next request. Before that arrives, others commit so much that an expiry deletes
-   the file of version N+1 (more than 20 commits later, `write.metadata.previous-versions-max`) and A's snapshot as well
-   (an hour later, or more than 100 commits, by default). So A has to stand still for that long: a function that is frozen
-   between two calls, or a laptop that sleeps.
-4. B has stood still for as long. It sends its own N+1, and the store creates it, as the name is free. B's check finds the
-   newer versions, and B deletes its file again, a few requests later.
-5. Between these requests of B's, A's read arrives. It finds another writer's file.
-6. A reads the newest version, which doesn't have its snapshot. So A takes the race for lost.
-
-If the store also fails when A reads the newest version in step 6, A's snapshot needn't have expired: the engine takes
-that for a lost race, and the shared writer if it fails twice in a row.
-
-What it costs:
-
-- A deletes the manifests and the manifest list of its attempt. The shared writer keeps the manifests that its next attempt
-  uses. Until another commit has merged them, the newest snapshot names a manifest that isn't there, so queries and
-  compaction fail with "not found". The data files stay, but nothing lists them any more: the rows of the commit, or
-  those of all files so far if the commit had merged the manifests.
-- An append then commits its rows again. If the manifest of its first attempt is still there, the table has them twice.
-  Queries of a table with `dedup` return them once.
-- A compaction doesn't find the files that it merged, and ends. It deletes the file that it wrote, and the table uses that
-  one. **Those rows are lost** once the files that it replaced have expired.
-
-Why the outcome isn't just unknown whenever the snapshot is missing: a writer that was idle for an hour and then loses a
-race finds that every time, since the winner's snapshot has expired. The metadata log and the sequence numbers of the
-newest version could tell most of these cases apart. That is #518.
 
 ### iceberg-rust's write support (Q7, answered 2026-10-11)
 
@@ -345,4 +316,6 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   version but their own.
 - 2026-12-25: a commit keeps trying for a time (`commit-timeout`), not ten times.
 - 2026-12-25: in the shared writer, an attempt after a lost race uses the manifests of the one before it (#443).
-- 2026-12-25: what a write that arrived twice can still cost is written down (#518).
+- 2026-12-25: a write that another writer's file refused is a lost race only if something shows it: the metadata log, the
+  sequence numbers, or version N+2. Before, it always was one, also if the write had landed the first time and expired
+  since. Its manifests were then deleted while the table used them, and an append wrote its rows twice (#518).
