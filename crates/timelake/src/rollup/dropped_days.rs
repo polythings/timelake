@@ -9,13 +9,16 @@ use serde_json::json;
 
 use super::RollupRefresh;
 use super::deleted_rows::{Parent, change_rows, check_buckets, expired_by_others, expired_by_timelake, refresh_only};
-use super::taken::tests::{append, expire_to, refreshed_rollups, replace_as};
-use super::tests::{WIDTHS, check_answers, create_rollup, day_number, days, days_ago, maintain, maintain_with, stored};
+use super::meanwhile::without_field_ids;
+use super::taken::tests::{append, expire_to, refresh, refreshed_rollups, replace_as};
+use super::tests::{
+    WIDTHS, check_answers, create_rollup, day_number, days, days_ago, maintain, maintain_with, stored, without_record,
+};
 use crate::testing::{
     FaultyStore, answer, append_to_no_partition, append_unsorted, append_without_bounds, append_without_index, batch,
     change_metadata, reopen,
 };
-use crate::{Chunk, MaintainOptions, Session};
+use crate::{Chunk, MaintainOptions, Session, Table};
 
 /// Who expires the snapshots of the retention before the next refresh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +103,43 @@ async fn buckets_of_dropped_days_stay() {
             assert_eq!((again.partitions_taken_for_dropped.len(), again.rollups_refreshed), (0, 0), "{case}");
             let info = reopen(&store).table("iot.r_day").await.unwrap().info().await.unwrap().rollup.unwrap();
             assert_eq!((info.kept_before_ms, info.problem), (Some(days_ago(8) / 1000), None), "{case}");
+        }
+    }
+}
+
+/// 0.7.0 drops a day that no refresh has seen, so the rollups never had it. As long as the commit that dropped it is
+/// there, it shows that the day had other readings. So a late one makes no bucket, and is counted: its value alone would
+/// be wrong for the day. Without that commit, nothing tells, and the bucket has what the table has.
+#[tokio::test]
+async fn a_late_reading_makes_no_bucket_of_a_day_that_was_dropped_before_a_refresh() {
+    for case in 0..8 {
+        let [recorded, indexed, shown] = [1, 2, 4].map(|bit| case & bit != 0);
+        let case = format!("a record before: {recorded}, index: {indexed}, the commit is there: {shown}");
+        let store = refreshed_rollups(&ROLLUPS, &[days(&[11, 1, 0], 0, &[1, 2])]).await;
+        if !indexed {
+            let t = reopen(&store).table("iot.r").await.unwrap();
+            append_without_index(&t, &[days(&[0], 5, &[1])]).await;
+            crate::flush().await;
+        }
+        if !recorded {
+            without_record(&store).await;
+        }
+        append(&store, days(&[12], 0, &[1, 2])).await;
+        drop_days(&store, &[12], false, if shown { Expired::Not } else { Expired::ByPyIceberg }).await;
+        refresh(&store).await;
+        for (name, _) in ROLLUPS {
+            without_field_ids(&reopen(&store).table(&format!("iot.{name}")).await.unwrap()).await;
+        }
+        let before = all_buckets(&store).await;
+        maintain(&store).await.unwrap();
+        append(&store, days(&[12], 1, &[1])).await;
+        let report = maintain(&store).await.unwrap();
+        check_answers(&store, &case).await;
+        assert_eq!(report.rollup_rows_skipped, if shown { ROLLUPS.len() as u64 } else { 0 }, "{case}");
+        if shown {
+            assert_eq!(all_buckets(&store).await, before, "{case}");
+        } else {
+            check_buckets(&store, &case).await;
         }
     }
 }
@@ -291,16 +331,10 @@ async fn buckets_of_dropped_days_stay_beside_a_file_in_no_partition() {
     for by_device in [false, true] {
         let case = format!("a file in no partition, by device: {by_device}");
         let store = refreshed_rollups(&ROLLUPS, &[days(&[12, 11, 1, 0], 0, &[1, 2])]).await;
-        let t = reopen(&store).table("iot.r").await.unwrap();
         if by_device {
-            change_metadata(&t, |metadata| {
-                let field = json!({"name": "device", "transform": "identity", "source-id": 2, "field-id": 1001});
-                metadata["partition-specs"].as_array_mut().unwrap().push(json!({"spec-id": 1, "fields": [field]}));
-            })
-            .await;
-            let t = reopen(&store).table("iot.r").await.unwrap();
-            append_unsorted(&t, Some(1), days(&[0], 1, &[1])).await;
+            append_unsorted(&once_by_device(&store).await, Some(1), days(&[0], 1, &[1])).await;
         } else {
+            let t = reopen(&store).table("iot.r").await.unwrap();
             append_to_no_partition(&t, Some(day_number(0)), days(&[0], 1, &[1])).await;
         }
         crate::flush().await;
@@ -315,5 +349,36 @@ async fn buckets_of_dropped_days_stay_beside_a_file_in_no_partition() {
         assert_eq!(report.partitions_taken_for_dropped, [Chunk::Day.label(day_number(11))], "{case}");
         assert_eq!(all_buckets(&store).await, before, "{case}");
         check_answers(&store, &case).await;
+    }
+}
+
+/// `iot.r`, after another program had partitioned it by device and set that back.
+async fn once_by_device(store: &Arc<FaultyStore>) -> Table {
+    let t = reopen(store).table("iot.r").await.unwrap();
+    change_metadata(&t, |metadata| {
+        let field = json!({"name": "device", "transform": "identity", "source-id": 2, "field-id": 1001});
+        metadata["partition-specs"].as_array_mut().unwrap().push(json!({"spec-id": 1, "fields": [field]}));
+    })
+    .await;
+    reopen(store).table("iot.r").await.unwrap()
+}
+
+/// Another program has moved the oldest day to a file whose partition is no time, although its value could be another
+/// day's. The first record must not say that the day was dropped, or its bucket would never get a late reading.
+#[tokio::test]
+async fn a_day_that_moved_to_a_file_in_no_partition_was_not_dropped() {
+    let store = refreshed_rollups(&ROLLUPS, &[days(&[12, 11, 1, 0], 0, &[1, 2])]).await;
+    without_record(&store).await;
+    append_unsorted(&once_by_device(&store).await, Some(day_number(5)), days(&[12], 0, &[1, 2])).await;
+    crate::flush().await;
+    replace_as(&store, &[12], ("replace", false), |_| true, &[]).await;
+    for late in [None, Some(days(&[12], 1, &[1]))] {
+        if let Some(late) = late {
+            append(&store, late).await;
+        }
+        let report = maintain(&store).await.unwrap();
+        assert_eq!((report.partitions_taken_for_dropped, report.rollup_rows_skipped), (vec![], 0));
+        check_buckets(&store, "a file in no partition").await;
+        check_answers(&store, "a file in no partition").await;
     }
 }

@@ -296,6 +296,16 @@ def test_a_bucket_goes_on_if_a_release_replaced_it_or_no_row_of_it_was_dropped()
     assert history.replaced.keys() == {first, second}
 
 
+def test_a_late_reading_makes_no_bucket_of_a_day_that_was_dropped_before_a_refresh() -> None:
+    history = compat_retention.History(compat_retention.DAY)
+    kept = history.maintain(compat_retention.readings(0), "medium")
+    seen = {key: row for key, row in history.buckets.items() if key[0] >= history.dropped}
+    assert len(seen) < len(history.buckets)
+    history.go_on(seen, kept, damaged=True)
+    history.maintain([*kept, *compat_retention.late(1)], "none")
+    assert history.buckets == seen
+
+
 def test_late_readings_are_behind_the_bucket_of_36_hours_that_a_cut_drops() -> None:
     history = compat_retention.History(compat_retention.ACROSS)
     history.maintain(compat_retention.readings(0), "medium")

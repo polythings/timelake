@@ -166,7 +166,12 @@ async fn refreshed_by_an_earlier_release(store: &Arc<FaultyStore>, name: &str, w
     let newest = raw.current_snapshot().unwrap();
     let record = Reflects::Snapshot { id: newest.snapshot_id(), sequence: newest.sequence_number() }.record();
     let (rollup, _) = commit(&rollup, Change::Append { files, latest: None }, record, uploads).await.unwrap();
-    change_newest(&rollup, |entries| {
+    without_field_ids(&rollup).await;
+}
+
+/// Makes the newest commit of `table` one of 0.7.0, which knows no field ids.
+pub(super) async fn without_field_ids(table: &Table) {
+    change_newest(table, |entries| {
         for key in [summary::ROLLUP_FIELD_IDS, summary::BY_FIELD_ID_AFTER] {
             entries.remove(key);
         }

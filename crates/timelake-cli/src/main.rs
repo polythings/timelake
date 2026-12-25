@@ -380,7 +380,7 @@ async fn upgrade(lake: &Lake, tables: Vec<String>, opts: &UpgradeOptions) -> Res
 fn list(r: &MaintainReport) {
     for partition in &r.partitions_taken_for_dropped {
         println!(
-            "  took partition {partition} for dropped: rollups have rows of it that the table hasn't. Their buckets \
+            "  took partition {partition} for dropped: rollups can have rows of it that the table hasn't. Their buckets \
              stay as they are"
         );
     }

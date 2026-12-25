@@ -147,17 +147,21 @@ mod tests {
         tokio::time::timeout(limit, flushed).await.expect("the flush waits for a write that started after it");
         drop(after);
     }
+
     /// A write that a test holds at the store is open, unless it is to be another process's.
     #[tokio::test]
-    async fn a_flush_waits_for_a_held_write_that_is_not_set_aside() {
+    async fn a_held_write_is_open_unless_it_is_set_aside() {
         for aside in [false, true] {
             let (lake, store) = faulty_lake();
             let mut held = if aside { store.hold_request_aside(1) } else { store.hold_request(1) };
-            spawn(async move { drop(lake.storage().read("memory://test/wh/none").await) });
+            let (tell, number) = oneshot::channel();
+            spawn(async move {
+                tell.send(CURRENT.get()).unwrap();
+                drop(lake.storage().read("memory://test/wh/none").await);
+            });
             held.arrived().await;
-            assert!(held.is_in_background());
-            let limit = if aside { Duration::from_secs(60) } else { Duration::from_millis(50) };
-            assert_eq!(tokio::time::timeout(limit, flush()).await.is_ok(), aside);
+            let number = number.await.unwrap();
+            assert_eq!(writes().open.contains(&number), !aside);
             held.release();
         }
     }

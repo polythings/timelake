@@ -827,6 +827,7 @@ CI = (
     "changed-again",
     "kept",
     "kept-removed",
+    "kept-unseen",
     "kept-changed",
     "kept-changed-dropped",
 )

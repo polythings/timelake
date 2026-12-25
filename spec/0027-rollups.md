@@ -138,6 +138,9 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
     come. A drop ended after the start of each rollup's newest such bucket, and not after the end of one that had all rows,
     so of the ends the record is the earliest one after the latest start. A bucket that the next partition cuts has rows
     from after the gap too. It counts if the bucket before it was dropped as well: retention goes from the oldest on.
+  - It ends later if a commit in the table's history shows that a retention dropped partitions no refresh had seen. The
+    rollups have no buckets of them, and a late reading makes none: its value alone would be wrong for the day. Once that
+    commit has expired, nothing shows it, and such a reading makes a bucket.
   - A refresh that meets a late reading before there is a record looks for partitions dropped after it, in all rollups of
     the table and before the first of them is refreshed, and records them. If the reading is older than the retention, it
     takes the reading's own partition for dropped as well when it has no older file.
