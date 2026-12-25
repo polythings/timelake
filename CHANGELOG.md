@@ -17,8 +17,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - A table knows a batch id for 7 days after its commit, no longer only while the snapshot is kept, which was an hour, or
   100 commits by any writer. The settings `batch-id-retention` and `max-batch-ids` change that. The ids of expired
   snapshots are in one file that writers read and queries don't.
+- A batch can have a number beside its id, for senders that number their batches and append them in that order:
+  `append(…, batch_number=("line 1", 42))` in Python, `BatchId::number` in Rust. The table keeps the last number of each
+  input without a time limit (`Table.batch_number(input)`). A batch with that number or a lower one is a duplicate.
 - Snapshot summary properties that start with `timelake.ingest.` go on to every later snapshot, through compaction,
-  retention, and other writers' appends: for programs that keep their position in a stream in the table.
+  retention, and other writers' appends: for programs that keep their position in a stream in the table. They outlast
+  their snapshot, also after commits of other engines.
 - `timebench compat` lets this version and the last release append to, maintain, and read the same tables in turns: many
   kinds of tables, each form of the head, and several orders of who does what. The Python package and the TypeScript
   client of both versions have to give the answers worked out from the rows. CI runs a part, the release script all.

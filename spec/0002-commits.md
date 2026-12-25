@@ -229,9 +229,35 @@ knows which row belongs to which batch.
   every open reads and every commit writes.
 
 **State that is carried on.** Snapshot summary properties whose names start with `timelake.ingest.` are the state of an
-ingestion, such as the offsets of a stream. Every commit takes them over from the snapshots before it: appends,
-compaction, and retention, of both writers. A commit by another engine doesn't have them; the next one of Timelake's
-takes them from the newest ancestor that has any.
+ingestion, such as the offsets of a stream (`timelake_format::ingest_state`). Every commit takes them over from the
+snapshots before it: appends, compaction, and retention, of both writers.
+
+- A commit by another engine doesn't have them; the next one of Timelake's takes them from the newest ancestor that has
+  any. That one can expire first, whoever runs the expiry, so every commit also puts the state into the table property
+  `timelake.ingest-state`, with the sequence number of its snapshot. Other engines keep properties that they don't know.
+- The property counts only if no snapshot of the history has a state, and if its snapshot is in the history: a snapshot
+  that a rollback took out is above the history's oldest one and missing in it, or in the rollbacks that the table
+  remembers (`timelake.rolled-back`), as for the record of IDs.
+- What is left: another engine rolls the table back, and expires the snapshots below, before Timelake commits again.
+  Nothing says then what the version that is left had, so it has no state.
+
+**The number of a batch.** An ID is known for a limited time. A sender that numbers its batches can pass the number with
+the name of its input (`BatchId::number`, Python's `batch_number`; the writer for JavaScript runtimes keeps the numbers
+and has no option for them yet). The last number of each input is part of the state that is carried on
+(`timelake.ingest.batch-number.<input>`), and each attempt looks at it where it looks for the IDs: that number and every
+lower one are known, whatever the ID, without a limit.
+
+- **Order.** An input has to append its batches in the order of their numbers, so it has one append on its way at a time.
+  A late one with a lower number would be taken for a duplicate, and its rows left out. The table can't tell the two
+  apart. It does say the last number after a duplicate (`Table::batch_number`), so a caller can notice.
+- **Together with IDs.** A batch counts as known if its ID or its number is. The error for an append of which some
+  batches are known names all of those by their IDs.
+- **Size.** 35 bytes, the digits, and the name, for each input and snapshot, and once in the property. With 100 inputs
+  with names of 20 characters and 100 snapshots, that is about 600 KB in the metadata file.
+- **Inputs that are gone stay.** Taking out what hasn't moved for longer than `batch-id-retention` would bring back the
+  fault that numbers are there to prevent: an append that stood still for longer than that would be written twice.
+- Considered: the numbers in a file of their own, as with the IDs. Every append would read one more file, and the numbers
+  are few. Only in the property, not in the summaries: a rollback couldn't take the number back.
 
 ### Two-step commit (P4, built 2026-10-13)
 
@@ -310,4 +336,5 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 - 2026-12-25: tests kill a process at every request of an append, a compaction, a retention, and an expiry (#26).
 - 2026-12-25: a writer whose table was dropped without its files leaves its version there if the drop kept it (#507).
 - 2026-12-25: an append takes the IDs of several batches, and a table knows them after their snapshots have expired
-  (#48). The state of an ingestion is carried on by every commit (#47).
+  (#48). The state of an ingestion is carried on by every commit (#47). A batch can have a number, which a table knows
+  without a time limit (#48).
