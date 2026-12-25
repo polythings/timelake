@@ -1868,7 +1868,7 @@ fn due_list(t: &Table, files: Vec<String>) -> timelake_format::maintain::Expired
 /// Runs expiry on `iot.r` as another process would, by the shared writer or the engine.
 async fn expire(dir: &tempfile::TempDir, shared: bool) -> Result<MaintainReport, String> {
     let lake = reopen(dir);
-    let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+    let expire_only = expire_only();
     let table = lake.table("iot.r").await.map_err(|e| e.to_string())?;
     let report = if shared {
         let host = EngineHost::new(&lake);
@@ -6597,7 +6597,7 @@ async fn each_writer_carries_the_numbers_of_the_other_on() {
         }
         // Whoever expires it, the snapshot with the number goes.
         for engine in [false, true] {
-            let options = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+            let options = expire_only();
             if engine {
                 newest().await.maintain(options).await.unwrap();
                 timelake::flush().await;
@@ -6635,7 +6635,7 @@ async fn both_writers_know_a_batch_by_its_number() {
         };
         assert!(!engine(1).await && !shared(2).await);
         append_as_another_engine(&dir, 10..12).await;
-        let expire = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+        let expire = expire_only();
         if engine_expires {
             open(dir.path()).table("iot.r").await.unwrap().maintain(expire).await.unwrap();
             timelake::flush().await;
