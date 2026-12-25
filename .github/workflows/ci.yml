@@ -127,7 +127,7 @@ jobs:
     services:
       rustfs: # an S3-compatible server on localhost
         image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
-        ports: ["59000:9000"]
+        ports: ["29000:9000"]
         env:
           RUSTFS_ACCESS_KEY: benchkey
           RUSTFS_SECRET_KEY: benchsecret123
@@ -139,8 +139,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Reserve the benchmark's ports # before the other steps connect to anything
-        run: source bench/infra/ports.sh && reserve_ports
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -154,11 +152,11 @@ jobs:
       - name: The counting proxy
         run: |
           (cd bench/tools/s3proxy && go build -o "$RUNNER_TEMP/s3proxy" .)
-          source bench/infra/ports.sh
-          start_proxy "$RUNNER_TEMP/s3proxy.log" 59101 \
-            "$RUNNER_TEMP/s3proxy" -listen :59100 -listen-uncounted :59102 -upstream localhost:59000
+          source bench/infra/proxy.sh
+          start_proxy "$RUNNER_TEMP/s3proxy.log" 29101 \
+            "$RUNNER_TEMP/s3proxy" -listen :29100 -listen-uncounted :29102 -upstream localhost:29000
           AWS_ACCESS_KEY_ID=benchkey AWS_SECRET_ACCESS_KEY=benchsecret123 AWS_DEFAULT_REGION=us-east-1 \
-            aws s3api create-bucket --endpoint-url http://localhost:59000 --bucket bench
+            aws s3api create-bucket --endpoint-url http://localhost:29000 --bucket bench
       - run: uv run --no-sync timebench run iiot --scale tiny --target s3 --systems timelake --readers timelake --runs 1
       - run: uv run --no-sync timebench gate latest
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

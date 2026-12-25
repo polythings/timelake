@@ -223,3 +223,5 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-12-24: runs record how much of the storage the system deletes by itself later, and their five slowest commits (#436).
 - 2026-12-24: CI and the runs on AWS reserve the benchmark's ports, which an outgoing connection could hold by chance.
 - 2026-12-24: for the slowest commits, runs on Linux record what the machine waited for (#436).
+- 2026-12-25: the benchmark's ports are below 32768, where no outgoing connection can have one. Reserving them came too
+  late in CI: the runner is connected before a job's first step.

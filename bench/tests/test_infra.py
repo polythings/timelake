@@ -1,4 +1,4 @@
-"""``infra/ports.sh``: the benchmark's ports, and starting an S3 proxy on them, with a stand-in for the proxy."""
+"""``infra/``: starting an S3 proxy and a database server, with stand-ins for the proxy and Docker, and their ports."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ class Stats(http.server.BaseHTTPRequestHandler):
 threading.Timer(60, os._exit, [0]).start()  # should the test end without stopping it
 http.server.HTTPServer(("", int(sys.argv[-1].lstrip(":"))), Stats).serve_forever()
 """
-ENDS = 'raise SystemExit("listen tcp :59100: bind: address already in use")'
+ENDS = 'raise SystemExit("listen tcp :29100: bind: address already in use")'
 HANGS = "import time; time.sleep(60)"
 
 
@@ -48,8 +48,8 @@ def start(tmp_path: Path, admin: int, proxy: str, tries: int = 150) -> subproces
     program = tmp_path / "proxy.py"
     program.write_text(proxy)
     script = f"""
-        source "{INFRA}/ports.sh"
-        start_proxy "{tmp_path}/log" {admin} "{sys.executable}" "{program}" -listen :59100 || exit 1
+        source "{INFRA}/proxy.sh"
+        start_proxy "{tmp_path}/log" {admin} "{sys.executable}" "{program}" -listen :29100 || exit 1
         kill $!
     """
     env = {**os.environ, "PROXY_TRIES": str(tries)}
@@ -94,17 +94,41 @@ def test_an_older_proxy_is_not_taken_for_the_new_one(tmp_path: Path, older: int)
     assert "runs already" in done.stderr
 
 
-def test_every_port_is_reserved() -> None:
-    listed = subprocess.run(
-        ["bash", "-c", f'source "{INFRA}/ports.sh"; echo $BENCH_PORTS'], capture_output=True, text=True, check=True
-    ).stdout
-    reserved = {
-        port
-        for first, _, last in (part.partition("-") for part in listed.strip().split(","))
-        for port in range(int(first), int(last or first) + 1)
-    }
+DOCKER = """#!/bin/sh
+# One container: `options` has its label.
+echo "$1" >> calls
+case $1 in
+  inspect) [ -e options ] && echo "$(cat options) true" ;;
+  rm) rm -f options ;;
+  run)
+    while [ "$1" != --label ]; do shift; done
+    echo "${2#options=}" > options
+    ;;
+esac
+"""
+
+
+def test_a_server_is_started_again_only_if_its_options_changed(tmp_path: Path) -> None:
+    for name, program in {"docker": DOCKER, "curl": "#!/bin/sh\n"}.items():
+        (tmp_path / name).write_text(program)
+        (tmp_path / name).chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "BENCH_SERVERS_DIR": str(tmp_path / "data")}
+
+    def runs() -> int:
+        subprocess.run(["bash", INFRA / "servers.sh", "up", "questdb"], cwd=tmp_path, env=env, check=True)
+        return (tmp_path / "calls").read_text().split().count("run")
+
+    assert (runs(), runs()) == (1, 1)
+    options = tmp_path / "options"
+    assert "-p 29900:9000" in options.read_text()
+    options.write_text(options.read_text().replace("29900", "59900"))
+    assert (runs(), runs()) == (2, 2)
+
+
+def test_no_port_can_be_an_outgoing_connections() -> None:
+    """Linux gives those the ports from 32768 to 60999."""
     servers = subprocess.run(["bash", INFRA / "servers.sh", "env"], capture_output=True, text=True, check=True).stdout
     used = f"{servers} {BenchConfig()} {PROXY} {PROBE_PROXY} {SETUP_PROXY}"
     ports = {int(port) for port in re.findall(r"localhost:(\d+)", used)}
     assert len(ports) >= 10
-    assert ports <= reserved
+    assert max(ports) < 32768
