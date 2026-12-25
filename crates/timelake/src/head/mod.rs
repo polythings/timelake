@@ -21,7 +21,6 @@ use iceberg::spec::TableMetadata;
 
 pub(crate) use self::codec::Codecs;
 use crate::TableName;
-use crate::background;
 use crate::error::Result;
 use crate::lake::Lake;
 use crate::storage::VersionedWrite;
@@ -41,22 +40,13 @@ const WRITE_ATTEMPTS: usize = 20;
 /// Footers read from the store at once while writing a head.
 const FOOTER_READS: usize = 16;
 
-/// Writes `table`'s head in the background. Failures are ignored: readers fall back to the
-/// metadata chain, and the next commit writes a new head.
-pub(crate) fn update(table: &Table) {
-    let table = table.clone();
-    background::spawn(async move {
-        let _ = write(&table).await;
-    });
-}
-
 /// The table version the stored head describes, if there is a head this process can parse.
 pub(crate) async fn stored_version(table: &Table) -> Result<Option<u64>> {
     let prefix = table.lake().storage().read_prefix_versioned(&head_uri(table.location()), MAX_HEADER).await?;
     Ok(prefix.and_then(|(bytes, _)| Header::parse(&bytes).map(|h| h.version)))
 }
 
-/// Writes `table`'s head now (see [`update`] for the background version).
+/// Writes `table`'s head now (commits have it written by [`crate::pointers`], in the background).
 pub(crate) async fn write(table: &Table) -> Result<()> {
     let lake = table.lake();
     if lake.has_newer(table.name(), table.version()) {
@@ -150,6 +140,11 @@ async fn write_if_newer(table: &Table, uri: &str, bytes: Bytes) -> Result<()> {
         }
         let expected = stored.map(|(_, stored)| stored);
         if storage.write_versioned(uri, bytes.clone(), expected).await? == VersionedWrite::Written {
+            break;
+        }
+        // Another writer's came first. By the time the store takes the next one, this process can have a newer one.
+        tokio::time::sleep(storage.overwrite_interval()).await;
+        if table.lake().has_newer(table.name(), table.version()) {
             break;
         }
     }

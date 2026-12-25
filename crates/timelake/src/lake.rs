@@ -28,6 +28,7 @@ use crate::commit::{BaseFile, dropped, look};
 use crate::contract::{Chunk, Contract, TableOptions, format_duration};
 use crate::error::{Error, Result};
 use crate::head::{self, Codecs, HeadCodec};
+use crate::pointers::{self, Pointers};
 use crate::property;
 use crate::schema::{UTC, normalize_schema};
 use crate::settings::{self, Level};
@@ -102,6 +103,7 @@ struct LakeInner {
     storage: Storage,
     root: String,
     caches: Caches,
+    pointers: Pointers,
     head_codecs: Codecs,
 }
 
@@ -121,6 +123,7 @@ impl Lake {
                 caches: Caches::new(storage.metadata_cache_bytes()),
                 storage,
                 root: root.to_string(),
+                pointers: Pointers::default(),
                 head_codecs: Codecs::default(),
             }),
         }
@@ -143,6 +146,10 @@ impl Lake {
 
     pub(crate) fn caches(&self) -> &Caches {
         &self.inner.caches
+    }
+
+    pub(crate) fn pointers(&self) -> &Pointers {
+        &self.inner.pointers
     }
 
     /// Adds a codec for head objects (see [`crate::head`]), or replaces the one with the same name.
@@ -266,7 +273,7 @@ impl Lake {
         let table = self.put_first(&name, &location, metadata).await?;
         self.raise_hint(&location, table.version()).await?;
         self.remember(&table);
-        head::update(&table);
+        pointers::update_head(&table);
         if storage.can_list() {
             // The index only serves readers that can't list; a stale one is repaired by the next
             // create, drop or `write_tables_index`, so it must not fail the create.

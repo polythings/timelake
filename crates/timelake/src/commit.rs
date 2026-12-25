@@ -32,14 +32,14 @@ use timelake_format::commit::{
     BaseSnapshot, FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, VersionId, backoff_millis,
     manifest_plan, rewrite_manifests, snapshot_summary,
 };
-use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
+use timelake_format::layout::{manifest_list_uri, manifest_uri, metadata_uri};
 
 use crate::TableName;
 use crate::cache::MetadataFile;
 use crate::error::{Error, Result};
 use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
-use crate::{background, head, lvi, summary};
+use crate::{head, lvi, pointers, summary};
 
 mod put;
 mod verify;
@@ -326,25 +326,9 @@ async fn publish(
     base.lake().remember(&table);
     // Where newer versions exist, their writers update both, and this one may have expired.
     if newest == version {
-        update_hint(&table);
-        head::update(&table);
+        pointers::update(&table);
     }
     Ok(Published::Committed(Box::new(table)))
-}
-
-/// Points the version hint at `table`'s version, in the background. The commit is done: readers
-/// probe past a stale hint, so a failed update is ignored rather than turning a committed snapshot
-/// into an error (the caller would delete files the snapshot uses).
-fn update_hint(table: &Table) {
-    let (lake, name, version) = (table.lake().clone(), table.name().clone(), table.version());
-    let uri = hint_uri(table.location());
-    background::spawn(async move {
-        // A newer commit from this process writes its own hint.
-        if lake.has_newer(&name, version) {
-            return;
-        }
-        let _ = lake.storage().write(&uri, Bytes::from(version.to_string())).await;
-    });
 }
 
 enum Attempt {

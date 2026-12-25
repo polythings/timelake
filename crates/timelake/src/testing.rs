@@ -24,6 +24,7 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use iceberg::spec::DataFileBuilder;
 use parquet::file::properties::WriterProperties;
@@ -209,6 +210,7 @@ pub(crate) struct FaultyStore {
     open_uploads: Arc<AtomicUsize>,
     deleted: Arc<Mutex<Vec<String>>>,
     read: Arc<Mutex<Vec<String>>>,
+    written: Arc<Mutex<Vec<(Instant, String)>>>,
     /// What the next listings leave out, one for each.
     hidden: Arc<Mutex<VecDeque<Hidden>>>,
     no_e_tags: Arc<AtomicBool>,
@@ -234,6 +236,12 @@ impl FaultyStore {
     /// Read requests so far.
     pub(crate) fn gets(&self) -> usize {
         self.read.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// When a write of a path that ends with `name` came to the store, for each so far.
+    pub(crate) fn written_at(&self, name: &str) -> Vec<Instant> {
+        let written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        written.iter().filter(|(_, path)| path.ends_with(name)).map(|(at, _)| *at).collect()
     }
 
     fn count_read(&self, path: &Path) {
@@ -427,6 +435,7 @@ impl ObjectStore for FaultyStore {
         mut opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         self.round_trip().await;
+        self.written.lock().unwrap_or_else(PoisonError::into_inner).push((Instant::now(), location.to_string()));
         pass(&self.gates, Op::Put, location.as_ref()).await;
         match Requests::next(&self.requests, Op::Put, location.as_ref()).await {
             Fate::Works => {}

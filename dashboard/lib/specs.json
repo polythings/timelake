@@ -34,8 +34,8 @@
     "updated": "2026-12-25",
     "versions": ["0.1.0", "unreleased"],
     "summary": "Tables are committed through the object store alone: `vN.metadata.json` written with put-if-absent, plus a version hint, in the layout of Iceberg's Hadoop catalog. Plain DuckDB and Spark read the tables with no catalog service, and concurrent writers need nothing but the bucket.",
-    "related": [2, 7, 32],
-    "issues": [],
+    "related": [2, 7, 22, 32],
+    "issues": [469],
     "milestones": ["v0"]
   },
   {
@@ -278,11 +278,11 @@
     "title": "Block cache",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-12-23",
+    "updated": "2026-12-25",
     "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A caching layer under every read: immutable objects (data files, manifests, index files) in 1 MiB blocks, in memory and optionally on local disk shared by processes, with a read's missing blocks fetched together in GETs of at most 1 MiB. Repeat queries on S3 run at local speed.",
-    "related": [7, 21, 23],
-    "issues": [42, 71, 85, 88, 278],
+    "related": [3, 7, 21, 23],
+    "issues": [42, 71, 85, 88, 278, 469],
     "milestones": ["fast-first-queries"]
   },
   {

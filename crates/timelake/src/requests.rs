@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use object_store::ClientOptions;
 use object_store::client::{HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService};
 use serde::Serialize;
+use timelake_format::layout::{head_uri, hint_uri};
 
 use crate::rate_limit::{Lane, RateLimit, RequestRate};
 
@@ -149,6 +150,13 @@ fn lane(request: &HttpRequest) -> Lane {
     if path.rsplit('/').nth(1) == Some("metadata") { Lane::Metadata } else { Lane::Data }
 }
 
+/// Whether the request writes the version hint or the head of a table, which every commit overwrites. Some stores take
+/// about one write a second to the same object and answer more with 429, however few requests they get in all.
+fn is_overwrite(request: &HttpRequest) -> bool {
+    let path = request.uri().path().replace("%2F", "/");
+    request.method().as_str() == "PUT" && [hint_uri(""), head_uri("")].iter().any(|name| path.ends_with(name))
+}
+
 /// Makes a store's HTTP client count its requests and keep to its rate.
 ///
 /// `object_store` also gets a client for each source of credentials, whose requests aren't the store's, so they
@@ -230,11 +238,16 @@ impl HttpService for Counted {
         if kind == RequestKind::Put {
             add(&counters.bytes_written, request.body().content_length() as u64);
         }
+        let overwrites = is_overwrite(&request);
         let sent = limit.acquire(lane(&request)).await;
         let response = self.inner.execute(request).await?;
-        if matches!(response.status().as_u16(), 429 | 503) {
+        let status = response.status().as_u16();
+        if matches!(status, 429 | 503) {
             add(&counters.throttled, 1);
-            limit.throttled(sent);
+            // A 429 to one of these is about the object, and lowering the rate of all requests wouldn't help.
+            if !(overwrites && status == 429) {
+                limit.throttled(sent);
+            }
         }
         if kind == RequestKind::Get && response.status().is_success() {
             let length = response.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
@@ -364,6 +377,36 @@ pub(crate) mod tests {
         assert_eq!(expected.total(), 6);
         assert!(requests.limit.is_lowered(), "the throttled request lowers the rate");
         assert_eq!(requests.stats().since(&expected), RequestStats::default());
+    }
+
+    /// #469: a store that refuses a second write of the version hint or the head within a second doesn't ask for fewer
+    /// requests. One that refuses another object does.
+    #[tokio::test(start_paused = true)]
+    async fn an_overwrite_refused_with_429_leaves_the_rate_alone() {
+        for (name, status, lowers) in [
+            ("version-hint.text", 429, false),
+            ("timelake-head", 429, false),
+            ("timelake-head", 503, true),
+            ("v2.metadata.json", 429, true),
+        ] {
+            let refuse = std::sync::atomic::AtomicBool::new(true);
+            let server =
+                FakeServer::new(move |_| respond(if refuse.swap(false, Ordering::Relaxed) { status } else { 200 }, ""));
+            let requests = Arc::new(Requests::default());
+            let s3 = AmazonS3Builder::new()
+                .with_bucket_name("bench")
+                .with_region("us-east-2")
+                .with_access_key_id("k")
+                .with_secret_access_key("s")
+                .with_http_connector(RequestConnector::new(server, requests.clone()))
+                .build()
+                .unwrap();
+            let path = Path::from(format!("iot/r/metadata/{name}"));
+            s3.put(&path, PutPayload::from_static(b"2")).await.unwrap();
+            let stats = requests.stats();
+            assert_eq!((stats.put, stats.throttled), (2, 1), "{name}: counted, and sent again");
+            assert_eq!(requests.limit.is_lowered(), lowers, "{name}, {status}");
+        }
     }
 
     /// A server that gives any credential provider a token, and any object as `12345`.
