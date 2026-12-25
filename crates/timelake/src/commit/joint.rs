@@ -5,7 +5,7 @@
 //! ([`Group::takes`]). Each keeps its own data files and gets an answer of its own. If the commit fails for a reason that
 //! isn't about all of them, each goes on alone.
 //!
-//! The commit runs in a task of its own, as it has to go on if the caller of the append that began it leaves. That task is
+//! The commit runs in a task of its own, as it has to go on if the caller of the append that began it gives up. That task is
 //! on that append's runtime, and stops without notice if the runtime ends, or if nobody drives it any more. So the others
 //! watch whether it moves ([`Seat::answer`]). If it doesn't, they leave and go on without it. They can as long as the
 //! metadata of the new version isn't on its way: right before it sends that, the task looks who has left, and begins
@@ -334,6 +334,13 @@ impl Seat {
     }
 }
 
+impl Drop for Seat {
+    /// An append whose caller doesn't wait for it any more isn't committed, if that can still be stopped.
+    fn drop(&mut self) {
+        self.joint.leave(self.number);
+    }
+}
+
 /// A commit of several appends, as its task and those appends see it.
 #[derive(Debug)]
 struct Joint {
@@ -395,10 +402,9 @@ impl Joint {
         let mut members = vec![Member { offer: first.clone(), answer }];
         for (offer, call) in behind {
             let (seat, answer) = seat(members.len());
-            // If its caller has left just now, nothing of it is committed.
-            if call.send(Call::Joined(seat)).is_ok() {
-                members.push(Member { offer, answer });
-            }
+            // If its caller has left just now, the seat is dropped, and the append isn't part of the commit.
+            let _ = call.send(Call::Joined(seat));
+            members.push(Member { offer, answer });
         }
         tokio::spawn(joint.clone().run(base.clone(), turn, members));
         Ok(own)
@@ -572,13 +578,11 @@ async fn known(table: &Table, members: &[Member], there: &[usize]) -> Result<Vec
 }
 
 impl Done {
-    /// Tells the `members` that are in the commit. Of those that do maintenance, one does it for all of them, and only that
-    /// one: the last one whose caller is still there, since it has waited the least.
+    /// Tells the `members` that are in the commit. Of those that do maintenance, one does it, for the partitions of all, and
+    /// only that one: the last one whose caller is still there, since it has waited the least.
     fn tell(self, members: &mut [Member]) {
         let Self { table, snapshot_id, attempts, members: there } = self;
-        let maintain = || there.iter().map(|&number| &members[number].offer.append).filter(|append| append.maintains);
-        let mut partitions =
-            maintain().next().map(|_| maintain().flat_map(|append| append.partitions.clone()).collect());
+        let mut partitions = Some(there.iter().flat_map(|&n| members[n].offer.append.partitions.clone()).collect());
         for number in there.into_iter().rev() {
             let member = &mut members[number];
             let maintains = partitions.take_if(|_| member.offer.append.maintains);

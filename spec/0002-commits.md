@@ -445,9 +445,12 @@ bytes, and the version, snapshot, and attempts of the commit.
   isn't in the table. So `rows_of_append` and `rows_of_batch` return nothing for such a commit, and not the rows of the
   others. The rules of an ingestion then take the rows that were sent again ([spec 36](0036-ingest-and-rules.md)).
 - **Maintenance:** one append does what is due for all, in the partitions that any of them wrote to; the results of the
-  others have no report. It's the last one that does maintenance and whose caller is still there: it has waited the
+  others have no report. It's the last one that does maintenance and whose caller still waits: it has waited the
   least. For other writers, the commit is that of one append with maintenance, whose turn comes by its sequence number
   ([spec 20](0020-maintenance.md)).
+
+**A caller that gives up** (a cancelled future) leaves the commit, until its metadata is on its way: the append isn't
+committed then, as if it had a commit of its own.
 
 **Where the commit runs.** In a task of its own on the runtime of the append whose turn it was. It can't be a part of
 that append's call: a caller that gives up would then end the commit of the others. A runtime of the engine's own would run

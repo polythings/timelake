@@ -291,29 +291,34 @@ fn versions_differ(done: &[Result<(Table, AppendResult)>]) -> bool {
     versions.len() > 1
 }
 
-/// An append whose caller leaves while it waits isn't committed. Once it is part of a commit, it is, also if the caller
-/// of the append leaves that began the commit.
+/// An append whose caller gives up isn't committed, whether it waits or is part of a commit, until the metadata is on
+/// its way. Neither does the commit of the others end with it, also not with the caller of the append that began it.
 #[tokio::test]
-async fn a_caller_that_leaves() {
-    let mut line = Line::new(opts()).await;
-    for device in 1..5 {
-        line.row(device, no_maintenance()).await;
+async fn a_caller_that_gives_up() {
+    for (at, there) in [("/snap-", vec![4]), ("v2.metadata.json", vec![1, 3, 4])] {
+        let mut line = Line::new(opts()).await;
+        for device in 1..5 {
+            line.row(device, no_maintenance()).await;
+        }
+        give_up(line.appends.remove(1)).await;
+        let mut held = line.store.hold(Op::Put, at);
+        line.turn = None;
+        held.arrived().await;
+        give_up(line.appends.remove(0)).await;
+        give_up(line.appends.remove(0)).await;
+        held.release();
+        let (store, done) = line.go().await;
+        assert_eq!(versions(&done), [2]);
+        assert_eq!(devices(&store).await, there);
+        let table = newest(&store).await;
+        let summary = &table.metadata().current_snapshot().unwrap().summary().additional_properties;
+        assert_eq!(summary.get(APPENDS).map(String::as_str), (there.len() > 1).then_some("3"));
     }
-    line.appends.remove(1).abort();
-    line.ready(3).await;
-    while line.table.lake().commit_queues().ready(&line.table) > 3 {
-        tokio::task::yield_now().await;
-    }
-    let mut held = line.store.hold(Op::Put, "/snap-");
-    line.turn = None;
-    held.arrived().await;
-    line.appends.remove(0).abort();
-    line.appends.remove(0).abort();
-    tokio::task::yield_now().await;
-    held.release();
-    let (store, done) = line.go().await;
-    assert_eq!(versions(&done), [2]);
-    assert_eq!(devices(&store).await, [1, 3, 4]);
+}
+
+async fn give_up(append: Appending) {
+    append.abort();
+    assert!(append.await.unwrap_err().is_cancelled());
 }
 
 /// The first of three appends is on a runtime that stops during the commit of all three, at a request that is held.
@@ -490,7 +495,7 @@ async fn an_append_whose_time_is_up_leaves_the_others() {
 }
 
 /// One append of a commit does the maintenance that it made due, for all of them: the last one that does any and whose
-/// caller is still there. The others report none.
+/// caller still waits. The others report none.
 #[tokio::test]
 async fn one_append_does_the_maintenance() {
     for by in ["one-append", "every-append"] {
@@ -503,12 +508,10 @@ async fn one_append_does_the_maintenance() {
         }
         line.row(4, no_maintenance()).await;
         line.row(5, AppendOptions::default()).await;
-        let mut held = line.store.hold(Op::Put, "/snap-");
+        let mut held = line.store.hold(Op::Put, "v2.metadata.json");
         line.turn = None;
         held.arrived().await;
-        // The last one's caller leaves.
-        line.appends.pop().unwrap().abort();
-        tokio::task::yield_now().await;
+        give_up(line.appends.pop().unwrap()).await;
         held.release();
         let (store, done) = line.go().await;
         let mut merged = vec![];
@@ -530,9 +533,10 @@ async fn the_maintenance_can_be_left_to_later() {
     options.properties.insert(property::COMPACT_MIN_FILES.into(), "2".into());
     let mut line = Line::new(options).await;
     let later = || AppendOptions { maintain_later: true, ..AppendOptions::default() };
-    line.row(1, later()).await;
-    line.append(&[(T0 + 86_400_000_000, 2, 2.0)], later()).await;
-    line.append(&[row(3), (T0 + 86_400_000_001, 3, 3.0)], later()).await;
+    let next_day = |device: i32| (T0 + 86_400_000_000, device, f64::from(device));
+    line.append(&[row(1), next_day(1)], later()).await;
+    line.append(&[next_day(2)], no_maintenance()).await;
+    line.row(3, later()).await;
     let (_store, done) = line.go().await;
     let done: Vec<_> = done.into_iter().map(Result::unwrap).collect();
     assert!(done[0].1.appended.is_empty() && done[1].1.appended.is_empty());
