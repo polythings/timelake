@@ -179,6 +179,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - On the local disk, the head of an older version could replace that of a newer one if a process committed twice in a
   short time. No answer was wrong, but each load of the table read the manifests until the next commit. On object stores,
   that could happen if more than five writers wrote their heads at the same time.
+- The AWS quick start's Lambda handler dropped messages that weren't JSON and fields missing from a batch's first
+  message, and one value of the wrong type failed its whole batch until Lambda gave it up. It now loads what fits and
+  keeps the rest, with the reason, under `rejected/` in the lake bucket. It also opens the lake again in every call,
+  because with 0.7.0 and older a function kept warm through a pause can lose what it appends afterwards (#256, below).
+  If you deployed the handler, take the
+  [new file](https://timelake.dev/docs/quick-start/aws/setup#the-function-code) and set `TIMELAKE_REJECTED`.
 - In a checkout, `uv sync` builds the Python package again when only `Cargo.lock`, a `Cargo.toml`, or the version of Rust
   changed. Until now, a benchmark or a test could go on with the build from before an update of dependencies.
 - Python: a query whose rows don't have the types of its result is a `RuntimeError` that names the column. pyarrow would
