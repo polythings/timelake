@@ -62,8 +62,6 @@ mod pipeline;
 mod prepare;
 mod receipt;
 #[cfg(feature = "http")]
-mod server;
-#[cfg(feature = "http")]
 mod service;
 mod slices;
 mod stats;

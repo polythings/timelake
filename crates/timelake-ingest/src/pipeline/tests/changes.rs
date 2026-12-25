@@ -254,7 +254,9 @@ pub(super) async fn open_with_broken_join(dir: &TempDir, harm: impl Fn(&Path)) -
     let more = "processors:\n  - sql: SELECT b.time, b.device, b.value FROM batch b JOIN timelake.iot.site s ON \
                 s.device = b.device\n";
     let pipeline = Pipeline::open(config(dir, more)).await.unwrap();
-    files_of_the_joined_table(dir).iter().for_each(|file| harm(file));
+    for file in files_of_the_joined_table(dir) {
+        harm(&file);
+    }
     pipeline
 }
 

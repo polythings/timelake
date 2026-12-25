@@ -455,9 +455,8 @@ mod tests {
                 let half = records.num_rows() / 2;
                 let batches = vec![records.slice(0, half), records.slice(half, half)];
                 let transform = Transform::new(&lake, &[ProcessorConfig::Sql(query.into())]);
-                let columns = transform.output(records.schema()).await.unwrap().0;
                 let rows = transform.apply(Rows { rows: batches, inserted: None }).await.unwrap().rows;
-                let rows = concat_batches(&columns, &rows).unwrap();
+                let rows = concat_batches(&rows[0].schema(), &rows).unwrap();
                 let found = rows.column_by_name("n").unwrap().as_primitive::<Float64Type>().values().to_vec();
                 assert_eq!(found.len(), copies * records.num_rows(), "{query}");
                 assert!(found.is_sorted(), "{query}: {found:?}");

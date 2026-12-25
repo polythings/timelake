@@ -20,12 +20,19 @@ use timelake::arrow::downcast_dictionary_array;
 #[derive(Clone, Debug)]
 pub(crate) struct Budget {
     limit: usize,
+    /// How much of it other messages of the batch have taken.
+    held: usize,
     left: usize,
 }
 
 impl Budget {
     pub(crate) fn new(limit: usize) -> Self {
-        Self { limit, left: limit }
+        Self::after(0, limit)
+    }
+
+    /// For messages of a batch of which others are read already, and take `held` bytes.
+    pub(crate) fn after(held: usize, limit: usize) -> Self {
+        Self { limit, held, left: limit.saturating_sub(held) }
     }
 
     /// Bytes that aren't used yet.
@@ -37,7 +44,11 @@ impl Budget {
     pub(crate) fn take(&mut self, bytes: usize) -> Result<(), String> {
         let left = self.left.checked_sub(bytes);
         self.left = left.ok_or_else(|| {
-            format!("it takes more than {} bytes in memory (limits.max_held_bytes); send smaller batches", self.limit)
+            let others = if self.held > 0 { " together with other messages of its batch" } else { "" };
+            format!(
+                "it takes more than {} bytes in memory{others} (limits.max_held_bytes); send smaller batches",
+                self.limit
+            )
         })?;
         Ok(())
     }

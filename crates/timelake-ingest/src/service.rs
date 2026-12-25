@@ -11,6 +11,7 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use timelake_service::Limits;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
@@ -21,7 +22,6 @@ use crate::http::HttpServer;
 #[cfg(feature = "kinesis")]
 use crate::kinesis::KinesisReader;
 use crate::pipeline::Pipeline;
-use crate::server::{self, Limits};
 use crate::stats::{Stats, StreamStats};
 
 /// How long the last answers may take once the pipeline has ended, as far as the time to stop allows.
@@ -119,7 +119,7 @@ impl Service {
             .with_state((pipeline.clone(), stopped));
         // Answers until everything is committed.
         let (until_closed, closing) = oneshot::channel::<()>();
-        inputs.spawn(server::serve(status, routes, STATUS_LIMITS, async {
+        inputs.spawn(timelake_service::serve(status, routes, STATUS_LIMITS, async {
             let _ = closing.await;
         }));
         let input_ended = tokio::select! {

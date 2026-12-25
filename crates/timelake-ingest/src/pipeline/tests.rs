@@ -75,7 +75,7 @@ async fn commit(pipeline: &Pipeline, batch: Batch) -> Committed {
         .await
         .unwrap_or_else(|_| panic!("the commit doesn't end: {:?}", pipeline.stats()))
         .unwrap();
-    receipt.committed().await.unwrap()
+    receipt.committed_within(SOON).await.unwrap()
 }
 
 /// The first column of a query's only row, over a lake opened anew.

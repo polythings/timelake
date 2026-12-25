@@ -15,7 +15,7 @@ publish = false
 [features]
 default = ["kinesis", "service"]
 # The HTTP input.
-http = ["dep:axum", "dep:hyper", "dep:hyper-util", "dep:subtle"]
+http = ["dep:axum", "dep:timelake-service"]
 # The Kinesis input.
 kinesis = ["dep:http", "dep:md-5"]
 # The binary `timelake-ingest`: a pipeline as a service. A program that has the pipeline in it can leave it out.
@@ -29,6 +29,7 @@ required-features = ["service"]
 timelake.workspace = true
 # Stamping the insertion time, as the engine does on append.
 timelake-format = { workspace = true, features = ["write"] }
+timelake-service = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 async-trait.workspace = true
 axum = { workspace = true, optional = true }
@@ -40,8 +41,6 @@ flate2.workspace = true
 flatbuffers.workspace = true
 futures.workspace = true
 http = { workspace = true, optional = true }
-hyper = { workspace = true, optional = true }
-hyper-util = { workspace = true, optional = true }
 lz4_flex.workspace = true
 md-5 = { workspace = true, optional = true }
 object_store.workspace = true
@@ -49,7 +48,6 @@ rand.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
-subtle = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

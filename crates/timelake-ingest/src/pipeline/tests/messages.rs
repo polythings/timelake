@@ -58,3 +58,25 @@ async fn several_shapes_in_one_stream() {
     assert_eq!((done.rows, done.rejected), (2, 0));
     assert_eq!(rows(&dir).await, ["a 1.0 1", "b 100.0 2"]);
 }
+
+/// Each of them alone would fit, and all of them together take four times the limit.
+#[tokio::test]
+async fn the_messages_of_a_batch_share_its_limit() {
+    let dir = TempDir::new().unwrap();
+    let more = "buffer: {max_bytes: 1MiB}\nlimits: {max_held_bytes: 1MiB}\n";
+    let pipeline = Pipeline::open(config(&dir, &(push_input("      records: readings\n") + more))).await.unwrap();
+    let message = |n: usize| {
+        let device = format!("{n}").repeat(100_000);
+        let readings = [0; 5].map(|_| r#"{"value": 1}"#).join(",");
+        format!(r#"{{"time": "2026-01-01T00:00:0{n}Z", "device": "{device}", "readings": [{readings}]}}"#)
+    };
+    let batch: Batch = (0..8).map(|n| Message::new(Payload::Json(message(n).into()))).collect();
+    let done = commit(&pipeline, batch).await;
+    assert_eq!(done.rows, 10, "{:?}", done.rejections);
+    let reasons: Vec<_> = done.rejections.iter().map(|r| r.reason.as_str()).collect();
+    assert!(reasons.iter().all(|r| r.contains("other messages of its batch")), "{reasons:?}");
+    // The others can be sent again: nothing is lost.
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.r_dead_letter").await, 6);
+    let letters = "SELECT count(DISTINCT payload) FROM iot.r_dead_letter WHERE length(payload) > 100000";
+    assert_eq!(count(&dir, letters).await, 6);
+}

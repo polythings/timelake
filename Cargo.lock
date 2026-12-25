@@ -4530,6 +4530,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "timelake-catalog"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "timelake",
+ "timelake-format",
+ "timelake-service",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "timelake-cli"
 version = "0.7.0"
 dependencies = [
@@ -4588,8 +4609,6 @@ dependencies = [
  "flate2",
  "futures",
  "http",
- "hyper",
- "hyper-util",
  "lz4_flex",
  "md-5 0.11.0",
  "object_store",
@@ -4599,11 +4618,11 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
- "subtle",
  "tempfile",
  "thiserror",
  "timelake",
  "timelake-format",
+ "timelake-service",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -4622,6 +4641,18 @@ dependencies = [
  "pythonize",
  "timelake",
  "tokio",
+]
+
+[[package]]
+name = "timelake-service"
+version = "0.7.0"
+dependencies = [
+ "axum",
+ "hyper",
+ "hyper-util",
+ "subtle",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
