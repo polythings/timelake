@@ -273,6 +273,52 @@ was 37% higher than with every writer merging.
 The engine doesn't keep anything yet: it reads manifests through its cache of metadata files, so it saves the requests,
 and not the writes.
 
+### Commits of one process wait in a queue (2026-12-25)
+
+In the engine. Of several writers in one process, such as the threads or tasks of a service, only one could commit the
+next version, and the others lost an attempt each time, for a race that the process can settle by itself. Now the commits
+that a lake object makes to the same table (by its location and uuid) wait in a queue, first come, first served, and
+each starts from the newest version that the lake object has seen.
+
+- **Held during a turn:** the commit only. Data files of 1 MiB and more are uploaded before the commit joins the queue.
+  Smaller ones go out with the manifests, as before, or while the commit waits. Maintenance is outside: each of its
+  steps waits for a turn only when it commits.
+- **The time a commit waits** counts for its `commit-timeout`. When that is up, it makes one attempt without a turn, so
+  no commit fails that wouldn't have failed without the queue. The error of one that loses then says how long it waited.
+- **A commit that ends** in any way (an error, a panic, or cancelled by its caller) gives its turn back.
+- **A queue that doesn't move for 5 seconds** is left by those behind, which form a new one. The commit that held them up
+  races with them then. It may be slow, keep losing to other processes, or belong to a runtime that nobody drives any
+  more, as with several runtimes in one process.
+- **Not in the queue:** expiry and changes of settings and columns, which build a new version from the newest metadata
+  within one round trip, and the last-value index that maintenance builds again, which is of no use once other rows are
+  in the table.
+- **Switch:** the storage option `timelake_commit_queue`, `on` by default.
+- **Several lake objects** in one process race as several processes do: they don't share the versions they have seen, so
+  the next one in a common queue would start from an old one.
+
+In a simulation (30 ms ± 50% per request, Tokio's paused clock, 20 s, inline maintenance on, means of 3 rounds), without
+the queue → with it, times in ms:
+
+| Processes × writers | Commits | p50 | p95 | p99 | Requests per commit |
+|---|---|---|---|---|---|
+| 1 × 4, no pause | 150 → 165 | 108 → 381 | 2,441 → 900 | 7,091 → 5,873 | 36 → 23 |
+| 1 × 8, no pause | 161 → 170 | 114 → 772 | 4,671 → 1,729 | 8,040 → 5,081 | 55 → 23 |
+| 1 × 32, no pause | 198 → 191 | 1,205 → 3,147 | 15,455 → 6,670 | 21,748 → 9,423 | 144 → 30 |
+| 1 × 8, an append a second each | 121 → 151 | 686 → 261 | 2,819 → 668 | 3,928 → 5,256 | 49 → 23 |
+| 2 × 4, no pause | 157 → 173 | 114 → 378 | 5,633 → 4,564 | 9,456 → 14,126 | 60 → 32 |
+| 4 × 8, no pause | 188 → 189 | 819 → 896 | 17,255 → 18,398 | 22,774 → 20,599 | 155 → 50 |
+| 8 × 1, no pause | 151 → 149 | 108 → 112 | 7,123 → 6,122 | 11,470 → 11,533 | 67 → 67 |
+
+- Without a pause, the median is higher with the queue. Before, it was that of one lucky writer: one that has just
+  committed is ahead of those that wait before they try again, and commits again. With 4 to 8 writers in one process,
+  the writer with the fewest commits had 5 to 21 of them in 20 s, and has 14 to 26 with the queue.
+- With several processes that append without a pause, a commit whose turn it is can lose to another process many times,
+  and those behind it wait as long. So the slowest 1% took longer with 2 processes of 4 writers.
+
+**Tried, and dropped:** a writer that lost a race goes on from the winner's metadata file, without loading the newest
+version first. In a simulation of the same kind, nothing got better, and with one append a second for each of 8 processes, the
+requests per commit went up from 47 to 58. Why isn't known.
+
 ### iceberg-rust's write support (Q7, answered 2026-10-11)
 
 Append and read are solid and DuckDB-compatible on v2 and v3. Replace, row-delta, delete writers, branch commits,
@@ -321,3 +367,4 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   sequence numbers, or version N+2. Before, it always was one, also if the write had landed the first time and expired
   since. Its manifests were then deleted while the table used them, and an append wrote its rows twice (#518).
 - 2026-12-25: tests kill a process at every request of an append, a compaction, a retention, and an expiry (#26).
+- 2026-12-25: commits of one lake object to the same table wait in a queue instead of racing (`timelake_commit_queue`).
