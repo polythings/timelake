@@ -386,7 +386,7 @@ pub(crate) mod tests {
 
     /// Whether the signature of `request` is right for what was sent: its path and query as they are, without decoding.
     fn is_signed_as_sent(request: &HttpRequest, secret: &str) -> bool {
-        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().concat();
         let sha256 = |text: &str| hex(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref());
         let hmac = |key: &[u8], text: &str| {
             ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), text.as_bytes()).as_ref().to_vec()
@@ -397,7 +397,7 @@ pub(crate) mod tests {
         let part = |name: &str| authorization.split([' ', ',']).find_map(|p| p.strip_prefix(name)).unwrap();
         let (_, scope) = part("Credential=").split_once('/').unwrap();
         let signed = part("SignedHeaders=");
-        let headers: String = signed.split(';').map(|name| format!("{name}:{}\n", header(name))).collect();
+        let headers = signed.split(';').map(|name| format!("{name}:{}\n", header(name))).collect::<Vec<_>>().concat();
         let mut query: Vec<&str> = request.uri().query().unwrap_or_default().split('&').collect();
         query.sort_unstable();
         let canonical = format!(
