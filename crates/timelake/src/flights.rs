@@ -8,20 +8,28 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use futures::FutureExt;
-use futures::future::{BoxFuture, Shared, WeakShared};
+use futures::future::{BoxFuture, Shared};
 
 use crate::error::{Error, Result};
 
 /// Loads that are running, by what they load.
-pub(crate) struct Flights<K, V>(Mutex<Running<K, V>>);
+pub(crate) struct Flights<K, V>(Mutex<HashMap<K, Running<V>>>);
 
-/// The running loads, and when each started.
-type Running<K, V> = HashMap<K, (Instant, WeakShared<Load<V>>)>;
+/// A load that callers wait for.
+struct Running<V> {
+    started: Instant,
+    load: Shared<Load<V>>,
+    /// How many wait. The last one to go takes the load out.
+    waiting: usize,
+}
 
-type Load<V> = BoxFuture<'static, Result<V, Arc<Error>>>;
+/// The result has to be there for everyone, and an error can't be copied: only the caller who started the load takes it.
+type Load<V> = BoxFuture<'static, Result<V, Arc<Mutex<Option<Error>>>>>;
 
-/// A load that a caller waits for.
-struct Flight<V> {
+/// A caller's part in a load.
+struct Flight<'a, K: Eq + Hash, V> {
+    flights: &'a Flights<K, V>,
+    key: &'a K,
     started: Instant,
     /// Whether another caller started it.
     joined: bool,
@@ -44,59 +52,78 @@ impl<K: Eq + Hash + Clone, V: Clone> Flights<K, V> {
     /// What the running load of `key` returns, or `load` if there is none, which later callers join. With when it
     /// started.
     ///
-    /// A load goes on while anyone waits for it, whoever started it. If it fails, those who joined it try once more,
-    /// together. The caller who started it gets its error.
+    /// A load goes on while anyone waits for it, whoever started it. If it fails, the caller who started it gets the
+    /// error, and each of the others loads on its own: so every error is that of a load of the caller's own, and
+    /// nobody waits for more than two loads.
     pub(crate) async fn load<F>(&self, key: &K, load: impl Fn() -> F + Send + Sync) -> Result<(Instant, V)>
     where
         F: Future<Output = Result<V>> + Send + 'static,
     {
-        let mut flight = self.join(key, &load);
-        let mut loaded = flight.load.await;
-        if loaded.is_err() && flight.joined {
-            self.forget_failed(key, flight.started);
-            flight = self.join(key, &load);
-            loaded = flight.load.await;
+        let flight = self.join(key, &load);
+        let error = match flight.load.clone().await {
+            Ok(loaded) => return Ok((flight.started, loaded)),
+            Err(_) if flight.joined => None,
+            Err(error) => lock(&error).take(),
+        };
+        drop(flight);
+        let started = Instant::now();
+        match error {
+            Some(error) => Err(error),
+            None => Ok((started, load().await?)),
         }
-        if loaded.is_err() {
-            self.forget_failed(key, flight.started);
-        }
-        Ok((flight.started, loaded.map_err(Error::shared)?))
     }
 
-    fn join<F>(&self, key: &K, load: impl Fn() -> F) -> Flight<V>
+    fn join<'a, F>(&'a self, key: &'a K, load: impl Fn() -> F) -> Flight<'a, K, V>
     where
         F: Future<Output = Result<V>> + Send + 'static,
     {
-        let mut flights = self.lock();
-        if let Some((started, running)) = flights.get(key)
-            && let Some(load) = running.upgrade()
-        {
-            return Flight { started: *started, joined: true, load };
-        }
-        flights.retain(|_, (_, load)| load.upgrade().is_some());
-        let (started, load) = (Instant::now(), load().map(|r| r.map_err(Arc::new)).boxed().shared());
-        if let Some(weak) = load.downgrade() {
-            flights.insert(key.clone(), (started, weak));
-        }
-        Flight { started, joined: false, load }
+        let mut flights = lock(&self.0);
+        let joined = flights.contains_key(key);
+        let running = flights.entry(key.clone()).or_insert_with(|| {
+            let load = load().map(|loaded| loaded.map_err(|e| Arc::new(Mutex::new(Some(e)))));
+            Running { started: Instant::now(), load: load.boxed().shared(), waiting: 0 }
+        });
+        running.waiting += 1;
+        Flight { flights: self, key, started: running.started, joined, load: running.load.clone() }
     }
+}
 
+impl<K: Eq + Hash, V> Flights<K, V> {
     /// Keeps later callers from joining the load of `key`.
     pub(crate) fn forget(&self, key: &K) {
-        self.lock().remove(key);
+        let forgotten = lock(&self.0).remove(key);
+        // Outside the lock: a load that ends here can be waiting for another one.
+        drop(forgotten);
     }
+}
 
-    /// Like [`Self::forget`], for the load that started at `started` and failed. Another may be running by now.
-    fn forget_failed(&self, key: &K, started: Instant) {
-        let mut flights = self.lock();
-        if flights.get(key).is_some_and(|(s, _)| *s == started) {
-            flights.remove(key);
-        }
+#[cfg(test)]
+impl<K: Eq + Hash, V> Flights<K, V> {
+    /// How many callers wait for the load of `key`.
+    pub(crate) fn waiting(&self, key: &K) -> usize {
+        lock(&self.0).get(key).map_or(0, |running| running.waiting)
     }
+}
 
-    fn lock(&self) -> MutexGuard<'_, Running<K, V>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+impl<K: Eq + Hash, V> Drop for Flight<'_, K, V> {
+    fn drop(&mut self) {
+        let ended = {
+            let mut flights = lock(&self.flights.0);
+            match flights.get_mut(self.key) {
+                Some(running) if running.load.ptr_eq(&self.load) => {
+                    running.waiting -= 1;
+                    if running.waiting == 0 { flights.remove(self.key) } else { None }
+                }
+                // Forgotten, and perhaps another one is running.
+                _ => None,
+            }
+        };
+        drop(ended);
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -168,19 +195,46 @@ mod tests {
         assert_eq!(flights.load(&"k", loads.load()).await.unwrap().1, 2);
     }
 
-    /// A failed load is an error for the caller that started it. Those who joined it load once more, together, and only
-    /// then fail.
+    /// A failed load is an error for the caller that started it. Those who joined it load on their own, once, and so each
+    /// has an error of its own, of the kind that its load had.
     #[tokio::test(start_paused = true)]
-    async fn callers_that_joined_a_failed_load_try_again_together() {
+    async fn callers_that_joined_a_failed_load_try_again() {
         let (flights, loads) = (Flights::default(), Loads::new(1));
         let results = join_all((0..8).map(|_| flights.load(&"k", loads.load()))).await;
-        assert!(matches!(results[0], Err(Error::Conflict(_) | Error::Shared(_))), "{:?}", results[0]);
-        assert!(results[1..].iter().all(|r| matches!(r, Ok((_, 1)))), "{results:?}");
-        assert_eq!(loads.started(), 2);
+        assert!(matches!(results[0], Err(Error::Conflict(_))), "{:?}", results[0]);
+        assert!(results[1..].iter().all(Result::is_ok), "{results:?}");
+        assert_eq!(loads.started(), 8);
 
         let broken = Loads::new(usize::MAX);
+        let began = tokio::time::Instant::now();
         let results = join_all((0..8).map(|_| flights.load(&"k", broken.load()))).await;
-        assert!(results.iter().all(Result::is_err));
-        assert_eq!(broken.started(), 2);
+        assert!(results.iter().all(|r| matches!(r, Err(Error::Conflict(_)))), "{results:?}");
+        assert_eq!((broken.started(), began.elapsed()), (8, Duration::from_millis(120)));
+    }
+
+    /// Nothing is kept of a load once nobody waits for it, whether it ended, failed, or was given up.
+    #[tokio::test(start_paused = true)]
+    async fn a_load_is_forgotten_when_it_ends() {
+        let (flights, loads) = (Flights::default(), Loads::new(1));
+        let kept = || lock(&flights.0).len();
+        assert!(flights.load(&"k", loads.load()).await.is_err());
+        assert_eq!(kept(), 0);
+        flights.load(&"k", loads.load()).await.unwrap();
+        assert_eq!(kept(), 0);
+        let gone = tokio::time::timeout(Duration::from_millis(20), flights.load(&"k", loads.load())).await;
+        assert!(gone.is_err());
+        assert_eq!(kept(), 0);
+        // The one that was forgotten leaves the next one alone.
+        let next = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            flights.forget(&"k");
+            flights.load(&"k", loads.load()).await.unwrap();
+        };
+        let last = async {
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            (kept(), flights.load(&"k", loads.load()).await.unwrap().1)
+        };
+        let (_, (), last) = tokio::join!(flights.load(&"k", loads.load()), next, last);
+        assert_eq!((last, loads.started(), kept()), ((1, 4), 5, 0));
     }
 }

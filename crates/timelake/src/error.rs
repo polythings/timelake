@@ -1,5 +1,4 @@
 use std::convert::Infallible;
-use std::sync::Arc;
 
 use thiserror::Error as ThisError;
 use timelake_format::error::RETRY_UNKNOWN;
@@ -35,9 +34,6 @@ pub enum Error {
     /// again is [`Error::AlreadyExists`] if the first call went through.
     #[error("commit outcome unknown: {0}. {retry}", retry = RETRY_UNKNOWN)]
     CommitUnknown(String),
-    /// The error of a read that several callers waited for, such as the first load of a table.
-    #[error(transparent)]
-    Shared(Arc<Self>),
     /// A query reached one of its session's limits: `memory-limit`, `query-timeout` or `max-time-buckets`.
     #[error("{0}")]
     LimitExceeded(String),
@@ -88,15 +84,6 @@ impl Error {
 
     pub(crate) fn invalid(msg: impl Into<String>) -> Self {
         Self::Invalid(msg.into())
-    }
-
-    /// The error of a read that others may have waited for too. The kinds that callers tell apart stay what they are.
-    pub(crate) fn shared(e: Arc<Self>) -> Self {
-        Arc::try_unwrap(e).unwrap_or_else(|e| match e.as_ref() {
-            Self::NotFound(m) => Self::NotFound(m.clone()),
-            Self::Invalid(m) => Self::Invalid(m.clone()),
-            _ => Self::Shared(e),
-        })
     }
 }
 

@@ -1741,6 +1741,42 @@ mod tests {
         }
     }
 
+    /// An expiry looks for the files of a snapshot whose manifest list an earlier one deleted, while a query of the same
+    /// process waits for that list. The list counts as absent all the same, whoever of the two began to read it.
+    #[tokio::test]
+    async fn an_expiry_that_reads_a_deleted_list_together_with_a_query() {
+        for expiry_first in [true, false] {
+            let (lake, store) = faulty_lake();
+            let t = expiring(&lake, "off", 2).await;
+            let snapshot = t.metadata().snapshots().next().unwrap().clone();
+            let list = snapshot.manifest_list().to_string();
+            lake.storage().delete_many(vec![list.clone()]).await.unwrap();
+            crate::flush().await;
+
+            let t = reopen(&store).table("iot.r").await.unwrap();
+            let mut held = store.hold(Op::Get, list.rsplit('/').next().unwrap());
+            let snapshots = [snapshot];
+            let reachable = reachable(&t, &snapshots, Missing::Skip);
+            let read = t.lake().manifest_list(&list, t.metadata().format_version());
+            let both_wait = async {
+                held.arrived().await;
+                while t.lake().caches().loading.manifest_lists.waiting(&list) < 2 {
+                    tokio::task::yield_now().await;
+                }
+                held.release();
+            };
+            let (found, read) = if expiry_first {
+                let (found, read, ()) = tokio::join!(biased; reachable, read, both_wait);
+                (found, read)
+            } else {
+                let (read, found, ()) = tokio::join!(biased; read, reachable, both_wait);
+                (found, read)
+            };
+            assert!(read.is_err_and(|e| is_not_found(&e)), "the expiry first: {expiry_first}");
+            assert!(found.unwrap().contains(&list), "the expiry first: {expiry_first}");
+        }
+    }
+
     /// A file on a due list that only the version this run published uses stays, and so does the
     /// list, which may be the only thing that knows it. The next run deletes both.
     #[tokio::test]

@@ -98,8 +98,9 @@ queries. Requests are counted where `object_store` sends HTTP, so listings, retr
 
 **Concurrent queries (#56):** queries that need a table this process hasn't seen, or the same manifest, last-value
 index, or footer, at the same time read it once (`flights.rs`). A load goes on while any query waits for it, so it
-doesn't matter whether the one that started it is dropped. If it fails, that one gets the error, and those that joined
-load once more, together, so an outage costs each query at most two loads. A load that began before a query can have
+doesn't matter whether the one that started it is dropped. If it fails, that one gets the error, and each of those that
+joined loads on its own. So an outage costs each query at most two loads, and an error is always that of a load of one's
+own: a commit or maintenance can tell from it that a file is gone. A load that began before a query can have
 looked up the version before another process's commit, so a query that joined one longer ago than
 `version-check-interval` allows checks for a newer version again. Data pages are shared by the block cache already. No
 setting turns this off: it changes no answer, and leaves out only requests that repeat one another.
