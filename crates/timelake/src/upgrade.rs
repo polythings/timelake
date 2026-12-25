@@ -19,6 +19,7 @@ use crate::alter::update_properties;
 use crate::commit::{Outcome, back_off, commit_index, gave_up, operations_since, publish_retrying, rows_writable};
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, compaction_plan};
+use crate::ranges::FAR;
 use crate::rollup::{RollupRefresh, begin_record, first_record, rolled_back};
 use crate::table::Table;
 use crate::{Session, head, property, summary};
@@ -148,15 +149,10 @@ impl Table {
             Ok((set, vec![]))
         })
         .await?;
-        for step in &report.steps {
-            table = match step {
-                UpgradeStep::RecordDropped { .. } => {
-                    begin_record(&table).await?.map_or(table, |recorded| recorded.table)
-                }
-                UpgradeStep::BuildLastValueIndex => build_index(&table).await?,
-                UpgradeStep::Compact { .. } => compact(table).await?,
-                UpgradeStep::SetFormatVersion { .. } | UpgradeStep::WriteHead => table,
-            };
+        for step in std::mem::take(&mut report.steps) {
+            let (next, done) = take(table, step).await?;
+            table = next;
+            report.steps.extend(done);
         }
         if report.steps.contains(&UpgradeStep::WriteHead) {
             head::write(&table).await?;
@@ -182,6 +178,28 @@ impl Table {
         .await?
         .0)
     }
+}
+
+/// Takes a planned `step`, but for the head's, which comes last. Returns the new version, and what was done. Others can
+/// have written since the plan: then the record holds something else, or there is nothing to record any more.
+async fn take(mut table: Table, step: UpgradeStep) -> Result<(Table, Option<UpgradeStep>)> {
+    match step {
+        UpgradeStep::RecordDropped { .. } => {
+            let mut refilled = vec![];
+            if let Some(recorded) = begin_record(&table).await? {
+                (table, refilled) = (recorded.table, recorded.refilled);
+            }
+            let record = table.contract().dropped_before.map(|end| {
+                let before = Some(end).filter(|end| *end > -FAR);
+                UpgradeStep::RecordDropped { before, refilled }
+            });
+            return Ok((table, record));
+        }
+        UpgradeStep::BuildLastValueIndex => table = build_index(&table).await?,
+        UpgradeStep::Compact { .. } => table = compact(table).await?,
+        UpgradeStep::SetFormatVersion { .. } | UpgradeStep::WriteHead => {}
+    }
+    Ok((table, Some(step)))
 }
 
 /// Compacts `table` until no run has more to merge (a group of more files than one merge takes is

@@ -6,7 +6,7 @@ status: done
 updated: 2026-12-24
 versions: [0.5.0, 0.7.0, unreleased]
 related: [12, 28, 30, 31]
-issues: [15, 108, 136]
+issues: [15, 136]
 ---
 
 # 27. Materialized rollups
@@ -149,10 +149,12 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
       from before 0.5 has no insertion times, and one that history was loaded into has late ones.
     - **The counts.** For the partitions that this leaves, the look compares the rollups' counts with the rows. If a
       rollup counts more than the partition has, that one was dropped. For buckets wider than a partition, it compares
-      the rows of the whole bucket. A `count` of a column that can be null is also compared with the values there, by
-      the null counts in the lists of files. Without a `count` in the rollup, each of its rows stands for one. Copies of
-      a reading count once in a rollup: where files can have some, by their bounds and footers, and that makes the
-      difference, the look reads the partition's times, too: once for all rollups.
+      the rows of the whole bucket, and for one that reaches into the next partition as well. Of a partition that a
+      bucket only has a part of, as with buckets of 36 hours, or of a week in partitions of a month, only the rows with a
+      time in the bucket count. A `count` of a column that can be null is also compared with the values there, by the
+      null counts in the lists of files. Without a `count` in the rollup, each of its rows stands for one. Copies of a
+      reading count once in a rollup. Where files can have some, by their bounds and footers, or have times in the bucket
+      and outside of it, and that makes the difference, the look reads the partition's times, too: once for each part.
   - If the first of these partitions has all its rows, and no missing one shows a drop, there was none: retention drops
     the oldest first. So the look reads the counts of that one first, and the others only if rows are missing there.
     Then, the drop reached to the newest with fewer rows than the rollup counts, those without any row included. A table
@@ -183,13 +185,15 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
   - If no snapshot tells, as after they have expired, or if a delete took out all files of the partition and of older
     ones in a table without a last-value index, the partition counts as dropped. No row is lost then: queries on
     the raw table read its rows, which is right in both cases, and the bucket stays as it was, so late readings aren't
-    in it. The report of the maintenance names each such partition (`partitions_taken_for_dropped`), and creating the
-    rollup again gives it buckets without the deleted rows. A value that a newer copy of its reading doesn't have looks
-    like a deleted one, too, if compaction merged the two before the rollup's refresh.
+    in it. The report of the maintenance that wrote the record names each such partition
+    (`partitions_taken_for_dropped`), and creating the rollup again gives it buckets without the deleted rows. A value
+    that a newer copy of its reading doesn't have looks like a deleted one, too, if compaction merged the two before the
+    rollup's refresh.
   - `timelake upgrade` writes the record as a step of its own, before the steps that change data. If it stops halfway,
-    the next run finds it done.
+    the next run finds it done. Its report says what the record holds, which can be more than the plan of a dry run said.
   - Queries compare no counts. So until the first maintenance or upgrade, a query on the raw table counts what a rollup
-    with buckets no wider than a partition still has of a dropped partition that 0.7.0 refreshed with late readings.
+    still has of a dropped partition that 0.7.0 refreshed with late readings: its other buckets, and the rows of devices
+    that have no reading in the refreshed bucket any more.
   - So these cases are left, each until there is a record, while the retention has been made longer or removed. In the
     first five, a late reading replaces a bucket in a rollup, and for buckets narrower than a partition, queries on the
     raw table count what the rollup still has of that partition:
@@ -463,7 +467,6 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 
 ## Open questions and issues
 
-- [#108](https://github.com/polythings/timelake/issues/108) Question: where rollup definitions live, table properties or the catalog
 - [#136](https://github.com/polythings/timelake/issues/136) Rollups: what the first versions leave out
 
 ## History
@@ -475,6 +478,8 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 - 2026-10-19: time ranges without a bucket, the widest rollup first, readings per row for states, gap states.
 - 2026-10-20: grouping columns filtered by another table (`IN (SELECT …)`) route too.
 - 2026-10-21: `rollup-routing` and `read-dedup` resolve as other settings do (the session's value, else the table's).
+- 2026-12-23: settled where definitions live (#108): in table properties, read and changed through the REST catalog when
+  one is used ([spec 32](0032-rest-catalog.md), D32).
 - 2026-12-23: the commit in which retention drops partitions records up to where, and a refresh leaves the buckets before
   that alone (#282); leaving late readings out is decision D33. Routing takes from the lists of files which rows are gone
   (#283), whatever dropped them. Maintenance refreshes rollups before retention. A retention too short for a rollup is

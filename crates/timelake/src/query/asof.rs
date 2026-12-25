@@ -9,18 +9,21 @@
 //!
 //! Snowflake's form and DuckDB's `ASOF LEFT JOIN` keep every left row, with nulls where no right row
 //! matches; DuckDB's `ASOF JOIN` leaves those rows out. The match condition compares a
-//! left time with a right time by `>=`, `>`, `<=` or `<`; the `ON` keys are equalities.
+//! left time with a right time by `>=`, `>`, `<=` or `<`; the `ON` keys are equalities. Without
+//! keys, all rows are one series.
 //!
-//! DataFusion has no ASOF JOIN: [`rewrite_statement`] turns one into a left join whose condition
-//! carries the match condition inside a marker function, [`AsofRule`] replaces that join with an
-//! [`AsofJoin`] node before the optimizer runs, and [`AsofJoinExec`] runs it: the right side is
-//! collected and each key's rows sorted by time, then each left row finds its match by binary
-//! search. On a day of the industrial benchmark's one-second readings (8.6 M rows) matched with
+//! The parser reads Snowflake's form only, so [`with_match_conditions`] gives DuckDB's a
+//! `MATCH_CONDITION` that says which form it was. The word `ASOF` always stays: a join that isn't
+//! understood is an error, and never an ordinary join. DataFusion has no ASOF JOIN:
+//! [`rewrite_statement`] turns one into a left or inner join whose condition carries the match
+//! condition inside a marker function, [`AsofRule`] replaces that join with an [`AsofJoin`] node
+//! before the optimizer runs, and [`AsofJoinExec`] runs it: the right side is collected and each
+//! key's rows sorted by time, then each left row finds its match by binary search. On a day of the industrial benchmark's one-second readings (8.6 M rows) matched with
 //! their machines' states: 0.23 s, against 0.36 s for the same answer from a union and
 //! `forward_fill`, and 78 s as a range join.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
@@ -55,101 +58,198 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties, PlanProperties, execute_stream,
 };
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
+use datafusion::sql::parser::{CopyToSource, CopyToStatement, Statement};
 use datafusion::sql::sqlparser::ast::{
     self, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, JoinConstraint,
-    JoinOperator, ObjectName, Query, SetExpr, Spanned, TableFactor, TableWithJoins, VisitMut, VisitorMut,
+    JoinOperator, ObjectName, Query, SetExpr, TableFactor, TableWithJoins, VisitMut, VisitorMut,
 };
-use datafusion::sql::sqlparser::tokenizer::Location;
+use datafusion::sql::sqlparser::keywords::Keyword;
+use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 
+use super::statement::is_word;
 use super::time;
 
 /// The marker the rewritten join condition wraps the match condition in.
 const MARKER: &str = "timelake_asof";
 
-/// Rewrites each ASOF join in `statement` into `[LEFT] JOIN … ON keys AND timelake_asof(c)`, which
-/// [`AsofRule`] turns back into an ASOF join. Snowflake's form, `ASOF JOIN … MATCH_CONDITION (c)
-/// ON keys`, keeps unmatched left rows. DuckDB's form, `ASOF [LEFT] JOIN r ON keys AND c` (with its
-/// `ASOF` taken out before parsing), is found by where its right side starts (`duckdb`, each with
-/// whether it is a `LEFT` join): the one inequality in its `ON` is the match condition.
-pub(super) fn rewrite_statement(
-    statement: &mut datafusion::sql::parser::Statement,
-    duckdb: &[(Location, bool)],
-) -> Result<(), String> {
-    struct Rewrite<'a>(&'a [(Location, bool)]);
-    impl VisitorMut for Rewrite<'_> {
+/// The `MATCH_CONDITION`s that DuckDB's forms get. They are names with a space and without quotes, which SQL can't have.
+const INNER: &str = "asof inner";
+const LEFT: &str = "asof left";
+
+/// The statement's tokens with DuckDB's `ASOF [INNER | LEFT [OUTER]] JOIN r ON c` written as `ASOF JOIN r
+/// MATCH_CONDITION (<INNER or LEFT>) ON c`, for the parser. If anything about that is wrong, the parser fails, since it
+/// expects a `MATCH_CONDITION` right behind the right side.
+pub(super) fn with_match_conditions(tokens: Vec<TokenWithSpan>) -> Result<Vec<TokenWithSpan>, String> {
+    let words: Vec<usize> = (0..tokens.len()).filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_))).collect();
+    let word_is = |at: usize, word: &str| words.get(at).is_some_and(|&i| is_word(&tokens[i], word));
+    // The words left out, and the conditions put in before others, by their positions.
+    let (mut left_out, mut put_in) = (HashSet::new(), HashMap::<usize, Vec<&str>>::new());
+    for at in 1..words.len() {
+        if !word_is(at, "ASOF") || !ends_a_table(&tokens[words[at - 1]]) {
+            continue;
+        }
+        let (kind, join) = match () {
+            () if word_is(at + 1, "JOIN") => (INNER, at + 1),
+            () if word_is(at + 1, "INNER") && word_is(at + 2, "JOIN") => (INNER, at + 2),
+            () if word_is(at + 1, "LEFT") && word_is(at + 2, "JOIN") => (LEFT, at + 2),
+            () if word_is(at + 1, "LEFT") && word_is(at + 2, "OUTER") && word_is(at + 3, "JOIN") => (LEFT, at + 3),
+            // The parser refuses the others.
+            () => continue,
+        };
+        let right = words[join + 1..].iter().map(|&i| (i, &tokens[i]));
+        match condition_after(right) {
+            Some((_, word)) if is_word(word, "MATCH_CONDITION") => {}
+            Some((on, word)) if is_word(word, "ON") => {
+                left_out.extend(words[at + 1..join].iter().copied());
+                put_in.entry(on).or_default().push(kind);
+            }
+            _ => return Err(NO_CONDITION.to_owned()),
+        }
+    }
+    if put_in.is_empty() {
+        return Ok(tokens);
+    }
+    let mut out = Vec::with_capacity(tokens.len() + 4 * put_in.len());
+    for (i, token) in tokens.into_iter().enumerate() {
+        for kind in put_in.remove(&i).unwrap_or_default() {
+            let name = Word { value: kind.to_owned(), quote_style: None, keyword: Keyword::NoKeyword };
+            let condition = [Token::make_keyword("MATCH_CONDITION"), Token::LParen, Token::Word(name), Token::RParen];
+            // Errors name the places in the text as it was written.
+            let span = token.span;
+            out.extend(condition.map(|token| TokenWithSpan { token, span }));
+        }
+        if !left_out.contains(&i) {
+            out.push(token);
+        }
+    }
+    Ok(out)
+}
+
+const NO_CONDITION: &str = "ASOF JOIN takes ON with its keys and one comparison of times";
+
+/// Whether a table can end with `token`, so that `ASOF` behind it begins a join and isn't a name.
+fn ends_a_table(token: &TokenWithSpan) -> bool {
+    match &token.token {
+        Token::Word(word) => !matches!(
+            word.keyword,
+            Keyword::FROM
+                | Keyword::JOIN
+                | Keyword::AS
+                | Keyword::ON
+                | Keyword::AND
+                | Keyword::OR
+                | Keyword::NOT
+                | Keyword::LATERAL
+                | Keyword::SELECT
+                | Keyword::BY
+        ),
+        Token::RParen | Token::Number(..) | Token::SingleQuotedString(_) => true,
+        _ => false,
+    }
+}
+
+/// The first `MATCH_CONDITION`, `ON`, or `USING` of a join, given what follows its `JOIN`. Those in parentheses belong to
+/// other joins.
+fn condition_after<'a>(
+    mut words: impl Iterator<Item = (usize, &'a TokenWithSpan)>,
+) -> Option<(usize, &'a TokenWithSpan)> {
+    let mut depth = 0_usize;
+    words.find(|(_, word)| match word.token {
+        Token::LParen => {
+            depth += 1;
+            false
+        }
+        Token::RParen => {
+            // The end of what the join is in.
+            let ended = depth == 0;
+            depth = depth.saturating_sub(1);
+            ended
+        }
+        _ => depth == 0 && ["MATCH_CONDITION", "ON", "USING"].iter().any(|name| is_word(word, name)),
+    })
+}
+
+/// Rewrites each ASOF join in `statement` into `[LEFT] JOIN … ON keys AND timelake_asof(c)`, which [`AsofRule`] turns back
+/// into an ASOF join. Snowflake's form keeps unmatched left rows. In DuckDB's form, the one inequality in `ON` is the match
+/// condition. An ASOF join in a place that this doesn't get to stays as it is, and DataFusion refuses to plan it.
+pub(super) fn rewrite_statement(statement: &mut Statement) -> Result<(), String> {
+    struct Rewrite;
+    impl VisitorMut for Rewrite {
         type Break = String;
         fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<String> {
-            match rewrite_set_expr(&mut query.body, self.0) {
+            match rewrite_set_expr(&mut query.body) {
                 Ok(()) => ControlFlow::Continue(()),
                 Err(e) => ControlFlow::Break(e),
             }
         }
     }
-    match statement {
-        datafusion::sql::parser::Statement::Statement(s) => match s.visit(&mut Rewrite(duckdb)) {
-            ControlFlow::Break(e) => Err(e),
-            ControlFlow::Continue(()) => Ok(()),
-        },
-        datafusion::sql::parser::Statement::Explain(e) => rewrite_statement(&mut e.statement, duckdb),
-        _ => Ok(()),
+    let rewritten = match statement {
+        Statement::Statement(s) => s.visit(&mut Rewrite),
+        Statement::CopyTo(CopyToStatement { source: CopyToSource::Query(query), .. }) => query.visit(&mut Rewrite),
+        Statement::Explain(e) => return rewrite_statement(&mut e.statement),
+        _ => return Ok(()),
+    };
+    match rewritten {
+        ControlFlow::Break(e) => Err(e),
+        ControlFlow::Continue(()) => Ok(()),
     }
 }
 
-fn rewrite_set_expr(body: &mut SetExpr, duckdb: &[(Location, bool)]) -> Result<(), String> {
+fn rewrite_set_expr(body: &mut SetExpr) -> Result<(), String> {
     match body {
-        SetExpr::Select(select) => select.from.iter_mut().try_for_each(|f| rewrite_joins(f, duckdb)),
+        SetExpr::Select(select) => select.from.iter_mut().try_for_each(rewrite_joins),
         SetExpr::SetOperation { left, right, .. } => {
-            rewrite_set_expr(left, duckdb)?;
-            rewrite_set_expr(right, duckdb)
+            rewrite_set_expr(left)?;
+            rewrite_set_expr(right)
         }
         _ => Ok(()),
     }
 }
 
-fn rewrite_joins(from: &mut TableWithJoins, duckdb: &[(Location, bool)]) -> Result<(), String> {
+fn rewrite_joins(from: &mut TableWithJoins) -> Result<(), String> {
     if let TableFactor::NestedJoin { table_with_joins, .. } = &mut from.relation {
-        rewrite_joins(table_with_joins, duckdb)?;
+        rewrite_joins(table_with_joins)?;
     }
     for join in &mut from.joins {
         if let TableFactor::NestedJoin { table_with_joins, .. } = &mut join.relation {
-            rewrite_joins(table_with_joins, duckdb)?;
+            rewrite_joins(table_with_joins)?;
         }
-        if let JoinOperator::AsOf { match_condition, constraint } = &join.join_operator {
-            let keys = match constraint {
-                JoinConstraint::On(keys) => Some(keys.clone()),
-                _ => None,
-            };
-            join.join_operator = marked(keys, match_condition.clone(), true);
-            continue;
-        }
-        let start = join.relation.span().start;
-        let Some(&(_, left)) = duckdb.iter().find(|(at, _)| *at == start) else { continue };
-        let on = match &join.join_operator {
-            JoinOperator::Join(JoinConstraint::On(on))
-            | JoinOperator::Inner(JoinConstraint::On(on))
-            | JoinOperator::Left(JoinConstraint::On(on))
-            | JoinOperator::LeftOuter(JoinConstraint::On(on)) => on.clone(),
-            _ => return Err("ASOF JOIN takes ON with its keys and one comparison of times".into()),
+        let JoinOperator::AsOf { match_condition, constraint } = &join.join_operator else { continue };
+        let on = match constraint {
+            JoinConstraint::On(on) => Some(on.clone()),
+            JoinConstraint::None => None,
+            JoinConstraint::Using(_) | JoinConstraint::Natural => {
+                return Err("ASOF JOIN takes its keys in ON, not in USING".to_owned());
+            }
         };
-        let mut parts = vec![];
-        conjuncts(on, &mut parts);
-        let comparison = |e: &ast::Expr| {
-            use ast::BinaryOperator as B;
-            matches!(e, ast::Expr::BinaryOp { op: B::GtEq | B::Gt | B::LtEq | B::Lt, .. })
+        join.join_operator = match match_condition {
+            ast::Expr::Identifier(Ident { value, quote_style: None, .. })
+                if [INNER, LEFT].contains(&value.as_str()) =>
+            {
+                let (keys, time) = keys_and_time(on.ok_or(NO_CONDITION)?)?;
+                marked(keys, time, value == LEFT)
+            }
+            time => marked(on, time.clone(), true),
         };
-        let (comparisons, keys): (Vec<_>, Vec<_>) = parts.into_iter().partition(comparison);
-        let [time] = <[ast::Expr; 1]>::try_from(comparisons)
-            .map_err(|_| "ASOF JOIN's ON takes one comparison of times (>=, >, <= or <)".to_owned())?;
-        let keys = keys.into_iter().reduce(|a, b| ast::Expr::BinaryOp {
-            left: Box::new(a),
-            op: ast::BinaryOperator::And,
-            right: Box::new(b),
-        });
-        join.join_operator = marked(keys, time, left);
     }
     Ok(())
+}
+
+/// The keys and the comparison of times in the `ON` of DuckDB's form.
+fn keys_and_time(on: ast::Expr) -> Result<(Option<ast::Expr>, ast::Expr), String> {
+    let mut parts = vec![];
+    conjuncts(on, &mut parts);
+    let comparison = |e: &ast::Expr| {
+        use ast::BinaryOperator as B;
+        matches!(e, ast::Expr::BinaryOp { op: B::GtEq | B::Gt | B::LtEq | B::Lt, .. })
+    };
+    let (comparisons, keys): (Vec<_>, Vec<_>) = parts.into_iter().partition(comparison);
+    let [time] = <[ast::Expr; 1]>::try_from(comparisons)
+        .map_err(|_| "ASOF JOIN's ON takes one comparison of times (>=, >, <= or <)".to_owned())?;
+    let and = |a, b| ast::Expr::BinaryOp { left: Box::new(a), op: ast::BinaryOperator::And, right: Box::new(b) };
+    Ok((keys.into_iter().reduce(and), time))
 }
 
 /// `e`'s parts joined by `AND`, parentheses taken off.
@@ -568,7 +668,7 @@ impl Built {
         let keys = evaluate(&matching.right_keys, &rows)?;
         let fields = keys.iter().map(|k| SortField::new(k.data_type().clone())).collect();
         let converter = RowConverter::new(fields)?;
-        let encoded = converter.convert_columns(&keys)?;
+        let encoded = Keys::new(&converter, &keys)?;
         let time = times(&matching.right_time.evaluate(&rows)?.into_array(rows.num_rows())?)?;
         let time = time.as_primitive::<Int64Type>();
         memory.try_grow(encoded.size())?;
@@ -582,10 +682,10 @@ impl Built {
                 continue;
             }
             let at = u32::try_from(i).map_err(|_| DataFusionError::Internal("rows".into()))?;
-            let key = encoded.row(i);
-            let list = by_key.entry(key.as_ref().into()).or_default();
+            let key = encoded.of(i);
+            let list = by_key.entry(key.into()).or_default();
             if list.is_empty() {
-                added += size_of::<(Box<[u8]>, Rows)>() + key.as_ref().len();
+                added += size_of::<(Box<[u8]>, Rows)>() + key.len();
             }
             let capacity = list.capacity();
             list.push((time.value(i), at));
@@ -597,6 +697,23 @@ impl Built {
             list.sort_unstable();
         }
         Ok(Self { rows, by_key, converter, _memory: memory })
+    }
+}
+
+/// The keys of a batch's rows as bytes. Without key columns, which the encoding can't do, all rows have the same key.
+struct Keys(Option<arrow::row::Rows>);
+
+impl Keys {
+    fn new(converter: &RowConverter, keys: &[ArrayRef]) -> DfResult<Self> {
+        Ok(Self(if keys.is_empty() { None } else { Some(converter.convert_columns(keys)?) }))
+    }
+
+    fn of(&self, row: usize) -> &[u8] {
+        self.0.as_ref().map_or(&[], |keys| keys.row(row).data())
+    }
+
+    fn size(&self) -> usize {
+        self.0.as_ref().map_or(0, arrow::row::Rows::size)
     }
 }
 
@@ -657,7 +774,7 @@ impl AsofJoinExec {
     /// The left batch with its matches' right columns.
     fn probe(&self, built: &Built, batch: &RecordBatch) -> DfResult<RecordBatch> {
         let keys = evaluate(&self.matching.left_keys, batch)?;
-        let encoded = built.converter.convert_columns(&keys)?;
+        let encoded = Keys::new(&built.converter, &keys)?;
         let time = times(&self.matching.left_time.evaluate(batch)?.into_array(batch.num_rows())?)?;
         let time = time.as_primitive::<Int64Type>();
         let matches: UInt32Array = (0..batch.num_rows())
@@ -665,7 +782,7 @@ impl AsofJoinExec {
                 if time.is_null(i) {
                     return None;
                 }
-                let list = built.by_key.get(encoded.row(i).as_ref())?;
+                let list = built.by_key.get(encoded.of(i))?;
                 let t = time.value(i);
                 let at = match self.matching.direction {
                     Direction::Before { inclusive } => {
@@ -744,7 +861,13 @@ impl ExecutionPlan for AsofJoinExec {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::answer_on_empty_lake;
+    use datafusion::prelude::SessionContext;
+    use datafusion::sql::parser::DFParserBuilder;
+    use datafusion::sql::sqlparser::dialect::GenericDialect;
+    use datafusion::sql::sqlparser::tokenizer::Tokenizer;
+
+    use super::with_match_conditions;
+    use crate::testing::{self, answer_on_empty_lake, faulty_lake};
 
     /// A query's rows, without the header.
     async fn answer(sql: &str) -> crate::Result<Vec<String>> {
@@ -833,13 +956,269 @@ mod tests {
         let both = answer(&format!(
             "{TABLES} SELECT l.t, r.s, r2.s AS next FROM l
              ASOF JOIN r MATCH_CONDITION (l.t >= r.t) ON l.k = r.k
-             ASOF LEFT JOIN (SELECT k, t, s FROM r) r2 ON l.k = r2.k AND l.t < r2.t
+             ASOF LEFT JOIN (SELECT k, t, s FROM r) r2 ON l.k = r2.k AND l.t <= r2.t
              WHERE l.k = 'a' ORDER BY l.t"
         ))
         .await
         .unwrap();
-        assert_eq!(both, ["| 10 | x | y    |", "| 20 | x | y    |", "| 35 | y |      |"]);
+        assert_eq!(both, ["| 10 | x | x    |", "| 20 | x | y    |", "| 35 | y |      |"]);
         let two = format!("{TABLES} SELECT * FROM l ASOF JOIN r ON l.k = r.k AND l.t >= r.t AND l.t < r.t + 100");
         assert!(answer(&two).await.is_err());
+    }
+
+    /// What can stand on the right side of an ASOF join, each with the rows of `r` under that name.
+    const RIGHT_SIDES: [&str; 14] = [
+        "r",
+        "r AS r",
+        "\"r\"",
+        "(r)",
+        "(SELECT * FROM r) r",
+        "(SELECT * FROM r) AS r",
+        "((SELECT * FROM r) AS r)",
+        "LATERAL (SELECT * FROM r) AS r",
+        "(SELECT * FROM r UNION ALL SELECT * FROM r WHERE false) AS r",
+        "(WITH q AS (SELECT * FROM r) SELECT * FROM q) AS r",
+        "(SELECT * FROM (VALUES (1)) AS one(x) JOIN r ON one.x >= 0) AS r",
+        "(r JOIN (VALUES (1)) AS one(x) ON one.x >= 0)",
+        "(SELECT r.* FROM r ASOF LEFT JOIN r AS other ON r.k = other.k AND r.t >= other.t) AS r",
+        "(SELECT r.* FROM r ASOF JOIN r AS other MATCH_CONDITION (r.t >= other.t) ON r.k = other.k) AS r",
+    ];
+
+    /// ([#470](https://github.com/polythings/timelake/issues/470)) A right side in parentheses gave every earlier row.
+    #[tokio::test]
+    async fn every_right_side_gives_the_nearest_rows() {
+        for right in RIGHT_SIDES {
+            for (join, unmatched) in [
+                (format!("ASOF JOIN {right} ON l.k = r.k AND l.t >= r.t"), false),
+                (format!("ASOF INNER JOIN {right} ON r.t <= l.t AND (l.k = r.k)"), false),
+                (format!("asof /* ON */ join -- ON\n {right} ON (l.k = r.k AND l.t >= r.t)"), false),
+                (format!("ASOF LEFT JOIN {right} ON l.k = r.k AND l.t >= r.t"), true),
+                (format!("ASOF LEFT OUTER JOIN {right} ON l.t >= r.t AND l.k = r.k"), true),
+                (format!("ASOF JOIN {right} MATCH_CONDITION (l.t >= r.t) ON l.k = r.k"), true),
+            ] {
+                let rows = answer(&format!("{TABLES} SELECT l.k, l.t, r.s FROM l {join} ORDER BY 1, 2")).await;
+                let rows = rows.unwrap_or_else(|e| panic!("{join}: {e}"));
+                let mut expected = vec!["| a | 10 | x |", "| a | 20 | x |", "| a | 35 | y |"];
+                if unmatched {
+                    expected.extend(["| b | 5  |   |", "| c | 40 |   |"]);
+                }
+                assert_eq!(rows, expected, "{join}");
+            }
+        }
+    }
+
+    /// The same as the plain definition, for random tables with the same key and time several times, and with nulls: of the
+    /// right rows that fit, one whose time is nearest.
+    #[tokio::test]
+    async fn random_tables_give_the_nearest_rows() {
+        let mut seed = 470_u64;
+        let mut rand = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(seed >> 33).unwrap() % n
+        };
+        for case in 0..200 {
+            let mut table = |integer: &str| {
+                let mut rows = vec!["(-1, 'a', 0, 0)".to_owned()];
+                for id in 0..rand(25) {
+                    let k = ["'a'", "'b'", "'c'", "NULL"][rand(4)];
+                    let n = ["0", "1", "NULL"][rand(3)];
+                    let t = if rand(8) == 0 { "NULL".to_owned() } else { rand(10).to_string() };
+                    rows.push(format!("({id}, {k}, {n}, {t})"));
+                }
+                format!(
+                    "(SELECT id, k, CAST(n AS {integer}) AS n, CAST(t AS BIGINT) AS t
+                      FROM (VALUES {}) AS v(id, k, n, t) WHERE id >= 0)",
+                    rows.join(", ")
+                )
+            };
+            let tables = format!("WITH l AS {}, r AS {}", table("INT"), table("BIGINT"));
+            let (comparison, nearest) =
+                [("l.t >= r.t", "DESC"), ("r.t < l.t", "DESC"), ("l.t <= r.t", "ASC"), ("r.t > l.t", "ASC")][rand(4)];
+            let keys = ["", "l.k = r.k", "r.n = l.n", "l.k = r.k AND l.n = r.n"][rand(4)];
+            let condition = match (keys, rand(2)) {
+                ("", _) => comparison.to_owned(),
+                (_, 0) => format!("{keys} AND {comparison}"),
+                _ => format!("{comparison} AND {keys}"),
+            };
+            let right = RIGHT_SIDES[rand(RIGHT_SIDES.len())];
+            let (join, unmatched) = match rand(3) {
+                0 => (format!("ASOF JOIN {right} ON {condition}"), false),
+                1 => (format!("ASOF LEFT JOIN {right} ON {condition}"), true),
+                _ if keys.is_empty() => (format!("ASOF JOIN {right} MATCH_CONDITION ({comparison})"), true),
+                _ => (format!("ASOF JOIN {right} MATCH_CONDITION ({comparison}) ON {keys}"), true),
+            };
+            // Of several right rows with the nearest time, any will do, but it has to be one of them.
+            let joined = answer(&format!(
+                "{tables}, j AS (SELECT l.id, r.id AS found, r.t FROM l {join})
+                 SELECT j.id, j.t, j.found IS NULL OR r.id IS NOT NULL AS fits FROM j JOIN l ON j.id = l.id
+                 LEFT JOIN r ON j.found = r.id AND j.t = r.t AND {condition} ORDER BY j.id"
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("case {case}, {join}: {e}"));
+            let plain = answer(&format!(
+                "{tables}, near AS (
+                   SELECT l.id, r.t, row_number() OVER (PARTITION BY l.id ORDER BY r.t {nearest}) AS nth
+                   FROM l LEFT JOIN r ON {condition})
+                 SELECT id, t, true AS fits FROM near WHERE nth = 1 AND ({unmatched} OR t IS NOT NULL) ORDER BY id"
+            ))
+            .await
+            .unwrap();
+            assert_eq!(joined, plain, "case {case}: {join}\n{tables}");
+        }
+    }
+
+    #[tokio::test]
+    async fn several_asof_joins_in_a_statement() {
+        let expected = ["| 10 | x | x  |", "| 20 | x | y  |", "| 35 | y |    |"];
+        for sql in [
+            "SELECT l.t, r.s, n.s AS s2 FROM l
+             ASOF LEFT JOIN (SELECT * FROM r) AS r ON l.k = r.k AND l.t >= r.t
+             ASOF LEFT JOIN (SELECT * FROM r) AS n ON l.k = n.k AND l.t <= n.t WHERE l.k = 'a' ORDER BY l.t",
+            "SELECT q.t, q.s, n.s AS s2
+             FROM (SELECT l.*, r.s FROM l ASOF JOIN (SELECT * FROM r) AS r ON l.k = r.k AND l.t >= r.t) AS q
+             ASOF JOIN (SELECT * FROM r) AS n MATCH_CONDITION (q.t <= n.t) ON q.k = n.k ORDER BY q.t",
+            "SELECT q.t, q.s, CASE q.t WHEN 10 THEN 'x' WHEN 20 THEN
+               (SELECT max(n.s) FROM l AS o ASOF JOIN (SELECT * FROM r) AS n ON o.k = n.k AND o.t <= n.t WHERE o.k = 'a') END AS s2
+             FROM (SELECT l.*, r.s FROM l ASOF JOIN r ON l.k = r.k AND l.t >= r.t) AS q ORDER BY q.t",
+        ] {
+            assert_eq!(answer(&format!("{TABLES} {sql}")).await.unwrap(), expected, "{sql}");
+        }
+        let in_cte = "q AS (SELECT l.t, r.s FROM l ASOF JOIN (SELECT * FROM r) AS r ON l.k = r.k AND l.t >= r.t)";
+        let union = answer(&format!("{TABLES}, {in_cte} SELECT * FROM q UNION ALL SELECT * FROM q ORDER BY t")).await;
+        assert_eq!(
+            union.unwrap(),
+            ["| 10 | x |", "| 10 | x |", "| 20 | x |", "| 20 | x |", "| 35 | y |", "| 35 | y |"]
+        );
+    }
+
+    /// The word is taken for a table's alias in no dialect.
+    #[tokio::test]
+    async fn every_dialect_of_the_parser() {
+        for dialect in [
+            "generic",
+            "mysql",
+            "postgresql",
+            "hive",
+            "sqlite",
+            "snowflake",
+            "redshift",
+            "mssql",
+            "clickhouse",
+            "bigquery",
+            "ansi",
+            "duckdb",
+            "databricks",
+        ] {
+            let session = crate::Session::new(faulty_lake().0);
+            session.sql(&format!("SET datafusion.sql_parser.dialect = '{dialect}'")).await.unwrap();
+            for join in [
+                "ASOF JOIN r ON l.k = r.k AND l.t >= r.t",
+                "ASOF LEFT JOIN (SELECT * FROM r) AS r ON l.k = r.k AND l.t >= r.t",
+                "ASOF JOIN r MATCH_CONDITION (l.t >= r.t) ON l.k = r.k",
+            ] {
+                let sql = format!("{TABLES} SELECT l.t, r.t FROM l {join} WHERE l.k = 'a' ORDER BY l.t");
+                let table = testing::answer(&session, &sql).await.unwrap_or_else(|e| panic!("{dialect}, {join}: {e}"));
+                assert!(table.contains("| 20 | 10 |") && !table.contains("| 35 | 10 |"), "{dialect}, {join}\n{table}");
+            }
+        }
+    }
+
+    /// A join that [`rewrite_statement`] doesn't get to.
+    #[tokio::test]
+    async fn the_planner_refuses_an_asof_join_that_stays() {
+        for join in ["ASOF JOIN r ON l.k = r.k AND l.t >= r.t", "ASOF JOIN r MATCH_CONDITION (l.t >= r.t) ON l.k = r.k"]
+        {
+            let sql = format!("{TABLES} SELECT l.t FROM l {join}");
+            let tokens = Tokenizer::new(&GenericDialect {}, &sql).tokenize_with_location().unwrap();
+            let mut parser = DFParserBuilder::new(with_match_conditions(tokens).unwrap()).build().unwrap();
+            let statement = parser.parse_statement().unwrap();
+            let error = SessionContext::new().state().statement_to_plan(statement).await.unwrap_err();
+            assert!(error.to_string().contains("Unsupported JOIN operator AsOf"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn asof_joins_in_other_statements() {
+        let session = crate::Session::new(faulty_lake().0);
+        let query =
+            format!("{TABLES} SELECT l.t, r.s FROM l ASOF JOIN (SELECT * FROM r) AS r ON l.k = r.k AND l.t >= r.t");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("nearest.csv");
+        testing::answer(&session, &format!("COPY ({query} ORDER BY l.t) TO '{}'", file.display())).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "t,s\n10,x\n20,x\n35,y\n");
+        let plan = answer(&format!("EXPLAIN {query}")).await.unwrap().join("\n");
+        assert!(plan.contains("AsofJoin"), "{plan}");
+    }
+
+    /// `asof` can also be a name.
+    #[tokio::test]
+    async fn the_word_asof_elsewhere() {
+        for (sql, expected) in [
+            ("SELECT 'l ASOF JOIN r ON' AS s", "| l ASOF JOIN r ON |"),
+            ("SELECT 1 AS asof", "| 1    |"),
+            ("SELECT \"asof\" + 1 AS n FROM (SELECT 1 AS \"asof\") AS q", "| 2 |"),
+            ("SELECT asof.t FROM l AS asof JOIN r ON asof.k = r.k AND asof.t = r.t", "| 10 |"),
+            (
+                "SELECT n FROM (SELECT 1 AS asof) AS q JOIN (SELECT 1 AS n) AS p ON p.n = q.asof JOIN l ON l.t = 5",
+                "| 1 |",
+            ),
+            (
+                "SELECT l.t, asof.s FROM l ASOF JOIN r AS asof ON l.k = asof.k AND l.t >= asof.t WHERE l.t = 20",
+                "| 20 | x |",
+            ),
+        ] {
+            assert_eq!(answer(&format!("{TABLES} {sql}")).await.unwrap(), [expected], "{sql}");
+        }
+        let named =
+            "WITH asof AS (SELECT 1 AS k), r AS (SELECT 1 AS k, 7 AS v) SELECT v FROM asof JOIN r ON asof.k = r.k";
+        assert_eq!(answer(named).await.unwrap(), ["| 7 |"]);
+    }
+
+    #[tokio::test]
+    async fn without_keys_all_rows_are_one_series() {
+        for join in [
+            "ASOF LEFT JOIN r ON l.t >= r.t",
+            "ASOF LEFT JOIN (SELECT * FROM r) AS r ON l.t >= r.t",
+            "ASOF JOIN r MATCH_CONDITION (l.t >= r.t)",
+        ] {
+            let rows = answer(&format!("{TABLES} SELECT l.t, r.t FROM l {join} ORDER BY l.t")).await.unwrap();
+            assert_eq!(rows, ["| 5  |    |", "| 10 | 10 |", "| 20 | 10 |", "| 35 | 30 |", "| 40 | 30 |"], "{join}");
+        }
+        let literal = "SELECT l.t, v.t FROM l ASOF JOIN (VALUES (10), (30)) AS v(t) ON l.t >= v.t ORDER BY l.t";
+        let rows = answer(&format!("{TABLES} {literal}")).await.unwrap();
+        assert_eq!(rows, ["| 10 | 10 |", "| 20 | 10 |", "| 35 | 30 |", "| 40 | 30 |"]);
+        let series = "SELECT l.t, value FROM l ASOF JOIN generate_series(0, 50, 7) ON l.t >= value ORDER BY l.t";
+        let rows = answer(&format!("{TABLES} {series}")).await.unwrap();
+        assert_eq!(rows, ["| 5  | 0     |", "| 10 | 7     |", "| 20 | 14    |", "| 35 | 35    |", "| 40 | 35    |"]);
+    }
+
+    /// Never an ordinary join.
+    #[tokio::test]
+    async fn an_asof_join_that_is_not_understood_is_an_error() {
+        for join in [
+            "ASOF JOIN r",
+            "ASOF JOIN r USING (k, t)",
+            "ASOF JOIN r MATCH_CONDITION (l.t >= r.t) USING (k)",
+            "ASOF JOIN r ON l.k = r.k",
+            "ASOF JOIN r ON l.k = r.k OR l.t >= r.t",
+            "ASOF JOIN r ON l.k = r.k AND l.t = r.t",
+            "ASOF JOIN r ON l.k <> r.k AND l.t >= r.t",
+            "ASOF RIGHT JOIN r ON l.k = r.k AND l.t >= r.t",
+            "ASOF FULL JOIN r ON l.k = r.k AND l.t >= r.t",
+            "ASOF SEMI JOIN r ON l.k = r.k AND l.t >= r.t",
+            "ASOF ANTI JOIN r ON l.k = r.k AND l.t >= r.t",
+            "ASOF CROSS JOIN r",
+            "NATURAL ASOF JOIN r",
+            "ASOF JOIN r CROSS JOIN r AS r2 JOIN r AS r3 ON l.k = r3.k AND l.t >= r3.t",
+            "ASOF JOIN r JOIN r AS r2 ON l.k = r2.k AND l.t >= r2.t ON l.k = r.k AND l.t >= r.t",
+            "ASOF JOIN r ASOF JOIN r AS r2 ON l.k = r2.k AND l.t >= r2.t",
+        ] {
+            let sql = format!("{TABLES} SELECT l.t FROM l {join}");
+            let error = answer(&sql).await.map_err(|e| e.to_string());
+            assert!(error.is_err(), "{join}: {error:?}");
+        }
+        // Errors name the place in the text as it was written.
+        let error = answer("SELECT * FROM l ASOF LEFT JOIN r ON l.k = r.k AND l.t >= r.t WHERE )").await.unwrap_err();
+        assert!(error.to_string().contains("Line: 1, Column: 68"), "{error}");
     }
 }

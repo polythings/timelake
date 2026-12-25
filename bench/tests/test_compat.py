@@ -270,7 +270,7 @@ def test_a_rollup_keeps_the_bucket_that_a_cut_halves() -> None:
     assert history.replaced == half
 
 
-@pytest.mark.parametrize("width", [compat_retention.DAY, compat_retention.WEEK])
+@pytest.mark.parametrize("width", [compat_retention.DAY, compat_retention.ACROSS, compat_retention.WEEK])
 def test_a_rollup_loses_what_another_program_deletes_and_keeps_what_was_dropped(width: int) -> None:
     history = compat_retention.History(width)
     rows = history.maintain(compat_retention.readings(0), "medium")
@@ -294,6 +294,18 @@ def test_a_bucket_goes_on_if_a_release_replaced_it_or_no_row_of_it_was_dropped()
     assert [left[key] == history.buckets[key] for key in (first, second, third)] == [False, True, False]
     history.go_on(history.buckets | {first: left[first]}, kept, damaged=True)
     assert history.replaced.keys() == {first, second}
+
+
+def test_late_readings_are_behind_the_bucket_of_36_hours_that_a_cut_drops() -> None:
+    history = compat_retention.History(compat_retention.ACROSS)
+    history.maintain(compat_retention.readings(0), "medium")
+    start = compat_retention.day(-33)
+    had = sum(row["n"] for (bucket, _), row in history.buckets.items() if bucket == start)
+    late = compat_retention.late_across(1)
+    inside = [row for row in late if row["time"] < start + compat_retention.ACROSS]
+    next_day = [row for row in late if row["time"] >= start + compat_retention.DAY]
+    assert len(inside) < had <= len(next_day), "they would make up for the dropped ones"
+    assert {row["time"] // compat_retention.DAY for row in late} == {start // compat_retention.DAY + i for i in (0, 1)}
 
 
 def test_a_table_goes_with_the_orders_made_for_it() -> None:
@@ -456,6 +468,15 @@ def test_buckets_of_a_dropped_day_are_a_known_issue_only_before_the_first_mainte
     assert [p.issue for p in case.result.problems] == [370, 0, 0, 0, 0, 0, 0, 0]
 
 
+def test_a_drop_after_the_record_explains_more_buckets_but_no_other_ones(cases: compat.Cases) -> None:
+    case = compat.Case(cases, "history-36-hours", "arrow", "kept-shorter")
+    case.done("main", "maintain", [])
+    changed = ONE_DAY | {"n": -1}
+    for got, want in (([ONE_DAY, OTHER_DAY], [ONE_DAY]), ([ONE_DAY], [ONE_DAY, OTHER_DAY]), ([changed], [ONE_DAY])):
+        case.compare("main", "rollup files after maintain", {"ok": got}, want)
+    assert [p.issue for p in case.result.problems] == [370, 0, 0]
+
+
 @pytest.mark.parametrize("kind", ["wider", "added", "removed"])
 @pytest.mark.parametrize("who", ["release", "release's client"])
 def test_rows_that_the_release_loses_after_a_change_of_columns_are_no_known_issue(
@@ -513,6 +534,12 @@ SHOWN = {
     374: ("deleted-day", "arrow", "changed-maintained", shown("release", "changed, check days", OTHER, None)),
     372: ("numbers", "arrow", "cached", compat.Problem("release's client", "check rows", NO_KEYS)),
     370: ("history-day", "arrow", "kept-late", shown("main", "unrecorded, check days", OTHER, ONE)),
+    "a drop by the last release after the record": (
+        "history-36-hours",
+        "arrow",
+        "kept-shorter",
+        shown("main", "rollup files after maintain", ONE, None),
+    ),
 }
 """How each known issue shows: the table, its head, and the order, and who does what wrong.
 
