@@ -186,8 +186,8 @@ struct ToPipeline {
     decoder: Option<Arc<Mutex<Decoding>>>,
 }
 
-/// A decoder of somebody's own, and what it made of the records on their way to the table, by their sources. A batch that
-/// is too large comes again in parts, and the decoder still gets each record once.
+/// A decoder of somebody's own, and what it made of the records on their way to the table, by their sources. A batch
+/// that is too large comes again in parts, and the decoder still gets each record once.
 struct Decoding<D: ?Sized = dyn RecordDecoder> {
     done: HashMap<Arc<str>, Result<Payload, String>>,
     decoder: D,
@@ -216,8 +216,8 @@ impl ToPipeline {
         messages
     }
 
-    /// What `taken` holds, or why that is too much: a few bytes can be a packed record, and each takes far more than that
-    /// before anybody has read it.
+    /// What `taken` holds, or why that is too much: a few bytes can be a packed record, and each takes far more than
+    /// that before anybody has read it.
     fn messages(&self, taken: &Taken) -> Result<Vec<Message>, String> {
         let unpacked: Vec<_> = taken.records.iter().map(|arrived| unpack(&arrived.record.data)).collect();
         let (count, limit) = (unpacked.iter().flatten().map(Vec::len).sum::<usize>(), self.input.place().memory);

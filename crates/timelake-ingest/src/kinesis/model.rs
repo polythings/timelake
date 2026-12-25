@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -343,7 +343,8 @@ impl Table {
             assert!(same, "batch {id} came as {before:?} before, and now as {now:?}");
         } else {
             let last = sent.keys().map(|id| number(id)).max().unwrap_or(0);
-            // Another process can have made smaller batches of one that was too large for it, while this one stood still.
+            // Another process can have made smaller batches of one that was too large for it, while this one stood
+            // still.
             let comes_in_parts = taken.records.len() > self.least.lock().unwrap().unwrap_or(usize::MAX);
             assert!(number(id) > last || comes_in_parts, "batch {id} came after number {last}");
         }
@@ -437,6 +438,8 @@ struct World {
     put: Mutex<BTreeMap<String, Vec<Put>>>,
     /// The time from which on the stream is read, once a process has decided it.
     begins: Mutex<Option<i64>>,
+    /// How often the stream was told to keep its records for another time.
+    changes: AtomicU64,
 }
 
 /// A clock that is some ms ahead. It shows [`START`] at the beginning of a test, whenever it is made.
@@ -473,6 +476,7 @@ impl World {
             starts_at_the_newest: false,
             put: Mutex::default(),
             begins: Mutex::default(),
+            changes: AtomicU64::new(0),
         }
     }
 
@@ -548,12 +552,14 @@ impl World {
         Some(serde_json::from_value(file["state"].take()).unwrap())
     }
 
-    /// Tells the stream to keep its records for `retention`, unless the last change of it is in no file yet. If nobody
-    /// looks between two changes, nobody can know of the first one.
+    /// Tells the stream to keep its records for about `retention`, unless the last change of it is in no file yet. If
+    /// nobody looks between two changes, nobody can know of the first one.
     async fn change_the_retention(&self, retention: Duration) {
-        let now = millis(self.stream.describe().map_or(retention, |stream| stream.retention));
+        let now = millis(self.stream.retention());
         if self.stored().await.is_none_or(|state| state.kept.retention == now) {
-            self.stream.set_retention(retention);
+            // No two of them are the same, or a file could have this one from an earlier time.
+            let changes = self.changes.fetch_add(1, Ordering::Relaxed) + 1;
+            self.stream.set_retention(retention + Duration::from_millis(changes));
         }
     }
 
@@ -909,9 +915,9 @@ async fn what_was_there_at_the_first_start_and_is_deleted_is_a_gap() {
     }
 }
 
-/// A process ends after a commit and before the next file, and the next one comes when the table has forgotten the id of
-/// that batch. Its rows are there twice then, as the documentation says, until the table knows a batch by its
-/// number (#48).
+/// A process ends after a commit and before the next file, and the next one comes when the table has forgotten the id
+/// of that batch. Its rows are there twice then, as the documentation says, until the table knows a batch by its number
+/// (#48).
 #[tokio::test(start_paused = true)]
 async fn a_batch_that_is_sent_again_after_the_table_has_forgotten_it_is_there_twice() {
     let mut twice = BTreeSet::new();
@@ -1006,15 +1012,18 @@ async fn records_that_are_deleted_since_the_retention_was_lowered_are_reported()
     world.stop(vec![process]).await;
 }
 
-/// Of a shard that can't be read, the metrics say so, also while the others can be. It doesn't count as failing before it
-/// has lasted, since a call can fail now and then.
+/// Of a shard that can't be read, the metrics say so, also while the others can be. It doesn't count as failing before
+/// it has lasted, since a call can fail now and then.
 #[tokio::test(start_paused = true)]
 async fn a_shard_that_can_not_be_read_is_named() {
     let world = World::new(2, Duration::from_hours(24), 1);
     let [shard, _] = &world.stream.open_shards()[..] else { panic!("two shards") };
     world.stream.refuse(Some(&shard.id));
     let process = world.process(&[], None, 0.0);
-    let status = || (process.status.lock().connected, process.status.lock().failing.clone());
+    let status = || {
+        let now = process.status.lock();
+        (now.connected, now.failing.clone())
+    };
     for second in 0..120_u32 {
         (0..10).for_each(|n| world.put(&format!("key-{n}")));
         tokio::time::sleep(SECOND).await;
@@ -1032,8 +1041,8 @@ async fn a_shard_that_can_not_be_read_is_named() {
     world.stop(vec![process]).await;
 }
 
-/// A reader that goes on writing its files, and gets nothing into the table, says so. Without records there is nothing to
-/// say.
+/// A reader that goes on writing its files, and gets nothing into the table, says so. Without records there is nothing
+/// to say.
 #[tokio::test(start_paused = true)]
 async fn a_reader_that_gets_nowhere_says_so() {
     let world = World::new(2, Duration::from_hours(24), 1);
@@ -1096,8 +1105,8 @@ async fn the_next_process_goes_on_soon_after_a_stop() {
     world.stop(vec![second]).await;
 }
 
-/// What the documentation says about the cost of the files, for a stream in which something arrives all the time: a file for
-/// each batch, and a listing for each file.
+/// What the documentation says about the cost of the files, for a stream in which something arrives all the time: a
+/// file for each batch, and a listing for each file.
 #[tokio::test(start_paused = true)]
 async fn the_files_of_a_batch_cost_as_much_as_the_documentation_says() {
     let mut world = World::new(1, Duration::from_hours(24), 1);
@@ -1114,7 +1123,7 @@ async fn the_files_of_a_batch_cost_as_much_as_the_documentation_says() {
     let calls: BTreeMap<_, _> = calls().into_iter().map(|(call, n)| (call, n - calls_before[call])).collect();
     let batches = batches() - before;
     println!("{batches} batches in an hour: {calls:?}");
-    assert!((320..=330).contains(&batches));
+    assert!((355..=365).contains(&batches));
     assert!(calls["PUT"].abs_diff(batches) <= 2 && calls["LIST"].abs_diff(batches) <= 2);
     world.settle().await;
     world.stop(vec![process]).await;
@@ -1152,8 +1161,8 @@ async fn an_old_list_only_delays_a_batch_that_is_read_again() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum With {
     Nothing,
-    /// The stream is told to keep its records for longer or for shorter, there are times in which nobody reads, lists of
-    /// shards can be old, and few records fit in one batch.
+    /// The stream is told to keep its records for longer or for shorter, there are times in which nobody reads, lists
+    /// of shards can be old, and few records fit in one batch.
     Changes,
 }
 
@@ -1276,6 +1285,10 @@ async fn history(seed: u64, with: With) {
 /// that 6534 found was the model's: [`a_time_to_begin_at_is_a_place_in_the_stream`].
 const TAUGHT: [u64; 9] = [1017, 6043, 2019, 4046, 5026, 266, 1111, 1547, 6534];
 
+/// The same for those with changes. A process looked at the stream, then at the files, and wrote what it had seen,
+/// though the reader before it had seen something newer.
+const TAUGHT_BY_CHANGES: [u64; 1] = [53];
+
 /// The histories to go through besides those of which something was learned.
 fn histories() -> std::ops::Range<u64> {
     let histories = std::env::var("HISTORIES").map_or(300, |n| n.parse().unwrap());
@@ -1294,7 +1307,7 @@ async fn whatever_happens_every_record_is_stored_and_the_later_one_counts() {
 
 #[tokio::test(start_paused = true)]
 async fn whatever_the_stream_deletes_is_reported_and_the_rest_is_stored() {
-    for seed in histories() {
+    for seed in TAUGHT_BY_CHANGES.into_iter().chain(histories()) {
         println!("history {seed} with changes");
         history(seed, With::Changes).await;
     }

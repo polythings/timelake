@@ -10,7 +10,7 @@ struct Holds(AtomicUsize);
 #[async_trait]
 impl Claim for Holds {
     async fn holds(&self) -> object_store::Result<bool> {
-        let left = self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1));
+        let left = self.0.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1));
         Ok(left.is_ok())
     }
 }
@@ -42,9 +42,9 @@ async fn nothing_is_written_of_a_batch_that_another_process_has() {
     assert_eq!((done.rows, done.rejected, stored(&dir).await), (1, 1, 1));
 }
 
-/// The messages of an input that can send them in parts are no dead letters if each fits. The input learns that they don't
-/// fit together, and nothing of them is written. A batch that the table has, from a time with a higher limit, is known
-/// however large it is, and the rules get to see its rows.
+/// The messages of an input that can send them in parts are no dead letters if each fits. The input learns that they
+/// don't fit together, and nothing of them is written. A batch that the table has, from a time with a higher limit, is
+/// known however large it is, and the rules get to see its rows.
 #[tokio::test]
 async fn a_batch_that_can_come_in_parts_is_left_alone_if_it_is_too_large() {
     let dir = TempDir::new().unwrap();

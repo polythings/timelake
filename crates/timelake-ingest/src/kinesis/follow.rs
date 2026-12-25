@@ -201,10 +201,14 @@ impl<S: Stream, O: Output> Follower<S, O> {
         let mut backoff = Backoff::default();
         let mut waits = false;
         loop {
+            let newest = self.holding.journal.newest().await;
             let failed = match Described::by(&*self.stream, &self.clock).await {
                 Ok(described) => {
                     self.status.lock().connected = true;
-                    let look = self.holding.journal.look(&described, seen).await;
+                    let look = match newest {
+                        Ok(newest) => self.holding.journal.look(newest, &described, seen).await,
+                        Err(e) => Err(e),
+                    };
                     if look.is_ok() {
                         self.status.lock().failing = None;
                     }
@@ -214,7 +218,8 @@ impl<S: Stream, O: Output> Follower<S, O> {
                         }
                         Ok(Look::Wait(wait)) => {
                             if !std::mem::replace(&mut waits, true) {
-                                tracing::info!(input = %self.settings.name, "waiting: another process reads the stream");
+                                let input = &self.settings.name;
+                                tracing::info!(%input, "waiting: another process reads the stream");
                             }
                             tokio::time::sleep(wait).await;
                             continue;

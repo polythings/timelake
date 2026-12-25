@@ -261,7 +261,7 @@ service:
 At `service.listen`, `127.0.0.1:9464` by default, it answers:
 
 - **`/health`** with 200 while the process runs
-- **`/ready`** with 200 while the pipeline can commit, and with 503 while a table can’t be read or written, or the service is stopping
+- **`/ready`** with 200 while the pipeline can commit, and with 503 while a table or a stream can’t be read or written, or the service is stopping
 - **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, events of [rules](#rules), rules that lack a column, failures, what the pipeline holds, and [for each stream](/docs/ingestion/kinesis#metrics) how far the table is behind it
 
 These paths need no token, and show no data and nothing of the configuration.

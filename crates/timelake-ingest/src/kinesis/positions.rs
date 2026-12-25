@@ -217,9 +217,14 @@ impl Journal {
         Self { files, start, me, takeover_after, clock }
     }
 
-    /// Takes over if nobody reads the stream that is `described`.
-    pub(super) async fn look(&self, described: &Described, seen: &mut Seen) -> Result<Look> {
-        let version = self.files.newest().await?;
+    /// The newest file.
+    pub(super) async fn newest(&self) -> Result<Version> {
+        self.files.newest().await
+    }
+
+    /// Takes over if nobody reads the stream that is `described`. It was asked after `version` was the newest file, so
+    /// that what it says is newer than what the file says of it.
+    pub(super) async fn look(&self, version: Version, described: &Described, seen: &mut Seen) -> Result<Look> {
         let (version, since, file) = match seen.newest.take() {
             Some(known) if known.0.is(&version) => known,
             _ => {

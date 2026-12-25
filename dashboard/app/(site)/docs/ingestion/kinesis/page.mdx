@@ -39,11 +39,13 @@ Run it [as a service](/docs/ingestion#as-a-service). To append with a Lambda fun
 | `takeover_after` | `30s` | After how long without a sign of the process that reads [another one takes over](#more-than-one-process), at least `3s`, or `never` |
 | `decode` | | [As for other inputs](/docs/ingestion#decoding), such as `envelope` and `records` |
 
-Credentials come from where the lake’s S3 credentials do: the environment, the container, or the instance.
+Credentials for the stream come from the environment, the container, or the instance. What `storage` says is for the lake only.
 
 Records that Amazon’s producer library has packed into one (KPL aggregation) are taken apart first. Each of them belongs to the shard that its partition key says. One that arrives in another shard, as happens for a moment when shards are split, becomes a dead letter and not a row, since the library sends it again to the right shard. A program of your own that packs records has to pack only those of one shard together, for example those of one partition key.
 
-A record can have up to 10 MiB, so `limits.max_held_bytes` has to be at least 32 MiB. If the rows of a batch take more memory than this limit, the input stores its records in smaller batches. Only a single record can be too large for it: when a producer library has packed so many into one that their rows don’t fit, those for which there is no room become dead letters, with the limit as the reason.
+A record can have up to 10 MiB, so `limits.max_held_bytes` has to be at least 32 MiB. If the rows of a batch take more memory than this limit, the input stores its records in smaller batches. Only a single record can be too large for it: when a producer library has packed so many into one that their rows don’t fit, those for which there is no room become dead letters, with the limit as the reason. If there are so many that they can’t even be taken apart, the whole record is one dead letter.
+
+A batch is committed once it is `buffer.max_age` old, or as large as the limit allows. Whatever the pipeline holds from other inputs is committed with it.
 
 ## Messages of AWS IoT Core
 
@@ -121,7 +123,7 @@ Files next to the table say how far each shard was read, so the process needs no
 
 Before a batch goes to the table, a file says which records are in it. After a crash, the next process reads the same records again, also if shards were split or merged in the meantime, and sends them as the same batch. The table [recognizes a batch that it has](/docs/ingestion#batch-ids), but not for ever: see [below](#when-rows-are-written-twice).
 
-Each batch costs one file and two listings. With `buffer.max_age` at 10 s, its default, that is about 8,600 PUTs and 17,000 listings a day, which is about $0.13 a day on S3, or $4 a month. While nothing arrives, a file is written every third of `takeover_after`. With `takeover_after: never`, for a pipeline that has only one process, it is one an hour.
+Each batch costs one file and one listing. With `buffer.max_age` at 10 s, its default, that is about 8,600 of each a day, which is about $0.09 a day on S3, or less than $3 a month. While nothing arrives, a file is written every 15 s with the defaults: one and a half times `max_age`, but at least a third and at most half of `takeover_after`. With `takeover_after: never`, for a pipeline that has only one process, it is one an hour.
 
 The files belong to the names of the pipeline and the input, to the table, and to the stream. If one of them is another one, reading begins at `start`. **Dropping the table forgets how far the stream was read**: the files are deleted with it, and a new table of the same name begins at `start`, too. The same goes for a stream that was deleted and created again: what was read of the first one is still stored, and what nobody had read is lost with it, which the log says. So `outputs.table.when_replaced: continue` isn’t possible with a Kinesis input.
 
@@ -131,10 +133,11 @@ With `start: oldest`, the default, the first process reads what the stream still
 
 ### More than one process
 
-One process reads the stream, and any others wait. So a rolling update can start the new process before the old one ends, and a second one can run as a standby. Several processes don’t read faster than one. One that waits says so in its log and in its [metrics](#metrics), and it is `/ready`, or an update would never end.
+One process reads the stream, and any others wait. So a rolling update can start the new process before the old one ends, and a second one can run as a standby. Several processes don’t read faster than one. One that waits says so in its log and in its [metrics](#metrics), and it is `/ready`, or an update would never end. One that can’t reach the stream isn’t.
 
 - When the process that reads is told to stop, it commits what it has begun and gives up its place. The next one goes on within a third of `takeover_after`, which is 10 s by default.
 - When it ends otherwise, another one takes over after `takeover_after`. The clocks of the machines aren’t compared.
+- When it can’t reach the stream any more, it keeps its place for now, and has to be restarted ([#554](https://github.com/polythings/timelake/issues/554)). [Its metrics](#metrics) say so.
 
 With other inputs in the same pipeline, such as HTTP, only the Kinesis input waits, and the others go on in each process.
 
@@ -144,8 +147,10 @@ A process that has stood still, for example with its container paused, checks th
 
 A batch that is sent again isn’t written again, as long as the table knows it. The table [forgets a batch](/docs/ingestion#where-the-guarantee-ends) after an hour, or after about 100 later commits by anyone, which takes minutes if many programs write to it. So the rows of a batch are written twice in these cases:
 
-- A process ends right after a commit, before the next file says so. That file comes within 10 seconds by default. No other process reads the stream until the table has forgotten the batch.
+- A process ends right after a commit, before the next file says so. That file comes within 15 seconds by default. No other process reads the stream until the table has forgotten the batch.
 - A process stands still between its last check and the commit. Another one takes over meanwhile, and the table forgets the batch before the first one goes on, or the other one has a lower `limits.max_held_bytes` and had to make smaller batches of it.
+
+The dead letters of a batch that is sent again are always written again, as with [every input](/docs/ingestion#what-is-guaranteed).
 
 With `dedup` on, queries return each row once, and corrections that came in the meantime still count. With `dedup` off, both copies stay. A second process that waits takes over within `takeover_after`, long before the table forgets anything. If the pipeline can be down for longer, raise `snapshot-retention` and `max-snapshots` of the table. This limit is to go away ([#551](https://github.com/polythings/timelake/issues/551)).
 
@@ -196,12 +201,14 @@ The [service](/docs/ingestion#as-a-service) has these at `/metrics`, with the in
 | Metric | |
 |---|---|
 | `timelake_ingest_stream_reading` | 1 while this process reads the stream, 0 while it waits |
-| `timelake_ingest_connected` | 1 while the stream answers |
+| `timelake_ingest_connected` | 1 while the stream answers, for every shard |
 | `timelake_ingest_stream_behind_seconds` | For each `shard`, how far the table is behind it. A process that waits has none |
 | `timelake_ingest_stream_gaps_total` | How often records were lost, or may have been, since the process started |
 | `timelake_ingest_stream_stalled_shards` | How many shards have records that don’t get into the table, although this process reads the stream |
 
-`behind_seconds` goes up to `buffer.max_age` and the time of a commit in normal operation. Set an alarm for when it is over an hour, and for when a shard is stalled. That is one of which nothing has come into the table for ten minutes and `buffer.max_age`. The log says why, once and then every ten minutes. It also names a call to the stream that has failed for a minute, for example since a permission is missing.
+`behind_seconds` goes up to `buffer.max_age` and the time of a commit in normal operation. Set an alarm for when it is over an hour, and for when a shard is stalled. That is one of which nothing has come into the table for ten minutes and `buffer.max_age`. The log says why, once and then every ten minutes.
+
+When a call to the stream has failed for a minute, for one shard or for all, for example since a permission is missing, the log names it with the answer of AWS. Until it works again, `timelake_ingest_failing` is 1 and `/ready` answers with 503.
 
 ## A decoder of your own
 

@@ -396,8 +396,8 @@ async fn a_decoder_sees_the_records_of_a_key_in_order() {
     assert_eq!(rows(&dir, letter).await, ["b one invalid digit found in string"]);
 }
 
-/// The records of one answer fit in the table, but not all at once in the memory for a batch. So they come in parts, and
-/// each goes through the decoder once.
+/// The records of one answer fit in the table, but not all at once in the memory for a batch. So they come in parts,
+/// and each goes through the decoder once.
 #[tokio::test]
 async fn records_that_take_too_much_memory_together_are_stored() {
     let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
@@ -419,12 +419,12 @@ async fn records_that_take_too_much_memory_together_are_stored() {
     assert_eq!(rows(&dir, "SELECT CAST(max(value) AS INT) FROM iot.r").await, ["10000"]);
 }
 
-/// A packed record can have few bytes, and takes far more in memory. If there are too many in one record, that is a dead
-/// letter as it was sent, and the next one is stored.
+/// A packed record can have few bytes, and takes far more in memory. If there are too many in one record, that is a
+/// dead letter as it was sent, and the next one is stored.
 #[tokio::test]
 async fn a_record_with_too_many_packed_ones_is_a_dead_letter() {
     let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
-    let packed = pack(&vec![("a", None, &b""[..]); 100_000]);
+    let packed = pack(&vec![("a", None, &b""[..]); 90_000]);
     assert!(packed.len() < 1 << 20);
     served.stream.put("a", packed);
     served.stream.put("a", reading("a", 1, 1));
@@ -432,8 +432,8 @@ async fn a_record_with_too_many_packed_ones_is_a_dead_letter() {
     let process = Process::start(&served, config, None).await;
     process.until("both records", |stats| (stats.rows, stats.rejected) == (1, 1)).await;
     process.stop().await;
-    let sql = "SELECT count(*) FROM iot.r_dead_letter WHERE reason LIKE '100000 records are packed in it, and take more \
-               than 33554432 bytes in memory%'";
+    let sql = "SELECT count(*) FROM iot.r_dead_letter WHERE reason LIKE '90000 records are packed in it, and take \
+               more than 33554432 bytes in memory%'";
     assert_eq!(rows(&dir, sql).await, ["1"]);
 }
 

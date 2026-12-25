@@ -394,8 +394,8 @@ impl Input {
     }
 
     /// Commits a batch at once, without waiting for others. The first `Err` says that the pipeline has ended, and the
-    /// second that nothing of the batch was written. If it can come `in_parts`, that is so when its messages take too much
-    /// memory together, and the table doesn't have it.
+    /// second that nothing of the batch was written. If it can come `in_parts`, that is so when its messages take too
+    /// much memory together, and the table doesn't have it.
     #[cfg(feature = "kinesis")]
     pub(crate) async fn commit(
         &self,

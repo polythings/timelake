@@ -96,8 +96,8 @@ impl fmt::Display for Gap {
         } else {
             write!(
                 f,
-                "the stream may have deleted records of {shard} before they were read, since its retention was changed: \
-                 any that arrived between {from} and {to} may be lost"
+                "the stream may have deleted records of {shard} before they were read, since its retention was \
+                 changed: any that arrived between {from} and {to} may be lost"
             )
         }
     }
@@ -311,8 +311,8 @@ impl<S: Stream> Reading<S> {
         }
     }
 
-    /// The records of `batch` once more, which begins where this reading does. If they don't come, the log says why, with
-    /// the name of the `input`.
+    /// The records of `batch` once more, which begins where this reading does. If they don't come, the log says why,
+    /// with the name of the `input`.
     pub(super) async fn again(mut self, input: String, batch: Pending) -> Taken {
         for (id, open) in &mut self.shards {
             open.last = Some(batch.shards.get(id).unwrap_or(&open.position).clone());
@@ -326,7 +326,8 @@ impl<S: Stream> Reading<S> {
                 () = self.read() => {}
                 () = tokio::time::sleep_until(say) => {
                     for (shard, _) in self.shards.iter().filter(|(_, open)| !open.is_read()).take(3) {
-                        tracing::error!(%input, "the batch {} can't be read again: {shard}: {}", batch.id, self.why(shard));
+                        let why = self.why(shard);
+                        tracing::error!(%input, id = batch.id, "a batch can't be read again: {shard}: {why}");
                     }
                     say = Instant::now() + TOO_LONG;
                 }
@@ -381,8 +382,8 @@ impl<S: Stream> Reading<S> {
         std::mem::take(&mut self.taken)
     }
 
-    /// The call that has failed for the longest time, each time that it was made: of what, why, and for how long. That others
-    /// read a shard as well is no failure.
+    /// The call that has failed for the longest time, each time that it was made: of what, why, and for how long. That
+    /// others read a shard as well is no failure.
     pub(super) fn failing(&self) -> Option<(&str, &Problem, Duration)> {
         let shards = self.shards.iter().filter_map(|(id, open)| Some((&**id, open.failing.as_ref()?)));
         let shards = shards.filter(|(_, failing)| failing.problem != Problem::Busy);
@@ -910,8 +911,8 @@ mod tests {
         }
     }
 
-    /// The clocks of a stream's machines differ, so the first record of a shard can have an earlier time than the last one
-    /// of the shard that it was made from. It counts as the later one all the same.
+    /// The clocks of a stream's machines differ, so the first record of a shard can have an earlier time than the last
+    /// one of the shard that it was made from. It counts as the later one all the same.
     #[tokio::test(start_paused = true)]
     async fn the_records_after_a_split_are_the_later_ones() {
         let (stream, clock) = stream(1, 24 * 3_600 * SECOND);

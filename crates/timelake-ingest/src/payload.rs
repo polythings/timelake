@@ -103,9 +103,9 @@ pub struct Batch {
     pub(crate) partition: Option<String>,
     /// Asked before the batch is written.
     pub(crate) claim: Option<Arc<dyn Claim>>,
-    /// Set if nothing of the batch is written, since its messages take too much memory together. Without this, those for
-    /// which there is no room left are dead letters, also if they would fit alone. If there are no messages, somebody has
-    /// found out before that they take too much.
+    /// Set if nothing of the batch is written, since its messages take too much memory together. Without this, those
+    /// for which there is no room left are dead letters, also if they would fit alone. If there are no messages,
+    /// somebody has found out before that they take too much.
     pub(crate) too_large: Option<Arc<AtomicBool>>,
 }
 

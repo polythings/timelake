@@ -162,8 +162,9 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     it isn't there, as commits are. A drop deletes them, so for a new table of that name reading begins at `start`. The
     process that wrote the newest one reads. A file names the next batch, with where its records end in each shard and
     which gaps it found, before the batch goes to the table. Whoever takes over reads it again and sends it under the
-    same id. One file more comes within 10 s of a commit (a third of `takeover_after`), and says that the batch is in
-    the table.
+    same id. The next file says that the batch is in the table. It comes with the next batch, or within 15 s of the
+    last one by default: after one and a half times `max_age`, so that a stream with records all the time gets one file
+    for each batch, but after no less than a third and no more than half of `takeover_after`.
   - **Rows can be there twice** as long as the table knows a batch only by an id that it forgets (#48): if a process
     ends between a commit and that file, and none reads on until the table has forgotten the id, or if one stands still
     between its last look at the files and the commit for that long. With `dedup` on, queries return them once. The
@@ -188,7 +189,8 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     written, and nothing is rejected: the input halves the batch, stores the first half in its files with an id of its
     own, and learns from it how large the next ones may be. Before that, the table is asked whether it has the whole
     batch, from a process with a higher limit. A single record isn't split. If a producer library has packed so many
-    into it that their rows don't fit, those without room are dead letters.
+    into it that their rows don't fit, those without room are dead letters. A packed record can have six bytes and
+    takes some hundred in memory, so one with too many of them is a dead letter as a whole.
   - **A time to begin at is a place in the stream, not a filter.** Kinesis starts at the first record that arrived then
     or later. Its times are approximate, and records behind that one can have arrived a few ms earlier. They count, or
     a batch wouldn't have the same records when it is read again, and a later value could be left out for an earlier
@@ -212,7 +214,9 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     one. A shard that isn't listed any more is only given up as deleted if the stream says so for that shard.
   - **A reader that gets nowhere says so.** A shard of which nothing comes into the table for 10 minutes, although this
     process reads, is an error in the log with the reason, and in the metric `stream_stalled_shards`. A call that fails
-    for a minute is in the log, too.
+    for a minute, for the list or for any shard, is in the log and in `stats().failing`, too, and `/ready` says no. A
+    shard that others read too much of isn't such a failure. The process keeps its place all the same, so one that
+    stands by doesn't take over ([#554](https://github.com/polythings/timelake/issues/554)).
   - **The model** (`model.rs`) runs these parts as they are, with a stream, a store, and a clock that are made up.
     Processes end or stand still at each step, for longer than the table remembers ids, and thousands of random
     histories have splits, merges, refused calls, lists of shards that are late, records that expire, a retention that

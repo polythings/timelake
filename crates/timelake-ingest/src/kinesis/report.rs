@@ -121,8 +121,8 @@ impl Reporter {
         match last.filter(|(_, until)| **until < self.clock.now().saturating_sub(retention / 2)) {
             Some((shard, until)) if self.late.now() => tracing::error!(
                 input = %self.settings.name,
-                "the table has records of {shard} only until {}, and the stream deletes them after {:?}: more than half \
-                 of that has passed",
+                "the table has records of {shard} only until {}, and the stream deletes them after {:?}: more than \
+                 half of that has passed",
                 time(*until),
                 Duration::from_millis(retention.unsigned_abs()),
             ),

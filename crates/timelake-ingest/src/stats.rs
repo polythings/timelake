@@ -49,8 +49,8 @@ pub struct Stats {
     /// The rules that nothing is compared with now, each with the reason: the table has lost a column that the rule
     /// reads, or that column has a type now that the rule can't use.
     pub failing_rules: BTreeMap<String, String>,
-    /// The failure being retried now, or what stopped the pipeline, if there is one. A call to a stream counts once it has
-    /// failed for a minute.
+    /// The failure being retried now, or what stopped the pipeline, if there is one. A call to a stream counts once it
+    /// has failed for a minute.
     pub failing: Option<String>,
     /// Batches accepted and not committed yet.
     pub held_batches: usize,

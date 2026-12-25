@@ -73,7 +73,8 @@ impl Kept {
         Self { since, perhaps_since: self.perhaps_since.max(perhaps_since), retention }
     }
 
-    /// What is known once the stream has a record that arrived at `time` (ms). It deletes by age, whatever the shard is.
+    /// What is known once the stream has a record that arrived at `time` (ms). It deletes by age, whatever the shard
+    /// is.
     fn has(self, time: i64) -> Self {
         Self { perhaps_since: self.perhaps_since.min(time).max(self.since), ..self }
     }
@@ -165,8 +166,8 @@ impl<S: Stream> Looks<S> {
         Ok(self.known())
     }
 
-    /// What the stream had deleted of `shard` behind `place` by the time that an answer came with the records from there
-    /// on. It is only looked for after that, or it could be deleted in between.
+    /// What the stream had deleted of `shard` behind `place` by the time that an answer came with the records from
+    /// there on. It is only looked for after that, or it could be deleted in between.
     pub(super) async fn lost(&self, shard: &str, place: &Place) -> Result<Vec<Lost>, Problem> {
         let before = self.known();
         if !before.can_have_deleted(place.read_until, self.clock.now()) {
@@ -187,7 +188,8 @@ impl<S: Stream> Looks<S> {
         let mut lost = known.kept.lost_after(place.read_until);
         let deleted = known.kept.perhaps_since.saturating_add(millis(CLOCKS_DIFFER));
         if lost.is_empty() && last.is_some() && place.last_at >= deleted {
-            // By all that was seen, it would still be there. So the stream kept its records for a shorter time meanwhile.
+            // By all that was seen, it would still be there. So the stream kept its records for a shorter time
+            // meanwhile.
             let latest = known.latest_deleted(self.clock.now());
             lost.push(Lost { times: (place.read_until, latest.max(place.read_until)), certain: false });
         }
