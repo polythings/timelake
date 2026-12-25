@@ -324,6 +324,19 @@ async fn a_device_that_was_offline_raises_its_alarms_when_its_readings_arrive() 
     assert_eq!((pipeline.stats().rule_skips, other.stats().rule_skips), (0, 0));
 }
 
+/// Such a device sends what it measures now first, and what it kept after that: this is stored, but late.
+#[tokio::test]
+async fn readings_that_were_kept_raise_nothing_after_a_newer_one() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, HOT)).await.unwrap();
+    commit(&pipeline, ndjson(&[reading("a", 0, 20.0)])).await;
+    commit(&pipeline, ndjson(&[reading("a", 1_800, 90.0), reading("a", 60, 95.0)])).await;
+    commit(&pipeline, ndjson(&[reading("a", 120, 20.0), reading("a", 180, 99.0)])).await;
+    commit(&pipeline, ndjson(&[reading("a", 1_860, 20.0)])).await;
+    assert_eq!(events(&dir).await, ["1800 raised hot a 1800 90.0", "1860 cleared hot a 1860 20.0"]);
+    assert_eq!((pipeline.stats().rule_skips, count(&dir, "SELECT count(*) FROM iot.r").await), (3, 6));
+}
+
 /// Processes that share a source by its parts each write the state of theirs.
 #[tokio::test]
 async fn each_part_of_a_source_has_its_own_state() {

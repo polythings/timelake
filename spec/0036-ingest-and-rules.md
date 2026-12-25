@@ -3,7 +3,7 @@ number: 36
 title: Ingestion and rules
 area: Services
 status: in-progress
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [unreleased]
 related: [2, 11, 14, 37, 42]
 issues: [48, 109, 110, 270, 426, 446, 450]
@@ -11,7 +11,7 @@ issues: [48, 109, 110, 270, 426, 446, 450]
 
 # 36. Ingestion and rules
 
-**In progress** · updated 2026-12-24 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-25 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 11](0011-appends.md), [spec 14](0014-hot-tier.md), [spec 37](0037-data-to-events.md), [spec 42](0042-edge-gateway.md)
 
 ## Summary
@@ -190,8 +190,10 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
     ([numbers](https://github.com/polythings/timelake/issues/110#issuecomment-8052536391)). With 100,000 series, the
     default of `max_rule_series`, and three rules, a file has 0.4 to 1.8 MB, depending on the values, and the rules add
     0.2 s to a commit with a row of each series, on a laptop's disk. With a million it is 5 to 15 MB and 2 s.
-- **When a Kinesis shard is split**, the state of the closed shard isn't carried over: the new shards begin anew, and an
-  event that was open is raised again under a new `incident`. Carrying it over is left for the Kinesis input.
+- **When a Kinesis shard is split**, nothing has to change for the rules if the state is about the whole stream. The
+  Kinesis input (#450) reads all shards in one process and has one part, `_all`. Who gives each shard a part of its own
+  (`Batch::with_partition`) begins anew in the new shards, and an event that was open is raised again under a new
+  `incident`.
 - **Missing data** is found by a sweep in the pipeline, every `check_every`, or by `Pipeline::sweep()` in a process that a
   schedule starts. It compares the newest row of each series, from the last-value index, with the clock. The time of
   the event is that of the last row and `after`, not that of the sweep, so it doesn't matter when or how often a sweep
@@ -217,8 +219,8 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
 | ID | Decision | Status |
 |---|---|---|
 | D11 | Ingestion is a library-first pipeline (ingest + rules) deployable embedded, as AWS Lambda, as a container, or at the edge ([spec 36](0036-ingest-and-rules.md)) | Accepted |
-| D34 | A rule is a preset in the YAML file, or a condition in SQL on one row; not a language of its own, and not a whole query (#109) | Proposed |
-| D35 | What the rules remember is a Parquet file per pipeline and part of the source, in the table's folder, each version under a new number (#110). It is written with the events that were found, before they go to their table | Proposed |
+| D34 | A rule is a preset in the YAML file, or a condition in SQL on one row; not a language of its own, and not a whole query (#109) | Accepted |
+| D35 | What the rules remember is a Parquet file per pipeline and part of the source, in the table's folder, each version under a new number (#110). It is written with the events that were found, before they go to their table | Accepted |
 
 - **Commit every 10 s by default**, not the 60 s first planned: a sender waits for the commit, and HTTP clients give up
   after about 30 s. It costs six times the commits; `buffer.max_age` changes it.
@@ -233,8 +235,8 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
 - [#270](https://github.com/polythings/timelake/issues/270) Question: which defaults and settings `timelake-ingest` should have
 - [#446](https://github.com/polythings/timelake/issues/446) Acknowledge after the commit, not after the compaction that follows it
 - [#450](https://github.com/polythings/timelake/issues/450) Question: where the Kinesis input keeps how far it has read
-- [#109](https://github.com/polythings/timelake/issues/109) Question: rule engine scope, a rules DSL or YAML presets with a SQL escape hatch (D34, proposed)
-- [#110](https://github.com/polythings/timelake/issues/110) Question: rule state on Lambda, and the sweep cadence for heartbeat rules (D35, proposed; the cadence is a setting)
+- [#109](https://github.com/polythings/timelake/issues/109) Question: rule engine scope, a rules DSL or YAML presets with a SQL escape hatch (D34)
+- [#110](https://github.com/polythings/timelake/issues/110) Question: rule state on Lambda, and the sweep cadence for heartbeat rules (D35; the cadence is a setting)
 
 ## History
 
@@ -251,3 +253,4 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
 - 2026-12-24: the lines of one point are one row (#424)
 - 2026-12-24: the program `timelake-ingest`, with health, metrics, and a stop that commits
 - 2026-12-24: rules: range, rate of change, flatline, missing data, and conditions in SQL; events table and state
+- 2026-12-25: D34 and D35 accepted

@@ -3,7 +3,7 @@ number: 37
 title: Data to events
 area: Services
 status: in-progress
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [unreleased]
 related: [36, 39]
 issues: [109, 110, 113]
@@ -11,7 +11,7 @@ issues: [109, 110, 113]
 
 # 37. Data to events
 
-**In progress** · updated 2026-12-24 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-25 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 36](0036-ingest-and-rules.md), [spec 39](0039-computed-metrics.md)
 
 ## Summary
@@ -37,7 +37,7 @@ Turn incoming data into events and publish them into whatever event system the u
 
 | ID | Decision | Status |
 |---|---|---|
-| D36 | An incident is two events with ids of their own and an `incident` in common; the ids are made from what the event is about, never from when it was found | Proposed |
+| D36 | An incident is two events with ids of their own and an `incident` in common; the ids are made from what the event is about, never from when it was found | Accepted |
 
 ## Open questions and issues
 
@@ -51,3 +51,4 @@ Turn incoming data into events and publish them into whatever event system the u
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 38; specs regrouped one per feature, with milestones on the roadmap.
 - 2026-12-24: the events table of the rules (spec 36), with ids and incidents
+- 2026-12-25: D36 accepted
