@@ -27,7 +27,10 @@ timelake-format.workspace = true
 timelake-service.workspace = true
 anyhow = { workspace = true, optional = true }
 axum.workspace = true
+bytes.workspace = true
 clap = { workspace = true, optional = true }
+futures.workspace = true
+iceberg.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -36,9 +39,13 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
+async-trait.workspace = true
 http-body-util.workspace = true
+object_store.workspace = true
+parquet.workspace = true
 tempfile.workspace = true
 tower.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true
