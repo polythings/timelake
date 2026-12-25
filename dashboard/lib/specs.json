@@ -317,7 +317,7 @@
     "title": "Newest-first scans",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-10-19",
+    "updated": "2026-12-24",
     "versions": ["0.7.0", "unreleased"],
     "summary": "`ORDER BY time DESC LIMIT k`, and the k newest buckets of a `GROUP BY time_bucket(…)`, read time partitions newest first and stop once older partitions can't hold a row of the answer. \"The latest readings before a time\" and \"the last few buckets\" stop scanning the whole table.",
     "related": [21, 27],

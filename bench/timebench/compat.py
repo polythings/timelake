@@ -898,7 +898,7 @@ def newest_rows(kind: Kind, name: Mapping[str, str], limit: int) -> Question:
 def newest_with(name: Mapping[str, str], column: str, value: str, limit: int) -> Question:
     """The newest rows with a value, which at most one row may have at any time.
 
-    The query sorts by nothing but the time: only then are the newest partitions read first.
+    The query sorts by nothing but the time: only then does Timelake 0.7.0 read the newest partitions first.
     """
     return Question(
         f"newest of {column} {value}",
