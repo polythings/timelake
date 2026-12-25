@@ -154,10 +154,22 @@ impl Table {
         self.maintain_this(MaintainOptions::inline(self.contract(), commits, appended, now_ms)).await
     }
 
+    /// Whether the table's history has the append with this [`batch_id`](AppendOptions::batch_id), as an append looks
+    /// for it: another one with the id writes nothing. Whether its rows can still be read is another question, which
+    /// [`Table::rows_of_batch`] answers.
+    pub fn has_batch(&self, batch_id: &str) -> bool {
+        snapshot_of_batch(self, batch_id).is_some()
+    }
+
     /// The rows that the append with this [`batch_id`](AppendOptions::batch_id) wrote, in the table's present schema and
     /// in no particular order: also those that were replaced by later ones, or dropped since. They come from the
-    /// files that it wrote, which the table keeps as long as the append's snapshot, also after a compaction. `None`
-    /// if the snapshot isn't in the table's history, or has expired and its files are gone.
+    /// files that it wrote, which the table keeps as long as the append's snapshot, also after a compaction.
+    ///
+    /// `None` if they can't be told from the table's other rows, which doesn't mean that the table doesn't have them:
+    /// - The table's history doesn't have the append ([`Table::has_batch`] is false): there was none, or its snapshot
+    ///   has expired.
+    /// - This version of the table has it, but is from before its snapshot expired, and the files are gone
+    ///   ([`Table::has_batch`] is true).
     pub async fn rows_of_batch(&self, batch_id: &str) -> Result<Option<Vec<RecordBatch>>> {
         let Some(snapshot) = snapshot_of_batch(self, batch_id) else { return Ok(None) };
         match self.rows_added_by(snapshot).await {
@@ -464,6 +476,7 @@ mod tests {
             assert_eq!(rows(t, "one").await.unwrap(), ["2026-01-01T00:00:00Z 1 1.0", "2026-01-02T00:00:00Z 2 3.0"]);
             assert_eq!(rows(t, "two").await.unwrap(), ["2026-01-01T00:00:00Z 1 9.0", "2026-01-01T00:00:00Z 3 4.0"]);
             assert!(rows(t, "three").await.is_none());
+            assert_eq!(["one", "two", "three"].map(|id| t.has_batch(id)), [true, true, false]);
         }
 
         // At most the manifest list and the manifest, and of each of its two files the end and the rows.
@@ -480,7 +493,8 @@ mod tests {
         assert!(!is_about_a_missing_file(&error), "{error:?}");
         store.heal();
         assert!(rows(&reopened, "one").await.is_some());
-        // The files of an expired snapshot are deleted, also if this is a version from before that.
+        // The files of an expired snapshot are deleted, also if this is a version from before that. It knows that the
+        // table has the batch, and that isn't written again.
         let stale = crate::testing::reopen(&store).table("iot.r").await.unwrap();
         let live: Vec<_> = stale.files().await.unwrap().iter().map(|f| f.data_file.file_path().to_string()).collect();
         for path in store.paths().await {
@@ -488,7 +502,9 @@ mod tests {
                 store.delete(&path.as_str().into()).await.unwrap();
             }
         }
-        assert!(rows(&stale, "one").await.is_none());
+        assert_eq!((rows(&stale, "one").await, stale.has_batch("one")), (None, true));
+        let (_, again) = stale.append(&[batch(&[(T0, 1, 1.0)])], named("one")).await.unwrap();
+        assert!(again.commit.duplicate);
     }
 
     #[tokio::test]

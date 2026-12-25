@@ -141,11 +141,11 @@ class S3Endpoint:
             return cast("ProxyStats", json.load(response))
 
 
-PROXY = S3Endpoint("localhost:59100", admin="localhost:59101")
+PROXY = S3Endpoint("localhost:29100", admin="localhost:29101")
 """The counting proxy that measured runs go through (``BenchConfig.proxy`` by default)."""
-PROBE_PROXY = S3Endpoint("localhost:59102")
+PROBE_PROXY = S3Endpoint("localhost:29102")
 """The counting proxy's uncounted listener (``-listen-uncounted``): the same latency, but requests that run beside a
 measured phase, such as probes while a system ingests, stay out of its counts."""
-SETUP_PROXY = S3Endpoint("localhost:59000")
+SETUP_PROXY = S3Endpoint("localhost:29000")
 """Setup work (loading data, listing sizes) that must not show up in the counts: an uncounted proxy on AWS,
 RustFS itself locally."""

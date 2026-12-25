@@ -136,17 +136,6 @@ impl Rules {
         !self.readings.is_empty()
     }
 
-    /// For each of `batches`, whether its rows are news to the rules, going by their state of `part`.
-    pub(crate) async fn are_new(&self, part: &str, batches: &[Arc<[RecordBatch]>]) -> Result<Vec<bool>, AppendError> {
-        let known = self.journal.read(part).await?;
-        let now = Utc::now().timestamp_micros();
-        // What can't be told is found out by looking at the rows.
-        let are_new = batches.iter().map(|rows| guarded(|| self.is_new(rows, &known.state, now)).unwrap_or(true));
-        let are_new = are_new.collect();
-        self.journal.keep(part, known);
-        Ok(are_new)
-    }
-
     /// The rows of a batch that was sent again and accepted at `received_at` (µs), as the table has them: `stored`,
     /// or `None` if they can't be told from others any more. In the order of `sent`, which `stored` has lost.
     pub(crate) fn as_stored(
@@ -156,7 +145,7 @@ impl Rules {
         received_at: i64,
     ) -> Vec<RecordBatch> {
         let found = guarded(|| match stored {
-            Some(stored) => self.found_again(sent, stored),
+            Some(stored) => self.found_again(sent, stored, received_at),
             None => self.with_times_of_their_own(sent, received_at),
         });
         found.unwrap_or_else(|why| {
