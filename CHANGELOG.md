@@ -717,6 +717,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   naming the column; it used to be written as NULL or truncated without a word. Conversions that are never exact, such
   as a boolean or a timestamp to an integer, are an error too. The same goes for values inside structs, lists of any
   kind, and maps, and for two keys of a map that would become the same one. The architecture page lists what converts.
+- The docs on the website say above every page which release is the latest, and that they describe the development
+  version, as long as something is unreleased. Settings that no release has yet are marked, and the Querying page says
+  which of its functions 0.7.0 has.
 - The website's Spec section opens on the first spec, with every spec in the sidebar (and in the menu on phones),
   instead of a list page. Spec pages are wider, and table cells break long words only when they don't fit.
 - The website's roadmap is a board with a column per status and a small card per milestone; a milestone's page has no
