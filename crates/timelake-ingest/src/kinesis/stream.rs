@@ -26,6 +26,7 @@ pub(super) trait Stream: Send + Sync + 'static {
 pub(super) struct Description {
     /// Tells the stream from another one that had its name before.
     pub id: String,
+    pub created_at: i64,
     /// How long it keeps records.
     pub retention: Duration,
 }
