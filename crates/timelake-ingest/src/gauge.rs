@@ -31,6 +31,11 @@ impl Gauge {
         *self.lock()
     }
 
+    /// Whether the batches take more than they may, since they did not when they were accepted.
+    pub(crate) fn is_over(&self) -> bool {
+        self.held().bytes > self.limits.max_held_bytes
+    }
+
     /// Room for one more batch of `bytes`, or why there is none.
     pub(crate) fn admit(self: &Arc<Self>, bytes: usize) -> Result<Share, PushError> {
         self.place(bytes, bytes)

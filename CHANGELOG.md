@@ -62,6 +62,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   gzip or zstd. A request is answered once its rows are committed, with 429 when the pipeline is full, and with 503 when
   the commit takes too long. It listens on localhost by default, and other addresses need a bearer token. Lines of one
   request with the same measurement, tags, and time make one row, as in InfluxDB.
+- `timelake-ingest` reads records that are inside a JSON message: in an envelope (`decode.envelope`), as AWS IoT Core
+  rules make them, also as base64 and compressed, and in an array next to the fields they share (`decode.records`). A
+  rejected one is a dead letter by itself, with what was around it.
 - `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
   told to stop, it commits what it holds and answers the requests that wait for it.
 - Rules in `timelake-ingest` ([docs](https://timelake.dev/docs/ingestion#rules)): a value over or under a limit with
@@ -776,6 +779,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Compaction with a byte limit, as the TypeScript writer runs it after appends, could rewrite the same files each time
   and get nowhere. That needed a partition with more than 24 files, one of which another program had written unsorted
   (#359).
+- `timelake::flush()` waits for the writes in the background that were started before it. It also waited for those of
+  commits that came later, and had no end in a program that commits all the time.
 
 ### Changed
 
@@ -876,6 +881,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `groupby-orderby-limit`: 254 → 115 ms.
 - Appends to tables with many series extend the last-value index by merging it with the append's newest rows instead
   of sorting both: a 100,000-row append to a table of 1,000,000 series takes 171 ms instead of 264 ms.
+- Sorting an append takes a half to a tenth of the time from 100,000 rows on, and about 60% of it for rows that come in
+  order already: the rows go into buckets by partition and series, and only the times in a bucket are sorted. The engine
+  copies the sorted columns with several threads. `timelake import` takes 1.8 s instead of 7.6 s for 10 million rows of
+  Parquet, and 1.3 s instead of 3.6 s for 5 million rows of CSV. For 1,000 rows, the sort takes 37 to 70% of the time,
+  and for 200 rows 65 to 91%. Fewer than 128 rows are compared as before. If they aren't in order, that takes up to
+  0.4 µs longer, of about 5 ms for the append ([#515](https://github.com/polythings/timelake/issues/515)).
 - When several rollups could answer a query, the widest is used. A rollup answers time-weighted averages, integrals
   and counters only where it holds 32 readings or more per row, `m4` and gaps at 4: daily time-weighted means from a
   1-minute rollup of one-second readings took 3.6 s, against 2.0 s from the readings, and now read the readings.

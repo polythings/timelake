@@ -27,6 +27,7 @@ head = [
 write = [
     "dep:arrow-arith",
     "dep:arrow-array",
+    "dep:arrow-buffer",
     "dep:arrow-cast",
     "dep:arrow-ord",
     "dep:arrow-row",
@@ -54,6 +55,7 @@ loko-random = { workspace = true, optional = true }
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 arrow-arith = { version = "59.3", optional = true }
 arrow-array = { version = "59.3", optional = true }
+arrow-buffer = { version = "59.3", optional = true }
 arrow-cast = { version = "59.3", optional = true }
 arrow-ipc = { version = "59.3", default-features = false, features = ["zstd"], optional = true }
 arrow-json = { version = "59.3", optional = true }
