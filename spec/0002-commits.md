@@ -254,7 +254,9 @@ mostly only added a file.
 - **After "already exists",** when the file read back is another writer's, the attempt asks for no listing: the next one
   loads the newest version anyway, and the check judges by that, with the rules above. Only if that one doesn't tell, it
   reads version N+2. If the commit is in the table, it's done. That is the case of a write that was doubled on the way,
-  whose version has expired since, and whose number another writer has taken. If the time for attempts is up, the writer
+  whose version has expired since, and whose number another writer has taken. The commit ends there and then, also if
+  its snapshot has expired in the newest version and only N+2 shows it: another attempt would write the rows again, and
+  the files that this one left would be deleted though the table uses them. If the time for attempts is up, the writer
   loads the newest version once more for the check, before it reports that. An expiry has no snapshot of its own, so it
   just begins again on the newest version.
 - **Files of a lost attempt** that the next one doesn't use are deleted beside the next one, once the newest version is

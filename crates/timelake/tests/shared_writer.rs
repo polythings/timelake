@@ -4446,6 +4446,85 @@ async fn shared_version_put_twice_whose_name_another_one_has_is_a_commit() {
     }
 }
 
+/// What others do once version `version` + 1 of `iot.r` has landed: they commit an append and four more versions, of which
+/// the last one expires that version. Then the file of a writer that was as far behind gets its number: another change of
+/// the same version.
+fn others_after(dir: &Path, version: u64) -> impl Future<Output = ()> + Send + use<> {
+    let (dir, file) = (dir.to_path_buf(), metadata_file(dir, version));
+    async move {
+        let mut behind: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        behind["last-updated-ms"] = (behind["last-updated-ms"].as_i64().unwrap() + 7).into();
+        let mut t = append_values(open(&dir).table("iot.r").await.unwrap(), 100..101).await;
+        for retention in ["1000d", "2000d", "3000d"] {
+            t = t.set_properties(&[("retention", Some(retention))]).await.unwrap();
+        }
+        t.maintain(expire_only()).await.unwrap();
+        timelake::flush().await;
+        let own = metadata_file(&dir, version + 1);
+        assert!(!own.exists());
+        std::fs::write(own, serde_json::to_vec(&behind).unwrap()).unwrap();
+    }
+}
+
+/// The metadata file of version `version` of `iot.r`.
+fn metadata_file(dir: &Path, version: u64) -> PathBuf {
+    dir.join(format!("iot/r/metadata/v{version}.metadata.json"))
+}
+
+/// Merges the small files of the table.
+async fn shared_compact(host: &EngineHost, state: TableState) -> Result<TableState, WriteError> {
+    let compact = MaintainOptions { retention: false, expire: false, ..MaintainOptions::default() };
+    timelake_format::maintain::maintain(&host, state, &compact).await.map(|(state, _)| state)
+}
+
+/// The version was put twice, and expired in between, with its snapshot. Another writer's file has its number, and only
+/// the version after it, whose file is still there, says that it was the table's. The commit is done: another attempt
+/// would write the rows of an append again, and delete files that the table uses.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_version_put_twice_that_only_the_next_one_shows_is_a_commit() {
+    for (compacts, timeout) in [(false, "1m"), (false, "0s"), (true, "1m"), (true, "0s")] {
+        let case = format!("compaction: {compacts}, time limit: {timeout}");
+        let (dir, lake) = temp_lake();
+        let t = expiring_table(&lake, 1, 8).await;
+        let settings = [("commit-timeout", Some(timeout)), ("write.metadata.previous-versions-max", Some("3"))];
+        let t = t.set_properties(&settings).await.unwrap();
+        timelake::flush().await;
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let version = state.version;
+        host.faults.metadata_put.store(METADATA_LANDS_THEN_LOSES, Ordering::Relaxed);
+        host.faults.after_metadata_put.set(others_after(dir.path(), version));
+
+        let written = if compacts { shared_compact(&host, state).await } else { shared_append(&host, &state, 8).await };
+        let written = written.unwrap_or_else(|e| panic!("{case}: {e}"));
+
+        // That is the situation: version + 1 is another writer's, version + 2 has the snapshot, and the newest one hasn't.
+        let has_it = |version| {
+            let metadata: Value =
+                serde_json::from_slice(&std::fs::read(metadata_file(dir.path(), version)).unwrap()).unwrap();
+            metadata["snapshots"].as_array().unwrap().iter().any(|snapshot| snapshot["sequence-number"] == 9)
+        };
+        let there = [version + 1, version + 2, version + 6].map(has_it);
+        assert_eq!(there, [false, true, false], "{case}");
+
+        let expected = expected((0..if compacts { 8 } else { 9 }).chain([100]));
+        assert_eq!(values(dir.path()).await, expected, "{case}");
+        std::fs::remove_file(metadata_file(dir.path(), version + 1)).unwrap();
+        let newest = open(dir.path()).table("iot.r").await.unwrap();
+        let mut manifests: Vec<_> =
+            newest.manifests().await.unwrap().iter().map(|manifest| manifest.manifest_path.clone()).collect();
+        manifests.sort();
+        assert!(manifests.is_sorted_by(|a, b| a < b), "{case}: {manifests:?}");
+        for manifest in manifests {
+            assert!(lake.storage().exists(&manifest).await.unwrap(), "{case}: {manifest}");
+        }
+        assert_eq!((written.version, metadata_file(dir.path(), version + 7).exists()), (version + 6, false), "{case}");
+        // The table can be written to after that.
+        shared_append(&host, &written, 9).await.unwrap();
+        assert_eq!(values(dir.path()).await.len(), expected.len() + 1, "{case}");
+    }
+}
+
 /// "Already exists" and another writer's file look like a lost race. The outcome is unknown all the same if the snapshot
 /// has expired as well (#518), or the newest version can't be read. A compaction would delete the only copy of its rows,
 /// and an append write them again.
@@ -4461,35 +4540,18 @@ async fn shared_version_put_twice_is_an_unknown_outcome_with_another_writers_in_
         timelake::flush().await;
         let host = EngineHost::new(&lake);
         let state = TableState::load(&&host, t.location()).await.unwrap();
-        let file = |v: u64| dir.path().join(format!("iot/r/metadata/v{v}.metadata.json"));
-        let own = file(state.version + 1);
-        // Another change of the same version.
-        let mut behind: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(file(state.version)).unwrap()).unwrap();
-        behind["last-updated-ms"] = (behind["last-updated-ms"].as_i64().unwrap() + 7).into();
+        let others = others_after(dir.path(), state.version);
         host.faults.metadata_put.store(METADATA_LANDS_THEN_LOSES, Ordering::Relaxed);
-        let (path, faults) = (dir.path().to_path_buf(), host.faults.clone());
+        let faults = host.faults.clone();
         host.faults.after_metadata_put.set(async move {
-            let mut t = append_values(open(&path).table("iot.r").await.unwrap(), 100..101).await;
-            for retention in ["1000d", "2000d", "3000d"] {
-                t = t.set_properties(&[("retention", Some(retention))]).await.unwrap();
-            }
-            t.maintain(expire_only()).await.unwrap();
-            timelake::flush().await;
-            assert!(!own.exists());
-            std::fs::write(own, serde_json::to_vec(&behind).unwrap()).unwrap();
+            others.await;
             if down {
                 // The next request reads the version back.
                 faults.stays_down.store(true, Ordering::Relaxed);
                 faults.fail_operation.store(faults.operations.load(Ordering::Relaxed) + 2, Ordering::Relaxed);
             }
         });
-        let written = if compacts {
-            let compact = MaintainOptions { retention: false, expire: false, ..MaintainOptions::default() };
-            timelake_format::maintain::maintain(&&host, state, &compact).await.map(|(state, _)| state)
-        } else {
-            shared_append(&host, &state, 8).await
-        };
+        let written = if compacts { shared_compact(&host, state).await } else { shared_append(&host, &state, 8).await };
         let written = written.map(|t| t.version);
         match written {
             Ok(_) => assert!(!expired && !down, "{case}: {written:?}"),

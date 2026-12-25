@@ -539,10 +539,7 @@ async fn commit_written<H: Host, S: BuildHasher>(
     let mut attempts = Attempts::new(host, &base);
     loop {
         if let Some(snapshot_id) = kept.committed_in(&base.metadata) {
-            // The table uses what that attempt has written, and only its files say which of it.
-            written.clear();
-            let info = attempts.ended(host, &base, snapshot_id, false);
-            return Ok((base, info));
+            return Ok(attempts.found(host, base, snapshot_id, written));
         }
         if let Some(id) = change.batch_id(props)
             && base.metadata.history_has_batch(id)
@@ -561,7 +558,12 @@ async fn commit_written<H: Host, S: BuildHasher>(
                 return Ok((*table, info));
             }
             Attempt::Lost(None) => attempts.lost(host, &base).await?,
-            Attempt::Lost(Some(new)) => after_refusal(host, &base, new, &mut attempts).await?,
+            Attempt::Lost(Some(new)) => match after_refusal(host, &base, new, &mut attempts).await? {
+                Refusal::Lost(newest) => newest,
+                Refusal::Committed(newest, snapshot_id) => {
+                    return Ok(attempts.found(host, newest, snapshot_id, written));
+                }
+            },
         };
     }
 }
@@ -582,6 +584,20 @@ impl Attempts {
     fn ended<H: Host>(&self, host: &H, table: &TableState, snapshot_id: i64, duplicate: bool) -> CommitInfo {
         let duration = self.elapsed(host);
         CommitInfo { snapshot_id, version: table.version, attempts: self.made, duration, duplicate }
+    }
+
+    /// The commit was made by an attempt that seemed to be lost: it is in `newest`, or its snapshot has expired there.
+    /// The table uses what the attempt has written, and only its files say which of it.
+    fn found<H: Host>(
+        &self,
+        host: &H,
+        newest: TableState,
+        snapshot_id: i64,
+        written: &mut Vec<String>,
+    ) -> (TableState, CommitInfo) {
+        written.clear();
+        let info = self.ended(host, &newest, snapshot_id, false);
+        (newest, info)
     }
 
     fn elapsed<H: Host>(&self, host: &H) -> Duration {
@@ -727,16 +743,24 @@ fn is_committed(base: &TableState, uri: &str, outcome: &Outcome, failure: Option
     }
 }
 
-/// The newest version of the table, loaded after another writer's file [refused](Published::Refused) version `new`, built
-/// on `base`: to try again on, or with the commit in it. An error if the time for more attempts is up, or if nothing shows
-/// what became of `new`.
+/// What became of a version that another writer's file [refused](Published::Refused), with the newest version.
+enum Refusal {
+    /// It was never the table's.
+    Lost(TableState),
+    /// It was the table's all the same, with the snapshot of this id. The newest version doesn't list that any more if it
+    /// has expired: then the version after the refused one told.
+    Committed(TableState, i64),
+}
+
+/// What became of version `new`, built on `base`, after another writer's file [refused](Published::Refused) it, by the
+/// newest version. An error if it was lost and the time for more attempts is up, or if nothing shows what became of it.
 async fn after_refusal<H: Host>(
     host: &H,
     base: &TableState,
     new: NewVersion,
     attempts: &mut Attempts,
-) -> WriteResult<TableState> {
-    let uri = metadata_uri(&base.location, new.id.version);
+) -> WriteResult<Refusal> {
+    let (uri, snapshot) = (metadata_uri(&base.location, new.id.version), new.snapshot);
     let unknown = |e: WriteError| WriteError::CommitUnknown(format!("{uri}: {e}"));
     let (newest, failed) = match attempts.lost(host, base).await {
         Ok(newest) => (Ok(newest), None),
@@ -748,8 +772,10 @@ async fn after_refusal<H: Host>(
     };
     let outcome = settle(host, base, &mut check).await.map_err(unknown)?;
     match (is_committed(base, &uri, &outcome, None)?, failed) {
+        // Every version that a commit makes has a snapshot of its own.
+        (true, _) => Ok(Refusal::Committed(newest.map_err(unknown)?, snapshot.map_or(0, |(id, _)| id))),
         (false, Some(e)) => Err(e),
-        _ => newest.map_err(unknown),
+        (false, None) => Ok(Refusal::Lost(newest.map_err(unknown)?)),
     }
 }
 
