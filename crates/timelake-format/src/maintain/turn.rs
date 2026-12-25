@@ -160,7 +160,8 @@ impl Turns {
     /// Whether to refresh a rollup that has the rows up to the commit `reflects`, and is due at `due_ms` (ms since the
     /// epoch).
     pub fn refresh(&self, due_ms: i64, reflects: Option<i64>) -> bool {
-        let new = reflects.map_or(i64::MIN, |reflects| reflects.saturating_add(1));
+        // A table's first commit is number 1.
+        let new = reflects.map_or(1, |reflects| reflects.saturating_add(1));
         if self.commits.iter().all(|c| c.sequence_number < new) {
             return false;
         }
@@ -418,7 +419,8 @@ mod tests {
         assert_eq!(who(&all[5..], &|t| t.refresh(0, Some(4))), [7, 8, 9, 10]);
         // Not due yet.
         assert_eq!(who(&all, &|t| t.refresh(11, None)), [0; 0]);
-        // It was never refreshed, and it isn't known since when it is due.
+        // It was never refreshed: since the first commit, or, if that isn't listed anymore, since an unknown one.
+        assert_eq!(who(&all, &|t| t.refresh(0, None)), [2]);
         assert_eq!(who(&all[1..], &|t| t.refresh(0, None)), [2, 4, 5, 7, 8, 9, 10]);
     }
 
