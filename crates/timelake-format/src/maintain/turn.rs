@@ -48,7 +48,10 @@ impl Maintains {
         }
     }
 
-    /// What the summary of an append with rows up to `newest_time` (µs since the epoch) says for the other writers.
+    /// What the summary of an append with rows up to `newest_time` (µs since the epoch) says for the other writers. That
+    /// time isn't cut off at the clock's: a commit of 10:00 with a row of 12:00 would say 10:00, and once the row's file
+    /// is merged, nothing would say from which commit on the table has rows of after 11:00. `Turns::cold_since` looks
+    /// at the times of the commits as well.
     pub fn summary(self, newest_time: Option<i64>) -> impl Iterator<Item = (String, String)> {
         let time = newest_time.map(|time| (summary::NEWEST_TIME.into(), time.to_string()));
         [(summary::MAINTAINS.into(), self.as_str().into())].into_iter().chain(time)
@@ -192,12 +195,23 @@ impl Turns {
         since.is_some_and(|i| self.any(Since::Commit(self.commits[i].sequence_number), |_| true))
     }
 
-    /// The commit with which data moved on from a partition, so that it is cold: the first with rows of the time `from`
-    /// or later. `i64::MIN` if it isn't known. `files` are those of the table.
+    /// The commit with which a partition became cold: from then on, the table has rows of the time `from` or later (µs
+    /// since the epoch), and that time has come. `i64::MIN` if it isn't known. `None` if it came after the last commit:
+    /// the next append is the first one that can merge the partition for that. `files` are those of the table.
+    pub(super) fn cold_since(&self, files: &[PlanFile<'_>], from: i64) -> Option<i64> {
+        let came = match self.passed(|ms| ms.saturating_mul(1000) >= from, i64::MIN)? {
+            Since::Commit(commit) => commit,
+            Since::Unknown => i64::MIN,
+        };
+        Some(self.moved_on(files, from).max(came))
+    }
+
+    /// The commit with which data moved on from a partition: the first with rows of the time `from` or later, also if they
+    /// are from the future. `i64::MIN` if it isn't known.
     ///
     /// Appends that do maintenance say how late their rows are. Of others, the files tell, but only until they are
     /// merged: a merged file has the number of the newest commit in it.
-    pub(super) fn moved_on(&self, files: &[PlanFile<'_>], from: i64) -> i64 {
+    fn moved_on(&self, files: &[PlanFile<'_>], from: i64) -> i64 {
         let late = |time: Option<i64>| time.is_some_and(|time| time >= from);
         let hot = || files.iter().filter(|f| late(f.newest_time));
         let oldest = hot().map(|f| f.sequence_number).min();
@@ -211,7 +225,7 @@ impl Turns {
     }
 
     /// Whether to merge files of a partition, the last of which the commit `ready` added. If the partition is cold,
-    /// `cold` is the commit that made it so ([`Turns::moved_on`]). `written` says whether the appends wrote to the
+    /// `cold` is the commit that made it so ([`Turns::cold_since`]). `written` says whether the appends wrote to the
     /// partition.
     pub(super) fn merge(&self, ready: i64, cold: Option<i64>, written: bool) -> bool {
         self.appended.0.iter().any(|append| {
@@ -384,6 +398,35 @@ mod tests {
         let none = commits(&"a".repeat(30), 1);
         assert_eq!(moved_on(&none, &[hot(5, 5), hot(8, 8)]), 5);
         assert_eq!(moved_on(&none, &[hot(5, 5), hot(8, 9)]), i64::MIN);
+    }
+
+    /// A row from the future doesn't make a partition cold before its time has come. Neither does the clock alone.
+    #[test]
+    fn a_partition_is_cold_once_its_time_has_come() {
+        let with_rows = |n: i64, time| PlanFile { sequence_number: n, added_by: n, newest_time: Some(time), ..file() };
+        let cold_since = |commits: &[PastCommit], file: PlanFile<'_>| {
+            Turns::new(commits.to_vec(), Appended::default()).cold_since(&[file], 12_000)
+        };
+        // Commit n is of the millisecond n, with a row of that time.
+        let mut all = commits(&"a".repeat(30), 1);
+        for commit in &mut all {
+            commit.newest_time = Some(commit.timestamp_ms * 1000);
+        }
+        assert_eq!(cold_since(&all, with_rows(30, 30_000)), Some(12));
+        // The second one has a row from far in the future. Its snapshot expires later.
+        all[1].newest_time = Some(i64::MAX);
+        let ahead = with_rows(2, i64::MAX);
+        for from in [0, 1, 2, 10] {
+            assert_eq!(cold_since(&all[from..], ahead), Some(12), "{from}");
+        }
+        assert_eq!(cold_since(&all[11..], ahead), Some(i64::MIN), "it can have been one that isn't listed");
+        assert_eq!(cold_since(&all[..11], ahead), None, "the time hasn't come");
+        // A backfill, by a clock that is far ahead of the rows.
+        for commit in &mut all {
+            commit.timestamp_ms += 1_000_000;
+        }
+        all[1].newest_time = Some(2_000);
+        assert_eq!(cold_since(&all, with_rows(12, 12_000)), Some(12));
     }
 
     #[test]
