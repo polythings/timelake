@@ -27,7 +27,7 @@ from timebench.queries import apply_dialect
 from timebench.report import Run, markdown
 from timebench.results import QueryRecord, append_jsonl, read_jsonl
 from timebench.s3 import PROBE_PROXY, PROXY, ProxyStats, S3Endpoint
-from timebench.systems import DIALECTS, System
+from timebench.systems import DIALECTS, System, look
 from timebench.systems.iceberg import Iceberg
 from timebench.systems.timescaledb import csv_chunks, pg_type
 from timebench.targets import Place, Target, Tuning
@@ -741,6 +741,8 @@ def test_a_client_counts_only_the_queries_that_finished_in_time(
     from timebench import worker
 
     class Fake:
+        libraries = ()
+
         @classmethod
         def open_reader(cls, *_: object) -> object:
             return lambda _sql: time.sleep(0.2)
@@ -772,6 +774,8 @@ def test_a_client_runs_its_queries_from_the_shared_start_for_the_given_seconds(
     ran: list[float] = []
 
     class Fake:
+        libraries = ()
+
         @classmethod
         def open_reader(cls, *_: object) -> object:
             return lambda _sql: (ran.append(time.time()), time.sleep(0.01))
@@ -856,9 +860,9 @@ def test_timelake_reader_settings_reach_the_python_reader(config: BenchConfig) -
     system.append("readings", batch)  # arrives twice
     place.save_state(system.state())
     count = "SELECT count(*) FROM readings"
-    assert Timelake.open_reader("timelake", place, place.load_state())(count).value == 120
+    assert look(Timelake.open_reader("timelake", place, place.load_state())(count)).value == 120
     ab = dataclasses.replace(place, config=dataclasses.replace(config, timelake_settings={"read_dedup": "false"}))
-    assert Timelake.open_reader("timelake", ab, place.load_state())(count).value == 240
+    assert look(Timelake.open_reader("timelake", ab, place.load_state())(count)).value == 240
 
 
 def test_timelake_deletes_by_itself_what_its_stats_say(config: BenchConfig) -> None:

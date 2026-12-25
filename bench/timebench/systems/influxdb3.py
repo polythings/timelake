@@ -14,13 +14,14 @@ import io
 import json
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import TYPE_CHECKING, Any, override
 
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from timebench.systems import UNKNOWN, Runner, System, arrow_result, database_name, server_versions
+from timebench.systems import UNKNOWN, Runner, System, database_name, server_versions
 from timebench.targets import Tuning
 
 if TYPE_CHECKING:
@@ -115,6 +116,7 @@ class InfluxDB3(System):
     readers = ("influxdb3",)
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
     server = True
+    libraries = ("pyarrow.dataset", "encodings.idna")  # reading Parquet, and connecting to a host by name
 
     def __init__(self, place: Place, namespace: str) -> None:
         super().__init__(place, namespace)
@@ -205,7 +207,7 @@ class InfluxDB3(System):
     @override
     @classmethod
     def open_reader(cls, reader: str, place: Place, state: dict[str, Any]) -> Runner:
-        return lambda sql: arrow_result(query(state["url"], state["database"], sql))
+        return partial(query, state["url"], state["database"])
 
 
 def influx_type(t: pa.DataType) -> str:
