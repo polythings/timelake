@@ -19,7 +19,7 @@ import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
 import pytest
 
-from timebench import harness
+from timebench import harness, waits
 from timebench.config import BenchConfig
 from timebench.cost import PRICES, phase_cost, query_cost, requests_cost, storage_month
 from timebench.live import Commit, Prober, lag
@@ -37,6 +37,7 @@ from timebench.workloads.tsbs import stream_windows, windows
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
 
+    from timebench.results import MemoryRecord
     from timebench.worker import Job
 
 START = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
@@ -174,6 +175,58 @@ def test_a_run_ingests_maintains_and_queries(system: str, config: BenchConfig) -
     assert records[-1]["mismatches"] == []
     report = markdown(Run(harness.RUNS / f"{header['id']}.jsonl"))
     assert "## Queries, maintained" in report
+
+
+class Clock:
+    """Stands in for ``time``: only moves when something says how long it takes."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def perf_counter(self) -> float:
+        """Seconds."""
+        return self.now
+
+    def process_time(self) -> float:
+        """No CPU time."""
+        return 0.0
+
+    def sleep(self, seconds: float) -> None:
+        """Takes that long."""
+        self.now += seconds
+
+
+@pytest.mark.parametrize("linux", [True, False])
+def test_the_slowest_commits_say_what_the_machine_waited_for(
+    linux: bool, monkeypatch: pytest.MonkeyPatch, config: BenchConfig
+) -> None:
+    clock = Clock()
+    spec = harness.RunSpec(config=config, workload=Tiny(), target=Target("local"), systems=["parquet"])
+    system = spec.system("parquet")
+    disk = 0.0
+
+    def append(_table: str, data: pa.Table) -> None:
+        nonlocal disk
+        slow = data.num_rows == 120 and data["value"][0].as_py() == 7  # the eighth hour
+        clock.sleep(4.25 if slow else 0.25)
+        disk += 4000 if slow else 0
+
+    def read() -> waits.Reading | None:
+        clock.sleep(10)  # far more than a commit: it must not count as one's time, or as the stage's
+        memory: MemoryRecord = {"dirty_bytes": 5, "writeback_bytes": 0, "free_bytes": 9}
+        return waits.Reading("/proc/pressure", {"disk": disk}, memory) if linux else None
+
+    monkeypatch.setattr(harness, "time", clock)
+    monkeypatch.setattr(waits, "read", read)
+    monkeypatch.setattr(system, "append", append)
+    done, _ = harness.ingest(spec, system, lambda _stage: None)
+    assert done["status"] == "ok", done
+    assert done["seconds"] == 0.25 + 48 * 0.25 + 4  # the devices, then the hours
+    slowest = done["slowest_commits"][0]
+    assert (slowest["number"], slowest["ms"]) == (8, 4250)
+    assert [c["waited"]["ms"] for c in done["slowest_commits"] if "waited" in c] == (
+        [{"disk": 4000}, *[{"disk": 0}] * 4] if linux else []
+    )
 
 
 @pytest.mark.parametrize("skip", [True, False])
