@@ -244,6 +244,18 @@ snapshot has no last-value index ([spec 6](0006-last-value-index.md)), and Timel
 lack the engine's rows. So queries for the newest row of each series stay right, and read the data files for it, which is
 slower. `timelake upgrade` builds an index again. That maintenance does it is #481.
 
+**After an engine's expiry or rollback** the table knows its batches as after Timelake's own
+([spec 2](0002-commits.md)): a batch that is sent again isn't written twice, and one whose rows a rollback took out is
+written. An engine doesn't know the properties that say so, so the catalog adds them to its commit:
+
+- which snapshots are out of the history (`timelake.rolled-back`), if snapshots go or `main` goes back;
+- the state of the ingestions that the version had to which `main` goes back (`timelake.ingest-state`);
+- the record of batch IDs (`timelake.batch-id-record`), with the IDs of the snapshots that go.
+
+Files of batch IDs and last-value indexes that only those snapshots had are put on the list of a later expiry by
+Timelake, since the engine doesn't know them. Data files and manifests are the engine's to delete. Spark does it in the
+same command. PyIceberg doesn't, and Timelake doesn't look for them.
+
 ### Dropping tables
 
 A drop is the engine's ([spec 3](0003-object-store-catalog.md)): it puts a marker as the table's next version, so it and
@@ -302,7 +314,6 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
   leaves out, and manifests of other snapshots, aren't noticed
 - [#503](https://github.com/polythings/timelake/issues/503) A repeated commit whose snapshot has expired gets 409
 - [#500](https://github.com/polythings/timelake/issues/500) Taking back a table that was dropped without its files
-- [#558](https://github.com/polythings/timelake/issues/558) An expiry by another engine forgets batch IDs
 - [#481](https://github.com/polythings/timelake/issues/481) Maintenance: build the last-value index again after another
   engine's commit
 
@@ -320,3 +331,4 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
   commit names for the table's own. Those of a second client that is about to create the table, or of one that gave up,
   would then keep everybody from creating it. Also considered: checking at the commit that the files are there. A drop
   that has listed them, and is slow, deletes them after that.
+- 2026-12-25: an engine's expiry keeps the IDs of batches, and its rollback the state of ingestions (#558).
