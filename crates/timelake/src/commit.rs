@@ -210,7 +210,7 @@ impl Attempts {
 /// one), to try a commit on again. An error if the table was dropped, or if another one is there: its
 /// schema and settings may differ.
 pub(crate) async fn rebase(base: &Table, newest: Option<VersionId>) -> Result<Table> {
-    let (lake, name) = (base.lake(), base.name());
+    let (lake, name, asked) = (base.lake(), base.name(), std::time::Instant::now());
     let mut table = match newest {
         Some(newest) => lake.load_from(name, newest.version).await?,
         None => lake.load(name).await?,
@@ -229,7 +229,7 @@ pub(crate) async fn rebase(base: &Table, newest: Option<VersionId>) -> Result<Ta
     if !table.same_table(base) {
         return Err(replaced(base, Some(&table.id())));
     }
-    lake.remember(&table);
+    lake.remember(&table, asked);
     Ok(table)
 }
 
@@ -328,6 +328,7 @@ async fn publish(
     // Built first: metadata this Timelake can't load is never committed.
     let mut table =
         Table::new(base.lake().clone(), base.name().clone(), base.location().to_string(), version, metadata)?;
+    let asked = std::time::Instant::now();
     let sent = put_version(base.lake().storage(), &uri, version, &bytes).await;
     table = table.read_from(sent.e_tag.clone());
     let newest = match confirm(base, base_tag, &table, &bytes, sent).await {
@@ -342,7 +343,7 @@ async fn publish(
     if let Some(files) = files {
         table = table.with_files(files);
     }
-    base.lake().remember(&table);
+    base.lake().remember(&table, asked);
     // Where newer versions exist, their writers update both, and this one may have expired.
     if newest == version {
         update_hint(&table);

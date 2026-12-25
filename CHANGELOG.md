@@ -162,6 +162,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   another Iceberg catalog, lost everything in it. Now such a drop is an error and deletes nothing, and so is creating a
   table in such a directory ([#352](https://github.com/polythings/timelake/issues/352)). What Timelake itself left
   there is still deleted.
+- A process that had read a table never found a column that another program renamed or added since, if all its queries
+  named that column: each stopped with "No field named …" until the process was restarted
+  ([#369](https://github.com/polythings/timelake/issues/369)). If a query can't be planned, the reader now looks for a
+  newer version of its tables, and plans it again if there is one. A query that names other columns also works at once
+  after such a change, and Python and the CLI plan it again if it names one that changed. Until now, it stopped with
+  "changed while the query was planned; run it again" the first time. Rust: `Session::sql` returns a plan, whose error is
+  now `Error::Outdated`. `Session::sql_with_stats` and the new `latest_with_stats` plan again.
 - `ORDER BY time DESC LIMIT k` left out rows without a time, which come first in that order, if another program had written
   them into a file with other rows, and the k newest rows were in a newer partition.
 - On object storage, as many partitions as the machine has cores (`datafusion.execution.target_partitions`) counted as not
