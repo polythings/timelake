@@ -96,14 +96,20 @@ ended() {
     --query 'Contents[].[LastModified, Key]' --output text \
     | awk -v since="${2%Z}" 'substr($1, 1, 19) >= since && $2 ~ /\.(done|failed)$/ { print $2 }')
   case $marks in
-    *.failed*) echo "::error::The run that $1 started failed: see _out/logs in the bucket (bench/infra/fetch.sh)."; return 1 ;;
+    *.failed*)
+      echo "::error::The run that $1 started failed. For its logs: STACK=$STACK bench/infra/fetch.sh"
+      return 1
+      ;;
     *.done*) echo "the run that $1 started is done"; return ;;
   esac
   state=$(aws ec2 describe-instances --instance-ids "$(output InstanceId)" \
     --query 'Reservations[0].Instances[0].State.Name' --output text)
   case $state in
     pending | running) echo "the run that $1 started isn't done yet" ;;
-    *) echo "::error::The run that $1 started broke off: its instance is $state, and it left no mark that it's done."; return 1 ;;
+    *)
+      echo "::error::The run that $1 started broke off: its instance is $state, and it left no mark that it's done."
+      return 1
+      ;;
   esac
 }
 
