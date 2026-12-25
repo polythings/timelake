@@ -21,7 +21,7 @@ use crate::error::Result;
 use crate::side_table::{Needs, SideTable};
 
 /// The columns before those of the series key. A column of the series key that has the name of one
-/// of these, or of those after it, gets `series_` in front.
+/// of these, or of those after it, gets `series_` in front, or more of them if that is taken as well.
 const FIRST: &str = "time:timestamptz, rule:string, state:string";
 /// The columns after the series key's.
 const LAST: &str = "since:timestamptz, value:double, severity:string, message:string, id:string, incident:string, \
@@ -67,9 +67,14 @@ impl Events {
     ) -> Result<Self> {
         let (first, last) = (timelake::parse_schema(FIRST)?, timelake::parse_schema(LAST)?);
         let own: Vec<_> = first.fields().iter().chain(last.fields()).cloned().collect();
+        let has = |fields: &[FieldRef], name: &str| fields.iter().any(|f| f.name().eq_ignore_ascii_case(name));
         let key = |key: &FieldRef| {
-            let taken = own.iter().any(|f| f.name().eq_ignore_ascii_case(key.name()));
-            let name = if taken { format!("series_{}", key.name()) } else { key.name().clone() };
+            let mut name = key.name().clone();
+            if has(&own, &name) {
+                while has(&own, &name) || has(keys, &name) {
+                    name.insert_str(0, "series_");
+                }
+            }
             Arc::new(Field::new(name, key.data_type().clone(), true))
         };
         let keys: Vec<FieldRef> = keys.iter().map(key).collect();
@@ -99,9 +104,10 @@ impl Events {
         Ok(Self { table, schema, pipeline: pipeline.into(), source: source.to_string(), rules: rules.to_vec() })
     }
 
-    /// Errs if the table exists and can't take the events.
-    pub(super) async fn check(&self) -> Result<()> {
-        self.table.check().await
+    /// Creates the table if it isn't there, and errs if it can't take the events. Not only when there is one:
+    /// then every batch would have to wait for it.
+    pub(super) async fn create_table(&self) -> Result<()> {
+        self.table.create_now().await
     }
 
     /// The table, to write rows to.

@@ -21,10 +21,12 @@ mod located;
 mod missing;
 mod readings;
 mod state;
+mod stored;
 
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -83,8 +85,8 @@ enum Looked {
 }
 
 impl Rules {
-    /// The rules of `config` on `table`, if it has any. Errs if one can't work with the table's
-    /// columns, or the events table can't take their events ([`Error::Config`]).
+    /// The rules of `config` on `table`, if it has any, with a table for their events. Errs if one can't
+    /// work with the table's columns, or the events table can't take their events ([`Error::Config`]).
     pub(crate) async fn new(
         lake: &Lake,
         config: &Config,
@@ -106,13 +108,12 @@ impl Rules {
         let key_fields: Vec<FieldRef> = keys.iter().map(|key| schema.fields()[*key].clone()).collect();
         let events = config.events_table()?;
         let events = Events::new(lake.clone(), events, &config.name, table.name(), &key_fields, &config.rules)?;
-        events.check().await?;
         let compiler = Compiler { state: Session::new(lake.clone()).context().state(), schema: schema.clone() };
         let mut readings = vec![];
         for (index, rule) in config.rules.iter().enumerate() {
             readings.extend(compiler.reading_rule(index, rule).map_err(|why| wrong(rule, &why))?);
         }
-        Ok(Some(Self {
+        let rules = Self {
             lake: lake.clone(),
             source: table.name().clone(),
             time: position(time)?,
@@ -124,7 +125,47 @@ impl Rules {
             most_series: config.limits.max_rule_series,
             counters: counters.clone(),
             schema,
-        }))
+        };
+        // Boxed, or everything that opens a pipeline would have this large future in its own.
+        Box::pin(rules.events.create_table()).await?;
+        Ok(Some(rules))
+    }
+
+    /// Whether a rule looks at the rows of a commit.
+    pub(crate) fn look_at_rows(&self) -> bool {
+        !self.readings.is_empty()
+    }
+
+    /// For each of `batches`, whether its rows are news to the rules, going by their state of `part`.
+    pub(crate) async fn are_new(&self, part: &str, batches: &[Arc<[RecordBatch]>]) -> Result<Vec<bool>, AppendError> {
+        let known = self.journal.read(part).await?;
+        let now = Utc::now().timestamp_micros();
+        // What can't be told is found out by looking at the rows.
+        let are_new = batches.iter().map(|rows| guarded(|| self.is_new(rows, &known.state, now)).unwrap_or(true));
+        let are_new = are_new.collect();
+        self.journal.keep(part, known);
+        Ok(are_new)
+    }
+
+    /// The rows of a batch that was sent again and accepted at `received_at` (µs), as the table has them: `stored`,
+    /// or `None` if they can't be told from others any more. In the order of `sent`, which `stored` has lost.
+    pub(crate) fn as_stored(
+        &self,
+        sent: &[RecordBatch],
+        stored: Option<&[RecordBatch]>,
+        received_at: i64,
+    ) -> Vec<RecordBatch> {
+        let found = guarded(|| match stored {
+            Some(stored) => self.found_again(sent, stored),
+            None => self.with_times_of_their_own(sent, received_at),
+        });
+        found.unwrap_or_else(|why| {
+            tracing::error!(
+                pipeline = %self.counters.pipeline,
+                "the rules look at a batch as it was sent again, and not as the table has it: {why}"
+            );
+            sent.to_vec()
+        })
     }
 
     /// Whether these are the rules for `table`, and not for one that had its name before.
@@ -137,7 +178,7 @@ impl Rules {
     /// there are events, which [`Rules::publish`] has to write to their table then. On an error this
     /// has to be done again.
     pub(crate) async fn watch(&self, part: &str, rows: &[RecordBatch]) -> Result<bool, AppendError> {
-        if self.readings.is_empty() {
+        if !self.look_at_rows() {
             return Ok(false);
         }
         let mut refused = 0;
@@ -152,14 +193,10 @@ impl Rules {
     /// Goes on from the state that `journal` has of `part`.
     async fn look(&self, journal: &Journal, part: &str, rows: &[RecordBatch]) -> Result<Looked, AppendError> {
         let mut known = journal.read(part).await?;
-        let looked = catch_unwind(AssertUnwindSafe(|| {
+        let looked = guarded(|| {
             let found = self.look_at(rows, &mut known.state, Utc::now().timestamp_micros())?;
-            Ok::<_, ArrowError>((self.events.rows(&found.located, &found.events)?, found))
-        }));
-        let looked = match looked {
-            Ok(looked) => looked.map_err(|e| e.to_string()),
-            Err(panic) => Err(format!("it panicked: {}", panic_message(&*panic))),
-        };
+            Ok((self.events.rows(&found.located, &found.events)?, found))
+        });
         let (rows_of_events, Found { located, events, skipped, failed }) = match looked {
             Ok(found) => found,
             // It would be the same the next time, and the rows are in the table. They are acknowledged,
@@ -207,12 +244,21 @@ impl Rules {
         let mut refused = 0;
         loop {
             let mut known = self.journal.read(MISSING).await?;
-            // After the state, so that nothing in there is newer.
+            // After the state, which would be about a newer version of the table otherwise. A query takes one that
+            // this process has seen some time ago (`version-check-interval`), and this is the newest.
+            let table = self.lake.table(&self.source).await?;
+            if !self.is_for(&table) {
+                // Dropped and created again: the pipeline finds out with its next rows.
+                return Ok(());
+            }
             let newest = missing.newest(&Session::new(self.lake.clone()), &self.source).await?;
             let before = known.state.clone();
             let found = missing.look_at(&newest, &mut known.state, from, Utc::now().timestamp_micros());
-            let events = found.and_then(|(located, events)| self.events.rows(&located, &events));
-            let events = events.map_err(timelake::Error::from)?;
+            let found = found.map_err(timelake::Error::from)?;
+            let events = self.events.rows(&found.located, &found.events).map_err(timelake::Error::from)?;
+            if missing.unclear.swap(found.skipped, Ordering::Relaxed) < found.skipped {
+                self.say_unclear(found.skipped);
+            }
             self.forget(known.state.shrink(self.most_series));
             if known.state == before {
                 self.journal.keep(MISSING, known);
@@ -225,6 +271,14 @@ impl Rules {
         }
     }
 
+    /// Says that missing data can't be found in `series` series, which are more than the last time.
+    fn say_unclear(&self, series: usize) {
+        tracing::warn!(
+            pipeline = %self.counters.pipeline, table = %self.source,
+            "the newest row of {series} series is from the future, so nothing tells whether they have missing data"
+        );
+    }
+
     /// Says that incidents were forgotten, which means that they are never cleared.
     fn forget(&self, incidents: usize) {
         if incidents > 0 {
@@ -234,6 +288,15 @@ impl Rules {
                 "{incidents} open incidents are forgotten: there are more than {most} series (limits.max_rule_series)"
             );
         }
+    }
+}
+
+/// What `look` finds, or why it can't, also if it panics: a mistake of ours, which would be made again with the
+/// same rows.
+fn guarded<T>(look: impl FnOnce() -> Result<T, ArrowError>) -> Result<T, String> {
+    match catch_unwind(AssertUnwindSafe(look)) {
+        Ok(found) => found.map_err(|e| e.to_string()),
+        Err(panic) => Err(format!("it panicked: {}", panic_message(&*panic))),
     }
 }
 
@@ -322,7 +385,8 @@ impl Compiler {
         }
         let position = |name: &String| few.schema.index_of(name).map_err(timelake::Error::from);
         let keys = keys.iter().map(position).collect::<Result<_, _>>()?;
-        Ok(Some(Missing { rules: compiled, every, keys, time: position(time)?, schema: few.schema }))
+        let (time, schema) = (position(time)?, few.schema);
+        Ok(Some(Missing { rules: compiled, every, keys, time, schema, unclear: AtomicUsize::new(0) }))
     }
 }
 

@@ -1,5 +1,5 @@
 //! A table that the pipeline writes beside the output table: the dead letters, and the rules'
-//! events. It is created with its first rows, and one that is there already has to have its columns.
+//! events. One that is there already has to have its columns.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -40,12 +40,28 @@ impl SideTable {
     }
 
     /// Errs if the table exists and wouldn't keep every row: nobody looks at it before something has
-    /// happened.
+    /// happened. If it doesn't, it is created with the first rows.
     pub(crate) async fn check(&self) -> Result<()> {
         match self.lake.table(&self.name).await {
             Err(timelake::Error::NotFound(_)) => Ok(()),
             found => self.needs.met_by(&found?).map_err(Error::Config),
         }
+    }
+
+    /// Creates the table if it isn't there. Errs if that isn't possible, or if it wouldn't keep every row.
+    pub(crate) async fn create_now(&self) -> Result<()> {
+        use timelake::Error::{Config, Format, Iceberg, Invalid, NotFound};
+        let table = match self.lake.table(&self.name).await {
+            Err(NotFound(_)) => self.create().await.map_err(|e| match e {
+                Invalid(_) | Config(_) | Format(_) | Iceberg(_) => {
+                    Error::config(format!("{}: {} can't be created: {e}", self.needs.key, self.name))
+                }
+                // Storage that doesn't answer, for example.
+                e => e.into(),
+            })?,
+            found => found?,
+        };
+        self.needs.met_by(&table).map_err(Error::Config)
     }
 
     /// Appends `rows` as one commit. The same `id` again writes nothing, and returns `false`.

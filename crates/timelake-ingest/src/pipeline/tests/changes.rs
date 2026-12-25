@@ -78,6 +78,10 @@ impl Destination for Watched {
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
         self.table.append(parts).await
     }
+
+    async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
+        self.table.rows(id).await
+    }
 }
 
 /// Whoever is told that a batch is committed can use the table's new column at once. So the
