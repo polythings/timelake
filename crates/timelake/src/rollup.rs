@@ -11,11 +11,14 @@ mod changed;
 mod columns;
 #[cfg(test)]
 mod deleted_rows;
+#[cfg(test)]
+mod histories;
 mod refilled;
 #[cfg(test)]
 mod rewritten;
 #[cfg(test)]
 mod stopped;
+mod taken;
 mod write;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1835,7 +1838,7 @@ mod tests {
     }
 
     /// The number of the partition of the day `age` days ago.
-    fn day_number(age: i64) -> i32 {
+    pub(super) fn day_number(age: i64) -> i32 {
         i32::try_from(days_ago(age) / DAY).unwrap()
     }
 

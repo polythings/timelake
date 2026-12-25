@@ -111,19 +111,6 @@ pub(super) fn buckets_of(times: impl IntoIterator<Item = Range<i64>>, width: i64
     merge(times.into_iter().map(|t| floor(t.start, width)..ceil(t.end, width)).collect())
 }
 
-/// The times that snapshots from after commit `after` of `raw` changed rows of, by what they say themselves. Only
-/// those of another program for certain.
-pub(super) async fn told_by_snapshots(raw: &Table, after: i64) -> Result<Ranges> {
-    let mut times = vec![];
-    for (commit, rows) in past_commits(raw).take_while(|(commit, _)| commit.sequence > after) {
-        let Some(snapshot) = raw.metadata().snapshot_by_id(commit.id).filter(|_| rows == OldRows::Changed) else {
-            continue;
-        };
-        times.extend(times_changed_by(raw, snapshot, rows).await?.unwrap_or_default());
-    }
-    Ok(times)
-}
-
 /// The buckets of `rollup` that rows of `raw`, whose live files are `files`, were deleted from or overwritten in since
 /// its last refresh. `None` if those can be any.
 pub(super) async fn outdated_buckets(
