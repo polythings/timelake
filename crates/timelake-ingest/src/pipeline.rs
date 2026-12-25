@@ -94,6 +94,9 @@ impl Pipeline {
             return Err(Error::config("warehouse: the pipeline needs one"));
         };
         let lake = Lake::open(warehouse, config.storage.0.clone())?;
+        if let Some(warning) = lake.warning() {
+            tracing::warn!("{warning}");
+        }
         Self::open_in(&lake, config).await
     }
 
@@ -202,6 +205,13 @@ impl Pipeline {
             None | Some(0) => Ok(()),
             Some(&batches) => Err(Error::Unfinished { batches, waited: limit }),
         }
+    }
+
+    /// Waits for the pipeline to end: it was closed, or it stopped by itself. [`Pipeline::close`] says
+    /// which.
+    pub async fn ended(&self) {
+        // The reason is for `close`.
+        let _ = self.shared.ended.clone().await;
     }
 
     fn queue(&self) -> MutexGuard<'_, Option<Queue>> {

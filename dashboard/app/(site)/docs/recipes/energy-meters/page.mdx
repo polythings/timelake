@@ -1,0 +1,140 @@
+import { Until } from "@/components/docs/release"
+
+export const metadata = { title: "Recipe: energy meters" }
+
+# Energy meters
+
+<Until version="0.8.0">
+
+This page needs 0.8.0, which isn’t released yet.
+
+</Until>
+
+A meter reports a register that only grows: the kWh since it was installed. The questions are about how much it grew: per hour, per day, and per tariff. Two things go wrong easily: a meter that is replaced starts again from zero, and the energy used between two readings has to belong to one of the periods.
+
+## Tables
+
+```bash
+export TIMELAKE_WAREHOUSE=./warehouse
+
+timelake sql --format csv "
+  SELECT time, 'meter-' || n AS meter,
+         CASE WHEN n = 2 AND hours >= 36 THEN round(2 * (hours - 36), 2)
+              ELSE round(1000 * n + n * hours + 3 * least(greatest(hours - 32, 0), 10), 2) END AS kwh
+  FROM (SELECT time, date_part('epoch', time - TIMESTAMP '2026-01-05 00:00:00') / 3600 AS hours
+        FROM generate_series(TIMESTAMP '2026-01-05 00:00:00', TIMESTAMP '2026-01-07 00:00:00', INTERVAL '15 minutes') AS t(time))
+  CROSS JOIN generate_series(1, 2) AS m(n)" > readings.csv
+
+cat > meters.csv <<'EOF'
+meter,site,phase
+meter-1,office,3
+meter-2,workshop,3
+EOF
+
+timelake import energy.readings readings.csv --time-column time --series-key meter --chunk month
+timelake import energy.meters meters.csv
+```
+
+The first command makes two days of sample readings, one every 15 minutes. `meter-2` is replaced at noon on the second day, and its register starts again from zero.
+
+With a few readings an hour, a day has little data, so the table has partitions of a month (`--chunk month`).
+
+## The growth of a register
+
+`counter_diff` gives the growth from the first to the last reading of a group, and takes a drop for a register that started again from zero ([Counters](/docs/querying#time-weighted-averages-integrals-and-counters)):
+
+```console
+$ timelake sql "
+    SELECT meter, round(counter_diff(time, kwh), 1) AS kwh
+    FROM energy.readings GROUP BY meter ORDER BY meter"
++---------+-------+
+| meter   | kwh   |
++---------+-------+
+| meter-1 | 78.0  |
+| meter-2 | 106.8 |
++---------+-------+
+```
+
+**Don’t add up `counter_diff` per hour for a bill.** In the hour from 10:00, the first reading is that of 10:00 and the last one that of 10:45. What was used from 10:45 to 11:00 is in no hour. With a reading every 15 minutes, that is a quarter of the energy. Take the difference to the reading before instead, and count it for the period in which it was used, which started before the reading:
+
+```console
+$ timelake sql "
+    WITH steps AS (
+      SELECT meter, time, kwh, diff(kwh) OVER (PARTITION BY meter ORDER BY time) AS grown
+      FROM energy.readings),
+    used AS (
+      SELECT meter, time - INTERVAL '1 second' AS time, CASE WHEN grown < 0 THEN kwh ELSE grown END AS kwh
+      FROM steps WHERE grown IS NOT NULL)
+    SELECT meter, time_bucket(INTERVAL '1 day', time) AS day, round(sum(kwh), 1) AS kwh
+    FROM used GROUP BY 1, 2 ORDER BY 1, 2"
++---------+---------------------+------+
+| meter   | day                 | kwh  |
++---------+---------------------+------+
+| meter-1 | 2026-01-05T00:00:00 | 24.0 |
+| meter-1 | 2026-01-06T00:00:00 | 54.0 |
+| meter-2 | 2026-01-05T00:00:00 | 48.0 |
+| meter-2 | 2026-01-06T00:00:00 | 58.8 |
++---------+---------------------+------+
+```
+
+The days add up to the totals above. The reading of midnight has the energy of the day before, so `used` takes a second off the times.
+
+For a range of time, `steps` has to read one reading more than the range has: filter it from an hour before the start on, and `used` from the start.
+
+## Tariffs
+
+The tariff goes by the local time of the site, so convert the time first. Here the day tariff is from 08:00 to 20:00 in Berlin, and the prices are made up:
+
+```console
+$ timelake sql "
+    WITH steps AS (
+      SELECT meter, time, kwh, diff(kwh) OVER (PARTITION BY meter ORDER BY time) AS grown
+      FROM energy.readings),
+    used AS (
+      SELECT meter, time - INTERVAL '1 second' AS time, CASE WHEN grown < 0 THEN kwh ELSE grown END AS kwh
+      FROM steps WHERE grown IS NOT NULL)
+    SELECT m.site, t.tariff, round(sum(t.kwh), 1) AS kwh,
+           round(sum(t.kwh * CASE t.tariff WHEN 'day' THEN 0.32 ELSE 0.24 END), 2) AS euros
+    FROM (SELECT meter, kwh,
+                 CASE WHEN date_part('hour', time AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Berlin') BETWEEN 8 AND 19
+                      THEN 'day' ELSE 'night' END AS tariff
+          FROM used) t
+    JOIN energy.meters m ON t.meter = m.meter
+    GROUP BY 1, 2 ORDER BY 1, 2"
++----------+--------+------+-------+
+| site     | tariff | kwh  | euros |
++----------+--------+------+-------+
+| office   | day    | 54.0 | 17.28 |
+| office   | night  | 24.0 | 5.76  |
+| workshop | day    | 58.8 | 18.8  |
+| workshop | night  | 48.0 | 11.52 |
++----------+--------+------+-------+
+```
+
+## Peak load
+
+The highest load, averaged over 15 minutes. The energy of a quarter of an hour, times four, is the power in kW:
+
+```console
+$ timelake sql "
+    WITH steps AS (
+      SELECT meter, time, kwh, diff(kwh) OVER (PARTITION BY meter ORDER BY time) AS grown
+      FROM energy.readings),
+    used AS (
+      SELECT meter, time - INTERVAL '1 second' AS time, CASE WHEN grown < 0 THEN kwh ELSE grown END AS kwh
+      FROM steps WHERE grown IS NOT NULL)
+    SELECT meter, round(max(kwh) * 4, 1) AS peak_kw FROM used GROUP BY meter ORDER BY meter"
++---------+---------+
+| meter   | peak_kw |
++---------+---------+
+| meter-1 | 4.0     |
+| meter-2 | 5.0     |
++---------+---------+
+```
+
+A meter that reports power instead of energy needs no differences: `integral(time, kw) / 3600` is its energy in kWh.
+
+## What to watch
+
+- **What was used between the last reading of an old meter and its replacement** isn’t in the data. The first reading of the new one counts from zero.
+- **Corrections.** Send the corrected reading again with the same meter and time. It replaces the older one.

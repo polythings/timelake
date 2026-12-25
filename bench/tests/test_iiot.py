@@ -232,6 +232,23 @@ def test_line_protocol() -> None:
     assert line_protocol("tags", dims, TableSpec("tags")).to_pylist() == ['tags,tag=t unit="say \\"hi\\"" 0']
 
 
+def test_line_protocol_leaves_out_nulls_and_nothing_else() -> None:
+    data = pa.table(
+        {
+            "tag": ["a", "b", "c", "d"],
+            "note": ["one,,two", None, ",", None],
+            "low": pa.array([None, 1, None, None], pa.int64()),
+            "high": pa.array([2.5, None, None, None], pa.float64()),
+        }
+    )
+    assert line_protocol("tags", data, TableSpec("tags")).to_pylist() == [
+        'tags,tag=a note="one,,two",high=2.5 0',
+        "tags,tag=b low=1i 0",
+        'tags,tag=c note="," 0',
+        # No line for d: a point needs a field.
+    ]
+
+
 def test_server_types() -> None:
     spec = TableSpec("readings", "time", ("tag",), dedup=True)
     assert ch_type(pa.field("tag", pa.string()), spec, "time") == "LowCardinality(String)"

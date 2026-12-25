@@ -4,9 +4,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::ready;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use arrow::array::{Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
@@ -15,6 +17,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -596,6 +599,42 @@ impl ObjectStore for FaultyStore {
     }
 }
 
+/// Lists a [`FaultyStore`] as an S3 directory bucket does: whole directories only, in no order, and not from a given
+/// name on. A page has `page` objects. One written while the pages are read is on them or not.
+struct DirectoryLister {
+    store: Arc<FaultyStore>,
+    page: usize,
+}
+
+/// Where an object comes in the listings of a [`DirectoryLister`].
+fn place(o: &ObjectMeta) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    o.location.as_ref().hash(&mut hasher);
+    hasher.finish()
+}
+
+#[async_trait]
+impl PaginatedListStore for DirectoryLister {
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        opts: PaginatedListOptions,
+    ) -> object_store::Result<PaginatedListResult> {
+        let prefix = prefix.unwrap_or_default();
+        if !prefix.ends_with('/') || opts.offset.is_some() {
+            return Err(injected(&format!("InvalidRequest: a listing of {prefix:?} from {:?}", opts.offset)));
+        }
+        let mut objects: Vec<_> = self.store.list(Some(&Path::parse(prefix)?)).try_collect().await?;
+        let after = opts.page_token.map(|token| token.parse::<u64>().unwrap());
+        objects.retain(|o| after.is_none_or(|after| place(o) > after));
+        objects.sort_by_key(place);
+        let more = objects.len() > self.page;
+        objects.truncate(self.page);
+        let page_token = objects.last().filter(|_| more).map(|last| place(last).to_string());
+        Ok(PaginatedListResult { result: ListResult { objects, common_prefixes: vec![] }, page_token })
+    }
+}
+
 /// Appends rows the way another Iceberg writer would: without a last-value index.
 pub(crate) async fn append_without_index(table: &Table, batches: &[RecordBatch]) -> Table {
     append_inserted_at(table, batches, 0).await
@@ -603,13 +642,24 @@ pub(crate) async fn append_without_index(table: &Table, batches: &[RecordBatch])
 
 /// Like [`append_without_index`], with the insertion time `micros`.
 pub(crate) async fn append_inserted_at(table: &Table, batches: &[RecordBatch], micros: i64) -> Table {
-    let props = writer_properties(table).unwrap();
     let uploads = Uploads::default();
+    let files = new_files(table, batches, micros, &uploads).await;
+    commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+}
+
+/// Data files of `table` with `batches`, inserted at `micros`, that no commit has.
+pub(crate) async fn new_files(
+    table: &Table,
+    batches: &[RecordBatch],
+    micros: i64,
+    uploads: &Uploads,
+) -> Vec<iceberg::spec::DataFile> {
+    let props = writer_properties(table).unwrap();
     let mut files = vec![];
     for (partition, batches) in sort_and_split(&table.schema(), table.contract(), batches, micros).unwrap() {
-        files.extend(write_partition(table, partition, batches, &props, &uploads).await.unwrap());
+        files.extend(write_partition(table, partition, batches, &props, uploads).await.unwrap());
     }
-    commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+    files
 }
 
 /// Appends rows as another Iceberg engine might: in the given order (unsorted, keys may repeat),
@@ -748,6 +798,30 @@ pub(crate) async fn change_fields(table: &Table, change: impl FnOnce(&mut Vec<Va
     .await;
 }
 
+/// Waits for the next day (UTC) if the tests of this process began less than ten minutes before it. A test that counts
+/// days back from today could see two of them otherwise, and so could the engine. All tests together take less than
+/// that. To be called before a test asks for the time.
+pub(crate) async fn away_from_midnight() {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    static UNTIL: OnceLock<Option<i64>> = OnceLock::new();
+    let now = || chrono::Utc::now().timestamp_millis();
+    let until = UNTIL.get_or_init(|| {
+        let midnight = (now() / DAY_MS + 1) * DAY_MS;
+        let until = (midnight - now() < 10 * 60 * 1000).then_some(midnight)?;
+        // The test runner holds back what `eprintln!` prints.
+        let _ = writeln!(std::io::stderr(), "tests that count days wait until 00:00 UTC, since the day ends soon");
+        Some(until)
+    });
+    if let Some(left) = until.and_then(|until| u64::try_from(until - now()).ok()) {
+        tokio::time::sleep(Duration::from_millis(left + 1)).await;
+    }
+}
+
+/// How many runs a test has at a time if it has many: others work on this machine, too.
+pub(crate) fn half_of_the_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1))
+}
+
 /// A lake on a [`FaultyStore`].
 pub(crate) fn faulty_lake() -> (Lake, Arc<FaultyStore>) {
     let store = Arc::new(FaultyStore::default());
@@ -791,6 +865,14 @@ pub(crate) fn reopen_caching_metadata(store: &Arc<FaultyStore>, bytes: u64) -> L
 /// Like [`reopen`], with `timelake_version_lookup=hint`.
 pub(crate) fn reopen_hint_lookup(store: &Arc<FaultyStore>) -> Lake {
     Lake::with_storage(Storage::from_store(store.clone(), "memory://test").hint_lookup(), "memory://test/wh")
+}
+
+/// Like [`reopen`], in a store that lists whole directories only, with `page` objects per request, as an S3 directory
+/// bucket does.
+pub(crate) fn reopen_directory_bucket(store: &Arc<FaultyStore>, page: usize) -> Lake {
+    let lister = Arc::new(DirectoryLister { store: store.clone(), page });
+    let storage = Storage::from_store(store.clone(), "memory://test").directory_bucket(lister);
+    Lake::with_storage(storage, "memory://test/wh")
 }
 
 pub(crate) const T0: i64 = 1_767_225_600_000_000; // 2026-01-01T00:00:00Z

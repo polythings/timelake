@@ -300,6 +300,49 @@ def test_a_reuse_run_starts_each_server_and_skips_after_a_timeout(
     assert count["status"] == "skipped"
 
 
+@pytest.mark.parametrize("reuse", [True, False])
+def test_a_run_with_no_checkpoints_runs_no_queries(reuse: bool, config: BenchConfig) -> None:
+    spec = harness.RunSpec(
+        config=config, workload=Tiny(), target=Target("local"), systems=["parquet"], checkpoints=(), reuse=reuse
+    )
+    assert not [r for r in read_jsonl(harness.run(spec)) if r["kind"] == "query"]
+
+
+SILENT = "pass"
+"""A worker process that ends well, but prints nothing."""
+GARBLED = "print('Segmentation fault')"
+FAILING = "raise ValueError('no such table')"
+
+
+@pytest.mark.parametrize(
+    ("program", "error"),
+    [(SILENT, "no measurements"), (GARBLED, "Segmentation fault"), (FAILING, "ValueError: no such table")],
+)
+def test_a_worker_without_measurements_is_a_failed_query(
+    program: str, error: str, monkeypatch: pytest.MonkeyPatch, config: BenchConfig
+) -> None:
+    """Only the query fails: the ingest it is a checkpoint of goes on, and so do the probes and the other clients."""
+    from timebench import concurrency, live
+
+    for module in (harness, live, concurrency):
+        monkeypatch.setattr(module, "command", lambda _job: [sys.executable, "-c", program])
+    spec = harness.RunSpec(
+        config=config, workload=Tiny(), target=Target("local"), systems=["parquet"], readers=["duckdb"]
+    )
+    records = read_jsonl(harness.run(spec))
+    assert [r["status"] for r in records if r["kind"] in ("ingest", "maintain")] == ["ok", "ok"]
+    queries = [r for r in records if r["kind"] == "query"]
+    assert len(queries) == 2 * len(Tiny().queries())
+    assert all(q["status"] == "error" and error in q["error"] for q in queries)
+
+    prober = Prober(spec.workload, spec.system("parquet"), 1)
+    prober.probe(spec.workload.dashboard_queries()[0])
+    assert error in prober.errors[0]
+
+    client = concurrency.dashboards(spec.system("parquet"), [{"name": "q", "sql": "SELECT 1"}], "ingested", 1, 0.1)
+    assert client["errors"] == 1
+
+
 def test_iceberg_maintenance_rewrites_each_day_into_one_file(config: BenchConfig) -> None:
     start = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
     data = pa.table(
