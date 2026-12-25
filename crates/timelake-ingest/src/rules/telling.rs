@@ -171,7 +171,8 @@ impl Telling {
         };
         if let Some(Open { since, periods, rows }) = open {
             let rows = (memory.rows > 0).then_some(memory.rows + rows);
-            let until = last.saturating_add(1);
+            // The rows that it was about can be gone from the table, so that only older ones are left.
+            let until = since.max(last).saturating_add(1);
             let change = Change { raised: false, time: last, since, until, rows, reason: Reason::Forgotten };
             out.push(told(memory, change, None, periods));
         }

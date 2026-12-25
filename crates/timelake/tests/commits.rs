@@ -5,10 +5,12 @@
 
 pub mod common;
 
+use std::collections::HashMap;
 use std::path::Path;
 
-use common::{T0, batch, files_under, no_maintenance, opts, scalar_i64, schema, temp_lake};
-use timelake::{AppendOptions, MaintainOptions, Session, property};
+use common::{T0, batch, files_under, no_maintenance, opts, scalar_i64, schema, session, temp_lake};
+use tempfile::TempDir;
+use timelake::{AppendOptions, Lake, MaintainOptions, Table, property};
 
 /// How many files under `dir` have a name containing `pattern`.
 fn count(dir: &Path, pattern: &str) -> usize {
@@ -39,8 +41,15 @@ async fn maintenance_on_an_old_handle_goes_on_from_the_newest_version() {
 
         let (again, report) = old.maintain(MaintainOptions::default()).await.unwrap();
         assert_eq!((report.files_rewritten, again.version()), (0, newest.version()), "{replaced_files_stay}");
-        assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 16);
+        assert_eq!(scalar_i64(&session(lake), "SELECT count(*) FROM iot.r").await, 16);
     }
+}
+
+/// The table in another process. A commit goes on from the last one of its own process, and loses no race to it.
+async fn in_another_process(dir: &TempDir) -> Table {
+    timelake::flush().await;
+    let lake = Lake::open(dir.path().to_str().unwrap(), HashMap::new()).unwrap();
+    lake.table("iot.r").await.unwrap()
 }
 
 /// A writer that loses the race to a commit with the same batch id finds it on retry and
@@ -52,7 +61,8 @@ async fn batch_id_is_checked_again_after_a_lost_race() {
     let rows = batch(T0, 1, 1, 3, |_, _| 1.0);
     let id = AppendOptions { batch_id: Some("b1".into()), ..no_maintenance() };
 
-    let (winner, _) = base.append(std::slice::from_ref(&rows), id.clone()).await.unwrap();
+    let other = in_another_process(&dir).await;
+    let (winner, _) = other.append(std::slice::from_ref(&rows), id.clone()).await.unwrap();
     let (loser, r) = base.append(&[rows], id).await.unwrap();
     assert!(r.commit.duplicate);
     assert_eq!((r.commit.attempts, r.rows), (2, 0));
@@ -60,7 +70,7 @@ async fn batch_id_is_checked_again_after_a_lost_race() {
 
     assert_eq!(count(&dir.path().join("iot/r/data"), ".parquet"), 1);
     assert_eq!(count(&dir.path().join("iot/r/metadata"), "lvi-"), 1);
-    assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 3);
+    assert_eq!(scalar_i64(&session(lake), "SELECT count(*) FROM iot.r").await, 3);
 }
 
 /// The losing attempt's manifests, manifest list and last-value index are deleted before it
@@ -69,7 +79,8 @@ async fn batch_id_is_checked_again_after_a_lost_race() {
 async fn lost_race_leaves_no_files() {
     let (dir, lake) = temp_lake();
     let base = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
-    let (_, first) = base.append(&[batch(T0, 1, 1, 3, |_, _| 1.0)], no_maintenance()).await.unwrap();
+    let other = in_another_process(&dir).await;
+    let (_, first) = other.append(&[batch(T0, 1, 1, 3, |_, _| 1.0)], no_maintenance()).await.unwrap();
     let (t, second) = base.append(&[batch(T0 + 1, 1, 1, 3, |_, _| 2.0)], no_maintenance()).await.unwrap();
     assert_eq!((first.commit.attempts, second.commit.attempts), (1, 2));
     assert_eq!(t.metadata().snapshots().len(), 2);
@@ -79,5 +90,5 @@ async fn lost_race_leaves_no_files() {
     assert_eq!(count(&metadata, "snap-"), 2);
     assert_eq!(count(&metadata, "lvi-"), 2);
     assert_eq!(count(&dir.path().join("iot/r/data"), ".parquet"), 2);
-    assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 6);
+    assert_eq!(scalar_i64(&session(lake), "SELECT count(*) FROM iot.r").await, 6);
 }

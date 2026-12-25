@@ -329,6 +329,20 @@ mod tests {
         }
     }
 
+    /// The rows that the incident is about are deleted, then the others.
+    #[test]
+    fn an_incident_does_not_end_before_it_began_when_its_rows_are_gone() {
+        let (mut missing, mut state) = (missing(), State::default());
+        missing.rules.truncate(1);
+        let mut look = |now, newest: &[(&str, i64)]| {
+            let events = look_at(&missing, &mut state, now, newest).events;
+            events.iter().map(|event| event.told.change).map(|it| (it.raised, it.since, it.until)).collect::<Vec<_>>()
+        };
+        assert_eq!(look(100, &[("a", 95)]), [(true, 95 * HOUR, 97 * HOUR)]);
+        assert_eq!(look(101, &[("a", 90)]), []);
+        assert_eq!(look(102, &[]), [(false, 95 * HOUR, 95 * HOUR + 1)]);
+    }
+
     /// Another machine's clock was ahead when it found the event, and nobody waits until that time has come.
     #[test]
     fn an_event_that_is_held_does_not_wait_for_a_clock_that_was_ahead() {

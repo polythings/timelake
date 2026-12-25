@@ -414,8 +414,9 @@ remembered besides. Not without a word:
   forgotten can still get rows of a series that isn't. So the state also has the time of the last event of those that a
   new event could have the same time as, and such an event is a microsecond later. Otherwise it would have the id of the
   earlier one, and replace it in the events table. `missing_data` does the same for a series that left the table. For
-  each rule these are at most 10,000 series and as many groups, the latest ones; the fields are in the metadata of the
-  state's file.
+  each rule these are the latest 1,000 series and as many groups. Of all others the state has one time, the latest of
+  theirs: an event of a name that it has no time of its own for is later than that, so it can be later than it would
+  have been. The fields are in the metadata of the state's file.
 - `missing_data` doesn't raise anything for a series that has no place in its state, since the next look would raise it
   again. The log says how many there are.
 - The log and a metric with the number of forgotten series say so.

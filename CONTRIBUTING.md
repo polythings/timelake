@@ -120,6 +120,10 @@ ideas we took and the projects we're studying.
   process can commit, compact, or drop the table in between. It fails requests or loses their answers (`fail`, `cut`),
   and gives each a round trip on Tokio's paused clock (`set_latency`). `commit/crash.rs` kills a process
   at every request of a change.
+- **Tests read files in parts.** In the engine's tests, `Session::new`, and `common::session` in
+  `crates/timelake/tests`, read every file in eight partitions, and each partition reads its own part. With DataFusion's
+  defaults, all rows of a small table are in one partition, and a query plan that mixes partitions up gives the right
+  answer. A test about the defaults takes `Session::with_config(lake, Session::config())`.
 - **Benchmarks are not tests.** They run by hand (`timebench`) or in the weekly run on AWS, never in CI.
 - **A change to commits, maintenance, or dropping a table** runs `uv run timebench orders`: every order of events around
   a commit, on an S3 server in memory. A change to `timelake-format` or the TypeScript client runs it with `--writer js`,

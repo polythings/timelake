@@ -31,6 +31,7 @@ use timelake::{AppendOptions, TableOptions};
 use super::journal::EventLog;
 use super::*;
 
+mod histories;
 mod kinds;
 mod limits;
 mod lost;
