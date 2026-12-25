@@ -423,6 +423,39 @@ async fn a_bucket_with_dropped_days_stays() {
     }
 }
 
+/// While 0.7.0 drops two days, late readings of them are committed. It leaves those, and takes the files it had begun
+/// with. That is no deletion, also if the table has no last-value index, which would tell.
+#[tokio::test]
+async fn late_readings_that_a_drop_leaves_are_no_deletion() {
+    for expired in [false, true] {
+        let store = refreshed(&[12, 11, 0]).await;
+        without_record(&store).await;
+        let mut before = vec![];
+        for (name, _) in WIDTHS {
+            before.push(stored(&store, name).await);
+        }
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        let files = t.files().await.unwrap();
+        let old = |f: &&LiveEntry| file_partition(&f.data_file) != Some(day(0));
+        let removed: Vec<_> = files.iter().filter(old).cloned().collect();
+        let late: Vec<_> = [12, 11].iter().map(|age| (days_ago(*age) + HOUR / 2, 1, 1.0)).collect();
+        append_without_index(&t, &[batch(&late)]).await;
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        assert_eq!(t.last_value_index(), None);
+        let change = Change::Delete { removed, lvi_cutoff: None, dropped_before: None };
+        let (t, _) = commit(&t, change, HashMap::new(), Uploads::default()).await.unwrap();
+        by_another_program(&t, |_| ()).await;
+        if expired {
+            expired_by_timelake(&store).await;
+        }
+        assert_eq!(unused(&store).await, Vec::<String>::new(), "expired: {expired}");
+        maintain(&store).await.unwrap();
+        for ((name, _), before) in WIDTHS.iter().zip(before) {
+            assert_eq!(stored(&store, name).await, before, "{name}, expired: {expired}");
+        }
+    }
+}
+
 /// Retention keeps the partitions that a rollup has to be computed again from, until a refresh has done it.
 #[tokio::test]
 async fn retention_waits_for_the_buckets_of_deleted_rows() {

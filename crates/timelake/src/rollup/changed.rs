@@ -72,7 +72,7 @@ async fn times_changed_by(table: &Table, snapshot: &SnapshotRef, rows: OldRows) 
         manifests => manifests?,
     };
     let loaded = futures::future::join_all(manifests.iter().map(|m| lake.manifest(m))).await;
-    let (mut files, mut first) = (vec![], None::<i64>);
+    let (mut files, mut left) = (vec![], vec![]);
     for (manifest, entries) in manifests.iter().zip(loaded) {
         let entries = match entries {
             Err(e) if is_not_found(&e) => return Ok(None),
@@ -80,13 +80,12 @@ async fn times_changed_by(table: &Table, snapshot: &SnapshotRef, rows: OldRows) 
         };
         if manifest.added_snapshot_id == snapshot.snapshot_id() {
             let own = entries.iter().filter(|e| e.status != ManifestStatus::Existing);
-            files.extend(own.map(|e| time_of_rows(table, manifest, e)));
+            files.extend(own.map(|e| (time_of_rows(table, manifest, e), e.sequence_number)));
         }
         let live = entries.iter().filter(|e| e.status != ManifestStatus::Deleted);
-        let oldest = live.filter_map(|e| Some(partition_of(table, manifest, e)?.start)).min();
-        first = first.into_iter().chain(oldest).min();
+        left.extend(live.filter_map(|e| Some((partition_of(table, manifest, e)?.start, e.sequence_number))));
     }
-    Ok(changed_times(rows, files, first))
+    Ok(changed_times(rows, files, left))
 }
 
 /// The time of the partition that a file of `manifest` is in.

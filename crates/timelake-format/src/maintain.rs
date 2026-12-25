@@ -1018,10 +1018,11 @@ struct Manifests {
 struct ManifestFiles {
     /// Those it has.
     live: Vec<String>,
-    /// The start of the oldest partition of those.
-    first: Option<i64>,
-    /// The time of the rows in each file that the manifest's own commit added or removed; `None` if it isn't known.
-    changed: Vec<Option<Range<i64>>>,
+    /// The start of the partition of each of those, with the file's sequence number.
+    partitions: Vec<(i64, i64)>,
+    /// The time of the rows in each file that the manifest's own commit added or removed, `None` if it isn't known, and
+    /// the file's sequence number.
+    changed: Vec<(Option<Range<i64>>, i64)>,
 }
 
 impl ManifestFiles {
@@ -1032,8 +1033,8 @@ impl ManifestFiles {
         let changed = entries.iter().filter(|e| e.status != Status::Existing);
         Ok(Self {
             live: live().map(|e| e.file.path.clone()).collect(),
-            first: live().filter_map(|e| Some(times.partition(m, &e.file)?.start)).min(),
-            changed: changed.map(|e| times.rows(m, &e.file)).collect(),
+            partitions: live().filter_map(|e| Some((times.partition(m, &e.file)?.start, e.sequence_number))).collect(),
+            changed: changed.map(|e| (times.rows(m, &e.file), e.sequence_number)).collect(),
         })
     }
 }
@@ -1117,8 +1118,8 @@ impl Manifests {
             let of = |m: &ManifestFile| Some((m.added_snapshot_id == id, self.files.get(&m.path)?));
             let files = manifests.iter().map(of).collect::<Option<Vec<_>>>()?;
             let own = files.iter().filter(|(own, _)| *own).flat_map(|(_, f)| f.changed.iter().cloned());
-            let first = files.iter().filter_map(|(_, f)| f.first).min();
-            Some((id, changed_times(rows, own, first)?))
+            let left = files.iter().flat_map(|(_, f)| f.partitions.iter().copied());
+            Some((id, changed_times(rows, own, left)?))
         };
         snapshots.into_iter().filter_map(times).collect()
     }

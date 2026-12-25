@@ -56,24 +56,40 @@ impl OldRows {
     }
 }
 
+/// The start of the oldest partition that a retention would have dropped as well, had it dropped later ones: one that has
+/// a file which was there when the retention began. `gone` has the sequence numbers of the files that a commit removed,
+/// and `left` the start of the partition of each file that the table has afterwards, with its sequence number.
+///
+/// Timelake 0.7.0 takes all files that the partitions past the retention have when it begins. If another commit comes
+/// first, it tries again with the same ones. So it can leave files that are newer than all it takes, but none that is as
+/// old as one of them. Compaction doesn't change that: it gives a file the sequence number of the newest that it
+/// replaces, and if it replaces one that the retention is to take, the retention fails.
+pub fn oldest_left(gone: impl IntoIterator<Item = i64>, left: impl IntoIterator<Item = (i64, i64)>) -> Option<i64> {
+    let newest = gone.into_iter().max()?;
+    left.into_iter().filter(|(_, sequence)| *sequence <= newest).map(|(start, _)| start).min()
+}
+
 /// The time (µs since the epoch) of the rows that a commit changed, which did `rows`: none if it changed none, `None` if
 /// it can't be told. `files` is the time of the rows in each file it added or removed (`None` if it isn't known), and
-/// `first` the start of the oldest partition that the table has files in afterwards. If nothing tells who removed
-/// files, what was before that counts as dropped by retention.
+/// the file's sequence number. `left` has the start of the partition of each file that the table has afterwards, and its
+/// sequence number: of each partition, the lowest is enough.
+///
+/// If nothing tells who removed files, what was before [`oldest_left`] counts as dropped by retention.
 pub fn changed_times(
     rows: OldRows,
-    files: impl IntoIterator<Item = Option<Range<i64>>>,
-    first: Option<i64>,
+    files: impl IntoIterator<Item = (Option<Range<i64>>, i64)>,
+    left: impl IntoIterator<Item = (i64, i64)>,
 ) -> Option<Vec<Range<i64>>> {
     if rows == OldRows::Kept {
         return Some(vec![]);
     }
-    let mut times: Vec<_> = files.into_iter().collect::<Option<_>>()?;
+    let (times, sequences): (Vec<_>, Vec<_>) = files.into_iter().unzip();
+    let mut times = times.into_iter().collect::<Option<Vec<_>>>()?;
     if times.is_empty() {
         return None;
     }
     if rows == OldRows::Removed {
-        let first = first.unwrap_or(i64::MAX);
+        let first = oldest_left(sequences, left).unwrap_or(i64::MAX);
         for t in &mut times {
             t.start = t.start.max(first);
         }
@@ -316,17 +332,21 @@ mod tests {
 
     #[test]
     fn dropped_partitions_are_no_change_if_nothing_tells() {
-        let of = |rows, first| changed_times(rows, [Some(10..31), Some(40..45)], first);
-        assert_eq!(of(OldRows::Changed, Some(20)), Some(vec![10..31, 40..45]));
-        assert_eq!(of(OldRows::Changed, None), Some(vec![10..31, 40..45]));
-        assert_eq!(of(OldRows::Kept, Some(20)), Some(vec![]));
-        assert_eq!(of(OldRows::Removed, Some(20)), Some(vec![20..31, 40..45]));
-        assert_eq!(of(OldRows::Removed, Some(40)), Some(std::iter::once(40..45).collect()));
-        assert_eq!(of(OldRows::Removed, Some(45)), Some(vec![]));
-        assert_eq!(of(OldRows::Removed, None), Some(vec![]));
-        assert_eq!(changed_times(OldRows::Changed, [Some(10..31), None], None), None);
+        let files = [(Some(10..31), 1), (Some(40..45), 3)];
+        let of = |rows, left: &[(i64, i64)]| changed_times(rows, files.clone(), left.iter().copied());
+        let all = || Some(vec![10..31, 40..45]);
+        assert_eq!(of(OldRows::Changed, &[(20, 1)]), all());
+        assert_eq!(of(OldRows::Changed, &[]), all());
+        assert_eq!(of(OldRows::Kept, &[(20, 1)]), Some(vec![]));
+        assert_eq!(of(OldRows::Removed, &[(50, 1), (20, 3)]), Some(vec![20..31, 40..45]));
+        assert_eq!(of(OldRows::Removed, &[(40, 2)]), Some(std::iter::once(40..45).collect()));
+        assert_eq!(of(OldRows::Removed, &[(45, 1)]), Some(vec![]));
+        assert_eq!(of(OldRows::Removed, &[]), Some(vec![]));
+        // Late rows, committed during the drop, don't make it a deletion.
+        assert_eq!(of(OldRows::Removed, &[(10, 4), (0, 5), (45, 1)]), Some(vec![]));
+        assert_eq!(changed_times(OldRows::Changed, [(Some(10..31), 1), (None, 1)], []), None);
         // Nothing says which files it was.
-        assert_eq!(changed_times(OldRows::Changed, [], None), None);
+        assert_eq!(changed_times(OldRows::Changed, [], []), None);
         assert_eq!(whole_millis(&[4_000..5_000, 1_500..2_001]), [1..3, 4..5]);
         assert_eq!(whole_millis(&[600..1_001, -1..500, 200..300]), std::iter::once(-1..2).collect::<Vec<_>>());
     }
