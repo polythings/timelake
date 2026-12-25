@@ -484,7 +484,7 @@ fn points_have_the_last_value_of_each_field() {
 /// field wins, and `set` is what is left.
 #[test]
 fn fields_of_a_message_are_in_every_record() {
-    let d = decoder("{rename: {site: device}, set: {device: none, count: 7}}");
+    let d = decoder("{rename: {site: device}, set: {device: none, count: 7}, unknown_fields: ignore}");
     let devices = |out: &Decoded| -> Vec<String> {
         let texts = out.rows.iter().flat_map(|b| b.column(1).as_string::<i32>().iter().flatten().map(Into::into));
         texts.collect()
@@ -495,7 +495,7 @@ fn fields_of_a_message_are_in_every_record() {
     let arrow = RecordBatch::try_from_iter([("value", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef)]).unwrap();
     for payload in [
         Payload::Ndjson("{\"value\": 1}\n{\"value\": 2}\n".into()),
-        Payload::LineProtocol { lines: "m value=1\nm value=2".into(), unit: EpochUnit::Nanos },
+        Payload::LineProtocol { lines: "m value=1 1\nm value=2 2".into(), unit: EpochUnit::Nanos },
         Payload::Arrow(vec![arrow]),
     ] {
         let message = Message::new(payload).with_field("site", "a").with_field("count", "3");

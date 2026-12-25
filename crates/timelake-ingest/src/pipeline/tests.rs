@@ -782,7 +782,7 @@ async fn messages_are_rejected_without_the_others() {
     let columns: Vec<_> = (0..40).map(|c| format!("c{c}:double")).collect();
     let wide = format!(
         "inputs: [{{type: push, name: a, decode: {{schema: 'time:timestamptz, device:string, value:double, {}'}}}}]\n\
-         processors: [{{sql: SELECT time, device, value FROM batch}}]\n\
+         processors: [{{sql: 'SELECT time, device, value FROM batch'}}]\n\
          buffer: {{max_bytes: 1MiB, max_age: 1h}}\nlimits: {{max_held_bytes: 1MiB}}",
         columns.join(", ")
     );

@@ -229,7 +229,7 @@ async fn garbage_is_answered_within_the_memory_limit() {
     lake.create_table("iot.r", &schema, options).await.unwrap();
     let yaml = format!(
         "name: p\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}\n\
-         inputs: [{{type: push}}, {{type: push, name: nested, decode: {{records: readings}}}}]\n\
+         inputs: [{{type: push, name: push}}, {{type: push, name: nested, decode: {{records: readings}}}}]\n\
          buffer: {{max_age: 1h, max_bytes: 1MiB}}\nlimits: {{max_held_bytes: {HELD}}}"
     );
     let pipeline = Pipeline::open(Config::from_yaml(&yaml).unwrap()).await.unwrap();
