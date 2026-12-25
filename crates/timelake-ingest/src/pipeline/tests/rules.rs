@@ -8,6 +8,8 @@ use rand::{RngExt, SeedableRng};
 use timelake::arrow::util::display::{ArrayFormatter, FormatOptions};
 
 use super::*;
+use crate::commit::batch_key;
+use crate::rules::WHOLE;
 
 /// A reading of `device` at second `s`.
 fn reading(device: &str, s: u32, value: f64) -> String {
@@ -405,9 +407,97 @@ async fn batches_of_one_flush_are_looked_at_in_the_order_in_which_they_arrived()
     }
 }
 
+/// A first attempt whose outcome isn't known, and one of another process that got the batch as well: the record without
+/// a time has the time at which it arrived there.
+#[tokio::test]
+async fn a_batch_that_another_process_commits_meanwhile_is_looked_at_as_the_table_has_it() {
+    let dir = TempDir::new().unwrap();
+    let batch = protocol("one", "m,device=a value=90");
+    let (pipeline, table) = start_faulty(&dir, with_lines(&dir), Fault::AnotherLands).await;
+    let receipt = pipeline.push(batch.clone()).unwrap();
+    reach(pipeline.clone(), table.clone(), pipeline.push(protocol("two", "m,device=b value=1")).unwrap()).await;
+    committed_without_rules(&dir, batch).await;
+    assert!(!receipt.committed().await.unwrap().duplicate);
+    assert_eq!((table.looked_up.load(Ordering::SeqCst), events_and_rows(&dir).await), (1, (1, 1)));
+}
+
+/// The processors make other rows of a batch when it comes again: they go by the clock, or the service has other ones
+/// since it was started again.
+#[tokio::test]
+async fn rows_that_a_processor_leaves_out_the_second_time_are_looked_at() {
+    for left in ["value > 1000", "value < 50", "value > 50"] {
+        let dir = TempDir::new().unwrap();
+        let batch = ndjson(&[reading("a", 0, 90.0), reading("a", 5, 20.0)]).with_id("one");
+        let more = format!("{HOT}processors: [{{sql: 'SELECT * FROM batch WHERE {left}'}}]\n");
+        let (pipeline, table) = open_faulty(&dir, &more, Fault::None).await;
+        commit(&Pipeline::open(config(&dir, "")).await.unwrap(), batch.clone()).await;
+        for _ in 0..2 {
+            assert!(commit(&pipeline, batch.clone()).await.duplicate, "{left}");
+            assert_eq!(events(&dir).await, ["0 raised hot a 0 90.0", "5 cleared hot a 0 20.0"], "{left}");
+        }
+        assert_eq!(table.looked_up.load(Ordering::SeqCst), 1, "{left}");
+        // A new batch of which nothing is left has nothing in the table.
+        let nothing = ndjson(&[reading("a", 9, if left == "value < 50" { 90.0 } else { 20.0 })]).with_id("two");
+        let found = commit(&pipeline, nothing).await;
+        assert_eq!((found.rows, found.duplicate), (0, false), "{left}");
+    }
+}
+
+/// A processor joins a table that has changed since, and the series has another name now. It has later rows already.
+#[tokio::test]
+async fn a_batch_whose_series_has_another_name_the_second_time_is_looked_at() {
+    let dir = TempDir::new().unwrap();
+    let schema = timelake::parse_schema("time:timestamptz, id:string, name:string").unwrap();
+    let options =
+        TableOptions { time_column: Some("time".into()), series_key: vec!["id".into()], ..TableOptions::default() };
+    let names = lake(&dir).create_table("iot.names", &schema, options).await.unwrap();
+    let name = |name: &str| {
+        let time = TimestampMicrosecondArray::from(vec![0]).with_timezone("+00:00");
+        let [id, name] = ["a", name].map(|text| Arc::new(StringArray::from(vec![text])) as ArrayRef);
+        [RecordBatch::try_new(schema.clone(), vec![Arc::new(time), id, name]).unwrap()]
+    };
+    let names = names.append(&name("old"), AppendOptions::default()).await.unwrap().0;
+    let join = "processors: [{sql: 'SELECT b.time, n.name AS device, b.value FROM batch b \
+                JOIN timelake.iot.names n ON b.device = n.id'}]\n";
+    let one = ndjson(&[reading("a", 5, 90.0)]).with_id("one");
+    commit(&Pipeline::open(config(&dir, join)).await.unwrap(), one.clone()).await;
+    names.append(&name("new"), AppendOptions::default()).await.unwrap();
+    let pipeline = Pipeline::open(config(&dir, &format!("{HOT}{join}"))).await.unwrap();
+    commit(&pipeline, ndjson(&[reading("a", 9, 20.0)]).with_id("two")).await;
+    assert_eq!(events(&dir).await, [""; 0]);
+    assert!(commit(&pipeline, one).await.duplicate);
+    assert_eq!(events(&dir).await, ["5 raised hot old 5 90.0"]);
+}
+
+/// The rules get no rows of a batch that they have seen in this process. If one fails on what came with it, only that
+/// has to be looked at again, besides a batch on which it failed the first time.
+#[tokio::test]
+async fn a_batch_that_comes_again_with_one_that_a_rule_fails_on_is_not_recorded_twice() {
+    for first_fails in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let pipeline = Pipeline::open(config(&dir, HOT)).await.unwrap();
+        let rules = pipeline.shared.steps.current().rules.clone().unwrap();
+        let one = ndjson(&[reading("a", 1, 90.0)]).with_id("one");
+        rules.fail(if first_fails { u32::MAX } else { 0 });
+        commit(&pipeline, one.clone()).await;
+        rules.fail(u32::MAX);
+        let again = pipeline.push(one).unwrap();
+        let new = pipeline.push(ndjson(&[reading("b", 2, 91.0)]).with_id("two")).unwrap();
+        pipeline.flush().await.unwrap();
+        assert!(again.committed().await.unwrap().duplicate && !new.committed().await.unwrap().duplicate);
+        let id = |id: &str| vec![Arc::<str>::from(batch_key("p", "push", id))];
+        let left = if first_fails { vec![id("one"), id("two")] } else { vec![id("two")] };
+        assert_eq!(rules.skipped(WHOLE).await, left);
+        rules.fail(0);
+        assert_eq!(rules.retry_all(Otherwise::Keep).await.unwrap(), 0);
+        rules.publish(WHOLE).await.unwrap();
+        assert_eq!(events(&dir).await, ["1 raised hot a 1 90.0", "2 raised hot b 2 91.0"]);
+    }
+}
+
 /// Each reading of a batch takes some requests, and a source can send thousands of them again.
 #[tokio::test]
-async fn a_batch_is_read_from_the_table_only_if_the_rules_have_not_seen_it() {
+async fn a_batch_is_read_from_the_table_once() {
     let dir = TempDir::new().unwrap();
     let (pipeline, table) = start_faulty(&dir, with_lines(&dir), Fault::None).await;
     let batches = [0, 60, 120].map(|s| protocol(&s.to_string(), &format!("m,device=a value=90 {}", 1_767_225_600 + s)));
@@ -422,6 +512,15 @@ async fn a_batch_is_read_from_the_table_only_if_the_rules_have_not_seen_it() {
     for _ in 0..2 {
         assert!(commit(&pipeline, unseen.clone()).await.duplicate);
         assert_eq!(table.looked_up.load(Ordering::SeqCst), 1);
+    }
+    assert_eq!(events_and_rows(&dir).await, (2, 2));
+    // Another process can't know whether the rules have seen them.
+    let (pipeline, table) = start_faulty(&dir, with_lines(&dir), Fault::None).await;
+    for _ in 0..2 {
+        for batch in &batches {
+            commit(&pipeline, batch.clone()).await;
+        }
+        assert_eq!(table.looked_up.load(Ordering::SeqCst), 3);
     }
     assert_eq!(events_and_rows(&dir).await, (2, 2));
 }

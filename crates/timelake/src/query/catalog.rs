@@ -106,8 +106,9 @@ mod tests {
     use std::time::Duration;
 
     use arrow::array::RecordBatch;
+    use serde_json::json;
 
-    use crate::testing::{Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, schema};
+    use crate::testing::{Op, T0, answer, batch, change_fields, faulty_lake, no_maintenance, opts, reopen, schema};
     use crate::{Error, Session, TableOptions};
 
     /// A table counts as existing before any query listed the lake.
@@ -199,6 +200,62 @@ mod tests {
             let (_, later) = tokio::join!(count(), later);
             assert_eq!(later, 2, "session {session_interval:?}, table {table_interval}");
         }
+    }
+
+    /// Another program adds a column after a query's load of the table has looked for the newest version. A query that
+    /// names it, and joins that load since the interval allows it, still looks for a newer version, and finds the column.
+    #[tokio::test]
+    async fn a_query_that_joined_a_load_finds_a_column_added_since() {
+        let (writer, store) = faulty_lake();
+        let table = writer.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let (table, _) = table.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        let session = Session::new(reopen(&store));
+        session.sql("SET timelake.version_check_interval = '1h'").await.unwrap();
+        // The load has listed the versions, and waits for the head.
+        let mut held = store.hold(Op::Get, "timelake-head");
+        let later = async {
+            held.arrived().await;
+            change_fields(&table, |fields| {
+                fields.push(json!({"id": 9, "name": "added", "required": false, "type": "double"}));
+            })
+            .await;
+            let release = async {
+                let (name, loading) = ("iot.r".parse().unwrap(), &session.lake().caches().loading);
+                for _ in 0..1000 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(loading.tables.waiting(&name), 2, "the second query joined the first one's load");
+                held.release();
+            };
+            tokio::join!(answer(&session, "SELECT count(*) AS n, count(added) AS added FROM iot.r"), release).0
+        };
+        let (first, later) = tokio::join!(answer(&session, "SELECT max(value) FROM iot.r"), later);
+        assert!(first.is_ok(), "{first:?}");
+        assert_eq!(later.unwrap(), answer(&session, "SELECT 1 AS n, 0 AS added").await.unwrap());
+    }
+
+    /// Once the process has seen a newer version, as a query has that is planned again, nobody joins a load that began
+    /// before, also if the cache doesn't have the newer one any more.
+    #[tokio::test]
+    async fn nobody_joins_a_load_that_began_before_a_newer_version_was_seen() {
+        let (writer, store) = faulty_lake();
+        let table = writer.create_table("iot.r", &schema(), opts()).await.unwrap();
+        crate::flush().await;
+        let (lake, name) = (reopen(&store), "iot.r".parse().unwrap());
+        let load = || lake.table_recent(&name, Some(Duration::from_hours(1)), Duration::ZERO);
+        // The first load has listed the versions, and waits for the head.
+        let mut held = store.hold(Op::Get, "timelake-head");
+        let later = async {
+            held.arrived().await;
+            change_fields(&table, |fields| fields[2]["name"] = json!("other")).await;
+            let newer = lake.load(&name).await.unwrap();
+            lake.caches().tables.remove(&name);
+            let (later, ()) = tokio::join!(load(), async { held.release() });
+            (newer.version(), later.unwrap().version())
+        };
+        let (first, (newer, later)) = tokio::join!(load(), later);
+        assert_eq!((first.unwrap().version(), later), (newer - 1, newer));
     }
 
     /// Queries waiting for a load carry on when the query that started it is dropped, and try again when it fails.

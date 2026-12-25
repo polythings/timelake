@@ -172,14 +172,6 @@ struct Outcome {
 }
 
 impl Rules {
-    /// Whether the rules would look at one of `rows`, going on from `state`.
-    pub(super) fn is_new(&self, rows: &[RecordBatch], state: &State, now: i64) -> Result<bool, ArrowError> {
-        let flush = self.flush(rows, state, now)?;
-        // Which rows were counted is known by their values in the table.
-        let counts_late_rows = self.readings.iter().any(|rule| rule.counts_late_rows);
-        Ok(flush.new.contains(&true) || counts_late_rows && flush.timely.contains(&true))
-    }
-
     /// `rows` in the order they arrived, compared with what `state` knows.
     pub(super) fn flush(&self, rows: &[RecordBatch], state: &State, now: i64) -> Result<Flush, ArrowError> {
         let rows = rows.iter().filter(|rows| rows.num_rows() > 0).map(|rows| self.in_schema(rows));
