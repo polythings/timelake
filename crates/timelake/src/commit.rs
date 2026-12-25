@@ -32,6 +32,7 @@ use timelake_format::commit::{
     BaseSnapshot, FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, VersionId, backoff_millis,
     manifest_plan, others_first, rewrite_manifests, snapshot_summary,
 };
+use timelake_format::ingest_state::IngestState;
 use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
 use tokio::time::Instant;
 
@@ -40,8 +41,9 @@ use crate::cache::MetadataFile;
 use crate::error::{Error, Result};
 use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
-use crate::{background, head, lvi, summary};
+use crate::{background, head, lvi};
 
+pub(crate) mod batch_ids;
 #[cfg(test)]
 mod crash;
 mod put;
@@ -105,9 +107,16 @@ pub(crate) async fn commit_index(table: &Table, latest: RecordBatch) -> Result<O
 
 /// The current snapshot and those that led to it, newest first: not the ones that a rollback left behind.
 pub(crate) fn history(table: &Table) -> impl Iterator<Item = &SnapshotRef> {
-    let metadata = table.metadata();
-    std::iter::successors(metadata.current_snapshot(), |s| {
-        s.parent_snapshot_id().and_then(|parent| metadata.snapshot_by_id(parent))
+    history_of(table, table.metadata().current_snapshot())
+}
+
+/// `snapshot`, one of `table`, and those that led to it, newest first.
+pub(crate) fn history_of<'a>(
+    table: &'a Table,
+    snapshot: Option<&'a SnapshotRef>,
+) -> impl Iterator<Item = &'a SnapshotRef> {
+    std::iter::successors(snapshot, |s| {
+        s.parent_snapshot_id().and_then(|parent| table.metadata().snapshot_by_id(parent))
     })
 }
 
@@ -135,11 +144,27 @@ async fn commit_with(
     props: &HashMap<String, String>,
     data: &Uploads,
 ) -> Result<Outcome> {
-    let mut base = table.clone();
+    let (mut base, mut looked) = (table.clone(), false);
     let mut attempts = Attempts::new(table);
     loop {
         rows_writable(&base)?;
-        if is_duplicate(&base, change, props) {
+        let known = match batch_ids::known(&base, change.batch_ids()).await {
+            Ok(known) => known,
+            // A file that says it went with a version that expired.
+            Err(e) => {
+                let newest = has_expired(&base, e).await?;
+                base = attempts.lost(&base, newest).await?;
+                continue;
+            }
+        };
+        if known.any()
+            && !std::mem::replace(&mut looked, true)
+            && let Some(newest) = newer(&base).await?
+        {
+            base = newest;
+            continue;
+        }
+        if known.is_duplicate()? {
             let snapshot_id = base.metadata().current_snapshot_id().unwrap_or_default();
             let info = CommitInfo {
                 snapshot_id,
@@ -179,6 +204,13 @@ async fn commit_with(
             }
         }
     }
+}
+
+/// The newest version, if there is a newer one than `base`. What a handle knows can be from long ago: another process may
+/// have dropped the table since, or have taken batches out of it with a rollback.
+async fn newer(base: &Table) -> Result<Option<Table>> {
+    let (newest, _) = verify::find(base).await?;
+    if newest.version == base.version() { Ok(None) } else { rebase(base, Some(newest)).await.map(Some) }
 }
 
 /// The attempts to commit one change, as many as the table's `commit-timeout` allows.
@@ -291,17 +323,6 @@ pub(crate) fn rows_writable(table: &Table) -> Result<()> {
     let (contract, spec) = (table.contract(), table.metadata().default_partition_spec_id());
     let writable = contract.check_keys().and_then(|()| contract.check_partitioning(spec));
     writable.map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
-}
-
-/// Idempotency: an append whose batch id is already in the table's history (the current snapshot
-/// and its ancestors, so not snapshots a rollback left behind) is a no-op.
-fn is_duplicate(base: &Table, change: &Change, props: &HashMap<String, String>) -> bool {
-    change.batch_id(props).is_some_and(|id| snapshot_of_batch(base, id).is_some())
-}
-
-/// The snapshot of the append with the batch id `id`, if the table's history has it.
-pub(crate) fn snapshot_of_batch<'t>(table: &'t Table, id: &str) -> Option<&'t SnapshotRef> {
-    history(table).find(|s| s.summary().additional_properties.get(summary::BATCH_ID).is_some_and(|known| known == id))
 }
 
 /// How publishing a version went.
@@ -461,7 +482,7 @@ impl<'a> SnapshotWriter<'a> {
 
     /// Uploads the files of the new snapshot, and makes the metadata of the version that adds it.
     async fn prepare(&self, props: &HashMap<String, String>, data: &Uploads) -> Result<Prepared> {
-        let base_summary = self.base.summary().await?;
+        let base_summary = batch_ids::base_summary(self.base).await?;
         // Manifests and the last-value index don't depend on each other: prepare them concurrently.
         let (manifests, index) = futures::join!(self.write_manifests(), self.write_index(base_summary.as_ref()));
         let (manifests, index) = (manifests?, index?);
@@ -486,12 +507,14 @@ impl<'a> SnapshotWriter<'a> {
             .with_sequence_number(self.sequence_number)
             .with_timestamp_ms(chrono::Utc::now().timestamp_millis())
             .with_manifest_list(list_uri.clone())
-            .with_summary(Summary { operation: operation(self.change), additional_properties: summary })
+            .with_summary(Summary { operation: operation(self.change), additional_properties: summary.clone() })
             .with_schema_id(metadata.current_schema_id())
             .build();
         let property = self.change.property(self.base.contract()).into_iter().collect();
-        let metadata = self.base.next_metadata().set_branch_snapshot(snapshot, "main")?;
-        let metadata = metadata.set_properties(property)?.build()?.metadata;
+        let metadata = self.base.next_metadata().set_branch_snapshot(snapshot, "main")?.set_properties(property)?;
+        let state = IngestState::in_summary(&summary);
+        let metadata = batch_ids::store_ingest_state(self.base, metadata, state, self.sequence_number)?;
+        let metadata = metadata.build()?.metadata;
         Ok(Prepared { metadata, manifest_list: (list_uri, list), manifests: manifests.entries, index })
     }
 
