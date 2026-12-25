@@ -245,6 +245,7 @@ class S3Tables(Iceberg):
             "data_files": data_files,
             "data_bytes": data_bytes,
             "bytes": data_bytes,
+            "expiring_bytes": 0,
         }
 
     @override

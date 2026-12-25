@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-24
 versions: [unreleased]
 related: [2, 11, 14, 37, 42]
-issues: [48, 109, 110, 270, 424]
+issues: [48, 109, 110, 270, 426]
 ---
 
 # 36. Ingestion and rules
@@ -116,8 +116,11 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - **Line protocol**: the measurement is a field like the others, so without a column the line is rejected. Two
   measurements can have the same tags, time, and field names, and would replace each other in a table that keeps one row
   for each series key and time. For the same reason a line none of whose fields has a column makes no row with
-  `unknown_fields: ignore`. InfluxDB joins the lines of one point; that is still to do
-  ([#424](https://github.com/polythings/timelake/issues/424)).
+  `unknown_fields: ignore`. Lines of one request with the same measurement, tags, and time are one point, as in
+  InfluxDB, and make one row (`points.rs`, `decode.join_lines`). They are compared as they were sent, not by the table's
+  series key and microseconds, so that two points aren't mixed. If one of them doesn't fit, all are rejected: the
+  corrected line, sent alone, would replace the row of the others. Lines in different requests aren't joined
+  ([#426](https://github.com/polythings/timelake/issues/426)).
 - **The place for the hot tier** ([spec 14](0014-hot-tier.md)) is between the buffer and the commit: a write-ahead log
   there would acknowledge batches earlier.
 
@@ -160,7 +163,7 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 ## Open questions and issues
 
 - [#48](https://github.com/polythings/timelake/issues/48) Batch ids are forgotten when their snapshot expires
-- [#424](https://github.com/polythings/timelake/issues/424) HTTP input: join the lines of one point into one row, as InfluxDB does
+- [#426](https://github.com/polythings/timelake/issues/426) Line protocol: fields of one point in different requests replace each other
 - [#270](https://github.com/polythings/timelake/issues/270) Question: which defaults and settings `timelake-ingest` should have
 - [#109](https://github.com/polythings/timelake/issues/109) Question: rule engine scope, a rules DSL or YAML presets with a SQL escape hatch
 - [#110](https://github.com/polythings/timelake/issues/110) Question: rule state on Lambda, and the sweep cadence for heartbeat rules
@@ -177,3 +180,4 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   pipeline whose table changed goes on or stops (second review of #266)
 - 2026-12-24: at which points a batch is counted against the memory limits (review of #348)
 - 2026-12-24: the HTTP input, with InfluxDB line protocol; #54 done
+- 2026-12-24: the lines of one point are one row (#424)

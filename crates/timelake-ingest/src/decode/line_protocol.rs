@@ -1,7 +1,8 @@
 //! `InfluxDB` line protocol: `measurement,tag=v field=1i,other="text" 1767225600000000000`.
 //!
 //! Tags are read as text and fields as their type, each into the column of its name. The
-//! measurement goes to the column `measurement`, if there is one, and the time to `time`.
+//! measurement goes to the column `measurement`, and the time to `time`. Lines of one point are
+//! joined in [`points`](super::points).
 //! Written from `InfluxDB`'s public description of the format.
 
 use std::borrow::Cow;
@@ -308,6 +309,7 @@ mod tests {
     fn a_line_does_not_take_the_next_one_with_it() {
         for first in [
             "# the 5\" pipe",
+            "# size=\"5 inch",
             "  # a \"b c",
             "# from C:\\data\\",
             "\t#",
@@ -356,7 +358,7 @@ mod tests {
     #[test]
     fn every_line_comes_back() {
         let mut rng = StdRng::seed_from_u64(54);
-        let blanks = ["", " ", "\t", "\r", "# 5\" pipe", " # C:\\", "#\"\\\"", "# m v=1"];
+        let blanks = ["", " ", "\t", "\r", "# 5\" pipe", "# size=\"5", " # C:\\", "#\"\\\"", "# m v=1"];
         for _ in 0..3_000 {
             let (mut body, mut expected, mut number) = (String::new(), vec![], 0);
             for _ in 0..rng.random_range(1..8) {
