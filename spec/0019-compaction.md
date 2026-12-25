@@ -136,7 +136,7 @@ What comes on top is the same for any number of files: the runs being sorted, an
 wait in Arrow's format, up to 16 MiB in WebAssembly, and are then encoded one column after the other, since each open
 encoder holds a compressor and a dictionary, too.
 
-With `0`, nothing is merged. The TypeScript writer has a limit of its own, 16 MiB, since a Worker has 128 MB for
+With `0`, nothing is merged. The TypeScript writer has a limit of its own, 24 MiB, since a Worker has 128 MB for
 everything.
 
 **A merge in pieces** (`timelake_format::maintain::Pieces`, both writers). Nobody knows how much a compressed run takes

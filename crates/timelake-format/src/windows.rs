@@ -70,7 +70,9 @@ impl Windows {
         leaves.retain(|leaves| !leaves.is_empty());
         let mut windows = Self { metadata, columns: leaves, rows: 1, row_bytes: 0 };
         windows.row_bytes = (0..windows.row_groups()).map(|group| windows.row_bytes_of(group)).max().unwrap_or(0);
-        windows.rows = size.rows_of(windows.row_bytes);
+        // Texts of unknown length can be far longer than taken here. In the smallest window, that weighs least.
+        let known = windows.all_rows().is_some();
+        windows.rows = size.rows_of(if known { windows.row_bytes } else { usize::MAX });
         windows
     }
 
@@ -440,6 +442,31 @@ mod tests {
             assert!(uncounted.row_bytes() >= counted.row_bytes(), "{}", uncounted.row_bytes());
         }
         assert!(short.len() * 10 < plain.len());
+    }
+
+    /// Long texts, each of them another one, all in a dictionary, and a footer that doesn't say how long they are: what
+    /// they take isn't underestimated. If few of them repeat, it is, but then the windows are small.
+    #[test]
+    fn long_texts_in_a_dictionary_are_counted() {
+        const ROWS: usize = 4000;
+        for (different, counted) in [(ROWS, true), (10, false)] {
+            let name = |i: usize| format!("{:05}", i % different).repeat(400);
+            let texts: ArrayRef = Arc::new(StringArray::from_iter_values((0..ROWS).map(name)));
+            let rows = RecordBatch::try_from_iter([("text", texts)]).unwrap();
+            let properties = WriterProperties::builder().set_dictionary_page_size_limit(usize::MAX).build();
+            let mut writer = ArrowWriter::try_new(vec![], rows.schema(), Some(properties)).unwrap();
+            writer.write(&rows).unwrap();
+            let file = Bytes::from(writer.into_inner().unwrap());
+            let size = WindowSize { rows: 1600, bytes: usize::MAX };
+            let windows = Windows::new(without_text_bytes(&file), &ProjectionMask::all(), size);
+            assert_eq!(windows.all_rows(), None);
+
+            let batches = read(&file, &windows);
+            assert_eq!(batches[0].num_rows(), 200);
+            let taken = 2 * batches[0].column(0).to_data().get_slice_memory_size().unwrap();
+            assert!(taken >= 2 * 200 * 2000);
+            assert_eq!(windows.memory() >= taken, counted, "{} of {taken}", windows.memory());
+        }
     }
 
     /// What the footer says beforehand is what reading takes: the compressed row group, and two windows.

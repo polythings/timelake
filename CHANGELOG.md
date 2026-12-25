@@ -368,7 +368,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   good. It now takes those that are worth it. A single unsorted file also stayed if its commit had another file that can't
   be merged, since its columns don't match the table's.
 - The memory that a merge takes for its files has a limit, the new setting `compact-memory`: three times
-  `target-file-size-bytes` by default, and at most 16 MiB in the TypeScript writer (its option `compactMemory`). Before,
+  `target-file-size-bytes` by default, and at most 24 MiB in the TypeScript writer (its option `compactMemory`). Before,
   it grew with the number of files times that of their columns, and an append to a wide table could take more than the
   128 MB of a Cloudflare Worker ([#448](https://github.com/polythings/timelake/issues/448)). A merge now decodes one
   column at a time, and the TypeScript writer fetches a row group with one request instead of one per page. A merge that

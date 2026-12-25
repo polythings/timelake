@@ -88,7 +88,7 @@ export interface MaintainOptions {
   maxBytes?: number
   /**
    * Bytes that a merge may hold of its files. If they need more, it is done in parts, and files that don't fit stay as
-   * they are (`filesTooLarge`). What it writes comes on top. Default: the table's `compact-memory`, but at most 16 MiB,
+   * they are (`filesTooLarge`). What it writes comes on top. Default: the table's `compact-memory`, but at most 24 MiB,
    * which fits into a Worker.
    */
   compactMemory?: number
