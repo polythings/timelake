@@ -144,8 +144,8 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::Error;
     use crate::testing::{Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, reopen_without_queue, schema};
+    use crate::{AppendOptions, BatchId, BatchNumber, Error};
 
     const LONG: Duration = Duration::from_secs(3600);
 
@@ -410,5 +410,27 @@ mod tests {
             table = work.await.unwrap().unwrap();
             assert!(table.version() > small.version());
         }
+    }
+
+    /// An append that waits looks at the version of the one before it: that has its batch's number already.
+    #[tokio::test]
+    async fn a_batch_sent_twice_at_once_is_written_once() {
+        let (lake, store) = faulty_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let send = async |number, id: &str, device| {
+            let number = Some(BatchNumber { of: "input".into(), number });
+            let options = AppendOptions { batch_ids: vec![BatchId { id: id.into(), number }], ..no_maintenance() };
+            t.append(&[batch(&[(T0, device, 1.0)])], options).await.unwrap()
+        };
+        let mut put = store.hold(Op::Put, "/v2.metadata.json");
+        let sent = futures::future::join3(send(1, "a", 1), send(1, "b", 2), send(2, "c", 3));
+        let ((one, again, next), ()) = tokio::join!(sent, async {
+            put.arrived().await;
+            put.release();
+        });
+        assert_eq!([&one, &again, &next].map(|(_, report)| report.commit.duplicate), [false, true, false]);
+        assert_eq!((again.0.batch_number("input"), next.0.batch_number("input")), (Some(1), Some(2)));
+        assert_eq!(next.1.commit.attempts, 1);
+        assert_eq!(crate::testing::commits::devices(&store).await, [1, 3]);
     }
 }

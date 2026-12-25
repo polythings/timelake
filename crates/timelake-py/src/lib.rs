@@ -17,7 +17,10 @@ use timelake::arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader
 use timelake::arrow::datatypes::{DataType, FieldRef, Fields, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
 use timelake::datafusion::prelude::SessionConfig;
-use timelake::{AppendOptions, Chunk, Error, MaintainSteps, QueryResult, Session, TableOptions, UpgradeOptions};
+use timelake::{
+    AppendOptions, BatchId, BatchNumber, Chunk, Error, MaintainSteps, QueryResult, Session, TableOptions,
+    UpgradeOptions,
+};
 
 create_exception!(
     timelake,
@@ -30,6 +33,13 @@ create_exception!(
     RollupError,
     PyRuntimeError,
     "Maintenance could not refresh a rollup, or read one before dropping partitions. `report` says what it did."
+);
+
+create_exception!(
+    timelake,
+    BatchesKnownError,
+    PyRuntimeError,
+    "The table has some of an append's batches already (`known`), and others not. Nothing was written."
 );
 
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -50,12 +60,21 @@ fn to_py_err(err: Error) -> PyErr {
         Error::NotFound(msg) => PyKeyError::new_err(msg),
         Error::AlreadyExists(msg) => PyFileExistsError::new_err(msg),
         Error::Conflict(msg) => ConflictError::new_err(msg),
+        Error::BatchesKnown(known) => batches_known(known),
         Error::RollupNotRefreshed { message, .. } => RollupError::new_err(message),
         Error::Invalid(msg) | Error::Config(msg) => PyValueError::new_err(msg),
         Error::Format(err) => PyValueError::new_err(err.to_string()),
         Error::Arrow(err) => arrow_err(err),
         err => PyRuntimeError::new_err(err.to_string()),
     }
+}
+
+/// The exception for an append of which the table has some batches, `known`.
+fn batches_known(known: Vec<String>) -> PyErr {
+    Python::attach(|py| {
+        let err = BatchesKnownError::new_err(Error::BatchesKnown(known.clone()).to_string());
+        err.value(py).setattr("known", known).map_or_else(|failed| failed, |()| err)
+    })
 }
 
 /// The exception for maintenance that failed: with what it did as `report`, if only a rollup wasn't refreshed.
@@ -273,10 +292,19 @@ impl Lake {
     }
 
     /// Deletes a table and its files. A marker and the version hint stay, for processes that still write to it.
-    /// If a drop was cut short, dropping the table again deletes the rest.
-    fn drop_table(&self, py: Python<'_>, name: String) -> PyResult<()> {
+    /// If a drop was cut short, dropping the table again deletes the rest. With `keep_files`, all files stay.
+    #[pyo3(signature = (name, keep_files = false))]
+    fn drop_table(&self, py: Python<'_>, name: String, keep_files: bool) -> PyResult<()> {
         let lake = self.inner.clone();
-        run(py, async move { lake.drop_table(&name).await })
+        run(py, async move {
+            if !keep_files {
+                return lake.drop_table(&name).await.map(|_| ());
+            }
+            match lake.drop_table_keeping_files(&name).await {
+                Err(Error::NotFound(_)) => Ok(()),
+                dropped => dropped,
+            }
+        })
     }
 
     /// Runs SQL and returns a pyarrow Table. Unqualified names resolve in `namespace`.
@@ -421,17 +449,30 @@ impl Table {
         Ok(Arc::unwrap_or_clone(schema).into_pyarrow(py)?.unbind())
     }
 
+    /// The number of the last batch of `input` that this version of the table has.
+    fn batch_number(&self, input: &str) -> Option<u64> {
+        lock(&self.inner).batch_number(input)
+    }
+
     /// Appends Arrow data as one commit and returns commit statistics.
-    #[pyo3(signature = (data, batch_id=None, maintain=None))]
+    #[pyo3(signature = (data, batch_id=None, maintain=None, batch_ids=None, batch_number=None))]
     fn append<'py>(
         &self,
         py: Python<'py>,
         data: &Bound<'py, PyAny>,
         batch_id: Option<String>,
         maintain: Option<bool>,
+        batch_ids: Option<Vec<String>>,
+        batch_number: Option<(String, u64)>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let batches = read_batches(data)?;
-        let options = AppendOptions { batch_id, maintain, ..AppendOptions::default() };
+        let number = batch_number.map(|(of, number)| BatchNumber { of, number });
+        let batch = match (batch_id, number) {
+            (None, Some(_)) => return Err(PyValueError::new_err("batch_number is the number of the batch batch_id")),
+            (id, number) => id.map(|id| BatchId { id, number }),
+        };
+        let batch_ids = batch.into_iter().chain(batch_ids.into_iter().flatten().map(BatchId::from)).collect();
+        let options = AppendOptions { batch_ids, maintain, ..AppendOptions::default() };
         let (version, result) = self.commit(py, |table| async move {
             let (table, result) = table.append(&batches, options).await?;
             let version = table.version();
@@ -579,6 +620,7 @@ fn flush_background_writes(py: Python<'_>) {
 fn timelake_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Lake>()?;
     m.add_class::<Table>()?;
+    m.add("BatchesKnownError", m.py().get_type::<BatchesKnownError>())?;
     m.add("ConflictError", m.py().get_type::<ConflictError>())?;
     m.add("RollupError", m.py().get_type::<RollupError>())?;
     let flush = wrap_pyfunction!(flush_background_writes, m)?;

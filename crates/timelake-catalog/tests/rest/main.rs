@@ -6,6 +6,7 @@
 
 mod commits;
 mod contract;
+mod drops;
 mod foreign;
 mod races;
 mod read;
@@ -66,6 +67,10 @@ impl Client {
 
     async fn post(&self, path: &str, body: &Value) -> (u16, Value) {
         self.send(Method::POST, path, Body::from(body.to_string())).await
+    }
+
+    async fn delete(&self, path: &str) -> (u16, Value) {
+        self.call(Method::DELETE, path).await
     }
 
     async fn head(&self, path: &str) -> u16 {

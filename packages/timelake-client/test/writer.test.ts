@@ -95,7 +95,16 @@ test("rows appended from JavaScript read back in the engine and the client", asy
     duplicate: true,
   })
 
-  expect(count("iot.live")).toBe(51)
+  // Two batches in one commit. With one the table knows, and one it doesn't, nothing is written.
+  const day3 = [{ time: "2026-01-03T00:00:00.000Z", device: 9, temp: 100 }]
+  expect(await writer.append(day3, { batchIds: ["b2", "b3"] })).toMatchObject({ duplicate: false })
+  expect(await writer.append(day3, { batchIds: ["b3", "b1"] })).toMatchObject({ duplicate: true })
+  const refused = await writer.append(day3, { batchIds: ["b3", "b4"] }).catch((e: unknown) => e)
+  expect(refused).toBeInstanceOf(Error)
+  expect(refused).toMatchObject({ knownBatchIds: ["b3"] })
+  expect(await writer.append(day3, { batchId: "b4" })).toMatchObject({ duplicate: false })
+  // The two rows of day 3 have the same key.
+  expect(count("iot.live")).toBe(52)
   expect(fx.sql("SELECT temp FROM iot.live WHERE device = 0 AND time = TIMESTAMP '2026-01-01T00:00:00Z'")).toEqual([
     { temp: -1 },
   ])
@@ -382,6 +391,26 @@ test("files of expired snapshots wait on a list in the store, and a later run de
     for (const o of await store.list(table)) await disk.put(o.key, (await store.get(o.key)) ?? new Uint8Array())
     expect(count("iot.waiting")).toBe(3)
   }
+})
+
+test("batch ids are known after their snapshots have expired", async () => {
+  const schema = ["--schema", "time:timestamptz,device:int", "--time-column", "time", "--series-key", "device"]
+  const props = ["--prop", "timelake.min-snapshots=1", "--prop", "timelake.snapshot-retention=0s"]
+  fx.cli("create", "iot.ids", ...schema, ...props)
+  const row = (day: number) => [{ time: Date.UTC(2026, 0, day), device: day }]
+  const open = () => new TableWriter(dirStore(fx.dir), fx.url, "iot.ids")
+  const writer = open()
+  await writer.append(row(1), { batchId: "b1", maintain: false })
+  await writer.append(row(2), { batchIds: ["b2", "b3"], maintain: false })
+  await writer.append(row(3), { maintain: false })
+  expect(await writer.maintain()).toMatchObject({ snapshotsExpired: 2 })
+  // The process that expired them, and one that opens the table now.
+  for (const w of [writer, open()]) {
+    expect(await w.append(row(4), { batchId: "b1" })).toMatchObject({ duplicate: true })
+    expect(await w.append(row(4), { batchIds: ["b3", "b2"] })).toMatchObject({ duplicate: true })
+    await expect(w.append(row(4), { batchIds: ["b2", "b4"] })).rejects.toMatchObject({ knownBatchIds: ["b2"] })
+  }
+  expect(count("iot.ids")).toBe(3)
 })
 
 test("the workers entry takes the module from initWasm", async () => {

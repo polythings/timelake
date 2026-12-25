@@ -6,7 +6,7 @@ status: done
 updated: 2026-12-25
 versions: [0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased]
 related: [2, 5, 12, 14, 15, 19]
-issues: [54, 67, 464]
+issues: [54, 67, 464, 515]
 ---
 
 # 11. Appends
@@ -27,8 +27,8 @@ rows and commit every few seconds or megabytes; batch IDs make retries safe.
   writer. They are buffered and committed to Iceberg every *T* seconds or *S* MB (`timelake-ingest` defaults:
   10 s / 128 MiB).
 - **Batch / backfill:** Bulk loads of historical data go through the backfill path ([spec 15](0015-backfill.md)).
-- **Idempotency:** Each batch carries an ID that is recorded in the snapshot summary, so retried commits are no-ops
-  ([spec 2](0002-commits.md)).
+- **Idempotency:** An append carries the IDs of the batches that its rows are, which are committed with them, so
+  repeated batches are no-ops ([spec 2](0002-commits.md)).
 - **Seconds-fresh reads** before a commit need the hot tier ([spec 14](0014-hot-tier.md)).
 
 ### The write path
@@ -41,6 +41,10 @@ rows and commit every few seconds or megabytes; batch IDs make retries safe.
 2. **Sort** by `(partition, series…, time, insertion time)` and split by time partition. With dedup on, only the last
    of equal `(series, time)` keys is kept, so every file is free of duplicates on its own (0.5.0). Appends past 1 GiB
    sort groups of up to 1 GiB and merge them, so a string column of more than 2 GiB no longer overflows (0.7.0).
+   Rows are hardly compared with each other (`timelake_format::order`): the values of the key's first columns are
+   numbered, such as the days and the series, and each row goes into the bucket of its numbers, in the order of the
+   input. In a bucket, 64 bits of the rest of the key decide, such as the time. Rows that are in order already are
+   neither sorted nor copied.
 3. **Write** Parquet in the table's layout ([spec 5](0005-file-layout.md)), columns encoded in parallel (0.6.0).
 4. **Commit** in two steps ([spec 2](0002-commits.md)), with the extended last-value index
    ([spec 6](0006-last-value-index.md)) and head ([spec 7](0007-table-head.md)).
@@ -68,3 +72,4 @@ are safe (optimistic commits), but each conflict costs a retry, and many tiny ap
   (#398)
 - 2026-12-25: text that would be rounded or cut off is an error, as other types were already, and so are given insertion
   times (#464)
+- 2026-12-25: rows are sorted by buckets of their series instead of by comparing them (#515)

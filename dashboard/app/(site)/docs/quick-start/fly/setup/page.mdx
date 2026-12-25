@@ -302,4 +302,4 @@ fly scale count web=1 worker=1 jobs=1 --app $APP
 
 When Fly stops a Machine, on a deploy, a restart, or an automatic stop, it sends `kill_signal` and waits up to `kill_timeout` seconds before it stops it. The app then appends what it holds. Run exactly one `jobs` Machine: two would run every check twice and append the same landing objects at the same time. Commits to one table happen one at a time, so every extra `web` or `worker` Machine adds commits that may have to retry; one of each is plenty for most fleets.
 
-**Retries.** A repeated Tigris notification and a repeated `jobs` run carry the same batch id, so they load nothing twice. Batch ids are remembered while their commits are kept: by default the last hour, and at most 100 commits. Beyond that, deduplication keeps one row per device and time.
+**Retries.** A repeated Tigris notification and a repeated `jobs` run carry the same batch id, so they load nothing twice. Batch ids are remembered for 7 days by default. Beyond that, deduplication keeps one row per device and time.

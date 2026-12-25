@@ -19,6 +19,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::history::RolledBack;
+use crate::ingest_state::Stored;
 use crate::keys::KeyIds;
 use crate::name::TableName;
 use crate::value::{
@@ -118,12 +119,16 @@ pub enum Kind {
     HeadFormat,
     /// A semantic version, `MAJOR.MINOR.PATCH`.
     Version,
+    /// The location of a file.
+    Location,
     /// A rollup's aggregates, as JSON ([`crate::rollup::Aggregate`]).
     RollupAggregates,
     /// The field ids of the key columns, as JSON ([`KeyIds`]).
     KeyIds,
     /// Ranges of sequence numbers ([`RolledBack`]).
     SequenceRanges,
+    /// The state of an ingestion, as JSON ([`crate::ingest_state`]).
+    IngestState,
 }
 
 impl Kind {
@@ -136,7 +141,7 @@ impl Kind {
     pub fn check(self, value: &str) -> Result<()> {
         let s = value.trim();
         match self {
-            Self::Column | Self::HeadFormat => non_empty(s),
+            Self::Column | Self::HeadFormat | Self::Location => non_empty(s),
             Self::RollupAggregates => crate::rollup::parse_aggregates(s).map(drop),
             Self::Columns => list(s, non_empty, "must name a column"),
             Self::TableName => parses::<TableName>(s),
@@ -153,6 +158,7 @@ impl Kind {
             Self::Version => parses::<FormatVersion>(s),
             Self::KeyIds => parses::<KeyIds>(s),
             Self::SequenceRanges => parses::<RolledBack>(s),
+            Self::IngestState => parses::<Stored>(s),
         }
     }
 }
@@ -173,7 +179,8 @@ impl fmt::Display for Kind {
             Self::OneOf { names, .. } => return f.write_str(&names()),
             Self::HeadFormat => "codec name or none",
             Self::Version => "semantic version",
-            Self::RollupAggregates | Self::KeyIds => "JSON",
+            Self::Location => "file location",
+            Self::RollupAggregates | Self::KeyIds | Self::IngestState => "JSON",
             Self::SequenceRanges => "ranges",
         })
     }
@@ -588,6 +595,24 @@ pub static SETTINGS: &[Setting] = &[
                       their snapshots expire.",
     },
     Setting {
+        name: "batch-id-retention",
+        kind: Kind::DurationOrOff,
+        default: DefaultValue::Value("7d"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "How long a batch id is known after its snapshot has expired, counted from its commit: an append \
+                      with a known id writes nothing. `off` forgets it with the snapshot.",
+    },
+    Setting {
+        name: "max-batch-ids",
+        kind: Kind::Count,
+        default: DefaultValue::Value("100000"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "Batch ids of expired snapshots kept at most (and at most 4 MiB of them); the oldest go first. \
+                      Each process that appends with batch ids loads them.",
+    },
+    Setting {
         name: "head-format",
         kind: Kind::HeadFormat,
         default: DefaultValue::Value("arrow"),
@@ -766,6 +791,24 @@ pub static SETTINGS: &[Setting] = &[
                       the same when another program renames a column.",
     },
     Setting {
+        name: "batch-id-record",
+        kind: Kind::Location,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "The file with the batch ids of expired snapshots. Expiry writes it.",
+    },
+    Setting {
+        name: "ingest-state",
+        kind: Kind::IngestState,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "What an ingestion keeps in the table, such as the numbers of its batches, and the sequence number \
+                      of the snapshot that has it, too. Every commit writes it. It is for when that snapshot has \
+                      expired, and later commits were made by another engine.",
+    },
+    Setting {
         name: "format-version",
         kind: Kind::Version,
         default: DefaultValue::Derived("the current format for new tables; 0.1.0 if absent"),
@@ -849,6 +892,10 @@ mod tests {
             property::HEAD_INLINE_BYTES,
             property::HEAD_READ_BYTES,
             property::KEEP_SNAPSHOTS_UNTIL,
+            property::BATCH_ID_RETENTION,
+            property::MAX_BATCH_IDS,
+            property::BATCH_ID_RECORD,
+            property::INGEST_STATE,
             property::FORMAT_VERSION,
             property::KEY_FIELD_IDS,
             property::ROLLUPS,
@@ -871,7 +918,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 47, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 51, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

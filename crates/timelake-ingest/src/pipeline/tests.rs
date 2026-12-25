@@ -2,11 +2,13 @@
 //! down while a commit is held at a chosen step: whatever wasn't written then never is.
 
 use std::collections::HashSet;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use tempfile::TempDir;
-use timelake::arrow::array::{ArrayRef, AsArray, Float64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+use timelake::arrow::array::{
+    ArrayRef, AsArray, DictionaryArray, Float64Array, Int8Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+};
 use timelake::arrow::datatypes::{Int64Type, Schema};
 use timelake::{AppendOptions, MaintainOptions, Session, TableOptions};
 use tokio::runtime::Runtime;
@@ -15,13 +17,15 @@ use tokio::sync::Semaphore;
 use super::*;
 use crate::config::EpochUnit;
 use crate::destination::{AppendError, Appended, Part};
-use crate::payload::Payload;
+use crate::payload::{Message, Payload};
 use crate::receipt::Committed;
 
 mod changes;
 #[cfg(feature = "http")]
 mod http;
 mod limits;
+mod memory;
+mod messages;
 mod order;
 mod rules;
 
@@ -267,51 +271,50 @@ fn a_clock_set_back_does_not_reorder_batches() {
     assert_eq!(times, [100, 105, 106, 107, 108, 200]);
 }
 
-/// Without a commit per id a flush is one commit, and a batch sent again is written again. Queries
-/// still return each row once.
+/// The batches of a flush are one commit, each known by its own id. Sent again among others, only the
+/// others are written.
 #[tokio::test]
-async fn a_flush_can_be_one_commit_on_a_table_with_dedup() {
+async fn a_flush_is_one_commit_with_the_ids_of_its_batches() {
     let dir = TempDir::new().unwrap();
-    let more = "buffer: {max_age: 1h, commit_per_batch_id: false}";
-    let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
-    for commits in [1, 2] {
-        let receipts = [1, 2, 3].map(|s| {
-            let batch = ndjson(&[record("a", s)]).with_id(s.to_string());
-            pipeline.push(batch).unwrap()
-        });
+    let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
+    for (sent, new, commits) in [(vec![1, 2, 3], 3, 1), (vec![1, 2, 3], 0, 1), (vec![2, 4, 3, 5], 2, 2)] {
+        let push = |s: &u32| pipeline.push(ndjson(&[record("a", *s)]).with_id(s.to_string())).unwrap();
+        let receipts: Vec<_> = sent.iter().map(push).collect();
         pipeline.flush().await.unwrap();
+        let mut written = 0;
         for receipt in receipts {
             let done = receipt.committed().await.unwrap();
-            assert_eq!((done.rows, done.duplicate), (1, false));
+            assert_eq!(done.duplicate, done.rows == 0);
+            written += done.rows;
         }
-        assert_eq!(pipeline.stats().commits, commits);
+        assert_eq!((written, pipeline.stats().commits), (new, commits), "{sent:?}");
     }
-    assert_eq!((stored(&dir).await, count(&dir, "SELECT count(*) FROM iot.r").await), (6, 3));
-
-    let mut no_dedup = config(&dir, more);
-    no_dedup.outputs.table.name = "iot.other".parse().unwrap();
-    no_dedup.outputs.table.create.as_mut().unwrap().series_key = vec![];
-    let error = Pipeline::open(no_dedup).await.unwrap_err().to_string();
-    assert!(error.contains("commit_per_batch_id") && error.contains("iot.other"), "{error}");
+    assert_eq!(stored(&dir).await, 5);
 }
 
-/// The engine keeps the copy of a row that arrived last. So a batch sent again after its rows were
-/// corrected undoes the correction, unless its id is known.
+/// The engine keeps the copy of a row that arrived last, also within a flush. So a batch sent again after its rows were
+/// corrected undoes the correction, unless it has an id.
 #[tokio::test]
-async fn a_batch_sent_again_undoes_a_correction_only_without_its_id() {
-    for (commit_per_batch_id, expected) in [(true, 2), (false, 1)] {
+async fn a_batch_sent_again_undoes_a_correction_only_without_an_id() {
+    for (has_id, together, expected) in [(true, true, 2), (true, false, 2), (false, true, 1), (false, false, 1)] {
         let dir = TempDir::new().unwrap();
-        let more = format!("buffer: {{max_age: 1h, commit_per_batch_id: {commit_per_batch_id}}}");
-        let pipeline = Pipeline::open(config(&dir, &more)).await.unwrap();
+        let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
         let batch = |id: &str, value: u8| {
             let row = format!(r#"{{"time": "2026-01-01T00:00:00Z", "device": "a", "value": {value}}}"#);
-            Batch::new(Payload::Json(row.into())).with_id(id)
+            let batch = Batch::new(Payload::Json(row.into()));
+            if has_id { batch.with_id(id) } else { batch }
         };
-        for batch in [batch("one", 1), batch("correction", 2), batch("one", 1)] {
+        pipeline.push(batch("one", 1)).unwrap();
+        pipeline.flush().await.unwrap();
+        for batch in [batch("correction", 2), batch("one", 1)] {
             pipeline.push(batch).unwrap();
-            pipeline.flush().await.unwrap();
+            if !together {
+                pipeline.flush().await.unwrap();
+            }
         }
-        assert_eq!(count(&dir, "SELECT CAST(value AS BIGINT) FROM iot.r").await, expected, "{more}");
+        pipeline.flush().await.unwrap();
+        let value = count(&dir, "SELECT CAST(value AS BIGINT) FROM iot.r").await;
+        assert_eq!(value, expected, "id: {has_id}, one flush: {together}");
     }
 }
 
@@ -334,7 +337,6 @@ async fn two_processes_write_a_redelivered_batch_once() {
 
 /// The other process sends the batch again after the snapshot that recorded its id expired.
 #[tokio::test]
-#[ignore = "known gap: the engine looks for a batch id only in the snapshots a table still has (#48)"]
 async fn two_processes_write_a_batch_redelivered_after_expiry_once() {
     let dir = TempDir::new().unwrap();
     let mut config = config(&dir, "");
@@ -389,11 +391,14 @@ async fn begins_to_fail(pipeline: &Pipeline) {
 }
 
 /// Where a commit is held for a crash, or what it does instead of committing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 enum Fault {
     None,
     /// The commit never starts.
     HangBefore,
+    /// The commit starts when the test gives a permit.
+    #[cfg(feature = "http")]
+    HangUntilPermitted(Arc<Semaphore>),
     /// The commit lands, and its result is never seen.
     HangAfter,
     /// The first attempts fail without writing.
@@ -441,6 +446,12 @@ impl Destination for Faulty {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         match self.fault {
             Fault::HangBefore => {}
+            #[cfg(feature = "http")]
+            Fault::HangUntilPermitted(ref permits) => {
+                // The permit is there for the next one, too.
+                drop(permits.acquire().await.unwrap());
+                return self.table.append(parts).await;
+            }
             Fault::FailFirst(n) if attempt < n => {
                 return Err(timelake::Error::Invalid("the store is down".into()).into());
             }
@@ -554,7 +565,7 @@ fn a_crash_while_rows_are_buffered_loses_only_unacknowledged_ones() {
     let buffered = |pipeline: Pipeline, _, _| async move {
         // Decoded, the batch takes more memory than its text.
         let decoded = async {
-            while pipeline.stats().held_bytes == delivery().payload.size() {
+            while pipeline.stats().held_bytes == delivery().size() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
@@ -813,6 +824,64 @@ async fn a_query_over_several_records_fails_as_a_whole() {
     assert!(!done.rejections[0].reason.contains("the processors"), "{done:?}");
 }
 
+/// Messages came together by chance, so one that can't be used takes no other with it: not where a
+/// query needs whole batches, and not where all of them take more memory than a batch may.
+#[tokio::test]
+async fn messages_are_rejected_without_the_others() {
+    let message = |n: usize, lines: Vec<String>| {
+        Message::new(Payload::Ndjson(lines.join("\n").into())).with_source(format!("topic/{n}"))
+    };
+    let total = format!("processors: [{{sql: '{TOTAL}'}}]");
+    // With 40 columns a row takes about 370 bytes, so one of the long messages fits into 1 MiB, but
+    // not both.
+    let columns: Vec<_> = (0..40).map(|c| format!("c{c}:double")).collect();
+    let wide = format!(
+        "inputs: [{{type: push, name: a, decode: {{schema: 'time:timestamptz, device:string, value:double, {}'}}}}]\n\
+         processors: [{{sql: 'SELECT time, device, value FROM batch'}}]\n\
+         buffer: {{max_bytes: 1MiB, max_age: 1h}}\nlimits: {{max_held_bytes: 1MiB}}",
+        columns.join(", ")
+    );
+    for (more, records) in [(total, 1), (wide, 1_500)] {
+        let long = |device: &str| (0..records).map(|s| record(device, s)).collect::<Vec<_>>();
+        let messages = [long("a"), vec!["{".into()], long("b")];
+        let dir = TempDir::new().unwrap();
+        let pipeline = Pipeline::open(config(&dir, &more)).await.unwrap();
+        let batch: Batch = messages.into_iter().enumerate().map(|(n, lines)| message(n, lines)).collect();
+        let done = commit(&pipeline, batch).await;
+        let rows = 2 * usize::try_from(records).unwrap();
+        assert_eq!((done.rows, done.rejected, done.rejections[0].message), (rows, 1, 1), "{done:?}");
+        let letters = "SELECT count(*) FROM iot.r_dead_letter WHERE source = 'topic/1' AND payload = '{'";
+        assert_eq!(count(&dir, letters).await, 1);
+    }
+}
+
+/// Records that aren't told apart are together, but each message has its own source.
+#[tokio::test]
+async fn a_dead_letter_has_records_of_one_message() {
+    let dir = TempDir::new().unwrap();
+    let more = "limits: {max_bad_records: 0}\ninputs:\n  - type: push\n    name: a\n    \
+                decode: {schema: 'time:timestamptz, device:string, v:string'}\n\
+                processors:\n  - sql: SELECT time, device, CAST(v AS DOUBLE) AS value FROM batch\n";
+    let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
+    let line = |v: &str| format!(r#"{{"time": "2026-01-01T00:00:00Z", "device": "a", "v": "{v}"}}"#);
+    let messages = [vec![line("1"), line("?")], vec![line("3")]];
+    let batch = messages
+        .iter()
+        .enumerate()
+        .map(|(n, lines)| Message::new(Payload::Ndjson(lines.join("\n").into())).with_source(format!("topic/{n}")));
+    let done = commit(&pipeline, batch.collect()).await;
+    assert_eq!((done.rows, done.rejected, done.rejections.len()), (0, 3, 2), "{done:?}");
+    for (n, lines) in messages.iter().enumerate() {
+        let letter = format!(
+            "SELECT count(*) FROM iot.r_dead_letter WHERE source = 'topic/{n}' AND record = 0 AND records = {} AND \
+             payload = '{}' AND reason LIKE 'at least one of 3 records in 2 messages: processor 1: %'",
+            lines.len(),
+            lines.join("\n")
+        );
+        assert_eq!(count(&dir, &letter).await, 1, "{done:?}");
+    }
+}
+
 /// What can't be stored is kept as the client sent it, with its place in the batch, whichever step
 /// it failed at.
 #[tokio::test]
@@ -902,6 +971,15 @@ async fn every_close_reports_what_was_left() {
         let closed = pipeline.close(limit).await;
         assert!(matches!(closed, Err(Error::Unfinished { batches: 1, .. })), "{closed:?}");
     }
+}
+
+/// The engine's writes for readers can take long, and those of other pipelines count, too. A pipeline that stopped
+/// by itself must say so all the same.
+#[tokio::test]
+async fn why_a_pipeline_stopped_is_known_whatever_else_is_being_written() {
+    let (short, stopped) = (Duration::from_millis(50), async { Err::<(), _>("the table is gone") });
+    assert_eq!(within(short, stopped, future::pending()).await, Some(Err("the table is gone")));
+    assert_eq!(within(short, future::pending::<()>(), async {}).await, None);
 }
 
 #[tokio::test]

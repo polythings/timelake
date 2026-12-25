@@ -160,6 +160,24 @@ def test_deletes_by_rewriting_files(client: RestCatalog, warehouse: Warehouse) -
     assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 2 ORDER BY time") == [("12.0",), ("11.0",)]
 
 
+def test_drops_and_purges(client: RestCatalog, warehouse: Warehouse) -> None:
+    before = warehouse.files()
+    client.drop_table("iot.readings")
+    assert client.list_tables("iot") == []
+    assert before < warehouse.files()
+    with pytest.raises(NoSuchTableError):
+        client.drop_table("iot.readings")
+    # What was dropped without its files can still be purged.
+    client.purge_table("iot.readings")
+    assert len(warehouse.files()) == 1
+    with pytest.raises(NoSuchTableError):
+        client.purge_table("iot.readings")
+    warehouse.create_readings()
+    assert client.load_table("iot.readings").scan().to_arrow().num_rows == 0
+    client.purge_table("iot.readings")
+    assert len(warehouse.files()) == 1
+
+
 def test_what_timelake_relies_on_stays(client: RestCatalog, warehouse: Warehouse) -> None:
     table = client.load_table("iot.readings")
     with table.transaction() as change:
