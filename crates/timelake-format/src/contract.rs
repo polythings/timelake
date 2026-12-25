@@ -13,7 +13,9 @@ use parquet::file::metadata::ParquetMetaData;
 
 use crate::history::RolledBack;
 use crate::keys::{ColumnHistory, KeyIds};
-use crate::value::{AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder};
+use crate::value::{
+    AutoBool, AutoMaintainBy, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder,
+};
 use crate::{FORMAT_VERSION, FormatError, FormatVersion, Result, property};
 
 const HOUR_MICROS: i64 = 3_600_000_000;
@@ -211,6 +213,8 @@ pub struct Contract {
     pub row_group_rows: usize,
     /// Appends run inline maintenance when thresholds are crossed.
     pub auto_maintain: bool,
+    /// Which append does the maintenance that is due.
+    pub auto_maintain_by: AutoMaintainBy,
     /// Snapshots younger than this are kept.
     pub snapshot_retention: Duration,
     /// The newest snapshots kept regardless of age.
@@ -310,6 +314,7 @@ impl Contract {
             target_file_size: p.positive(property::TARGET_FILE_SIZE, Self::DEFAULT_TARGET_FILE_SIZE)?,
             row_group_rows: p.positive(property::ROW_GROUP_ROWS, Self::DEFAULT_ROW_GROUP_ROWS)?,
             auto_maintain: p.flag(property::AUTO_MAINTAIN, true)?,
+            auto_maintain_by: p.choice(property::AUTO_MAINTAIN_BY, AutoMaintainBy::OneAppend)?,
             snapshot_retention: p.duration(property::SNAPSHOT_RETENTION)?.unwrap_or(Self::DEFAULT_SNAPSHOT_RETENTION),
             min_snapshots: p.number(property::MIN_SNAPSHOTS, Self::DEFAULT_MIN_SNAPSHOTS)?,
             max_snapshots: p.number(property::MAX_SNAPSHOTS, Self::DEFAULT_MAX_SNAPSHOTS)?,

@@ -72,7 +72,9 @@ pub use contract::{
     parse_duration_or_off,
 };
 pub use types::IcebergType;
-pub use value::{AutoBool, Compression, CompressionCodec, FloatEncoding, ReadDedupStrategy, SeriesOrder};
+pub use value::{
+    AutoBool, AutoMaintainBy, Compression, CompressionCodec, FloatEncoding, ReadDedupStrategy, SeriesOrder,
+};
 pub use version::FormatVersion;
 
 /// Table property keys holding the [`Contract`].
@@ -93,6 +95,8 @@ pub mod property {
     pub const ROW_GROUP_ROWS: &str = "timelake.row-group-rows";
     /// `false` to skip inline maintenance on append.
     pub const AUTO_MAINTAIN: &str = "timelake.auto-maintain";
+    /// Which append does the maintenance that is due: `one-append` (default) or `every-append` (spec 20).
+    pub const AUTO_MAINTAIN_BY: &str = "timelake.auto-maintain-by";
     /// How long to keep old snapshots, e.g. `1h`.
     pub const SNAPSHOT_RETENTION: &str = "timelake.snapshot-retention";
     /// Snapshots always kept.
@@ -193,6 +197,11 @@ pub mod summary {
     pub const LAST_VALUE_INDEX: &str = "timelake.last-value-index";
     /// The writer-supplied idempotency key of an append.
     pub const BATCH_ID: &str = "timelake.batch-id";
+    /// On an append that does the maintenance that it finds due: `all` of it, or only that of the table's own `files`
+    /// ([`crate::maintain::Maintains`]).
+    pub const MAINTAINS: &str = "timelake.maintains";
+    /// On a compaction that stopped at its limit: `true`. The next append goes on with what it left.
+    pub const MORE_TO_COMPACT: &str = "timelake.more-to-compact";
     /// On a rollup: the id of the raw table snapshot the rollup reflects.
     pub const ROLLUP_SOURCE_SNAPSHOT: &str = "timelake.rollup-source-snapshot";
     /// On a rollup: the sequence number of that snapshot. Data files of the raw table with a higher

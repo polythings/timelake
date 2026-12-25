@@ -39,6 +39,7 @@ struct File {
     path: String,
     size: u64,
     sequence_number: i64,
+    added_by: i64,
     sorted: bool,
     matches: bool,
     rows: BTreeMap<u64, u64>,
@@ -73,7 +74,8 @@ impl Table {
     /// Adds a file. Its name is random, as real ones are: it says nothing about which of two files is newer.
     fn add(&mut self, size: u64, sequence_number: i64, rows: BTreeMap<u64, u64>) -> &mut File {
         let path = format!("{:08x}-{}", self.random.below(1 << 32), self.files.len());
-        self.files.push(File { path, size, sequence_number, sorted: true, matches: true, rows });
+        let added_by = self.commits;
+        self.files.push(File { path, size, sequence_number, added_by, sorted: true, matches: true, rows });
         self.files.last_mut().unwrap()
     }
 
@@ -113,6 +115,7 @@ impl Table {
             partition: Some(0),
             size: f.size,
             sequence_number: f.sequence_number,
+            added_by: f.added_by,
             sorted: f.sorted && !self.contract.key_sort_orders.is_empty(),
             oldest_time: None,
             newest_time: None,

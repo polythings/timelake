@@ -81,5 +81,9 @@ zstd = { version = "0.13", default-features = false }
 name = "compaction_model"
 required-features = ["write"]
 
+[[test]]
+name = "turns_model"
+required-features = ["write"]
+
 [lints]
 workspace = true
