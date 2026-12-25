@@ -73,6 +73,10 @@ class ReadResult(TypedDict):
     """Blocks the reader's cache had in memory, had on disk, and fetched."""
 
 
+class WorkerError(RuntimeError):
+    """A process ended without measurements; says why."""
+
+
 def job_for(system: System, reader: str) -> Job:
     """A job on a system's tables with one of its readers; add what to run."""
     place = system.place
@@ -99,6 +103,18 @@ def failure(stderr: str) -> str:
     """Why a process failed, from its stderr: the last line that names an error, else the last line."""
     lines = stderr.strip().splitlines() or ["?"]
     return next((line for line in reversed(lines) if "Error" in line or "Exception" in line), lines[-1])
+
+
+def measurements(code: int | None, stdout: str, stderr: str) -> object:
+    """What a finished worker (or a reader's own command) measured: the JSON of the last line it printed."""
+    if code != 0:
+        raise WorkerError(failure(stderr))
+    last = (stdout.strip().splitlines() or [""])[-1]
+    try:
+        return json.loads(last)
+    except ValueError:
+        msg = f"the process printed no measurements, but {last[:100]!r}"
+        raise WorkerError(msg) from None
 
 
 def request_kinds(before: ProxyStats, after: ProxyStats) -> dict[str, int]:

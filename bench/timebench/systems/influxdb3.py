@@ -8,6 +8,7 @@ deletes and recreates. A write is acknowledged once the server's WAL is flushed 
 from __future__ import annotations
 
 import gzip
+import http
 import http.client
 import io
 import json
@@ -39,10 +40,9 @@ def join(*parts: Text, sep: str = "") -> pa.ChunkedArray:
     return pc.call_function("binary_join_element_wise", [*parts, sep])
 
 
-def replace(values: Text, pattern: str, replacement: str, *, regex: bool = False) -> pa.ChunkedArray:
-    """Every match of ``pattern`` replaced, row by row."""
-    name = "replace_substring_regex" if regex else "replace_substring"
-    return pc.call_function(name, [values], pc.ReplaceSubstringOptions(pattern, replacement))
+def replace(values: Text, pattern: str, replacement: str) -> pa.ChunkedArray:
+    """Every ``pattern`` replaced, row by row."""
+    return pc.call_function("replace_substring", [values], pc.ReplaceSubstringOptions(pattern, replacement))
 
 
 def escape_tag(values: pa.ChunkedArray) -> pa.ChunkedArray:
@@ -69,6 +69,7 @@ def line_protocol(table: str, data: pa.Table, spec: TableSpec) -> pa.ChunkedArra
     """One line per row: ``table,<tags> <fields> <microseconds>``; null fields are left out of the line.
 
     The series key columns are the tags; a dimension table's first column is (one series per row, at the epoch).
+    A row whose fields are all null has no line: a point needs a field.
     """
     keys = spec.series_key if spec.time_column else (data.schema.names[0],)
     tags = [join(f"{c}=", escape_tag(data[c].cast(pa.string()))) for c in keys]
@@ -77,14 +78,22 @@ def line_protocol(table: str, data: pa.Table, spec: TableSpec) -> pa.ChunkedArra
         if name not in keys and name != spec.time_column:
             column = data[name]
             null = pc.call_function("is_null", [column])
-            fields.append(pc.call_function("if_else", [null, "", join(f"{name}=", field_text(column))]))
+            fields.append(pc.call_function("if_else", [null, "", join(f",{name}=", field_text(column))]))
     if spec.time_column:
         micros = data[spec.time_column].cast(pa.timestamp("us")).cast(pa.int64()).cast(pa.string())
     else:
         micros = pa.chunked_array([["0"] * data.num_rows], pa.string())
-    field_set = join(*fields, sep=",")
-    field_set = replace(replace(field_set, ",,+", ",", regex=True), "^,|,$", "", regex=True)  # the null fields
-    return join(join(table, *tags, sep=","), field_set, micros, sep=" ")
+    field_set = pc.call_function("utf8_slice_codeunits", [join(*fields)], pc.SliceOptions(1))  # not the first comma
+    lines = join(join(table, *tags, sep=","), field_set, micros, sep=" ")
+    return lines.filter(pc.call_function("not_equal", [field_set, ""]))
+
+
+class RefusedError(RuntimeError):
+    """The server answered a request with an error status."""
+
+    def __init__(self, what: str, status: int, message: str) -> None:
+        super().__init__(f"{what}: HTTP {status}: {message}")
+        self.status = status
 
 
 class InfluxDB3(System):
@@ -131,8 +140,8 @@ class InfluxDB3(System):
         self.place.clear()
         try:
             self.request("DELETE", f"/api/v3/configure/database?db={self.database}")
-        except RuntimeError as e:
-            if "404" not in str(e):
+        except RefusedError as e:
+            if e.status != http.HTTPStatus.NOT_FOUND:
                 raise
         body = json.dumps({"db": self.database}).encode()
         self.request("POST", "/api/v3/configure/database", body, {"Content-Type": "application/json"})
@@ -191,7 +200,7 @@ class InfluxDB3(System):
             info = json.loads(request(server_url(place), "GET", "/ping"))
             return {"influxdb3": str(info.get("version", UNKNOWN))}
 
-        return server_versions(ask, ("influxdb3",), (RuntimeError,))
+        return server_versions(ask, ("influxdb3",), (RefusedError,))
 
     @override
     @classmethod
@@ -229,8 +238,7 @@ def request(
     finally:
         conn.close()
     if response.status >= 300:
-        msg = f"{method} {path.partition('?')[0]}: HTTP {response.status}: {data.decode(errors='replace')[:300]}"
-        raise RuntimeError(msg)
+        raise RefusedError(f"{method} {path.partition('?')[0]}", response.status, data.decode(errors="replace")[:300])
     return data
 
 

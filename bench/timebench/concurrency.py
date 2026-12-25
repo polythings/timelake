@@ -8,19 +8,19 @@ queries that finished within the time), latency percentiles (of every query), an
 
 from __future__ import annotations
 
-import json
 import subprocess
 import threading
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
-from timebench.worker import command, failure, job_for
+from timebench.worker import WorkerError, command, failure, job_for, measurements
 
 if TYPE_CHECKING:
     from timebench.results import ConcurrencyRecord
     from timebench.systems import System
+    from timebench.worker import ClientResult
 
 SETUP_GRACE_S = 300
 """How long a client may take to start and open its reader, and to finish its last query after the measured
@@ -75,10 +75,11 @@ def dashboards(
             proc.communicate()
             errors.append("client timed out")
             continue
-        if proc.returncode != 0:
-            errors.append(failure(stderr)[:200])
+        try:
+            out = cast("ClientResult", measurements(proc.returncode, stdout, stderr))
+        except WorkerError as e:
+            errors.append(str(e)[:200])
             continue
-        out = json.loads(stdout.strip().splitlines()[-1])
         latencies += [t for _, t in out["latencies"]]
         finished += out["finished"]
         errors += out["errors"]

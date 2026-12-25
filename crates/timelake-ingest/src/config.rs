@@ -55,6 +55,9 @@ pub struct Config {
     /// How much the pipeline may hold.
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// The process around the pipeline, if it runs as a service.
+    #[serde(default)]
+    pub service: ServiceConfig,
 }
 
 /// Storage options by name. Some are credentials, so `Debug` prints the names only.
@@ -454,6 +457,24 @@ impl LimitsConfig {
     /// 2 GiB, and a dead letter may be a whole batch in base64.
     pub(crate) fn max_batch_bytes(&self) -> usize {
         self.max_held_bytes.min(1 << 30)
+    }
+}
+
+/// The process around the pipeline ([`crate::Service`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServiceConfig {
+    /// Where `/health`, `/ready`, and `/metrics` are (default `127.0.0.1:9464`). They need no token,
+    /// and show counts but no data and nothing of the configuration.
+    pub listen: SocketAddr,
+    /// How long stopping may take (default 25 s, less than the 30 s Kubernetes waits by default).
+    #[serde(deserialize_with = "duration")]
+    pub shutdown_timeout: Duration,
+}
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self { listen: (Ipv4Addr::LOCALHOST, 9464).into(), shutdown_timeout: Duration::from_secs(25) }
     }
 }
 
