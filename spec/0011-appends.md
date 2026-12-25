@@ -3,15 +3,15 @@ number: 11
 title: Appends
 area: Writing
 status: done
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased]
 related: [2, 5, 12, 14, 15, 19]
-issues: [54, 67]
+issues: [54, 67, 464]
 ---
 
 # 11. Appends
 
-**Done** · updated 2026-12-24 · versions 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Writes from JavaScript](milestones/javascript-writes.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
+**Done** · updated 2026-12-25 · versions 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Writes from JavaScript](milestones/javascript-writes.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 5](0005-file-layout.md), [spec 12](0012-late-data-and-dedup.md), [spec 14](0014-hot-tier.md), [spec 15](0015-backfill.md), [spec 19](0019-compaction.md)
 
 ## Summary
@@ -34,9 +34,10 @@ rows and commit every few seconds or megabytes; batch IDs make retries safe.
 ### The write path
 1. **Align** the batches to the table's schema; fill `_ingest_ts` with the time the append started unless the input
    brings its own values ([spec 12](0012-late-data-and-dedup.md)). Types are converted only where no value is lost: a
-   value that doesn't fit (out of range, unparsable, inexact) is an error naming the column, never a null. The rules go
-   for the values inside structs, lists of any kind, and maps, too. Two keys of a map that would become the same one
-   are an error.
+   value that doesn't fit (out of range, unparsable, inexact) is an error naming the column, never a null. Text is read
+   the same way (`timelake_format::text`, also for CSV files): with all of its digits, or not at all. Only the fraction
+   of a number becomes the nearest `float` or `double`, since hardly any is exact. The rules go for the values inside
+   structs, lists of any kind, and maps, too. Two keys of a map that would become the same one are an error.
 2. **Sort** by `(partition, series…, time, insertion time)` and split by time partition. With dedup on, only the last
    of equal `(series, time)` keys is kept, so every file is free of duplicates on its own (0.5.0). Appends past 1 GiB
    sort groups of up to 1 GiB and merge them, so a string column of more than 2 GiB no longer overflows (0.7.0).
@@ -65,3 +66,5 @@ are safe (optimistic commits), but each conflict costs a retry, and many tiny ap
 - 2026-10-20: lossy type conversions on append are errors (#22), a timestamp to a coarser unit too
 - 2026-12-24: maps, fixed-size lists, and list views are converted by the same rules; they had been refused since then
   (#398)
+- 2026-12-25: text that would be rounded or cut off is an error, as other types were already, and so are given insertion
+  times (#464)

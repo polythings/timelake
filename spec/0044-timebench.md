@@ -227,4 +227,5 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-12-24: for the slowest commits, runs on Linux record what the machine waited for (#436).
 - 2026-12-25: the benchmark's ports are below 32768, where no outgoing connection can have one. Reserving them came too
   late in CI: the runner is connected before a job's first step.
+- 2026-12-25: ClickHouse and QuestDB start in the runs with default settings, which had only errors for them since October.
 - 2026-12-25: the Kinesis quick start lost nothing on AWS with main, in two runs (`bench/results/e2e/`).

@@ -150,6 +150,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- Appends and compaction on a table that another program partitioned, or whose partitioning or `chunk-interval` it
+  changed, are an error that says so, in the engine and in the TypeScript client
+  ([#318](https://github.com/polythings/timelake/issues/318)). They panicked, or wrote files with a partition value by
+  which other engines skip them, such as the day as the number of a bucket. Queries read such a table as before.
 - A warehouse is in the folder that you name ([#323](https://github.com/polythings/timelake/issues/323)). If the path had
   a space, `%`, `#`, `?`, `{`, `}`, or a letter such as `ü`, Timelake wrote to another folder beside it, whose name had
   the encoded character: `/data/my lake` became `/data/my%20lake`. The tables' metadata has the path as it is now, too,
@@ -162,6 +166,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   another Iceberg catalog, lost everything in it. Now such a drop is an error and deletes nothing, and so is creating a
   table in such a directory ([#352](https://github.com/polythings/timelake/issues/352)). What Timelake itself left
   there is still deleted.
+- A process that had read a table never found a column that another program renamed or added since, if all its queries
+  named that column: each stopped with "No field named …" until the process was restarted
+  ([#369](https://github.com/polythings/timelake/issues/369)). If a query can't be planned, the reader now looks for a
+  newer version of its tables, and plans it again if there is one. A query that names other columns also works at once
+  after such a change, and Python and the CLI plan it again if it names one that changed. Until now, it stopped with
+  "changed while the query was planned; run it again" the first time. Rust: `Session::sql` returns a plan, whose error is
+  now `Error::Outdated`. `Session::sql_with_stats` and the new `latest_with_stats` plan again.
 - `ORDER BY time DESC LIMIT k` left out rows without a time, which come first in that order, if another program had written
   them into a file with other rows, and the k newest rows were in a newer partition.
 - On object storage, as many partitions as the machine has cores (`datafusion.execution.target_partitions`) counted as not
@@ -734,6 +745,19 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- **An append keeps the values of its rows as they are, or is an error.** Text and rows from JavaScript could change on
+  the way without one. These now fail, with the column and the value in the message, and nothing is written
+  ([#464](https://github.com/polythings/timelake/issues/464)):
+  - Text with more digits than the column has: `"1.239"` for a `decimal(10,2)` (was stored as 1.24), a time with
+    nanoseconds (cut off), a time of day for a `date` (left out), and a whole number that a `double` or `float` can't
+    hold, such as `"9007199254740993"`. Fractions still become the nearest `double` or `float`.
+  - Numbers in JavaScript objects: `1.7` for a `bigint` (was stored as 1) and `1.239` for a `decimal(10,2)` (1.23).
+  - Insertion times that you give in `_ingest_ts` with nanoseconds.
+
+  Text may now write a whole number as `1.0` or `2e3`. In JavaScript objects, ISO strings keep their microseconds instead
+  of milliseconds only, and a number or a boolean for a `string` column is stored as its text instead of being an error.
+  A number for a `date` column is an error now; it was read as days since 1970, not as milliseconds as in a time column.
+  A number for a time inside of a struct, a list, or a map is milliseconds, too; it was read as microseconds.
 - Queries that start together on a table that nothing has loaded yet, such as the panels of a dashboard, load it once,
   with its manifests, last-value index, and Parquet footers. Each query sent these requests itself ([#56](https://github.com/polythings/timelake/issues/56)).
 - An append no longer fails because other writers committed first ten times in a row, which with several busy writers can
