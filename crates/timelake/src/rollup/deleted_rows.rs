@@ -254,7 +254,9 @@ async fn buckets_lose_the_rows_that_another_program_deletes() {
 async fn a_gap_in_the_record_is_not_taken_for_no_change() {
     for (recorded, edit) in EDITS.iter().flat_map(|edit| [(true, edit), (false, edit)]) {
         let case = format!("{}, recorded: {recorded}", edit.what);
-        let store = refreshed(&[12, 11, 10, 0]).await;
+        // Without a record, the first partition or bucket that lacks rows counts as dropped. So the first one of each
+        // rollup has all of its rows.
+        let store = refreshed(if recorded { &[12, 11, 10, 0] } else { &[20, 12, 11, 10, 0] }).await;
         if recorded {
             append_one(&store).await;
         } else {
