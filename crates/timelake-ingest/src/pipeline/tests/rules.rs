@@ -300,7 +300,7 @@ async fn a_device_that_was_offline_raises_its_alarms_when_its_readings_arrive() 
     for (s, value) in [(600, 90.0), (900, 20.0), (1_800, 21.0)] {
         commit(&other, ndjson(&[reading("b", s, value)])).await;
     }
-    let ahead = ["600 raised hot b 600 90.0", "900 cleared hot b 900 20.0"];
+    let ahead = ["600 raised hot b 600 90.0", "900 cleared hot b 600 20.0"];
     assert_eq!(events(&dir).await, ahead);
 
     let kept = [(60, 85.0), (90, 86.0), (120, 87.0), (300, 20.0), (900, 95.0), (1_200, 60.0)];
@@ -313,12 +313,12 @@ async fn a_device_that_was_offline_raises_its_alarms_when_its_readings_arrive() 
     let expected = [
         "60 raised hot a 60 85.0",
         "120 raised longer a 60 87.0",
-        "300 cleared hot a 300 20.0",
-        "300 cleared longer a 300 20.0",
+        "300 cleared hot a 60 20.0",
+        "300 cleared longer a 60 20.0",
         ahead[0],
         "900 raised hot a 900 95.0",
         ahead[1],
-        "1200 cleared hot a 1200 60.0",
+        "1200 cleared hot a 900 60.0",
     ];
     assert_eq!(events(&dir).await, expected);
     assert_eq!((pipeline.stats().rule_skips, other.stats().rule_skips), (0, 0));
@@ -333,7 +333,7 @@ async fn readings_that_were_kept_raise_nothing_after_a_newer_one() {
     commit(&pipeline, ndjson(&[reading("a", 1_800, 90.0), reading("a", 60, 95.0)])).await;
     commit(&pipeline, ndjson(&[reading("a", 120, 20.0), reading("a", 180, 99.0)])).await;
     commit(&pipeline, ndjson(&[reading("a", 1_860, 20.0)])).await;
-    assert_eq!(events(&dir).await, ["1800 raised hot a 1800 90.0", "1860 cleared hot a 1860 20.0"]);
+    assert_eq!(events(&dir).await, ["1800 raised hot a 1800 90.0", "1860 cleared hot a 1800 20.0"]);
     assert_eq!((pipeline.stats().rule_skips, count(&dir, "SELECT count(*) FROM iot.r").await), (3, 6));
 }
 
