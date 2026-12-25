@@ -391,13 +391,14 @@ async fn begins_to_fail(pipeline: &Pipeline) {
 }
 
 /// Where a commit is held for a crash, or what it does instead of committing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 enum Fault {
     None,
     /// The commit never starts.
     HangBefore,
     /// The commit starts when the test gives a permit.
-    HangUntilPermitted,
+    #[cfg(feature = "http")]
+    HangUntilPermitted(Arc<Semaphore>),
     /// The commit lands, and its result is never seen.
     HangAfter,
     /// The first attempts fail without writing.
@@ -413,7 +414,6 @@ struct Faulty {
     fault: Fault,
     attempts: AtomicUsize,
     reached: Semaphore,
-    permits: Semaphore,
     /// How often the rows of a batch were asked for, and what the table says to that.
     looked_up: AtomicUsize,
     history: Mutex<History>,
@@ -444,9 +444,10 @@ impl Destination for Faulty {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         match self.fault {
             Fault::HangBefore => {}
-            Fault::HangUntilPermitted => {
+            #[cfg(feature = "http")]
+            Fault::HangUntilPermitted(ref permits) => {
                 // The permit is there for the next one, too.
-                drop(self.permits.acquire().await.unwrap());
+                drop(permits.acquire().await.unwrap());
                 return self.table.append(parts).await;
             }
             Fault::FailFirst(n) if attempt < n => {
@@ -486,7 +487,6 @@ async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) -> (Pipeline,
         fault,
         attempts: AtomicUsize::new(0),
         reached: Semaphore::new(0),
-        permits: Semaphore::new(0),
         looked_up: AtomicUsize::new(0),
         history: Mutex::default(),
     });
