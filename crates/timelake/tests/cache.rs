@@ -7,8 +7,8 @@ pub mod common;
 
 use std::collections::HashMap;
 
-use common::{DAY, T0, batch, no_maintenance, opts, rows};
-use timelake::{Lake, MaintainOptions, Session, property};
+use common::{DAY, T0, batch, no_maintenance, opts, rows, session};
+use timelake::{Lake, MaintainOptions, property};
 
 const QUERIES: &[&str] = &[
     "SELECT device, count(*), sum(value) FROM iot.r GROUP BY 1 ORDER BY 1",
@@ -22,7 +22,7 @@ fn open(dir: &std::path::Path, cache: &[(&str, &str)]) -> Lake {
 }
 
 async fn answers(lake: &Lake) -> Vec<String> {
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     let mut out = vec![];
     for q in QUERIES {
         out.push(arrow::util::pretty::pretty_format_batches(&rows(&s, q).await).unwrap().to_string());

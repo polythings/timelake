@@ -7,8 +7,8 @@ pub mod common;
 
 use std::path::Path;
 
-use common::{T0, batch, files_under, no_maintenance, opts, scalar_i64, schema, temp_lake};
-use timelake::{AppendOptions, MaintainOptions, Session, property};
+use common::{T0, batch, files_under, no_maintenance, opts, scalar_i64, schema, session, temp_lake};
+use timelake::{AppendOptions, MaintainOptions, property};
 
 /// How many files under `dir` have a name containing `pattern`.
 fn count(dir: &Path, pattern: &str) -> usize {
@@ -39,7 +39,7 @@ async fn maintenance_on_an_old_handle_goes_on_from_the_newest_version() {
 
         let (again, report) = old.maintain(MaintainOptions::default()).await.unwrap();
         assert_eq!((report.files_rewritten, again.version()), (0, newest.version()), "{replaced_files_stay}");
-        assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 16);
+        assert_eq!(scalar_i64(&session(lake), "SELECT count(*) FROM iot.r").await, 16);
     }
 }
 
@@ -60,7 +60,7 @@ async fn batch_id_is_checked_again_after_a_lost_race() {
 
     assert_eq!(count(&dir.path().join("iot/r/data"), ".parquet"), 1);
     assert_eq!(count(&dir.path().join("iot/r/metadata"), "lvi-"), 1);
-    assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 3);
+    assert_eq!(scalar_i64(&session(lake), "SELECT count(*) FROM iot.r").await, 3);
 }
 
 /// The losing attempt's manifests, manifest list and last-value index are deleted before it
@@ -79,5 +79,5 @@ async fn lost_race_leaves_no_files() {
     assert_eq!(count(&metadata, "snap-"), 2);
     assert_eq!(count(&metadata, "lvi-"), 2);
     assert_eq!(count(&dir.path().join("iot/r/data"), ".parquet"), 2);
-    assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 6);
+    assert_eq!(scalar_i64(&session(lake), "SELECT count(*) FROM iot.r").await, 6);
 }

@@ -4,11 +4,12 @@ import datetime as dt
 import json
 from pathlib import Path
 from types import MappingProxyType
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import duckdb
 import polars as pl
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from conftest import SCHEMA, START, readings
 
@@ -17,6 +18,28 @@ import timelake
 
 def test_lake_location_is_a_url(lake: timelake.Lake) -> None:
     assert lake.location.startswith("file://")
+
+
+@pytest.mark.parametrize("name", ["my lake", "a%20b", "100% #1?", "{ü}"])
+def test_a_lake_is_in_the_folder_that_was_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path.resolve() / name
+    for location in [name, str(folder), f"file://{quote(str(folder))}"]:
+        lake = timelake.Lake(location)
+        assert lake.location == f"file://{folder}"
+        table = lake.create_table("iot.readings", SCHEMA, time_column="time", series_key=["device"])
+        table.append(readings())
+        assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 300}]
+        assert (folder / f"iot/readings/metadata/v{table.version}.metadata.json").exists()
+        lake.drop_table("iot.readings")
+    assert [entry.name for entry in tmp_path.iterdir()] == [name]
+
+
+def test_a_lake_in_the_folder_of_an_older_version_is_found(tmp_path: Path) -> None:
+    timelake.Lake(str(tmp_path / "my%20lake")).create_table("iot.readings", SCHEMA)
+    with pytest.warns(UserWarning, match="the tables are in .*/my%20lake, not in .*/my lake"):
+        lake = timelake.Lake(str(tmp_path / "my lake"))
+    assert lake.tables() == ["iot.readings"]
 
 
 def test_lake_repr_shows_location(lake: timelake.Lake) -> None:
@@ -69,6 +92,32 @@ def test_drop_table_removes_it(lake: timelake.Lake, table: timelake.Table) -> No
     assert lake.tables() == []
 
 
+def test_drop_table_can_keep_the_files(lake: timelake.Lake, table: timelake.Table, tmp_path: Path) -> None:
+    table.append(readings())
+    folder = tmp_path / "warehouse" / "iot" / "readings"
+    files = {file: file.read_bytes() for file in folder.rglob("*.parquet")}
+    lake.drop_table(table.name, keep_files=True)
+    assert lake.tables() == []
+    lake.drop_table(table.name, keep_files=True)  # there is none any more
+    new = lake.create_table(table.name, SCHEMA, time_column="time", series_key=["device"])
+    assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 0}]
+    assert files
+    assert {file: file.read_bytes() for file in files} == files
+    lake.drop_table(new.name)
+    assert not list(folder.rglob("*.parquet"))
+
+
+def test_files_of_another_program_are_not_dropped(lake: timelake.Lake, tmp_path: Path) -> None:
+    file = tmp_path / "warehouse" / "iot" / "exports" / "readings.parquet"
+    file.parent.mkdir(parents=True)
+    pq.write_table(readings(), file)
+    with pytest.raises(ValueError, match=r"files of another program, which stay, such as .*readings\.parquet"):
+        lake.drop_table("iot.exports")
+    with pytest.raises(ValueError, match="another program's files are where the table would be"):
+        lake.create_table("iot.exports", SCHEMA)
+    assert pq.read_table(file) == readings()
+
+
 def test_table_opens_latest_version(lake: timelake.Lake, table: timelake.Table) -> None:
     table.append(readings())
     assert lake.table("iot.readings").version == table.version
@@ -108,6 +157,48 @@ def test_duplicate_append_writes_nothing(lake: timelake.Lake, table: timelake.Ta
     assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 300}]
 
 
+def test_append_of_several_batches(lake: timelake.Lake, table: timelake.Table) -> None:
+    assert table.append(readings(), batch_ids=["b1", "b2"])["duplicate"] is False
+    for known in (["b2"], ["b2", "b1"]):
+        assert table.append(readings(), batch_ids=known)["duplicate"] is True
+    version = table.version
+    with pytest.raises(timelake.BatchesKnownError, match="b2") as error:
+        table.append(readings(), batch_ids=["b2", "b3"])
+    assert error.value.known == ["b2"]
+    assert table.version == version
+    assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 300}]
+    assert table.append(readings(), batch_id="b3")["duplicate"] is False
+
+
+def test_a_batch_is_known_by_its_number(lake: timelake.Lake) -> None:
+    settings = {"max-snapshots": "1", "min-snapshots": "1", "batch-id-retention": "off"}
+    properties = {f"timelake.{name}": value for name, value in settings.items()}
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", properties=properties)
+    assert table.batch_number("line 1") is None
+    for number in (1, 3):
+        table.append(readings(), batch_id=f"b{number}", batch_number=("line 1", number), maintain=False)
+    table.append(readings(), maintain=False)
+    assert table.maintain()["snapshots_expired"] > 0
+    assert table.append(readings(), batch_id="b1")["duplicate"] is False, "the id alone is forgotten"
+    table = timelake.Lake(lake.location).table("iot.readings")
+    for number, duplicate in ((1, True), (2, True), (3, True), (4, False)):
+        result = table.append(readings(), batch_id="again", batch_number=("line 1", number))
+        assert result["duplicate"] is duplicate
+        assert table.batch_number("line 1") == max(number, 3)
+    with pytest.raises(ValueError, match="batch_id"):
+        table.append(readings(), batch_number=("line 1", 5))
+
+
+def test_a_batch_is_known_after_its_snapshot_expired(lake: timelake.Lake) -> None:
+    settings = {"timelake.max-snapshots": "1", "timelake.min-snapshots": "1"}
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", properties=settings)
+    table.append(readings(), batch_ids=["b1", "b2"], maintain=False)
+    table.append(readings(), batch_id="b3", maintain=False)
+    assert table.maintain()["snapshots_expired"] > 0
+    for ids in (["b1"], ["b2", "b3"]):
+        assert timelake.Lake(lake.location).table("iot.readings").append(readings(), batch_ids=ids)["duplicate"] is True
+
+
 def test_append_accepts_polars(lake: timelake.Lake, table: timelake.Table) -> None:
     table.append(pl.from_arrow(readings()))
     assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 300}]
@@ -136,6 +227,9 @@ def test_append_rejects_values_that_dont_fit(table: timelake.Table) -> None:
     fraction = readings(minutes=1, devices=1).set_column(1, "device", pa.array([1.5], pa.float64()))
     with pytest.raises(ValueError, match="not exactly"):
         table.append(fraction)
+    text = readings(minutes=1, devices=1).set_column(1, "device", pa.array(["1.5"]))
+    with pytest.raises(ValueError, match=r'"1\.5" can\'t be stored as Int32'):
+        table.append(text)
     assert table.version == 1
 
 
@@ -374,7 +468,10 @@ def test_info_has_documented_keys(table: timelake.Table) -> None:
 
 
 @pytest.mark.network  # DuckDB downloads its iceberg extension on first use
-def test_duckdb_reads_the_table(table: timelake.Table) -> None:
+@pytest.mark.parametrize("name", ["warehouse", "my lake", "a%20b", "100% #1", "{ü}"])
+def test_duckdb_reads_the_table(tmp_path: Path, name: str) -> None:
+    lake = timelake.Lake(str(tmp_path / name))
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", series_key=["device"])
     table.append(readings())
     con = duckdb.connect()
     con.execute("INSTALL iceberg; LOAD iceberg")
@@ -404,6 +501,9 @@ def test_rollups_from_sql(lake: timelake.Lake, table: timelake.Table) -> None:
     hourly = lake.sql("SELECT device, hour, mean, n FROM iot.hourly ORDER BY device, hour").to_pylist()
     expected = [(0, 30.5, 60), (0, 90.5, 60), (1, 30.5, 60), (1, 90.5, 60)]
     assert [(r["device"], r["mean"], r["n"]) for r in hourly] == expected
+    rollup = lake.table("iot.hourly").info()["rollup"]
+    assert rollup == {"source": "iot.readings", "bucket": "1h", "problem": None}
+    assert table.info()["rollup"] is None
 
     # The same query on the raw table is answered from the rollup, with the same rows.
     query = (
@@ -453,7 +553,7 @@ def test_a_rollup_that_cannot_be_refreshed(lake: timelake.Lake, table: timelake.
     done = table.append(readings(minutes=1, value=200.0))
     assert done["rows"] == 5
     assert "iot.hourly was not refreshed" in done["maintenance_error"]
-    assert done["maintenance"]["partitions_dropped"] == 0
+    assert (done["maintenance"]["partitions_dropped"], done["maintenance"]["rows_dropped"]) == (0, 0)
 
 
 def test_a_rollup_that_cannot_be_refreshed_after_an_unknown_outcome(tmp_path: Path) -> None:

@@ -2,6 +2,7 @@ import { BenchHistory } from "@/components/bench-history"
 import { Panel } from "@/components/ranking-card"
 import { RunInfoButton } from "@/components/run-info"
 import { SectionHead } from "@/components/section-head"
+import { TooLongLines } from "@/components/too-long"
 import { systemColor } from "@/lib/bench-systems"
 import {
   TUNING_LABELS,
@@ -45,6 +46,7 @@ export function OverTime({ runs, latest, workload }: { runs: Run[]; latest: Run[
                   lines={h.engines.map((e) => ({ engine: e, label: engineLabel(e), color: systemColor(e) }))}
                   rows={h.points}
                 />
+                <TooLongLines names={h.marked.map((e) => engineLabel(e))} />
               </Panel>
             )
           })}
@@ -58,7 +60,9 @@ export function OverTime({ runs, latest, workload }: { runs: Run[]; latest: Run[
                 {runLabel(r)}
                 {tuningOf(r) === "tuned" ? "" : ` · ${TUNING_LABELS[tuningOf(r)]?.toLowerCase() ?? tuningOf(r)}`}
               </span>
-              <span className="min-w-0 flex-1 text-xs text-muted-foreground">{systemList(r)}</span>
+              <span className="order-last basis-full text-xs text-muted-foreground sm:order-none sm:grow sm:basis-64">
+                {systemList(r)}
+              </span>
               <span className="flex items-center gap-2">
                 <a
                   className="font-mono text-xs text-muted-foreground hover:text-foreground hover:underline"

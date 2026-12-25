@@ -19,18 +19,19 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataR
 use parquet::file::reader::{ChunkReader, Length};
 
 use crate::append::PartitionFiles;
+use crate::batch_ids::{Committed, IdFiles, Leaving, Limits, Lost, NextRecord, Sources};
 use crate::bounds::{self, Bound};
-use crate::commit::{Change, MAX_ATTEMPTS, backoff_millis, commit, find, publish, reload, still_there};
+use crate::commit::{Attempts, Change, MAX_ATTEMPTS, commit, find, publish, reload, still_there};
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
 use crate::iceberg::{DataFile, Entry, ManifestFile, read_manifest, read_manifest_list, time_partition};
-use crate::layout::{expired_files_prefix, hint_uri, in_store, metadata_uri, table_location};
+use crate::layout::{batch_ids_prefix, expired_files_prefix, in_store, metadata_uri, table_location};
 use crate::merge::{Merge, MergeOptions, Step};
-use crate::metadata::{SnapshotRef, TimelakeMetadata};
+use crate::metadata::{Snapshot, SnapshotRef, TimelakeMetadata};
 use crate::name::TableName;
 use crate::rows::{align_batch, stable_sort};
 use crate::store::{Host, uuid_v4};
-use crate::table::TableState;
+use crate::table::{TableState, commits, live};
 use crate::{property, summary};
 
 mod expired;
@@ -47,6 +48,8 @@ const READ_BATCH_ROWS: usize = 1024;
 const MERGED_BATCH_ROWS: usize = 8 * 1024;
 /// Compressed bytes of an input read per window (the pages covering a window's rows).
 const WINDOW_BYTES: u64 = 128 << 10;
+/// How many manifest lists or manifests expiry reads at once. Of a table with 10,000 files, a manifest can have 3 MiB.
+const MANIFESTS_AT_ONCE: usize = 8;
 /// How many footers planning reads at once.
 const FOOTERS_AT_ONCE: usize = 16;
 
@@ -59,17 +62,30 @@ pub async fn maintain<H: Host>(
     table: TableState,
     opts: &MaintainOptions,
 ) -> WriteResult<(TableState, MaintainReport)> {
+    let lost = if opts.expire { replace_lost_ids(host, &table).await? } else { 0 };
+    let (table, mut report) = Box::pin(maintain_this(host, table, opts)).await?;
+    report.batch_id_files_lost = lost;
+    Ok((table, report))
+}
+
+/// Like [`maintain`], after an append: without a look at files that nothing but another program deletes.
+pub(crate) async fn maintain_this<H: Host>(
+    host: &H,
+    table: TableState,
+    opts: &MaintainOptions,
+) -> WriteResult<(TableState, MaintainReport)> {
     let started = host.now_ms();
     let mut report = MaintainReport::default();
     let mut table = table;
+    // Boxed, or the future of every caller has the size of the largest.
     if opts.retention {
-        table = retention(host, table, &mut report).await?;
+        table = Box::pin(retention(host, table, &mut report)).await?;
     }
     if opts.compact {
-        table = compact(host, table, opts, &mut report).await?;
+        table = Box::pin(compact(host, table, opts, &mut report)).await?;
     }
     if opts.expire {
-        table = expire(host, table, &mut report).await?;
+        table = Box::pin(expire(host, table, &mut report)).await?;
     }
     report.duration = Duration::from_millis(u64::try_from(host.now_ms().saturating_sub(started)).unwrap_or(0));
     Ok((table, report))
@@ -97,11 +113,14 @@ async fn retention<H: Host>(host: &H, mut table: TableState, report: &mut Mainta
         }
         let RetentionPlan { kept_from, dropped_before, partitions, .. } = plan;
         let files_dropped = removed.len();
+        let rows_dropped = removed.iter().map(|e| e.file.record_count).sum::<u64>();
         let change = Change::Delete { removed, lvi_cutoff: Some(kept_from), dropped_before };
         match commit(host, newest.clone(), &change, &HashMap::<String, String>::new()).await {
-            Ok((table, _)) => {
+            Ok((mut table, _)) => {
+                table.write_pointers(host).await;
                 report.partitions_dropped += partitions;
                 report.files_dropped += files_dropped;
+                report.rows_dropped = report.rows_dropped.saturating_add(rows_dropped);
                 report.rollup_rows_skipped += rows_rollups_lack(host, &table, change.removed()).await;
                 return Ok(table);
             }
@@ -185,7 +204,8 @@ async fn compact<H: Host>(
     loop {
         // Also in a table whose columns never changed, another writer may have left a file that doesn't
         // match. The merge finds it, and the group stays; the rest of it is planned with the footers.
-        read_footers |= !base.columns()?.never_changed();
+        // They also tell the order of files if a name of a key column has moved.
+        read_footers |= !base.columns()?.never_changed() || (base.contract.key_names_moved && !opts.tiered);
         let mut attempt = Attempt { files: None, partitions: partitions.clone(), report: report.clone() };
         let (merged, matched) = match attempt.run(host, &mut base, opts, read_footers).await {
             Ok(result) => result,
@@ -251,8 +271,9 @@ impl Attempt {
             self.report.more_to_compact = true;
             return Ok((None, true));
         }
-        let (merged, unmatched) =
-            merge_groups(host, base.clone(), plan.groups, &mut self.partitions, &mut self.report).await?;
+        // On the heap: the futures of all callers would have its size.
+        let merge = Box::pin(merge_groups(host, base.clone(), plan.groups, &mut self.partitions, &mut self.report));
+        let (merged, unmatched) = merge.await?;
         self.report.partitions_compacted = self.partitions.len();
         let matched = unmatched.is_empty();
         self.report.files_unmatched.extend(unmatched);
@@ -311,7 +332,7 @@ async fn merge_groups<H: Host>(
     match committed {
         Ok((mut table, _)) => {
             table.footers.extend(written);
-            let _ = table.write_head(host).await;
+            table.write_pointers(host).await;
             Ok((Some(table), unmatched))
         }
         Err(e) => {
@@ -342,21 +363,28 @@ async fn plan_compaction<H: Host>(
     table.live_files(host).await?;
     let table = &*table;
     let files = table.files.as_deref().unwrap_or_default();
-    let (time_id, columns) = (time_field_id(table), table.columns()?);
-    let mut planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(e, time_id)).collect();
+    let (contract, time_id, columns) = (&table.contract, time_field_id(table), table.columns()?);
+    let mut planned: Vec<PlanFile<'_>> = files
+        .iter()
+        .map(|e| PlanFile { sorted: opts.takes_for_sorted(contract, e.file.sort_order_id), ..plan_file(e, time_id) })
+        .collect();
     let now_micros = host.now_ms().saturating_mul(1000);
     let mut checked = HashSet::new();
     loop {
-        let plan = compaction_plan(&table.contract, Some(table.metadata.sort_order_id()), &planned, opts, now_micros);
-        let mut new = if read_footers { plan.unchecked(&mut checked) } else { vec![] };
+        let plan = compaction_plan(contract, &planned, opts, now_micros);
+        let new = if read_footers { plan.unchecked(&mut checked) } else { vec![] };
+        let mut changed = false;
         for part in new.chunks(FOOTERS_AT_ONCE) {
             let read = part.iter().map(|&i| async move { input_footer(host, table, &files[i]).await });
             for (&i, footer) in part.iter().zip(futures_util::future::try_join_all(read).await?) {
-                planned[i].matches = columns.for_rewrite(&footer)?.is_some();
+                let found = columns.for_rewrite(&footer)?;
+                let footer = found.as_ref().map(|(metadata, _)| metadata.metadata().as_ref());
+                let file = planned[i].with_footer(contract, opts, files[i].file.sort_order_id, footer);
+                changed |= file != planned[i];
+                planned[i] = file;
             }
         }
-        new.retain(|&i| !planned[i].matches);
-        if new.is_empty() {
+        if !changed {
             let unmatched = planned.iter().filter(|f| !f.matches).map(|f| f.path.to_string()).collect();
             return Ok((plan, unmatched));
         }
@@ -371,7 +399,8 @@ async fn input_footer<H: Host>(host: &H, table: &TableState, e: &Entry) -> Write
     }
 }
 
-/// A live file as compaction planning sees it; `time_id` is the time column's field id.
+/// A live file as planning sees it, before anything looked at its columns and its order; `time_id` is the time column's
+/// field id.
 fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
     // Every timestamp bound is a long in Iceberg's encoding, whatever its unit.
     let time = |bound: Option<&Vec<u8>>| match bounds::decode(&crate::IcebergType::Timestamptz, bound?) {
@@ -383,7 +412,7 @@ fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
         partition: time_partition(&e.file),
         size: e.file.file_size,
         sequence_number: e.sequence_number,
-        sort_order_id: e.file.sort_order_id,
+        sorted: true,
         oldest_time: time_id.and_then(|id| time(e.file.lower_bounds.get(&id))),
         newest_time: time_id.and_then(|id| time(e.file.upper_bounds.get(&id))),
         matches: true,
@@ -409,7 +438,6 @@ async fn rewrite<H: Host>(
     let c = &table.contract;
     let order = c.write_order();
     let unique = if c.dedup { c.sort_columns().len() } else { 0 };
-    let sort_order_id = Some(table.metadata.sort_order_id());
     let (mut inputs, mut unmatched) = (Vec::with_capacity(files.len()), vec![]);
     let columns = table.columns()?;
     for e in files {
@@ -418,7 +446,7 @@ async fn rewrite<H: Host>(
             unmatched.push(e.file.path.clone());
             continue;
         };
-        let sorted = order.is_empty() || c.is_sorted(e.file.sort_order_id, sort_order_id);
+        let sorted = order.is_empty() || c.in_key_order(e.file.sort_order_id, metadata.metadata());
         inputs.push(Input::new(e.file.path.clone(), e.file.file_size, metadata, columns, sorted));
     }
     if !unmatched.is_empty() {
@@ -673,29 +701,24 @@ async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainRepor
     let lists = RunLists::new(&table.location, &table.id().table_uuid);
     let mut run = ExpiryRun { lists, manifests: Manifests::default() };
     // Built again on the newer version when another writer publishes first, as a commit is.
-    for attempt in 1..=MAX_ATTEMPTS {
-        if attempt > 1 {
-            host.sleep_ms(backoff_millis(attempt, host.random_u64())).await;
-            table = reload(host, &table).await?;
-        }
+    let mut attempts = Attempts::new(host, &table);
+    loop {
         match publish_expiry(host, &table, &mut run).await? {
             Expiry::Nothing => {
                 clean_up(host, &table, false, run, report).await?;
                 return Ok(table);
             }
-            Expiry::Lost => {}
-            Expiry::Published { table, snapshots, outside } => {
+            Expiry::Lost => table = attempts.lost(host, &table).await?,
+            Expiry::Published { mut table, snapshots, outside } => {
                 report.snapshots_expired += snapshots;
                 report.objects_waiting += run.lists.waiting();
                 report.objects_outside += outside;
-                let _ = host.put(&hint_uri(&table.location), table.version.to_string().into_bytes()).await;
-                let _ = table.write_head(host).await;
+                table.write_pointers(host).await;
                 clean_up(host, &table, true, run, report).await?;
                 return Ok(*table);
             }
         }
     }
-    Err(WriteError::Conflict(format!("{}: gave up after {MAX_ATTEMPTS} attempts", table.location)))
 }
 
 /// What an expiry run keeps over its attempts to publish.
@@ -746,17 +769,28 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     let waiting = &run.manifests.reachable(host, &waiting, Missing::Skip).await? - &kept;
     let due = &(&run.manifests.reachable(host, &due, Missing::Skip).await? - &kept) - &waiting;
     let (due, waiting) = (ours(due), ours(waiting));
+    let mut batch_ids = table.batch_ids.clone();
+    let record = next_record(host, table, &ids, &mut batch_ids).await?;
+    let mut replaced =
+        Replaced { due, waiting, delete_after_ms: split.delete_after_ms, written: record.uri().map(str::to_string) };
+    replaced.record(batch_id_record(table).filter(|_| record.replaces()));
     // Reading all that can take a while, and lists are due some time after they are written.
-    let (written_ms, unique) = (host.now_ms(), || uuid_v4(host));
-    for (uri, bytes) in run.lists.add([due, waiting], split.delete_after_ms, written_ms, unique)? {
+    for (uri, bytes) in run.lists.add(replaced, host.now_ms(), || uuid_v4(host))? {
         host.put(&uri, bytes).await?;
     }
     let previous = metadata_uri(&table.location, table.version);
     let mut metadata = table.metadata.without_snapshots(&ids, &previous, host.now_ms())?;
+    if record.replaces() {
+        metadata = metadata.with_property(property::BATCH_ID_RECORD, record.uri())?;
+    }
+    if let NextRecord::New { uri, record } = record {
+        host.put(&uri, record.encode()?).await?;
+        batch_ids.wrote(&uri, record);
+    }
     // The snapshots to expire may be all that shows a rollback.
     let rolled_back = table.metadata.rolled_back(&table.contract.rolled_back);
     if rolled_back != table.contract.rolled_back {
-        metadata = metadata.with_property(property::ROLLED_BACK, &rolled_back.to_string())?;
+        metadata = metadata.with_property(property::ROLLED_BACK, Some(&rolled_back.to_string()))?;
     }
     // Loaded first: metadata this Timelake can't load is never committed.
     let next = TableState::from_metadata(&table.location, table.version + 1, metadata)?;
@@ -764,9 +798,83 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
         return Ok(Expiry::Lost);
     }
     // Expiry keeps the current snapshot: its files, index and footers stay.
-    let (files, last_values, footers) = (table.files.clone(), table.last_values.clone(), table.footers.clone());
-    let table = Box::new(TableState { files, last_values, footers, ..next });
+    let table = Box::new(TableState {
+        files: table.files.clone(),
+        earlier: table.earlier.clone(),
+        manifest_list: table.manifest_list.clone(),
+        last_values: table.last_values.clone(),
+        footers: table.footers.clone(),
+        batch_ids,
+        ..next
+    });
     Ok(Expiry::Published { table, snapshots: ids.len(), outside })
+}
+
+/// Writes an empty file in place of each file of batch ids that `table` names and somebody deleted. No append with a
+/// batch id goes through before, since nobody can tell which batches those had. Returns how many there were.
+///
+/// Expiry deletes such files too, once it has published a version without them. So this looks at the newest version
+/// after it has written, and deletes what that doesn't name. An expiry that publishes later deletes the others.
+async fn replace_lost_ids<H: Host>(host: &H, table: &TableState) -> WriteResult<usize> {
+    let summaries = |snapshots: Vec<Snapshot>| snapshots.into_iter().map(|s| s.summary).collect::<Vec<_>>();
+    let lost = |table: &TableState, listed: &[String]| {
+        let listed = listed.iter().map(String::as_str);
+        Lost::of(&summaries(table.metadata.snapshots()), &table.metadata.properties(), listed)
+    };
+    if lost(table, &[]).is_empty() {
+        return Ok(0);
+    }
+    let listed = host.list(&batch_ids_prefix(&table.location)).await?;
+    let lost = lost(table, &listed.into_iter().map(|file| file.uri).collect::<Vec<_>>());
+    if lost.is_empty() {
+        return Ok(0);
+    }
+    for uri in lost.files() {
+        host.put(uri, Lost::replacement()?).await?;
+    }
+    let newest = reload(host, table).await?;
+    let (lost, unused) = lost.split(&summaries(newest.metadata.snapshots()), &newest.metadata.properties());
+    if !unused.is_empty() {
+        host.delete(&unused).await?;
+    }
+    Ok(lost.len())
+}
+
+/// Where the record of batch ids of `table` is.
+fn batch_id_record(table: &TableState) -> Option<String> {
+    table.metadata.properties().remove(property::BATCH_ID_RECORD)
+}
+
+/// The record of batch ids of `table` once the snapshots `expired` are gone. `read` has the files read
+/// before.
+async fn next_record<H: Host>(
+    host: &H,
+    table: &TableState,
+    expired: &[i64],
+    read: &mut IdFiles,
+) -> WriteResult<NextRecord> {
+    let (history, properties) = (table.metadata.ancestors(), table.metadata.properties());
+    let sources = Sources::of(commits(&history), &properties, &table.contract.rolled_back);
+    let of = |s: &Snapshot| Committed { sequence_number: s.sequence_number, timestamp_ms: s.timestamp_ms };
+    let leaving = history.iter().map(|s| (s.snapshot_id, of(s), &s.summary));
+    let leaving = Leaving::of(leaving, |id| expired.contains(&id));
+    let current = batch_id_record(table);
+    let Some(limits) = Limits::of(&table.contract, host.now_ms()) else {
+        return Ok(if current.is_some() { NextRecord::Gone } else { NextRecord::Same });
+    };
+    // A file that isn't there was deleted by another program, or the table went on, and this version is never published.
+    let mut record = match current {
+        Some(uri) => read.read_record(host, &uri).await?.unwrap_or_default(),
+        None => Arc::default(),
+    };
+    let mut record = std::mem::take(Arc::make_mut(&mut record));
+    if !record.drop_rolled_back(&sources) && leaving.is_empty() {
+        return Ok(NextRecord::Same);
+    }
+    let uris: Vec<&str> = leaving.files.iter().map(|(uri, _)| *uri).collect();
+    let files: Vec<_> = read.read(host, &uris).await?.into_iter().map(Option::unwrap_or_default).collect();
+    record.add(&leaving, &files);
+    Ok(NextRecord::new(record, limits, &table.location, uuid_v4(host)))
 }
 
 /// Deletes what no snapshot uses any more: the files this run took out of use, those on the lists
@@ -871,8 +979,9 @@ impl<H: Host> Listed<'_, H> {
 /// Deletes the metadata files that [`Pruning`] says, of the versions `listed`, from `table`, which
 /// this run committed. Each request goes out right after a look at the version committed: a drop deletes
 /// that too, and one by Timelake 0.7.0 leaves the names to the next table. What stays leads up to the
-/// newest version: a file that can't be read or deleted keeps those above it. The error is noted in `failed`.
-/// Returns how many were deleted.
+/// newest version: a file that can't be read or deleted keeps those above it. The ones below still go, unlike after
+/// a manifest that can't be read, since no other file depends on them. The error is noted in `failed`. Returns how
+/// many were deleted.
 async fn prune_metadata_files<H: Host>(
     host: &H,
     table: &TableState,
@@ -948,11 +1057,13 @@ async fn in_use<H: Host>(
     for _ in 0..MAX_ATTEMPTS {
         let (newest, listed) = newest(host, table.clone()).await?;
         match manifests.reachable(host, &newest.metadata.snapshot_list(), Missing::Error).await {
-            Ok(used) => {
+            Ok(mut used) => {
+                used.extend(batch_id_record(&newest));
                 let mut in_use = InUse { newest: used, ..InUse::default() };
                 if published && newest.version != table.version {
                     let own = table.metadata.snapshot_list();
                     in_use.committed = manifests.reachable(host, &own, Missing::Skip).await?;
+                    in_use.committed.extend(batch_id_record(table));
                 }
                 return Ok((in_use, listed));
             }
@@ -984,7 +1095,7 @@ struct Manifests {
 }
 
 impl Manifests {
-    /// Every object (manifest lists, manifests, data files, last-value indexes) `snapshots` use. A
+    /// Every object (manifest lists, manifests, data files, last-value indexes, batch ids) `snapshots` use. A
     /// manifest list or manifest that isn't there is skipped or an error, as `missing` says.
     async fn reachable<H: Host>(
         &mut self,
@@ -992,39 +1103,51 @@ impl Manifests {
         snapshots: &[SnapshotRef],
         missing: Missing,
     ) -> WriteResult<HashSet<String>> {
-        let absent =
-            |snapshot: i64, uri: &str| missing.check(snapshot, uri).map_err(|e| WriteError::NotFound(e.to_string()));
+        let read = async |snapshot: i64, uri: &str| match host.get(uri).await? {
+            Some(bytes) => Ok(Some(bytes)),
+            None => missing.check(snapshot, uri).map(|()| None).map_err(|e| WriteError::NotFound(e.to_string())),
+        };
         let mut out = HashSet::new();
+        let new = snapshots.iter().filter(|s| !self.lists.contains_key(&s.manifest_list));
+        let mut lists =
+            stream::iter(new.map(async |s| (s, read(s.id, &s.manifest_list).await))).buffered(MANIFESTS_AT_ONCE);
+        let mut read_lists = vec![];
+        while let Some((s, bytes)) = lists.next().await {
+            if let Some(bytes) = bytes? {
+                read_lists.push((s.manifest_list.clone(), read_manifest_list(&bytes)?));
+            }
+        }
+        drop(lists);
+        self.lists.extend(read_lists);
+        // Each manifest once, with the first of the snapshots that have it.
+        let mut manifests = vec![];
         for s in snapshots {
             out.insert(s.manifest_list.clone());
             out.extend(s.last_value_index.clone());
-            if !self.lists.contains_key(&s.manifest_list) {
-                let Some(bytes) = host.get(&s.manifest_list).await? else {
-                    absent(s.id, &s.manifest_list)?;
-                    continue;
-                };
-                self.lists.insert(s.manifest_list.clone(), read_manifest_list(&bytes)?);
-            }
-            for m in &self.lists[&s.manifest_list] {
-                if !out.insert(m.path.clone()) {
-                    continue;
+            out.extend(s.summary.get(summary::BATCH_IDS).cloned());
+            for m in self.lists.get(&s.manifest_list).into_iter().flatten() {
+                if out.insert(m.path.clone()) {
+                    manifests.push((s.id, m));
                 }
-                if !self.files.contains_key(&m.path) {
-                    let Some(bytes) = host.get(&m.path).await? else {
-                        absent(s.id, &m.path)?;
-                        continue;
-                    };
-                    self.files.insert(m.path.clone(), live_files(m, &bytes)?);
-                }
-                out.extend(self.files[&m.path].iter().cloned());
             }
         }
+        let new = manifests.iter().filter(|(_, m)| !self.files.contains_key(&m.path));
+        let mut bytes =
+            stream::iter(new.map(async |&(id, m)| (m, read(id, &m.path).await))).buffered(MANIFESTS_AT_ONCE);
+        let mut read_files = vec![];
+        while let Some((m, bytes)) = bytes.next().await {
+            if let Some(bytes) = bytes? {
+                read_files.push((m.path.clone(), live_files(m, &bytes)?));
+            }
+        }
+        drop(bytes);
+        self.files.extend(read_files);
+        out.extend(manifests.iter().filter_map(|(_, m)| self.files.get(&m.path)).flatten().cloned());
         Ok(out)
     }
 }
 
-/// The data files manifest `m` has. Entries marked deleted only record a removal.
+/// The data files manifest `m` has.
 fn live_files(m: &ManifestFile, bytes: &[u8]) -> WriteResult<Vec<String>> {
-    let entries = read_manifest(m, bytes)?.into_iter();
-    Ok(entries.filter(|e| e.status != crate::iceberg::Status::Deleted).map(|e| e.file.path.clone()).collect())
+    Ok(live(&read_manifest(m, bytes)?).map(|e| e.file.path.clone()).collect())
 }

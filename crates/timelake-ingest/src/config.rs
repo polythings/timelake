@@ -1,8 +1,11 @@
-//! A pipeline's configuration: one YAML (or JSON) file with its inputs, processors and outputs
-//! (spec 36).
+//! A pipeline's configuration: one YAML (or JSON) file with its inputs, processors, rules, and
+//! outputs (spec 36).
+
+mod rules;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -13,6 +16,8 @@ use serde_json::Value;
 use timelake::{Chunk, TableName, TableOptions};
 
 use crate::error::{Error, Result};
+
+pub use rules::{FlatlineRule, MissingRule, RangeRule, RateRule, RuleConfig, RuleKind, SqlRule};
 
 const MIB: usize = 1 << 20;
 
@@ -46,6 +51,9 @@ pub struct Config {
     /// What happens to the records of each batch before they reach the table, in order.
     #[serde(default)]
     pub processors: Vec<ProcessorConfig>,
+    /// What to look for in the rows once they are committed.
+    #[serde(default)]
+    pub rules: Vec<RuleConfig>,
     /// Where records go.
     pub outputs: OutputsConfig,
     /// When buffered rows are committed.
@@ -54,6 +62,9 @@ pub struct Config {
     /// How much the pipeline may hold.
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// The process around the pipeline, if it runs as a service.
+    #[serde(default)]
+    pub service: ServiceConfig,
 }
 
 /// Storage options by name. Some are credentials, so `Debug` prints the names only.
@@ -74,6 +85,8 @@ impl fmt::Debug for StorageOptions {
 pub enum InputConfig {
     /// Batches the program pushes itself ([`crate::Input::push`]).
     Push(PushConfig),
+    /// An HTTP listener ([`crate::HttpServer`]).
+    Http(HttpConfig),
 }
 
 impl InputConfig {
@@ -81,6 +94,7 @@ impl InputConfig {
     pub fn name(&self) -> &str {
         match self {
             Self::Push(c) => &c.name,
+            Self::Http(c) => &c.name,
         }
     }
 
@@ -88,6 +102,7 @@ impl InputConfig {
     pub fn decode(&self) -> &DecodeConfig {
         match self {
             Self::Push(c) => &c.decode,
+            Self::Http(c) => &c.decode,
         }
     }
 }
@@ -109,27 +124,195 @@ impl Default for PushConfig {
     }
 }
 
-/// How records become rows.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+/// An input that takes batches by HTTP `POST`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct HttpConfig {
+    /// Names the input in dead letters and logs.
+    pub name: String,
+    /// The address to listen at (default `127.0.0.1:8080`, which only this machine reaches).
+    #[serde(default = "default_listen")]
+    pub listen: SocketAddr,
+    /// The path batches are posted to (default `/ingest`).
+    #[serde(default = "default_path")]
+    pub path: String,
+    /// The bearer token requests need. Listening beyond this machine requires one.
+    #[serde(default)]
+    pub token: Option<Secret>,
+    /// Listen beyond this machine without a token, for example behind a proxy that checks requests.
+    #[serde(default)]
+    pub allow_anonymous: bool,
+    /// The largest body, after decompression (default 32 MiB).
+    #[serde(default = "default_max_body", deserialize_with = "bytes")]
+    pub max_body: usize,
+    /// How long a request waits for its batch to be committed (default 25 s, less than the 30 s
+    /// after which many clients give up). It has to be longer than `buffer.max_age`.
+    #[serde(default = "default_ack_timeout", deserialize_with = "duration")]
+    pub ack_timeout: Duration,
+    /// How long a client may take to send the headers of a request, and then its body, and how long it
+    /// may read nothing of an answer (default 30 s). A connection without a request is closed after the
+    /// same time.
+    #[serde(default = "default_read_timeout", deserialize_with = "duration")]
+    pub read_timeout: Duration,
+    /// How many connections may be open (default 512). Each takes a file handle, of which the process
+    /// needs some for its storage. Further ones wait until one is closed.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    /// How its records are read.
+    #[serde(default)]
+    pub decode: DecodeConfig,
+}
+
+fn default_listen() -> SocketAddr {
+    (Ipv4Addr::LOCALHOST, 8080).into()
+}
+
+fn default_path() -> String {
+    "/ingest".into()
+}
+
+fn default_max_body() -> usize {
+    32 * MIB
+}
+
+fn default_ack_timeout() -> Duration {
+    Duration::from_secs(25)
+}
+
+fn default_read_timeout() -> Duration {
+    Duration::from_secs(30)
+}
+
+fn default_max_connections() -> usize {
+    512
+}
+
+impl HttpConfig {
+    fn validate(&self) -> Result<()> {
+        let invalid = |why: &str| Err(Error::config(format!("input {:?}: {why}", self.name)));
+        if self.token.as_ref().is_some_and(|t| t.expose().is_empty()) {
+            return invalid("token: must not be empty");
+        }
+        if self.token.is_none() && !self.allow_anonymous && !self.listen.ip().is_loopback() {
+            return invalid("listen: other machines can reach this address, so set a token, or allow_anonymous: true");
+        }
+        if !self.path.starts_with('/') || self.path.contains(['{', '}', '*']) {
+            return invalid("path: must start with / and have no wildcards");
+        }
+        if self.path == LINE_PROTOCOL_PATH {
+            return invalid("path: line protocol is written there");
+        }
+        if self.read_timeout.is_zero() {
+            return invalid("read_timeout: must be at least 1s");
+        }
+        if self.max_connections == 0 {
+            return invalid("max_connections: must be at least 1");
+        }
+        Ok(())
+    }
+}
+
+/// Where `InfluxDB` clients write, next to an HTTP input's own path.
+pub(crate) const LINE_PROTOCOL_PATH: &str = "/api/v2/write";
+
+/// A value that isn't printed.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    /// The value.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(…)")
+    }
+}
+
+/// How records become rows.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct DecodeConfig {
+    /// What is around the records of a JSON message, if another service has packed it.
+    pub envelope: Option<EnvelopeConfig>,
+    /// The field of a JSON message that lists its records, such as `readings`. Each record has the
+    /// message's other fields too, unless it brings its own. A message without the field is one record.
+    pub records: Option<String>,
     /// The columns records are read as, `name:type,…` as in `timelake create --schema`. The
     /// default is the table's columns; processors that rename or compute columns need it.
-    #[serde(default)]
     pub schema: Option<String>,
     /// Fields named differently in the records: `record field: column`.
-    #[serde(default)]
     pub rename: BTreeMap<String, String>,
     /// Values for columns a record doesn't have, such as `site: plant-1`.
-    #[serde(default)]
     pub set: BTreeMap<String, Value>,
     /// What to do with a field that has no column.
-    #[serde(default)]
     pub unknown_fields: UnknownFields,
     /// The unit of times given as numbers since the epoch. Without it they are rejected, since a
     /// wrong guess would store wrong times.
-    #[serde(default)]
     pub time_unit: Option<EpochUnit>,
+    /// Make one row of the lines of line protocol in a batch that have the same measurement, tags, and
+    /// time, as `InfluxDB` does (the default). Of several values for a field, the last counts. With `false`
+    /// each line is a row, and in a table with `dedup` on the last one replaces the others.
+    pub join_lines: bool,
+}
+
+impl Default for DecodeConfig {
+    fn default() -> Self {
+        Self {
+            envelope: None,
+            records: None,
+            schema: None,
+            rename: BTreeMap::new(),
+            set: BTreeMap::new(),
+            unknown_fields: UnknownFields::default(),
+            time_unit: None,
+            join_lines: true,
+        }
+    }
+}
+
+/// A JSON object with the message in one of its fields, such as an AWS `IoT` rule makes. Its other fields
+/// belong to every record of the message, unless a record brings its own.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvelopeConfig {
+    /// The field with the message. If it is an object or an array instead of a text, it is the message as
+    /// it is.
+    pub field: String,
+    /// How the message is written there (default `base64`).
+    #[serde(default)]
+    pub encoding: ContentEncoding,
+    /// How the message was compressed before that (default `none`).
+    #[serde(default)]
+    pub compression: Compression,
+}
+
+/// How a message is written in a text field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentEncoding {
+    /// As base64.
+    #[default]
+    Base64,
+    /// As it is.
+    Text,
+}
+
+/// How a message is compressed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Compression {
+    /// It isn't.
+    #[default]
+    None,
+    /// With gzip.
+    Gzip,
+    /// With zstd.
+    Zstd,
 }
 
 /// What happens to a record with a field that has no column.
@@ -139,7 +322,8 @@ pub enum UnknownFields {
     /// The record is a dead letter.
     #[default]
     Reject,
-    /// The field is left out.
+    /// The field is left out. A line of line protocol is left out as a whole if none of its fields has
+    /// a column, since a row of its tags alone could replace one that has values.
     Ignore,
 }
 
@@ -193,6 +377,9 @@ pub struct OutputsConfig {
     /// Where records go that can't be read or don't fit the table.
     #[serde(default)]
     pub dead_letter: DeadLetterConfig,
+    /// Where the rules' events go.
+    #[serde(default)]
+    pub events: EventsConfig,
 }
 
 /// The table rows are appended to.
@@ -267,6 +454,16 @@ pub struct DeadLetterConfig {
     pub table: Option<TableName>,
 }
 
+/// Where the rules' events go.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventsConfig {
+    /// The table that keeps them, created when the first one arrives. The default is the output
+    /// table's name with `_events` added. Tables whose series key has the same columns can share one.
+    #[serde(default, deserialize_with = "from_optional_text")]
+    pub table: Option<TableName>,
+}
+
 /// When buffered rows are committed: at whichever limit is reached first. Longer intervals make
 /// fewer, larger commits; shorter ones make rows visible and acknowledge batches sooner.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -280,16 +477,11 @@ pub struct BufferConfig {
     pub max_bytes: usize,
     /// Buffered rows and rejected records (default 1,000,000).
     pub max_rows: usize,
-    /// Commit each batch that has an id by itself, and record the id, so that the batch sent again
-    /// isn't written again (the default). With `false` a flush is one commit and ids aren't
-    /// recorded: a batch sent again is written again, reported as written, and its rows count as
-    /// the newest copies of theirs. That needs a table with `dedup` on.
-    pub commit_per_batch_id: bool,
 }
 
 impl Default for BufferConfig {
     fn default() -> Self {
-        Self { max_age: Duration::from_secs(10), max_bytes: 128 * MIB, max_rows: 1_000_000, commit_per_batch_id: true }
+        Self { max_age: Duration::from_secs(10), max_bytes: 128 * MIB, max_rows: 1_000_000 }
     }
 }
 
@@ -309,16 +501,33 @@ pub struct LimitsConfig {
     pub max_held_bytes: usize,
     /// Batches held (default 10,000). Over it, new batches are refused at once.
     pub max_held_batches: usize,
+    /// Batches decoded at the same time (default 4). Each may take an equal part of what one batch may
+    /// take. One that needs more waits until everything before it is committed, and then has all of it.
+    /// With 1, no batch has to wait, and none is decoded beside another.
+    ///
+    /// A batch that waits holds a thread of the runtime's blocking pool, and the commit that it waits for needs
+    /// one too. So tokio's `max_blocking_threads` (512 by default) has to be higher than this, or the pipeline
+    /// can stand still.
+    pub max_decoding_batches: usize,
     /// How many records of one batch are looked for that a processor or a conversion of Arrow rows
     /// fails on (default 1,000). They are found by trying halves of the batch, which costs about
     /// `2k·log₂(n/k)` runs of the processors for `k` bad records among `n`. In a batch with more,
     /// the parts that still fail are one dead letter each, which may have good records among them.
     pub max_bad_records: usize,
+    /// Series that the rules remember (default 100,000), at some hundred bytes each. Over it, those
+    /// that were heard of the longest time ago are forgotten, and begin anew with their next row.
+    pub max_rule_series: usize,
 }
 
 impl Default for LimitsConfig {
     fn default() -> Self {
-        Self { max_held_bytes: 256 * MIB, max_held_batches: 10_000, max_bad_records: 1_000 }
+        Self {
+            max_held_bytes: 256 * MIB,
+            max_held_batches: 10_000,
+            max_decoding_batches: 4,
+            max_bad_records: 1_000,
+            max_rule_series: 100_000,
+        }
     }
 }
 
@@ -327,6 +536,24 @@ impl LimitsConfig {
     /// 2 GiB, and a dead letter may be a whole batch in base64.
     pub(crate) fn max_batch_bytes(&self) -> usize {
         self.max_held_bytes.min(1 << 30)
+    }
+}
+
+/// The process around the pipeline ([`crate::Service`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServiceConfig {
+    /// Where `/health`, `/ready`, and `/metrics` are (default `127.0.0.1:9464`). They need no token,
+    /// and show counts but no data and nothing of the configuration.
+    pub listen: SocketAddr,
+    /// How long stopping may take (default 25 s, less than the 30 s Kubernetes waits by default).
+    #[serde(deserialize_with = "duration")]
+    pub shutdown_timeout: Duration,
+}
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self { listen: (Ipv4Addr::LOCALHOST, 9464).into(), shutdown_timeout: Duration::from_secs(25) }
     }
 }
 
@@ -358,10 +585,20 @@ impl Config {
 
     /// The table dead letters go to.
     pub(crate) fn dead_letter_table(&self) -> Result<TableName> {
+        self.beside(self.outputs.dead_letter.table.as_ref(), "_dead_letter")
+    }
+
+    /// The table events go to.
+    pub(crate) fn events_table(&self) -> Result<TableName> {
+        self.beside(self.outputs.events.table.as_ref(), "_events")
+    }
+
+    /// The table that is `given`, or the one beside the output table with this `ending`.
+    fn beside(&self, given: Option<&TableName>, ending: &str) -> Result<TableName> {
         let output = &self.outputs.table.name;
-        match &self.outputs.dead_letter.table {
-            Some(t) => Ok(t.clone()),
-            None => TableName::new(output.namespace(), &format!("{}_dead_letter", output.name()))
+        match given {
+            Some(table) => Ok(table.clone()),
+            None => TableName::new(output.namespace(), &format!("{}{ending}", output.name()))
                 .map_err(|e| Error::Engine(e.into())),
         }
     }
@@ -382,15 +619,31 @@ impl Config {
             if self.inputs[..i].iter().any(|other| other.name() == input.name()) {
                 return Err(Error::config(format!("inputs: two inputs are named {:?}", input.name())));
             }
+            if let InputConfig::Http(http) = input {
+                http.validate()?;
+                if http.ack_timeout <= self.buffer.max_age {
+                    return Err(Error::config(format!(
+                        "input {:?}: ack_timeout ({:?}) must be longer than buffer.max_age ({:?}): requests would be \
+                         answered before their batch is committed, and sent again",
+                        http.name, http.ack_timeout, self.buffer.max_age
+                    )));
+                }
+            }
         }
         if self.dead_letter_table()? == self.outputs.table.name {
             return Err(Error::config("outputs.dead_letter.table: must not be the output table"));
         }
+        if [self.dead_letter_table()?, self.outputs.table.name.clone()].contains(&self.events_table()?) {
+            return Err(Error::config("outputs.events.table: must not be the output table or the dead-letter table"));
+        }
+        rules::validate(&self.rules, self.buffer.max_age)?;
         for (key, zero) in [
             ("buffer.max_age", self.buffer.max_age.is_zero()),
             ("buffer.max_bytes", self.buffer.max_bytes == 0),
             ("buffer.max_rows", self.buffer.max_rows == 0),
             ("limits.max_held_batches", self.limits.max_held_batches == 0),
+            ("limits.max_decoding_batches", self.limits.max_decoding_batches == 0),
+            ("limits.max_rule_series", self.limits.max_rule_series == 0),
         ] {
             if zero {
                 return Err(Error::config(format!("{key}: must be more than 0")));
@@ -623,6 +876,34 @@ limits: {max_held_bytes: 134217728}
             let key = more.split(':').next().unwrap();
             assert!(message.contains(key), "{message}");
         }
+    }
+
+    /// A listener that other machines reach takes a token, or a word that it doesn't need one.
+    #[test]
+    fn http_inputs_are_local_or_have_a_token() {
+        let http = |more: &str| {
+            let input = format!("inputs: [{{type: http, name: web{more}}}]");
+            Config::from_yaml_with(&format!("name: p\noutputs: {{table: {{name: iot.r}}}}\n{input}"), vars)
+        };
+        let config = http(", token: secret").unwrap();
+        assert!(!format!("{config:?}").contains("secret"));
+        assert!(http("").is_ok() && http(", listen: '[::1]:80'").is_ok());
+        assert!(http(", listen: '0.0.0.0:80', token: secret").is_ok());
+        assert!(http(", listen: '0.0.0.0:80', allow_anonymous: true").is_ok());
+        for (more, named) in [
+            (", listen: '0.0.0.0:80'", "allow_anonymous"),
+            (", token: ''", "token"),
+            (", path: ingest", "path"),
+            (", path: /api/v2/write", "path"),
+            (", read_timeout: 0s", "read_timeout"),
+            (", max_connections: 0", "max_connections"),
+            // The default of `buffer.max_age`.
+            (", ack_timeout: 10s", "ack_timeout (10s) must be longer than buffer.max_age (10s)"),
+        ] {
+            let error = http(more).unwrap_err().to_string();
+            assert!(error.contains(named) && error.contains("web"), "{more}: {error}");
+        }
+        assert!(http(", ack_timeout: 11s").is_ok());
     }
 
     #[test]

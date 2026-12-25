@@ -31,6 +31,10 @@ Found a security problem? Don't open an issue: report it privately as [SECURITY.
 - **Comments explain why, not what.** Don't restate the code. Do explain a non-obvious choice, a workaround, or a
   number that came from a measurement.
 - **No long comments.** If an explanation needs a page, it belongs in a spec or the docs. Link to it from the code.
+- **The docs describe `main`,** and say so above every page. A sentence that is only true until the next release goes
+  into `<Until version="0.8.0">` (`dashboard/components/docs/release.tsx`), and disappears with that release.
+- **The recipes run in a test** (`crates/timelake-cli/tests/recipes.rs`): it runs the `bash` and `console` blocks of a
+  page in an empty folder, and compares what they print with the page. Use `sh` for commands that it can't run.
 
 ```rust
 // Bad: restates the code.
@@ -111,6 +115,15 @@ ideas we took and the projects we're studying.
   dir, or commit small ones under `tests/fixtures/`. Fixtures stay byte-exact.
 - **Test behaviour, not implementation**: query results, files on disk, errors. Avoid matching `EXPLAIN` strings or
   log text.
+- **Tests of concurrency have no clock.** A test never sleeps and hopes that the other side is done. `FaultyStore`
+  (`crates/timelake/src/testing.rs`) holds a request at the store until the test lets it through (`hold`), so another
+  process can commit, compact, or drop the table in between. It fails requests or loses their answers (`fail`, `cut`),
+  and gives each a round trip on Tokio's paused clock (`set_latency`). `commit/crash.rs` kills a process
+  at every request of a change.
+- **Tests read files in parts.** In the engine's tests, `Session::new`, and `common::session` in
+  `crates/timelake/tests`, read every file in eight partitions, and each partition reads its own part. With DataFusion's
+  defaults, all rows of a small table are in one partition, and a query plan that mixes partitions up gives the right
+  answer. A test about the defaults takes `Session::with_config(lake, Session::config())`.
 - **Benchmarks are not tests.** They run by hand (`timebench`) or in the weekly run on AWS, never in CI.
 - **A change to commits, maintenance, or dropping a table** runs `uv run timebench orders`: every order of events around
   a commit, on an S3 server in memory. A change to `timelake-format` or the TypeScript client runs it with `--writer js`,
@@ -128,7 +141,10 @@ fast lints) and on push (clippy, ty, tsc). Before you push, or before calling wo
 prek run --all-files --hook-stage pre-push                                  # every formatter, linter and type checker
 cargo test --workspace                                                      # Rust
 uv run pytest crates/timelake-py/tests && uv run pytest bench/tests         # Python
+uv run pytest examples/aws-lambda                                          # the quick start's Lambda handler
 cargo build -p timelake-cli && (cd packages/timelake-client && bun test)    # TypeScript client vs the engine
+cargo build -p timelake-cli -p timelake-catalog \
+  && uv run pytest crates/timelake-catalog/tests/clients                    # REST catalog with PyIceberg and DuckDB
 ```
 
 After changing `crates/timelake-wasm` or `crates/timelake-format`, rebuild the embedded WASM with

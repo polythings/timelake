@@ -30,8 +30,15 @@ impl fmt::Display for Text<'_> {
             writeln!(f, "inserted   {}", info.ingest_time_column.as_deref().unwrap_or("-"))?;
             let retention = info.retention.map_or_else(|| "forever".to_string(), format_duration);
             writeln!(f, "retention  {retention}")?;
+            if let Some(rollup) = &info.rollup {
+                writeln!(f, "rollup     of {}, buckets of {}", rollup.source, rollup.bucket)?;
+                if let Some(problem) = &rollup.problem {
+                    writeln!(f, "           not used or refreshed: {problem}")?;
+                }
+            }
         } else {
             writeln!(f, "kind       plain table (no time column)")?;
+            writeln!(f, "           without partitions by time, dedup, retention, rollups, and the last-value index")?;
         }
         let columns: Vec<String> = info.schema.iter().map(|c| format!("{} {}", c.name, c.data_type)).collect();
         writeln!(f, "schema     {}", columns.join(", "))?;

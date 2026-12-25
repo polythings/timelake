@@ -24,14 +24,12 @@
 //!   committed to the table and its rejected records to the dead-letter table.
 //! - **A batch that isn't acknowledged may or may not be in the table.** A crash, or
 //!   [`WaitError`], leaves that open. Send it again.
-//! - **Sending a batch again to the same input with the same id writes nothing** if its commit is in
-//!   the table's history, also after a restart. An id belongs to one input of one pipeline, so
-//!   renaming either forgets its ids. The history ends when snapshots expire: by default after
-//!   1 hour (`snapshot-retention`) or 100 later commits to the table by any writer
-//!   (`max-snapshots`), whichever comes first. A batch sent again after that is written again. On a
+//! - **Sending a batch again to the same input with the same id writes nothing** if the table knows
+//!   the id, also after a restart. An id belongs to one input of one pipeline, so renaming either
+//!   forgets its ids. The table knows an id for 7 days by default (`batch-id-retention`), and
+//!   100,000 ids at most (`max-batch-ids`). A batch sent again after that is written again. On a
 //!   table with `dedup` on, the copies have the same `(series key, time)` and read as one row, the
-//!   one that arrived last. The same goes for every batch if
-//!   [`commit_per_batch_id`](config::BufferConfig::commit_per_batch_id) is off.
+//!   one that arrived last. The same goes for a batch without an id.
 //! - **A batch is visible as a whole or not at all.** Batches of one flush may be in different
 //!   commits.
 //!
@@ -43,6 +41,7 @@
 #![warn(missing_docs)]
 
 mod commit;
+mod compression;
 pub mod config;
 mod dead_letter;
 mod decode;
@@ -50,20 +49,33 @@ mod destination;
 mod error;
 mod gauge;
 mod halves;
+#[cfg(feature = "http")]
+mod http;
 mod memory;
+mod numbered;
 mod payload;
 mod pipeline;
 mod prepare;
 mod receipt;
+mod room;
+mod rules;
+#[cfg(feature = "http")]
+mod service;
+mod side_table;
 mod slices;
 mod stats;
+mod sweeps;
 mod target;
 mod transform;
 mod worker;
 
 pub use config::Config;
 pub use error::{Error, PushError, Result, WaitError};
-pub use payload::{Batch, Payload};
-pub use pipeline::{Input, Pipeline};
+#[cfg(feature = "http")]
+pub use http::HttpServer;
+pub use payload::{Batch, Message, Payload};
+pub use pipeline::{Input, Pipeline, Reservation};
 pub use receipt::{Committed, Receipt, Rejection};
+#[cfg(feature = "http")]
+pub use service::Service;
 pub use stats::Stats;

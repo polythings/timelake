@@ -2,9 +2,11 @@
 //! takes no more memory or time than it may.
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+mod around;
 mod costly;
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,15 +16,16 @@ use rand::seq::IndexedRandom;
 use rand::{RngExt, SeedableRng};
 use tempfile::TempDir;
 use timelake::arrow::array::{
-    ArrayRef, DictionaryArray, Float64Array, Int8Array, ListArray, RecordBatch, StringArray, StructArray,
+    ArrayRef, AsArray, DictionaryArray, Float64Array, Int8Array, ListArray, RecordBatch, StringArray, StructArray,
     TimestampMicrosecondArray,
 };
 use timelake::arrow::compute::cast;
 use timelake::arrow::datatypes::{DataType, Int64Type};
 use timelake::arrow::ipc::CompressionType;
 use timelake::arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
-use timelake::{Lake, TableOptions};
-use timelake_ingest::{Config, Payload, Pipeline};
+use timelake::{Lake, Session, TableOptions};
+use timelake_ingest::config::EpochUnit;
+use timelake_ingest::{Batch, Committed, Config, Message, Payload, Pipeline};
 
 /// Counts this process's memory, so this file has one test.
 #[global_allocator]
@@ -78,6 +81,25 @@ fn lines(rng: &mut StdRng) -> Vec<u8> {
     out
 }
 
+fn influx(rng: &mut StdRng) -> Vec<u8> {
+    let values = ["1.5", "-0", "1e999", "3i", "\"x\"", "\"a\\\"b\nc\"", "t", "NaN", "9007199254740993i", ""];
+    let names = ["time", "device", "value", "no\\ pe", "a\\=b", ""];
+    let mut out = vec![];
+    for _ in 0..rng.random_range(1..50) {
+        out.extend_from_slice(b"m\\,1");
+        for _ in 0..rng.random_range(0..3) {
+            let tag = ["a", "b\\ c", "\"", ""].choose(rng).unwrap();
+            write!(out, ",{}={tag}", names.choose(rng).unwrap()).unwrap();
+        }
+        out.extend_from_slice(b" value=1");
+        for _ in 0..rng.random_range(0..3) {
+            write!(out, ",{}={}", names.choose(rng).unwrap(), values.choose(rng).unwrap()).unwrap();
+        }
+        writeln!(out, "{}", [" 1767225600000000000", "", " soon", " 5"].choose(rng).unwrap()).unwrap();
+    }
+    out
+}
+
 /// Damages `body` in one of the ways a body can be: cut off, random bytes, false lengths, a part
 /// that is missing or given twice.
 fn damage(rng: &mut StdRng, body: &mut Vec<u8>) {
@@ -106,10 +128,11 @@ fn damage(rng: &mut StdRng, body: &mut Vec<u8>) {
 }
 
 fn body(rng: &mut StdRng) -> Payload {
-    let kind = rng.random_range(0..10);
+    let kind = rng.random_range(0..12);
     let mut bytes = match kind {
         0..6 => stream(rng),
         6..9 => lines(rng),
+        9..11 => influx(rng),
         _ => (0..rng.random_range(1..500)).map(|_| rng.random()).collect(),
     };
     for _ in 0..rng.random_range(0..4) {
@@ -119,6 +142,7 @@ fn body(rng: &mut StdRng) -> Payload {
     }
     match (kind, rng.random_range(0..10)) {
         (0..6, 0..9) => Payload::ArrowIpc(bytes.into()),
+        (9..11, 0..9) => Payload::LineProtocol { lines: bytes.into(), unit: EpochUnit::Nanos },
         (_, 0..5) => Payload::Ndjson(bytes.into()),
         (_, 5..8) => {
             let records = String::from_utf8_lossy(&bytes).trim().replace('\n', ",");
@@ -126,6 +150,10 @@ fn body(rng: &mut StdRng) -> Payload {
         }
         _ => Payload::Json(bytes.into()),
     }
+}
+
+fn line_protocol(lines: String) -> Payload {
+    Payload::LineProtocol { lines: lines.into(), unit: EpochUnit::Nanos }
 }
 
 /// Bodies that are small and claim, or make, a lot.
@@ -153,8 +181,105 @@ fn bombs() -> Vec<Payload> {
         Payload::Json(format!("[{}1]", "1,".repeat(MIB)).into()),
         Payload::Json(format!("{{{}\"\":1}}", "\"\":1,".repeat(MIB / 2)).into()),
         Payload::Json("[".repeat(MIB).into()),
+        line_protocol("m a=1\n".repeat(MIB / 2)),
+        line_protocol(format!("m{} value=1", ",a=b".repeat(MIB / 2))),
+        line_protocol(format!("m value=1{}", ",a=1".repeat(MIB / 2))),
+        line_protocol(format!("m,a={} value=1", "\\ ".repeat(MIB / 2))),
         Payload::Json(format!("{{\"device\": {}}}", "[".repeat(MIB)).into()),
     ]
+}
+
+/// `messages` as one batch.
+fn json(messages: &[&str]) -> Batch {
+    messages.iter().map(|text| Message::new(Payload::Json((*text).to_owned().into()))).collect()
+}
+
+/// The most memory (bytes) that `batch` takes: until it is read, and until it is committed.
+async fn memory_for(pipeline: &Pipeline, batch: Batch) -> (usize, usize, Committed) {
+    // What the engine writes for readers after a commit takes memory, too.
+    timelake::flush().await;
+    let before = MEMORY.current_usage();
+    MEMORY.reset_peak_usage();
+    let receipt = pipeline.push(batch).unwrap();
+    // A batch that is ready takes another amount of memory than its messages.
+    let sent = pipeline.stats().held_bytes;
+    while pipeline.stats().held_bytes == sent {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let read = MEMORY.peak_usage() - before;
+    MEMORY.reset_peak_usage();
+    pipeline.flush().await.unwrap();
+    let done = receipt.committed_within(Duration::from_secs(60)).await.unwrap();
+    (read, MEMORY.peak_usage() - before, done)
+}
+
+/// The most memory (bytes) that `batches` take until they are committed, all of them sent at once.
+async fn memory_for_all(pipeline: &Pipeline, batches: Vec<Batch>) -> (usize, Vec<Committed>) {
+    timelake::flush().await;
+    let before = MEMORY.current_usage();
+    MEMORY.reset_peak_usage();
+    let receipts: Vec<_> = batches.into_iter().map(|batch| pipeline.push(batch).unwrap()).collect();
+    pipeline.flush().await.unwrap();
+    let mut done = vec![];
+    for receipt in receipts {
+        done.push(receipt.committed_within(Duration::from_secs(60)).await.unwrap());
+    }
+    (MEMORY.peak_usage() - before, done)
+}
+
+/// A message of 1.4 MB has a text of 100 kB beside 100,000 readings, and would make rows of 10 GB. Reading
+/// it ends at the limit. It is a dead letter as it was sent, and the message that came with it is stored.
+async fn one_text_for_many_readings(lake: &Lake, warehouse: &str) {
+    // Commits nothing by itself, so that reading and writing are measured one after the other. The engine's cache
+    // of metadata has a limit of its own. It keeps the newest dead letter of each input with every version.
+    let yaml = format!(
+        "name: nested\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}\n\
+         inputs: [{{name: push, type: push, decode: {{records: readings}}}}]\nbuffer: {{max_age: 1h, max_bytes: {HELD}}}\n\
+         limits: {{max_held_bytes: {HELD}}}\nstorage: {{timelake_metadata_cache_bytes: '{MIB}'}}"
+    );
+    let pipeline = Pipeline::open(Config::from_yaml(&yaml).unwrap()).await.unwrap();
+    let message = |readings: usize, end: &str| {
+        let readings = vec![r#"{"value": 1}"#; readings].join(",");
+        let device = "x".repeat(100_000);
+        format!(r#"{{"time": "2026-01-01T00:00:00Z", "device": "{device}", "readings": [{readings}{end}"#)
+    };
+    // As large, but it can't be read at all.
+    let (_, broken, done) = memory_for(&pipeline, json(&[&message(100_000, "")])).await;
+    assert_eq!((done.rows, done.rejected), (0, 1), "{:?}", done.rejections);
+    let (large, small) = (message(100_000, "]}"), message(3, "]}"));
+    let (read, written, done) = memory_for(&pipeline, json(&[&large, &small])).await;
+    assert_eq!((done.rows, done.rejected), (3, 1), "{:?}", done.rejections);
+    let rejection = &done.rejections[0];
+    assert!(rejection.message == 0 && rejection.reason.contains("limits.max_held_bytes"), "{rejection:?}");
+    // Rows that grow are copied to a place of twice the size, so for a moment they take three times as much.
+    assert!(read < 4 * HELD, "{} KiB", read / 1024);
+    // What a dead letter takes until it is in a Parquet file has nothing to do with the rows it would make.
+    assert!(written < broken + HELD, "{} KiB, and {} KiB for a broken one", written / 1024, broken / 1024);
+    // 28 messages of 128 kB, each for 200 MB of rows: as one batch, and as a batch each. The limit holds for the
+    // one that goes on beyond its share, which can take three times as much while its rows grow. Meanwhile three
+    // others can have a share each. That makes 3.75 times the limit, beside what messages of that size take that can't
+    // be read at all. Four that each take the whole limit would make 12.
+    let batches = |end: &str| -> [Vec<Batch>; 2] {
+        let messages: Vec<_> = (0..28).map(|_| Message::new(Payload::Json(message(2_000, end).into()))).collect();
+        [vec![messages.iter().cloned().collect()], messages.into_iter().map(Batch::from).collect()]
+    };
+    for (broken, large) in batches("").into_iter().zip(batches("]}")) {
+        let n = large.len();
+        let (least, _) = memory_for_all(&pipeline, broken).await;
+        let (most, done) = memory_for_all(&pipeline, large).await;
+        let sums = (done.iter().map(|one| one.rows).sum::<usize>(), done.iter().map(|one| one.rejected).sum::<usize>());
+        assert_eq!(sums, (0, 28), "{done:?}");
+        println!("28 messages in {n} batches: {} KiB, and {} KiB for broken ones", most / 1024, least / 1024);
+        assert!(most < least + 5 * HELD, "{} KiB, and {} KiB for broken ones", most / 1024, least / 1024);
+    }
+    pipeline.close(Duration::from_secs(60)).await.unwrap();
+
+    let sql = "SELECT payload FROM iot.r_dead_letter WHERE pipeline = 'nested' AND length(payload) > 1000000 AND \
+               reason LIKE '%max_held_bytes%'";
+    let letters = Session::new(lake.clone()).sql(sql).await.unwrap().collect().await.unwrap();
+    let letters: Vec<_> = letters.iter().flat_map(|rows| cast(rows.column(0), &DataType::Utf8)).collect();
+    let letters: Vec<_> = letters.iter().flat_map(|payload| payload.as_string::<i32>().iter().flatten()).collect();
+    assert!(letters == [large], "{} dead letters", letters.len());
 }
 
 #[tokio::test]
@@ -164,9 +289,10 @@ async fn garbage_is_answered_within_the_memory_limit() {
     let lake = Lake::open(&warehouse, HashMap::new()).unwrap();
     // A wide table: a short record makes a long row.
     let numbers: Vec<_> = (0..60).map(|c| format!("c{c}:double")).collect();
-    let columns = format!("time:timestamptz, device:string, value:double, {}", numbers.join(", "));
+    let columns = format!("time:timestamptz, device:string, value:double, measurement:string, {}", numbers.join(", "));
     let schema = timelake::parse_schema(&columns).unwrap();
-    let options = TableOptions { time_column: Some("time".into()), ..TableOptions::default() };
+    let properties = HashMap::from([("timelake.auto-maintain".into(), "false".into())]);
+    let options = TableOptions { time_column: Some("time".into()), properties, ..TableOptions::default() };
     lake.create_table("iot.r", &schema, options).await.unwrap();
     let yaml = format!(
         "name: p\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}\n\
@@ -185,6 +311,11 @@ async fn garbage_is_answered_within_the_memory_limit() {
         (costly::many_dictionaries(), "too many dictionaries"),
     ];
     let input = pipeline.input("push").unwrap();
+    // Compaction of either table takes memory of its own, which grows with the files, not a body.
+    input.push(Payload::Json("1".into())).unwrap();
+    pipeline.flush().await.unwrap();
+    let dead_letters = lake.table("iot.r_dead_letter").await.unwrap();
+    dead_letters.set_properties(&[("auto-maintain", Some("false"))]).await.unwrap();
     let (mut rows, mut rejected) = (0, 0);
     let before = MEMORY.current_usage();
     MEMORY.reset_peak_usage();
@@ -213,9 +344,12 @@ async fn garbage_is_answered_within_the_memory_limit() {
     pipeline.close(Duration::from_secs(60)).await.unwrap();
     let stats = pipeline.stats();
     assert_eq!(stats.panics, 0, "a body made the pipeline panic: see its message above");
-    assert_eq!((stats.batches, stats.held_batches), (u64::try_from(bodies.len() + costly.len()).unwrap(), 0));
+    assert_eq!((stats.batches, stats.held_batches), (u64::try_from(1 + bodies.len() + costly.len()).unwrap(), 0));
     assert!(rows > 3_000 && rejected > 3_000, "{stats:?}");
     // Several batches are decoded at the same time, each into rows of its own, and a commit has
     // copies of what it writes.
     assert!(most < 100 * MIB, "{} MiB", most / MIB);
+    one_text_for_many_readings(&lake, &warehouse).await;
+    around::much_around_the_records(&warehouse, bombs()).await;
+    around::many_messages_that_are_written_out(&lake, &warehouse).await;
 }

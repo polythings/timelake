@@ -5,14 +5,14 @@
 //! duplicates. So a table stores the field ids too ([`KeyIds`]). For one from before that, the
 //! sort order it was created with has them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::result::Result as StdResult;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::contract::Contract;
+use crate::contract::{Chunk, Contract};
 use crate::settings::PREFIX;
 use crate::{FormatError, Result, property};
 
@@ -38,6 +38,11 @@ impl KeyIds {
     /// The ids of the columns whose values make a reading, without the insertion time.
     fn sorted_by(&self) -> Self {
         Self { ingest_time_column: None, ..self.clone() }
+    }
+
+    /// The columns that Timelake sorts files by.
+    pub(crate) fn sort_columns(&self) -> Vec<i32> {
+        self.series_key.iter().copied().chain([self.time_column]).collect()
     }
 }
 
@@ -96,6 +101,26 @@ impl PastSchema {
     }
 }
 
+/// One of the sort orders in a table's metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PastSortOrder {
+    /// Its order id, which data files name.
+    pub id: i32,
+    /// The field ids of the columns it sorts by.
+    pub columns: Vec<i32>,
+    /// Whether it sorts every column by its values, ascending, with nulls first, as Timelake does.
+    pub ascending: bool,
+}
+
+/// One of the partition specs in a table's metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PastPartitionSpec {
+    /// Its spec id, which manifests name.
+    pub id: i32,
+    /// For each of its fields, the field id of the column that it is made of, and the transform that makes it.
+    pub fields: Vec<(i32, String)>,
+}
+
 /// What a table's metadata says about its columns, now and before.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ColumnHistory {
@@ -103,10 +128,23 @@ pub struct ColumnHistory {
     pub schemas: Vec<PastSchema>,
     /// The id of the current one.
     pub current: i32,
-    /// The field ids of the columns of each sort order the table has had, oldest first.
-    pub sort_orders: Vec<Vec<i32>>,
-    /// The field id of the column that the first partition spec takes the time from.
-    pub partition_time: Option<i32>,
+    /// The sort orders the table has had, oldest first.
+    pub sort_orders: Vec<PastSortOrder>,
+    /// Every partition spec the metadata still has.
+    pub partition_specs: Vec<PastPartitionSpec>,
+}
+
+/// Why a column that was stored by its name isn't the one with that name now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OtherColumn {
+    /// It was renamed to this.
+    Renamed(String),
+    /// It was dropped, and another column has its name.
+    Replaced,
+    /// No column has the name.
+    Missing,
+    /// Its field id wasn't stored, and a schema that could tell is gone from the metadata.
+    Unknown,
 }
 
 /// A property that names key columns, the names, and the field ids of the columns it means.
@@ -142,13 +180,78 @@ impl ColumnHistory {
         self.schemas.iter().find(|s| s.id == self.current)
     }
 
-    fn name_now(&self, id: i32) -> Option<&String> {
+    /// The field id of the column that the first partition spec takes the time from. Another program may have added
+    /// other specs since.
+    fn partition_time(&self) -> Option<i32> {
+        let first = self.partition_specs.iter().min_by_key(|s| s.id)?;
+        first.fields.iter().find(|(_, transform)| Chunk::from_transform(transform).is_some()).map(|(id, _)| *id)
+    }
+
+    /// The partition specs that aren't what the settings in `contract` mean, by id, with what they are by.
+    pub(crate) fn other_partitionings(&self, contract: &Contract) -> BTreeMap<i32, String> {
+        let named = || self.id_now(contract.time_column.as_deref()?);
+        let time = contract.key_ids.as_ref().map(|ids| ids.time_column).or_else(named);
+        let as_set = |spec: &PastPartitionSpec| match (contract.chunk, spec.fields.as_slice()) {
+            (None, []) => true,
+            (Some(chunk), [(id, transform)]) => Some(*id) == time && transform == chunk.transform_name(),
+            _ => false,
+        };
+        let by = |(id, transform): &(i32, String)| {
+            let name = self.name_now(*id).cloned().unwrap_or_else(|| format!("field {id}"));
+            format!("{transform}({name})")
+        };
+        let others = self.partition_specs.iter().filter(|spec| !as_set(spec));
+        others.map(|spec| (spec.id, spec.fields.iter().map(by).collect::<Vec<_>>().join(", "))).collect()
+    }
+
+    /// The name that the column with this field id has now.
+    pub fn name_now(&self, id: i32) -> Option<&String> {
         self.current()?.columns.iter().find(|c| c.id == id).map(|c| &c.name)
+    }
+
+    /// The field id of the column that has `name` now.
+    pub fn id_now(&self, name: &str) -> Option<i32> {
+        self.current()?.named(name).map(|c| c.id)
+    }
+
+    /// The field id of a column that was stored by its `name`, if it still has that name. `id` is the
+    /// one it had then. Without it, the column with the name is the same one if no other had it in
+    /// any schema.
+    pub fn same_column(&self, name: &str, id: Option<i32>) -> StdResult<i32, OtherColumn> {
+        let now = self.id_now(name);
+        let others = || self.schemas.iter().filter_map(|s| s.named(name)).map(|c| c.id).filter(|id| Some(*id) != now);
+        match (id.or_else(|| others().min()), now) {
+            (Some(id), Some(now)) if id == now => Ok(id),
+            (Some(id), now) => Err(match (self.name_now(id), now) {
+                (Some(renamed), _) => OtherColumn::Renamed(renamed.clone()),
+                (None, Some(_)) => OtherColumn::Replaced,
+                (None, None) => OtherColumn::Missing,
+            }),
+            (None, None) => Err(OtherColumn::Missing),
+            (None, Some(now)) => self.is_complete().then_some(now).ok_or(OtherColumn::Unknown),
+        }
     }
 
     /// Whether a column in one of the schemas is `like` this.
     fn has(&self, like: impl Fn(&PastColumn) -> bool) -> bool {
         self.schemas.iter().flat_map(|s| &s.columns).any(like)
+    }
+
+    /// Whether the column `id` had another name before than now, or [shared one](Self::shared_a_name). To a program that
+    /// goes by names, it was another column then, or none. `None` if that can't be told, since a schema is gone from the
+    /// metadata.
+    pub fn had_other_name(&self, id: i32) -> Option<bool> {
+        let now = self.name_now(id)?;
+        Some(self.shared_a_name(id)? || self.has(|c| c.id == id && c.name != *now))
+    }
+
+    /// Whether another column has had one of the names of column `id`, now or before, or the fields inside it were
+    /// others. Then a program that goes by names can have written the values of the one into the other. `None` as for
+    /// [`Self::had_other_name`].
+    pub fn shared_a_name(&self, id: i32) -> Option<bool> {
+        let now = self.current()?.columns.iter().find(|c| c.id == id)?;
+        let shared = || self.share_names(|c| c.id == id) || self.has(|c| c.id == id && c.inside != now.inside);
+        self.is_complete().then(shared)
     }
 
     /// Whether the metadata still has the table's first schema and every later one.
@@ -169,11 +272,14 @@ impl ColumnHistory {
         let key: Vec<i32> = settings(contract, &ids).iter().flat_map(|s| s.ids.iter().copied()).collect();
         let key_names_moved = ids.settings_changed || !self.is_complete() || self.share_names(|c| key.contains(&c.id));
         let names_moved = key_names_moved || self.share_names(|_| true) || self.fields_inside_moved();
+        let sorted_by = ids.sort_columns();
+        let by_key = self.sort_orders.iter().filter(|order| order.ascending && order.columns == sorted_by);
         Contract {
             series_key: ids.series_key.iter().filter_map(name).collect(),
             time_column: name(&ids.time_column),
             ingest_time_column: ids.ingest_time_column.as_ref().and_then(name),
             key_ids: Some(ids),
+            key_sort_orders: by_key.map(|order| order.id).collect(),
             key_names_moved,
             names_moved,
             ..contract.clone()
@@ -205,15 +311,15 @@ impl ColumnHistory {
     /// The first sort order, if it is that of a key: Timelake creates a table sorted by its series
     /// key and time, and partitioned by that time.
     fn first_order(&self) -> Option<&Vec<i32>> {
-        let first = self.sort_orders.iter().find(|ids| !ids.is_empty())?;
-        (first.last().copied() == self.partition_time).then_some(first)
+        let first = self.sort_orders.iter().map(|order| &order.columns).find(|ids| !ids.is_empty())?;
+        (first.last().copied() == self.partition_time()).then_some(first)
     }
 
     /// The field ids of the key columns, all of them still in the table: the ones that Timelake
     /// stored, or else those that the metadata has.
     fn key_ids(&self, contract: &Contract) -> StdResult<KeyIds, String> {
         let ids = contract.key_ids.clone().map_or_else(|| self.find_key_ids(contract), Ok)?;
-        let key: Vec<i32> = ids.series_key.iter().copied().chain([ids.time_column]).collect();
+        let key = ids.sort_columns();
         if let Some(first) = self.first_order().filter(|first| **first != key) {
             return Err(format!(
                 "{} has the columns with the field ids {key:?}, but the table was created with the key {first:?}. If \
@@ -423,6 +529,11 @@ mod tests {
         PastSchema { id, columns: columns.iter().map(|&(id, name)| column(id, name, vec![])).collect() }
     }
 
+    /// Ascending orders by these columns, with ids from 1 on.
+    fn orders(by: &[&[i32]]) -> Vec<PastSortOrder> {
+        by.iter().zip(1..).map(|(ids, id)| PastSortOrder { id, columns: ids.to_vec(), ascending: true }).collect()
+    }
+
     const CREATED: [(i32, &str); 5] = [(1, "time"), (2, "device"), (3, "slot"), (4, "arrived"), (5, "_ingest_ts")];
 
     /// A table with the series key `device`, made with [`CREATED`]; then its columns were `later`.
@@ -430,8 +541,8 @@ mod tests {
         ColumnHistory {
             schemas: vec![schema(1, later), schema(0, &CREATED)],
             current: 1,
-            sort_orders: vec![vec![2, 1]],
-            partition_time: Some(1),
+            sort_orders: orders(&[&[2, 1]]),
+            partition_specs: vec![PastPartitionSpec { id: 0, fields: vec![(1, "day".into())] }],
         }
     }
 
@@ -481,7 +592,7 @@ mod tests {
         let schemas = schemas.iter().zip(0..).map(|(more, id)| PastSchema { id, columns: [&first, *more].concat() });
         let h = ColumnHistory { schemas: schemas.collect(), current: 0, ..history(&CREATED) };
         let c = h.resolve(&contract("device", "_ingest_ts")).unwrap();
-        assert!(!c.key_names_moved && c.is_sorted(Some(1), Some(1)), "the key's names are the same");
+        assert!(!c.key_names_moved, "the key's names are the same");
         assert_eq!(c.index_counts(), !c.names_moved);
         c.names_moved
     }
@@ -541,23 +652,77 @@ mod tests {
         }
     }
 
+    /// A column that a rollup, for one, has stored by its name: with the field id if `id` is set.
+    #[test]
+    fn a_stored_name_is_followed_to_its_column() {
+        let same = |later: &[(i32, &str)], id| history(later).same_column("slot", id);
+        for id in [Some(3), None] {
+            assert_eq!(same(&CREATED, id), Ok(3));
+            assert_eq!(same(&SWAPPED, id), Err(OtherColumn::Renamed("device".into())));
+            assert_eq!(same(&[(1, "time")], id), Err(OtherColumn::Missing));
+            assert_eq!(same(&[(1, "time"), (6, "slot")], id), Err(OtherColumn::Replaced));
+        }
+        // A name that only came later, and one that came back to its column.
+        let h = history(&[(1, "time"), (6, "place")]);
+        assert_eq!((h.same_column("place", None), h.id_now("place"), h.id_now("slot")), (Ok(6), Some(6), None));
+        // Without the first schema, only an id tells.
+        let mut h = history(&CREATED);
+        h.schemas.remove(1);
+        assert_eq!(h.same_column("slot", None), Err(OtherColumn::Unknown));
+        assert_eq!(h.same_column("slot", Some(3)), Ok(3));
+        assert_eq!(h.same_column("slot", Some(2)), Err(OtherColumn::Renamed("device".into())));
+    }
+
     const SWAPPED: [(i32, &str); 4] = [(1, "time"), (2, "slot"), (3, "device"), (5, "_ingest_ts")];
+
+    /// What a program that goes by names can't tell: that a column had another name, or shared one.
+    #[test]
+    fn columns_that_had_other_names() {
+        let (no, yes) = (Some(false), Some(true));
+        let other = |h: &ColumnHistory| [1, 2, 3, 4, 5].map(|id| h.had_other_name(id));
+        let shared = |h: &ColumnHistory| [1, 2, 3, 4, 5].map(|id| h.shared_a_name(id));
+        assert_eq!((other(&history(&CREATED)), shared(&history(&CREATED))), ([no; 5], [no; 5]));
+        // The names are swapped, also if they were changed back since. The fourth column is gone.
+        assert_eq!(other(&history(&SWAPPED)), [no, yes, yes, None, no]);
+        assert_eq!(shared(&history(&SWAPPED)), [no, yes, yes, None, no]);
+        let mut back = history(&SWAPPED);
+        back.current = 0;
+        assert_eq!((other(&back), shared(&back)), ([no, yes, yes, no, no], [no, yes, yes, no, no]));
+        // A new name, and another column under the old one of a column that is gone, or that has a new one.
+        let renamed = history(&[(1, "time"), (2, "unit"), (6, "slot")]);
+        assert_eq!([1, 2, 6].map(|id| renamed.had_other_name(id)), [no, yes, yes]);
+        assert_eq!([1, 2, 6].map(|id| renamed.shared_a_name(id)), [no, no, yes]);
+        let taken = history(&[(1, "time"), (2, "unit"), (6, "device")]);
+        assert_eq!([2, 6].map(|id| taken.shared_a_name(id)), [yes, yes]);
+        // The fields inside a column count as well.
+        let place = |fields: &[(i32, &str)]| {
+            column(3, "place", fields.iter().map(|&(id, name)| column(id, name, vec![])).collect())
+        };
+        let with = |id, place| PastSchema { id, columns: vec![column(1, "time", vec![]), place] };
+        let schemas = vec![with(0, place(&[(7, "x"), (8, "y")])), with(1, place(&[(7, "y"), (8, "x")]))];
+        let inside = ColumnHistory { schemas, ..history(&CREATED) };
+        assert_eq!([1, 3].map(|id| inside.shared_a_name(id)), [no, yes]);
+        // Without the first schema, nothing tells.
+        back.schemas.retain(|s| s.id != 0);
+        back.current = 1;
+        assert_eq!((back.had_other_name(1), back.shared_a_name(1)), (None, None));
+    }
 
     /// The first sort order that isn't empty is the one the table was created with.
     #[test]
     fn the_first_sort_order_has_the_key() {
         // Another engine sorts by the column that has the name now.
-        let h = ColumnHistory { sort_orders: vec![vec![], vec![2, 1], vec![3, 1]], ..history(&SWAPPED) };
+        let h = ColumnHistory { sort_orders: orders(&[&[], &[2, 1], &[3, 1]]), ..history(&SWAPPED) };
         assert_eq!(names(&h).unwrap(), found("slot", "time", "_ingest_ts", true));
         // The setting has followed the swap.
         assert_eq!(h.resolve(&contract("slot", "_ingest_ts")).unwrap().series_key, ["slot"]);
         // One that doesn't end with the partition's time doesn't count: the oldest schema has the names.
-        for sort_orders in [vec![], vec![vec![]], vec![vec![3, 2]]] {
-            let h = ColumnHistory { sort_orders, ..history(&SWAPPED) };
+        for by in [&[][..], &[&[][..]], &[&[3, 2]]] {
+            let h = ColumnHistory { sort_orders: orders(by), ..history(&SWAPPED) };
             assert_eq!(names(&h).unwrap(), found("slot", "time", "_ingest_ts", true));
         }
         // One with more columns than the setting names does.
-        let h = ColumnHistory { sort_orders: vec![vec![2, 3, 1]], ..history(&SWAPPED) };
+        let h = ColumnHistory { sort_orders: orders(&[&[2, 3, 1]]), ..history(&SWAPPED) };
         assert!(names(&h).unwrap_err().ends_with("--set series-key=slot,device"));
         // The first schema is gone, and no other one has the name.
         let renamed = [(1, "time"), (2, "dev"), (5, "_ingest_ts")];
@@ -588,9 +753,9 @@ mod tests {
         let c = h.resolve(&with_ids("device")).unwrap();
         assert_eq!((c.series_key, c.key_ids.as_ref(), c.key_names_moved), (vec!["slot".to_string()], Some(&ids), true));
         // With a first sort order that isn't a key's, too, but not against one that is.
-        h.sort_orders = vec![vec![3]];
+        h.sort_orders = orders(&[&[3]]);
         assert_eq!(h.resolve(&with_ids("device")).unwrap().series_key, ["slot"]);
-        h.sort_orders = vec![vec![3, 1]];
+        h.sort_orders = orders(&[&[3, 1]]);
         let why = h.resolve(&with_ids("device")).unwrap_err();
         assert!(why.contains("[2, 1], but the table was created with the key [3, 1]"), "{why}");
 
@@ -648,7 +813,7 @@ mod tests {
             assert_eq!(h.settle(&another_time, &created).unwrap(), ids);
 
             // Sorted by the time alone: another engine's table, or the setting was added.
-            let by_time = ColumnHistory { sort_orders: vec![vec![1]], ..h.clone() };
+            let by_time = ColumnHistory { sort_orders: orders(&[&[1]]), ..h.clone() };
             let key_ids = created.key_ids.clone().map(|ids| KeyIds { series_key: vec![], ..ids });
             let why = by_time.resolve(&Contract { key_ids, ..created.clone() }).unwrap_err();
             assert!(why.contains(of_another) && !why.contains("timelake alter"), "{why}");
@@ -755,9 +920,29 @@ mod tests {
     #[test]
     fn a_property_can_name_the_column_as_it_is_called_now() {
         // Adopted after a swap: the sort order was made for the names as they are now.
-        let h = ColumnHistory { sort_orders: vec![vec![3, 1]], ..history(&SWAPPED) };
+        let h = ColumnHistory { sort_orders: orders(&[&[3, 1]]), ..history(&SWAPPED) };
         assert_eq!(h.resolve(&contract("device", "_ingest_ts")).unwrap().series_key, ["device"]);
         let h = history(&SWAPPED);
         assert_eq!(h.resolve(&contract("slot", "_ingest_ts")).unwrap().series_key, ["slot"]);
+    }
+
+    /// Another program can add sort orders, and make one of them the table's default.
+    #[test]
+    fn the_key_has_its_sort_orders() {
+        let of = |h: &ColumnHistory| h.resolve(&contract("device", "_ingest_ts")).unwrap();
+        let mut h = history(&CREATED);
+        assert_eq!(of(&h).key_sort_orders, [1]);
+        h.sort_orders = orders(&[&[2, 1], &[1], &[1, 2], &[2, 1, 3], &[2, 1], &[2, 1]]);
+        h.sort_orders[4].ascending = false;
+        let named = |c: &Contract| [Some(1), Some(6), Some(2), None].map(|id| c.names_key_order(id));
+        let c = of(&h);
+        assert_eq!((&c.key_sort_orders[..], c.written_sort_order()), (&[1, 6][..], Some(6)));
+        assert_eq!(named(&c), [true, true, false, false]);
+        let swapped = ColumnHistory { sort_orders: h.sort_orders.clone(), ..history(&SWAPPED) };
+        assert_eq!(of(&swapped).key_sort_orders, [1, 6]);
+        h.sort_orders.retain(|order| order.id == 2);
+        assert_eq!(h.resolve(&contract("", "_ingest_ts")).unwrap().written_sort_order(), Some(2));
+        let plain = Contract::of_table(&HashMap::new(), &h).unwrap();
+        assert_eq!((plain.key_sort_orders.len(), plain.written_sort_order()), (0, None), "a table without a key");
     }
 }

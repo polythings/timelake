@@ -95,13 +95,37 @@ test("rows appended from JavaScript read back in the engine and the client", asy
     duplicate: true,
   })
 
-  expect(count("iot.live")).toBe(51)
+  // Two batches in one commit. With one the table knows, and one it doesn't, nothing is written.
+  const day3 = [{ time: "2026-01-03T00:00:00.000Z", device: 9, temp: 100 }]
+  expect(await writer.append(day3, { batchIds: ["b2", "b3"] })).toMatchObject({ duplicate: false })
+  expect(await writer.append(day3, { batchIds: ["b3", "b1"] })).toMatchObject({ duplicate: true })
+  const refused = await writer.append(day3, { batchIds: ["b3", "b4"] }).catch((e: unknown) => e)
+  expect(refused).toBeInstanceOf(Error)
+  expect(refused).toMatchObject({ knownBatchIds: ["b3"] })
+  expect(await writer.append(day3, { batchId: "b4" })).toMatchObject({ duplicate: false })
+  // The two rows of day 3 have the same key.
+  expect(count("iot.live")).toBe(52)
   expect(fx.sql("SELECT temp FROM iot.live WHERE device = 0 AND time = TIMESTAMP '2026-01-01T00:00:00Z'")).toEqual([
     { temp: -1 },
   ])
   const latest = await new Lake(fx.url).table("iot.live").latest()
   expect(latest.map((r) => r.device).sort()).toEqual([0, 1, 2, 3, 4, 9])
   expect(fx.cli("info", "iot.live")).toContain("files")
+})
+
+test("the engine and the client find a warehouse whose name has a space", async () => {
+  const spaced = buildFixture("my lake")
+  try {
+    const latest = () => new Lake(spaced.url).table("iot.readings").latest()
+    const series = (await latest()).length
+    const writer = new TableWriter(dirStore(spaced.dir), spaced.url, "iot.readings")
+    await writer.append([{ time: "2026-02-01T00:00:00Z", tags_id: 1000, velocity: 1.5, name: "new" }])
+    expect(await latest()).toHaveLength(series + 1)
+    expect(spaced.sql("SELECT velocity FROM iot.readings WHERE tags_id = 1000")).toEqual([{ velocity: 1.5 }])
+    expect(readdirSync(spaced.dir).filter((name) => !name.endsWith(".csv"))).toEqual(["my lake"])
+  } finally {
+    spaced.close()
+  }
 })
 
 test("a table that JavaScript writes is read from its head", async () => {
@@ -122,6 +146,14 @@ test("a table that JavaScript writes is read from its head", async () => {
   // The head, the version hint, and a look for a newer version, as for a table that the engine writes. A head that
   // can't be read goes unnoticed otherwise: the reader takes the metadata file and the manifests instead.
   expect(t.lastStats.requests).toBe(3)
+
+  // A writer that finds none reads the table's files for a new one.
+  rmSync(path.join(fx.dir, "lake/iot/heads/metadata/timelake-head"))
+  const other = new TableWriter(dirStore(fx.dir), fx.url, "iot.heads")
+  await other.append([{ time: Date.parse("2026-01-01T00:00:01Z"), device: 8 }])
+  const again = new Lake(fx.url).table("iot.heads")
+  expect((await again.latest()).map((r) => r.device).sort()).toEqual([7, 8])
+  expect(again.lastStats.requests).toBe(3)
 })
 
 test("bigints beyond 2^53 are written exactly", async () => {
@@ -141,6 +173,19 @@ test("bigints beyond 2^53 are written exactly", async () => {
   }
 })
 
+test("values are written as they are, or not at all", async () => {
+  const schema = ["--schema", "time:timestamptz,price:decimal(10,2),n:long,name:string"]
+  fx.cli("create", "iot.exact", ...schema, "--time-column", "time")
+  const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.exact")
+  const time = "2026-01-01T00:00:00.123456Z"
+  for (const row of [{ price: 1.239 }, { price: "1.239" }, { n: 1.7 }, { time: "2026-01-01T00:00:00.1234567Z" }])
+    await expect(writer.append([{ time, ...row }])).rejects.toThrow(/can't be stored/)
+  await expect(writer.append([{ time: 0 }, { time: "1767571200" }])).rejects.toThrow(/time.*no quotes/)
+  await writer.append([{ time, price: "1.23", n: 2, name: 5 }])
+  const rows = fx.sql("SELECT CAST(time AS VARCHAR) AS time, CAST(price AS VARCHAR) AS price, n, name FROM iot.exact")
+  expect(rows).toEqual([{ time, price: "1.23", n: 2, name: "5" }])
+})
+
 test("bad rows are rejected before anything is written", async () => {
   const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.readings")
   await expect(writer.append([{ time: Date.now(), tags_id: 1, nope: 1 }])).rejects.toThrow(/don't fit the table.*nope/)
@@ -155,6 +200,59 @@ test("concurrent writers both commit", async () => {
   const reports = await Promise.all([a.append(rows(1)), b.append(rows(2)), a.append(rows(3))])
   expect(reports.map((r) => r.version).sort()).toEqual([2, 3, 4])
   expect(count("iot.busy")).toBe(30)
+})
+
+interface Metadata {
+  "current-schema-id": number
+  schemas: { "schema-id": number; fields: { name: string; type: string }[] }[]
+}
+
+// The writer keeps the version that it committed last, so its next rows are fitted to the narrower types, and its
+// commit goes on the version with the wider ones.
+test("an append goes on a version in which columns got wider types", async () => {
+  const schema = ["--schema", "time:timestamptz,device:int,ratio:float,price:decimal(4,1)"]
+  fx.cli("create", "iot.wider", ...schema, "--time-column", "time", "--series-key", "device")
+  const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.wider")
+  const t0 = Date.parse("2026-01-01T00:00:00Z")
+  const append = (minute: number, device: number, value: number, by = writer) =>
+    by.append([{ time: t0 + minute * 60_000, device, ratio: value, price: value }], { maintain: false })
+  const { version } = await append(0, 1, 1.5)
+
+  // As another Iceberg writer does it: without a table head.
+  const dir = path.join(fx.dir, "lake/iot/wider/metadata")
+  const meta = JSON.parse(readFileSync(path.join(dir, `v${version}.metadata.json`), "utf8")) as Metadata
+  const now = meta.schemas.find((s) => s["schema-id"] === meta["current-schema-id"])
+  if (!now) throw new Error("no current schema")
+  const wider: Record<string, string> = { device: "long", ratio: "double", price: "decimal(20,1)" }
+  const id = now["schema-id"] + 1
+  const fields = now.fields.map((f) => ({ ...f, type: wider[f.name] ?? f.type }))
+  meta.schemas.push({ ...now, "schema-id": id, fields })
+  meta["current-schema-id"] = id
+  writeFileSync(path.join(dir, `v${version + 1}.metadata.json`), JSON.stringify(meta))
+  writeFileSync(path.join(dir, "version-hint.text"), String(version + 1))
+  rmSync(path.join(dir, "timelake-head"), { force: true })
+
+  expect(await append(1, 2, 2.5)).toMatchObject({ version: version + 2, attempts: 2 })
+  // A new writer has the wider types from the start.
+  const large = 3_000_000_000
+  await append(2, large, 12_345.5, new TableWriter(dirStore(fx.dir), fx.url, "iot.wider"))
+  const check = async () => {
+    const devices = (where: string) =>
+      fx.sql(`SELECT device FROM iot.wider WHERE ${where} ORDER BY device`).map((r) => Number(r.device))
+    expect(devices("device >= 2")).toEqual([2, large])
+    expect(devices("ratio > 2")).toEqual([2, large])
+    expect(devices("price < 3")).toEqual([1, 2])
+    const t = new Lake(fx.url).table("iot.wider")
+    expect((await t.latest()).map((r) => [Number(r.device), r.ratio]).sort()).toEqual([
+      [1, 1.5],
+      [2, 2.5],
+      [large, 12_345.5],
+    ])
+    expect((await t.range({ series: 2, columns: ["ratio"] })).map((r) => r.ratio)).toEqual([2.5])
+  }
+  await check()
+  expect((await writer.maintain()).filesRewritten).toBe(3)
+  await check()
 })
 
 test("the memory store holds a table copied into it", async () => {
@@ -212,6 +310,8 @@ test("appends compact small files inline, and maintain compacts the rest", async
     filesUnmatched: true,
     partitionsDropped: true,
     filesDropped: true,
+    rowsDropped: true,
+    partitionsTakenForDropped: true,
     rollupsRefreshed: true,
     rollupRows: true,
     rollupRowsSkipped: true,
@@ -220,6 +320,7 @@ test("appends compact small files inline, and maintain compacts the rest", async
     objectsWaiting: true,
     objectsKept: true,
     objectsOutside: true,
+    batchIdFilesLost: true,
     seconds: true,
     version: true,
   } satisfies Record<keyof MaintainReport, true>
@@ -291,6 +392,26 @@ test("files of expired snapshots wait on a list in the store, and a later run de
     for (const o of await store.list(table)) await disk.put(o.key, (await store.get(o.key)) ?? new Uint8Array())
     expect(count("iot.waiting")).toBe(3)
   }
+})
+
+test("batch ids are known after their snapshots have expired", async () => {
+  const schema = ["--schema", "time:timestamptz,device:int", "--time-column", "time", "--series-key", "device"]
+  const props = ["--prop", "timelake.min-snapshots=1", "--prop", "timelake.snapshot-retention=0s"]
+  fx.cli("create", "iot.ids", ...schema, ...props)
+  const row = (day: number) => [{ time: Date.UTC(2026, 0, day), device: day }]
+  const open = () => new TableWriter(dirStore(fx.dir), fx.url, "iot.ids")
+  const writer = open()
+  await writer.append(row(1), { batchId: "b1", maintain: false })
+  await writer.append(row(2), { batchIds: ["b2", "b3"], maintain: false })
+  await writer.append(row(3), { maintain: false })
+  expect(await writer.maintain()).toMatchObject({ snapshotsExpired: 2 })
+  // The process that expired them, and one that opens the table now.
+  for (const w of [writer, open()]) {
+    expect(await w.append(row(4), { batchId: "b1" })).toMatchObject({ duplicate: true })
+    expect(await w.append(row(4), { batchIds: ["b3", "b2"] })).toMatchObject({ duplicate: true })
+    await expect(w.append(row(4), { batchIds: ["b2", "b4"] })).rejects.toMatchObject({ knownBatchIds: ["b2"] })
+  }
+  expect(count("iot.ids")).toBe(3)
 })
 
 test("the workers entry takes the module from initWasm", async () => {

@@ -3,15 +3,15 @@ number: 4
 title: Time-series table contract
 area: Tables and storage
 status: in-progress
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [0.1.0, 0.5.0, unreleased]
 related: [5, 9, 10, 12]
-issues: [130, 291, 295]
+issues: [130, 291, 295, 318]
 ---
 
 # 4. Time-series table contract
 
-**In progress** · updated 2026-12-24 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Data lifecycle](milestones/data-lifecycle.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-25 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Data lifecycle](milestones/data-lifecycle.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 5](0005-file-layout.md), [spec 9](0009-settings.md), [spec 10](0010-supplemental-timestamps.md), [spec 12](0012-late-data-and-dedup.md)
 
 ## Summary
@@ -57,6 +57,21 @@ re-lay out the data. This is the main migration path from "S3 Tables + Glue".
 indexes only, not as a column (Q4, decided 2026-10-18: a hidden `_series_id` column was measured and decided against,
 [spec 24](0024-in-list-pruning.md)).
 
+### Partitions another program changed
+
+A partition spec that isn't the one the settings mean stops appends, compaction, and every other commit with files, in
+both writers (`Contract::check_partitioning`, #318). It means one field, the chunk of the time column by its field id, or
+none without a time column. In any other spec, Timelake would write a file with a value that isn't its own there, such as
+a day as the number of a bucket, and readers that skip files by partition would leave out its rows. The same goes for a
+manifest of another spec, whatever the current one is: merged with others, its files would be listed in the current one.
+Reading isn't stopped, and neither are changes of settings.
+
+Two versions of a row can then be in files whose partition values have nothing to do with each other: 20455 is a day,
+672 a month, and 7 a device. So for a table with such a spec in its metadata (`Contract::other_partitionings`), queries,
+rollups, and `timelake info` don't go by the values, but by the files' time bounds, which have field ids (#528, [spec
+21](0021-reader.md)). They do so also after the partitioning was set back, since the metadata keeps old specs, and a
+merged manifest doesn't tell which of its files were written with one.
+
 ### Key columns another program renamed
 
 The properties hold column names, and Iceberg knows columns by field id. So the names of the time column, the series key,
@@ -82,10 +97,10 @@ gone, only a `required` one does: a nullable one may have taken over the name.
 
 If the settings of the series key or the time named other columns before `set_properties` set them back, the property
 also has `"settings-changed":true`, for good. Timelake 0.7.0 and older may have written by those columns meanwhile, so
-queries and compaction go by the order of no data file, and the last-value index isn't read, as after a name has moved
-([spec 21](0021-reader.md)). If another program sets them back, nothing shows it (#342). An insertion time that was set
-back isn't recorded: no order and no index depends on it, only which copy of a reading counts. The ids are those of the
-version that the change goes on, not of the one that a process has open.
+queries and compaction only go by the order of a data file whose footer names the columns, and the last-value index
+isn't read, as after a name has moved ([spec 21](0021-reader.md)). If another program sets them back, nothing shows it
+(#342). An insertion time that was set back isn't recorded: no order and no index depends on it, only which copy of a
+reading counts. The ids are those of the version that the change goes on, not of the one that a process has open.
 
 The names only confirm the ids: each column must have had the name of its setting in some schema, and a setting that is
 missing, or has more or fewer names, is wrong. If a schema is gone, an earlier name may not show. Then stored ids still
@@ -112,8 +127,8 @@ The fields of a struct inside a column follow the same rule, each struct by its 
 If only some of a struct's fields have ids, its column is unclear. The element of a list, and the key and value of a
 map, are known by their place, also in the older forms of lists in Parquet. A mapping that leaves out their level
 tells nothing about the fields below. Queries and the browser reader ([spec 21](0021-reader.md)) and compaction
-([spec 19](0019-compaction.md)) do so. **Not done yet:** a rollup's definition still has its raw table's columns by
-name (#292).
+([spec 19](0019-compaction.md)) do so. A rollup's definition names columns too; it goes with their field ids
+([spec 27](0027-rollups.md)).
 
 ### Documented schema templates (not mandatory)
 | Template | Example schema | Best for |
@@ -137,6 +152,8 @@ supported by the function library.
 - [#130](https://github.com/polythings/timelake/issues/130) `timelake adopt`: turn an existing Iceberg table into a Timelake table
 - [#291](https://github.com/polythings/timelake/issues/291) Older data files are read by column name: a rename gives nulls, and compaction after a swap writes values into the wrong columns
 - [#295](https://github.com/polythings/timelake/issues/295) Key columns are found by name: after another program swaps two names, an append loses readings without an error
+- [#318](https://github.com/polythings/timelake/issues/318) The engine panics or writes a wrong partition value after another program changed the partition spec
+- [#528](https://github.com/polythings/timelake/issues/528) Reading a table that another program partitioned in another way returns replaced rows, too
 
 ## History
 
@@ -148,3 +165,5 @@ supported by the function library.
 - 2026-12-24: key columns found by field id after another program renamed them, and stored in the table (#295); a key
   that was set back is remembered (#342); the names inside structs, lists, and maps tell their fields in files without
   field ids there (#349).
+- 2026-12-25: a table that is partitioned in another way than its settings say isn't written to (#318).
+- 2026-12-25: queries find older versions of a row in any partitioning (#528).

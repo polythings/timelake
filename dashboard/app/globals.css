@@ -169,6 +169,10 @@
 .prose-docs table { @apply my-4 w-full text-sm; }
 .prose-docs th { @apply border-b px-3 py-2 text-left font-medium; }
 .prose-docs td { @apply border-b px-3 py-2 align-top text-muted-foreground; overflow-wrap: break-word; }
+/* The name of a setting stays in one piece, except on a phone, where the column would push the others out. */
+@media (min-width: 640px) {
+  .prose-docs td:first-child code { overflow-wrap: break-word; }
+}
 /* Below lg the article is narrow (next to a sidebar, or on a phone): wide tables scroll rather than the page. */
 @media (max-width: 1023px) {
   .prose-docs table { display: block; overflow-x: auto; }

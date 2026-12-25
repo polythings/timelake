@@ -30,6 +30,8 @@ mod block_cache;
 mod cache;
 mod commit;
 mod error;
+mod external;
+mod flights;
 mod footer;
 pub mod head;
 mod info;
@@ -47,6 +49,8 @@ mod table;
 #[cfg(test)]
 mod testing;
 mod upgrade;
+mod warehouse;
+mod widen;
 mod write;
 
 pub use append::{AppendOptions, AppendResult};
@@ -54,7 +58,7 @@ pub use background::flush;
 pub use cache::MetadataCacheStats;
 pub use commit::CommitInfo;
 pub use error::{Error, Result};
-pub use info::{ColumnInfo, PartitionInfo, SnapshotInfo, TableInfo};
+pub use info::{ColumnInfo, PartitionInfo, RollupInfo, SnapshotInfo, TableInfo};
 pub use lake::Lake;
 pub use maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 pub use query::{
@@ -63,12 +67,15 @@ pub use query::{
 pub use rollup::RollupRefresh;
 pub use schema::parse_schema;
 pub use table::{LiveEntry, Table};
+pub use timelake_format::batch_ids::{BatchId, BatchNumber};
 pub use timelake_format::contract::{Chunk, Contract, TableOptions};
 pub use timelake_format::name::{DEFAULT_NAMESPACE, TableName};
 pub use timelake_format::rows::{align_batch, latest_per_series};
 pub use timelake_format::{
-    IcebergType, bounds, contract, format_duration, parse_duration, property, settings, summary,
+    IcebergType, bounds, contract, format_duration, parse_duration, property, settings, summary, text,
 };
 pub use upgrade::{DEFAULT_KEEP_SNAPSHOTS, UpgradeOptions, UpgradeReport, UpgradeStep};
+#[doc(hidden)]
+pub use widen::widens;
 pub use write::file_partition;
 pub use {arrow, datafusion};

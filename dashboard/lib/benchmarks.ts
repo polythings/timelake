@@ -6,7 +6,9 @@ import { cacheLife } from "next/cache"
 import { z } from "zod"
 
 import type { Racer } from "@/components/race"
+import FAULTS_FILE from "@/data/faults.json"
 
+import { type Fault, MARKED_FROM, excess, leastFirstRun, tooLong } from "./bench-faults"
 import QUERY_FILES from "./bench-queries.json"
 import {
   TIMELAKE_ENGINE,
@@ -21,6 +23,7 @@ import {
   type Ranking,
   type SystemsMeta,
 } from "./bench-systems"
+import { runGaps } from "./run-gaps"
 
 export { engineLabel, type Rank, type Ranking } from "./bench-systems"
 
@@ -79,11 +82,13 @@ const PhaseSchema = z.object({
   bytes: z.number().optional(),
   data_files: z.number().optional(),
   data_bytes: z.number().optional(),
+  /** How many of `bytes`, at least, the system deletes by itself later (runs since 2026-12-25). */
+  expiring_bytes: z.number().optional(),
   requests: z.number().optional(),
   compaction_after_ingest_s: z.record(z.string(), z.number()).optional(),
   /** The phase's requests at the store's list prices. */
   usd: z.number().optional(),
-  /** Keeping the tables a month at the store's list prices. */
+  /** Keeping the tables a month at the store's list prices, without `expiring_bytes`. */
   storage_usd_month: z.number().optional(),
   /** Per stage of a staged stream (bulk history, then a live day). */
   stages: z.record(z.string(), StageSchema).optional(),
@@ -129,6 +134,8 @@ const QuerySchema = z.object({
   /** Seconds per run: the first run, then the repeats. Empty (or absent in the file) where it failed before a run finished. */
   times: z.array(z.number()).default([]),
   rows: z.number().nullable().optional(),
+  /** The sum of each of the answer's columns; null for text. */
+  sums: z.array(z.number().nullable()).nullable().optional(),
   /** Requests per run. */
   requests: z.array(z.number()).optional(),
   /** Bytes read from storage, per run. */
@@ -183,6 +190,27 @@ const DESCRIBED = z
   )
   .parse(QUERY_FILES)
 
+/** The harness's faults that made times too long (bench/results/faults.json). */
+export const FAULTS: Fault[] = z
+  .array(
+    z.object({
+      id: z.string(),
+      issue: z.number(),
+      from: z.string(),
+      runs: z.enum(["first", "every"]),
+      affected: z.array(
+        z.object({
+          phase: z.enum(["query", "live"]),
+          workload: z.string(),
+          reader: z.array(z.string()),
+          query: z.array(z.string()),
+          up_to_ms: z.record(z.string(), z.union([z.number(), z.array(z.tuple([z.number(), z.number()]))])),
+        }),
+      ),
+    }),
+  )
+  .parse(FAULTS_FILE)
+
 export const TARGETS: Record<string, string> = {
   "aws-s3": "AWS S3",
   "aws-s3x": "S3 Express One Zone",
@@ -215,7 +243,7 @@ const INGESTED = "ingested"
 const MAIN_CHECKPOINTS = ["maintained", INGESTED]
 
 /** The system whose answers the others are checked against; it keeps the right answers and isn't ranked. */
-const REFERENCE = "reference"
+export const REFERENCE = "reference"
 
 export const targetLabel = (target: string) => TARGETS[target] ?? target
 
@@ -304,7 +332,8 @@ export type Section = {
 }
 
 /** An engine's row in a ranking of query times over `rs`: first runs, best repeats and requests, averaged. */
-const rank = (engine: string, rs: OkQuery[], systems?: SystemsMeta): Rank => {
+const rank = (engine: string, rs: OkQuery[], header: RunHeader): Rank => {
+  const over = tooLong(rs.map((r) => excess(FAULTS, header, r).first))
   const requests = rs.map((r) => r.requests?.[0])
   const usd = rs.map((r) => r.usd)
   const bytes = rs.map((r) => r.bytes?.[0])
@@ -314,9 +343,13 @@ const rank = (engine: string, rs: OkQuery[], systems?: SystemsMeta): Rank => {
       : undefined
   return {
     key: engine,
-    label: engineLabel(engine, systems),
+    label: engineLabel(engine, header.systems),
     system: systemOf(engine),
     value: gm(rs.map((r) => r.times[0])),
+    ...(over && {
+      low: gm(rs.map((r) => leastFirstRun(r.times, excess(FAULTS, header, r)))),
+      tooLong: over,
+    }),
     repeat: gm(rs.map((r) => best(r.times))),
     requests: mean(requests),
     usd: mean(usd),
@@ -336,7 +369,7 @@ function queryRanking(
   keys: string[],
   by: Map<string, OkQuery>,
   head: (common: string[]) => Pick<Ranking, "id" | "title" | "note">,
-  systems?: SystemsMeta,
+  header: RunHeader,
 ): Ranking | null {
   const common = keys.filter((k) => engines.every((e) => by.has(`${e}|${k}`)))
   if (common.length === 0) return null
@@ -349,7 +382,7 @@ function queryRanking(
         rank(
           e,
           common.flatMap((k) => by.get(`${e}|${k}`) ?? []),
-          systems,
+          header,
         ),
       )
       .sort((a, b) => a.value - b.value),
@@ -380,7 +413,7 @@ export function sections(run: Run, workload: Workload): Section[] {
           title: "All queries",
           note: `first run, geometric mean of ${common.length} queries`,
         }),
-        run.header.systems,
+        run.header,
       )
       if (!ranking) continue
       const queries = allQueries.map((query): QueryResult => ({
@@ -396,7 +429,7 @@ export function sections(run: Run, workload: Workload): Section[] {
           rows: engines
             .flatMap((e) => {
               const r = by.get(`${e}|${query}`)
-              return r ? [rank(e, [r], run.header.systems)] : []
+              return r ? [rank(e, [r], run.header)] : []
             })
             .sort((a, b) => a.value - b.value),
         },
@@ -474,6 +507,19 @@ export function failures(run: Run): Failure[] {
     }))
 }
 
+/** A system without any result in a run, or one of its readers, by name, and why. */
+export type Missing = { name: string; reason: string }
+
+/** The systems and readers that a run was meant to have and has no results for. */
+export function missing(run: Run): Missing[] {
+  const { readers, systems } = run.header
+  const ingests = run.phases.filter((p) => p.kind === "ingest")
+  return runGaps({ readers, ingests, queries: run.queries }).map(({ system, reader, reason }) => ({
+    name: reader ? engineLabel(`${system}+${reader}`, systems) : systemLabel(system, systems),
+    reason,
+  }))
+}
+
 /** How the site names run variants. */
 const VARIANTS: Record<string, string> = { bulk: "bulk load", late: "late data" }
 
@@ -522,7 +568,8 @@ export const ownEngineIn = (run: Run, system: string) =>
 
 /**
  * Each system's own reader over time on one target: geometric-mean first run over all of a run's queries that it
- * completed at a checkpoint. A line is one engine; a point is one run.
+ * completed at a checkpoint. A line is one engine; a point is one run. `marked`: engines with a point that faults of
+ * the harness made too high.
  */
 export function history(
   runs: Run[],
@@ -530,9 +577,10 @@ export function history(
   target: string,
   checkpoint: string,
   tuning = "tuned",
-): { points: HistoryPoint[]; engines: string[] } {
+): { points: HistoryPoint[]; engines: string[]; marked: string[] } {
   const points: HistoryPoint[] = []
   const engines = new Set<string>()
+  const marked = new Set<string>()
   for (const r of runs) {
     if (r.header.workload !== workload || r.header.target !== target || r.header.variant || tuningOf(r) !== tuning)
       continue
@@ -543,10 +591,12 @@ export function history(
       if (rs.length === 0) continue
       point[engine] = gm(rs.map((q) => q.times[0]))
       engines.add(engine)
+      if (rs.some((q) => excess(FAULTS, r.header, q).first >= MARKED_FROM)) marked.add(engine)
     }
     points.push(point)
   }
-  return { points, engines: [...engines].sort((a, b) => engineOrder(a) - engineOrder(b)) }
+  const inOrder = (names: Set<string>) => [...names].sort((a, b) => engineOrder(a) - engineOrder(b))
+  return { points, engines: inOrder(engines), marked: inOrder(marked) }
 }
 
 /** Hours from the end of ingest until S3 Tables' managed compaction had run, per table: [min, max]. */
@@ -601,7 +651,7 @@ export function rankings(run: Run): Ranking[] {
         title: `Queries, ${label.toLowerCase()}`,
         note: `first run, geometric mean of ${common.length} queries${suiteCounts(run, common)}`,
       }),
-      run.header.systems,
+      run.header,
     )
     if (ranking) out.push(ranking)
   }
@@ -666,6 +716,26 @@ function stagedIngest(ingest: PhaseRecord[], systems?: SystemsMeta): Ranking[] {
   return staged.filter((r) => r.rows.length > 1)
 }
 
+/**
+ * How many times faster Timelake answered right after ingest than the other systems, each with its best reader: the
+ * least and the most, e.g. [3, 16]. Null without others, or where a fault of the harness could change either number.
+ */
+export function fasterOnFreshData(run: Run): [least: number, most: number] | null {
+  const rows = rankings(run).find((r) => r.id === queriesRankingId(INGESTED))?.rows ?? []
+  const own = rows.find((r) => r.timelake)
+  const others = rows.filter((r) => r.system !== "timelake")
+  if (!own || others.length === 0) return null
+  const range = (value: (r: Rank) => number): [number, number] => {
+    const bests = [...new Set(others.map((r) => r.system))].map((system) =>
+      Math.min(...others.filter((r) => r.system === system).map(value)),
+    )
+    return [Math.round(Math.min(...bests) / own.value), Math.round(Math.max(...bests) / own.value)]
+  }
+  const measured = range((r) => r.value)
+  const least = range((r) => r.low ?? r.value)
+  return measured[0] === least[0] && measured[1] === least[1] ? measured : null
+}
+
 /** The query the request race runs: the latest position of every truck. */
 export const LAST_LOC = "last-loc"
 
@@ -714,7 +784,15 @@ const median = (xs: number[]) => {
   return sorted.length % 2 ? (sorted[mid] ?? 0) : ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2
 }
 
-export type LiveRow = { system: string; probes: number; behind: number; maxLag: number; queryMedian: number | null }
+export type LiveRow = {
+  system: string
+  probes: number
+  behind: number
+  maxLag: number
+  queryMedian: number | null
+  /** How many seconds too high the median is at most, for faults of the harness. */
+  tooHigh: number
+}
 
 /** While ingesting: how often fresh readers were behind, and the dashboard queries' median first run. */
 export function liveRows(run: Run): LiveRow[] {
@@ -726,6 +804,15 @@ export function liveRows(run: Run): LiveRow[] {
       behind: r.lag_s.filter((x) => x > 0).length,
       maxLag: Math.max(0, ...r.lag_s),
       queryMedian: times.length ? median(times) : null,
+      tooHigh: Math.max(
+        0,
+        ...Object.keys(r.queries).flatMap((query) => {
+          // A probe's answer isn't kept: its size is that of the same query at a checkpoint.
+          const same = run.queries.filter(isOk).filter((q) => engineOf(q) === engineOf(r) && q.query === query)
+          const probes = same.length > 0 ? same : [{ system: r.system, reader: r.reader, query }]
+          return probes.map((q) => excess(FAULTS, run.header, q, "live").first)
+        }),
+      ),
     }
   })
 }

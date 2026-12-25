@@ -1,18 +1,32 @@
 //! Loading Parquet and CSV files: table definitions from flags or files, and appends in commits.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
-use futures::StreamExt;
-use timelake::arrow::array::RecordBatch;
-use timelake::arrow::datatypes::SchemaRef;
-use timelake::datafusion::datasource::file_format::file_compression_type::FileCompressionType;
-use timelake::datafusion::prelude::{CsvReadOptions, DataFrame, ParquetReadOptions, SessionContext};
-use timelake::{AppendOptions, AppendResult, Chunk, Table, TableOptions};
+use anyhow::{Context, Result, anyhow, bail};
+use futures::{StreamExt, TryStreamExt};
+use timelake::arrow::array::{Array, ArrayRef, RecordBatch, StringArray};
+use timelake::arrow::compute::concat_batches;
+use timelake::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use timelake::datafusion::prelude::SessionContext;
+use timelake::text::{Misfit, is_read_as, parse};
+use timelake::{
+    AppendOptions, AppendResult, BatchId, Chunk, Contract, Error, Lake, MaintainReport, Table, TableOptions,
+    format_duration,
+};
 
+use crate::ahead::{Ahead, Limits};
+use crate::files::{self, Input};
 use crate::info::megabytes;
 use crate::parse_kv;
+use crate::text;
+
+/// How many rows of a CSV file its columns' types are guessed from.
+const ROWS_TO_GUESS_FROM: usize = 1_000;
+
+/// In the summary of a commit with a `--batch-id`: which rows of the load it has.
+const LOAD_PART: &str = "timelake.load-part";
 
 /// How to create a table.
 #[derive(clap::Args)]
@@ -60,15 +74,78 @@ impl TableDef {
         }
     }
 
-    /// The schema from `--schema`, else from `--from` or `fallback_file`.
-    pub(crate) async fn schema(&self, fallback_file: Option<&str>) -> Result<SchemaRef> {
+    /// The columns from `--schema`, else those of the files at `--from` or `fallback`.
+    pub(crate) async fn columns(&self, fallback: Option<&str>) -> Result<Columns> {
         if let Some(s) = &self.schema {
-            return Ok(timelake::parse_schema(s)?);
+            return Ok(Columns { schema: timelake::parse_schema(s)?, guessed: false });
         }
-        let file = self.from.as_deref().or(fallback_file).context("pass --from <file> or --schema")?;
-        let df = read_file(&SessionContext::new(), file).await?;
-        Ok(df.schema().inner().clone())
+        let path = self.from.as_deref().or(fallback).context("pass --from <file> or --schema")?;
+        let ctx = files::session();
+        let files = files::find(&ctx, path).await?;
+        if !files.iter().any(Input::is_csv) {
+            return Ok(Columns { schema: files::parquet_schema(&ctx, &files).await?, guessed: false });
+        }
+        for file in &files {
+            if let Some(schema) = guess(&ctx, file, &self.series_key).await? {
+                return Ok(Columns { schema, guessed: true });
+            }
+        }
+        bail!("{path}: no rows to guess the types of the columns from; give them with --schema")
     }
+}
+
+/// The columns of a new table.
+#[derive(Debug)]
+pub(crate) struct Columns {
+    pub(crate) schema: SchemaRef,
+    /// The types are only what the first rows of a CSV file look like.
+    guessed: bool,
+}
+
+/// What the first rows of a CSV file look like, or None if it has no rows. Numbers that wouldn't keep all of their digits
+/// are text: they are ids. The columns of the series key are ids too, so only whole numbers aren't text there: `12E4` and
+/// `2026-01-05` name a series, and are no number and no date.
+async fn guess(ctx: &SessionContext, file: &Input, series_key: &[String]) -> Result<Option<SchemaRef>> {
+    let Some(rows) = first_rows(ctx, file, ROWS_TO_GUESS_FROM).await? else { return Ok(None) };
+    let schema = file.guess(ctx, ROWS_TO_GUESS_FROM).await?;
+    let mut fields = vec![];
+    for (field, column) in schema.fields().iter().zip(rows.columns()) {
+        let (values, to) = (text::strings(column)?, field.data_type());
+        if values.null_count() == values.len() {
+            let name = field.name();
+            bail!(
+                "{}: column {name:?} is empty in the first {} rows; give its type with --schema",
+                file.name,
+                values.len()
+            );
+        }
+        let is_other_id = series_key.contains(field.name()) && *to != DataType::Int64;
+        let is_text = is_other_id || to.is_numeric() && !is_kept(&values, to)?;
+        fields.push(if is_text { Field::new(field.name(), DataType::Utf8, true) } else { field.as_ref().clone() });
+    }
+    Ok(Some(Arc::new(Schema::new(fields))))
+}
+
+async fn first_rows(ctx: &SessionContext, file: &Input, n: usize) -> Result<Option<RecordBatch>> {
+    let mut stream = file.read(ctx).await?;
+    let (mut batches, mut rows) = (vec![], 0);
+    while rows < n {
+        let Some(batch) = stream.try_next().await.with_context(|| file.name.clone())? else { break };
+        rows += batch.num_rows();
+        batches.push(batch);
+    }
+    let all = batches.first().map(|b| concat_batches(b.schema_ref(), &batches)).transpose()?;
+    Ok(all.filter(|_| rows > 0).map(|all| all.slice(0, rows.min(n))))
+}
+
+/// The first row whose value `is_so`.
+fn first(values: &StringArray, is_so: impl Fn(&str) -> bool) -> Option<usize> {
+    values.iter().position(|value| value.is_some_and(&is_so))
+}
+
+/// Whether each value stays what it is as type `to`.
+fn is_kept(values: &StringArray, to: &DataType) -> Result<bool> {
+    Ok(first(values, |value| !text::is_plain(value, to)).is_none() && parse(values, to)?.is_ok())
 }
 
 /// How to append.
@@ -85,98 +162,252 @@ pub(crate) struct LoadArgs {
     batch_id: Option<String>,
 }
 
-fn has_extension(path: &Path, extension: &str) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension))
+/// Where the rows go.
+pub(crate) enum Destination<'a> {
+    Table(Box<Table>),
+    /// A table that is created with the first commit, so that a file that can't be read leaves nothing behind.
+    New {
+        lake: &'a Lake,
+        name: &'a str,
+        columns: Columns,
+        options: TableOptions,
+    },
 }
 
-/// The last `parts` extensions of `path` as written, with the dot: `.CSV.gz`. DataFusion checks a
-/// file's name against the extension it is given, in its case.
-fn suffix(path: &Path, parts: usize) -> String {
-    let name = path.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
-    let pieces: Vec<&str> = name.rsplitn(parts + 1, '.').collect();
-    let mut extensions: Vec<&str> = pieces.into_iter().take(parts).collect();
-    extensions.reverse();
-    format!(".{}", extensions.join("."))
-}
+impl Destination<'_> {
+    /// The table's columns and contract.
+    fn shape(&self) -> Result<(SchemaRef, Contract)> {
+        Ok(match self {
+            Self::Table(table) => (table.schema(), table.contract().clone()),
+            Self::New { lake, name, columns, options } => lake.new_table(*name, &columns.schema, options)?,
+        })
+    }
 
-/// Reads a `.parquet` file or directory, or a `.csv`, `.csv.gz` or `.tsv` file with a header, the
-/// extension in any case.
-async fn read_file(ctx: &SessionContext, path: &str) -> Result<DataFrame> {
-    let p = Path::new(path);
-    let gzip = has_extension(p, "gz");
-    let csv = if gzip {
-        p.file_stem().is_some_and(|stem| has_extension(Path::new(stem), "csv"))
-    } else {
-        has_extension(p, "csv")
-    };
-    let tsv = !gzip && has_extension(p, "tsv");
-    if csv || tsv {
-        let mut o = CsvReadOptions::new().has_header(true);
-        if tsv {
-            o = o.delimiter(b'\t');
-        }
-        if gzip {
-            o = o.file_compression_type(FileCompressionType::GZIP);
-        }
-        let extension = suffix(p, if gzip { 2 } else { 1 });
-        Ok(ctx.read_csv(path, o.file_extension(&extension)).await?)
-    } else if p.is_dir() {
-        Ok(ctx.read_parquet(path, ParquetReadOptions::default()).await?)
-    } else if has_extension(p, "parquet") {
-        let extension = suffix(p, 1);
-        Ok(ctx.read_parquet(path, ParquetReadOptions::default().file_extension(&extension)).await?)
-    } else {
-        bail!("unsupported file type: {path} (use .parquet or .csv)")
+    /// Whether the types of the columns are only guessed.
+    fn is_guessed(&self) -> bool {
+        matches!(self, Self::New { columns, .. } if columns.guessed)
     }
 }
 
 /// Appends files to a table, printing a line per commit and a summary.
-pub(crate) async fn load_files(table: Table, files: &[String], args: &LoadArgs) -> Result<()> {
-    if files.is_empty() {
+pub(crate) async fn load_files(destination: Destination<'_>, paths: &[String], args: &LoadArgs) -> Result<()> {
+    if paths.is_empty() {
         bail!("no input files");
     }
-    let ctx = SessionContext::new();
-    let mut loader = Loader::new(table, args);
-    for file in files {
-        let mut stream = read_file(&ctx, file).await?.execute_stream().await?;
-        while let Some(batch) = stream.next().await {
-            loader.push(batch?);
-            if args.rows_per_commit > 0 && loader.pending_rows >= args.rows_per_commit {
-                loader.flush().await?;
-            }
+    let ctx = files::session();
+    let mut inputs = vec![];
+    for path in paths {
+        inputs.push(files::find(&ctx, path).await?);
+    }
+    let mut loader = Loader::new(destination, args)?;
+    for files in &inputs {
+        for file in files {
+            loader.load(&ctx, file).await?;
         }
         if args.rows_per_commit == 0 {
             loader.flush().await?;
         }
     }
-    loader.flush().await?;
-    loader.summary();
-    Ok(())
+    loader.finish().await
 }
 
-/// Appends record batches to a table, one commit per `--rows-per-commit` rows (or per file).
+/// Makes the table's types of the text of CSV files.
+struct Converter {
+    schema: SchemaRef,
+    series_key: Vec<String>,
+    /// The types of the columns are only guessed.
+    is_guessed: bool,
+}
+
+/// A batch of a CSV file with the table's types.
+struct Converted {
+    batch: RecordBatch,
+    /// The columns that lose the zeros at the start of a number, each with the message about the first one.
+    without_zeros: Vec<(String, String)>,
+}
+
+impl Converter {
+    /// `rows` of the `file` came before the `batch`.
+    fn convert(&self, file: &str, rows: usize, batch: &RecordBatch) -> Result<Converted> {
+        let mut columns: Vec<(String, ArrayRef, bool)> = vec![];
+        let mut without_zeros = vec![];
+        for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+            let name = field.name();
+            let Some((_, to)) = self.schema.column_with_name(name) else {
+                bail!("{file}: column {name:?} is not in the table schema");
+            };
+            let values = text::strings(column)?;
+            let misfit = |row: usize, why: &str| {
+                format!("{file}, row {}: column {name:?}: {:?} {why}", rows + row + 1, values.value(row))
+            };
+            if self.is_guessed
+                && let Some(row) = first(&values, |value| !text::is_plain(value, to.data_type()))
+            {
+                bail!(misfit(row, &unlike_guess(to.data_type())));
+            }
+            let parsed = if is_read_as(to.data_type()) {
+                parse(&values, to.data_type())?.map_err(|Misfit(row)| {
+                    let changed =
+                        || format!("can't be stored as {}, the table's type, without changing it", to.data_type());
+                    anyhow!(misfit(row, &if self.is_guessed { unlike_guess(to.data_type()) } else { changed() }))
+                })?
+            } else {
+                Arc::new(values.clone())
+            };
+            if to.data_type().is_numeric()
+                && let Some(row) = first(&values, text::begins_with_zero)
+            {
+                if self.series_key.contains(name) {
+                    bail!(misfit(
+                        row,
+                        "would lose its zeros, since the table has this part of the series key as a number",
+                    ));
+                }
+                let message = misfit(row, "is stored without its zeros, since the table's column is a number");
+                without_zeros.push((name.clone(), message));
+            }
+            columns.push((name.clone(), parsed, true));
+        }
+        Ok(Converted { batch: RecordBatch::try_from_iter_with_nullable(columns)?, without_zeros })
+    }
+}
+
+/// Why a value doesn't fit a column whose type was guessed, and what to do.
+fn unlike_guess(ty: &DataType) -> String {
+    format!(
+        "isn't {ty}, which the first {ROWS_TO_GUESS_FROM} rows look like; load again with the types in --schema, and into \
+         a new table if this one has rows already"
+    )
+}
+
+/// Appends the rows of files to a table, in their order, one commit per `--rows-per-commit` rows (or per path).
 struct Loader<'a> {
-    table: Table,
+    destination: Destination<'a>,
+    schema: SchemaRef,
+    contract: Contract,
+    converter: Arc<Converter>,
+    /// How far a CSV file is read ahead of its conversion.
+    ahead: Limits,
     args: &'a LoadArgs,
     started: Instant,
     pending: Vec<RecordBatch>,
     pending_rows: usize,
+    /// The rows of the load in earlier commits.
+    earlier_rows: usize,
+    /// How many files the rows so far are from, their size, and the last one's name.
+    read: (usize, u64, String),
+    /// Columns with a number that begins with a zero: it is said once.
+    without_zeros: HashSet<String>,
     /// Appends attempted so far; numbers the batch ids.
     appends: usize,
     commits: usize,
     duplicates: usize,
     rows: usize,
+    /// Rows that the table's retention dropped after these commits.
+    dropped: u64,
 }
 
 impl<'a> Loader<'a> {
-    fn new(table: Table, args: &'a LoadArgs) -> Self {
-        let started = Instant::now();
-        Self { table, args, started, pending: vec![], pending_rows: 0, appends: 0, commits: 0, duplicates: 0, rows: 0 }
+    fn new(destination: Destination<'a>, args: &'a LoadArgs) -> Result<Self> {
+        let (schema, contract) = destination.shape()?;
+        let converter = Converter {
+            schema: schema.clone(),
+            series_key: contract.series_key.clone(),
+            is_guessed: destination.is_guessed(),
+        };
+        Ok(Self {
+            converter: Arc::new(converter),
+            ahead: Limits::default(),
+            destination,
+            schema,
+            contract,
+            args,
+            started: Instant::now(),
+            pending: vec![],
+            pending_rows: 0,
+            earlier_rows: 0,
+            read: (0, 0, String::new()),
+            without_zeros: HashSet::new(),
+            appends: 0,
+            commits: 0,
+            duplicates: 0,
+            rows: 0,
+            dropped: 0,
+        })
     }
 
-    fn push(&mut self, batch: RecordBatch) {
+    async fn load(&mut self, ctx: &SessionContext, file: &Input) -> Result<()> {
+        let (files, bytes, _) = self.read;
+        self.read = (files + 1, bytes + file.bytes, file.file_name().to_owned());
+        if file.is_csv() {
+            return self.load_text(ctx, file).await;
+        }
+        let mut stream = file.read(ctx).await?;
+        while let Some(batch) = stream.try_next().await.with_context(|| file.name.clone())? {
+            self.push(file, &batch).await?;
+        }
+        Ok(())
+    }
+
+    /// Loads a CSV file.
+    async fn load_text(&mut self, ctx: &SessionContext, file: &Input) -> Result<()> {
+        let (converter, name, of) = (Arc::clone(&self.converter), file.name.clone(), file.name.clone());
+        let batches = file.read(ctx).await?.map(move |batch| batch.with_context(|| of.clone())).boxed();
+        let convert = move |rows, batch: RecordBatch| converter.convert(&name, rows, &batch);
+        let mut batches = Ahead::new(batches, self.ahead, convert);
+        while let Some(Converted { batch, without_zeros }) = batches.next().await? {
+            for (column, message) in without_zeros {
+                if self.without_zeros.insert(column) {
+                    eprintln!("  {message}");
+                }
+            }
+            self.push(file, &batch).await?;
+        }
+        Ok(())
+    }
+
+    /// `batch` with the table's columns. The append adds the insertion time where it is missing.
+    fn fit(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+        let given = batch.schema();
+        let is_ingest_time = |name: &str| self.contract.ingest_time_column.as_deref() == Some(name);
+        let fields = self.schema.fields().iter().filter_map(|field| match field.name() {
+            name if !is_ingest_time(name) => Some(field.clone()),
+            name => given.column_with_name(name).map(|_| Arc::new(field.as_ref().clone().with_nullable(true))),
+        });
+        Ok(timelake::align_batch(batch, &Arc::new(Schema::new(fields.collect::<Vec<_>>())))?)
+    }
+
+    /// Adds rows of `file`, and appends them whenever they are enough for a commit. Each one ends at a multiple of
+    /// `--rows-per-commit`, however the rows come, so that a load that is started again makes the same commits.
+    async fn push(&mut self, file: &Input, batch: &RecordBatch) -> Result<()> {
+        let mut batch = self.fit(batch).with_context(|| file.name.clone())?;
+        let limit = self.args.rows_per_commit;
+        while limit > 0 && self.pending_rows + batch.num_rows() >= limit {
+            let n = limit - self.pending_rows;
+            self.add(batch.slice(0, n));
+            batch = batch.slice(n, batch.num_rows() - n);
+            self.flush().await?;
+        }
+        self.add(batch);
+        Ok(())
+    }
+
+    fn add(&mut self, batch: RecordBatch) {
         self.pending_rows += batch.num_rows();
         self.pending.push(batch);
+    }
+
+    /// The table, which is created if it is a new one.
+    async fn table(&mut self) -> Result<Table> {
+        let table = match &self.destination {
+            Destination::Table(table) => return Ok(table.as_ref().clone()),
+            Destination::New { lake, name, columns, options } => {
+                lake.create_table(*name, &columns.schema, options.clone()).await?
+            }
+        };
+        eprintln!("created {}", table.name());
+        self.destination = Destination::Table(Box::new(table.clone()));
+        Ok(table)
     }
 
     /// Appends the pending batches as one commit, if there are any.
@@ -184,16 +415,26 @@ impl<'a> Loader<'a> {
         if self.pending_rows == 0 {
             return Ok(());
         }
+        let table = self.table().await?;
+        let id = self.args.batch_id.as_ref().map(|b| format!("{b}-{}", self.appends));
+        let part = self.part();
         let opts = AppendOptions {
-            batch_id: self.args.batch_id.as_ref().map(|b| format!("{b}-{}", self.appends)),
+            // The table knows ids for longer than the snapshot that says which rows a commit has.
+            batch_ids: id.iter().flat_map(|id| [id.clone(), format!("{id}: {part}")]).map(BatchId::from).collect(),
             maintain: self.args.no_maintain.then_some(false),
-            ..Default::default()
+            properties: id.iter().map(|_| (LOAD_PART.to_owned(), part.clone())).collect(),
+            ..AppendOptions::default()
         };
         let batches = std::mem::take(&mut self.pending);
-        let (table, r) = self.table.append(&batches, opts).await?;
+        let (table, r) = match (table.append(&batches, opts).await, id) {
+            (Err(Error::BatchesKnown(_)), Some(id)) => return Err(has_other_rows(&table, &id, &part).await),
+            (appended, _) => appended?,
+        };
         self.report(&r);
-        self.table = table;
+        self.dropped += r.maintenance.as_ref().map_or(0, rows_dropped);
+        self.destination = Destination::Table(Box::new(table));
         self.appends += 1;
+        self.earlier_rows += self.pending_rows;
         self.pending_rows = 0;
         if r.commit.duplicate {
             self.duplicates += 1;
@@ -204,15 +445,34 @@ impl<'a> Loader<'a> {
         Ok(())
     }
 
+    /// Which rows of the load are pending, and what they are from: the same for two loads of the same files with the same
+    /// rows per commit.
+    fn part(&self) -> String {
+        let (first, last) = (self.earlier_rows + 1, self.earlier_rows + self.pending_rows);
+        let (files, bytes, name) = &self.read;
+        format!("rows {first}-{last} of {files} files with {bytes} bytes, up to {name}")
+    }
+
+    async fn finish(mut self) -> Result<()> {
+        self.flush().await?;
+        let table = self.table().await?;
+        self.summary(&table);
+        Ok(())
+    }
+
     fn report(&self, r: &AppendResult) {
         let maintenance = match &r.maintenance {
             Some(Ok(m)) => format!(", compacted {} partitions", m.partitions_compacted),
             Some(Err(e)) => format!(", maintenance failed (the append is committed): {e}"),
             None => String::new(),
         };
+        let dropped = match r.maintenance.as_ref().map_or(0, rows_dropped) {
+            0 => String::new(),
+            n => format!(", dropped {n} rows past the retention"),
+        };
         let duplicate = if r.commit.duplicate { " (duplicate batch, skipped)" } else { "" };
         eprintln!(
-            "  commit {}: {} rows, {} files, {:.1} MB, commit {:.0} ms{maintenance}{duplicate} [{:.1}s]",
+            "  commit {}: {} rows, {} files, {:.1} MB, commit {:.0} ms{maintenance}{dropped}{duplicate} [{:.1}s]",
             self.appends,
             r.rows,
             r.files,
@@ -222,7 +482,7 @@ impl<'a> Loader<'a> {
         );
     }
 
-    fn summary(&self) {
+    fn summary(&self, table: &Table) {
         let secs = self.started.elapsed().as_secs_f64();
         let skipped = match self.duplicates {
             0 => String::new(),
@@ -231,22 +491,111 @@ impl<'a> Loader<'a> {
         };
         println!(
             "{}: appended {} rows in {} commits{skipped}, {secs:.2}s ({:.0} rows/s) → v{}",
-            self.table.name(),
+            table.name(),
             self.rows,
             self.commits,
             self.rows as f64 / secs,
-            self.table.version()
+            table.version()
         );
+        if self.dropped > 0 {
+            let retention = table.contract().retention.map_or_else(|| "off now".to_owned(), format_duration);
+            eprintln!(
+                "{name}: the table's `retention` ({retention}) dropped {} rows that are older. To load rows that old, make it \
+                 longer first (timelake alter {name} --set retention=<duration>) or turn it off (--unset retention)",
+                self.dropped,
+                name = table.name(),
+            );
+        }
     }
+}
+
+/// How many rows retention dropped in a run of maintenance, also if it couldn't refresh a rollup.
+fn rows_dropped(maintenance: &timelake::Result<MaintainReport>) -> u64 {
+    match maintenance {
+        Ok(report) => report.rows_dropped,
+        Err(Error::RollupNotRefreshed { report, .. }) => report.rows_dropped,
+        Err(_) => 0,
+    }
+}
+
+/// The error for a commit with the batch `id` that has other rows than this `part` of the load, which would be lost if it
+/// was skipped.
+async fn has_other_rows(table: &Table, id: &str, part: &str) -> anyhow::Error {
+    let there = rows_there(table, id).await.ok().flatten();
+    let there = there.unwrap_or_else(|| "nothing says which rows it has".to_owned());
+    let way_out = if table.contract().dedup {
+        "load again under a new --batch-id"
+    } else {
+        "load into a new table, since this one has dedup off and would keep both"
+    };
+    anyhow!(
+        "batch {id:?} is in the table with other rows, so skipping it would lose some ({there}; now {part}): {way_out}"
+    )
+}
+
+/// Which rows of a load the commit with the batch `id` has, if its snapshot is still there and says so.
+async fn rows_there(table: &Table, id: &str) -> timelake::Result<Option<String>> {
+    let table = table.refresh().await?;
+    let snapshot = table.find_batches(&[id.to_owned()]).await?.remove(id).flatten();
+    let snapshot = snapshot.and_then(|id| table.metadata().snapshot_by_id(id));
+    Ok(snapshot.and_then(|snapshot| snapshot.summary().additional_properties.get(LOAD_PART).cloned()))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::fmt::Write;
+
     use super::*;
 
-    #[test]
-    fn suffixes_keep_their_case() {
-        assert_eq!(suffix(Path::new("/d/a.b.CSV"), 1), ".CSV");
-        assert_eq!(suffix(Path::new("/d/a.b.CSV.Gz"), 2), ".CSV.Gz");
+    /// Loads a CSV file of 60,000 rows in commits of 10,000, reading ahead by `ahead`, and returns the error and what the
+    /// table has afterwards. Rows 35,000 and 50,000 have a value that isn't a number.
+    async fn load_until_error(ahead: Limits) -> (String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut csv = "time,device,value\n".to_owned();
+        for row in 1..=60_000_i64 {
+            let time = time_of(row);
+            let value = if [35_000, 50_000].contains(&row) { "broken".to_owned() } else { row.to_string() };
+            writeln!(csv, "{time},pump-{},{value}", row % 7).unwrap();
+        }
+        let path = dir.path().join("readings.csv");
+        std::fs::write(&path, csv).unwrap();
+        let lake = Lake::open(dir.path().join("lake").to_str().unwrap(), HashMap::new()).unwrap();
+        let schema = timelake::parse_schema("time:timestamptz,device:string,value:long").unwrap();
+        let options = TableOptions { time_column: Some("time".into()), ..TableOptions::default() };
+        let table = lake.create_table("a.b", &schema, options).await.unwrap();
+        let args = LoadArgs { rows_per_commit: 10_000, no_maintain: true, batch_id: Some("load".into()) };
+        let mut loader = Loader::new(Destination::Table(Box::new(table)), &args).unwrap();
+        loader.ahead = ahead;
+        let ctx = files::session();
+        let file = files::find(&ctx, path.to_str().unwrap()).await.unwrap().remove(0);
+        let error = loader.load(&ctx, &file).await.unwrap_err();
+        let table = lake.table("a.b").await.unwrap();
+        let mut commits: Vec<_> = table.metadata().snapshots().collect();
+        commits.sort_by_key(|snapshot| snapshot.sequence_number());
+        let mut state = String::new();
+        for commit in commits {
+            let summary = &commit.summary().additional_properties;
+            writeln!(state, "{}", summary[LOAD_PART]).unwrap();
+        }
+        let sql = "SELECT count(*), min(value), max(value), sum(value) FROM a.b";
+        let rows = timelake::Session::new(lake).sql(sql).await.unwrap().collect().await.unwrap();
+        writeln!(state, "{}", timelake::arrow::util::pretty::pretty_format_batches(&rows).unwrap()).unwrap();
+        (format!("{error:#}").replace(dir.path().to_str().unwrap(), ""), state)
+    }
+
+    /// The time of a row, a second after the one before.
+    fn time_of(row: i64) -> String {
+        format!("2026-01-05T{:02}:{:02}:{:02}Z", row / 3_600, row / 60 % 60, row % 60)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_load_that_fails_leaves_the_same_as_with_one_batch_at_a_time() {
+        let one_by_one = load_until_error(Limits { batches: 1, ..Limits::default() }).await;
+        assert!(one_by_one.0.contains("readings.csv, row 35000: column \"value\": \"broken\""), "{}", one_by_one.0);
+        assert_eq!(one_by_one.1.matches("rows ").count(), 3, "{}", one_by_one.1);
+        for _ in 0..5 {
+            assert_eq!(load_until_error(Limits::default()).await, one_by_one);
+        }
     }
 }

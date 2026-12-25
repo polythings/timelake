@@ -96,9 +96,28 @@ jobs:
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ty check
       - run: uv run --no-sync pytest crates/timelake-py/tests
+      # PyIceberg and DuckDB on the REST catalog, compared with the CLI's reads. DuckDB's package has no extensions.
+      # They are for one version of it: a download is kept until that changes, and tried a few times.
+      - id: duckdb
+        run: echo "version=$(uv run --no-sync python -c 'import duckdb; print(duckdb.__version__)')" >> "$GITHUB_OUTPUT"
+      - id: extensions
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.duckdb/extensions
+          key: duckdb-extensions-${{ steps.duckdb.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+      - if: steps.extensions.outputs.cache-hit != 'true'
+        run: |
+          for wait in 5 15 45 0; do
+            uv run --no-sync python -c "import duckdb; duckdb.execute('INSTALL httpfs; INSTALL avro; INSTALL iceberg')" && exit 0
+            sleep "$wait"
+          done
+          exit 1
+      - run: cargo build -p timelake-cli -p timelake-catalog
+      - run: uv run --no-sync pytest crates/timelake-catalog/tests/clients
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - run: bun install --frozen-lockfile
       - run: uv run --no-sync pytest bench/tests
+      - run: uv run --no-sync pytest examples/aws-lambda
       - name: This version and the last release on the same tables
         run: uv run --no-sync timebench compat --quick
 
@@ -109,7 +128,7 @@ jobs:
     services:
       rustfs: # an S3-compatible server on localhost
         image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
-        ports: ["59000:9000"]
+        ports: ["29000:9000"]
         env:
           RUSTFS_ACCESS_KEY: benchkey
           RUSTFS_SECRET_KEY: benchsecret123
@@ -134,10 +153,14 @@ jobs:
       - name: The counting proxy
         run: |
           (cd bench/tools/s3proxy && go build -o "$RUNNER_TEMP/s3proxy" .)
-          "$RUNNER_TEMP/s3proxy" -listen :59100 -listen-uncounted :59102 -admin :59101 -upstream localhost:59000 &
+          source bench/infra/proxy.sh
+          start_proxy "$RUNNER_TEMP/s3proxy.log" 29101 \
+            "$RUNNER_TEMP/s3proxy" -listen :29100 -listen-uncounted :29102 -upstream localhost:29000
           AWS_ACCESS_KEY_ID=benchkey AWS_SECRET_ACCESS_KEY=benchsecret123 AWS_DEFAULT_REGION=us-east-1 \
-            aws s3api create-bucket --endpoint-url http://localhost:59000 --bucket bench
+            aws s3api create-bucket --endpoint-url http://localhost:29000 --bucket bench
       - run: uv run --no-sync timebench run iiot --scale tiny --target s3 --systems timelake --readers timelake --runs 1
+        env: # on a slow runner, a query takes longer than the default second, and the next one looks for a new version
+          TIMEBENCH_TIMELAKE_SETTINGS: timelake.version_check_interval=1h
       - run: uv run --no-sync timebench gate latest
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
@@ -163,10 +186,13 @@ jobs:
         run: bun run --cwd packages/timelake-client check:wasm
       - run: bun test scripts
       - name: Website runs match bench/results/runs
-        run: bun dashboard/scripts/sync-results.ts && git diff --exit-code dashboard/data/runs
-      # Vercel builds the site on every push; build it here too, so a change that breaks it fails CI.
-      - name: Website builds
-        run: bun run --cwd dashboard build
+        run: bun dashboard/scripts/sync-results.ts && git diff --exit-code dashboard/data
+      # Vercel builds the site on every push, without the files in .vercelignore; build it here in the same way, so a
+      # change that breaks it fails CI. The last step, since the other files are gone afterwards.
+      - name: Website builds from the files that Vercel gets
+        run: |
+          git ls-files -z --cached --ignored --exclude-from=.vercelignore | xargs -0 rm
+          bun run --cwd dashboard build
 
   client:
     name: TypeScript client vs the engine

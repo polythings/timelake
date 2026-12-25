@@ -16,15 +16,19 @@ use timelake::arrow::array::RecordBatch;
 use timelake::{Lake, Table};
 use tokio::time::Instant;
 
-use crate::commit::Ready;
+use crate::commit::{Origin, Ready};
 use crate::config::{Config, InputConfig, PushConfig};
-use crate::decode::{Decoded, Decoder, Rejected, Whole, joined, together};
+use crate::dead_letter::Letter;
+use crate::decode::{self, Decoder, Rejected, Whole, joined, together};
+use crate::destination::AppendError;
 use crate::error::{Error, Result, panic_message};
 use crate::gauge::Share;
 use crate::halves::Halves;
 use crate::memory::{Budget, compact, held};
-use crate::payload::Payload;
+use crate::payload::{Batch, Message};
 use crate::receipt::Reply;
+use crate::room::Room;
+use crate::rules::Rules;
 use crate::slices::Slices;
 use crate::stats::{Counters, add};
 use crate::target::Target;
@@ -34,8 +38,7 @@ use crate::transform::{Failure, Transform};
 #[derive(Debug)]
 pub(crate) struct Accepted {
     pub input: usize,
-    pub id: Option<String>,
-    pub payload: Payload,
+    pub batch: Batch,
     /// When it arrived (µs since the epoch).
     pub received_at: i64,
     pub arrived: Instant,
@@ -63,10 +66,20 @@ impl Steps {
         self.current.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// The rules for the schema `table` has, while batches are still read into the one that it had.
+    pub(crate) async fn rules_on(&self, table: &Table) -> Result<Option<Arc<Rules>>, AppendError> {
+        let rules = Rules::new(&self.lake, &self.config, &self.counters, table).await;
+        rules.map(|rules| rules.map(Arc::new)).map_err(|e| match e {
+            Error::Engine(e) => AppendError::Retry(e),
+            e => AppendError::Never(e.to_string()),
+        })
+    }
+
     /// Reads batches into the schema `table` has from now on. Errs if the configuration doesn't
     /// work with it.
     pub(crate) async fn follow(&self, table: &Table) -> Result<(), String> {
-        if self.current().target.is_for(table) {
+        let current = self.current();
+        if current.target.is_for(table) && current.rules.as_ref().is_none_or(|rules| rules.is_for(table)) {
             return Ok(());
         }
         let mut retry = self.counters.retry("read the lake for the table's new schema");
@@ -98,29 +111,24 @@ pub(crate) struct Preparer {
     sources: Vec<Source>,
     transform: Option<Transform>,
     pub target: Target,
-    max_batch_bytes: usize,
+    pub rules: Option<Arc<Rules>>,
     max_bad_records: usize,
     counters: Arc<Counters>,
 }
 
-/// What came of a batch's records.
+/// What came of records.
 #[derive(Debug, Default)]
 struct Prepared {
     rows: Vec<RecordBatch>,
     rejected: Vec<Rejected>,
+    /// [`Decoded::ignored`](decode::Decoded::ignored).
+    ignored: usize,
 }
 
 impl Preparer {
     /// The steps for `table`, tried on no rows first: a missing column or a query that can't run is
     /// a mistake in the configuration ([`Error::Config`]), not in every record.
     async fn new(lake: &Lake, config: &Config, counters: &Arc<Counters>, table: &Table) -> Result<Self> {
-        if !config.buffer.commit_per_batch_id && !table.contract().dedup {
-            return Err(Error::config(format!(
-                "buffer.commit_per_batch_id: false needs a table with dedup on, and {} has it off: a batch sent again \
-                 would be in it twice",
-                table.name()
-            )));
-        }
         let push = [InputConfig::Push(PushConfig::default())];
         let inputs = if config.inputs.is_empty() { &push[..] } else { &config.inputs };
         let transform = (!config.processors.is_empty()).then(|| Transform::new(lake, &config.processors));
@@ -129,7 +137,7 @@ impl Preparer {
         for input in inputs {
             let name = input.name();
             let wrong = |why: String| Error::config(format!("input {name:?}: {why}"));
-            let decoder = Decoder::new(name, input.decode(), target.record_schema(), config.limits.max_bad_records)?;
+            let decoder = Decoder::new(name, input.decode(), target.record_schema(), &config.limits)?;
             if let Some(column) = decoder.unreadable() {
                 return Err(wrong(format!("required column {column:?} has a type records can't carry")));
             }
@@ -149,7 +157,7 @@ impl Preparer {
             sources,
             transform,
             target,
-            max_batch_bytes: config.limits.max_batch_bytes(),
+            rules: Rules::new(lake, config, counters, table).await?.map(Arc::new),
             max_bad_records: config.limits.max_bad_records,
             counters: counters.clone(),
         })
@@ -161,55 +169,112 @@ impl Preparer {
     }
 
     /// Whatever is in the batch, something comes of it: rows, or records with the reason they are
-    /// rejected.
-    pub(crate) async fn prepare(&self, batch: Accepted) -> Ready {
-        let Accepted { input, id, payload, received_at, mut share, reply, .. } = batch;
+    /// rejected. May hold up the thread until the batch gets its turn for more of `room`.
+    pub(crate) async fn prepare(&self, batch: Accepted, room: Room) -> Ready {
+        let Accepted { input, batch: Batch { messages, id, partition }, received_at, mut share, reply, .. } = batch;
         let source = &self.sources[input];
-        let read = self.read(source, &payload, received_at);
-        let Prepared { rows, rejected } = self.answer(source, id.as_deref(), &payload, read).await;
-        drop(payload);
-        share.resize(held(&rows) + rejected.iter().map(Rejected::size).sum::<usize>());
-        Ready::new(id, source.name.clone(), received_at, rows, rejected, share, reply)
+        let origin = Arc::new(Origin { input: source.name.clone(), id, partition, received_at });
+        let Prepared { rows, rejected, ignored } = self.messages(source, &messages, &origin, &Arc::new(room)).await;
+        let letter = |rejected: Rejected| {
+            let source = messages[rejected.message].source.clone();
+            Letter { origin: origin.clone(), source, rejected }
+        };
+        let letters: Vec<_> = rejected.into_iter().map(letter).collect();
+        share.resize(held(&rows) + letters.iter().map(Letter::size).sum::<usize>());
+        Ready::new(origin, rows, letters, ignored, share, reply)
     }
 
-    /// What `read` makes of `payload`. The payload is rejected as a whole if it can't be read, also
-    /// if reading it panics: that is a mistake of ours, or of a library that reads what anyone may
-    /// send. The next batch isn't affected, since nothing of this one is used again but its payload.
+    /// What comes of `messages`. They are read together, which costs less than one by one. When that
+    /// fails, the halves are tried, until the messages at fault are alone: they only came together
+    /// because they arrived at the same time. All of them share the memory that a batch may take.
+    async fn messages(&self, source: &Source, messages: &[Message], origin: &Origin, room: &Arc<Room>) -> Prepared {
+        let (mut done, mut failed, mut taken) = (vec![], vec![], 0);
+        let mut halves = Halves::new(messages.len(), messages.len());
+        while let Some(range) = halves.pop() {
+            let some = &messages[range.clone()];
+            let budget = Budget::after(taken, room.clone());
+            match self.answer(source, some, origin, self.read(source, some, origin.received_at, budget)).await {
+                Ok(prepared) => {
+                    taken += held(&prepared.rows) + prepared.rejected.iter().map(Rejected::size).sum::<usize>();
+                    done.push((range.start, prepared));
+                }
+                Err(whole) if !halves.split(&range) => failed.push((range.start, whole)),
+                Err(_) => {}
+            }
+        }
+        // Written last, or their texts would take the room of messages that can be stored.
+        let mut budget = Budget::after(taken, room.clone());
+        for (first, Whole { records, reason }) in failed {
+            let text = || messages[first].payload.whole(&mut budget);
+            let text = catch_unwind(AssertUnwindSafe(text))
+                .unwrap_or_else(|panic| format!("can't be written: {}", panic_message(&*panic)).into());
+            let rejected = vec![Rejected::whole(0, records, &reason, text)];
+            done.push((first, Prepared { rejected, ..Prepared::default() }));
+        }
+        done.sort_unstable_by_key(|(first, _)| *first);
+        let mut all = Prepared::default();
+        for (first, Prepared { rows, rejected, ignored }) in done {
+            all.rows.extend(rows);
+            all.ignored += ignored;
+            all.rejected.extend(rejected.into_iter().map(|r| Rejected { message: first + r.message, ..r }));
+        }
+        all
+    }
+
+    /// What `read` makes of `messages`, or why nothing can be. If reading panics, that is a mistake of
+    /// ours, or of a library that reads what anyone may send. The next batch isn't affected, since
+    /// nothing of this one is used again but its payload.
     async fn answer(
         &self,
         source: &Source,
-        id: Option<&str>,
-        payload: &Payload,
+        messages: &[Message],
+        origin: &Origin,
         read: impl Future<Output = Result<Prepared, Whole>>,
-    ) -> Prepared {
-        let read = AssertUnwindSafe(read).catch_unwind().await.unwrap_or_else(|panic| {
+    ) -> Result<Prepared, Whole> {
+        AssertUnwindSafe(read).catch_unwind().await.unwrap_or_else(|panic| {
             let reason = format!("reading it panicked: {}", panic_message(&*panic));
-            tracing::error!(pipeline = %self.counters.pipeline, input = %source.name, id, "{reason}");
+            tracing::error!(pipeline = %self.counters.pipeline, input = %source.name, id = origin.id, "{reason}");
             add(&self.counters.panics, 1);
-            Err(Whole { records: catch_unwind(AssertUnwindSafe(|| payload.count())).unwrap_or(1), reason })
-        });
-        read.unwrap_or_else(|Whole { records, reason }| {
-            let whole = catch_unwind(AssertUnwindSafe(|| payload.whole(self.max_batch_bytes)));
-            let payload = whole.unwrap_or_else(|panic| format!("can't be written: {}", panic_message(&*panic)).into());
-            Prepared { rows: vec![], rejected: vec![Rejected::new(None, records, &reason, payload)] }
+            let records = catch_unwind(AssertUnwindSafe(|| decode::count(messages))).unwrap_or(messages.len());
+            Err(Whole { records, reason })
         })
     }
 
-    async fn read(&self, source: &Source, payload: &Payload, received_at: i64) -> Result<Prepared, Whole> {
-        let mut budget = Budget::new(self.max_batch_bytes);
-        let Decoded { rows, records, mut rejected } = source.decoder.decode(payload, &mut budget)?;
-        let count = records.len() + rejected.iter().map(|r| r.records).sum::<usize>();
-        if count == 0 {
-            return Ok(Prepared::default());
+    async fn read(
+        &self,
+        source: &Source,
+        messages: &[Message],
+        received_at: i64,
+        mut budget: Budget,
+    ) -> Result<Prepared, Whole> {
+        let mut decoded = source.decoder.decode(messages, received_at, &mut budget)?;
+        let (count, ignored) = (decoded.count(), decoded.ignored);
+        let (rows, mut rejected) = (std::mem::take(&mut decoded.rows), std::mem::take(&mut decoded.rejected));
+        // Without records, or with messages only that are rejected as they are.
+        let nothing = decoded.records.is_empty() && (source.by_record || rejected.iter().all(|r| r.record.is_none()));
+        if nothing {
+            return Ok(Prepared { rows: vec![], rejected, ignored });
         }
         let whole = |reason| Whole { records: count, reason };
         let rows = if source.by_record {
             let (rows, failed) = self.each(source, &rows, received_at).await;
-            let groups: Vec<&[usize]> = failed.iter().map(|(range, _)| &records[range.clone()]).collect();
-            let sent = payload.records_at(&groups, self.max_batch_bytes).map_err(whole)?;
-            for ((group, (_, reason)), payload) in groups.into_iter().zip(failed).zip(sent) {
-                let reason = together(group.len(), reason);
-                rejected.push(Rejected::new(group.first().copied(), group.len(), &reason, payload));
+            let mut groups = vec![];
+            for (range, reason) in failed {
+                let places = decoded.records_of(range.clone());
+                // A dead letter says where its message is from, so it has records of one only.
+                let alike: Vec<_> = places.chunk_by(|a, b| a.message == b.message).map(<[_]>::to_vec).collect();
+                let reason = match (range.len(), alike.len()) {
+                    // The lines of one point were told apart from the others.
+                    (1, _) => reason,
+                    (_, 1) => together(places.len(), reason),
+                    (_, n) => format!("at least one of {} records in {n} messages: {reason}", places.len()),
+                };
+                groups.extend(alike.into_iter().map(|places| (places, reason.clone())));
+            }
+            let places: Vec<_> = groups.iter().map(|(places, _)| &places[..]).collect();
+            let sent = source.decoder.records_at(messages, &places, &mut budget).map_err(whole)?;
+            for ((places, reason), payload) in groups.iter().zip(sent) {
+                rejected.push(Rejected::new(places[0], places.len(), reason, payload));
             }
             rows
         } else if let Some(Rejected { record, reason, .. }) = rejected.first() {
@@ -218,7 +283,7 @@ impl Preparer {
         } else {
             self.steps(source, rows, received_at).await.map_err(whole)?
         };
-        Ok(Prepared { rows: compact(rows), rejected })
+        Ok(Prepared { rows: compact(rows), rejected, ignored })
     }
 
     /// The table's rows made of the decoded `rows`, and the ranges that failed with the reason,
@@ -275,10 +340,11 @@ mod tests {
     use timelake::TableOptions;
 
     use super::*;
+    use crate::payload::Payload;
 
     /// The sender can't do anything about a panic, and would get it again with the same batch.
     #[tokio::test]
-    async fn a_batch_that_makes_reading_panic_is_a_dead_letter() {
+    async fn a_panic_is_a_reason_to_reject() {
         let dir = TempDir::new().unwrap();
         let warehouse = dir.path().display().to_string();
         let lake = Lake::open(&warehouse, HashMap::new()).unwrap();
@@ -288,12 +354,11 @@ mod tests {
         let counters = Arc::new(Counters::new("p".into()));
         let preparer = Preparer::new(&lake, &Config::from_yaml(&yaml).unwrap(), &counters, &table).await.unwrap();
 
-        let payload = Payload::Ndjson("{}\n{}".into());
+        let messages = [Message::new(Payload::Ndjson("{}\n{}".into()))];
+        let origin = Origin { input: "push".into(), id: None, partition: None, received_at: 0 };
         let read = async { panic!("out of bounds") };
-        let Prepared { rows, rejected } = preparer.answer(&preparer.sources[0], None, &payload, read).await;
-        assert_eq!(rows.len(), 0);
-        let [Rejected { record: None, records: 2, reason, payload }] = &rejected[..] else { panic!("{rejected:?}") };
-        assert_eq!((&reason[..], &payload[..]), ("reading it panicked: out of bounds", &b"{}\n{}"[..]));
+        let whole = preparer.answer(&preparer.sources[0], &messages, &origin, read).await.unwrap_err();
+        assert_eq!(whole, Whole { records: 2, reason: "reading it panicked: out of bounds".into() });
         assert_eq!(counters.snapshot().panics, 1);
     }
 }

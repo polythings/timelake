@@ -25,6 +25,8 @@
 
 #[cfg(feature = "write")]
 pub mod append;
+#[cfg(feature = "write")]
+pub mod batch_ids;
 pub mod bounds;
 #[cfg(feature = "write")]
 pub mod columns;
@@ -42,6 +44,7 @@ pub mod head;
 pub mod history;
 #[cfg(feature = "write")]
 pub mod iceberg;
+pub mod ingest_state;
 pub mod keys;
 pub mod layout;
 #[cfg(feature = "write")]
@@ -55,6 +58,8 @@ pub mod metadata;
 pub mod name;
 #[cfg(feature = "write")]
 pub mod nested;
+#[cfg(feature = "write")]
+pub mod order;
 pub mod rollup;
 #[cfg(feature = "write")]
 pub mod rows;
@@ -63,6 +68,8 @@ pub mod settings;
 pub mod store;
 #[cfg(feature = "write")]
 pub mod table;
+#[cfg(feature = "write")]
+pub mod text;
 pub mod types;
 pub mod value;
 pub mod version;
@@ -141,6 +148,8 @@ pub mod property {
     pub const HEAD_FORMAT: &str = "timelake.head-format";
     /// Bytes the head may spend on optional sections such as the last-value index.
     pub const HEAD_INLINE_BYTES: &str = "timelake.head-inline-bytes";
+    /// The most bytes of manifests the shared write path reads for a head, if it doesn't know the table's files.
+    pub const HEAD_READ_BYTES: &str = "timelake.head-read-bytes";
     /// No snapshot expires before this time (milliseconds since the epoch). Set by `timelake upgrade`
     /// so the table can be rolled back to its state before the upgrade.
     pub const KEEP_SNAPSHOTS_UNTIL: &str = "timelake.keep-snapshots-until";
@@ -149,6 +158,15 @@ pub mod property {
     pub const KEY_FIELD_IDS: &str = "timelake.key-field-ids";
     /// The table format version (see [`crate::FORMAT_VERSION`]); absent means 0.1.0.
     pub const FORMAT_VERSION: &str = "timelake.format-version";
+    /// How long the table knows a batch id after its commit, or `off` for as long as its snapshot is kept.
+    pub const BATCH_ID_RETENTION: &str = "timelake.batch-id-retention";
+    /// Batch ids of expired snapshots kept at most.
+    pub const MAX_BATCH_IDS: &str = "timelake.max-batch-ids";
+    /// Location of the ids of batches whose snapshots have expired (`batch_ids`). Set by expiry.
+    pub const BATCH_ID_RECORD: &str = "timelake.batch-id-record";
+    /// The state of an ingestion ([`summary::INGEST_STATE`]) and the number of its snapshot, as JSON (`ingest_state`):
+    /// for when all snapshots that have it have expired. Set by every commit on a table with such a state.
+    pub const INGEST_STATE: &str = "timelake.ingest-state";
     /// On a raw table: its rollups, comma-separated table names (spec 27).
     pub const ROLLUPS: &str = "timelake.rollups";
     /// Retention has dropped the time partitions that ended by this time (milliseconds since the epoch). Set by the
@@ -166,11 +184,15 @@ pub mod property {
     pub const ROLLUP_BUCKET: &str = "timelake.rollup-bucket";
     /// On a rollup: its aggregates, as JSON (`[{"name": "avg_value", "function": "avg", "column": "value"}]`).
     pub const ROLLUP_AGGREGATES: &str = "timelake.rollup-aggregates";
+    /// On a rollup: the sequence number of the raw table's snapshot when the rollup was created, 0 if there was none.
+    pub const ROLLUP_CREATED_AFTER: &str = "timelake.rollup-created-after";
     /// On a rollup: inline maintenance of the raw table refreshes the rollup once its last refresh
     /// is this old, or `off`.
     pub const ROLLUP_REFRESH_INTERVAL: &str = "timelake.rollup-refresh-interval";
     /// How long the Timelake reader uses a table version without checking for a newer one.
     pub const VERSION_CHECK_INTERVAL: &str = "timelake.version-check-interval";
+    /// How long a commit keeps trying while other writers commit first.
+    pub const COMMIT_TIMEOUT: &str = "timelake.commit-timeout";
     /// Rows per Parquet data page in the files written.
     pub const DATA_PAGE_ROWS: &str = "timelake.data-page-rows";
     /// Iceberg's Parquet codec: `zstd` (default), `lz4`, `snappy`, `gzip`, `brotli`, or `uncompressed`.
@@ -189,11 +211,26 @@ pub mod summary {
     pub const LAST_VALUE_INDEX: &str = "timelake.last-value-index";
     /// The writer-supplied idempotency key of an append.
     pub const BATCH_ID: &str = "timelake.batch-id";
+    /// Location of an append's idempotency keys, if it has several (`batch_ids`).
+    pub const BATCH_IDS: &str = "timelake.batch-ids";
+    /// What the names of an ingestion's own state start with. Such state belongs to the table, not to
+    /// one commit: every commit copies it from the snapshot it builds on, unless it sets a new value.
+    pub const INGEST_STATE: &str = "timelake.ingest.";
+    /// Such state: the number of the last batch of an input, whose name follows (`batch_ids`).
+    pub const BATCH_NUMBER: &str = "timelake.ingest.batch-number.";
     /// On a rollup: the id of the raw table snapshot the rollup reflects.
     pub const ROLLUP_SOURCE_SNAPSHOT: &str = "timelake.rollup-source-snapshot";
     /// On a rollup: the sequence number of that snapshot. Data files of the raw table with a higher
     /// data sequence number hold rows the rollup doesn't reflect yet.
     pub const ROLLUP_SOURCE_SEQUENCE: &str = "timelake.rollup-source-sequence";
+    /// On a rollup: the Iceberg field ids of the columns that its definition names, in the raw table and in the rollup,
+    /// as JSON ([`crate::rollup::RollupFieldIds`]). A commit of Timelake 0.7.0 or older, which goes by the names, loses
+    /// them: it carries over the two above and nothing else.
+    pub const ROLLUP_FIELD_IDS: &str = "timelake.rollup-field-ids";
+    /// All commits after this sequence number, up to the snapshot, were made by a Timelake that finds columns by their
+    /// field ids, or only added files. Each commit of such a Timelake carries it over; one of 0.7.0 or older, or of
+    /// another program, leaves it out.
+    pub const BY_FIELD_ID_AFTER: &str = "timelake.by-field-id-after";
 
     /// Data files added by the snapshot.
     pub const ADDED_DATA_FILES: &str = "added-data-files";

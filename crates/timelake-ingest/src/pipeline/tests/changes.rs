@@ -1,6 +1,6 @@
 //! Tables that change or break while a pipeline runs.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -22,14 +22,17 @@ async fn alter(dir: &TempDir, change: impl FnOnce(&mut Value)) {
     std::fs::write(directory(dir, "r").join("metadata/version-hint.text"), (version + 1).to_string()).unwrap();
 }
 
-/// Gives the table a new schema, made from its fields.
+/// Gives the table a new schema, made from the fields that it has now.
 async fn alter_fields(dir: &TempDir, change: impl FnOnce(&mut Vec<Value>)) {
     alter(dir, |metadata| {
-        let mut schema = metadata["schemas"].as_array().unwrap().last().unwrap().clone();
-        let id = schema["schema-id"].as_i64().unwrap() + 1;
+        let current = metadata["current-schema-id"].clone();
+        // They are written in any order.
+        let schemas = metadata["schemas"].as_array_mut().unwrap();
+        let mut schema = schemas.iter().find(|s| s["schema-id"] == current).unwrap().clone();
+        let id = schemas.iter().filter_map(|s| s["schema-id"].as_i64()).max().unwrap() + 1;
         schema["schema-id"] = json!(id);
         change(schema["fields"].as_array_mut().unwrap());
-        metadata["schemas"].as_array_mut().unwrap().push(schema);
+        schemas.push(schema);
         metadata["current-schema-id"] = json!(id);
         metadata["last-column-id"] = json!(100);
     })
@@ -53,13 +56,20 @@ async fn a_new_column_is_filled_without_a_restart() {
     assert_eq!(count(&dir, "SELECT count(*) FROM iot.r WHERE note = 'new'").await, 1);
 }
 
-/// The lake's table. Each time it is asked for its schema after `receipt` was handed over, it notes
-/// whether the sender has been told of the batch by then.
+/// The lake's table, with one batch in each append. Each time it is asked for its schema after `receipt` was handed
+/// over, it notes whether the sender has been told of the batch by then.
 #[derive(Debug)]
 struct Watched {
     table: LakeTable,
     receipt: Mutex<Option<Receipt>>,
     told: Mutex<Vec<bool>>,
+}
+
+impl Watched {
+    fn new(table: &Table) -> Self {
+        let table = LakeTable::new(table.clone(), WhenReplaced::Stop);
+        Self { table, receipt: Mutex::default(), told: Mutex::default() }
+    }
 }
 
 #[async_trait]
@@ -78,6 +88,14 @@ impl Destination for Watched {
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
         self.table.append(parts).await
     }
+
+    async fn known(&self, ids: &[String]) -> Result<Vec<bool>, AppendError> {
+        self.table.known(ids).await
+    }
+
+    async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
+        self.table.rows(id).await
+    }
 }
 
 /// Whoever is told that a batch is committed can use the table's new column at once. So the
@@ -87,11 +105,7 @@ async fn a_new_column_can_be_used_once_a_batch_is_acknowledged() {
     let dir = TempDir::new().unwrap();
     let (lake, config) = (lake(&dir), config(&dir, ""));
     let table = open_table(&lake, &config.outputs.table).await.unwrap();
-    let destination = Arc::new(Watched {
-        table: LakeTable::new(table.clone(), config.outputs.table.when_replaced),
-        receipt: Mutex::default(),
-        told: Mutex::default(),
-    });
+    let destination = Arc::new(Watched::new(&table));
     let pipeline = Pipeline::start(&lake, config, &table, destination.clone()).await.unwrap();
     alter_fields(&dir, |fields| {
         fields.push(json!({"id": 100, "name": "note", "required": false, "type": "string"}));
@@ -114,7 +128,10 @@ async fn a_new_column_can_be_used_once_a_batch_is_acknowledged() {
 #[tokio::test]
 async fn a_dropped_column_stops_the_pipeline_instead_of_stalling_it() {
     let dir = TempDir::new().unwrap();
-    let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
+    // One batch in each commit.
+    let (lake, config) = (lake(&dir), config(&dir, ""));
+    let table = open_table(&lake, &config.outputs.table).await.unwrap();
+    let pipeline = Pipeline::start(&lake, config.clone(), &table, Arc::new(Watched::new(&table))).await.unwrap();
     commit(&pipeline, ndjson(&[record("a", 1)])).await;
     alter_fields(&dir, |fields| fields.retain(|f| f["name"] != "value")).await;
     // The first commit learns of the new schema, and the second one's rows don't fit it.
@@ -130,7 +147,7 @@ async fn a_dropped_column_stops_the_pipeline_instead_of_stalling_it() {
     assert!(failing.contains("value") && closed.contains("value"), "{failing} / {closed}");
     assert_eq!((stored(&dir).await, pipeline.stats().held_batches), (2, 0));
 
-    let restarted = Pipeline::open(config(&dir, "")).await.unwrap();
+    let restarted = Pipeline::open(config).await.unwrap();
     let done = commit(&restarted, ndjson(&[record("a", 3), r#"{"time": "2026-01-01T00:00:03Z"}"#.into()])).await;
     assert_eq!((done.rows, done.rejected), (1, 1), "{done:?}");
 }
@@ -196,38 +213,20 @@ async fn a_pipeline_can_go_on_with_a_table_created_again() {
     assert_eq!(stored(&dir).await, 0);
 }
 
-/// The configuration has to work with the table as it is, not only as it was at the start.
+/// The configuration has to work with the table as it is, not only as it was at the start. What was
+/// committed before that shows is acknowledged.
 #[tokio::test]
-async fn a_table_without_dedup_stops_a_pipeline_that_needs_it() {
+async fn a_processor_that_makes_a_dropped_column_stops_the_pipeline() {
     let dir = TempDir::new().unwrap();
-    let pipeline = Pipeline::open(config(&dir, "buffer: {max_age: 1h, commit_per_batch_id: false}")).await.unwrap();
+    let query = "processors: [{sql: 'SELECT time, device, value FROM batch'}]";
+    let pipeline = Pipeline::open(config(&dir, query)).await.unwrap();
     commit(&pipeline, ndjson(&[record("a", 1)])).await;
-    alter(&dir, |metadata| metadata["properties"]["timelake.dedup"] = json!("false")).await;
+    alter_fields(&dir, |fields| fields.retain(|f| f["name"] != "value")).await;
     let last = pipeline.push(ndjson(&[record("a", 2)])).unwrap();
     assert_eq!(pipeline.flush().await, Err(WaitError::Stopped));
     assert_eq!(last.committed().await.unwrap().rows, 1);
-    assert!(pipeline.stats().failing.unwrap().contains("needs a table with dedup on"));
-}
-
-/// That goes for a table that took the place of the first one, too: nothing is written to it.
-#[tokio::test]
-async fn a_replacement_without_dedup_stops_a_pipeline_that_needs_it() {
-    let dir = TempDir::new().unwrap();
-    let mut going_on = config(&dir, "buffer: {max_age: 1h, commit_per_batch_id: false}");
-    going_on.outputs.table.when_replaced = WhenReplaced::Continue;
-    let pipeline = Pipeline::open(going_on).await.unwrap();
-    commit(&pipeline, ndjson(&[record("a", 1)])).await;
-    let lake = lake(&dir);
-    lake.drop_table("iot.r").await.unwrap();
-    let schema = timelake::parse_schema("time:timestamptz, device:string, value:double").unwrap();
-    let time_column = Some("time".into());
-    let options = TableOptions { time_column, dedup: Some(false), ..TableOptions::default() };
-    lake.create_table("iot.r", &schema, options).await.unwrap();
-    let receipt = pipeline.push(ndjson(&[record("a", 2)])).unwrap();
-    let flushed = tokio::time::timeout(SOON, pipeline.flush()).await.expect("the pipeline stalls");
-    assert_eq!((flushed, receipt.committed().await), (Err(WaitError::Stopped), Err(WaitError::Stopped)));
-    assert!(pipeline.stats().failing.unwrap().contains("needs a table with dedup on"));
-    assert_eq!(stored(&dir).await, 0);
+    let failing = pipeline.stats().failing.unwrap();
+    assert!(failing.contains("the schema of iot.r changed") && failing.contains("No field named value"), "{failing}");
 }
 
 /// Tables of other engines may allow a time to be null. No partition holds such a row, so the
@@ -246,52 +245,64 @@ async fn a_row_without_a_time_is_rejected_alone() {
     }
 }
 
-/// Opens a pipeline whose processor joins `iot.site`, which `harm` damages afterwards.
-async fn open_with_broken_join(dir: &TempDir, harm: impl Fn(PathBuf)) -> Pipeline {
+/// Opens a pipeline whose processor joins `iot.site`, whose data files `harm` damages afterwards.
+pub(super) async fn open_with_broken_join(dir: &TempDir, harm: impl Fn(&Path)) -> Pipeline {
     let mut site = config(dir, "");
     site.outputs.table.name = "iot.site".parse().unwrap();
     commit(&Pipeline::open(site).await.unwrap(), ndjson(&[record("a", 1)])).await;
-    let more = "processors:\n  - sql: SELECT b.time, b.device, s.value FROM batch b JOIN timelake.iot.site s ON \
+    let more = "processors:\n  - sql: SELECT b.time, b.device, b.value FROM batch b JOIN timelake.iot.site s ON \
                 s.device = b.device\n";
     let pipeline = Pipeline::open(config(dir, more)).await.unwrap();
-    let mut left = vec![directory(dir, "site").join("data")];
+    for file in files_of_the_joined_table(dir) {
+        harm(&file);
+    }
+    pipeline
+}
+
+fn files_of_the_joined_table(dir: &TempDir) -> Vec<PathBuf> {
+    let (mut left, mut files) = (vec![directory(dir, "site").join("data")], vec![]);
     while let Some(path) = left.pop() {
         if path.is_dir() {
             left.extend(std::fs::read_dir(path).unwrap().map(|e| e.unwrap().path()));
         } else {
-            harm(path);
+            files.push(path);
         }
     }
-    pipeline
+    files
+}
+
+/// Puts a data file out of the reader's sight, until [`show_joined_table`].
+pub(super) fn hide(file: &Path) {
+    std::fs::rename(file, file.with_extension("hidden")).unwrap();
+}
+
+pub(super) fn show_joined_table(dir: &TempDir) {
+    for file in files_of_the_joined_table(dir) {
+        if file.extension().is_some_and(|e| e == "hidden") {
+            std::fs::rename(&file, file.with_extension("parquet")).unwrap();
+        }
+    }
 }
 
 /// A table that can't be read isn't the records' fault: they wait until it can be, and `stats` says
 /// why they do.
 #[tokio::test]
 async fn records_wait_for_a_table_a_processor_cant_read() {
-    let hide = |file: PathBuf| std::fs::rename(&file, file.with_extension("hidden")).unwrap();
-    let cut = |file: PathBuf| {
-        let bytes = std::fs::read(&file).unwrap();
+    let cut = |file: &Path| {
+        let bytes = std::fs::read(file).unwrap();
         std::fs::write(file.with_extension("hidden"), &bytes).unwrap();
         // The footer stays, and what it describes is garbage.
         let damaged: Vec<u8> = (0..bytes.len()).map(|i| if i + 600 < bytes.len() { 0xff } else { bytes[i] }).collect();
-        std::fs::write(&file, damaged).unwrap();
+        std::fs::write(file, damaged).unwrap();
     };
-    for harm in [&hide as &dyn Fn(PathBuf), &cut] {
+    for harm in [&hide as &dyn Fn(&Path), &cut] {
         let dir = TempDir::new().unwrap();
-        let pipeline = open_with_broken_join(&dir, harm).await;
+        let pipeline = Box::pin(open_with_broken_join(&dir, harm)).await;
         let receipt = pipeline.push(ndjson(&[record("a", 2)])).unwrap();
         begins_to_fail(&pipeline).await;
         assert!(pipeline.stats().failures > 0);
         assert!(pipeline.stats().failing.unwrap().contains("processor"), "{:?}", pipeline.stats());
-        let mut left = vec![directory(&dir, "site").join("data")];
-        while let Some(path) = left.pop() {
-            if path.is_dir() {
-                left.extend(std::fs::read_dir(path).unwrap().map(|e| e.unwrap().path()));
-            } else if path.extension().is_some_and(|e| e == "hidden") {
-                std::fs::rename(&path, path.with_extension("parquet")).unwrap();
-            }
-        }
+        show_joined_table(&dir);
         pipeline.flush().await.unwrap();
         let done = receipt.committed_within(LONG).await.unwrap();
         assert_eq!((done.rows, done.rejected), (1, 0), "{done:?}");
@@ -340,4 +351,128 @@ async fn a_dead_letter_table_may_be_a_time_series() {
     let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
     assert_eq!(commit(&pipeline, ndjson(&["bad".into()])).await.rejected, 1);
     assert_eq!(count(&dir, "SELECT count(*) FROM iot.r_dead_letter WHERE payload = 'bad'").await, 1);
+}
+
+fn with_columns(dir: &TempDir, more: &str, columns: &str, key: &str) -> Config {
+    let mut config = config(dir, more);
+    let create = config.outputs.table.create.as_mut().unwrap();
+    (create.schema, create.series_key) = (columns.into(), vec![key.into()]);
+    config
+}
+
+/// Gives a column another type.
+async fn alter_type(dir: &TempDir, column: &str, to: &str) {
+    alter_fields(dir, |fields| {
+        fields.iter_mut().filter(|f| f["name"] == column).for_each(|f| f["type"] = json!(to));
+    })
+    .await;
+}
+
+/// The columns of the series key are in the events table, too. The series stay the same ones: an incident that began
+/// before ends after.
+#[tokio::test]
+async fn a_wider_column_of_the_series_key_gets_wider_in_the_events_table() {
+    let hot = "rules: [{name: hot, range: {column: value, max: 80}}]\n";
+    for (from, to, first) in
+        [("int", "long", "7"), ("float", "double", "0.5"), ("decimal(4,1)", "decimal(20,1)", "0.5")]
+    {
+        for reopened in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let config = || with_columns(&dir, hot, &format!("time:timestamptz, unit:{from}, value:double"), "unit");
+            let row = |unit: &str, s: u32, value: u32| {
+                format!(r#"{{"time": "2026-01-01T00:00:{s:02}Z", "unit": {unit}, "value": {value}}}"#)
+            };
+            let mut pipeline = Pipeline::open(config()).await.unwrap();
+            commit(&pipeline, ndjson(&[row(first, 1, 90)])).await;
+            alter_type(&dir, "unit", to).await;
+            if reopened {
+                pipeline = Pipeline::open(config()).await.unwrap();
+            }
+            commit(&pipeline, ndjson(&[row(first, 2, 91)])).await;
+            let large = if from == "int" { "3000000000" } else { "1000000.5" };
+            let done = commit(&pipeline, ndjson(&[row(first, 3, 20), row(large, 3, 90)])).await;
+            assert_eq!((done.rows, done.rejected), (2, 0), "{to}: {done:?}");
+            let events = "SELECT count(*) FROM iot.r_events WHERE state =";
+            assert_eq!(count(&dir, &format!("{events} 'raised'")).await, 2, "{to}, {reopened}");
+            assert_eq!(count(&dir, &format!("{events} 'cleared' AND unit < 100")).await, 1, "{to}, {reopened}");
+            assert_eq!(count(&dir, &format!("{events} 'raised' AND unit > 100000")).await, 1, "{to}, {reopened}");
+            assert!(pipeline.stats().failing_rules.is_empty());
+        }
+    }
+}
+
+/// A pipeline of another table, whose column is still the narrow one, can write to the same events table.
+#[tokio::test]
+async fn a_wider_column_of_the_events_table_takes_narrower_values() {
+    let dir = TempDir::new().unwrap();
+    let hot = "rules: [{name: hot, range: {column: value, max: 80}}]\n";
+    for (table, unit, value) in [("wide", "long", "3000000000"), ("narrow", "int", "7")] {
+        let mut config = with_columns(&dir, hot, &format!("time:timestamptz, unit:{unit}, value:double"), "unit");
+        config.outputs.table.name = format!("iot.{table}").parse().unwrap();
+        config.outputs.events.table = Some("iot.events".parse().unwrap());
+        let row = format!(r#"{{"time": "2026-01-01T00:00:01Z", "unit": {value}, "value": 90}}"#);
+        commit(&Pipeline::open(config).await.unwrap(), ndjson(&[row])).await;
+    }
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.events WHERE unit IN (7, 3000000000)").await, 2);
+}
+
+/// Another program drops or renames a column that no record has and that some rules read. The readings go on, and so do
+/// the other rules, and a rule works again once its column is back.
+#[tokio::test]
+async fn a_rule_whose_column_is_gone_is_left_out_with_the_reason() {
+    let rules = "rules:
+  - {name: odd, range: {column: extra, max: 80}}
+  - {name: hot, range: {column: value, max: 80}}
+  - {name: unknown, sql: {when: extra IS NULL AND value > 80}}
+  - {name: silent, where: extra IS NULL, missing_data: {after: 2h}}
+  - {name: gone, missing_data: {after: 3h}}\n";
+    let dir = TempDir::new().unwrap();
+    let config = || with_columns(&dir, rules, "time:timestamptz, device:string, value:double, extra:double", "device");
+    let read = |minute: u32, value: u32| {
+        ndjson(&[format!(r#"{{"time": "2026-01-01T00:{minute:02}:00Z", "device": "a", "value": {value}}}"#)])
+    };
+    let raised = "SELECT count(*) FROM iot.r_events WHERE state = 'raised' AND rule";
+    let failing = |pipeline: &Pipeline| pipeline.stats().failing_rules.into_keys().collect::<Vec<_>>();
+    let pipeline = Pipeline::open(config()).await.unwrap();
+    commit(&pipeline, read(1, 1)).await;
+    assert_eq!(failing(&pipeline), [""; 0]);
+    alter_fields(&dir, |fields| fields.retain(|f| f["name"] != "extra")).await;
+    // Nothing is sent, and still the other rule about missing data is looked at.
+    pipeline.sweep().await.unwrap();
+    assert_eq!(
+        (count(&dir, &format!("{raised} = 'gone'")).await, count(&dir, &format!("{raised} = 'silent'")).await),
+        (1, 0)
+    );
+    for minute in [2, 3] {
+        assert_eq!(commit(&pipeline, read(minute, 1)).await.rows, 1);
+    }
+    let again = Pipeline::open(config()).await.unwrap();
+    commit(&again, read(4, 85)).await;
+    for pipeline in [&pipeline, &again] {
+        assert_eq!(failing(pipeline), ["odd", "silent", "unknown"]);
+        assert_eq!(pipeline.stats().failing_rules["odd"], "the table has no column \"extra\"");
+        assert_eq!(pipeline.stats().failing, None);
+    }
+    assert_eq!(
+        (count(&dir, &format!("{raised} = 'hot'")).await, count(&dir, &format!("{raised} = 'unknown'")).await),
+        (1, 0)
+    );
+
+    alter_fields(&dir, |fields| {
+        fields.push(json!({"id": 100, "name": "extra", "required": false, "type": "double"}));
+    })
+    .await;
+    again.sweep().await.unwrap();
+    assert_eq!(count(&dir, &format!("{raised} = 'silent'")).await, 1);
+    commit(&again, read(5, 20)).await;
+    commit(&again, read(6, 90)).await;
+    assert_eq!(failing(&again), [""; 0]);
+    assert_eq!(count(&dir, &format!("{raised} = 'unknown'")).await, 1);
+
+    // One that never worked is a mistake.
+    let mut wrong = config();
+    wrong.rules[0].name = "other".into();
+    wrong.rules[1].filter = Some("nothing > 1".into());
+    let why = Pipeline::open(wrong).await.unwrap_err().to_string();
+    assert!(why.starts_with("rule \"hot\": where:"), "{why}");
 }

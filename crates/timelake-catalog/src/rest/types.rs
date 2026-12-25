@@ -1,0 +1,282 @@
+//! The JSON of requests and answers, as the API describes it.
+
+use std::collections::{BTreeMap, HashMap};
+
+use axum::http::Method;
+use iceberg::spec::{Schema, SortOrder, UnboundPartitionSpec};
+use iceberg::{TableRequirement, TableUpdate};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use timelake::{Table, TableName};
+use timelake_format::layout::metadata_uri;
+
+use crate::commit::Commit;
+use crate::create::NewTable;
+use crate::error::{Error, Result};
+use crate::namespace::{Properties, can_have_tables};
+
+/// Separates the levels of a namespace in a path.
+const LEVELS: char = '\u{1f}';
+
+#[derive(Debug, Serialize)]
+pub(super) struct ErrorBody {
+    error: ErrorModel,
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorModel {
+    message: String,
+    r#type: &'static str,
+    code: u16,
+}
+
+impl ErrorBody {
+    pub(super) fn new(code: u16, r#type: &'static str, message: String) -> Self {
+        Self { error: ErrorModel { message, r#type, code } }
+    }
+
+    /// What the API has for operations that a server doesn't support, whichever they are.
+    pub(super) fn unsupported(method: &Method, path: &str) -> Self {
+        Self::new(406, "UnsupportedOperationException", format!("This catalog doesn't support {method} {path}"))
+    }
+
+    pub(super) fn code(&self) -> u16 {
+        self.error.code
+    }
+
+    pub(super) fn message(&self) -> &str {
+        &self.error.message
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ConfigQuery {
+    pub(super) warehouse: Option<String>,
+}
+
+/// What a client sets up before anything else.
+#[derive(Debug, Serialize)]
+pub(super) struct Config {
+    defaults: BTreeMap<String, String>,
+    overrides: BTreeMap<String, String>,
+    endpoints: &'static [&'static str],
+}
+
+impl Config {
+    pub(super) fn with(endpoints: &'static [&'static str]) -> Self {
+        Self { defaults: BTreeMap::new(), overrides: BTreeMap::new(), endpoints }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct NamespacesQuery {
+    pub(super) parent: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ListNamespaces {
+    namespaces: Vec<Namespace>,
+}
+
+impl ListNamespaces {
+    pub(super) fn of(names: Vec<String>) -> Self {
+        Self { namespaces: names.into_iter().map(Namespace::of).collect() }
+    }
+}
+
+/// A namespace: its levels, of which there is one here.
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct Namespace(Vec<String>);
+
+impl Namespace {
+    pub(super) fn of(name: impl Into<String>) -> Self {
+        Self(vec![name.into()])
+    }
+
+    /// Its levels as a path has them. With more than one it is no namespace here.
+    pub(super) fn path(&self) -> String {
+        self.0.join(&LEVELS.to_string())
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct NamespaceProperties {
+    pub(super) namespace: Namespace,
+    pub(super) properties: Properties,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CreateNamespace {
+    pub(super) namespace: Namespace,
+    #[serde(default)]
+    pub(super) properties: Properties,
+}
+
+/// The table `table` in `namespace`, both from a path. A name that no table here can have is one that
+/// doesn't exist.
+pub(super) fn table_name(namespace: &str, table: &str) -> Result<TableName> {
+    TableName::new(namespace, table)
+        .map_err(|_| Error::NoSuchTable(format!("{}.{table}", namespace.replace(LEVELS, "."))))
+}
+
+/// A table's name, in its namespace.
+#[derive(Debug, Deserialize, Serialize)]
+struct Identifier {
+    namespace: Namespace,
+    name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct ListTables {
+    identifiers: Vec<Identifier>,
+}
+
+impl ListTables {
+    pub(super) fn of(tables: &[TableName]) -> Self {
+        let identifier = |t: &TableName| Identifier { namespace: Namespace::of(t.namespace()), name: t.name().into() };
+        Self { identifiers: tables.iter().map(identifier).collect() }
+    }
+}
+
+/// Which snapshots a loaded table comes with.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Snapshots {
+    /// Every one that the table has.
+    #[default]
+    All,
+    /// Those that a branch or a tag refers to.
+    Refs,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+pub(super) struct LoadQuery {
+    #[serde(default)]
+    snapshots: Snapshots,
+}
+
+/// The answer to loading a table.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) struct LoadTable {
+    metadata_location: String,
+    metadata: Value,
+    config: BTreeMap<String, String>,
+}
+
+impl LoadTable {
+    pub(super) fn of(table: &Table, query: LoadQuery) -> Result<Self> {
+        let mut metadata = serde_json::to_value(table.metadata()).map_err(|e| Error::Internal(e.to_string()))?;
+        if matches!(query.snapshots, Snapshots::Refs) {
+            keep_referenced(&mut metadata);
+        }
+        // The oldest first, as they were committed: the library has them in no order.
+        if let Some(snapshots) = snapshots_mut(&mut metadata) {
+            snapshots.sort_by_key(|s| s["sequence-number"].as_i64());
+        }
+        let metadata_location = metadata_uri(table.location(), table.version());
+        Ok(Self { metadata_location, metadata, config: BTreeMap::new() })
+    }
+}
+
+/// A table to create, in the namespace of the path.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) struct CreateTable {
+    name: String,
+    location: Option<String>,
+    schema: Schema,
+    partition_spec: Option<UnboundPartitionSpec>,
+    write_order: Option<SortOrder>,
+    /// Whether the client creates it with its first commit, and only wants to know what it will be.
+    #[serde(default)]
+    stage_create: bool,
+    #[serde(default)]
+    properties: HashMap<String, String>,
+}
+
+impl CreateTable {
+    pub(super) fn in_namespace(self, namespace: &str) -> Result<(TableName, NewTable)> {
+        if self.stage_create {
+            let why = "a table can't be created with its first commit here (stage-create). Create it, then write to it";
+            return Err(Error::Unsupported(why.into()));
+        }
+        let name = TableName::new(namespace, &self.name).map_err(|e| {
+            // Its namespace isn't there, whatever the table's name is.
+            if can_have_tables(namespace) {
+                Error::BadRequest(e.to_string())
+            } else {
+                Error::NoSuchNamespace(namespace.replace(LEVELS, "."))
+            }
+        })?;
+        let new = NewTable {
+            schema: self.schema,
+            partition_spec: self.partition_spec,
+            sort_order: self.write_order,
+            location: self.location,
+            properties: self.properties,
+        };
+        Ok((name, new))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DropQuery {
+    /// Whether the table's files are to be deleted. The specification has no default: `false`, as they can't be brought
+    /// back.
+    #[serde(default, rename = "purgeRequested", deserialize_with = "bool_in_any_case")]
+    pub(super) purge_requested: bool,
+}
+
+/// `true` or `false`, also as `True` or `False`, which `PyIceberg` sends. Anything else is an error: it may mean either.
+fn bool_in_any_case<'de, D: Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    let text = String::deserialize(value)?;
+    match text.to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(D::Error::custom(format!("purgeRequested is true or false, and not {text:?}"))),
+    }
+}
+
+/// A change to a table; in a transaction, with the table's name.
+#[derive(Debug, Deserialize)]
+pub(super) struct CommitTable {
+    identifier: Option<Identifier>,
+    requirements: Vec<TableRequirement>,
+    updates: Vec<TableUpdate>,
+}
+
+impl CommitTable {
+    pub(super) fn name(&self) -> Result<TableName> {
+        let Some(Identifier { namespace, name }) = &self.identifier else {
+            return Err(Error::BadRequest("a table change in a transaction needs the table's identifier".into()));
+        };
+        table_name(&namespace.path(), name)
+    }
+
+    pub(super) fn commit(self) -> Commit {
+        Commit { requirements: self.requirements, updates: self.updates }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) struct CommitTransaction {
+    pub(super) table_changes: Vec<CommitTable>,
+}
+
+/// The snapshots in a table's metadata. One without any has no such field, and `null`, which `metadata["snapshots"]` would
+/// leave behind, is an error to `PyIceberg`.
+fn snapshots_mut(metadata: &mut Value) -> Option<&mut Vec<Value>> {
+    metadata.get_mut("snapshots")?.as_array_mut()
+}
+
+/// Leaves the snapshots in a table's metadata that its branches and tags refer to.
+fn keep_referenced(metadata: &mut Value) {
+    let refs = metadata["refs"].as_object().into_iter().flat_map(|refs| refs.values());
+    let referenced: Vec<i64> = refs.filter_map(|r| r["snapshot-id"].as_i64()).collect();
+    if let Some(snapshots) = snapshots_mut(metadata) {
+        snapshots.retain(|s| s["snapshot-id"].as_i64().is_some_and(|id| referenced.contains(&id)));
+    }
+}

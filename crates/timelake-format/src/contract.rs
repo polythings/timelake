@@ -3,12 +3,13 @@
 //! properties (see [`property`]), so the contract travels with the table and other
 //! engines simply ignore it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
 use chrono::Datelike;
+use parquet::file::metadata::ParquetMetaData;
 
 use crate::history::RolledBack;
 use crate::keys::{ColumnHistory, KeyIds};
@@ -190,6 +191,9 @@ pub struct Contract {
     /// Why Timelake can't tell which columns the key columns above are ([`Contract::check_keys`]);
     /// they have the names in the properties then.
     pub unknown_keys: Option<String>,
+    /// The ids of the table's sort orders that are by the series key and the time, oldest first. Another program can
+    /// give the table other orders, and make one of them the default.
+    pub key_sort_orders: Vec<i32>,
     /// Whether a name of a key column has also been another column's, or may have been, because the
     /// metadata lacks an earlier schema. Timelake 0.7.0 and older go by the names, so what they wrote
     /// can be by that column. (Without such a name they can't write to the table.) Also true if the
@@ -199,6 +203,9 @@ pub struct Contract {
     /// of the last-value index by name, and those inside a struct by name or position. True if
     /// [`Self::key_names_moved`] is.
     pub names_moved: bool,
+    /// The table's partition specs that aren't what the settings mean, by id, with what they are by
+    /// ([`Contract::check_partitioning`]).
+    pub other_partitionings: BTreeMap<i32, String>,
     /// Partitions entirely older than this are dropped by maintenance.
     pub retention: Option<Duration>,
     /// Compaction writes files of about this size.
@@ -239,10 +246,17 @@ pub struct Contract {
     pub head_format: Option<String>,
     /// Bytes the head may spend on optional sections (the last-value index).
     pub head_inline_bytes: u64,
+    /// The most bytes of manifests a shared writer that doesn't know the table's files reads for the head.
+    pub head_read_bytes: u64,
     /// The table format version (see [`crate::FORMAT_VERSION`]).
     pub format_version: FormatVersion,
     /// No snapshot expires before this time (milliseconds since the epoch).
     pub keep_snapshots_until: Option<i64>,
+    /// The table knows a batch id this long after its commit, even if the snapshot has expired (`None`:
+    /// only as long as the snapshot is kept).
+    pub batch_id_retention: Option<Duration>,
+    /// Batch ids of expired snapshots kept at most.
+    pub max_batch_ids: usize,
     /// The table's rollups (table names).
     pub rollups: Vec<String>,
     /// Retention has dropped the time partitions that ended by this time (µs since the epoch).
@@ -257,6 +271,8 @@ pub struct Contract {
     /// The Timelake reader uses a table version it loaded or checked for this long before
     /// checking for a newer one.
     pub version_check_interval: Duration,
+    /// How long a commit keeps trying while other writers commit first.
+    pub commit_timeout: Duration,
     /// Rows per Parquet data page in the files written (`None`: the writer's default).
     pub data_page_rows: Option<usize>,
     /// How data files encode float columns.
@@ -274,12 +290,16 @@ impl Contract {
     const DEFAULT_MIN_SNAPSHOTS: usize = 5;
     const DEFAULT_MAX_SNAPSHOTS: usize = 100;
     const DEFAULT_EXPIRED_FILE_RETENTION: Duration = Duration::from_secs(3600);
+    const DEFAULT_BATCH_ID_RETENTION: Duration = Duration::from_secs(7 * DAY_SECS);
+    const DEFAULT_MAX_BATCH_IDS: usize = 100_000;
     const DEFAULT_COMPACT_MIN_FILES: usize = 8;
     const DEFAULT_COMPACT_COLD_AFTER: Duration = Duration::from_secs(3600);
     const DEFAULT_HEAD_FORMAT: &str = "arrow";
     const DEFAULT_HEAD_INLINE_BYTES: u64 = 1 << 20;
+    const DEFAULT_HEAD_READ_BYTES: u64 = 4 << 20;
     const DEFAULT_ROLLUP_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
     const DEFAULT_VERSION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+    const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_mins(1);
 
     /// Reads the contract from Iceberg table properties, with defaults for what isn't set.
     pub fn from_properties(properties: &HashMap<String, String>) -> Result<Self> {
@@ -296,8 +316,10 @@ impl Contract {
             ingest_time_column: p.get(property::INGEST_TIME_COLUMN).map(str::to_string),
             key_ids,
             unknown_keys,
+            key_sort_orders: vec![],
             key_names_moved: false,
             names_moved: false,
+            other_partitionings: BTreeMap::new(),
             retention: p.duration(property::RETENTION)?,
             target_file_size: p.positive(property::TARGET_FILE_SIZE, Self::DEFAULT_TARGET_FILE_SIZE)?,
             row_group_rows: p.positive(property::ROW_GROUP_ROWS, Self::DEFAULT_ROW_GROUP_ROWS)?,
@@ -321,8 +343,11 @@ impl Contract {
                 s => Some(s.to_ascii_lowercase()),
             },
             head_inline_bytes: p.number(property::HEAD_INLINE_BYTES, Self::DEFAULT_HEAD_INLINE_BYTES)?,
+            head_read_bytes: p.number(property::HEAD_READ_BYTES, Self::DEFAULT_HEAD_READ_BYTES)?,
             format_version: p.get(property::FORMAT_VERSION).map_or(Ok(FormatVersion::UNVERSIONED), str::parse)?,
             keep_snapshots_until: p.optional_number(property::KEEP_SNAPSHOTS_UNTIL)?,
+            batch_id_retention: p.duration_or_off(property::BATCH_ID_RETENTION, Self::DEFAULT_BATCH_ID_RETENTION)?,
+            max_batch_ids: p.number(property::MAX_BATCH_IDS, Self::DEFAULT_MAX_BATCH_IDS)?,
             rollups: p.list(property::ROLLUPS),
             dropped_before: p.optional_number(property::DROPPED_BEFORE)?.map(|ms: i64| ms.saturating_mul(1000)),
             rolled_back: p.get(property::ROLLED_BACK).map_or_else(|| Ok(RolledBack::default()), str::parse)?,
@@ -332,6 +357,7 @@ impl Contract {
             version_check_interval: p
                 .duration(property::VERSION_CHECK_INTERVAL)?
                 .unwrap_or(Self::DEFAULT_VERSION_CHECK_INTERVAL),
+            commit_timeout: p.duration(property::COMMIT_TIMEOUT)?.unwrap_or(Self::DEFAULT_COMMIT_TIMEOUT),
             data_page_rows: p
                 .get(property::DATA_PAGE_ROWS)
                 .map(|_| p.positive(property::DATA_PAGE_ROWS, 1))
@@ -344,12 +370,13 @@ impl Contract {
     /// The contract in the `properties` of a table with `history`: its key columns under the names
     /// they have now, whatever the properties call them.
     pub fn of_table(properties: &HashMap<String, String>, history: &ColumnHistory) -> Result<Self> {
-        let contract = Self::from_properties(properties)?;
+        let mut contract = Self::from_properties(properties)?;
         let no_key = contract.sort_columns().is_empty() && contract.key_ids.is_none();
-        if no_key || contract.unknown_keys.is_some() {
-            return Ok(contract);
+        if !no_key && contract.unknown_keys.is_none() {
+            contract = history.resolve(&contract).unwrap_or_else(|why| Self { unknown_keys: Some(why), ..contract });
         }
-        Ok(history.resolve(&contract).unwrap_or_else(|why| Self { unknown_keys: Some(why), ..contract }))
+        contract.other_partitionings = history.other_partitionings(&contract);
+        Ok(contract)
     }
 
     /// Errors when Timelake can't tell which columns the key columns are, so must not write rows:
@@ -358,10 +385,72 @@ impl Contract {
         self.unknown_keys.as_ref().map_or(Ok(()), |why| Err(FormatError::new(why.clone())))
     }
 
-    /// Whether the rows of a data file with the sort order `file` are in the order of the key, each
-    /// key once, as Timelake writes them; `table` is the table's sort order.
-    pub fn is_sorted(&self, file: Option<i32>, table: Option<i32>) -> bool {
-        file == table && !self.key_names_moved
+    /// Errors when `spec`, the table's current partition spec, isn't the one that its settings mean, so that Timelake must
+    /// not write rows: another program changed it, or the settings, or made the table. Timelake knows only the times of
+    /// its chunks as partition values. In another partitioning, readers would skip files by them.
+    pub fn check_partitioning(&self, spec: i32) -> Result<()> {
+        self.other_partitioning(spec, "it is")
+    }
+
+    /// The same for the partition spec of a manifest. Merged with others, its files would be listed in the current one.
+    pub fn check_manifest_partitioning(&self, spec: i32) -> Result<()> {
+        self.other_partitioning(spec, "it has files that are")
+    }
+
+    fn other_partitioning(&self, spec: i32, subject: &str) -> Result<()> {
+        let Some(by) = self.other_partitionings.get(&spec) else { return Ok(()) };
+        let is = if by.is_empty() { "not partitioned".to_string() } else { format!("partitioned by {by}") };
+        let set = match (self.chunk, &self.time_column) {
+            (Some(chunk), Some(time)) => format!("partitions by {}({time})", chunk.transform_name()),
+            _ => "no partitions".to_string(),
+        };
+        Err(FormatError::new(format!(
+            "{subject} {is}, and its settings mean {set}. Timelake can read the table, but not write to it. Write with \
+             the program that partitioned it, set back what was changed, or copy the rows into a new table"
+        )))
+    }
+
+    /// Whether a data file that names `sort_order` in its manifest says that its rows are in the order of the key. Only
+    /// its footer tells whether that is so ([`Self::in_key_order`]).
+    pub fn names_key_order(&self, sort_order: Option<i32>) -> bool {
+        sort_order.is_some_and(|id| self.key_sort_orders.contains(&id))
+    }
+
+    /// Whether the rows of a data file that names `sort_order` are in the order of the key, and copies of a reading in
+    /// the order of their insertion times, as Timelake writes them.
+    ///
+    /// A sort order of the table is only the series and the time, so another engine's file that names it can have the
+    /// newer copy first (Iceberg's Spark writer names it since 1.11). Such a file doesn't count.
+    ///
+    /// Timelake 0.7.0 and older go by the names in the properties, and name the key's order even if these are other columns
+    /// by now. The sorting columns in the `footer` then show it, if the file was written so. They don't show a merge of
+    /// such files that ran after the names were right again. So if a name of a key column has moved, only the field ids
+    /// count that newer versions write into the footer as well.
+    ///
+    /// These have the insertion time too. The setting can name another column by now, and then the last copy of a reading
+    /// needn't be the latest any more. In a file with one row per key that doesn't matter.
+    pub fn in_key_order(&self, sort_order: Option<i32>, footer: &ParquetMetaData) -> bool {
+        let by_key = |key: &KeyIds| match crate::file::sorted_by_ids(footer) {
+            Some(ids) => {
+                let same_time = ids.ingest_time_column == key.ingest_time_column;
+                ids.sort_columns() == key.sort_columns() && (same_time || !crate::file::may_have_copies(footer))
+            }
+            None => !self.key_names_moved && crate::file::sorting_ids(footer) == key.sort_columns(),
+        };
+        self.names_key_order(sort_order)
+            && crate::file::written_by_timelake(footer)
+            && self.key_ids.as_ref().is_none_or(by_key)
+    }
+
+    /// Whether the rows are in the order of the key ([`Self::in_key_order`]), and no two of them are copies of a reading.
+    pub fn in_key_order_once(&self, sort_order: Option<i32>, footer: &ParquetMetaData) -> bool {
+        self.in_key_order(sort_order, footer) && !crate::file::may_have_copies(footer)
+    }
+
+    /// The sort order that a file written by Timelake names: one by the key, as its rows are. `None` if the metadata has
+    /// none, whatever the table's default order is.
+    pub fn written_sort_order(&self) -> Option<i32> {
+        self.key_sort_orders.last().copied()
     }
 
     /// Whether the last-value index, its file and the copy in a head, has the newest row of every series with the
@@ -673,8 +762,8 @@ mod tests {
         assert_eq!(c.snapshot_retention, Duration::from_secs(3600));
         assert_eq!((c.min_snapshots, c.max_snapshots, c.compact_min_files), (5, 100, 8));
         assert_eq!(
-            (c.head_format.as_deref(), c.head_inline_bytes, c.format_version),
-            (Some("arrow"), 1 << 20, FormatVersion::UNVERSIONED)
+            (c.head_format.as_deref(), c.head_inline_bytes, c.head_read_bytes, c.format_version),
+            (Some("arrow"), 1 << 20, 4 << 20, FormatVersion::UNVERSIONED)
         );
         assert_eq!((c.compact_cold_after, c.read_dedup), (Some(Duration::from_hours(1)), false));
         let dedup = Contract::from_properties(&props(&[(property::DEDUP, "true")])).unwrap();
@@ -701,9 +790,10 @@ mod tests {
             (TARGET_FILE_SIZE, " 1024 "),
             (HEAD_FORMAT, "JSON"),
             (HEAD_INLINE_BYTES, "0"),
+            (HEAD_READ_BYTES, "4096"),
         ]))
         .unwrap();
-        assert_eq!((c.head_format.as_deref(), c.head_inline_bytes), (Some("json"), 0));
+        assert_eq!((c.head_format.as_deref(), c.head_inline_bytes, c.head_read_bytes), (Some("json"), 0, 4096));
         assert_eq!(c.sort_columns(), ["site", "device", "time"]);
         assert_eq!(c.chunk, Some(Chunk::Hour));
         assert!(c.dedup && !c.auto_maintain);

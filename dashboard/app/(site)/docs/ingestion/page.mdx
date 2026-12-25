@@ -2,15 +2,15 @@ export const metadata = { title: "Ingestion" }
 
 # Ingestion
 
-`timelake-ingest` is a Rust library for programs that receive records and want them in a table. A pipeline decodes batches of JSON or Arrow, fits them to the table’s schema, buffers them, and commits them every few seconds or megabytes. Records that can’t be read or don’t fit are kept in a dead-letter table with the reason.
+`timelake-ingest` is a Rust library for programs that receive records and want them in a table. A pipeline decodes batches of JSON or Arrow, fits them to the table’s schema, buffers them, and commits them every few seconds or megabytes. Records that can’t be read or don’t fit are kept in a dead-letter table with the reason. [Rules](#rules) look at the committed rows and write what they find to an events table.
 
 The library is in the repository and not on crates.io yet:
 
 ```bash
-cargo add timelake-ingest --git https://github.com/polythings/timelake
+cargo add timelake-ingest --git https://github.com/polythings/timelake --no-default-features --features http
 ```
 
-It takes batches from the program it runs in. Inputs that listen on HTTP or read from MQTT, Kafka, or Kinesis, a `timelake ingest` command, and rules are [planned](/spec/0036-ingest-and-rules).
+It takes batches from the program it runs in, and by [HTTP](#http). It can also run [as a service](#as-a-service) of its own. Inputs that read from MQTT, Kafka, or Kinesis are [planned](/spec/0036-ingest-and-rules).
 
 ## A pipeline
 
@@ -54,7 +54,9 @@ println!("{} rows, {} rejected", done.rows, done.rejected);
 pipeline.close(Duration::from_secs(30)).await?;
 ```
 
-A payload is `Payload::Json` (one object, or an array of them), `Payload::Ndjson` (one object per line), `Payload::ArrowIpc` (an Arrow IPC stream) or `Payload::Arrow` (record batches).
+A payload is `Payload::Json` (one object, or an array of them), `Payload::Ndjson` (one object per line), `Payload::LineProtocol` ([InfluxDB’s](#influxdb-line-protocol)), `Payload::ArrowIpc` (an Arrow IPC stream), `Payload::Arrow` (record batches), or `Payload::Raw` ([a message as it is](#other-formats)).
+
+A batch can have several messages, so that small ones share the cost of a batch: `Batch::from_iter` takes them. `Message::with_source` says where a message is from, for the [dead-letter table](#dead-letters), and `Message::with_field` gives all its records a field, unless they bring it.
 
 `push` doesn’t wait. `push_when_ready` on an input waits while the pipeline is full, for sources that can be read more slowly. `flush` commits what was accepted so far without waiting for the buffer. `stats` returns counts, and as `failing` the failure being retried or the reason the pipeline stopped.
 
@@ -64,9 +66,9 @@ Other processes can commit to the table too: a second pipeline, `timelake mainta
 
 Stop the pipeline before you drop its table, and start it again once the new table is there, also with [`when_replaced`](#when-the-table-changes). Requests that are still under way can damage a table created under the same name ([Limitations](/docs/limitations)).
 
-- **A batch is acknowledged when `Receipt::committed` returns.** Its rows are then committed to the table, and its rejected records to the dead-letter table.
+- **A batch is acknowledged when `Receipt::committed` returns.** Its rows are then committed to the table, and its rejected records to the dead-letter table. If the pipeline has [rules](#rules), they have looked at the rows, and the events are in their table.
 - **An accepted batch that isn’t acknowledged is in memory only.** The sender has to keep it until it is acknowledged, and send it again if the pipeline stops first or the wait times out.
-- **A batch sent again to the same input with the same id is not written again** while the commit that wrote it is in the table’s history, also after the pipeline was restarted. The id has to name the same records each time: a batch with other contents under an id that is known counts as a duplicate and isn’t stored.
+- **A batch sent again to the same input with the same id is not written again** for as long as the table knows the id, by default 7 days, also after the pipeline was restarted. The id has to name the same records each time: a batch with other contents under an id that is known counts as a duplicate and isn’t stored.
 - **A batch’s rows become visible together.** Batches of one flush can be in different commits.
 
 What a crash leaves behind depends on when it happens. In each case the sender has no acknowledgement and sends the batch again:
@@ -76,8 +78,18 @@ What a crash leaves behind depends on when it happens. In each case the sender h
 | after accepting the batch, or while its rows are buffered | nothing | its rows once |
 | after writing the dead letters, before the rows | the batch’s dead letters | its rows once, its dead letters twice |
 | after committing the rows, before acknowledging | rows and dead letters | its rows once, its dead letters twice |
+| with rules, before their state is stored | rows and dead letters | its rows and its events once, its dead letters twice |
+| with rules, before the events are in their table | rows and dead letters, and the events in the rules’ state | the same; the next process writes the events when it starts, also if the batch isn’t sent again |
 
 After the acknowledgement a crash of the pipeline loses nothing.
+
+### Two values for one reading
+
+With `dedup` on, queries return one row for each `(series key, time)`: the one the pipeline accepted last. It doesn’t matter how long a batch takes to decode, or whether both are in one flush. Within a batch, the later record counts. [Processors](#processors) keep that order where each row is made of one record.
+
+- If records bring the insertion time themselves, in the column `_ingest_ts`, the row with the latest one counts, and among equal ones the row that was accepted last.
+- If several instances share the work, each fills the insertion time from its own clock. For a value and its correction to be told apart, send both to the same instance, or keep the clocks closer together than the two are.
+- A batch that is sent again and isn’t recognized counts as a new one: see [below](#where-the-guarantee-ends).
 
 ### Batch ids
 
@@ -87,23 +99,14 @@ If several instances share the work, and a batch can be sent again to another in
 
 ### Where the guarantee ends
 
-Ids are recorded in the table’s snapshots, so an id is forgotten when its snapshot expires: after 1 hour (`snapshot-retention`), or earlier, after about 100 later commits to the table (`max-snapshots`). Commits by any writer count, not only those of your batches: 100 commits of other batches, of maintenance, or of another program are enough to forget an id. This holds for the pipeline’s own retry too: if a commit reached the store, its answer was lost, and the pipeline then stood still during more than about 100 commits by others, it writes the batch a second time ([#48](https://github.com/polythings/timelake/issues/48)). Raise `max-snapshots` if senders can be away for longer; each snapshot adds to the table’s metadata.
+A table knows an id for 7 days after its commit (`batch-id-retention`). It keeps 100,000 ids at most (`max-batch-ids`), and 4 MB of them, with the names of the pipeline and the input. The oldest go first, so with 10 batches a second an id is known for less than 3 hours. This holds for the pipeline’s own retry too: if a commit reached the store, its answer was lost, and the pipeline stood still until the id was forgotten, it writes the batch a second time. Give an id to batches of many records rather than to single ones if senders can be away for long.
 
 A batch sent again after that is written again. What queries then return depends on the table:
 
 - With `dedup` on, the default for a table with a series key, both copies have the same `(series key, time)` and Timelake’s queries return the one that arrived last. If a correction of the row was written in between, the old value replaces it. The TypeScript client and other Iceberg readers can see both copies until compaction removes one.
 - With `dedup` off, both copies stay.
 
-Batches without an id aren’t checked at all. Sent twice, they are written twice, and the same applies.
-
-### One commit per flush
-
-`commit_per_batch_id: false` under `buffer` puts all batches of a flush into one commit and doesn’t record their ids. It takes far fewer requests when there are many small batches with ids. A batch sent again is then always written again, so it needs a table with `dedup` on, and the pipeline doesn’t open for one without. Two things differ from the default:
-
-- The sender isn’t told that a batch was a duplicate: it is acknowledged as written.
-- A batch sent again after a correction undoes the correction, however soon it is sent.
-
-A batch sent again while the first is still in the pipeline shares its outcome in both modes.
+Batches without an id aren’t checked at all. Sent twice, they are written twice, and the same applies. A batch sent again while the first is still in the pipeline shares its outcome if both have the same id.
 
 ## When rows are committed
 
@@ -117,9 +120,148 @@ Buffered rows are committed when one of these limits is reached. They are set un
 
 Half of `limits.max_held_batches` waiting batches are committed too, and so is everything buffered when a batch is refused because the pipeline is full, to make room for the next ones.
 
-A longer `max_age` makes fewer commits and larger files, and senders wait longer for their acknowledgement. Batches without an id share one commit per flush. Batches with an id are committed one by one, at about nine requests to the store each, so give an id to batches of many records rather than to single ones, or turn off `commit_per_batch_id` ([above](#one-commit-per-flush)).
+A longer `max_age` makes fewer commits and larger files, and senders wait longer for their acknowledgement. Batches without an id share one commit per flush. So do those with an id, up to 1,000 in one commit; their ids make one more small file. If the table knows some of them already, the others are committed without them. If [rules](#rules) look at the rows, each batch with an id is a commit of its own.
 
 A write that fails is tried again until it works, with waits from 0.2 to 30 seconds. Nothing is dropped meanwhile: the pipeline fills up and refuses new batches. The same goes for a lake table that a processor joins and that can’t be read.
+
+## HTTP
+
+An input of type `http` takes batches by `POST` and answers once they are committed:
+
+```yaml
+inputs:
+  - type: http
+    name: gateways
+    listen: 127.0.0.1:8080
+    token: ${INGEST_TOKEN}
+```
+
+```rust
+use timelake_ingest::{HttpServer, config::InputConfig};
+
+let InputConfig::Http(http) = config.inputs[0].clone() else { unreachable!() };
+let pipeline = Pipeline::open(config).await?;
+let server = HttpServer::bind(&pipeline, http).await?;
+server.serve(shutdown_signal()).await;
+// Commits the batches whose requests weren't answered in time.
+pipeline.close(Duration::from_secs(60)).await?;
+```
+
+Once `shutdown_signal()` resolves, `serve` takes no new connections and answers the requests it has. It returns after `read_timeout`, `ack_timeout`, and 5 s together at the latest, and closes the connections that are left.
+
+```bash
+curl http://127.0.0.1:8080/ingest --data-binary @readings.ndjson \
+  -H "Authorization: Bearer $INGEST_TOKEN" \
+  -H "Content-Type: application/x-ndjson" \
+  -H "Idempotency-Key: gateway-3-000042"
+```
+
+```json
+{"rows": 1000, "rejected": 0, "ignored": 0, "duplicate": false}
+```
+
+| Setting | Default | |
+|---|---|---|
+| `listen` | 127.0.0.1:8080 | The address. Only this machine reaches the default |
+| `path` | /ingest | Where batches are posted |
+| `token` | none | The bearer token requests need. An address that other machines reach requires one |
+| `allow_anonymous` | false | Listen on such an address without a token, for example behind a proxy that checks requests |
+| `max_body` | 32 MiB | The largest body, after decompression |
+| `ack_timeout` | 25 s | How long a request waits for the commit. It has to be longer than `buffer.max_age`. Keep it below the client’s own timeout |
+| `read_timeout` | 30 s | How long a client may take to send the headers of a request, and then its body, and how long it may read nothing of an answer. A connection without a request is closed after the same time |
+| `max_connections` | 512 | How many connections may be open, and so how many requests can wait for their commit at the same time. Further ones wait until one is closed, without an answer. Each connection takes a file handle, so `ulimit -n` has to be higher. On macOS it is 256 unless you raise it |
+
+The server speaks HTTP/1.1 without TLS. Put a proxy in front of an input that listens on an address other than localhost:
+
+- Without TLS, the token can be read on the way.
+- A client needs no token to hold one of the `max_connections` for about `read_timeout`. A single one that keeps opening that many keeps the others out.
+
+The content type says how the body is read: `application/json`, `application/x-ndjson`, `application/vnd.apache.arrow.stream`, or `text/plain` for InfluxDB line protocol. Bodies can be compressed (`Content-Encoding: gzip` or `zstd`). `Idempotency-Key` is the [batch’s id](#batch-ids), up to 256 ASCII characters.
+
+| Answer | Meaning | Send it again? |
+|---|---|---|
+| 200 | Committed. Rejected records are counted, and the first 20 reasons listed | No |
+| 422 | Every record was rejected; they are in the dead-letter table | No |
+| 400, 401, 403, 415, 431 | The request can’t be read, isn’t allowed, or has more than 64 KiB of headers | After correcting it |
+| 400 at `/api/v2/write` | Also if some lines were rejected. The others are written | Only the rejected lines, corrected |
+| 408 | The body took longer than `read_timeout` to arrive. Nothing was kept | Yes |
+| 413 | The body is over `max_body` or `limits.max_held_bytes` | In smaller parts |
+| 429 | The pipeline is full. Nothing was kept | Yes, later |
+| 503 | Not committed within `ack_timeout`, or the pipeline is stopping. The batch may still be committed | Yes, with the same key |
+| None | The client’s own timeout was shorter, or the connection was closed. The batch may still be committed | Yes, with the same key |
+
+The token is checked first. The pipeline’s limits are checked next, before the body is read, and again while it is read and decompressed. The rest of a refused body is thrown away.
+
+Without a `token`, requests from web pages (those with an `Origin` header) are refused, since any page open in a browser on the same machine could send them.
+
+### InfluxDB line protocol
+
+Clients that write to InfluxDB, such as Telegraf, can write to an HTTP input at `/api/v2/write`. It takes `?precision=ns` (the default), `us`, `ms`, or `s`, and `Authorization: Token …`; `org` and `bucket` are ignored. It answers 204, or 400 if any line was rejected. The other lines are written then, and the answer lists the first 20 reasons.
+
+Each tag and field goes to the column of its name, the measurement to the column `measurement`, and the time to the column `time` (`rename` changes these names). A line without a time gets the time it arrived.
+
+Lines of one request with the same measurement, tags, and time are one point, and make one row with the fields of all of them. Telegraf writes some points this way, for example those of its inputs `system` and `cpu`. If two of the lines have the same field, the later value counts. `join_lines: false` under `decode` makes a row of each line instead, for a table with `dedup` off that should keep all values.
+
+**Put the measurement, and every tag that tells series apart, into the series key.** A table with `dedup` on, the default with a series key, keeps one row for each series key and time:
+
+```yaml
+outputs:
+  table:
+    name: iot.readings
+    create:
+      schema: "time:timestamptz, measurement:string, site:string, device:string, value:double"
+      time_column: time
+      series_key: [measurement, site, device]
+```
+
+A line is rejected if
+
+- its measurement, or one of its tags or fields, has no column, unless `unknown_fields` is `ignore`;
+- it has two values for a column, such as a tag and a field of the same name, or a tag called `time`;
+- its time would go into a column that isn’t a timestamp, where nothing would say in which unit it is.
+
+The other lines of the same point are rejected with it, as one dead letter, since a line that is corrected and sent alone would replace the row of the others. Only a line that isn’t line protocol is rejected alone: nothing says which point it belongs to.
+
+A text can have newlines in it, so one without its end quote takes the lines after it with it, and they are rejected as one.
+
+This differs from InfluxDB:
+
+- **All fields of a point have to be in one request.** InfluxDB adds the fields of a later request to the point. Here a row from a later request replaces the whole row, and the fields it doesn’t have are null ([#426](https://github.com/polythings/timelake/issues/426)). Telegraf sends up to `metric_batch_size` lines per request, so now and then the lines of a point are in two requests. Its [`merge` aggregator](https://github.com/influxdata/telegraf/tree/master/plugins/aggregators/merge) joins them into one line before they are sent.
+- **Times closer than a microsecond are the same time** in a `timestamptz` column. Two points that are a nanosecond apart are two points, and only the last is kept.
+- **With `unknown_fields: ignore`**, a measurement or a tag without a column is left out, and lines that differ in nothing else replace each other. A line none of whose fields has a column makes no row. `stats().ignored` counts such lines, and so does `ignored` in the answer at the input’s own path.
+
+**Set the client’s timeout above `buffer.max_age`.** An answer comes after the commit, 10 s later by default, and Telegraf gives up after 5 s unless its `timeout` says otherwise. It then sends the lines again. These clients give no batch id, so the lines are also written again, and only a table with `dedup` on returns them once ([above](#where-the-guarantee-ends)).
+
+## As a service
+
+The program `timelake-ingest` runs one pipeline with its HTTP inputs:
+
+```bash
+cargo install --git https://github.com/polythings/timelake timelake-ingest
+timelake-ingest pipeline.yaml
+```
+
+`TIMELAKE_INGEST_CONFIG` can name the file instead. `--check` reads it, reports a mistake, and exits, without opening the lake. Logs go to stderr, and `RUST_LOG` sets their level (`info` by default).
+
+```yaml
+service:
+  listen: 0.0.0.0:9464
+  shutdown_timeout: 25s
+```
+
+At `service.listen`, `127.0.0.1:9464` by default, it answers:
+
+- **`/health`** with 200 while the process runs
+- **`/ready`** with 200 while the pipeline can commit, and with 503 while a table can’t be read or written, or the service is stopping
+- **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, events of [rules](#rules), rules that lack a column, failures, and what the pipeline holds
+
+These paths need no token, and show no data and nothing of the configuration.
+
+**Stopping:** on SIGTERM or Ctrl-C the service takes no new requests, commits what it holds, and answers the requests that wait for it. That takes `shutdown_timeout` at most, and a second more for the last answers. If batches are left then, they weren’t acknowledged, and the service exits with an error. Keep the timeout below the time that the platform waits before it kills the process, 30 s by default in Kubernetes and 10 s for `docker stop`. A second signal ends the service at once, and so does a signal while it is still opening the table.
+
+The service closes its ports as soon as it is told to stop, but a load balancer can go on sending requests there for a few seconds. With several replicas in Kubernetes, give the container a `preStop` pause of about 5 s, and lower `shutdown_timeout` by as much, since the pause counts towards the 30 s.
+
+If the pipeline can’t go on, for example because [the table was dropped](#when-the-table-changes), the service exits with the reason. Let the platform start it again.
 
 ## When the table changes
 
@@ -135,6 +277,11 @@ A pipeline that stopped refuses new batches, `committed` and `close` return an e
 
 With `when_replaced: continue` under `outputs.table`, the pipeline goes on when its table was dropped and created again: the rows it holds and all later ones go into the new table, if they fit it and the configuration works with it. The default is `stop`, because somebody made the new table, perhaps for other data. With `continue`, nothing that is in the new table is lost, but it also gets the rows that were meant for the old one. A batch that was written to the old table and is sent again is written to the new one too. While there is no table at all, the pipeline still stops.
 
+[Rules](#rules) don’t stop the pipeline:
+
+- **A rule reads a column that was dropped or renamed.** The records are stored, and the other rules go on. Nothing is compared with this one until the column is back or the configuration is changed. `stats().failing_rules` and the log have the reason, and `/metrics` has their number, `timelake_ingest_failing_rules`. A pipeline that is opened again does the same. A rule with a column that the table never had is an error when the pipeline opens.
+- **A column of the series key gets a wider type**, such as `long` instead of `int`. The same column of the [events table](#the-events-table) gets it too.
+
 ## Limits
 
 `push` refuses a batch at once if the pipeline already holds too much, before doing any work on it. Nothing of a refused batch is kept, so it can be sent again. The limits are set under `limits`:
@@ -143,13 +290,33 @@ With `when_replaced: continue` under `outputs.table`, the pipeline goes on when 
 |---|---|---|
 | `max_held_bytes` | 256 MiB | Bytes accepted and not committed: as received until a batch is decoded, as rows in memory after |
 | `max_held_batches` | 10,000 | Batches accepted and not committed |
+| `max_decoding_batches` | 4 | Batches read at the same time, each with an equal part of `max_held_bytes` |
 | `max_bad_records` | 1,000 | How many records of a batch are looked for that [a query fails on](#when-a-query-fails-on-a-value) |
+| `max_rule_series` | 100,000 | Series that the [rules](#rules) remember, for each part of a source |
 
 `PushError::Full` means try later. `PushError::TooLarge` means the batch alone is over `max_held_bytes`, or over 1 GiB, the most one batch can have.
 
-Rows can take far more memory than the text they came from: `{}` is a row of nulls. A batch that takes more than `max_held_bytes` (or 1 GiB) once it is read is rejected as a whole, as one dead letter. Rejected records count too, with their reason and their text. Values from `set` count in each row. Arrow batches that you `push` count with all the memory that they keep; if you push a few rows of a large batch, the pipeline copies them.
+**The process needs more memory than `max_held_bytes`.** Measured on Linux with 32 cores and the default settings, with more messages than the pipeline could take, in three runs of 90 seconds each:
 
-The pipeline can hold more than `max_held_bytes` for a while, because up to four batches are read at the same time, and because what a [processor](#processors) makes of a batch is counted only once it is there. The pipeline then refuses new batches until it is below the limit again. A query that makes many rows of a record, such as one with `unnest` or a join, therefore needs memory that the limit doesn’t cover. If the number of rows comes from the record, as in `unnest(range(0, n))`, whoever sends it decides how much: check the number in a `WHERE` first.
+| Messages | Highest peak | With `MALLOC_ARENA_MAX=2` |
+|---|---|---|
+| Ordinary ones, 50,000 rows each | 1.8 GiB | 0.4 GiB |
+| The same, messages of under 1 MB that make rows of up to 1 GB, and messages of 1 MB that can’t be read, all at once | 5.4 GiB | 1.6 GiB |
+
+So plan 2 GiB for a process, or 6 GiB if anybody can send it anything. The peak has these parts:
+
+- **What the pipeline holds**, up to `limits.max_held_bytes`. While a column of one large message grows, it can take three times that for a moment.
+- **The engine’s [metadata cache](/docs/storage#metadata-cache)**, up to `timelake_metadata_cache_bytes` under `storage`, 256 MiB by default.
+- **Each commit:** sorting and encoding the rows, the last-value index, and the compaction that runs after some commits. None of them has a limit. Compaction reads a number of rows at a time, so it takes most for a dead-letter table with large messages. `max_held_bytes` is a limit for reading: the commit of a dead letter takes about nine times the message’s size on top ([#539](https://github.com/polythings/timelake/issues/539)).
+- **What the allocator keeps.** This is most of the peak on Linux with glibc: its allocator has up to eight pools for each core, and memory that is freed in one isn’t used by another. The environment variable `MALLOC_ARENA_MAX` sets how many pools it has at most. With 2, no fewer rows were taken in these tests. It does nothing with musl or on macOS.
+
+A higher `max_held_bytes` lets more senders wait, and doesn’t make commits faster. [All numbers](https://github.com/polythings/timelake/issues/526).
+
+Rows can take far more memory than the text they came from: `{}` is a row of nulls, and [100,000 readings in one message](#records-inside-a-message) each get the fields around them. The pipeline counts while it reads, and stops at `max_held_bytes` (or 1 GiB) for one batch. A message that takes more is one dead letter, stored as it was sent. If a batch has several messages, those that still fit are stored, and each of the others is a dead letter. Rejected records count too, with their reason and their text. Values from `set` and the fields [around a record](#records-inside-a-message) count in each row. What is [around records](#records-inside-a-message) is kept while they are read: a compressed message in its decompressed form, and 40 bytes for each field. A message for which that is over the same limit is rejected. Arrow batches that you `push` count with all the memory that they keep; if you push a few rows of a large batch, the pipeline copies them.
+
+**A batch that needs more than its part waits.** Batches that are read at the same time share the limit: with the defaults, each of the four may take 64 MiB. One that needs more makes the pipeline commit everything that arrived before it, and then has the whole limit. The batches after it wait, too, and keep what they have, so while it is read, all of them can take nearly twice the limit. If most batches make more than 64 MiB of rows, send smaller ones, lower `max_decoding_batches`, or raise `max_held_bytes`. Twelve batches of 132 MB took 15 s with the defaults on a machine with 8 cores, 11 s with a `max_decoding_batches` of 2, which took about as much memory, and 11 s with a `max_held_bytes` of 512 MiB, which took up to 0.4 GiB more. With a `max_decoding_batches` of 1, batches are read one after the other, and none has to wait for a commit. A program that runs the pipeline in a tokio runtime of its own needs `max_blocking_threads` (512 by default) to be higher than `max_decoding_batches`: a batch that waits holds one of these threads, and the commit needs one too.
+
+What a [processor](#processors) makes of a batch is counted only once it is there, so the pipeline can hold more than `max_held_bytes` for a while. It then refuses new batches until it is below the limit again. A query that makes many rows of a record, such as one with `unnest` or a join, therefore needs memory that the limit doesn’t cover. If the number of rows comes from the record, as in `unnest(range(0, n))`, whoever sends it decides how much: check the number in a `WHERE` first.
 
 Of an Arrow IPC stream, the buffers count as they are once decompressed. A dictionary that grows from batch to batch counts again as a whole each time, since every batch keeps its own. Two kinds of streams are rejected because reading them would take too long:
 
@@ -165,7 +332,9 @@ By default records have the table’s columns. `decode` changes how an input rea
 | `schema` | The columns records are read as, `name:type,…`, if they aren’t the table’s: for processors that compute the table’s columns |
 | `rename` | `field: column` for fields named differently in the records |
 | `set` | `column: value` for columns a record doesn’t have |
+| `envelope`, `records` | Where the records are [inside a JSON message](#records-inside-a-message) |
 | `unknown_fields` | `reject` (default) or `ignore` fields without a column |
+| `join_lines` | `true` (default) or `false`: whether lines of [line protocol](#influxdb-line-protocol) with the same measurement, tags, and time become one row |
 | `time_unit` | `s`, `ms`, `us` or `ns`: the unit of times given as numbers. Without it they are rejected |
 
 A value that a column can’t hold is rejected instead of being changed. `3.0` fits an `int` column and `3.7` doesn’t; `1.005` doesn’t fit a `decimal(6,2)`. Text is read as a number, a time (RFC 3339, UTC unless it says otherwise), a date, a UUID, or base64 bytes, as the column needs. A date is only a date: `2026-01-01T23:00:00-05:00` doesn’t fit a `date` column, since the day depends on the time zone. A time of day needs a colon, so `1345` isn’t one. Objects and arrays fit only string columns, as their JSON text.
@@ -173,7 +342,72 @@ A value that a column can’t hold is rejected instead of being changed. `3.0` f
 Two kinds of values are rounded:
 
 - **Fractions in `float` and `double` columns** become the nearest value the type has, as in any program: `0.1` isn’t exact in either. That goes for numbers in JSON and in text. An Arrow column that already has a type isn’t rounded: a `Float64` value goes into a `float` column only if it has the same value there, and `0.1` doesn’t. Whole numbers are exact or rejected, so `9007199254740993` doesn’t fit a `double`, which has only the numbers next to it. Use a `long` or a `decimal` column for those.
-- **Times** are stored in microseconds, and finer digits are cut off.
+- **Times** in JSON, line protocol, and numbers are stored in microseconds, and finer digits are cut off. An Arrow column with finer digits, as `timestamp[ns]` or as text, is rejected.
+
+### Records inside a message
+
+A service between the devices and the pipeline can wrap a message in another one. For example, the AWS IoT Core rule `SELECT encode(*, 'base64') AS payload, topic() AS topic, timestamp() AS received_at` makes this:
+
+```json
+{"payload": "eyJyZWFkaW5ncyI6IFt7InQiOiAx…", "topic": "plant/a/data", "received_at": 1767225609000}
+```
+
+And devices often send several readings at once. This could be the `payload` above:
+
+```json
+{"readings": [{"t": 1767225601000, "value": 21.5}, {"t": 1767225602000, "value": 21.6}]}
+```
+
+Two settings lead to the records, and either can be used alone:
+
+```yaml
+    decode:
+      envelope: { field: payload }
+      records: readings
+      time_unit: ms
+      schema: "topic:string, received_at:timestamptz, t:timestamptz, value:double"
+processors:
+  - sql: SELECT t AS time, split_part(topic, '/', 2) AS device, value FROM batch
+```
+
+- **`envelope.field`** has the message, which has to be JSON: one object, or an array of them. The text in it is `base64` unless `encoding: text` says that it is the message itself. `compression` is `none`, `gzip`, or `zstd`. A field with an object or an array in it is taken as it is.
+- **`records`** names the field with the array. Each of its elements is a record. A message without that field is one record, and one with an empty array or `null` there has none.
+
+Every record also has the fields around it, here `topic` and `received_at`. If a name is there more than once, the one nearest to the record counts, also if it is null: first the record’s own field, then one next to the array, then one of the envelope, and `set` last.
+
+A record that is rejected is rejected alone, and its dead letter has everything around it but the other records: `{"topic":"plant/a/data","received_at":1767225609000,"payload":{"readings":[{"t":"?","value":21.5}]}}`. Corrected and sent again like that, it is read the same way. If the envelope can’t be opened, the dead letter is the message as it was sent. If what is in it can’t be used, the dead letter has the opened content, such as `{"topic":"plant/a/data","payload":{"readings":5}}`.
+
+Both settings are for JSON. Line protocol and Arrow are read as without them.
+
+### Several shapes in one input
+
+If two producers name their fields differently, give `schema` the columns of both, and let a processor choose:
+
+```yaml
+    decode:
+      schema: "time:timestamptz, ts:timestamptz, device:string, id:string, value:double, temp_f:double"
+processors:
+  - sql: >-
+      SELECT coalesce(time, ts) AS time, coalesce(device, id) AS device,
+      coalesce(value, (temp_f - 32) / 1.8) AS value FROM batch
+```
+
+### Other formats
+
+A message in a format that the pipeline can’t read, such as a device’s own binary one, can be stored as it is, and read later. A `binary` column takes base64 text as the bytes it stands for, so without `envelope` and `records`, and with `time_unit: ms` for `received_at`, this keeps the messages of the rule above:
+
+```yaml
+outputs:
+  table:
+    name: iot.raw
+    create:
+      schema: "received_at:timestamptz, topic:string, payload:binary"
+      time_column: received_at
+```
+
+In Rust, `Payload::Raw` is a message that nobody looks at. It is one record with the field `payload`: the bytes in a `binary` column, and the text, or the number that the text is, in others.
+
+To have the values of such messages in columns, decode them before the pipeline: in a program that pushes the rows, or in a function that reads the messages and posts JSON or Arrow to an [HTTP input](#http).
 
 ## Processors
 
@@ -191,16 +425,123 @@ processors:
 
 Processors run in order, with the functions of [Timelake’s SQL](/docs/querying). They can join the lake’s tables as `timelake.<namespace>.<table>`. `batch` has all the rows a client sent together, in however many Arrow record batches, and none of other batches. So an aggregate covers one client batch, not a minute or a commit.
 
+If a batch has two records for one reading, the later one counts after a processor too, as long as each row is made of one record: with expressions, `WHERE`, `unnest`, joins with other tables, window functions, and `UNION ALL`. Otherwise the query has to decide:
+
+- With `GROUP BY` or `DISTINCT`, return one row for each reading. If there are more, it isn’t defined which one counts.
+- If a join finds several rows for one record, and they are for the same reading, it isn’t defined either.
+- At the end of a processor’s query, `ORDER BY` changes the order: of two rows for one reading, the last one counts. Rows that are equal in it stay in the order of their records.
+
 ### When a query fails on a value
 
 A cast that isn’t possible makes the whole query fail. What is rejected then depends on the queries:
 
 - **Only the records at fault**, if every processor makes rows of each record by itself. Such a query reads `batch` once and has only expressions, `WHERE`, `unnest`, and joins with lake tables, where an outer join keeps the rows of `batch`.
-- **The whole batch**, if a processor looks at several records together: an aggregate, a window function, `DISTINCT`, `ORDER BY`, `LIMIT`, or a query that reads `batch` twice. A total without the bad record would be wrong, and nothing in the table would say so. For the same reason a record that can’t be decoded rejects the whole batch here.
+- **The whole batch**, if a processor looks at several records together: an aggregate, a window function, `DISTINCT`, `ORDER BY`, `LIMIT`, or a query that reads `batch` twice. A total without the bad record would be wrong, and nothing in the table would say so. For the same reason a record that can’t be decoded rejects the whole batch here. If the batch has several messages, its halves are tried by themselves until the messages at fault are alone, since the others only came at the same time. An aggregate then covers such a part of the batch.
 
 The pipeline decides which it is from the query, and takes one it doesn’t recognize for the second kind. `TRY_CAST` gives a null instead of failing. To find the records at fault, the processors run again on halves of the batch, each time a part fails. If a batch has more of them than `limits.max_bad_records`, the search ends, and the parts that still fail are rejected together, as one dead letter each, whose `reason` starts with “at least one of these 12 records”. Good records can be among them. Raise the limit to find more bad records; a batch full of them then holds up the batches after it for longer. Arrow rows that don’t fit are searched for in the same way.
 
 A record is stored whole or not at all: if a processor makes several rows of it and one doesn’t fit the table, none are stored.
+
+## Rules
+
+A rule looks for a condition in the rows of each series, after they are committed. When the condition begins to hold, the pipeline writes an event `raised` to the events table, and when it ends, an event `cleared`.
+
+```yaml
+rules:
+  - name: overheated
+    where: tag = 'temperature'
+    severity: critical
+    range: { column: value, max: 80, hysteresis: 5, for: 30s }
+  - name: silent
+    missing_data: { after: 5m }
+```
+
+Each rule has a `name` and one of these keys, with its settings and their defaults in parentheses:
+
+- **`range`** (`column`, `min`, `max`, `hysteresis: 0`, `for: 0s`) is raised when the value is over `max` or under `min`, of which one can be left out. It is cleared when the value is inside again by at least `hysteresis`.
+- **`rate_of_change`** (`column`, `max`, `per`) is raised when the value changes by more than `max` per `per`, up or down, from one row of the series to the next. It is cleared when the value changes by no more than that.
+- **`flatline`** (`column`, `for`, `tolerance: 0`) is raised when the value stays the same for as long as `for`, and cleared when it changes. `tolerance` is how far from the first value still counts as the same.
+- **`missing_data`** (`after`, `check_every: 1m`) is raised when the newest row of the series is older than `after`, and cleared when there is a newer row.
+- **`sql`** (`when`, `clear_when`, `for: 0s`, `column`) is raised when the condition `when` is true for a row. It is cleared when `clear_when` is true or, without one, when `when` is false. The events have the value of `column`, if there is one.
+
+`where` is a condition in SQL that chooses the rows a rule is about, and `severity` is copied into the events. Both can be left out. A series is what the table’s `series_key` says, and the table needs a time column.
+
+`where`, `when`, and `clear_when` are conditions on the columns of one row, such as `value > 2 * setpoint AND mode <> 'service'`. Aggregates, window functions, subqueries, and functions such as `now()` and `random()` are errors when the pipeline opens: what they return depends on when the pipeline commits, so a batch that is sent again could give other events. A row for which a condition is null doesn’t count. If a condition fails on a row, for example because it divides by zero, the row doesn’t count either, and `stats().rule_errors` counts it.
+
+`for` goes by the times of the rows, not by the clock: `max: 80, for: 30s` raises an event with the first row that is over 80 and at least 30 seconds later than the first of an unbroken run of such rows. A null in `column`, or a `NaN`, doesn’t break the run.
+
+### Which rows are looked at
+
+A rule looks at the rows of a series in the order they arrive, and only at those that are newer than every row of the series before them. **A row that arrives late is stored, but raises and clears nothing,** and neither does a correction of a row that they have looked at. So send the rows of a series in the order of their times. Rows more than one hour ahead of the clock are left out too, or a device with a wrong clock could silence its rules until that time has come. `stats().rule_skips` counts both. Rows that another program writes to the table aren’t looked at, except by `missing_data`.
+
+Only rows of the same series make a row late. So what a device that was offline raises depends on what it sends first:
+
+- **The readings it kept, in their order:** each is looked at. The events are written when the readings arrive, with the times of the readings, however far other devices are ahead.
+- **What it measures now, and then what it kept:** the kept readings are late. They are stored and raise nothing.
+
+A batch that is sent again is looked at as the table has it, since the process that stored it may have ended before the rules got to it. For example, a record without a time keeps the time at which it first arrived. If a processor makes other rows of the batch this time, or none, because it goes by the clock or by a table that has changed, the rows of the first time count. Rows that the rules have already looked at are late, so they change nothing.
+
+Its rows can’t be told from others once its commit is no longer in [the table’s history](#where-the-guarantee-ends). The rules then look at the records that have a time of their own. Those without one are left out, because nobody can tell any more which time they have in the table. If the rules hadn’t seen them the first time, an event is missing. So they have a count of their own, `stats().rule_unknown_times`, and a warning in the log. A batch of which the processors leave no rows any more is acknowledged then as if it had never had some, and nothing counts it.
+
+### The events table
+
+Events go to `<table>_events`, or to `outputs.events.table`. The table is created when the pipeline opens:
+
+| Column | |
+|---|---|
+| `time` | The time of the row that raised or cleared the event. For missing data, when the series was overdue: the time of its last row and `after` |
+| `rule`, `state` | The rule’s name, and `raised` or `cleared` |
+| the columns of the series key | Which series it is about. A column with the name of another one in this list gets `series_` in front, so `state` is `series_state` |
+| `since` | When the condition began to hold, the same in both events. For missing data, the time of the last row |
+| `value` | The value in the rule’s `column` |
+| `severity`, `message` | From the rule, and what happened in words |
+| `id` | A UUID that is different for each event |
+| `incident` | A UUID that `raised` and `cleared` have in common |
+| `pipeline`, `source` | The pipeline’s name, and the table that the rows are in |
+
+The incidents that are open now:
+
+```sql
+SELECT rule, device, max(since) AS since FROM iot.readings_events
+GROUP BY rule, device, incident
+HAVING count(*) FILTER (WHERE state = 'cleared') = 0
+```
+
+It is an error when the pipeline opens if the table can’t be created, or if there is one with other columns or `dedup` off. Several pipelines can share a table if their series keys have the same columns.
+
+**An event can be written twice, and always has the same `id` then.** The rules store the events with [what they remember](#what-the-rules-remember) first, then write them to this table, and then the batch is acknowledged. A process that takes over writes the newest ones again, since the last one may have ended before it did. The table finds that it has them already, or, if that was more than about an hour ago, gets copies with the same series key and time, of which Timelake’s queries return one. A program that reads the table in another way has to leave out ids that it has seen.
+
+### Missing data
+
+No row shows that rows are missing, so the pipeline compares the newest row of each series with the clock, every `check_every`. It reads them from the [last-value index](/docs/how-it-works) of the table’s newest version, and rows from every writer count. With several rules, all are looked at together, at the shortest `check_every`. `where` is about the newest row of a series.
+
+`after` has to be longer than `buffer.max_age`, since rows aren’t in the table before their commit. After the pipeline is opened, a series is overdue at the earliest after `after` has passed, so that what was sent while it didn’t run has time to arrive. `Pipeline::sweep()` looks once and without this delay, for a process that a schedule starts.
+
+A series that is no longer in the table, for example because of its retention, is forgotten, and its event isn’t cleared.
+
+**A row from the future hides the other rows of its series.** The index has only the newest row of each series. If that one is more than an hour ahead of the clock, it doesn’t say when the device was last heard of, so it raises nothing and clears nothing. An event that is open stays open, and rules with a longer `after` go by the last row before it. The log says how many series this is about when there are more of them. It lasts until the time of the row has come: Timelake [can’t delete rows yet](/docs/limitations). A processor keeps such rows out of the table: `SELECT * FROM batch WHERE time < now() + INTERVAL '1 hour'`.
+
+### What the rules remember
+
+The pipeline keeps what the rules remember of each series as Parquet files in the table’s folder, `ingest/<pipeline>/rules/<table id>/<part>/v<number>.parquet`, with a row for each series and rule, and one for each event that was found last. Each flush that has newer rows writes the next one. The batches are acknowledged after that. The newest file counts, and the one before it is kept.
+
+On object storage, each flush with newer rows makes these requests besides those of its commit, for each part of the source that it has rows of:
+
+| Requests | For |
+|---|---|
+| 1 PUT, 2 listings, 1 deletion | the state |
+| 1 listing, and a commit to the events table | the events, if something was found |
+| about 5 GETs for each batch | batches that are sent again and that this process hasn’t shown to the rules yet |
+| 1 listing | all batches with an id of which the processors leave no rows: the table may have some of the first time |
+
+For example, a pipeline that gets rows all the time and commits them every 10 seconds, the default, writes 8,640 files and lists the folder 17,280 times a day. On S3, at $0.005 for 1,000 of these requests, that is about $4 a month. Deletions are free there. A larger `buffer.max_age` makes it less.
+
+- **Several processes can take the rows of one source**, for example behind a load balancer. They share the files, and every incident is raised once and cleared once, also if one of them ends or is held up. Only one of them can store the next file. The others read it and look at their rows again, so each flush waits for those of the other processes: more processes make the service safer, not faster. If another process has already stored a newer row of a series, a row is late and [raises nothing](#rules).
+- **To share the work**, give each process a part of the source with files of its own: name it with `Batch::with_partition`, for example the Kafka partition, and send all rows of a series through one part. Without a name, the part is `_all`, also for every batch that comes by [HTTP](#http).
+- **A rule or a pipeline that is renamed begins anew**, and doesn’t clear what was raised under the old name.
+- **Dropping the table deletes what the pipelines keep for it.** A table that is created again under the name begins anew, also if whoever dropped the old one left its files there. A pipeline that still runs for the old table doesn’t change what is kept for the new one.
+- **Over `limits.max_rule_series`**, the series with the oldest rows are forgotten, those with an open event last, and begin anew with their next row. A forgotten event isn’t cleared; the log says so.
+- **A state that can’t be read stops the pipeline**, for example one that a newer Timelake wrote in a form that this one doesn’t know. `stats().failing` names the file. Without that folder’s files, the rules begin anew.
 
 ## Dead letters
 
@@ -210,16 +551,17 @@ Rejected records go to `<table>_dead_letter`, or to `outputs.dead_letter.table`.
 |---|---|
 | `received_at` | When the batch arrived |
 | `pipeline`, `input`, `batch_id` | Where it came from |
-| `record` | The record’s position in the batch, from 0 (its line, for newline-delimited JSON). Null if the row stands for a whole batch |
-| `records` | How many records the row stands for: more than one for a whole batch, for an Arrow record batch with a column the table doesn’t have, or for records that weren’t told apart |
+| `source` | What `Message::with_source` said about its message |
+| `record` | The record’s position in its message, from 0 (its line, for newline-delimited JSON). With `envelope` or `records` the records of all lines are counted. Null if the row stands for a whole message |
+| `records` | How many records the row stands for: more than one for a whole message, for an Arrow record batch with a column the table doesn’t have, or for records that weren’t told apart |
 | `reason` | What is wrong with it, cut to 500 characters |
-| `payload`, `encoding` | The record as the client sent it, whichever step it failed at, with a line for each if there are several. `encoding` is `text`, or `base64` if it isn’t UTF-8 |
+| `payload`, `encoding` | The record as the client sent it, whichever step it failed at, with [what was around it](#records-inside-a-message), and with a line for each if there are several. `encoding` is `text`, or `base64` if it isn’t UTF-8 |
 
 Arrow rows have no text of their own, so theirs is made: JSON lines, or an Arrow IPC stream if JSON has no form for one of their types. The JSON has the values but not the types they were sent with: a timestamp is text there, and a decimal is a number like any other. If a client sent record batches with different columns, there is one stream after the other, since a stream has one schema.
 
 If a whole batch is rejected, `payload` is all of it as it arrived, an Arrow IPC stream included, and `reason` names the first problem. A batch is also rejected as a whole if reading it makes the program panic. That is a bug to report; `stats().panics` counts it, and the pipeline goes on.
 
-A table that exists already is used if it has these columns, `batch_id` and `record` may be null, and `dedup` is off. It can have a time column, such as `received_at`, to be split by day. The pipeline doesn’t open with another one: with `dedup` on, the table would keep one of the records that are rejected together.
+A table that exists already is used if it has these columns, `batch_id`, `source`, and `record` may be null, and `dedup` is off. It can have a time column, such as `received_at`, to be split by day. The pipeline doesn’t open with another one: with `dedup` on, the table would keep one of the records that are rejected together.
 
 The acknowledgement has the first 20 reasons too.
 
@@ -227,4 +569,4 @@ The acknowledgement has the first 20 reasons too.
 
 `name`, `outputs.table.name` and `warehouse` are required. Unknown keys are errors, and so is a key given twice. `${NAME}` in a value is replaced by that environment variable, `${NAME:-text}` by `text` if it isn’t set, and `$$` by a single `$`. The table has to exist unless `outputs.table.create` says how to create it (`schema`, `time_column`, `series_key`, `chunk`, `retention`, `properties`, as in [`timelake create`](/docs/cli)).
 
-The file is checked when the pipeline opens: columns that don’t exist, a processor that can’t run, or rows that wouldn’t fit the table are errors then.
+The file is checked when the pipeline opens: columns that don’t exist, a processor or a rule that can’t run, or rows that wouldn’t fit the table are errors then.

@@ -57,17 +57,26 @@ pub struct Session {
 impl Session {
     /// A session with DataFusion's default configuration.
     pub fn new(lake: Lake) -> Self {
-        Self::with_config(lake, Self::config())
+        let config = Self::config();
+        #[cfg(test)]
+        let config = crate::testing::in_parts(config);
+        Self::with_config(lake, config)
     }
 
-    /// DataFusion's default configuration with Timelake's settings registered, so `timelake.*`
+    /// DataFusion's default configuration with Timelake's own defaults, and with its settings registered, so `timelake.*`
     /// keys can be set on it ([`SessionSettings`]).
+    ///
+    /// The default number of partitions depends on the lake, so until there is a session it is 0: one per core on local
+    /// disk, and four per core, at least 32, on object storage. A number set here counts, whatever it is.
     pub fn config() -> SessionConfig {
-        SessionConfig::new().with_option_extension(SessionSettings::default())
+        let mut config = SessionConfig::new().with_option_extension(SessionSettings::default());
+        config.options_mut().execution.target_partitions = PARTITIONS_BY_STORAGE;
+        config.options_mut().optimizer.repartition_file_min_size = FILE_MIN_SIZE;
+        config
     }
 
-    /// A session with a custom DataFusion configuration. Its default schema, if set, is the
-    /// namespace unqualified table names resolve in.
+    /// A session with a custom DataFusion configuration, best one from [`Session::config`], which has Timelake's defaults.
+    /// Its default schema, if set, is the namespace unqualified table names resolve in.
     pub fn with_config(lake: Lake, config: SessionConfig) -> Self {
         let config = session_config(&lake, config);
         let routes = RouteMap::default();
@@ -76,8 +85,9 @@ impl Session {
             .with_default_features()
             .with_optimizer_rule(Arc::new(LatestRewrite))
             .with_optimizer_rule(Arc::new(super::newest::NewestFirst))
-            .with_optimizer_rule(Arc::new(super::series_order::SeriesOrder))
+            // Before the rule that sorts readings: rollups answer aggregates of a scan, not of rows that are sorted.
             .with_optimizer_rule(Arc::new(RollupRewrite { routes: routes.clone() }))
+            .with_optimizer_rule(Arc::new(super::series_order::SeriesOrder))
             .with_optimizer_rule(Arc::new(super::shared_state::SharedState))
             .with_optimizer_rule(Arc::new(super::asof::AsofFilterPushdown))
             .with_analyzer_rule(Arc::new(super::asof::AsofRule))
@@ -125,14 +135,21 @@ impl Session {
 
     /// Plans one parsed statement. Statements about rollups run here and return a summary.
     pub async fn execute(&self, statement: Statement) -> Result<DataFrame> {
+        self.plan(statement, Duration::ZERO).await
+    }
+
+    /// Plans `statement` for a query that has already taken `spent` of its timeout.
+    async fn plan(&self, statement: Statement, spent: Duration) -> Result<DataFrame> {
         match statement {
-            Statement::Sql(s) => self.limited(self.plan_sql(*s)).await,
+            Statement::Sql(s) => self.limited(self.plan_sql(*s), spent).await,
             Statement::Rollup(r) => self.execute_rollup(r).await,
         }
     }
 
     /// Runs one parsed statement and counts what it read: files and row groups, cache hits, and requests. Statements
     /// about rollups count no scan, though `CREATE` and `REFRESH` read the table: only the requests and cache lookups.
+    ///
+    /// If another program changes a column of the query while it's planned, this plans it again ([`Error::Outdated`]).
     ///
     /// ```no_run
     /// # async fn demo(session: timelake::Session) -> timelake::Result<()> {
@@ -143,8 +160,24 @@ impl Session {
     /// # Ok(()) }
     /// ```
     pub async fn execute_with_stats(&self, statement: Statement) -> Result<QueryResult> {
-        let before = Shared::now(&self.lake);
-        let (mut state, plan) = self.execute(statement).await?.into_parts();
+        self.collected(|spent| self.plan(statement.clone(), spent)).await
+    }
+
+    /// Runs the query that `plan` makes, and once more if it was outdated. `plan` is told how much of the query's
+    /// timeout is gone, so both share one.
+    async fn collected<P>(&self, plan: impl Fn(Duration) -> P) -> Result<QueryResult>
+    where
+        P: Future<Output = Result<DataFrame>>,
+    {
+        let (before, started) = (Shared::now(&self.lake), tokio::time::Instant::now());
+        match self.collect(plan(Duration::ZERO).await?, &before).await {
+            Err(Error::Outdated(_)) => self.collect(plan(started.elapsed()).await?, &before).await,
+            result => result,
+        }
+    }
+
+    async fn collect(&self, query: DataFrame, before: &Shared) -> Result<QueryResult> {
+        let (mut state, plan) = query.into_parts();
         let schema = Arc::new(plan.schema().as_arrow().clone());
         let planned = Arc::new(PlanCounters::default());
         state.config_mut().set_extension(planned.clone());
@@ -155,34 +188,47 @@ impl Session {
     }
 
     async fn plan_sql(&self, statement: datafusion::sql::parser::Statement) -> Result<DataFrame> {
-        let state = self.ctx.state();
-        // DataFusion resolves tables one after another; on object storage each costs several
-        // round trips (version hint, metadata, manifest list, manifests). Load every table the
-        // query references concurrently first, so planning finds them all in cache.
-        if let Ok(references) = state.resolve_table_references(&statement) {
-            // DataFusion lists namespaces and tables synchronously; list them up front instead.
-            let create = matches!(statement, datafusion::sql::parser::Statement::CreateExternalTable(_));
-            if create || references.iter().any(|r| r.schema() == Some(INFORMATION_SCHEMA)) {
-                self.catalog.refresh_listing().await?;
+        let started = Instant::now();
+        let tables = self.load_tables(&statement).await?;
+        let plan = match self.ctx.state().statement_to_plan(statement.clone()).await {
+            // It can name a column that a table only has in a newer version. No scan is there to look for one.
+            Err(_) if self.lake.any_newer(&tables, started).await? => {
+                self.load_tables(&statement).await?;
+                self.ctx.state().statement_to_plan(statement).await?
             }
-            let default_namespace = &state.config().options().catalog.default_schema;
-            let names: Vec<TableName> = references
-                .iter()
-                .filter(|r| r.catalog().is_none_or(|c| c == CATALOG))
-                .filter_map(|r| TableName::new(r.schema().unwrap_or(default_namespace), r.table()).ok())
-                .collect();
-            let interval = self.version_check_interval();
-            self.catalog.set_interval(interval);
-            futures::future::join_all(names.iter().map(|n| self.prefetch(n, interval))).await;
-            // Finding a table's rollups takes another round trip.
-            if statement::aggregates(&statement, state.aggregate_functions()) {
-                let options = state.config().options();
-                let routes = names.iter().map(|n| prepare(&self.lake, n, options, &self.routes, None));
-                futures::future::join_all(routes).await;
-            }
-        }
-        let plan = state.statement_to_plan(statement).await?;
+            plan => plan?,
+        };
         Ok(self.ctx.execute_logical_plan(plan).await?)
+    }
+
+    /// Loads what planning `statement` needs into the lake's caches, and returns the tables it reads.
+    ///
+    /// DataFusion resolves tables one after another; on object storage each costs several round trips (version hint,
+    /// metadata, manifest list, manifests). This loads them all at once.
+    async fn load_tables(&self, statement: &datafusion::sql::parser::Statement) -> Result<Vec<Table>> {
+        let state = self.ctx.state();
+        let Ok(references) = state.resolve_table_references(statement) else { return Ok(vec![]) };
+        // DataFusion lists namespaces and tables synchronously; list them up front instead.
+        let create = matches!(statement, datafusion::sql::parser::Statement::CreateExternalTable(_));
+        if create || references.iter().any(|r| r.schema() == Some(INFORMATION_SCHEMA)) {
+            self.catalog.refresh_listing().await?;
+        }
+        let default_namespace = &state.config().options().catalog.default_schema;
+        let names: Vec<TableName> = references
+            .iter()
+            .filter(|r| r.catalog().is_none_or(|c| c == CATALOG))
+            .filter_map(|r| TableName::new(r.schema().unwrap_or(default_namespace), r.table()).ok())
+            .collect();
+        let interval = self.version_check_interval();
+        self.catalog.set_interval(interval);
+        let tables = futures::future::join_all(names.iter().map(|n| self.prefetch(n, interval))).await;
+        // Finding a table's rollups takes another round trip.
+        if statement::aggregates(statement, state.aggregate_functions()) {
+            let options = state.config().options();
+            let routes = names.iter().map(|n| prepare(&self.lake, n, options, &self.routes, None));
+            futures::future::join_all(routes).await;
+        }
+        Ok(tables.into_iter().flatten().collect())
     }
 
     /// `CREATE`, `DROP` or `REFRESH MATERIALIZED ROLLUP`: one row with the rollup, the rows
@@ -234,9 +280,10 @@ impl Session {
 
     /// Creates rollup `name` defined by `query` and computes it. Returns the rows written.
     async fn create_rollup(&self, name: &TableName, query: &str, options: Options) -> Result<u64> {
-        // Plan the definition as written, not routed to another rollup.
+        // Plan the definition as written: not routed to another rollup, and each function on its own.
         let mut config = self.ctx.copied_config();
         config.options_mut().set("timelake.rollup_routing", "false")?;
+        config.options_mut().set("timelake.shared_signal_state", "false")?;
         let planner = Session::with_config(self.lake.clone(), config);
         let Some(Statement::Sql(select)) = only(planner.parse(query)?) else {
             return Err(Error::invalid(format!("rollup {name}: AS must be followed by one SELECT")));
@@ -268,8 +315,8 @@ impl Session {
     /// Loads a table's metadata, file list and last-value index into the lake's caches: the
     /// query's first lookup of the table, so it decides whether to check for a newer version.
     /// Errors are left for planning to report.
-    async fn prefetch(&self, name: &TableName, interval: Option<Duration>) {
-        let Ok(table) = self.lake.table_recent(name, interval, Duration::ZERO).await else { return };
+    async fn prefetch(&self, name: &TableName, interval: Option<Duration>) -> Option<Table> {
+        let table = self.lake.table_recent(name, interval, Duration::ZERO).await.ok()?;
         let index = table.index_by_series();
         let read_index = async {
             if let Some(uri) = index {
@@ -277,6 +324,7 @@ impl Session {
             }
         };
         let (_, ()) = tokio::join!(table.files(), read_index);
+        Some(table)
     }
 
     /// The newest row of every series (from the last-value index when available).
@@ -285,17 +333,32 @@ impl Session {
         N: TryInto<TableName>,
         Error: From<N::Error>,
     {
-        self.limited(self.plan_latest(table.try_into()?)).await
+        self.limited(self.plan_latest(table.try_into()?), Duration::ZERO).await
     }
 
-    /// The query `plan` makes, to run within the session's limits.
-    fn limited(&self, plan: impl Future<Output = Result<DataFrame>>) -> impl Future<Output = Result<DataFrame>> {
+    /// The rows of [`Self::latest`], and what it took to read them (see [`Self::execute_with_stats`]).
+    pub async fn latest_with_stats<N>(&self, table: N) -> Result<QueryResult>
+    where
+        N: TryInto<TableName>,
+        Error: From<N::Error>,
+    {
+        let table = table.try_into()?;
+        self.collected(|spent| self.limited(self.plan_latest(table.clone()), spent)).await
+    }
+
+    /// The query `plan` makes, to run within the session's limits. It has already taken `spent` of its timeout.
+    fn limited(
+        &self,
+        plan: impl Future<Output = Result<DataFrame>>,
+        spent: Duration,
+    ) -> impl Future<Output = Result<DataFrame>> {
         // On the heap: planning's future is large, and would be part of every caller's.
         let plan = Box::pin(plan);
         async move {
-            let started = Instant::now();
+            let started = tokio::time::Instant::now();
             let timeout = query_timeout(self.ctx.state().config().options());
-            self.memory.limited(within(timeout, plan).await?, started.elapsed())
+            let query = within(timeout, spent, plan).await?;
+            self.memory.limited(query, spent + started.elapsed())
         }
     }
 
@@ -327,22 +390,25 @@ impl Session {
     }
 }
 
-/// The smallest scan DataFusion splits into byte ranges by default, and the smallest Timelake splits.
-const DATAFUSION_FILE_MIN_SIZE: usize = 1024 * 1024;
+/// The number of partitions in a configuration that nobody has set it in. DataFusion doesn't take 0 for a number: it
+/// means one per core there, and is replaced when it is set.
+const PARTITIONS_BY_STORAGE: usize = 0;
+
+/// The smallest scan that is split into byte ranges, as in DataFusion before 55 (now 1 MiB): a Timelake file holds few
+/// row groups, a range without one reads nothing, and a smaller scan runs on more cores with its batches spread after it.
 const FILE_MIN_SIZE: usize = 10 * 1024 * 1024;
 
-/// `config` with what a Timelake session needs: its settings, the lake's catalog with the default
-/// schema as the namespace of unqualified names, more partitions on remote storage, and larger
-/// scans before files are split.
+/// `config` with what a Timelake session needs: its settings, the lake's catalog with the default schema as the namespace
+/// of unqualified names, and as many partitions as suit the lake's storage, if it has no number yet.
 fn session_config(lake: &Lake, config: SessionConfig) -> SessionConfig {
     let namespace = match config.options().catalog.default_schema.as_str() {
         "public" => DEFAULT_NAMESPACE.to_string(),
         s => s.to_string(),
     };
-    // Raise the default (one partition per core) on remote storage, unless the caller changed it.
-    let cores = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
-    let config = if lake.storage().is_remote() && config.target_partitions() == cores {
-        config.with_target_partitions((cores * REMOTE_PARTITIONS_PER_CORE).max(MIN_REMOTE_PARTITIONS))
+    let config = if config.options().execution.target_partitions == PARTITIONS_BY_STORAGE {
+        let cores = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+        let remote = (cores * REMOTE_PARTITIONS_PER_CORE).max(MIN_REMOTE_PARTITIONS);
+        config.with_target_partitions(if lake.storage().is_remote() { remote } else { cores })
     } else {
         config
     };
@@ -355,13 +421,6 @@ fn session_config(lake: &Lake, config: SessionConfig) -> SessionConfig {
     // field ids: DataFusion's logical union drops metadata its inputs disagree on, the physical
     // union merges it, and its check of an aggregate's input schema rejects the difference.
     config.options_mut().execution.skip_physical_aggregate_schema_check = true;
-    // Split files into byte ranges from 10 MiB of a scan on, as DataFusion did before 55 (now 1 MiB), unless the
-    // caller changed it: a Timelake file holds few row groups, a range without one reads nothing, and a smaller scan
-    // runs on more cores with its batches spread after it.
-    let optimizer = &mut config.options_mut().optimizer;
-    if optimizer.repartition_file_min_size == DATAFUSION_FILE_MIN_SIZE {
-        optimizer.repartition_file_min_size = FILE_MIN_SIZE;
-    }
     config.with_information_schema(true).with_default_catalog_and_schema(CATALOG, namespace)
 }
 
@@ -447,7 +506,10 @@ impl datafusion::execution::context::QueryPlanner for Planner {
         session: &dyn datafusion::catalog::Session,
     ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
-        let planner = DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(super::asof::AsofPlanner)]);
+        let planner = DefaultPhysicalPlanner::with_extension_planners(vec![
+            Arc::new(super::asof::AsofPlanner),
+            Arc::new(super::in_time_order::InTimeOrderPlanner),
+        ]);
         let plan = async {
             check_time_buckets(logical_plan, session.config_options()).await?;
             let plan = split_map_entries(logical_plan)?;
@@ -466,7 +528,8 @@ mod tests {
 
     use super::*;
     use crate::TableOptions;
-    use crate::testing::{T0, append_without_index, faulty_lake};
+    use crate::storage::Storage;
+    use crate::testing::{FaultyStore, T0, append_without_index, faulty_lake};
 
     /// Without a last-value index, `latest` runs a window query; odd column and table names must
     /// not break it.
@@ -536,14 +599,40 @@ mod tests {
         }
     }
 
-    /// Scans are split into byte ranges from 10 MiB on, unless the caller chose otherwise.
+    /// Scans are split into byte ranges from 10 MiB on, unless the caller chose otherwise, DataFusion's own default too.
     #[tokio::test]
     async fn files_split_from_ten_mib_unless_set() {
         let min_size = |s: &Session| s.context().state().config().options().optimizer.repartition_file_min_size;
-        assert_eq!(min_size(&Session::new(faulty_lake().0)), FILE_MIN_SIZE);
-        let mut config = Session::config();
-        config.options_mut().optimizer.repartition_file_min_size = 4096;
-        assert_eq!(min_size(&Session::with_config(faulty_lake().0, config)), 4096);
+        assert_eq!(min_size(&Session::with_config(faulty_lake().0, Session::config())), FILE_MIN_SIZE);
+        for size in [4096, SessionConfig::new().options().optimizer.repartition_file_min_size] {
+            let mut config = Session::config();
+            config.options_mut().optimizer.repartition_file_min_size = size;
+            assert_eq!(min_size(&Session::with_config(faulty_lake().0, config)), size);
+        }
+    }
+
+    /// A caller's number of partitions counts, the default ones of any storage and any machine too (#429).
+    #[tokio::test]
+    async fn as_many_partitions_as_the_caller_asks_for() {
+        let partitions = |s: &Session| s.context().state().config().target_partitions();
+        let cores = std::thread::available_parallelism().unwrap().get();
+        let (local, _store) = faulty_lake();
+        let remote =
+            Lake::with_storage(Storage::from_store(Arc::new(FaultyStore::default()), "s3://bucket"), "s3://bucket/wh");
+        for (lake, default) in [(local, cores), (remote, (4 * cores).max(32))] {
+            assert_eq!(partitions(&Session::with_config(lake.clone(), Session::config())), default);
+            for asked in [1, cores, default, default + 1] {
+                let mut config = Session::config();
+                config.options_mut().set("datafusion.execution.target_partitions", &asked.to_string()).unwrap();
+                assert_eq!(partitions(&Session::with_config(lake.clone(), config)), asked);
+                let config = Session::config().with_target_partitions(asked);
+                let session = Session::with_config(lake.clone(), config);
+                assert_eq!(partitions(&session), asked);
+                // A session with the configuration of another one.
+                let config = session.context().copied_config();
+                assert_eq!(partitions(&Session::with_config(lake.clone(), config)), asked);
+            }
+        }
     }
 
     /// Planning can run on a multi-threaded runtime (the Python package's does), DDL included.

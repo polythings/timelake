@@ -63,7 +63,7 @@ class Reference(System):
     def stats(self) -> StorageStats:
         files = list((self.place.local_dir / "lake").rglob("*.parquet"))
         size = sum(f.stat().st_size for f in files)
-        return {"objects": len(files), "bytes": size, "data_files": len(files), "data_bytes": size}
+        return {"objects": len(files), "bytes": size, "data_files": len(files), "data_bytes": size, "expiring_bytes": 0}
 
     @override
     @classmethod

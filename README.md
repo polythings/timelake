@@ -27,7 +27,7 @@ Keep time series in your own bucket on S3, R2, GCS, Azure, MinIO or a local disk
 
 **Open format** (Parquet files and Apache Iceberg metadata today; DuckDB, Spark and PyIceberg read the tables, and Trino, Athena and Snowflake will through the planned REST catalog) · **any object store** · **Apache 2.0**.
 
-> **Status: v0, open source, under active development.** See the [specs](spec/README.md) for the design ([the milestone "v0"](spec/milestones/v0.md) covers v0's scope). On real AWS S3 (us-east-2, queried from a laptop), against the same data streamed in 5-minute batches, Timelake answered the TSBS IoT queries 2.1–13× faster than Lance, PyIceberg-written Iceberg and S3 Tables right after ingest, and the "latest position of every truck" query took 18 requests instead of 1,733 ([bench/results/S3.md](bench/results/S3.md); the earlier RustFS runs are in [V0.md](bench/results/V0.md)). An IIoT benchmark against InfluxDB 3, TimescaleDB, ClickHouse and QuestDB is next ([spec 45](spec/0045-iiot-benchmark.md)).
+> **Status: v0, open source, under active development.** See the [specs](spec/README.md) for the design ([the milestone "v0"](spec/milestones/v0.md) covers v0's scope). On real AWS S3 (us-east-2, queried from a laptop), with the same data streamed in 5-minute batches, the "latest position of every truck" query took 18 requests right after ingest, instead of 1,733 on Iceberg tables written by PyIceberg ([bench/results/S3.md](bench/results/S3.md); the earlier RustFS runs are in [V0.md](bench/results/V0.md)). An IIoT benchmark against InfluxDB 3, TimescaleDB, ClickHouse and QuestDB is next ([spec 45](spec/0045-iiot-benchmark.md)).
 
 ## Quick start
 
@@ -103,7 +103,7 @@ SELECT * FROM iceberg_scan('s3://lake/wh/iot/readings');   -- reads metadata/ver
 | `timelake.chunk-interval` | `day` | `hour`, `day` or `month` partitions |
 | `timelake.dedup` | on if a series key is set | Rows with the same `(series, time)` count once, the latest write winning: within an append, when the Timelake reader reads, and at compaction |
 | `timelake.retention` | forever | Drop partitions older than this, e.g. `90d` |
-| `timelake.auto-maintain` | `true` | Run compaction, retention and expiry inline after appends |
+| `timelake.auto-maintain` | `true` | Run compaction, retention and expiry inline after appends. Turn it off for tables that a Cloudflare Worker writes to ([why](https://timelake.dev/docs/limitations)) |
 | `timelake.compact-min-files` | `8` | Inline compaction merges a size tier once it has this many files |
 | `timelake.compact-cold-after` | `1h` | Inline maintenance rewrites a partition whole once newer data is this far past its end (`off`: size tiers only) |
 | `timelake.read-dedup` | as `timelake.dedup` | The Timelake reader returns only the latest write of each `(series, time)`; `SET timelake.read_dedup = false` per session |
@@ -124,7 +124,9 @@ SELECT * FROM iceberg_scan('s3://lake/wh/iot/readings');   -- reads metadata/ver
 |---|---|
 | `crates/timelake` | Core library: storage (any object store, read-only HTTPS), catalog, writer, commit layer, maintenance, DataFusion reader |
 | `crates/timelake-format` | Table conventions shared by the engine and the WASM reader (contract, partitions, Iceberg bounds) |
+| `crates/timelake-catalog` | Optional Iceberg REST catalog over the same tables, as a library and a program: reading and commits, so far |
 | `crates/timelake-ingest` | Ingestion library: decode JSON and Arrow, buffer, commit, dead letters |
+| `crates/timelake-service` | What the ingestion and catalog services share: serving HTTP with limits, checking a token |
 | `crates/timelake-cli` | `timelake` command |
 | `crates/timelake-py` | Python package (PyO3 + maturin) |
 | `crates/timelake-wasm` | WebAssembly reader: metadata, pruning, Parquet decoding, latest/range/bucket queries (no I/O) |

@@ -1,8 +1,11 @@
 //! What an input hands to the pipeline.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use timelake::arrow::array::RecordBatch;
 
+use crate::config::EpochUnit;
 use crate::memory::{compact, compacted};
 
 /// Records as they arrived.
@@ -13,10 +16,22 @@ pub enum Payload {
     Json(Bytes),
     /// JSON objects, one per line.
     Ndjson(Bytes),
+    /// `InfluxDB` line protocol. The measurement goes to the column `measurement`, and the time to
+    /// `time`; tags and fields go to the columns of their names. Lines with the same measurement,
+    /// tags, and time make one row.
+    LineProtocol {
+        /// The lines.
+        lines: Bytes,
+        /// The unit of their times.
+        unit: EpochUnit,
+    },
     /// An Arrow IPC stream.
     ArrowIpc(Bytes),
     /// Arrow batches.
     Arrow(Vec<RecordBatch>),
+    /// One record, as it is, in the field `payload`: its bytes in a binary column, and its text in any
+    /// other.
+    Raw(Bytes),
 }
 
 impl Payload {
@@ -25,32 +40,67 @@ impl Payload {
     /// take what the copy does.
     pub fn size(&self) -> usize {
         match self {
-            Self::Json(b) | Self::Ndjson(b) | Self::ArrowIpc(b) => b.len(),
+            Self::Json(b)
+            | Self::Ndjson(b)
+            | Self::ArrowIpc(b)
+            | Self::LineProtocol { lines: b, .. }
+            | Self::Raw(b) => b.len(),
             Self::Arrow(batches) => compacted(batches),
         }
     }
+}
 
-    /// The payload in the memory that its [size](Self::size) says.
-    pub(crate) fn compact(self) -> Self {
-        match self {
-            Self::Arrow(batches) => Self::Arrow(compact(batches)),
-            text => text,
-        }
+/// Records that arrived as one piece, such as a message of a broker or the body of a request.
+#[derive(Clone, Debug)]
+pub struct Message {
+    pub(crate) payload: Payload,
+    pub(crate) source: Option<Arc<str>>,
+    /// Fields every record has, unless it brings them.
+    pub(crate) fields: Vec<(String, String)>,
+}
+
+impl Message {
+    /// A message of which nothing else is known.
+    pub fn new(payload: Payload) -> Self {
+        Self { payload, source: None, fields: vec![] }
+    }
+
+    /// Says where the message is from, such as a topic. The dead-letter table keeps it.
+    #[must_use]
+    pub fn with_source(mut self, source: impl Into<Arc<str>>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
+
+    /// Gives every record the field `name`, unless it has one of its own: for what is known of the
+    /// whole message, such as a device in its topic. It wins over `decode.set`.
+    #[must_use]
+    pub fn with_field(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.fields.push((name.into(), value.into()));
+        self
+    }
+
+    /// Bytes it takes while it waits to be decoded.
+    pub(crate) fn size(&self) -> usize {
+        let source = self.source.as_ref().map_or(0, |source| source.len());
+        let fields: usize = self.fields.iter().map(|field| size_of_val(field) + field.0.len() + field.1.len()).sum();
+        self.payload.size() + source + fields
     }
 }
 
 /// Records sent together: they are committed and acknowledged together.
 #[derive(Clone, Debug)]
 pub struct Batch {
-    pub(crate) payload: Payload,
+    pub(crate) messages: Vec<Message>,
     pub(crate) id: Option<String>,
+    pub(crate) partition: Option<String>,
 }
 
 impl Batch {
     /// A batch without an id. Sent twice, its rows are written twice; a table with `dedup` on
     /// (the default for time series) then keeps the later copy of each `(series key, time)`.
     pub fn new(payload: Payload) -> Self {
-        Self { payload, id: None }
+        Message::new(payload).into()
     }
 
     /// Names the batch, so that sending it again writes nothing if it was committed. An id has 1 to
@@ -61,6 +111,47 @@ impl Batch {
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
         self
+    }
+
+    /// Names the part of the source that the batch comes from, such as `shardId-000000000001`: 1 to
+    /// 128 letters, digits, `.`, `_`, and `-`, beginning with a letter or a digit. What the
+    /// [rules](crate::config::RuleConfig) remember is kept for each part by itself, so processes that
+    /// share a source by its parts don't get in each other's way. All rows of a series have to come
+    /// from one part.
+    #[must_use]
+    pub fn with_partition(mut self, partition: impl Into<String>) -> Self {
+        self.partition = Some(partition.into());
+        self
+    }
+
+    /// Bytes it takes while it waits to be decoded. What a message takes besides its text only counts
+    /// from the second one on: `limits.max_held_batches` is for the first.
+    pub(crate) fn size(&self) -> usize {
+        let more = self.messages.len().saturating_sub(1) * size_of::<Message>();
+        self.messages.iter().map(Message::size).sum::<usize>() + more
+    }
+
+    /// The batch in the memory that its [size](Self::size) says.
+    pub(crate) fn compact(mut self) -> Self {
+        for message in &mut self.messages {
+            if let Payload::Arrow(batches) = &mut message.payload {
+                *batches = compact(std::mem::take(batches));
+            }
+        }
+        self
+    }
+}
+
+impl From<Message> for Batch {
+    fn from(message: Message) -> Self {
+        Self { messages: vec![message], id: None, partition: None }
+    }
+}
+
+/// Small messages make a batch together: each batch has a cost of its own.
+impl FromIterator<Message> for Batch {
+    fn from_iter<I: IntoIterator<Item = Message>>(messages: I) -> Self {
+        Self { messages: messages.into_iter().collect(), id: None, partition: None }
     }
 }
 

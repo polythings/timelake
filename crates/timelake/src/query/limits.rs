@@ -26,7 +26,8 @@ use datafusion::prelude::{DataFrame, SessionConfig};
 use futures::StreamExt;
 use tokio::time::Instant;
 
-use super::provider::{Kind, TimelakeProvider, scan_under, time_bounds as file_times};
+use super::dedup::time_span;
+use super::provider::{Kind, TimelakeProvider, scan_under};
 use super::rollup::{bucket, unalias};
 use super::route::time_bounds;
 use super::settings::session;
@@ -114,10 +115,14 @@ pub(super) fn query_timeout(options: &ConfigOptions) -> Option<Duration> {
     session::<Option<Duration>>(options, property::QUERY_TIMEOUT).flatten()
 }
 
-/// The result of `work`, or an error if it takes longer than `timeout`.
-pub(super) async fn within<T>(timeout: Option<Duration>, work: impl Future<Output = Result<T>>) -> Result<T> {
+/// The result of `work`, or an error if it takes longer than what `spent` leaves of `timeout`.
+pub(super) async fn within<T>(
+    timeout: Option<Duration>,
+    spent: Duration,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
     let Some(timeout) = timeout else { return work.await };
-    tokio::time::timeout(timeout, work).await.unwrap_or_else(|_| Err(timed_out(timeout)))
+    tokio::time::timeout(timeout.saturating_sub(spent), work).await.unwrap_or_else(|_| Err(timed_out(timeout)))
 }
 
 fn timed_out(timeout: Duration) -> Error {
@@ -151,7 +156,7 @@ impl AnalyzerRule for Optimizing {
 pub(super) struct QueryLimits {
     memory: Option<MemoryLimit>,
     timeout: Option<Duration>,
-    /// What loading its tables and planning it took of the timeout.
+    /// What loading its tables and planning it took of the timeout, and an earlier try that was outdated.
     planning: Duration,
     optimizing: Optimizing,
 }
@@ -370,7 +375,7 @@ impl Bucketed {
         let table = self.provider.table();
         let (mut first, mut last, mut rows) = (i64::MAX, i64::MIN, 0);
         for file in table.files().await?.iter() {
-            let (lo, hi) = file_times(table, file);
+            let (lo, hi) = time_span(table, file);
             if hi < self.from || lo > self.to {
                 continue;
             }
@@ -404,7 +409,9 @@ mod tests {
     use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
     use super::*;
-    use crate::testing::{T0, answer, batch, faulty_lake, no_maintenance, opts, reopen, schema};
+    use crate::testing::{
+        T0, answer, assert_rows_once, batch, faulty_lake, in_partitions, no_maintenance, opts, readings, reopen, schema,
+    };
     use crate::{Session, TableOptions};
 
     /// A session with `settings` (`SET name = value`).
@@ -420,6 +427,16 @@ mod tests {
             Err(Error::LimitExceeded(m)) => m,
             other => panic!("not stopped by a limit: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn rows_come_once_from_an_input_with_other_partitions() {
+        let rows = readings(200);
+        let timeout = Some(Duration::from_secs(3600));
+        let limits = QueryLimits { timeout, ..Default::default() };
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        let operator = LimitedExec { input: in_partitions(&rows, 3), limits, deadline };
+        assert_rows_once(Arc::new(operator), &rows).await;
     }
 
     /// Two million groups don't fit 24 MiB: the query spills, or says what stopped it. Without a limit it answers the

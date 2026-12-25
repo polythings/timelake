@@ -28,19 +28,19 @@ and ingestion). Its specs are theirs, so its progress is theirs.
 | 2 | [Commits](../0002-commits.md) | Done | 0.1.0, 0.2.0, unreleased |
 | 11 | [Appends](../0011-appends.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased |
 | 20 | [Maintenance runs, retention and expiry](../0020-maintenance.md) | In progress | 0.1.0, 0.3.0, 0.5.0, unreleased |
-| 32 | [REST catalog](../0032-rest-catalog.md) | Planned | – |
+| 32 | [REST catalog](../0032-rest-catalog.md) | In progress | unreleased |
 | 33 | [DuckDB extension](../0033-duckdb-extension.md) | Planned | – |
 | 34 | [Snowflake connection](../0034-snowflake.md) | Planned | – |
 | 35 | [Multitenancy](../0035-multitenancy.md) | Planned | – |
 | 4 | [Time-series table contract](../0004-table-contract.md) | In progress | 0.1.0, 0.5.0, unreleased |
 | 10 | [Supplemental timestamps](../0010-supplemental-timestamps.md) | Planned | – |
 | 15 | [Backfill](../0015-backfill.md) | Planned | – |
-| 16 | [Import and migration](../0016-import.md) | In progress | 0.1.0 |
+| 16 | [Import and migration](../0016-import.md) | In progress | 0.1.0, unreleased |
 | 17 | [Deletes](../0017-deletes.md) | Planned | – |
 | 18 | [GDPR erasure](../0018-gdpr-erasure.md) | Planned | – |
 | 14 | [Hot tier and seconds-fresh reads](../0014-hot-tier.md) | Planned | – |
 | 36 | [Ingestion and rules](../0036-ingest-and-rules.md) | In progress | unreleased |
-| 37 | [Data to events](../0037-data-to-events.md) | Planned | – |
+| 37 | [Data to events](../0037-data-to-events.md) | In progress | unreleased |
 
 <!-- specs:end -->
 

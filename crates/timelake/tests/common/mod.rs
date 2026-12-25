@@ -5,7 +5,9 @@
 #![expect(clippy::unwrap_used, reason = "test helpers")]
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::io::Write;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use arrow::array::{Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
@@ -62,10 +64,19 @@ pub fn temp_lake() -> (tempfile::TempDir, Lake) {
     (dir, lake)
 }
 
+/// A session that reads a file of any size in parts, in eight partitions, each of which reads its own: `testing::in_parts`
+/// in the library says why.
+pub fn session(lake: Lake) -> Session {
+    let mut config = Session::config().with_target_partitions(8);
+    config.options_mut().optimizer.repartition_file_min_size = 0;
+    config.options_mut().execution.enable_file_stream_work_stealing = false;
+    Session::with_config(lake, config)
+}
+
 /// Writes to a new table of `lake`, and reads it: files on their own, files that share readings, the latest rows, and a
-/// compacted table.
+/// compacted table. Then it drops another one.
 pub async fn assert_usable(lake: &Lake) {
-    let session = Session::new(lake.clone());
+    let session = session(lake.clone());
     let sum = "SELECT CAST(sum(value) AS BIGINT) FROM iot.readings";
     let mut table = lake.create_table("iot.readings", &schema(), opts()).await.unwrap();
     for (value, expected) in [(1.0, 30), (2.0, 60)] {
@@ -75,12 +86,18 @@ pub async fn assert_usable(lake: &Lake) {
     assert_eq!(session.latest("iot.readings").await.unwrap().count().await.unwrap(), 3);
     table.maintain(MaintainOptions::default()).await.unwrap();
     assert_eq!(scalar_i64(&session, sum).await, 60);
+    // A file that Timelake wrote is known by its name in a listing, and goes with a drop.
+    let place = table.location().replace("/readings", "/left");
+    let file = format!("{place}/data/time_day=2026-01-01/01941f29-7c00-7000-8000-0123456789ab.parquet");
+    lake.storage().write(&file, "?".into()).await.unwrap();
+    lake.drop_table("iot.left").await.unwrap();
+    assert!(lake.storage().list(&place).await.unwrap().iter().all(|left| left.uri != file));
 }
 
 /// What another engine does to a table's columns, as they are in its metadata.
 pub type Change = fn(&mut Vec<Value>);
 
-/// Commits a new schema for `iot.r` made from its fields, the way another engine does.
+/// Commits a new schema for `table` made from its fields, the way another engine does.
 pub fn change_fields(dir: &tempfile::TempDir, table: &Table, change: Change) {
     change_metadata(dir, table, |metadata| {
         let schemas = metadata["schemas"].as_array().unwrap();
@@ -94,14 +111,15 @@ pub fn change_fields(dir: &tempfile::TempDir, table: &Table, change: Change) {
     });
 }
 
-/// Commits changed metadata for `iot.r`, which `table` is the newest version of.
+/// Commits changed metadata for the table that `table` is the newest version of.
 pub fn change_metadata(dir: &tempfile::TempDir, table: &Table, change: impl FnOnce(&mut Value)) {
-    let file = |version: u64| dir.path().join(format!("iot/r/metadata/v{version}.metadata.json"));
+    let folder = dir.path().join(table.name().to_string().replace('.', "/")).join("metadata");
+    let file = |version: u64| folder.join(format!("v{version}.metadata.json"));
     let version = table.version();
     let mut metadata: Value = serde_json::from_slice(&std::fs::read(file(version)).unwrap()).unwrap();
     change(&mut metadata);
     std::fs::write(file(version + 1), metadata.to_string()).unwrap();
-    std::fs::write(dir.path().join("iot/r/metadata/version-hint.text"), (version + 1).to_string()).unwrap();
+    std::fs::write(folder.join("version-hint.text"), (version + 1).to_string()).unwrap();
 }
 
 pub async fn rows(s: &Session, sql: &str) -> Vec<RecordBatch> {
@@ -184,6 +202,25 @@ pub fn f64_values(batches: &[RecordBatch]) -> Vec<f64> {
             c.as_any().downcast_ref::<Float64Array>().unwrap().values().to_vec()
         })
         .collect()
+}
+
+/// Waits for the next day (UTC) if the tests of this process began less than ten minutes before it. A test that counts
+/// days back from today could see two of them otherwise, and so could the engine. All tests together take less than
+/// that. To be called before a test asks for the time.
+pub async fn away_from_midnight() {
+    const DAY_MS: i64 = DAY / 1000;
+    static UNTIL: OnceLock<Option<i64>> = OnceLock::new();
+    let now = || chrono::Utc::now().timestamp_millis();
+    let until = UNTIL.get_or_init(|| {
+        let midnight = (now() / DAY_MS + 1) * DAY_MS;
+        let until = (midnight - now() < 10 * 60 * 1000).then_some(midnight)?;
+        // The test runner holds back what `eprintln!` prints.
+        let _ = writeln!(std::io::stderr(), "tests that count days wait until 00:00 UTC, since the day ends soon");
+        Some(until)
+    });
+    if let Some(left) = until.and_then(|until| u64::try_from(until - now()).ok()) {
+        tokio::time::sleep(Duration::from_millis(left + 1)).await;
+    }
 }
 
 /// Every file under `dir`, at any depth.

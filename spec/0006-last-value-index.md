@@ -35,11 +35,12 @@ hundreds of thousands of series; making its cost per commit independent of the s
   on without it after a snapshot that lacks it, and PyIceberg and Timelake 0.7.0 can count on from 0. So if it isn't a
   number above 0, both writers add up the row counts of the manifest list, which a commit reads anyway. If that has files
   without a row count, the table counts as having rows, and the new snapshot has no total (#366).
-- **Built by `timelake upgrade`** for a table that has none: the newest row of every series, from a scan, sorted as the
+- **Built from the data** by `timelake upgrade` for a table that has none, and by a refresh for a rollup that starts over
+  with some of its buckets ([spec 27](0027-rollups.md)): the newest row of every series, from a scan, sorted as the
   merge needs it. Of a row written twice it has the later write, also if `read-dedup` or `dedup` is off (#308). An
-  index is only right for the rows it was made from. If others commit first, the upgrade adds the
-  newest rows of the files appended since, or, after anything but appends and compactions, scans the table again. It
-  goes on only on top of a version with the same rows (#308). Up to 0.7.0 the index that it built wasn't sorted, and
+  index is only right for the rows it was made from. If others commit first, the newest rows of the files appended since
+  are added, or, after anything but appends and compactions, the table is scanned again. The commit goes on only on
+  top of a version with the same rows (#308). Up to 0.7.0 the index that `upgrade` built wasn't sorted, and
   the appends after it could leave a series in it twice. So the merge looks whether an index is sorted, with the keys
   it has encoded anyway. If not, the index and the new rows are sorted together, and the newest row of each series is
   kept (#361). Until that append, `latest` can still give a series twice.
@@ -58,12 +59,14 @@ hundreds of thousands of series; making its cost per commit independent of the s
   version can write the wrong values into a head, beside an index file that is still right. Nothing in either says so.
   So latest-row queries read the data files if any name has belonged to two columns, if the fields inside a column
   have changed in more than added or dropped ones, or if the metadata has lost a schema (`Contract::index_counts`). The
-  same if the key's settings named other columns for a while ([spec 4](0004-table-contract.md), #342). If
-  it can't be told which columns the key is, `latest` stops with the same error as other queries. `timelake duckdb`
-  names the index only if it counts. One history can't be seen: names are swapped, 0.7.0 appends, the names are
-  swapped back (for which Iceberg's Java library uses the first schema again), and a cleanup removes the schema in
-  between. Nothing in the metadata says then that it existed, so the wrong index counts ([spec 19](0019-compaction.md)
-  has the like for compaction). A mark that says that an index is by this key and these columns comes with #57.
+  same if the key's settings named other columns until Timelake set them back
+  ([spec 4](0004-table-contract.md), #342). If another program sets them back itself, the metadata doesn't show it, and
+  an index that Timelake 0.7.0 extended meanwhile still counts. If it can't be told which columns the key is, `latest`
+  stops with the same error as other queries. `timelake duckdb` names the index only if it counts. One more history can't
+  be seen: names are swapped, 0.7.0 appends, the names are swapped back (for which Iceberg's Java library uses the first
+  schema again), and a cleanup removes the schema in between. Nothing in the metadata says then that it existed, so the
+  wrong index counts ([spec 19](0019-compaction.md) has the like for compaction). A mark that says that an index is by
+  this key and these columns comes with #57.
 - **Reads:** the Timelake reader rewrites latest-row queries (`ROW_NUMBER() … = 1`, `ORDER BY time DESC LIMIT 1` per
   series, `timelake latest`) onto the index. v0: 12 requests instead of 1,700–3,600 on S3; with the head, a cold
   `latest` takes one round trip.
@@ -86,6 +89,7 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - [#120](https://github.com/polythings/timelake/issues/120) Last-value index for mostly idle series
 - [#288](https://github.com/polythings/timelake/issues/288) Last-value index: fit fields added inside a struct column by another engine
 - [#290](https://github.com/polythings/timelake/issues/290) Last-value index: rebuild it in tables that lost series to retention
+- [#481](https://github.com/polythings/timelake/issues/481) Maintenance: build the last-value index again after another engine's commit
 - [#361](https://github.com/polythings/timelake/issues/361) An index that timelake upgrade built isn't sorted, so latest gives a series twice after an append
 
 ## History

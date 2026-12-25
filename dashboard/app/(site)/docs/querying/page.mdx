@@ -1,8 +1,16 @@
+import { Until } from "@/components/docs/release"
+
 export const metadata = { title: "Querying" }
 
 # Querying
 
 The Timelake reader is Apache DataFusion with a Timelake table provider. You write standard SQL (DataFusion’s dialect); tables are addressed as `namespace.table` and always read at their latest committed version.
+
+<Until version="0.8.0">
+
+Of the functions on this page that Timelake adds to DataFusion’s, 0.7.0 has only `time_bucket`, `time_weighted_mean`, and `m4`. The others, and `ASOF JOIN`, come with 0.8.0.
+
+</Until>
 
 ## Time buckets
 
@@ -39,7 +47,8 @@ FROM iot.readings GROUP BY 1, 2
 Each covers the group's first to last reading: nothing is assumed before the first or after the last. Readings at the
 same time count once, with the largest value. A group with one reading time gives that value as its mean, 0 as its
 integral and growth, and no rate. Group by the series key: a group that mixes series has no single signal, and the
-query says so. `forward_fill` (`ffill`) is the default method, `linear` the other.
+query fails with "runs that overlap in time". After a `UNION ALL`, a `LIMIT`, or a join of two large tables, that isn’t
+always noticed, and the number means nothing. `forward_fill` (`ffill`) is the default method, `linear` the other.
 
 Each partition of the scan reads a stretch of time and sums each series' runs of readings in order, and the runs are
 joined, so the results are exact and cost about what `avg` does: hourly values of 1,000 tags over 30 days take 2.2 s
@@ -50,6 +59,21 @@ dedup on read, together with the other files of the time they span (setting `ser
 `merge`). Several of them over the same column in one query compute the runs once (setting `shared-signal-state`):
 all four take 2.1 s in the example above, not 3.5 s. [Rollups](/docs/rollups) store the runs and answer wider
 buckets from them.
+
+### Readings from a subquery
+
+These functions, and those for [gaps](#gaps-in-the-readings) and [stuck sensors](#stuck-sensors), need the readings of
+each series in the order of their time. Rows of a table are read in that order, also below a filter, a join with a
+table of tags, and an [ASOF join](#asof-join). Other rows are sorted: those of a `DISTINCT`, a `GROUP BY`, a window, a
+`UNION ALL`, a join of two large tables, or a table that isn’t Timelake’s.
+
+`EXPLAIN` shows an `InTimeOrderExec` below the aggregate for each such query, and a `SortExec` below that if the rows
+are sorted. `InTimeOrderExec: …, as read` needs no sort. The sort takes time, and memory for the columns it carries: on 8
+cores and 43 million readings of 1,000 tags, `integral` per tag over a `DISTINCT` took 1.7 s where `avg` took 1.1 s, both
+with 2.7 GB, and over a `UNION ALL` of the readings with themselves under other tags 1.7 s and 2.7 GB, where `avg` took
+0.5 s and 0.4 GB. With a [`memory-limit`](#limits) of 1 GiB, that `UNION ALL` took 1.7 s and 0.6 GB: the sort then writes
+to temporary files. The setting `series-order` = `segments` never sorts, and rows in another order are an error. If no
+series is in several parts of a `UNION ALL` of large tables, that setting saves the sort.
 
 ### Time in a state
 
@@ -135,6 +159,11 @@ a right time by `>=` or `>` (the latest right row at or before), or `<=` or `<` 
 found first. The right side is held in memory, sorted by time per key, and each left row finds its match by binary search: a day of the
 industrial benchmark's one-second readings (8.6 M rows) with their machines' states took 0.23 s, against 78 s as a
 range join.
+
+- **The right side** can be a table, a subquery, a CTE, `VALUES`, a table function, or another join in parentheses. A statement can have several ASOF joins, also inside each other.
+- **Without keys**, as in `ASOF JOIN s ON p.time >= s.time`, all rows are one series.
+- **Nulls and ties:** a row whose key or time is null has no match. If several right rows have the nearest time, one of them is taken, and which one isn’t defined.
+- **What gives an error:** `USING`, `RIGHT`, `FULL`, `SEMI`, and `ANTI`, conditions in `ON` other than equalities and the one comparison, and anything else that Timelake doesn’t understand. An ASOF join is never run as an ordinary join.
 
 ## Changes, rolling windows and statistics
 
@@ -229,7 +258,14 @@ A query sorted by time, newest first, with a limit (`ORDER BY time DESC LIMIT 10
 first and older ones only while they can still hold one of the rows asked for (setting `newest-first`). On 30 days of
 the industrial benchmark, the 100 newest readings before a past time took 38 ms instead of 298 ms. The newest buckets
 of a `GROUP BY time_bucket(…)` sorted by the bucket (`ORDER BY bucket DESC LIMIT 5`) work the same way: the
-TSBS DevOps query for the last five minutes' maximum took 115 ms instead of 254 ms.
+TSBS DevOps query for the last five minutes' maximum took 115 ms instead of 254 ms. Further sort columns
+(`ORDER BY time DESC, device LIMIT 100`) read no more than the time alone, and put rows of the same time in a fixed
+order.
+
+If few rows meet the condition of such a query (`WHERE state = 'alarm'`), it has to go back in time. It then reads 2
+partitions at once, then 4, then 8, and so on, and at most as many as a full scan would read at the same time. So it
+can read up to about twice as many partitions as it needed. If each partition had some of the rows, it reads only as
+many as should be enough.
 
 ### Windows over each series
 
@@ -261,7 +297,7 @@ SELECT * FROM iot.readings WHERE device_id = 'pump-7' ORDER BY time DESC LIMIT 1
 
 Rewritten to the index when the table has a series key, the filters (if any) reference only series key columns, and the limit is 1. Without a filter it returns the newest row of the whole table. A filter on any other column (for example `temp > 80`) keeps the normal scan, because the latest matching row may not be the latest row.
 
-Both rewrites need a last-value index, which every append maintains (a table whose first rows were written by another tool has none, and these queries scan). Check with `EXPLAIN`: a rewritten query reads an in-memory source instead of Parquet files:
+Both rewrites need a last-value index, which every append maintains. After another engine commits to a table, it has none, and Timelake’s own appends don’t start one. These queries, and `latest`, stay right then, but read the data files, which takes longer, until `timelake upgrade` builds an index again ([#481](https://github.com/polythings/timelake/issues/481)). Check with `EXPLAIN`: a rewritten query reads an in-memory source instead of Parquet files:
 
 ```console
 $ timelake sql "EXPLAIN SELECT * FROM iot.readings WHERE device_id = 'pump-1' ORDER BY time DESC LIMIT 1"
@@ -291,7 +327,7 @@ A `GROUP BY time_bucket(…)` query on a table with a [rollup](/docs/rollups) of
 
 ### Object storage
 
-Before planning, the reader loads every table a query references concurrently, each from one head object when it has one (otherwise version hint, metadata, manifests, and last-value index), and it reads each Parquet footer once, unless the head carried it. On remote stores it uses more scan partitions than cores (4× cores, at least 32) because the work is latency-bound. A table version the process loaded or checked is used without a new check for `version-check-interval` (default 1 second), so queries in that time send no request for it and can miss other processes’ commits. Raise it where dashboards can be a little behind (`SET timelake.version_check_interval = '30s'`, or the table setting), or set `0s` to check on every query. The process’s own commits are always visible immediately.
+Before planning, the reader loads every table a query references concurrently, each from one head object when it has one (otherwise version hint, metadata, manifests, and last-value index), and it reads each Parquet footer once, unless the head carried it. On remote stores it uses more scan partitions than cores (4× cores, at least 32) because the work is latency-bound. A table version the process loaded or checked is used without a new check for `version-check-interval` (default 1 second), so queries in that time send no request for it and can miss other processes’ commits. Raise it where dashboards can be a little behind (`SET timelake.version_check_interval = '30s'`, or the table setting), or set `0s` to check on every query. The process’s own commits are always visible immediately. If a query can’t be planned, the reader checks at once, so a column that another program just added or renamed is found.
 
 ## What a query read
 

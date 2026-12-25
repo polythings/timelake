@@ -1,0 +1,157 @@
+export const metadata = { title: "Object stores" }
+
+# Object stores
+
+What a lake needs in each store: a bucket, credentials, an endpoint and a region, and [conditional writes](/docs/storage#conditional-writes-are-required). The table says what we have run ourselves. Everything else on this page comes from the store’s documentation, read on 25 December 2026, with links.
+
+| Store | Conditional writes | Tested by us |
+| --- | --- | --- |
+| [AWS S3](#aws-s3) | [Documented](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) | By hand in December 2026, with up to 16 writers that committed at once, and by the weekly [benchmark](/benchmarks) with one |
+| [S3 Express One Zone](#s3-express-one-zone) | [Documented](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) | By hand in December 2026, with six writers that committed at once |
+| [Tigris](#tigris) | [Documented](https://www.tigrisdata.com/docs/objects/conditionals/), with a limit that depends on the bucket’s location | By hand in October 2026, with one writer |
+| [RustFS](#rustfs) | Tested | By CI on every change, with several writers that commit at once |
+| [Cloudflare R2](#cloudflare-r2) | [Documented](https://developers.cloudflare.com/r2/api/s3/api/) | No |
+| [Google Cloud Storage](#google-cloud-storage) | [Documented](https://docs.cloud.google.com/storage/docs/request-preconditions) | No |
+| [Azure Blob Storage](#azure-blob-storage) | [Documented](https://learn.microsoft.com/en-us/rest/api/storageservices/specifying-conditional-headers-for-blob-service-operations) | No |
+| [Wasabi](#wasabi) | Not mentioned in its documentation | No |
+| [Backblaze B2](#backblaze-b2) | Not mentioned in its documentation; others report that B2 refuses them | No |
+
+Two things are the same everywhere:
+
+- **Check before you rely on a store.** The first table that a lake creates tests the store’s conditional writes, and `create` fails if the store doesn’t have them. It shows what the store did then, for one writer in one place, and not what the store promises. To run it by hand, see [Storage & configuration](/docs/storage#conditional-writes-are-required).
+- **What to expect on the bill.** The storage, the requests, and in most stores the traffic out of the region. [Requests and cost](/docs/storage#requests-and-cost) lists what each append and each query sends: about 7 PUTs, 1 LIST, 2 GETs, and 1 HEAD for an append. Multiply them by the price list of your store, linked in each section below. Prices change, so this page names none.
+
+Set the variables of the store’s section, then create a table in the same way in each of them:
+
+```bash
+timelake create iot.readings --schema "time:timestamptz,device_id:string,temp:double" \
+  --time-column time --series-key device_id
+```
+
+The same settings can be given as options (`-o aws_region=us-east-2` on the command line, `storage_options` in Python): the name of a variable in lower case is the name of its option.
+
+## AWS S3
+
+```bash
+aws s3 mb s3://my-lake --region us-east-2
+export AWS_REGION=us-east-2 TIMELAKE_WAREHOUSE=s3://my-lake/lake
+eval "$(aws configure export-credentials --format env)"    # a profile or an SSO login on your machine
+```
+
+- **Credentials:** the `AWS_*` variables, or the role of the instance, task, or function. Timelake doesn’t read `~/.aws/config`, hence the last line. A writer needs `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload`, and `s3:ListBucket`; a reader `s3:GetObject` and `s3:ListBucket`.
+- **Endpoint:** none to set. Run writers and queries in the bucket’s region: requests are faster, and traffic within the region is free.
+- **Cost:** [S3 pricing](https://aws.amazon.com/s3/pricing/).
+- **Whole setups:** [AWS quick start](/docs/quick-start/aws).
+
+## S3 Express One Zone
+
+A storage class of S3 with faster requests, in a bucket of its own kind, a directory bucket. With Timelake 0.7.0, appends and queries fail there, so it needs a newer version.
+
+```bash
+aws s3api create-bucket --bucket my-lake--use2-az1--x-s3 --region us-east-2 --create-bucket-configuration \
+  'Location={Type=AvailabilityZone,Name=use2-az1},Bucket={DataRedundancy=SingleAvailabilityZone,Type=Directory}'
+export AWS_S3_EXPRESS=true AWS_REGION=us-east-2
+export TIMELAKE_WAREHOUSE=s3://my-lake--use2-az1--x-s3/lake
+eval "$(aws configure export-credentials --format env)"    # a profile or an SSO login on your machine
+```
+
+- **What works:** creating and dropping tables, appends by several writers at once, queries, and maintenance.
+- **Credentials:** as for [AWS S3](#aws-s3), but one permission for all reads and writes, `s3express:CreateSession` on the bucket ([example policies](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-express-security-iam-example-bucket-policies.html)).
+- **What costs more requests:** each commit lists all of the table’s metadata files, which takes one LIST for each 1,000 of them. In other buckets it takes one in all. How many files there are, and what helps, is under [S3 directory buckets](/docs/storage#s3-directory-buckets). The [prices](https://aws.amazon.com/s3/pricing/) for storage and requests are different, too.
+- **One availability zone:** the data is [stored in one zone only](https://docs.aws.amazon.com/AmazonS3/latest/userguide/directory-bucket-high-performance.html). Run writers and queries in the same zone, and keep a copy elsewhere of what you can’t lose. These buckets have no versioning and no replication.
+
+## Tigris
+
+```bash
+tigris buckets create my-lake --locations iad
+tigris access-keys create timelake --bucket my-lake --role Editor --env timelake.env --for aws
+set -a; . ./timelake.env; set +a
+export TIMELAKE_WAREHOUSE=s3://my-lake/lake
+```
+
+- **Conditional writes:** checked against the latest state everywhere only in single-region and multi-region buckets. In a `global` or dual-region bucket, that holds within one region, so writers in two regions could both commit the same version. Create the lake with one region, as above, or a multi-region geography.
+- **Credentials and endpoint:** `timelake.env` has the key, `AWS_ENDPOINT_URL_S3=https://t3.storage.dev`, and `AWS_REGION=auto`. Timelake recognises Tigris by the endpoint, and then [checks for new versions](/docs/storage#request-options-trade-offs) with a LIST, which is faster there.
+- **Cost:** [Tigris pricing](https://www.tigrisdata.com/pricing). The infrequent-access and archive tiers have a minimum storage duration of 30 and 90 days. Compaction replaces small files, which are deleted an hour or two later by default, so use the standard tier.
+- **Whole setups:** [Tigris](/docs/quick-start/tigris) and [Fly.io](/docs/quick-start/fly) quick starts.
+
+## RustFS
+
+An S3-compatible server for your own machines. [A local S3](/docs/quick-start/local/local-s3) starts one and loads data into it.
+
+```bash
+export AWS_ENDPOINT=http://localhost:9000 AWS_ALLOW_HTTP=true AWS_REGION=us-east-1
+export AWS_ACCESS_KEY_ID=<access key> AWS_SECRET_ACCESS_KEY=<secret key>
+export TIMELAKE_WAREHOUSE=s3://my-lake/lake
+```
+
+- **Conditional writes:** CI runs several writers against RustFS 1.1.0 on every change, and compares the rows with what was written.
+- **Other S3-compatible servers** are set up in the same way. MinIO says that it has had [conditional writes](https://www.min.io/blog/leading-the-way-minios-conditional-write-feature-for-modern-data-workloads) since 2023; we haven’t tested it.
+- **Cost:** your machines and disks, no price per request.
+
+## Cloudflare R2
+
+```bash
+npx wrangler r2 bucket create my-lake
+export AWS_ACCESS_KEY_ID=<access key id> AWS_SECRET_ACCESS_KEY=<secret access key> AWS_REGION=auto
+export AWS_ENDPOINT=https://<account id>.r2.cloudflarestorage.com
+export TIMELAKE_WAREHOUSE=s3://my-lake/lake
+```
+
+- **Credentials:** an R2 API token with **Object Read & Write** on the bucket has an access key ID and a secret.
+- **Conditional writes:** of several writes with `If-None-Match: *` to one key, at most one succeeds ([conditional operations](https://developers.cloudflare.com/r2/api/s3/conditional-operations/)). Listings show an object as soon as it is written ([consistency](https://developers.cloudflare.com/r2/reference/consistency/)).
+- **Commits per second:** R2 takes one write a second to the same key, and answers more with 429 ([limits](https://developers.cloudflare.com/r2/platform/limits/)). See [stores that limit writes to one object](#stores-that-limit-writes-to-one-object).
+- **Cost:** [R2 pricing](https://developers.cloudflare.com/r2/pricing/). There is no charge for traffic to the internet, nor for deletes.
+- **Whole setups:** [Cloudflare quick start](/docs/quick-start/cloudflare). Workers use the bucket’s binding and need neither a key nor an endpoint.
+
+## Google Cloud Storage
+
+```bash
+gcloud storage buckets create gs://my-lake --location=us-central1 --uniform-bucket-level-access
+gcloud auth application-default login
+export TIMELAKE_WAREHOUSE=gs://my-lake/lake
+```
+
+- **Credentials:** the application default credentials, as above, the service account of the machine or function, or a key file in `GOOGLE_SERVICE_ACCOUNT`. The role `roles/storage.objectUser` on the bucket is enough to read and write.
+- **Conditional writes:** a write with generation 0 as its precondition succeeds only if there is no object of the name. Listings show an object as soon as it is written ([consistency](https://docs.cloud.google.com/storage/docs/consistency)).
+- **Commits per second:** one write a second to the same object name; faster ones may be throttled ([quotas](https://docs.cloud.google.com/storage/quotas)). See [stores that limit writes to one object](#stores-that-limit-writes-to-one-object).
+- **Cost:** [Cloud Storage pricing](https://cloud.google.com/storage/pricing).
+- **Whole setups:** [Google Cloud quick start](/docs/quick-start/gcp).
+
+## Azure Blob Storage
+
+```bash
+az storage container create --account-name <account> -n lake --auth-mode login
+export AZURE_STORAGE_ACCOUNT_NAME=<account> AZURE_USE_AZURE_CLI=true
+export TIMELAKE_WAREHOUSE=az://lake/lake
+```
+
+- **Credentials:** the login of the Azure CLI, as above, a managed identity, or the account’s key in `AZURE_STORAGE_ACCOUNT_KEY`. Reading and writing blobs takes the role **Storage Blob Data Contributor**, also for the owner of the account.
+- **Conditional writes:** `If-None-Match: *` on Put Blob, answered with 412 if there is a blob.
+- **Cost:** [Blob Storage pricing](https://azure.microsoft.com/en-us/pricing/details/storage/blobs/).
+- **Whole setups:** [Azure quick start](/docs/quick-start/azure).
+
+## Wasabi
+
+```bash
+export AWS_ACCESS_KEY_ID=<access key> AWS_SECRET_ACCESS_KEY=<secret key> AWS_REGION=us-east-2
+export AWS_ENDPOINT=https://s3.us-east-2.wasabisys.com
+export TIMELAKE_WAREHOUSE=s3://my-lake/lake
+```
+
+- **Conditional writes:** its [documentation](https://docs.wasabi.com/docs/operations-on-objects) doesn’t mention them.
+- **Endpoint:** one for [each region](https://docs.wasabi.com/docs/what-are-the-service-urls-for-wasabis-different-storage-regions).
+- **Cost:** [Wasabi pricing](https://wasabi.com/pricing). Objects have a [minimum storage duration](https://docs.wasabi.com/docs/how-does-wasabis-minimum-storage-duration-policy-work), 90 days with pay-as-you-go: one that is deleted earlier is charged for the rest. Compaction replaces small files with larger ones, so each of the small ones is charged for 90 days, too.
+
+## Backblaze B2
+
+```bash
+export AWS_ACCESS_KEY_ID=<key id> AWS_SECRET_ACCESS_KEY=<application key> AWS_REGION=us-west-004
+export AWS_ENDPOINT=https://s3.us-west-004.backblazeb2.com
+```
+
+- **Conditional writes:** its documentation ([S3-compatible API](https://www.backblaze.com/docs/cloud-storage-s3-compatible-api), [Put Object](https://www.backblaze.com/apidocs/s3-put-object)) doesn’t mention them, and [others report](https://github.com/ClickHouse/ClickHouse/issues/127483) that B2 refuses them with 501.
+- **Cost:** [B2 pricing](https://www.backblaze.com/cloud-storage/pricing).
+
+## Stores that limit writes to one object
+
+Each commit makes a new metadata file, and then overwrites two objects, the version hint and the head, in the background. In a store that takes one write a second to the same object, a table with more commits than that can get 429 answers to these two. The commit itself isn’t affected, but with [`timelake_request_rate=adaptive`](/docs/storage#request-options-trade-offs), the default, each such answer slows down all requests of the lake for a while. We haven’t tested this on R2 or Google Cloud Storage. To stay clear of it, let one process collect the rows of several senders, and commit once every few seconds ([Ingestion](/docs/ingestion)).

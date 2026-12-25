@@ -1,12 +1,13 @@
 //! Rollups in DataFusion terms (spec 27): a rollup's definition read from a planned `SELECT`,
 //! the query that computes its buckets, and the expressions routing matches against it.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow::array::AsArray;
+use arrow::array::{AsArray, RecordBatch};
 use arrow::compute::max;
-use arrow::datatypes::{DataType, TimeUnit, TimestampMicrosecondType};
+use arrow::datatypes::{DataType, Int64Type, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::ScalarValue;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::functions_aggregate::expr_fn as agg;
@@ -15,17 +16,20 @@ use datafusion::logical_expr::{Aggregate as AggregateNode, Expr, LogicalPlan};
 use datafusion::prelude::{DataFrame, SessionContext, ident, lit};
 use futures::StreamExt;
 
+use super::dedup::overlapping_groups;
 use super::outside::outside;
 use super::provider::{Kind, TimelakeProvider, scan_under};
 use super::session::Session;
 use super::signal::{Method, Output, udaf};
 use super::time;
 use crate::error::{Error, Result};
+use crate::footer;
 use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, complement};
 use crate::rollup::{Aggregate, Definition, RollupFunction};
-use crate::table::Table;
+use crate::table::{LiveEntry, Table};
 use timelake_format::rollup::{FunctionFamily, GapFunction};
+use timelake_format::rows::align_batch;
 
 /// The width of `date_bin(width, <time>)` (`time_bucket` is its alias) in microseconds: a fixed
 /// width and the default origin. `None` for any other expression.
@@ -245,6 +249,86 @@ pub(crate) async fn has_time_in(table: &Table, ranges: Ranges) -> Result<bool> {
     Ok(false)
 }
 
+/// How many rows each bucket of `rollup` that begins before `until` was computed from, by its start: what the highest
+/// of its columns `counts` say, and one for a row without any. After that, the sum of each of these columns.
+pub(crate) async fn counted(rollup: &Table, counts: &[&str], until: i64) -> Result<BTreeMap<i64, Vec<u64>>> {
+    let (bucket, tz) = time_of(rollup)?;
+    let columns: Vec<_> = std::iter::once(bucket.as_str()).chain(counts.iter().copied()).collect();
+    let rows = data(rollup, true)?.filter(ident(&bucket).lt(time::timestamp_literal(until, tz)))?;
+    let mut rows = rows.select_columns(&columns)?.execute_stream().await?;
+    let mut counted = BTreeMap::new();
+    while let Some(batch) = rows.next().await {
+        let batch = batch?;
+        let times = batch.column(0).as_primitive::<TimestampMicrosecondType>().values();
+        let counts: Vec<_> = batch.columns().iter().skip(1).map(AsArray::as_primitive::<Int64Type>).collect();
+        for (row, time) in times.iter().enumerate() {
+            let counts: Vec<_> = counts.iter().map(|c| u64::try_from(c.value(row)).unwrap_or(0)).collect();
+            let most = counts.iter().copied().max().unwrap_or(0).max(1);
+            let bucket = counted.entry(*time).or_insert_with(|| vec![0; counts.len() + 1]);
+            for (sum, count) in bucket.iter_mut().zip(std::iter::once(most).chain(counts)) {
+                *sum += count;
+            }
+        }
+    }
+    Ok(counted)
+}
+
+/// How many readings `table` has: rows, but copies of a reading count once. With a `column` that isn't the time, those
+/// that have a value there. With `within`, those with a time in it.
+pub(crate) async fn readings_in(table: &Table, column: Option<&str>, within: Option<&Range<i64>>) -> Result<u64> {
+    let (time, tz) = time_of(table)?;
+    let mut rows = data(table, true)?;
+    if let Some(range) = within {
+        rows = rows.filter(is_in(range, &time, tz))?;
+    }
+    let columns: Vec<_> = std::iter::once(time.as_str()).chain(column).collect();
+    let (mut rows, mut readings) = (rows.select_columns(&columns)?.execute_stream().await?, 0);
+    while let Some(batch) = rows.next().await {
+        let batch = batch?;
+        let nulls = if column.is_some() { batch.column(1).null_count() } else { 0 };
+        readings += u64::try_from(batch.num_rows() - nulls).unwrap_or(u64::MAX);
+    }
+    Ok(readings)
+}
+
+/// How many readings `files`, data files of `table`, have for sure. Of files that can hold copies of the same readings,
+/// that is as many as the largest has. A file that can hold copies in itself, as its footer shows, has one for sure.
+/// With the field id of a `column`, those that have a value there: none for sure of files with copies, since the newest
+/// of them can be without one. With `within`, those with a time in it: none for sure of a file that has others, too.
+pub(crate) async fn sure_readings(
+    table: &Table,
+    files: &[LiveEntry],
+    column: Option<i32>,
+    within: Option<&Range<i64>>,
+) -> Result<u64> {
+    let (contract, time) = (table.contract(), table.time_field_id());
+    let is_whole = |f: &LiveEntry| within.is_none_or(|range| f.is_within(time, range) == Some(true));
+    let rows = files.iter().map(|f| f.values(column).filter(|_| is_whole(f)).unwrap_or(0));
+    let mut rows: Vec<u64> = rows.collect();
+    if !contract.dedup {
+        return Ok(rows.iter().sum());
+    }
+    let footers = files.iter().map(|f| async move {
+        let named = contract.names_key_order(f.data_file.sort_order_id());
+        if named { footer::read(table, f, None).await.map(Some) } else { Ok(None) }
+    });
+    let footers = futures::future::try_join_all(footers).await?;
+    for ((rows, f), footer) in rows.iter_mut().zip(files).zip(footers) {
+        let order = f.data_file.sort_order_id();
+        if !footer.is_some_and(|footer| contract.in_key_order_once(order, footer.metadata())) {
+            *rows = (*rows).min(u64::from(column.is_none()));
+        }
+    }
+    for group in overlapping_groups(table, files)? {
+        let most = group.iter().map(|&i| rows[i]).max().unwrap_or(0);
+        for &i in &group {
+            rows[i] = 0;
+        }
+        rows[group[0]] = if group.len() > 1 && column.is_some() { 0 } else { most };
+    }
+    Ok(rows.iter().sum())
+}
+
 /// Whether `time` is in one of the sorted `ranges`.
 fn inside(time: Expr, tz: Option<Arc<str>>, ranges: &[Range<i64>]) -> Expr {
     let (first, end) = (ranges.first().map_or(FAR, |r| r.start), ranges.last().map_or(FAR, |r| r.end));
@@ -259,16 +343,46 @@ async fn times(
     table: &Table,
     filter: impl FnOnce(Expr, Option<Arc<str>>) -> Expr,
 ) -> Result<SendableRecordBatchStream> {
+    let (time, tz) = time_of(table)?;
+    let rows = data(table, false)?;
+    Ok(rows.select_columns(&[&time])?.filter(filter(ident(&time), tz))?.execute_stream().await?)
+}
+
+/// The rows of `table` with a time in `range`, the newest copy of each.
+pub(crate) async fn rows_in(table: &Table, range: Range<i64>) -> Result<SendableRecordBatchStream> {
+    let (time, tz) = time_of(table)?;
+    Ok(data(table, true)?.filter(is_in(&range, &time, tz))?.execute_stream().await?)
+}
+
+/// Whether the column `time`, with time zone `tz`, is in `range`.
+fn is_in(range: &Range<i64>, time: &str, tz: Option<Arc<str>>) -> Expr {
+    let from = ident(time).gt_eq(time::timestamp_literal(range.start, tz.clone()));
+    from.and(ident(time).lt(time::timestamp_literal(range.end, tz)))
+}
+
+/// All rows in the data files of `table`.
+pub(crate) async fn all_rows(table: &Table) -> Result<Vec<RecordBatch>> {
+    let schema = table.schema();
+    let rows = data(table, false)?.collect().await?;
+    rows.iter().map(|rows| Ok(align_batch(rows, &schema)?)).collect()
+}
+
+/// The rows in the data files of `table`: every copy of each, or with `dedup` the newest.
+fn data(table: &Table, dedup: bool) -> Result<DataFrame> {
+    let mut config = Session::config();
+    config.options_mut().set("timelake.read_dedup", &dedup.to_string())?;
+    let session = Session::with_config(table.lake().clone(), config);
+    Ok(session.context().read_table(Arc::new(TimelakeProvider::data(table.clone())))?)
+}
+
+/// The time column of `table`, and its time zone.
+fn time_of(table: &Table) -> Result<(String, Option<Arc<str>>)> {
     let no_time = || Error::invalid(format!("{} has no time column", table.name()));
     let time = table.contract().time_column.clone().ok_or_else(no_time)?;
     let DataType::Timestamp(_, tz) = table.schema().field_with_name(&time)?.data_type().clone() else {
         return Err(no_time());
     };
-    let mut config = Session::config();
-    config.options_mut().set("timelake.read_dedup", "false")?;
-    let session = Session::with_config(table.lake().clone(), config);
-    let rows = session.context().read_table(Arc::new(TimelakeProvider::data(table.clone())))?;
-    Ok(rows.select_columns(&[&time])?.filter(filter(ident(&time), tz))?.execute_stream().await?)
+    Ok((time, tz))
 }
 
 /// Output columns of a rollup query: (name, aggregate output index, whether the query named it).

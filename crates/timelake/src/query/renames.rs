@@ -3,6 +3,7 @@
 //! by bounds.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, Float32Array, Float64Array, Int32Array, ListArray, MapArray, RecordBatch,
@@ -14,13 +15,14 @@ use arrow::datatypes::{
     DataType, Field, Fields, Int32Type, Int64Type, Schema, SchemaRef, TimeUnit, TimestampNanosecondType,
 };
 use arrow::util::display::array_value_to_string;
-use arrow::util::pretty::pretty_format_batches;
+use arrow::util::pretty::{pretty_format_batches, pretty_format_batches_with_schema};
 use bytes::Bytes;
 use datafusion::physical_plan::displayable;
 use datafusion::prelude::{SessionContext, col};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use serde_json::{Value, json};
+use timelake_format::Contract;
 use timelake_format::keys::ColumnHistory;
 use timelake_format::metadata::{Metadata, TimelakeMetadata};
 
@@ -29,11 +31,11 @@ use crate::footer::FileColumns;
 use crate::head;
 use crate::table::column_history;
 use crate::testing::{
-    FaultyStore, Op, T0, append_mistagged, append_rewritten, change_fields, change_metadata, faulty_lake,
-    no_maintenance, opts, reopen,
+    FaultyStore, Op, T0, answer, append_mistagged, append_rewritten, append_sorted, batch, change_fields,
+    change_metadata, faulty_lake, no_maintenance, opts, reopen, schema,
 };
 use crate::write::file_partition;
-use crate::{Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
+use crate::{AppendOptions, Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
 
 const DAY: i64 = 86_400_000_000;
 /// Rows of a file, a row group, and a page.
@@ -132,6 +134,232 @@ fn queries(columns: &[&Field], keys: &str) -> Vec<String> {
         queries.push(format!("SELECT min({c}), max({c}), count({c}), count(DISTINCT {c}) FROM $t"));
     }
     queries
+}
+
+/// A process that has read a table finds what another program did to its columns in its next query, whatever columns the
+/// query names, and never takes one column for another.
+#[tokio::test]
+async fn a_running_process_finds_changed_columns() {
+    fn add(fields: &mut Vec<Value>, at: usize) {
+        fields.insert(at, json!({"id": 9, "name": "added", "required": false, "type": "double"}));
+    }
+    let rename: Change = |f| f[3]["name"] = json!("lower");
+    let count = 3 * i64::from(ROWS.0); // Without the day that is there twice.
+    // What the other program does, a query, and the number it returns, if it can.
+    let cases: [(&str, Change, &str, Option<i64>); 10] = [
+        ("renamed", rename, "SELECT count(lower) FROM iot.r", Some(count)),
+        ("renamed", rename, "SELECT count(low) FROM iot.r", None),
+        ("renamed", rename, "SELECT count(*) FROM iot.r", Some(count)),
+        ("renamed", rename, "SELECT count(high) FROM iot.r WHERE slot >= 0", Some(count)),
+        ("renamed", rename, "SELECT count(b.lower) FROM iot.other a JOIN iot.r b USING (time, device)", Some(1)),
+        ("added", |f| add(f, 6), "SELECT count(*) - count(added) FROM iot.r", Some(count)),
+        ("added first", |f| add(f, 0), "SELECT count(high) FROM iot.r WHERE slot >= 0", Some(count)),
+        ("dropped", |f| drop(f.remove(3)), "SELECT count(low) FROM iot.r", None),
+        ("dropped", |f| drop(f.remove(3)), "SELECT count(high) FROM iot.r WHERE slot >= 0", Some(count)),
+        ("swapped", |f| swap(f, 3, 4), "SELECT count(low) FROM iot.r WHERE low < 1000", None),
+    ];
+    for (what, change, query, expected) in cases {
+        for interval in ["0s", "1h"] {
+            let what = format!("{what}, version-check-interval {interval}: {query}");
+            let (lake, store, table) = table(None).await;
+            let other = lake.create_table("iot.other", &schema(), opts()).await.unwrap();
+            other.append(&[batch(&[(T0, 0, 1.0)])], no_maintenance()).await.unwrap();
+            crate::flush().await;
+            let running = Session::new(reopen(&store));
+            running.sql(&format!("SET timelake.version_check_interval = '{interval}'")).await.unwrap();
+            for name in ["iot.r", "iot.other"] {
+                answer(&running, &format!("SELECT * FROM {name}")).await.unwrap();
+            }
+            change_fields(&table, change).await;
+            let answer = async || {
+                let rows = running.sql(query).await?.collect().await?;
+                Ok::<_, crate::Error>(rows[0].column(0).as_primitive::<Int64Type>().value(0))
+            };
+            // Until the interval is over, the version that the process knows may answer.
+            let as_before = interval == "1h" && !query.contains("lower") && !query.contains("added");
+            match answer().await {
+                Ok(_) if as_before => {}
+                Ok(value) => assert_eq!(Some(value), expected, "{what}"),
+                Err(e) => assert_eq!(expected, None, "{what}: {e}"),
+            }
+        }
+    }
+}
+
+/// A session that has the whole query plans it again, whatever another program did to its columns: it answers as a process
+/// that has just started.
+#[tokio::test]
+async fn an_outdated_query_is_planned_again() {
+    let changes: [(&str, Change); 5] = [
+        ("renamed", |f| f[3]["name"] = json!("lower")),
+        ("swapped", |f| swap(f, 3, 4)),
+        ("dropped", |f| drop(f.remove(3))),
+        ("widened", |f| f[2]["type"] = json!("long")),
+        ("widened, and renamed", |f| (f[5]["type"], f[3]["name"]) = (json!("double"), json!("lower"))),
+    ];
+    let queries = [
+        "SELECT * FROM iot.r ORDER BY time, device",
+        "SELECT sum(slot), sum(small), min(high) FROM iot.r WHERE slot > 101",
+        "SELECT count(low), max(low) FROM iot.r WHERE low < 1000",
+        "SELECT time, small FROM iot.r ORDER BY time DESC, device LIMIT 3",
+        "",
+    ];
+    let run = async |session: &Session, query: &str| {
+        let result = if query.is_empty() {
+            session.latest_with_stats("iot.r").await
+        } else {
+            session.sql_with_stats(query).await
+        };
+        let rows = result.map(|r| pretty_format_batches_with_schema(r.schema, &r.batches).unwrap().to_string())?;
+        let mut rows: Vec<String> = rows.lines().map(str::to_string).collect();
+        // The newest reading of each series comes in no particular order.
+        if query.is_empty() {
+            rows.sort();
+        }
+        Ok::<_, crate::Error>(rows)
+    };
+    for (what, change) in changes {
+        for query in queries {
+            let what = format!("{what}: {query}");
+            let (_lake, store, table) = table(None).await;
+            let [running, planned] = [(); 2].map(|()| Session::new(reopen(&store)));
+            for session in [&running, &planned] {
+                session.sql("SET timelake.version_check_interval = '0s'").await.unwrap();
+                run(session, query).await.unwrap();
+            }
+            change_fields(&table, change).await;
+            let expected = run(&Session::new(reopen(&store)), query).await;
+            match (run(&running, query).await, expected) {
+                (Ok(answer), Ok(expected)) => assert_eq!(answer, expected, "{what}"),
+                (Err(e), Err(expected)) => assert_eq!(e.to_string(), expected.to_string(), "{what}"),
+                (answer, expected) => panic!("{what}: {answer:?}, not {expected:?}"),
+            }
+            // A plan can't be made again from itself, and says so.
+            if query.contains('*') {
+                let rows = planned.sql(query).await.unwrap().collect().await.map_err(crate::Error::from);
+                assert!(matches!(&rows, Err(crate::Error::Outdated(_))), "{what}: {rows:?}");
+            }
+        }
+    }
+}
+
+/// The two plans of such a query share one `query-timeout`.
+#[tokio::test(start_paused = true)]
+async fn a_query_that_is_planned_again_has_one_timeout() {
+    // How long the query takes, or its error.
+    let run = async |timeout: Duration, change: bool| {
+        let (_lake, store, table) = table(None).await;
+        let running = Session::new(reopen(&store));
+        running.sql("SET timelake.version_check_interval = '0s'").await.unwrap();
+        let query = "SELECT count(low) FROM iot.r WHERE low < 1000";
+        running.sql_with_stats(query).await.unwrap();
+        if change {
+            change_fields(&table, |f| swap(f, 3, 4)).await;
+        }
+        running.sql(&format!("SET timelake.query_timeout = '{}s'", timeout.as_secs())).await.unwrap();
+        store.set_latency(Duration::from_secs(10));
+        let started = tokio::time::Instant::now();
+        let result = running.sql_with_stats(query).await;
+        result.map(|_| started.elapsed()).map_err(|e| e.to_string())
+    };
+    let (hour, little) = (Duration::from_hours(1), Duration::from_secs(5));
+    let (once, twice) = (run(hour, false).await.unwrap(), run(hour, true).await.unwrap());
+    assert!(twice > once, "{twice:?}, {once:?}");
+    assert!(run(twice + little, true).await.is_ok());
+    let error = run(twice.checked_sub(little).unwrap(), true).await.unwrap_err();
+    assert!(error.contains("timelake.query_timeout"), "{error}");
+}
+
+/// Queries that start together, with a name that only the newest version has, all get an answer, also while another
+/// one loads the table.
+#[tokio::test(start_paused = true)]
+async fn many_queries_with_a_new_name_all_find_it() {
+    for (known, interval) in [(true, "0s"), (true, "1h"), (false, "0s"), (false, "1h")] {
+        let what = format!("known {known}, version-check-interval {interval}");
+        let (_lake, store, table) = table(None).await;
+        let running = Session::new(reopen(&store));
+        running.sql(&format!("SET timelake.version_check_interval = '{interval}'")).await.unwrap();
+        if known {
+            answer(&running, "SELECT count(low) FROM iot.r").await.unwrap();
+        }
+        store.set_latency(Duration::from_millis(100));
+        // A load that has listed the versions before the change waits for the head.
+        let mut held = (!known).then(|| store.hold(Op::Get, "timelake-head"));
+        let many = async {
+            if let Some(held) = &mut held {
+                held.arrived().await;
+            }
+            change_fields(&table, |f| f[3]["name"] = json!("lower")).await;
+            let queries = (0..20).map(|_| answer(&running, "SELECT count(lower) FROM iot.r"));
+            let release = async {
+                for _ in 0..1000 {
+                    tokio::task::yield_now().await;
+                }
+                if let Some(held) = held {
+                    held.release();
+                }
+            };
+            tokio::join!(futures::future::join_all(queries), release).0
+        };
+        let (_, answers) = tokio::join!(answer(&running, "SELECT count(high) FROM iot.r"), many);
+        let expected = answer(&Session::new(reopen(&store)), "SELECT count(lower) FROM iot.r").await.unwrap();
+        for result in answers {
+            assert_eq!(result.unwrap_or_else(|e| panic!("{what}: {e}")), expected, "{what}");
+        }
+    }
+}
+
+/// A process that has read a table finds a field that another program adds inside a struct, also in a list or a map.
+#[tokio::test]
+async fn a_running_process_finds_fields_added_inside_columns() {
+    fn add_z(of: &mut Value) {
+        let z = json!({"id": 50, "name": "z", "required": false, "type": "int"});
+        of["fields"].as_array_mut().unwrap().push(z);
+    }
+    let cases: [(&str, Change); 3] = [
+        ("s['z']", |f| add_z(&mut f[2]["type"])),
+        ("l[1]['z']", |f| add_z(&mut f[3]["type"]["element"])),
+        ("m['k']['z']", |f| add_z(&mut f[4]["type"]["value"])),
+    ];
+    for (field, change) in cases {
+        let (lake, store) = faulty_lake();
+        let table = lake.create_table("iot.r", &nested().schema(), opts()).await.unwrap();
+        let (table, _) = table.append(&[nested()], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        let running = Session::new(reopen(&store));
+        running.sql("SET timelake.version_check_interval = '1h'").await.unwrap();
+        let query = format!("SELECT count(*) AS n, count({field}) AS z FROM iot.r");
+        assert!(running.sql(&query).await.is_err(), "{field}");
+        change_fields(&table, change).await;
+        assert!(running.sql(&query).await.is_ok(), "{field}");
+        // The older file can't be read with a field that was added inside a map (#371).
+        if !field.starts_with('m') {
+            let expected = answer(&running, "SELECT 2 AS n, 0 AS z").await.unwrap();
+            assert_eq!(answer(&running, &query).await.unwrap(), expected, "{field}");
+        }
+    }
+}
+
+/// A query with a name that no version has asks once for a newer version, and doesn't load the table again.
+#[tokio::test]
+async fn a_wrong_name_costs_one_check() {
+    let (_lake, store, _table) = table(None).await;
+    let running = Session::new(reopen(&store));
+    let requests = async |interval: &str, query: &str| {
+        running.sql(&format!("SET timelake.version_check_interval = '{interval}'")).await.unwrap();
+        store.cut(None);
+        let answered = answer(&running, query).await.is_ok();
+        (answered, store.requests())
+    };
+    let (right, wrong) = ("SELECT max(high) FROM iot.r", "SELECT max(hihg) FROM iot.r");
+    requests("0s", right).await;
+    // The rest of the requests of a query that works read the data.
+    let ((_, checked), (_, unchecked)) = (requests("0s", right).await, requests("1h", right).await);
+    let check = checked - unchecked;
+    assert!(check > 0);
+    for interval in ["0s", "1h"] {
+        assert_eq!(requests(interval, wrong).await, (false, check), "{interval}");
+    }
 }
 
 async fn rows(ctx: &SessionContext, sql: &str) -> RecordBatch {
@@ -299,17 +527,17 @@ async fn assert_followed(changes: &[(&str, Change, [&str; 6])]) {
 
 #[tokio::test]
 async fn renamed_values_are_read_by_field_id() {
-    assert_followed(&CHANGES[..3]).await;
+    Box::pin(assert_followed(&CHANGES[..3])).await;
 }
 
 #[tokio::test]
 async fn moved_and_widened_values_are_read_by_field_id() {
-    assert_followed(&CHANGES[3..6]).await;
+    Box::pin(assert_followed(&CHANGES[3..6])).await;
 }
 
 #[tokio::test]
 async fn renamed_keys_are_read_by_field_id() {
-    assert_followed(&CHANGES[6..]).await;
+    Box::pin(assert_followed(&CHANGES[6..])).await;
 }
 
 /// `rows` without field ids, and with nulls allowed.
@@ -1161,7 +1389,7 @@ async fn an_index_built_after_a_change_has_the_new_names() {
 }
 
 /// A rollup of columns that keep their names is refreshed from files with and without the change. (For one of columns
-/// that don't, see #292.)
+/// that don't, see `tests/rollup_columns.rs`.)
 #[tokio::test]
 async fn a_rollup_is_refreshed_from_files_of_both_schemas() {
     const BUCKETS: &str = "SELECT device, time_bucket(INTERVAL '1 hour', time) AS bucket, max(high) AS top FROM iot.r \
@@ -1269,6 +1497,8 @@ enum Moved {
     NameWithoutATrace,
     /// The series key named the other one for a while, until `timelake alter` set it back.
     Setting,
+    /// The other program set it back itself.
+    SettingWithoutATrace,
 }
 
 /// What another program does to the columns, and the names that the key column and the other one have then.
@@ -1289,7 +1519,11 @@ const MOVED_KEYS: [(&str, Change, Moved, &str, &str); 4] = [
     ("another key set, and set back", |_| {}, Moved::Setting, "device", "slot"),
 ];
 
-/// `iot.r` after one of [`MOVED_KEYS`].
+/// Nothing in the metadata of this one shows that a file can be in the order of another column. Its footer does.
+const KEY_BACK_UNSEEN: (&str, Change, Moved, &str, &str) =
+    ("another key set, and set back without a trace", |_| {}, Moved::SettingWithoutATrace, "device", "slot");
+
+/// `iot.r` after one of [`MOVED_KEYS`], or after [`KEY_BACK_UNSEEN`].
 async fn moved(change: Change, moved: Moved, key: &str, other: &str) -> (Arc<FaultyStore>, Table) {
     let (_, store, table) = table(None).await;
     change_fields(&table, change).await;
@@ -1306,6 +1540,11 @@ async fn moved(change: Change, moved: Moved, key: &str, other: &str) -> (Arc<Fau
         Moved::Setting => {
             change_metadata(&reload().await, |m| m["properties"][property::SERIES_KEY] = json!(other)).await;
             reload().await.set_properties(&[("series-key", Some(key))]).await.unwrap();
+        }
+        Moved::SettingWithoutATrace => {
+            for name in [other, key] {
+                change_metadata(&reload().await, |m| m["properties"][property::SERIES_KEY] = json!(name)).await;
+            }
         }
     }
     let table = reload().await;
@@ -1441,13 +1680,87 @@ fn queries_of_day_5(key: &str, other: &str) -> Vec<String> {
     ]
 }
 
+/// A day's file as 0.7.0 wrote it before a name moved: in the order of the key, which its footer doesn't say.
+async fn append_as_before(table: &Table, day: i64, names: [&str; 6]) -> Table {
+    let rows = timelake_format::rows::stable_sort(&readings(day, 0.0, names), &[names[1].into(), "time".into()]);
+    let contract = Contract { key_ids: None, ..table.contract().clone() };
+    append_sorted(table, Some(i32::try_from(T0 / DAY + day).unwrap()), rows.unwrap(), &contract).await
+}
+
+/// In a table whose key's names have moved, only `maintain` rewrites the files whose footers don't say what they are sorted
+/// by, and only once. The first append after the upgrade, with the compaction that it brings, costs what it costs in any
+/// other table, and so do the next ones.
+#[tokio::test]
+async fn only_maintain_rewrites_the_files_of_older_versions() {
+    let mut tables = vec![("an ordinary table", table(None).await.1, "device", "slot", 0)];
+    for (what, change, why, key, other) in MOVED_KEYS {
+        tables.push((what, moved(change, why, key, other).await.0, key, other, 12));
+    }
+    // Without the first schema, nobody knows which names the key had.
+    let (_, store, first) = table(None).await;
+    change_fields(&first, |f| f.push(json!({"id": 9, "name": "more", "required": false, "type": "int"}))).await;
+    change_metadata(&reopen(&store).table("iot.r").await.unwrap(), |metadata| {
+        metadata["schemas"].as_array_mut().unwrap().remove(0);
+    })
+    .await;
+    tables.push(("the first schema is gone", store, "device", "slot", 12));
+
+    for (what, store, key, other, older) in tables {
+        let names = ["time", key, other, "low", "high", "small"];
+        let open = async || reopen(&store).table("iot.r").await.unwrap();
+        let (mut table, _) = open().await.maintain(MaintainOptions::default()).await.unwrap();
+        assert_eq!(table.contract().key_names_moved, older > 0, "{what}");
+        for day in 10..22 {
+            table = append_as_before(&table, day, names).await;
+        }
+        for day in 30..33 {
+            crate::flush().await;
+            let table = open().await;
+            let before = store.read().len();
+            let (_, result) = table.append(&[readings(day, 0.0, names)], AppendOptions::default()).await.unwrap();
+            let report = result.maintenance.transpose().unwrap().unwrap_or_default();
+            assert_eq!((report.files_rewritten, report.more_to_compact), (0, false), "{what}, day {day}");
+            let read: Vec<_> = store.read().split_off(before).into_iter().filter(|p| p.contains("/data/")).collect();
+            assert!(read.is_empty(), "{what}, day {day}: {read:?}");
+        }
+        for expected in [older, 0] {
+            let (_, report) = open().await.maintain(MaintainOptions::default()).await.unwrap();
+            assert_eq!(report.files_rewritten, expected, "{what}");
+        }
+    }
+}
+
+/// The compaction that an append brings goes by sizes, and takes a file for a sorted one if the manifest says so. When it
+/// merges one, the footer decides.
+#[tokio::test]
+async fn an_append_merges_a_file_that_only_claims_to_be_sorted() {
+    let day = i32::try_from(T0 / DAY + 5).unwrap();
+    for (what, change, why, key, other) in MOVED_KEYS.into_iter().chain([KEY_BACK_UNSEEN]) {
+        let (store, table) = moved(change, why, key, other).await;
+        let (table, _) = table.maintain(MaintainOptions::default()).await.unwrap();
+        let (first, second, claims) = sorted_by_another(key, other);
+        let mut table = append_mistagged(&table, Some(day), claims, other).await;
+        let mut merged = 0;
+        for _ in 0..8 {
+            let rows = [first.clone(), second.clone()];
+            let (next, result) = table.append(&rows, AppendOptions::default()).await.unwrap();
+            merged += result.maintenance.transpose().unwrap().unwrap_or_default().files_rewritten;
+            table = next;
+        }
+        assert!(merged > 0, "{what}");
+        crate::flush().await;
+        let session = Session::new(reopen(&store));
+        let found = rows(session.context(), &queries_of_day_5(key, other)[0]).await;
+        assert_eq!(found.num_rows(), first.num_rows(), "{what}: each reading once");
+    }
+}
+
 /// Timelake 0.7.0 goes by the names. Once the key's name is another column's, it sorts by that one, doesn't see that a
-/// reading was written twice, and says that the file has the table's sort order. Alone in its partition, the file
-/// stays.
+/// reading was written twice, and says that the file has the table's sort order. Only the footer tells.
 #[tokio::test]
 async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
     let day = i32::try_from(T0 / DAY + 5).unwrap();
-    for (what, change, why, key, other) in MOVED_KEYS {
+    for (what, change, why, key, other) in MOVED_KEYS.into_iter().chain([KEY_BACK_UNSEEN]) {
         let (store, table) = moved(change, why, key, other).await;
         let (first, second, claims) = sorted_by_another(key, other);
         // The same rows in a table where nothing has moved.
@@ -1459,15 +1772,20 @@ async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
         let (same, _) = same.append(&[first], no_maintenance()).await.unwrap();
         same.append(&[second], no_maintenance()).await.unwrap();
 
-        let table = append_mistagged(&table, Some(day), claims).await;
+        let written = claims.num_rows() as u64;
+        let table = append_mistagged(&table, Some(day), claims, other).await;
+        // Compaction only reads the footers to find such a file if the metadata says that there can be one.
+        let stays = !table.contract().key_names_moved;
+        assert_eq!(stays, what == KEY_BACK_UNSEEN.0);
         for maintained in [false, true] {
             if maintained {
-                table.maintain(MaintainOptions::default()).await.unwrap();
+                let (table, _) = table.maintain(MaintainOptions::default()).await.unwrap();
+                let left = if stays { written } else { written / 2 };
+                assert_eq!(rows_of(&table, day).await, left, "{what}: each reading was there twice");
+                let (_, again) = table.maintain(MaintainOptions::default()).await.unwrap();
+                assert_eq!(again.files_rewritten, 0, "{what}: the new files are in the order of the key");
+                right.table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
             }
-            let files = table.refresh().await.unwrap().files().await.unwrap();
-            let of_day_5 = files.iter().filter(|f| file_partition(&f.data_file) == Some(day));
-            let orders: Vec<_> = of_day_5.map(|f| f.data_file.sort_order_id()).collect();
-            assert_eq!(orders, [table.sort_order_id()], "{what}: the file stays, and still says so");
             for (setting, value) in
                 [("read_dedup_strategy", "'merge'"), ("read_dedup_strategy", "'keys-first'"), ("read_dedup", "false")]
             {
@@ -1475,6 +1793,9 @@ async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
                 for session in &sessions {
                     session.sql(&format!("SET timelake.{setting} = {value}")).await.unwrap();
                     session.sql("SET datafusion.execution.target_partitions = 1").await.unwrap();
+                }
+                if setting == "read_dedup" && maintained && stays {
+                    continue; // The copies are still there.
                 }
                 for sql in queries_of_day_5(key, other) {
                     if setting == "read_dedup" && sql.contains("integral") {
@@ -1491,9 +1812,50 @@ async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
     }
 }
 
+/// 0.7.0 chooses the partition of a row by the time column's name. Once that is another column's, a reading that is
+/// written again can lie in another partition than its first copy.
+#[tokio::test]
+async fn copies_in_two_partitions_are_found_once_the_name_of_the_time_moved() {
+    let (_, store, table) = table(None).await;
+    let received = json!({"id": 9, "name": "received", "required": false, "type": "timestamptz"});
+    change_fields(&table, |f| f.push(received)).await;
+    change_fields(&reopen(&store).table("iot.r").await.unwrap(), |f| swap(f, 0, 7)).await;
+    // Day 2 again, as if it had been received on day 5.
+    let again = readings(2, 700.0, ["received", "device", "slot", "low", "high", "small"]);
+    let at = |time: i64| TimestampMicrosecondArray::from(vec![time; again.num_rows()]).with_timezone("UTC");
+    let mut columns = again.columns().to_vec();
+    columns.extend([T0 + 5 * DAY, chrono::Utc::now().timestamp_micros()].map(|time| Arc::new(at(time)) as ArrayRef));
+    let names = ["received", "device", "slot", "low", "high", "small", "time", "_ingest_ts"];
+    let written = RecordBatch::try_from_iter(names.into_iter().zip(columns)).unwrap();
+    let day_5 = i32::try_from(T0 / DAY + 5).unwrap();
+    let table = append_mistagged(&reopen(&store).table("iot.r").await.unwrap(), Some(day_5), written, "device").await;
+    assert_eq!(table.contract().time_column.as_deref(), Some("received"));
+
+    let days =
+        [(0, 0.0), (1, 300.0), (2, 700.0)].map(|(day, shift)| readings(day, shift, names[..6].try_into().unwrap()));
+    let mut expected = under_same_names(&concat_batches(days[0].schema_ref(), &days).unwrap());
+    // The table's time zone, `+00:00`.
+    let received = table.schema().field_with_name("received").unwrap().clone();
+    let times = cast(expected.column(0), received.data_type()).unwrap();
+    expected.remove_column(0);
+    let columns = [vec![times], expected.columns().to_vec()].concat();
+    let expected = RecordBatch::try_from_iter_with_nullable(names.into_iter().zip(columns).map(|(n, c)| (n, c, true)));
+    let expected = expected.unwrap();
+    for strategy in ["merge", "keys-first"] {
+        assert_same_answers(&reopen(&store), expected.clone(), strategy, "time swapped").await;
+    }
+}
+
+/// The rows in the data files of a day.
+async fn rows_of(table: &Table, day: i32) -> u64 {
+    let files = table.files().await.unwrap();
+    files.iter().filter(|f| file_partition(&f.data_file) == Some(day)).map(|f| f.data_file.record_count()).sum()
+}
+
 /// Compaction merges files in the order that they name, and sorts them first only if it can be another column's. After a
-/// plain rename it can't: 0.7.0 finds no column under the old name, and stops. The file here isn't in its order, which no
-/// version of Timelake writes in such a table. So copies are left if compaction goes by it.
+/// plain rename it can't: 0.7.0 finds no column under the old name, and stops. The file here isn't in its order, though it
+/// also names the key's columns, which no version of Timelake writes in such a table. So copies are left if compaction goes
+/// by it.
 #[tokio::test]
 async fn compaction_goes_by_the_order_of_files_after_a_plain_rename() {
     let day = i32::try_from(T0 / DAY + 5).unwrap();
@@ -1504,15 +1866,14 @@ async fn compaction_goes_by_the_order_of_files_after_a_plain_rename() {
         change_fields(&table, change).await;
         let table = reopen(&store).table("iot.r").await.unwrap();
         let (first, _, claims) = sorted_by_another(key, other);
-        let mut table = append_mistagged(&table, Some(day), claims).await;
+        let by_key = Contract { key_ids: None, ..table.contract().clone() };
+        let mut table = append_sorted(&table, Some(day), claims, &by_key).await;
         for _ in 0..3 {
             (table, _) = table.append(std::slice::from_ref(&first), no_maintenance()).await.unwrap();
         }
         let (table, report) = table.maintain(MaintainOptions::default()).await.unwrap();
         assert!(report.files_rewritten >= 4, "{key}: {report:?}");
-        let files = table.files().await.unwrap();
-        let of_day_5 = files.iter().filter(|f| file_partition(&f.data_file) == Some(day));
-        let left: u64 = of_day_5.map(|f| f.data_file.record_count()).sum();
+        let left = rows_of(&table, day).await;
         assert_eq!(left > first.num_rows() as u64, trusted, "{key}: {left} rows");
     }
 }
@@ -1646,13 +2007,15 @@ async fn the_newest_rows_need_a_known_key() {
     }
 }
 
-/// The fields inside a column have ids, too. Once the footer has their names of today, casts go by those.
-#[tokio::test]
-async fn names_inside_columns_are_followed_in_the_newest_rows() {
-    let values = |v: f64| Arc::new(Float64Array::from(vec![v, v + 1.0])) as ArrayRef;
+fn two(v: f64) -> ArrayRef {
+    Arc::new(Float64Array::from(vec![v, v + 1.0]))
+}
+
+/// Two rows with a struct in `s`, and with nulls in `l` and `m`, a list of such structs and a map to them.
+fn nested() -> RecordBatch {
     let s = StructArray::from(vec![
-        (Arc::new(Field::new("low", DataType::Float64, true)), values(0.0)),
-        (Arc::new(Field::new("high", DataType::Float64, true)), values(1000.0)),
+        (Arc::new(Field::new("low", DataType::Float64, true)), two(0.0)),
+        (Arc::new(Field::new("high", DataType::Float64, true)), two(1000.0)),
     ]);
     let list = DataType::List(Arc::new(Field::new("item", s.data_type().clone(), true)));
     let entries =
@@ -1665,7 +2028,13 @@ async fn names_inside_columns_are_followed_in_the_newest_rows() {
         ("l", new_null_array(&list, 2)),
         ("m", new_null_array(&map, 2)),
     ];
-    let batch = RecordBatch::try_from_iter_with_nullable(columns.map(|(name, column)| (name, column, true))).unwrap();
+    RecordBatch::try_from_iter_with_nullable(columns.map(|(name, column)| (name, column, true))).unwrap()
+}
+
+/// The fields inside a column have ids, too. Once the footer has their names of today, casts go by those.
+#[tokio::test]
+async fn names_inside_columns_are_followed_in_the_newest_rows() {
+    let batch = nested();
     let (lake, store) = faulty_lake();
     let table = lake.create_table("iot.r", &batch.schema(), opts()).await.unwrap();
     let (table, _) = table.append(&[batch], no_maintenance()).await.unwrap();
@@ -1686,8 +2055,8 @@ async fn names_inside_columns_are_followed_in_the_newest_rows() {
 
     for answer in newest(&lake).await {
         let s = answer.column_by_name("s").unwrap().as_struct();
-        assert_eq!(s.column_by_name("high").unwrap(), &values(0.0));
-        assert_eq!(s.column_by_name("low").unwrap(), &values(1000.0));
+        assert_eq!(s.column_by_name("high").unwrap(), &two(0.0));
+        assert_eq!(s.column_by_name("low").unwrap(), &two(1000.0));
     }
 }
 

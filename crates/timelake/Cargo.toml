@@ -27,12 +27,14 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 url.workspace = true
+percent-encoding.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
 rand.workspace = true
 
 [dev-dependencies]
 lakekit-core.workspace = true
+ring.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

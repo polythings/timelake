@@ -192,6 +192,7 @@ mod tests {
         let mut o = opts();
         o.properties.insert(property::SNAPSHOT_RETENTION.into(), "0s".into());
         o.properties.insert(property::MIN_SNAPSHOTS.into(), "1".into());
+        o.properties.insert(property::COMMIT_TIMEOUT.into(), "5s".into());
         let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
         for i in 0..2 {
             t = t.append(&[batch(&[(T0 + i, 1, 1.0)])], no_maintenance()).await.unwrap().0;

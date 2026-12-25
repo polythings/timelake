@@ -24,6 +24,7 @@ from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -51,7 +52,8 @@ STEP = 2 * HOUR
 DEVICES = ("d0", "d1", "d2")
 OUT_OF_USE = "Drop the rollup and create it again"
 """What this version says when it maintains a table with a rollup that it can't refresh: another program has changed the
-columns. It doesn't answer from the rollup then, and does the rest of the maintenance."""
+columns, or has rewritten the rollup after a drop that nothing records. It doesn't answer from the rollup then. It does
+the rest of the maintenance, but drops no partitions if the rollup keeps their history."""
 INGESTED = "_ingest_ts"
 """The column in which Timelake notes when a row was written: the newer of two rows with the same key stays."""
 RETENTION_DAYS = 7300
@@ -155,6 +157,15 @@ def one_device_later(part: int) -> list[Row]:
     return one_series(part) if part > 2 else readings(part)
 
 
+def silent(part: int) -> list[Row]:
+    """A day in each part. Only the first one has two alarms, of one device, and readings of another device.
+
+    In the files of the other days, both lie between the smallest and the largest value.
+    """
+    rows = readings(3 * part, state=lambda s, i: "alarm" if s in (1, 2) and i == 0 else ("active", "on")[s % 2])
+    return [row for row in rows if part == 0 or row["device"] != "d1"]
+
+
 def device_by_device(part: int) -> list[Row]:
     """The first three parts have two days of one device each, so that each has its own files."""
     if part > 2:
@@ -208,6 +219,8 @@ class Kind:
     """The width of the rollup's buckets."""
     history: int = 0
     """The same in seconds, if the rollup keeps the history that a retention of the table drops."""
+    late: Callable[[int], list[Row]] = compat_retention.late
+    """The rows of the step ``late``."""
     states: tuple[str, ...] = ()
     """Columns of the rollup that hold states: only a query of the table itself turns them into values."""
     since: tuple[int, ...] = ()
@@ -243,7 +256,12 @@ class Kind:
         return (row[self.time or ""], *(row[column] for column in self.series))
 
 
-WIDTHS = {"hour": ("1 hour", HOUR), "day": ("1 day", DAY), "week": ("7 days", 7 * DAY)}
+WIDTHS = {
+    "hour": ("1 hour", HOUR),
+    "day": ("1 day", DAY),
+    "36-hours": ("36 hours", compat_retention.ACROSS),
+    "week": ("7 days", 7 * DAY),
+}
 """The buckets of rollups that keep the history."""
 
 
@@ -262,6 +280,7 @@ def with_history(
         rollup="count(temp) AS n, sum(temp) AS total, min(temp) AS low, max(temp) AS high",
         bucket=bucket,
         history=seconds,
+        late=compat_retention.late_across if seconds == compat_retention.ACROSS else compat_retention.late,
         change=change(seconds) if change else None,
     )
 
@@ -298,6 +317,7 @@ KINDS = {
         since=(0, 8, 0),
     ),
     "retention": Kind("a reading past the retention", with_old, options={"retention": f"{RETENTION_DAYS}d"}),
+    "silent": Kind("a device that stops sending, and alarms on the first day", silent, READING | {"state": "string"}),
     "expiring": Kind("snapshots and metadata files expire after a few commits", properties=EXPIRING),
     "automatic": Kind("maintenance after every append that needs it", properties={"timelake.auto-maintain": "true"}),
     "rollup": Kind(
@@ -500,6 +520,10 @@ HEADS = {
     "bare": {"timelake.head-inline-bytes": "0"},
 }
 """What a table's head holds: everything, the same as JSON, no head, the sections that fit in 4 kB, or none of them."""
+
+PARTITIONS = {"json": 4}
+"""How many partitions the queries use with a head, if the engine doesn't choose. It takes 4 per core, and at least 32,
+so what depends on their number shows on some machines only."""
 
 ORDERS = {
     "cached": (
@@ -760,8 +784,8 @@ ORDERS = {
 this version's command for that. ``append:before`` appends rows with the columns from before the change, and ``again``
 the ones that it deleted. ``upgrade``
 doesn't compact: in 0.7.0, that would write values into columns that got the name of theirs. ``cut`` sets the retention
-(``compat_retention.CUTS``), ``late`` appends a reading of a day that it drops, and ``backfill`` one of each of these
-days.
+(``compat_retention.CUTS``), ``late`` appends a reading of a day that it drops (``Kind.late``), and ``backfill`` one of
+each of these days.
 
 Only this version drops tables: 0.7.0 leaves nothing that tells its table from the next one of the name. What that leads
 to is in ``dropped-unmarked`` and ``dropped-expired``. There, ``tidy`` deletes the metadata files of the dropped table,
@@ -792,6 +816,7 @@ CI = (
     "changed-held",
     "changed-refreshed",
     "changed-back",
+    "changed-back-merged",
     "changed-again",
     "kept",
     "kept-removed",
@@ -813,9 +838,27 @@ class Question:
     sql: str
     answer: Callable[[list[Row]], list[Row]] | None = None
     """The answer from the table's rows; without it, it is what this Timelake says without the rollup."""
-    ordered: bool = False
+    limit: int = 0
+    """How many rows of the answer it asks for, the first ones ``by`` a key. Without a limit, their order is free."""
+    by: Callable[[Row], tuple[Any, ...]] = tuple
     whole: bool = False
     """Whether the answer is whole rows, chosen by nothing but their key."""
+
+    def right(self, rows: list[Row]) -> list[Row] | None:
+        """The answer from the table's rows, if they tell it.
+
+        If two rows tie in a question with a limit, more than one answer is right, and the check can't tell a wrong one.
+        """
+        if not self.answer:
+            return None
+        answer = self.answer(rows)
+        if not self.limit:
+            return answer
+        answer = sorted(answer, key=self.by)
+        if tie := next((pair for pair in pairwise(answer) if self.by(pair[0]) == self.by(pair[1])), None):
+            msg = f"the question for {self.name!r} has more than one answer, since these rows tie: {tie}"
+            raise CheckError(msg)
+        return answer[: self.limit]
 
 
 def above(value: float, limit: float) -> bool:
@@ -835,6 +878,36 @@ def of_all(rows: Iterable[Row], statistics: Callable[[list[float]], Row]) -> lis
     """The same of each day, for all devices together."""
     days = per_day([row | {"device": ""} for row in rows], statistics)
     return [{column: value for column, value in day.items() if column != "device"} for day in days]
+
+
+def newest_rows(kind: Kind, name: Mapping[str, str], limit: int) -> Question:
+    """The newest rows, those of the same time by the rest of their key."""
+    at = kind.time or ""
+    return Question(
+        "newest",
+        f"SELECT {', '.join(name.values())} FROM {TABLE} "
+        f"ORDER BY {', '.join([f'{name[at]} DESC', *(name[column] for column in kind.series)])} LIMIT {limit}",
+        lambda rows: rows,
+        limit=limit,
+        by=lambda r: (-r[at], *(r[column] for column in kind.series)),
+        whole=True,
+    )
+
+
+def newest_with(name: Mapping[str, str], column: str, value: str, limit: int) -> Question:
+    """The newest rows with a value, which at most one row may have at any time.
+
+    The query sorts by nothing but the time: only then does Timelake 0.7.0 read the newest partitions first.
+    """
+    return Question(
+        f"newest of {column} {value}",
+        f"SELECT {', '.join(name.values())} FROM {TABLE} WHERE {name[column]} = '{value}' "
+        f"ORDER BY {name['time']} DESC LIMIT {limit}",
+        lambda rows: [r for r in rows if r[column] == value],
+        limit=limit,
+        by=lambda r: (-r["time"],),
+        whole=True,
+    )
 
 
 def questions(kind: Kind, names: Mapping[str, str]) -> Iterator[Question]:
@@ -867,13 +940,10 @@ def questions(kind: Kind, names: Mapping[str, str]) -> Iterator[Question]:
         lambda rows: [r for r in rows if r["device"] == "d0" and first <= r[at] < last],
     )
     if kind.dedup:
-        yield Question(
-            "newest",
-            f"SELECT {columns} FROM {TABLE} ORDER BY {time_} DESC, {device} LIMIT 4",
-            lambda rows: sorted(rows, key=lambda r: (-r[at], r["device"]))[:4],
-            ordered=True,
-            whole=True,
-        )
+        yield newest_rows(kind, name, 4)
+    if "state" in kind.columns:
+        yield newest_with(name, "device", "d1", 4)
+        yield newest_with(name, "state", "alarm", 10)
     days = f"SELECT time_bucket(INTERVAL '1 day', {time_}) AS day, {device}"
     if at == "time":
         yield Question(
@@ -1029,6 +1099,12 @@ def fewer(got: list[Row], want: list[Row]) -> bool:
     return not Counter(repr(canonical(r)) for r in got) - Counter(repr(canonical(r)) for r in want)
 
 
+def fewer_in_order(got: list[Row], want: list[Row]) -> bool:
+    """Whether rows are missing, and the others are in the right order."""
+    rest = iter([repr(canonical(r)) for r in want])
+    return len(got) < len(want) and all(repr(canonical(r)) in rest for r in got)
+
+
 def as_many(got: list[Row], want: list[Row]) -> bool:
     """Whether there are as many rows as there should be or more, and each group of a day and a device."""
     a, b = ({(r["day"], r.get("device")) for r in rows if "day" in r} for rows in (got, want))
@@ -1047,6 +1123,11 @@ def other_values(got: list[Row], want: list[Row]) -> bool:
     return a == b
 
 
+def with_unnoticed(got: list[Row], want: list[Row]) -> bool:
+    """Whether an answer has all rows that it should have, and one more for each bucket that nothing kept out."""
+    return not difference(got, want + compat_retention.unnoticed())
+
+
 def never(_got: list[Row], _want: list[Row]) -> bool:
     """No wrong answer: only errors come from it."""
     return False
@@ -1054,10 +1135,8 @@ def never(_got: list[Row], _want: list[Row]) -> bool:
 
 CLIENT = "check (rows|latest)"
 """What the TypeScript client is asked."""
-DROPPED = "(check (days|lowest|rollup)|rollup files)"
-"""Where rows of a day show that the table no longer has."""
-RETAINED = "kept-(late|longer|removed)"
-"""The orders in which that day comes back, with a reading, before this version has maintained the table."""
+UNRECORDED = "unrecorded, "
+"""Before a step of this version that comes before its first maintenance or upgrade of the table."""
 LATE = "dropped-(behind|unmarked|expired)"
 """The orders in which 0.7.0 writes to a table that was dropped."""
 ONLY_ROWS = "appended|deleted|corrected|rolled|rewritten"
@@ -1070,8 +1149,6 @@ GONE = "not found|HTTP 404|no version of the table"
 """What an error says about a file that was deleted."""
 REFUSED = "(ValueError|RuntimeError: External error: invalid): column .* can't be written to the table's"
 """What this version says if it can't convert a column."""
-OUTDATED = r"RuntimeError: (Schema error: No field named|Error during planning: .* changed while the query was planned)"
-"""What a process says that has planned a query with an older version of the table."""
 
 
 @dataclass(frozen=True)
@@ -1125,6 +1202,15 @@ KNOWN = (
     Known(306, "no NaN in JSON", "release$", "nan|nested", "check latest", nan_is_null, "json", release=(0, 7, 0)),
     Known(284, "queries lose NaN", "release$", "nan|nested", "check high values", nan_rows_lost, release=(0, 7, 0)),
     Known(
+        416,
+        "rows count as the newest ones before they meet the condition",
+        "release$",
+        "silent",
+        "check newest of",
+        fewer_in_order,
+        release=(0, 7, 0),
+    ),
+    Known(
         374,
         "a rollup keeps what was deleted",
         "(main|release)$",
@@ -1142,7 +1228,16 @@ KNOWN = (
         release=(0, 7, 0),
     ),
     Known(366, "a missing total counts as 0", "release", "no-total", "changed, check latest", fewer, release=(0, 7, 0)),
-    Known(305, "the other program sets the key back itself", "main", "rekeyed", "changed back, check", counted_twice),
+    Known(406, "an index by a key that was set back", "main", "rekeyed", "changed back, check latest", anything),
+    Known(
+        407,
+        "files merged after the key was set back",
+        "main",
+        "rekeyed",
+        "changed back, check",
+        counted_twice,
+        orders="changed-back-merged",
+    ),
     Known(
         290,
         "an index that 0.7.0 began too late",
@@ -1225,16 +1320,6 @@ KNOWN = (
         release=(0, 7, 0),
         lasting=True,
     ),
-    Known(292, "a rollup names columns", "main$", "swapped-rollup", "changed.*(days|rollup)", other_values),
-    Known(
-        409,
-        "a rewritten rollup loses what the table dropped",
-        "main$",
-        "rewritten-history-(week|half)",
-        "changed, rollup files after maintain",
-        as_many,
-    ),
-    Known(369, "a running process misses new names", "main$", "", "changed", never, says=OUTDATED),
     Known(
         372,
         "a map's keys as JSON",
@@ -1245,7 +1330,28 @@ KNOWN = (
         says=f".*{NO_KEYS}",
         release=(0, 7, 0),
     ),
-    Known(370, "a late reading for a dropped day", "main$", "history", DROPPED, as_many, orders=RETAINED),
+    Known(
+        370,
+        "a late reading for a dropped day",
+        "main$",
+        "history-(day|hour|36-hours)$",
+        f"{UNRECORDED}check (days|lowest|rollup$)",  # the first maintenance ends it, and the rollup itself is right
+        as_many,
+        orders="kept-late$",
+        release=(0, 7, 0),
+        lasting=True,
+    ),
+    Known(
+        370,
+        "a drop by the last release after the record",
+        "main$",
+        "history-36-hours$",
+        "rollup files after maintain",
+        with_unnoticed,
+        orders="kept-shorter$",
+        release=(0, 7, 0),
+        lasting=True,
+    ),
 )
 """What is known to go wrong.
 
@@ -1257,12 +1363,17 @@ Until then, a full run and the one in CI fail, since nothing shows the problem o
 class Cases:
     """A store and the processes of both sides."""
 
-    def __init__(self, engine: Path | None, release: Path | None, version: str = "") -> None:
+    def __init__(
+        self, engine: Path | None, release: Path | None, version: str = "", partitions: int | None = None
+    ) -> None:
         self.bucket, self.gate = Bucket(), Gate()
         self.server = Server(self.bucket, self.gate)
         self.engines = {"main": engine, "release": release and release / "python"}
         self.version = tuple(map(int, version.split("."))) if version else None
         self.processes: dict[str, Process] = {}
+        self.partitions, self.used = partitions, partitions
+        """How many partitions the queries use whatever the head is, and in this case; without a number, the engine
+        chooses."""
         if release:
             script, url = Path(__file__).with_name("compat_process.mjs"), self.server.options()["aws_endpoint"]
             for who, module in (("main", CLIENT), ("release", release / "bun" / INSTALLED_CLIENT)):
@@ -1281,7 +1392,14 @@ class Cases:
             script = Path(__file__).with_name("compat_process.py")
             args = [f"s3://{LAKE}", json.dumps(self.server.options())]
             process = self.processes[who] = python(script, args, self.engines[who])
+            process.do("use", self.used)
         return process
+
+    def use(self, head: str) -> None:
+        """Sets how many partitions the queries of both sides use from here on."""
+        self.used = self.partitions or PARTITIONS.get(head)
+        for who in self.engines.keys() & self.processes.keys():
+            self.process(who).do("use", self.used)
 
     def kind(self, name: str, heads: Sequence[str], orders: Sequence[str], *, quick: bool = False) -> list[Result]:
         """All cases of a kind of table, or those that CI runs."""
@@ -1311,6 +1429,8 @@ class Case:
         """Files that were deleted too early."""
         self.refreshed = ""
         """Who has refreshed the rollup, if it has all of the table's rows."""
+        self.meant: dict[str, str] = {}
+        """Which first column each name in the rollup's definition stands for: that is settled by its first refresh."""
         self.names = {column: column for column in self.kind.columns}
         """The names the columns have now, by those they were created with."""
         self.held = dict.fromkeys(("main", "release"), self.names)
@@ -1320,6 +1440,10 @@ class Case:
         self.copies: list[Row] = []
         """The buckets that a rewrite has put into one file with newer copies of them, until the next refresh: nothing
         tells there which is newer."""
+        self.unrecorded = False
+        """Whether partitions can have been dropped by a version that doesn't record it: the last release."""
+        self.looked = False
+        """Whether this version has created, maintained, or upgraded the table: from then on, there is a record."""
         self.cut = "long"
         """Up to where the retention drops partitions (``compat_retention.CUTS``)."""
         self.either: dict[tuple[Any, ...], list[Row]] = {}
@@ -1345,6 +1469,7 @@ class Case:
         """Does what the order says, until a write fails."""
         began = time.monotonic()
         self.cases.bucket.restore({})
+        self.cases.use(self.result.head)
         for line in ORDERS[self.result.order]:
             who, steps = line.split(": ")
             if not all(self.step(who, step) for step in steps.split()):
@@ -1412,7 +1537,7 @@ class Case:
         appended = {
             "append": self.kind.rows,
             "again": lambda _: self.deleted,
-            "late": compat_retention.late,
+            "late": self.kind.late,
             "backfill": compat_retention.backfill,
         }
         rows, self.parts = appended[command](self.parts), self.parts + 1
@@ -1426,6 +1551,7 @@ class Case:
     def done(self, who: str, step: str, rows: list[Row]) -> None:
         """What a step that worked makes of the table."""
         self.held[who] = self.names  # a process that has written holds the newest version
+        self.looked = self.looked or (who == "main" and step in ("create", "maintain", "upgrade"))
         if rows:
             if self.kind.change and step == "append:before":
                 rows = [self.kind.change.before(row) for row in rows]
@@ -1434,19 +1560,22 @@ class Case:
             if self.kind.change and self.kind.change.rolls_back:
                 self.appends.append((compat_changes.snapshot(*self.table), self.rows))
         elif step == "maintain":
+            self.unrecorded = self.unrecorded or who == "release"
             self.copies = []
             self.rows = [r for r in self.rows if r[self.kind.time or "temp"] != LONG_AGO]
             if self.history:
                 self.rows = self.history.maintain(self.rows, self.cut)
             if who == "main" or self.phase != "lost, ":  # it has the dropped table, and refreshes that one's rollup
                 self.refreshed = who
+                self.meant = self.meant or {now: column for column, now in self.names.items()}
         elif step == "recreate":
             self.refreshed = who
+            self.meant = {column: column for column in self.names}
         elif step == "create":
             versions = compat_changes.versions(self.cases.bucket, FOLDER)
             self.id = versions[max(versions)]
         elif step == "drop":
-            self.rows, self.refreshed, self.dropped = [], "", True
+            self.rows, self.refreshed, self.meant, self.dropped = [], "", {}, True
         elif step.startswith("cut:"):
             self.cut = step.partition(":")[2]
         elif step == "alter":
@@ -1484,7 +1613,10 @@ class Case:
             self.cases.process(who).do("open", TABLE)
             return True
         if who == "main" and step == "maintain" and self.kind.change and OUT_OF_USE in error:
-            self.done(who, step, [])  # everything but the refresh
+            if not self.history:
+                self.done(who, step, [])  # everything but the refresh
+            elif not self.unrecorded:
+                self.problem(who, step, f"out of use, although every drop is recorded: {error}")
             self.refreshed = ""
             self.check_files(who, step)
             return True
@@ -1639,6 +1771,8 @@ class Case:
         phase = self.phase
         if phase and self.dropped and who.endswith("client"):
             phase = "hinted, " if self.hinted() else "hidden, "
+        if self.history and not phase and who.startswith("main") and not self.looked:
+            phase = UNRECORDED
         problem = Problem(who, phase + step, what[:300], answers=answers)
         known = next((k for k in KNOWN if k.explains(self.result, problem, self.cases.version)), None)
         problem.issue, problem.answers = known.issue if known else 0, None
@@ -1672,11 +1806,13 @@ class Case:
         if self.either:
             asked = [q for q in asked if q.whole]
         for q in asked:
-            want = q.answer(self.rows) if q.answer else self.cases.process("main").do("unrouted", q.sql)
+            want = q.right(self.rows)
+            if want is None:
+                want = self.cases.process("main").do("unrouted", q.sql)
             answer = self.by_first_names(process.call("sql", q.sql))
             if q.whole:
                 answer["ok"] = self.settled(answer["ok"])
-            self.compare(who, f"check {q.name}", answer, want, ordered=q.ordered)
+            self.compare(who, f"check {q.name}", answer, want, ordered=bool(q.limit))
         columns = [*self.names.values()]
         # What a table of a rollup has that this version doesn't use any more isn't its answer.
         others = who == "main" and self.refreshed == "release" and self.kind.change
@@ -1685,7 +1821,8 @@ class Case:
             if self.history:
                 want = [*self.history.buckets.values()]
             else:
-                want = self.cases.process("main").do("unrouted", rollup_question(self.kind, self.names).sql)
+                meant = {name: self.names.get(column, column) for name, column in self.meant.items()}
+                want = self.cases.process("main").do("unrouted", rollup_question(self.kind, meant).sql)
                 want = [{c: row[c] for c in ("day", "device", *names)} for row in want]
             answer = process.call("sql", f"SELECT day, device, {', '.join(names)} FROM {ROLLUP}")
             if self.history:
@@ -1789,6 +1926,8 @@ class Options:
     """The folder of a release (``install``); without it, the installed package stands in."""
     version: str = ""
     """The release's version."""
+    partitions: int | None = None
+    """How many partitions the queries use with every head, instead of ``PARTITIONS``."""
 
     @property
     def complete(self) -> bool:
@@ -1800,7 +1939,7 @@ class Options:
 @contextmanager
 def started(options: Options) -> Generator[Callable[[str], list[Result]]]:
     """The store and the processes, and the function that runs the cases of a kind with them."""
-    cases = Cases(options.engine, options.release, options.version)
+    cases = Cases(options.engine, options.release, options.version, options.partitions)
     try:
         yield partial(cases.kind, heads=options.heads, orders=options.orders, quick=options.quick)
     finally:

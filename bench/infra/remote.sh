@@ -24,6 +24,7 @@ export PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH GOTOOLCHAIN=auto
 # for.
 export GOPROXY=https://proxy.golang.org,direct GOSUMDB=sum.golang.org
 cd ~/timelake/bench
+source infra/proxy.sh
 PY="uv run python"
 LOGS=/mnt/bench/logs
 
@@ -33,19 +34,13 @@ sync_out() {
   aws s3 sync "$LOGS" "s3://$BENCH_DATA_BUCKET/_out/logs" --only-show-errors
 }
 
-# Counting proxy on :59100 (admin :59101, uncounted listener :59102 for probes) and an uncounted one on :59000 for
+# Counting proxy on :29100 (admin :29101, uncounted listener :29102 for probes) and an uncounted one on :29000 for
 # setup work (both in AWS mode).
 proxy() {
   pkill -f '.bin/s3proxy' || true
   sleep 1
-  nohup .bin/s3proxy -aws-bucket "$1" -listen :59100 -listen-uncounted :59102 -admin :59101 -ttfb 0ms >> "$LOGS/s3proxy.log" 2>&1 &
-  nohup .bin/s3proxy -aws-bucket "$1" -listen :59000 -admin :59001 -ttfb 0ms >> "$LOGS/s3proxy-setup.log" 2>&1 &
-  for _ in $(seq 150); do
-    curl -sf localhost:59101/stats > /dev/null && curl -sf localhost:59001/stats > /dev/null && return
-    sleep 0.2
-  done
-  echo "the S3 proxies didn't start within 30 s: see $LOGS/s3proxy.log and $LOGS/s3proxy-setup.log" >&2
-  return 1
+  start_proxy "$LOGS/s3proxy.log" 29101 .bin/s3proxy -aws-bucket "$1" -listen :29100 -listen-uncounted :29102 -ttfb 0ms
+  start_proxy "$LOGS/s3proxy-setup.log" 29001 .bin/s3proxy -aws-bucket "$1" -listen :29000 -ttfb 0ms
 }
 
 target() {

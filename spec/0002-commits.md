@@ -3,15 +3,15 @@ number: 2
 title: Commits
 area: Tables and storage
 status: done
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [0.1.0, 0.2.0, unreleased]
 related: [1, 3, 11]
-issues: [26, 39, 47, 48, 312]
+issues: [26, 39, 312, 518]
 ---
 
 # 2. Commits
 
-**Done** · updated 2026-12-24 · versions 0.1.0, 0.2.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
+**Done** · updated 2026-12-25 · versions 0.1.0, 0.2.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 3](0003-object-store-catalog.md), [spec 11](0011-appends.md)
 
 ## Summary
@@ -35,14 +35,15 @@ store of the user's own. So unless the write says that it created `vN+1.metadata
 
 - Its own bytes: the write landed.
 - After "already exists" from the first request:
-  - Another file: another writer's. The race is lost, however far the table is by now.
+  - Another file: another writer's. The race is lost, unless the write was doubled on the way, and the first one landed,
+    was built on, and was deleted by expiry before a writer as far behind put its own file there. The check below
+    decides.
   - No file: it's gone again. If the write was doubled on the way, it was the writer's own, and has expired since. The
-    check below decides.
+    check decides.
 - After a write with no clear answer (a server error, a timeout, a lost connection), which may have landed, or may land
   later:
   - No file: it sends the write again after a wait. From here on, "already exists" isn't clear either.
-  - Another file: this proves nothing yet. The version can have landed, been built on, and been deleted by expiry before
-    the writer read it. The check below decides.
+  - Another file: this proves nothing yet, for the same reason. The check decides.
 - It can't be read: the check decides.
 
 When the check can't tell either, or there is still no file after the last try, the commit fails as "commit outcome
@@ -55,13 +56,10 @@ is never written.
   repeated the write after server errors with these limits, and one request without an answer took up to 30 seconds, the
   default timeout. The shared writer, which may run where time is short, sends it up to 5 times and waits 1.5 seconds in
   all.
-- What stays open with a write that was doubled on the way: before the writer reads the file back, others have committed
-  so much that expiry has deleted it, and one more writer, as far behind, has put its own version under the number,
-  which it hasn't removed yet. The check still looks for the commit's snapshot in the table's newest version, which it
-  reads in any case, to go on from it. If that has expired, too, the commit counts as a lost race: its rows are written
-  twice, and its manifests, which later snapshots use, are deleted. A change without a snapshot counts as lost even if
-  the table's log has an entry of the same millisecond: another writer's can have that, too. A rollback is then made
-  again, and takes out what others appended since.
+- One thing stays open with a write that was doubled on the way. A change without a snapshot counts as lost if another
+  writer's file refused it, even if the table's log has an entry of the same millisecond: another writer's can have that,
+  too. If the change was in the table all the same, it's made again. That changes nothing, except with a rollback: it
+  takes out what others appended since.
 - Clients that repeat: `object_store` sends a conditional PUT again after any 5xx (not after a timeout). The engine has a
   second client without that, on the same connections, which also sends the deletes of metadata files, those of expiry
   ([spec 20](0020-maintenance.md)) as well as those of the check below. `write_if_absent` for other objects goes through
@@ -127,12 +125,24 @@ version listed beside the one written:
 | any | newer, of another table | The table was dropped and created again (a conflict), if the marker right before the first version of the other table is there. Without one: unknown. | The same. |
 | gone, or another file | none | The table was dropped without a marker ("not found", or a conflict if other versions are there). A second listing and a read of version N have to agree. | The same if another table's N+1 is there. Otherwise unknown: ours may still land. |
 
-A write that another writer's file refused is a lost race in every row, unless M has our snapshot, or the table was
-dropped. The check then only finds M, or that the table is gone. If it can't, that isn't an unknown outcome: the writer
-loads the table again.
+If another writer's file refused the write at once, the last column holds, with one difference: an N+1 in M's log is a
+lost race, also with our `last-updated-ms`. And one more thing tells, whatever the answer to the write was: if M has
+given no snapshot our sequence number yet (its `last-sequence-number` is lower), the write isn't the table's.
+
+If M doesn't tell, N+2 may, where it hasn't been deleted yet: it was built on the table's N+1, so its log lists that one,
+and its snapshots have the one of N+1. Only then is the outcome unknown. It is unknown, too, if the listing or M can't
+be read.
 
 A lost race removes the writer's metadata file, if it is there, and tries again on M. A dropped or replaced table
 removes it too, and the commit fails: a change is never rebased onto another table.
+
+**A table dropped without its files** ([spec 3](0003-object-store-catalog.md)) is dropped or replaced for a writer, too,
+but the version may be among the files that are to stay. All versions of the table are there, below its marker. So the
+last one of them is M, and tells as in the table above, whatever is above the marker. For that the writer goes down the
+markers until it is at its own table's, or at one that doesn't keep files, below which nothing is to stay. If the version
+was committed before the drop, or if M doesn't tell, all that the writer has written stays. The error is "commit outcome
+unknown" then, and in the first case it says that the version is one of the files kept. If the version was never the
+table's, its files go, as after any drop.
 
 - Why the metadata log proves it: expiry at version V, whose log has l entries, deletes only versions below V - (l+1).
   A log grows by at most one entry per version, so an entry in M's log that is older than V was in V's log too, and V
@@ -157,11 +167,14 @@ removes it too, and the commit fails: a change is never rebased onto another tab
   has expired since, or the change adds no snapshot (settings, expiry). And the write has to have landed under a number
   that expiry freed, or its answer was lost. After it, a handle goes on from the newest version of its table (Python,
   `timelake-ingest`; the JavaScript writer loads the table again), so the next commit ends otherwise.
-- An idle writer whose version N hasn't been deleted yet: expiry has committed, and versions N and N+1 are still there
-  until its deletes arrive, or until the next expiry if they failed or the settings keep metadata files longer than
-  snapshots. The write is refused, and M says nothing about N+1 any more. As the write was sent once, and the file read
-  back is another writer's, that is a lost race. If the file is deleted between the refusal and the read, and M doesn't
-  tell, the outcome is unknown.
+- An idle writer whose version N hasn't been deleted yet: expiry has committed, and versions N, N+1, and N+2 are still
+  there until its deletes arrive, or until the next expiry if they failed or the settings keep metadata files longer
+  than snapshots. The write is refused, and M says nothing about N+1 any more, but N+2 does: a lost race
+  ([#317](https://github.com/polythings/timelake/issues/317)). If the deletes were cut short, and N+2 is gone while N
+  and N+1 are left, the outcome is unknown.
+- A sequence number belongs to one snapshot. Each commit with a snapshot gives the next one, and `last-sequence-number`
+  never goes down: a rollback, which adds no snapshot, and an expiry keep it. A table that was created again starts from
+  0, but has another `table-uuid`, which is compared first.
 - Considered for that writer: a client that repeats, and a comparison of times. The race is lost if the file that refused
   the write, and all that M knows of, have an older `last-updated-ms` than our version. That is unsafe with clocks that
   differ: a writer ahead of the others would take a commit that landed and expired for lost, write its rows twice, and
@@ -189,11 +202,72 @@ interface has no `ETag`s, so beside the LIST it also reads version N's metadata 
 instead of 57 ms, nearly all of it the LIST ([#312](https://github.com/polythings/timelake/issues/312), with the
 measurements).
 
-**Idempotency.** A batch can carry an ID that is recorded in the snapshot summary. An append whose ID is in the history
-of the current snapshot is a no-op and reports 0 rows. The ID is known as long as that snapshot is kept: by default for
-an hour, and at most 100 commits. So after an unknown outcome, a retry with the same ID leaves the rows in the table once
-unless the first commit landed and its snapshot has expired by then
-([#48](https://github.com/polythings/timelake/issues/48)).
+**Idempotency.** An append carries the ID of its batch, or the IDs of several, and commits them with the rows
+(`timelake_format::batch_ids`). Each attempt looks for them in the version it builds on: none known, commit; all known,
+a duplicate, which does nothing; some known, an error that lists those, and nothing is written, since only the caller
+knows which row belongs to which batch.
+
+- **Where they are.** One ID is in the snapshot's summary (`timelake.batch-id`). Several are in a Parquet file of their
+  own, `metadata/batch-ids-<uuid>.parquet`, which the summary names (`timelake.batch-ids`): hundreds of IDs in a summary
+  would be in the metadata file, and so in every reader's way, for as long as the snapshot is kept. The file goes out
+  with the data, so an append with several IDs makes one request more than one with one, and none one after another.
+- **After expiry.** An expiry moves the IDs of the snapshots that go to the table's record, a file that a table property
+  names (`timelake.batch-id-record`), in the same commit. It keeps an ID for `batch-id-retention` (7 days) after its
+  commit, `max-batch-ids` (100,000) at most, and 4 MB of IDs at most: every process that appends with IDs reads it once
+  after each expiry. The oldest go first. `batch-id-retention: off` keeps no record.
+- **Which count.** Those of the current snapshot and its ancestors. The record has the sequence number of each ID's
+  snapshot. The ID counts if that snapshot is in the history, or was when it expired: it isn't among the history's
+  numbers and missing there, nor in the rollbacks that the table remembers (`timelake.rolled-back`). So it doesn't matter
+  who rolled the table back. The next expiry takes the others out of the record.
+- **Only the newest version says that an ID is known.** A writer's version can be from long ago, and another process may
+  have dropped the table since, or rolled it back. So before an append ends for a known ID, the writer looks for the
+  newest version (one LIST), and if there is a newer one, for the IDs in it. A new ID costs nothing more.
+- **Files.** The record before, and the one an expiry is about to write, are on the list of expired files before the
+  commit, so an expiry that stops anywhere leaves nothing for good, and forgets nothing. A writer that finds a file of
+  IDs missing has an outdated version, and goes on from the newest.
+- **A file that another program deleted.** Iceberg's metadata doesn't name these files, so a program that removes orphan
+  files takes them. If one is missing in the newest version, too, an append fails with `BatchIdsLost`, which names it,
+  unless every batch is known by the other files, or has a number that its input hasn't reached. `Table::maintain` and
+  the shared writer's `maintain` (with `expire`) look for such files, one LIST if the table names any, and write an
+  empty file under the same name, since the summary of a snapshot can't be changed. They look at the newest version
+  after that, as an expiry may have taken the file out of use. The maintenance after an append doesn't
+  look.
+- **Mixed versions.** Timelake 0.7.0 doesn't know the record or the files: its expiry forgets the IDs of the snapshots
+  that it removes, and its appends don't find those in files.
+- Considered: IDs in table properties, or in the summary of each snapshot, carried on. Both are in the metadata file that
+  every open reads and every commit writes.
+
+**State that is carried on.** Snapshot summary properties whose names start with `timelake.ingest.` are the state of an
+ingestion, such as the offsets of a stream (`timelake_format::ingest_state`). Every commit takes them over from the
+snapshots before it: appends, compaction, and retention, of both writers.
+
+- A commit by another engine doesn't have them; the next one of Timelake's takes them from the newest ancestor that has
+  any. That one can expire first, whoever runs the expiry, so every commit also puts the state into the table property
+  `timelake.ingest-state`, with the sequence number of its snapshot. Other engines keep properties that they don't know.
+- The property counts only if no snapshot of the history has a state, and if its snapshot is in the history: a snapshot
+  that a rollback took out is above the history's oldest one and missing in it, or in the rollbacks that the table
+  remembers, as for the record of IDs.
+- A rollback by Timelake writes the property as well, with the state of the snapshot that it goes back to.
+- What is left: a rollback to a snapshot of another engine, or one by another engine, once the snapshots below have
+  expired. Nothing says then what the version that is left had, so it has no state.
+
+**The number of a batch.** An ID is known for a limited time. A sender that numbers its batches can pass the number with
+the name of its input (`BatchId::number`, Python's `batch_number`; the writer for JavaScript runtimes keeps the numbers
+and has no option for them yet). The last number of each input is part of the state that is carried on
+(`timelake.ingest.batch-number.<input>`), and each attempt looks at it where it looks for the IDs: that number and every
+lower one are known, whatever the ID, without a limit.
+
+- **Order.** An input has to append its batches in the order of their numbers, so it has one append on its way at a time.
+  A late one with a lower number would be taken for a duplicate, and its rows left out. The table can't tell the two
+  apart. It does say the last number after a duplicate (`Table::batch_number`), so a caller can notice.
+- **Together with IDs.** A batch counts as known if its ID or its number is. The error for an append of which some
+  batches are known names all of those by their IDs.
+- **Size.** 35 bytes, the digits, and the name, for each input and snapshot, and once in the property. With 100 inputs
+  with names of 20 characters and 100 snapshots, that is about 600 KB in the metadata file.
+- **Inputs that are gone stay.** Taking out what hasn't moved for longer than `batch-id-retention` would bring back the
+  fault that numbers are there to prevent: an append that stood still for longer than that would be written twice.
+- Considered: the numbers in a file of their own, as with the IDs. Every append would read one more file, and the numbers
+  are few. Only in the property, not in the summaries: a rollback couldn't take the number back.
 
 ### Two-step commit (P4, built 2026-10-13)
 
@@ -202,6 +276,29 @@ makes the one conditional write of `vN+1.metadata.json`. The version hint is upd
 (Rust programs call `timelake::flush()` before exiting; the CLI and the Python package do). Commit p50 went 483 →
 243 ms on S3 from a laptop, and the whole v0 ingest 1,307 → 795 s
 ([`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md)).
+
+### How long a writer keeps trying (2026-12-25)
+
+Only one writer can commit the version after N. One that lost waits 5 to 50 ms for each attempt so far, at most ten times
+that, and tries again on the newest version. It fails with a conflict once `commit-timeout` has passed since the commit
+began, a minute by default, and has deleted what it wrote by then. Until 0.7.0 it gave up after ten attempts, which says
+little about time. In a simulation with 30 ms per request and 8 writers, each a second after its last append, that was
+after 4 to 5.5 seconds, while other appends took up to 14 seconds with their maintenance and were fine. The one that
+gave up had only been unlucky ten times, and its caller had to send the rows again.
+
+- **0s** is one attempt, for a caller that would rather try again itself.
+- It bounds when an attempt begins, not when it ends: the one under way is finished, so a commit takes up to one attempt
+  longer.
+- A process with a time limit of its own, such as a serverless function, needs a value well below that. If the process is
+  stopped first, its files stay behind.
+- It holds for every commit: appends, each step of maintenance, rollup refreshes, changes of settings and columns, and
+  the writer for JavaScript runtimes. The maintenance in an append makes commits of its own, which count from their own
+  start. None of them gives up earlier. A merge whose files another writer has replaced ends at the next attempt anyway,
+  and one that is still of use would throw away the files it has written. In the simulation above, a merge needed 2
+  attempts on average, and a minute is enough for about a hundred.
+- Dropping a table, and the reads that start over because another process changed what they read, still try ten times.
+- Considered: more attempts, or longer waits after several lost races. Longer waits let others go first, and don't change
+  when to give up.
 
 ### iceberg-rust's write support (Q7, answered 2026-10-11)
 
@@ -217,10 +314,7 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 
 ## Open questions and issues
 
-- [#26](https://github.com/polythings/timelake/issues/26) Tests: crash at every step of a commit
 - [#39](https://github.com/polythings/timelake/issues/39) Commit: specify how each pair of concurrent operations resolves
-- [#47](https://github.com/polythings/timelake/issues/47) Commit: carry Timelake state forward on every commit, compaction included
-- [#48](https://github.com/polythings/timelake/issues/48) Commit: batch-id idempotency ends when snapshots expire
 
 ## History
 
@@ -245,3 +339,12 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   versions. Writers then had to find out which of the files above were the old one's, and deleted them, with a late
   delete hitting the new table (#274), and an old writer's version or head hiding it (#51, #277). Now they delete no
   version but their own.
+- 2026-12-25: a commit keeps trying for a time (`commit-timeout`), not ten times.
+- 2026-12-25: a write that another writer's file refused is a lost race only if something shows it: the metadata log, the
+  sequence numbers, or version N+2. Before, it always was one, also if the write had landed the first time and expired
+  since. Its manifests were then deleted while the table used them, and an append wrote its rows twice (#518).
+- 2026-12-25: tests kill a process at every request of an append, a compaction, a retention, and an expiry (#26).
+- 2026-12-25: a writer whose table was dropped without its files leaves its version there if the drop kept it (#507).
+- 2026-12-25: an append takes the IDs of several batches, and a table knows them after their snapshots have expired
+  (#48). The state of an ingestion is carried on by every commit (#47). A batch can have a number, which a table knows
+  without a time limit (#48).

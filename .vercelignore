@@ -4,8 +4,10 @@
 !/packages
 !/package.json
 !/bun.lock
+!/Cargo.toml
 !/CHANGELOG.md
 !/spec
+!/examples
 /dashboard/node_modules
 /dashboard/.next
 /dashboard/.env*

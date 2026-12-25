@@ -42,6 +42,8 @@ lake = timelake.Lake("s3://bucket/lake", settings={"read_dedup": "false"})
 
 <SettingsTable />
 
+For a table that a Cloudflare Worker writes to, turn `auto-maintain` off and run `timelake maintain` on another machine: with Timelake 0.7.0 and older, compaction can need more memory and requests than a Worker has ([limitations](/docs/limitations)).
+
 Durations are a number and a unit: `s`, `m` (minutes), `h`, `d`, `w` or `y`, or the long forms (`90 days`, `2 weeks`). Examples: `30m`, `36h`, `90d`, `1y`.
 
 ## Key columns that another program renamed
@@ -49,6 +51,15 @@ Durations are a number and a unit: `s`, `m` (minutes), `h`, `d`, `w` or `y`, or 
 `time-column`, `series-key`, and `ingest-time-column` hold column names. If another program renames one of these columns, Timelake finds it by its Iceberg field id, which stays the same, and appends and compaction go on under the new name. `timelake info` shows the name it has now. The table stores the field ids of its key columns in `key-field-ids`. A table made by Timelake 0.7.0 or older gets them from `timelake upgrade`; without them, Timelake takes the ones in the table’s first sort order, which is the key it was created with. Queries and compaction find the columns of older data files by their field ids too.
 
 **Timelake 0.7.0 and older must not write to such a table.** They go by the names. After two names were swapped, their appends and compaction take different readings for duplicates and remove them, without an error. Upgrade every process that writes to the table first. The settings don’t have to change for this version, and older ones get no better with it: their queries then return nulls for the renamed column in older rows, where they stopped with an error before.
+
+**The first `timelake maintain` after such a change rewrites the table.** If a name of a key column has also been another column’s, a file from 0.7.0 or older doesn’t tell which of the two it is sorted by. Until it is rewritten, queries sort each such file and remove copies within it, which takes longer. `timelake maintain` reads and writes each of these files once, so for a table that only has files from older versions, that is all of its data. The files it writes say which columns they are sorted by, and later runs leave them alone. Appends don’t start this: the compaction they bring merges small files, as in any other table.
+
+The same goes for two other kinds of tables:
+
+- The metadata has lost an old schema, which some programs remove when they expire snapshots. Timelake can’t tell then whether a name has moved.
+- Another program has changed the table’s default sort order. Timelake 0.7.0 and older name that one in every file, although they sort by the key.
+
+Other tables whose key columns kept their names, or got new ones that no other column has had, aren’t affected.
 
 If a setting names another column than the field ids do, and no rename explains that, queries, appends, compaction, and `timelake upgrade` stop, because Timelake could take different readings for duplicates. The error names the setting and says what to do. The key stays the one that the table was created with. So these are the only changes to the three settings that a table takes:
 
@@ -62,7 +73,7 @@ timelake alter iot.readings --unset ingest-time-column
 - **The insertion-time column was dropped.** Unset the setting, or set it to another timestamp column. Without it, the later commit wins among rows with the same series and time.
 - **The time column or a column of the series key was dropped.** There is no way to go on with the table. Copy the rows into a new one, with a program that goes by field ids.
 - **Another program changed or removed a setting.** Set it back; the error has the command with the right names. Timelake accepts no others. Timelake 0.7.0 and older go on writing by the wrong columns in the meantime, so after `series-key` or `time-column` was set back:
-  - Queries sort each data file and find the latest rows in the data files from then on, which takes longer. If the other program sets it back itself, Timelake can’t tell: queries can then return copies of a reading, and `latest` can leave out series. So use the command.
+  - Queries find the latest rows in the data files from then on, which takes longer. Until the next `timelake maintain`, they also sort each data file that an older version may have written. If the other program sets it back itself, nothing in the table’s metadata shows it. Queries and compaction still recognize a file that the older version wrote while the setting was wrong, by the columns it names in its footer. They can’t recognize one that the older version merged after the setting was right again, so queries can return copies of a reading from it, and `latest` can leave out series. So use the command.
   - Readings can be gone: the older version removed those that are the same in the wrong columns, as if they were copies. The snapshots from before have them until they expire.
   - Rollups that were refreshed in the meantime have wrong values. [Drop them, and create them again](/docs/rollups).
 - **Another engine created the table, sorted by other columns than the series key and time.** Copy the rows into a new table that Timelake creates.
@@ -72,6 +83,16 @@ The error that a data file “doesn’t tell which of its columns” is one of t
 
 - Set the table property `schema.name-mapping.default`, with [`timelake alter`](/docs/cli#files-that-compaction-leaves-alone) or an Iceberg library. This [name mapping](https://iceberg.apache.org/spec/#column-projection) says which columns the names in files without field ids are, and which fields the names in a struct whose fields have no ids. It doesn’t count for a file in which some columns have ids and others don’t, or for a struct with ids on some of its fields.
 - Replace the file, with a program that writes field ids.
+
+## Partitions that another program changed
+
+Timelake writes only to tables that are partitioned as their settings say: by the time column and `chunk-interval`, or not at all without a time column. If another program changed the partitioning or removed `chunk-interval`, or if it created the table with partitions of its own, appends and compaction stop with an error that says what the table is partitioned by. Queries and rollups go on, and their results are right. They can take longer: Timelake then finds older versions of a row by the time and key bounds of the files instead of by partition, and a month’s file can overlap many days’ files. There are these ways out:
+
+- Set the partitioning or the setting back, with the program that changed it.
+- Write to the table with the program that partitioned it.
+- Copy the rows into a new table that Timelake creates.
+
+If files were written in the other partitioning in the meantime, setting it back isn’t enough: they have to be rewritten with a program that knows both.
 
 ## Filter pushdown
 

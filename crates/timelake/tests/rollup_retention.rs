@@ -8,10 +8,10 @@ pub mod common;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use arrow::array::AsArray;
+use arrow::array::{AsArray, RecordBatch};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Float64Type, Int32Type, Int64Type, TimeUnit, TimestampMicrosecondType};
-use common::{DAY, batch, files_under, no_maintenance, opts, rows, scalar_i64, temp_lake};
+use common::{DAY, batch, files_under, no_maintenance, opts, rows, scalar_i64, session, temp_lake};
 use lakekit_core::{Rng, SeededRng};
 use serde_json::{Value, json};
 use timelake::{Lake, MaintainOptions, MaintainReport, RollupRefresh, Session, Table, property};
@@ -35,11 +35,12 @@ async fn raw(dir: &Path) -> Table {
 
 /// `iot.r` with time partitions of a `chunk`, and a rollup of its count and sum for each of `widths` (`1h`, `7d`).
 async fn lake_with_rollups(chunk: &str, widths: &[&str]) -> tempfile::TempDir {
+    common::away_from_midnight().await;
     let (dir, lake) = temp_lake();
     let mut o = opts();
     o.chunk = Some(chunk.parse().unwrap());
     lake.create_table("iot.r", &common::schema(), o).await.unwrap();
-    let s = Session::new(lake);
+    let s = session(lake);
     for width in widths {
         let bucket = format!("time_bucket(INTERVAL '{}', time)", interval(width));
         let sql = format!(
@@ -60,8 +61,12 @@ type Buckets = BTreeMap<(i64, i32), (f64, i64)>;
 
 /// The rows of a query for a bucket, a device, a sum, and a count.
 async fn buckets(s: &Session, sql: &str) -> Buckets {
+    gather(&rows(s, sql).await, sql)
+}
+
+fn gather(rows: &[RecordBatch], what: &str) -> Buckets {
     let mut out = Buckets::new();
-    for b in rows(s, sql).await {
+    for b in rows {
         let column = |i: usize, t: DataType| cast(b.column(i), &t).unwrap();
         let (at, n) = (column(0, DataType::Timestamp(TimeUnit::Microsecond, None)), column(3, DataType::Int64));
         let (device, total) = (column(1, DataType::Int32), column(2, DataType::Float64));
@@ -69,7 +74,7 @@ async fn buckets(s: &Session, sql: &str) -> Buckets {
         let (device, total) = (device.as_primitive::<Int32Type>(), total.as_primitive::<Float64Type>());
         for i in 0..b.num_rows() {
             let twice = out.insert((at.value(i), device.value(i)), (total.value(i), n.value(i)));
-            assert_eq!(twice, None, "one row for each bucket and device: {sql}");
+            assert_eq!(twice, None, "one row for each bucket and device: {what}");
         }
     }
     out
@@ -83,19 +88,19 @@ async fn of_raw(s: &Session, width: &str) -> Buckets {
 
 /// What rollup `iot.r_<width>` has stored.
 async fn stored(dir: &Path, width: &str) -> Buckets {
-    buckets(&Session::new(open(dir)), &format!("SELECT bucket, device, total, n FROM iot.r_{width}")).await
+    buckets(&session(open(dir)), &format!("SELECT bucket, device, total, n FROM iot.r_{width}")).await
 }
 
 /// A session that reads the raw rows, never a rollup.
 async fn unrouted(dir: &Path) -> Session {
-    let s = Session::new(open(dir));
+    let s = session(open(dir));
     s.sql("SET timelake.rollup_routing = false").await.unwrap();
     s
 }
 
 /// Queries on the raw table give what its rows give.
 async fn check_answers(dir: &Path, case: &str) {
-    let (routed, unrouted) = (Session::new(open(dir)), unrouted(dir).await);
+    let (routed, unrouted) = (session(open(dir)), unrouted(dir).await);
     for width in ["1h", "1d", "7d", "30d"] {
         let (got, want) = (of_raw(&routed, width).await, of_raw(&unrouted, width).await);
         assert_eq!(got, want, "buckets of {width}, {case}");
@@ -141,7 +146,7 @@ async fn maintain(dir: &Path) -> MaintainReport {
 }
 
 async fn refresh(dir: &Path, width: &str) {
-    rows(&Session::new(open(dir)), &format!("REFRESH MATERIALIZED ROLLUP iot.r_{width}")).await;
+    rows(&session(open(dir)), &format!("REFRESH MATERIALIZED ROLLUP iot.r_{width}")).await;
 }
 
 /// Settings go on the newest version, whatever version the caller has: what retention dropped stays known, and so does
@@ -153,7 +158,7 @@ async fn settings_from_an_outdated_version_forget_nothing() {
         let dir = dir.path();
         // From before the rollups were created, without a retention.
         let first = append(dir, today() - 60 * DAY, 3 * 24 * 60, 1.0).await;
-        let s = Session::new(open(dir));
+        let s = session(open(dir));
         let create = "CREATE MATERIALIZED ROLLUP iot.r_1h AS SELECT device, time_bucket(INTERVAL '1 hour', time) AS
                       bucket, sum(value) AS total, count(*) AS n FROM iot.r GROUP BY device, bucket";
         rows(&s, create).await;
@@ -382,7 +387,7 @@ async fn expire(dir: &Path) -> Table {
 /// Whether rollup `iot.r_<width>` answers a query for its buckets.
 async fn used(dir: &Path, width: &str) -> bool {
     let sql = format!("SELECT time_bucket(INTERVAL '{}', time), count(*) FROM iot.r GROUP BY 1", interval(width));
-    let plan = Session::new(open(dir)).sql(&sql).await.unwrap().into_optimized_plan().unwrap();
+    let plan = session(open(dir)).sql(&sql).await.unwrap().into_optimized_plan().unwrap();
     plan.display_indent().to_string().contains(&format!("r_{width}"))
 }
 
@@ -502,6 +507,115 @@ async fn what_an_earlier_release_dropped_is_found_in_the_files() {
             assert_eq!(stored(dir, "1h").await, before, "{case}");
         }
     }
+}
+
+/// A rollback of the raw table takes the buckets of the rows it takes away out of a rollup, and leaves what retention
+/// dropped: recorded, or found in the files where an earlier release dropped it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_of_the_raw_table_leaves_rollups_their_history() {
+    for (recorded, compacted) in [(true, false), (true, true), (false, true)] {
+        let case = format!("recorded: {recorded}, compacted: {compacted}");
+        let widths = ["1h", "7d"];
+        let dir = lake_with_rollups("day", &widths).await;
+        let dir = dir.path();
+        for day in 0..20 {
+            append(dir, today() - day * DAY, 60, 1.0 + day as f64).await;
+            for width in widths {
+                refresh(dir, width).await;
+            }
+        }
+        set_retention(&raw(dir).await, Some("10d")).await;
+        assert_eq!(maintain(dir).await.partitions_dropped, 9, "{case}");
+        if compacted {
+            for width in widths {
+                let rollup = open(dir).table(&format!("iot.r_{width}")).await.unwrap();
+                rollup.maintain(MaintainOptions::default()).await.unwrap();
+            }
+        }
+        if !recorded {
+            without_record(dir);
+        }
+        let good = raw(dir).await;
+        let mut want = vec![];
+        for width in widths {
+            want.push((stored(dir, width).await, latest(dir, width).await));
+        }
+
+        // Wrong readings, in buckets that are there and in new ones, which the rollups take.
+        append(dir, today() - 2 * DAY + 30 * MINUTE, 90, 100.0).await;
+        append(dir, today() + DAY, 60, 100.0).await;
+        for (width, (stored_before, _)) in widths.iter().zip(&want) {
+            refresh(dir, width).await;
+            assert_ne!(stored(dir, width).await, *stored_before, "{case}");
+        }
+        raw(dir).await.rollback(good.metadata().current_snapshot_id().unwrap()).await.unwrap();
+        check_answers(dir, &format!("rolled back, {case}")).await;
+        for (width, (stored_before, latest_before)) in widths.iter().zip(&want) {
+            refresh(dir, width).await;
+            assert_eq!(stored(dir, width).await, *stored_before, "buckets of {width}, {case}");
+            assert_eq!(latest(dir, width).await, *latest_before, "newest buckets of {width}, {case}");
+            check_answers(dir, &format!("{width} refreshed, {case}")).await;
+        }
+    }
+}
+
+/// On a table without a record, a bucket of a time that the raw table has no partition for can be of the rows that a
+/// rollback took away, and isn't kept as one that retention dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_takes_old_readings_out_of_rollups() {
+    let dir = lake_with_rollups("day", &["1h"]).await;
+    let dir = dir.path();
+    let good = append(dir, today() - 2 * DAY, 60, 1.0).await;
+    refresh(dir, "1h").await;
+    let want = stored(dir, "1h").await;
+    append(dir, today() - 50 * DAY, 60, 100.0).await;
+    refresh(dir, "1h").await;
+    assert_ne!(stored(dir, "1h").await, want);
+    without_record(dir);
+    raw(dir).await.rollback(good.metadata().current_snapshot_id().unwrap()).await.unwrap();
+    refresh(dir, "1h").await;
+    assert_eq!(stored(dir, "1h").await, want);
+    assert_eq!(raw(dir).await.contract().dropped_before, None);
+    check_answers(dir, "old readings rolled back").await;
+}
+
+/// A table is rolled back, and forward again to a snapshot whose ancestors have expired: the record of what was rolled back
+/// has them still. A rollup that reflects one of them is computed again without need, and keeps what retention dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollup_that_is_taken_for_rolled_back_keeps_its_history() {
+    let dir = lake_with_rollups("day", &["1h"]).await;
+    let dir = dir.path();
+    for day in 0..20 {
+        append(dir, today() - day * DAY, 60, 1.0 + day as f64).await;
+    }
+    refresh(dir, "1h").await;
+    let mut want = stored(dir, "1h").await;
+    set_retention(&raw(dir).await, Some("10d")).await;
+    assert_eq!(maintain(dir).await.partitions_dropped, 9);
+    let first = raw(dir).await.metadata().current_snapshot_id().unwrap();
+    append(dir, today() + DAY, 60, 2.0).await;
+    refresh(dir, "1h").await;
+    let last = append(dir, today() + DAY + HOUR, 60, 3.0).await.metadata().current_snapshot_id().unwrap();
+    commit_metadata(dir, |m| m["refs"]["keep"] = json!({ "snapshot-id": last, "type": "tag" })).await;
+
+    raw(dir).await.rollback(first).await.unwrap();
+    expire(dir).await;
+    raw(dir).await.rollback(last).await.unwrap();
+    assert!(!used(dir, "1h").await);
+    refresh(dir, "1h").await;
+    want.extend(of_raw(&unrouted(dir).await, "1h").await);
+    assert_eq!(stored(dir, "1h").await, want);
+    assert!(used(dir, "1h").await);
+    check_answers(dir, "rolled forward").await;
+}
+
+/// The newest bucket of each device in rollup `iot.r_<width>`, as its last-value index has it.
+async fn latest(dir: &Path, width: &str) -> Buckets {
+    let s = session(open(dir));
+    let name = format!("iot.r_{width}");
+    assert!(s.lake().table(&name).await.unwrap().last_value_index().is_some(), "{name}");
+    let newest = s.latest(&*name).await.unwrap().select_columns(&["bucket", "device", "total", "n"]).unwrap();
+    gather(&newest.collect().await.unwrap(), &name)
 }
 
 /// An earlier release dropped days, and the retention was made longer or removed since. A late reading of one device

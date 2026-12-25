@@ -3,15 +3,15 @@ number: 44
 title: Benchmark harness: timebench
 area: Benchmarks
 status: in-progress
-updated: 2026-12-24
+updated: 2026-12-25
 versions: []
 related: [8, 45, 46]
-issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326]
+issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 560]
 ---
 
 # 44. Benchmark harness: timebench
 
-**In progress** · updated 2026-12-24 · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Benchmarks against every alternative](milestones/benchmarks.md)
+**In progress** · updated 2026-12-25 · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Benchmarks against every alternative](milestones/benchmarks.md)
 · related: [spec 8](0008-format-versions.md), [spec 45](0045-iiot-benchmark.md), [spec 46](0046-agent-benchmark.md)
 
 ## Summary
@@ -118,7 +118,7 @@ QuestDB, InfluxDB).
   - **Tigris** answers GET, HEAD, PUT and LIST faster than S3 us-east-2 (small GET 37 vs 67 ms, PUT 80 vs 110 ms), but a request for a key that doesn't exist (HEAD or GET 404) takes about 285 ms, against 55 ms on S3. Timelake's reader asks for `vN+1.metadata.json` on every table load, so on Tigris each cold load paid it. A LIST of that exact name answers the same question in about 40 ms; it is the default check on Tigris since P1 ([spec 7](0007-table-head.md)).
   - **Tigris global buckets** are strongly consistent within a region and eventually consistent across regions; a conditional write is decided by the bucket's leader only with `X-Tigris-Consistent: true`. Writers to one table from different regions need that header or a single-region bucket. To verify in the compatibility matrix.
 - **Cold and warm runs reported separately:** cold means no local caches.
-- **Results include:** p50/p99 latency, bytes read, **object-store request counts**, and **estimated $** (per query, per GB ingested, per month of storage).
+- **Results include:** p50/p99 latency, bytes read, **object-store request counts**, and **estimated $** (per query, per GB ingested, per month of storage). Storage is everything that is there. The part that a system deletes by itself later, such as files that wait for running queries, is given beside it and not in the monthly price, for every system.
 - **Configurations:** Every system's configuration and version is committed, in a default and a tuned form (above), and vendors are invited to review.
 - **Harness (built 2026-10-15):** `timebench` in `bench/timebench`, named on its own because it may move to its own repository: only its Timelake adapter knows Timelake. The website explains its method at /benchmarks/timebench. Our own benchmark system, extended over time with new workloads and systems: public benchmarks miss most of what a time-series lake has to do in practice (streaming commits, late data, maintenance, cost), and it isn't limited to Iceberg.
   - A **workload** is data at a named scale, the order its rows arrive in (in stages, each optionally ending at a checkpoint), and its queries (written once with dialect placeholders; a reader-specific version only where its SQL lacks a construct). Now: TSBS IoT (`small`, `standard`, `large`), TSBS DevOps cpu-only (`small`, `standard` = 4,000 hosts) and IIoT ([spec 45](0045-iiot-benchmark.md)).
@@ -127,9 +127,10 @@ QuestDB, InfluxDB).
   - **Under load (2026-10-15):** fresh readers probe each system while it ingests (query latency under writes, and whether they see every finished commit); then 1, 4 and 16 dashboard clients query at once (queries per second, p50/p95/p99). On AWS, every record carries its cost at S3 list prices; machines are not priced yet.
   - **History:** every run is one file in `bench/results/runs/` with the commit, machine, versions and all measurements. The website charts it per target. Runs from before the harness (v0, Tiger Cloud) were converted.
   - `timebench run tsbs-iot --scale small` reproduces a run; `report` and `history` read them back.
+- **End-to-end run on AWS:** `bench/e2e/kinesis.py` deploys the quick start's Kinesis path (`examples/aws-lambda`) in one CloudFormation stack, sends synthetic readings with repeats, unreadable records, and calls that fail after their commit, and passes only if every reading is in the table exactly once, no two function copies report the same table version, and every unreadable record was kept. Missing rows are counted by shard. It reports append lag, commits, retries, requests, and cost, and deletes the stack. Run by hand; results in `bench/results/e2e/`.
 - **Many writers on one table:** `timebench writers` runs N processes that append to one Timelake table at once (closed loop or paced), with a share of batches sent twice, and compares every row with what was sent. It reports commits per second, append latency (p50, p95, maximum), commit attempts, appends that gave up, compaction's share, and requests per commit. Results in `bench/results/writers/`.
 - **What ingest costs the store (2026-12-23):** a run reports write amplification (rows written to data files, merges included, per row appended), files per partition at the peak and at the end, and requests by kind, uploads, and dollars per GB of rows appended. The IIoT workload can let a share of its rows arrive late (`late=20:6`: 20%, up to 6 hours), with even or exponential delays; the weekly run has it as the variant `late`.
-- **A stream of small reads:** `timebench reads` sends a seeded stream (85% one series' latest value, 5% every series', 9% one series' last hour, 1% a long range; popular series far more often) to tables a run left, in one process that keeps its reader open and in a new process per read. It reports p50, p90, and p99 per kind of read, requests and bytes, and the share of blocks from memory, disk, and the store. The baseline is DuckDB on plain Iceberg, and both systems' tables must be in the same state: after their maintenance, unless the run asks for them as ingest left them. The results name the run that made the tables, and their live files and rows. Results in `bench/results/reads/`.
+- **A stream of small reads:** `timebench reads` sends a seeded stream (84% one series' latest value, 1% a machine's last 10 alarms, 5% every series' latest value, 9% one series' last hour, 1% a long range; popular series far more often) to tables a run left, in one process that keeps its reader open and in a new process per read. It reports p50, p90, and p99 per kind of read, requests and bytes, and the share of blocks from memory, disk, and the store. The baseline is DuckDB on plain Iceberg, and both systems' tables must be in the same state: after their maintenance, unless the run asks for them as ingest left them. The results name the run that made the tables, and their live files and rows. Results in `bench/results/reads/`.
 - **Orders of events around a commit (2026-12-23):** a check from outside rather than a benchmark: `timebench orders` holds a writer back at each of its requests in turn, on an S3 server in memory, while others commit, the process ends, an answer is lost, or the table is dropped and created again, and then counts the rows. An order that isn't in the situation it is about fails. It found that a late write of the head, or an expiry, by a writer of a dropped table made the new one unreadable ([#277](https://github.com/polythings/timelake/issues/277), [#293](https://github.com/polythings/timelake/issues/293)); since drops leave a marker ([spec 2](0002-commits.md)), neither does. Open bugs are listed in the check with their issue; whoever fixes one takes it out. With `--writer js`, the writer and a late process are JavaScript (`TableWriter`, `Lake`); that found that the client read a dropped table's version ([#326](https://github.com/polythings/timelake/issues/326)). Two groups are about maintenance: a retention that is held while others append a reading of a new series as old ([#290](https://github.com/polythings/timelake/issues/290)), and a rollup that is refreshed after a rollback of its table, beside a refresh from before it ([#405](https://github.com/polythings/timelake/issues/405)). They compare the last-value index with the rows, too. `bench/tests` runs a small set of both, with tables that expire metadata sooner; all of them run before a release.
 - **Beside the last release (2026-12-24):** `timebench compat` lets this version and the last release, from PyPI and npm, use the same tables in turns ([spec 8](0008-format-versions.md)). PyIceberg reads the files after each write, by field id, as a judge that knows nothing of Timelake. Another program can change the table in between (names, wider types, new and dropped columns and fields, settings, rows of its own, rows it deletes or gives to another device under a rollup, and the rollup's own files, written again), and a retention can be made longer, shorter, or removed while a rollup keeps the history. A table can be dropped and created again while the last release goes on writing to the old one. What is found goes into issues, and stays in the check's list of known problems until it is fixed.
 - **Weekly regression run (decided 2026-10-15):** `bench/profiles/weekly.toml` every Monday (and `iiot.toml`, industrial IoT, every Thursday, so each fits in a day: every system on local disk, then the lake systems on S3, since 2026-10-20) on one fixed instance in us-east-2 (c8gd.2xlarge, local NVMe), started by a GitHub Actions workflow through a role limited to that instance. The instance stops itself when done; an hourly job commits finished runs, so a run may take longer than a GitHub job. When AWS has no capacity for the instance, the start asks again every 15 minutes for up to 5 hours. Same workloads, scales and pinned competitor versions each week, so changes in the history come from Timelake. No benchmark runs in CI.
@@ -144,13 +145,15 @@ Full results: [`bench/results/BASELINE.md`](../bench/results/BASELINE.md).
   - The lake engines are **4–44× faster on analytics** and use **14× less storage** (vs. *uncompressed* TimescaleDB).
 - **Sorted, day-partitioned Iceberg beat unsorted Parquet** in DuckDB (`last-loc` 2× faster). This validates time-aware layout and compaction.
 - **DuckDB pitfall:** `time_bucket(INTERVAL '1 day', timestamptz)` is ~130× slower than `INTERVAL '24 hours'` ([spec 28](0028-function-library.md)).
+- **DuckDB's first runs over Parquet files and Iceberg tables in these results are too high**, by 125 to 250 ms when
+  repeated ([#560](https://github.com/polythings/timelake/issues/560)): the script loaded PyArrow while the clock ran.
 - **Object storage (RustFS + 20 ms per request, [`OBJECT_STORAGE.md`](../bench/results/OBJECT_STORAGE.md)):**
   - First runs are 2.7–6.4× slower than local disk.
   - Repeat speed depends on in-process caching: DuckDB caches, DataFusion/Polars don't. → The reader cache is a priority.
   - Iceberg metadata adds round trips. → Catalog-side planning matters.
   - The latest-value query downloads ~165 MB.
 - **Parquet vs Vortex ([`VORTEX.md`](../bench/results/VORTEX.md)):** Vortex is faster locally (2.4–4× on single-device queries), at parity to slower on object storage (more requests), and not smaller in our layout. → D16.
-- **DataFusion (Rust) vs DuckDB on object storage:** DataFusion was faster on first runs (TSBS 0.29 s vs 0.35 s; single-device 0.12 s vs 0.22 s) but slower on repeats (DuckDB caches file data). → D3 plus a Timelake data cache.
+- **DataFusion (Rust) vs DuckDB on object storage:** DataFusion was slower on repeats (DuckDB caches file data). Which is faster on first runs can't be told (TSBS 0.29 s vs 0.35 s, single-device 0.12 s vs 0.22 s, DuckDB's too high). → D3 plus a Timelake data cache.
 - **Parquet filter pushdown** in DataFusion is 1.2–1.6× *slower* on object storage (extra range requests) and slightly faster locally. Enable it per query shape.
 - **Real S3 (2026-10-13, laptop → us-east-2, [`S3.md`](../bench/results/S3.md)):**
   - Right after 1,728 five-minute commits, TSBS queries take **1.5 s on Timelake** vs 3.3 s on Lance and 20–22 s on naive Iceberg and **real S3 Tables**, with 65 requests per query vs 1,500–2,800.
@@ -207,6 +210,7 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-10-20: default and tuned runs of every system decided (D23); work in #147–#153.
 - 2026-10-20: default and tuned lake systems (#149): tuning statements and tuned queries in the harness.
 - 2026-10-20: default and tuned database servers (#150–#153), measured on IIoT.
+- 2026-12-23: the Kinesis quick start runs end to end on AWS (`bench/e2e`); its first long run lost rows (#256).
 - 2026-12-23: a benchmark of many writers on one table (`timebench writers`).
 - 2026-12-23: the weekly start waits for capacity: on 2026-12-21 AWS had none and the week had no run.
 - 2026-12-23: write amplification, requests per GB, files per partition, and rows that arrive late (#64).
@@ -219,3 +223,17 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-12-24: the orders of events with the JavaScript writer (`timebench orders --writer js`, #300).
 - 2026-12-24: a retention and a rollup's refresh in the orders of events, with the last-value index compared (`timebench orders`).
 - 2026-12-24: results name the build of Timelake by its SHA-256: all builds between two releases have one version.
+- 2026-12-24: the newest rows that meet a condition, which 0.7.0 gets wrong on object storage (#416): in `timebench compat` a silent device and rare alarms, in `timebench reads` a machine's last alarms.
+- 2026-12-24: runs record how much of the storage the system deletes by itself later, and their five slowest commits (#436).
+- 2026-12-24: CI and the runs on AWS reserve the benchmark's ports, which an outgoing connection could hold by chance.
+- 2026-12-24: for the slowest commits, runs on Linux record what the machine waited for (#436).
+- 2026-12-25: a system without results in a run is named on the website, with the error, and in the pull request with new runs. ClickHouse and QuestDB had been missing from the `iiot` runs with default settings since 2026-10-22.
+- 2026-12-25: the benchmark's ports are below 32768, where no outgoing connection can have one. Reserving them came too
+  late in CI: the runner is connected before a job's first step.
+- 2026-12-25: ClickHouse and QuestDB start in the runs with default settings, which had only errors for them since October.
+- 2026-12-25: a scheduled run that fails or breaks off is noticed: the workflow looks for the mark that it leaves at its
+  end, and warns about run files without an end record.
+- 2026-12-25: the Kinesis quick start lost nothing on AWS with main, in two runs (`bench/results/e2e/`).
+- 2026-12-25: all cases of `timebench compat` run once a week, not only those that CI runs for each pull request.
+- 2026-12-25: two faults that measured every reader but Timelake's own too long (#560): the results are marked, from
+  `bench/results/faults.json`.

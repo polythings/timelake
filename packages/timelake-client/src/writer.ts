@@ -45,6 +45,11 @@ export interface Store {
    * closes a connection that was used before; with `keepalive: false` it doesn't.
    */
   putIfAbsent(key: string, body: Uint8Array): Promise<boolean>
+  /**
+   * Every object whose key starts with `prefix`, in any order. The prefix can end within a name (`…/metadata/v`). In a
+   * store that lists whole directories only, as an S3 directory bucket does, list the directory (up to the last `/`),
+   * and leave out the other keys.
+   */
   list(prefix: string): Promise<StoredObject[]>
   /**
    * Deletes objects; a missing one is no error. Don't send a request again that failed or timed out: the store may have
@@ -60,8 +65,14 @@ export interface Store {
 }
 
 export interface AppendRowsOptions {
-  /** Idempotency key: appending the same batch id twice commits once, as long as the first snapshot is kept. */
+  /** Idempotency key: appending the same batch id twice commits once, as long as the table knows the id (`batch-id-retention`, 7 days). */
   batchId?: string
+  /**
+   * The ids of several batches that the rows are. They are committed together. If the table knows them all, the append
+   * is a duplicate. If it knows some of them, nothing is written, and the error has those as `knownBatchIds`: append the
+   * rows of the others.
+   */
+  batchIds?: string[]
   /** Extra snapshot summary properties. */
   properties?: Record<string, string>
   /** Run maintenance after the append (default: the table's `auto-maintain`, on unless turned off). */
@@ -95,6 +106,10 @@ export interface MaintainReport {
   filesUnmatched: string[]
   partitionsDropped: number
   filesDropped: number
+  /** Rows of the files that retention dropped, with those that a later row for the same series and time had replaced. */
+  rowsDropped: number
+  /** Always empty here: the engine finds out what Timelake 0.7.0 dropped, the WebAssembly writer doesn't. */
+  partitionsTakenForDropped: string[]
   /** Always 0 here: the engine refreshes rollups, the WebAssembly writer doesn't. */
   rollupsRefreshed: number
   /** Always 0 here, as `rollupsRefreshed`. */
@@ -112,6 +127,11 @@ export interface MaintainReport {
   objectsKept: number
   /** Files no snapshot uses any more in another store than the table, where another engine added them from: left alone. */
   objectsOutside: number
+  /**
+   * Files with batch ids that another program had deleted, now replaced by empty ones: the batches that were in them
+   * count as new. Only a run by itself looks for them, not the maintenance after an append.
+   */
+  batchIdFilesLost: number
   /** Time the run took. */
   seconds: number
   /** The table version after maintenance. */
@@ -274,8 +294,8 @@ function rowsJson(rows: readonly Record<string, unknown>[]): string {
  * Appends run the engine's write path: rows aligned to the table's schema, given an insertion
  * time, sorted by series and time, deduplicated within the append, and written as one Parquet file
  * per time partition, then committed with the last-value index and the head updated. Timestamps
- * in rows are Dates, ISO strings, or epoch milliseconds (millisecond precision); pass an Arrow
- * IPC stream for microseconds.
+ * in rows are Dates, ISO strings (up to microseconds), or epoch milliseconds. A value that its
+ * column can't hold as it is, such as 1.7 for a `bigint`, is an error.
  */
 export class TableWriter {
   readonly location: string

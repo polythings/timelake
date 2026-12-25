@@ -19,6 +19,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::history::RolledBack;
+use crate::ingest_state::Stored;
 use crate::keys::KeyIds;
 use crate::name::TableName;
 use crate::value::{
@@ -118,12 +119,16 @@ pub enum Kind {
     HeadFormat,
     /// A semantic version, `MAJOR.MINOR.PATCH`.
     Version,
+    /// The location of a file.
+    Location,
     /// A rollup's aggregates, as JSON ([`crate::rollup::Aggregate`]).
     RollupAggregates,
     /// The field ids of the key columns, as JSON ([`KeyIds`]).
     KeyIds,
     /// Ranges of sequence numbers ([`RolledBack`]).
     SequenceRanges,
+    /// The state of an ingestion, as JSON ([`crate::ingest_state`]).
+    IngestState,
 }
 
 impl Kind {
@@ -136,7 +141,7 @@ impl Kind {
     pub fn check(self, value: &str) -> Result<()> {
         let s = value.trim();
         match self {
-            Self::Column | Self::HeadFormat => non_empty(s),
+            Self::Column | Self::HeadFormat | Self::Location => non_empty(s),
             Self::RollupAggregates => crate::rollup::parse_aggregates(s).map(drop),
             Self::Columns => list(s, non_empty, "must name a column"),
             Self::TableName => parses::<TableName>(s),
@@ -153,6 +158,7 @@ impl Kind {
             Self::Version => parses::<FormatVersion>(s),
             Self::KeyIds => parses::<KeyIds>(s),
             Self::SequenceRanges => parses::<RolledBack>(s),
+            Self::IngestState => parses::<Stored>(s),
         }
     }
 }
@@ -173,7 +179,8 @@ impl fmt::Display for Kind {
             Self::OneOf { names, .. } => return f.write_str(&names()),
             Self::HeadFormat => "codec name or none",
             Self::Version => "semantic version",
-            Self::RollupAggregates | Self::KeyIds => "JSON",
+            Self::Location => "file location",
+            Self::RollupAggregates | Self::KeyIds | Self::IngestState => "JSON",
             Self::SequenceRanges => "ranges",
         })
     }
@@ -577,6 +584,24 @@ pub static SETTINGS: &[Setting] = &[
                       their snapshots expire.",
     },
     Setting {
+        name: "batch-id-retention",
+        kind: Kind::DurationOrOff,
+        default: DefaultValue::Value("7d"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "How long a batch id is known after its snapshot has expired, counted from its commit: an append \
+                      with a known id writes nothing. `off` forgets it with the snapshot.",
+    },
+    Setting {
+        name: "max-batch-ids",
+        kind: Kind::Count,
+        default: DefaultValue::Value("100000"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "Batch ids of expired snapshots kept at most (and at most 4 MiB of them); the oldest go first. \
+                      Each process that appends with batch ids loads them.",
+    },
+    Setting {
         name: "head-format",
         kind: Kind::HeadFormat,
         default: DefaultValue::Value("arrow"),
@@ -593,6 +618,18 @@ pub static SETTINGS: &[Setting] = &[
         since: "0.3.0",
         description: "Room in the head for the last-value index, then the Parquet footers of the newest files \
                       (1 MiB). What doesn't fit is read separately.",
+    },
+    Setting {
+        name: "head-read-bytes",
+        kind: Kind::Bytes,
+        default: DefaultValue::Value("4194304"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "The most bytes of manifests that `TableWriter` in the TypeScript client reads for the head \
+                      after a commit (4 MiB, about 10,000 data files), if it opened the table when there was no head \
+                      of the newest version. After an outdated head it reads only what was added since, whatever the \
+                      size of the table. If that is more than this, it writes no head, deletes an older one, and \
+                      the first queries take longer. `0` reads nothing.",
     },
     Setting {
         name: "keep-snapshots-until",
@@ -659,6 +696,18 @@ pub static SETTINGS: &[Setting] = &[
                       every query. This process's own commits are seen at once, and writers always check.",
     },
     Setting {
+        name: "commit-timeout",
+        kind: Kind::Duration,
+        default: DefaultValue::Value("1m"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "How long a commit may begin new attempts while other writers commit first. An attempt under way \
+                      by then is finished. If it loses as well, the commit fails with a conflict, and nothing is \
+                      committed. `0s` makes one attempt. A writer that something else stops after a time, such as a \
+                      serverless function, needs a value well below that time. The maintenance in an append makes \
+                      commits of its own, each with this time.",
+    },
+    Setting {
         name: "rollups",
         kind: Kind::TableNames,
         default: DefaultValue::Unset("none"),
@@ -712,6 +761,16 @@ pub static SETTINGS: &[Setting] = &[
         description: "On a rollup: its aggregates, each an output column, a function, and the column it reads.",
     },
     Setting {
+        name: "rollup-created-after",
+        kind: Kind::Count,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "On a rollup: the sequence number of the raw table's snapshot when the rollup was created. After \
+                      another program wrote to the rollup, it tells whether the raw table has a record of all \
+                      partitions that were dropped since.",
+    },
+    Setting {
         name: "key-field-ids",
         kind: Kind::KeyIds,
         default: DefaultValue::Derived("taken from the table's first sort order if absent"),
@@ -719,6 +778,24 @@ pub static SETTINGS: &[Setting] = &[
         since: "0.8.0",
         description: "The Iceberg field ids of the series key, the time column, and the insertion-time column. They stay \
                       the same when another program renames a column.",
+    },
+    Setting {
+        name: "batch-id-record",
+        kind: Kind::Location,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "The file with the batch ids of expired snapshots. Expiry writes it.",
+    },
+    Setting {
+        name: "ingest-state",
+        kind: Kind::IngestState,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "What an ingestion keeps in the table, such as the numbers of its batches, and the sequence number \
+                      of the snapshot that has it, too. Every commit writes it. It is for when that snapshot has \
+                      expired, and later commits were made by another engine.",
     },
     Setting {
         name: "format-version",
@@ -801,7 +878,12 @@ mod tests {
             property::WINDOW_SERIES_ORDER,
             property::HEAD_FORMAT,
             property::HEAD_INLINE_BYTES,
+            property::HEAD_READ_BYTES,
             property::KEEP_SNAPSHOTS_UNTIL,
+            property::BATCH_ID_RETENTION,
+            property::MAX_BATCH_IDS,
+            property::BATCH_ID_RECORD,
+            property::INGEST_STATE,
             property::FORMAT_VERSION,
             property::KEY_FIELD_IDS,
             property::ROLLUPS,
@@ -811,8 +893,10 @@ mod tests {
             property::ROLLUP_SOURCE,
             property::ROLLUP_BUCKET,
             property::ROLLUP_AGGREGATES,
+            property::ROLLUP_CREATED_AFTER,
             property::ROLLUP_REFRESH_INTERVAL,
             property::VERSION_CHECK_INTERVAL,
+            property::COMMIT_TIMEOUT,
             property::DATA_PAGE_ROWS,
             property::FLOAT_ENCODING,
             property::MEMORY_LIMIT,
@@ -822,7 +906,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 43, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 50, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

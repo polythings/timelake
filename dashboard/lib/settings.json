@@ -325,6 +325,30 @@
   },
   {
     "default": {
+      "value": "7d"
+    },
+    "description": "How long a batch id is known after its snapshot has expired, counted from its commit: an append with a known id writes nothing. `off` forgets it with the snapshot.",
+    "kind": "duration or off",
+    "levels": ["table"],
+    "name": "batch-id-retention",
+    "property": "timelake.batch-id-retention",
+    "since": "0.8.0",
+    "sql": "timelake.batch_id_retention"
+  },
+  {
+    "default": {
+      "value": "100000"
+    },
+    "description": "Batch ids of expired snapshots kept at most (and at most 4 MiB of them); the oldest go first. Each process that appends with batch ids loads them.",
+    "kind": "count",
+    "levels": ["table"],
+    "name": "max-batch-ids",
+    "property": "timelake.max-batch-ids",
+    "since": "0.8.0",
+    "sql": "timelake.max_batch_ids"
+  },
+  {
+    "default": {
       "value": "arrow"
     },
     "description": "Format of the head object (`metadata/timelake-head`): `arrow`, `json`, a registered codec, or `none` for no head.",
@@ -346,6 +370,18 @@
     "property": "timelake.head-inline-bytes",
     "since": "0.3.0",
     "sql": "timelake.head_inline_bytes"
+  },
+  {
+    "default": {
+      "value": "4194304"
+    },
+    "description": "The most bytes of manifests that `TableWriter` in the TypeScript client reads for the head after a commit (4 MiB, about 10,000 data files), if it opened the table when there was no head of the newest version. After an outdated head it reads only what was added since, whatever the size of the table. If that is more than this, it writes no head, deletes an older one, and the first queries take longer. `0` reads nothing.",
+    "kind": "bytes",
+    "levels": ["table"],
+    "name": "head-read-bytes",
+    "property": "timelake.head-read-bytes",
+    "since": "0.8.0",
+    "sql": "timelake.head_read_bytes"
   },
   {
     "default": {
@@ -421,6 +457,18 @@
   },
   {
     "default": {
+      "value": "1m"
+    },
+    "description": "How long a commit may begin new attempts while other writers commit first. An attempt under way by then is finished. If it loses as well, the commit fails with a conflict, and nothing is committed. `0s` makes one attempt. A writer that something else stops after a time, such as a serverless function, needs a value well below that time. The maintenance in an append makes commits of its own, each with this time.",
+    "kind": "duration",
+    "levels": ["table"],
+    "name": "commit-timeout",
+    "property": "timelake.commit-timeout",
+    "since": "0.8.0",
+    "sql": "timelake.commit_timeout"
+  },
+  {
+    "default": {
       "unset": "none"
     },
     "description": "On a raw table: its rollups, comma-separated. `CREATE` and `DROP MATERIALIZED ROLLUP` keep it.",
@@ -493,6 +541,18 @@
   },
   {
     "default": {
+      "unset": "none"
+    },
+    "description": "On a rollup: the sequence number of the raw table's snapshot when the rollup was created. After another program wrote to the rollup, it tells whether the raw table has a record of all partitions that were dropped since.",
+    "kind": "count",
+    "levels": [],
+    "name": "rollup-created-after",
+    "property": "timelake.rollup-created-after",
+    "since": "0.8.0",
+    "sql": "timelake.rollup_created_after"
+  },
+  {
+    "default": {
       "derived": "taken from the table's first sort order if absent"
     },
     "description": "The Iceberg field ids of the series key, the time column, and the insertion-time column. They stay the same when another program renames a column.",
@@ -502,6 +562,30 @@
     "property": "timelake.key-field-ids",
     "since": "0.8.0",
     "sql": "timelake.key_field_ids"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "The file with the batch ids of expired snapshots. Expiry writes it.",
+    "kind": "file location",
+    "levels": [],
+    "name": "batch-id-record",
+    "property": "timelake.batch-id-record",
+    "since": "0.8.0",
+    "sql": "timelake.batch_id_record"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "What an ingestion keeps in the table, such as the numbers of its batches, and the sequence number of the snapshot that has it, too. Every commit writes it. It is for when that snapshot has expired, and later commits were made by another engine.",
+    "kind": "JSON",
+    "levels": [],
+    "name": "ingest-state",
+    "property": "timelake.ingest-state",
+    "since": "0.8.0",
+    "sql": "timelake.ingest_state"
   },
   {
     "default": {

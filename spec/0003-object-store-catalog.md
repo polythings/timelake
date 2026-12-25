@@ -3,14 +3,14 @@ number: 3
 title: Object-store catalog
 area: Tables and storage
 status: done
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [0.1.0, unreleased]
 related: [2, 7, 32]
 ---
 
 # 3. Object-store catalog
 
-**Done** · updated 2026-12-24 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
+**Done** · updated 2026-12-25 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
 · related: [spec 2](0002-commits.md), [spec 7](0007-table-head.md), [spec 32](0032-rest-catalog.md)
 
 ## Summary
@@ -27,6 +27,15 @@ concurrent writers need nothing but the bucket.
 - **Readers:** plain DuckDB `iceberg_scan('<table dir>')` and Spark's HadoopCatalog read the newest version through
   the hint. The Timelake reader finds it with a listing or the head ([spec 7](0007-table-head.md)).
 - **Lake:** a lake is a prefix in a bucket; `timelake-tables.json` lists its tables.
+- **Namespaces** are the lake's directories. `<namespace>/timelake-namespace.json` is there for one that was created or
+  dropped through the REST catalog, which alone reads it ([spec 32](0032-rest-catalog.md)).
+- **Locations (2026-12-25)** have the path as it is, not percent-encoded: `file:///data/a b`. PyIceberg 0.12 and DuckDB 2.0
+  write them like that, and take an encoded one for a folder with `%20` in its name. So a local path, or a prefix in a
+  bucket, goes into the metadata as it was given, and a `file://` or `http(s)://` URL without its encoding. Timelake 0.7.0
+  and older encoded the path, and wrote to the folder with the encoded name (#323). If only that one has tables, the lake
+  opens it and gives a warning. In a bucket, that would cost requests, so there it doesn't look.
+- **Listings** have the prefix as S3 signs it, a space as `%20`. `object_store` sends a `+` and signs `%20` (0.13.2, and
+  0.14.3 too). Amazon S3 accepts both, RustFS answers 403.
 - **Dropping a table (2026-12-24)** is a commit: it puts a marker, a small JSON file, as `vN+1.metadata.json`, where N
   is the highest version there. The marker stays, and so does the hint, which names it. All other files are deleted.
   The next `create_table` of that name starts at N+2. So no version number is used twice under a name, and a file, a
@@ -37,17 +46,54 @@ concurrent writers need nothing but the bucket.
      Only the name counts, not which table an earlier call was about: if there is a new one by then, that is dropped.
   2. List the versions. If one of the same table is above the marker, the number was free because expiry had deleted
      that version: remove the marker and start again, bound to the `table-uuid` seen first, for at most ten rounds. If
-     a table of another `table-uuid` is there, the first one was dropped by someone else, and this one stays.
-     The `table-uuid` is known for one call only.
-  3. List the files to delete, then the versions, and stop if one is above the marker. In this order: a file of the next
-     table is there only after that table's first version, so with none above, no such file is among those listed. The
-     head is the exception, as it has the same name for every table: a drop can delete the one that the next table has
-     just written. That costs its readers requests until its next commit.
+     a table of another `table-uuid` is there, the first one was dropped by someone else, and this one stays, with its
+     files, also if it was dropped by then without them. Whether the files of the first one are gone is looked up as
+     in step 3. The `table-uuid` is known for one call only.
+  3. List the files to delete, then the versions. In this order: a file of the next table is there only after that
+     table's first version, so with none above the marker, no such file is among those listed. The head is the
+     exception, as it has the same name for every table: a drop can delete the one that the next table has just written.
+     That costs its readers requests until its next commit. With a version above the marker, the drop deletes nothing,
+     and what is left of the old table stays beside the next one until that is dropped. A drop that says it is done has
+     to be right, so it looks at the files again:
+     - Those listed before the next table was there are the old table's, and so are the versions below the marker. If
+       one of them is still there, the drop is an error that says so.
+     - Other names don't say which of the two tables they are of. If there are such files, it is an error, too: the
+       files of the old table *may* still be there.
+     - If there are neither, the drop is done: another process has deleted them.
   4. Write the hint, then delete the versions, the oldest first, and then the other files. A process that has version K
      open takes it for the newest one if K is there and K+1 isn't. They go in groups, in order: 1,000 with one request
      on S3, 256 on Azure, and 10 side by side elsewhere. If the drop is killed while a group goes, such a process can
      read the old table until someone drops it again. Its commits fail. With one version after the other, a drop
      took 36 requests with 21 metadata files and 115 with 101, most of them in sequence. It takes 15 now with either.
+- **Whose files a drop deletes:** with a version or a marker there, the directory is Timelake's, and all files in it
+  go, also those of other engines, which write to the table under names of their own. With neither, it can be another
+  program's: a table of another Iceberg catalog, or plain Parquet files. If a file has a name that Timelake doesn't
+  give (`layout::is_timelakes`), the drop deletes nothing and is an error, and so is creating a table there, which would
+  make the directory Timelake's. Files whose names start with a dot or an underscore don't count, as file managers
+  leave some. If all are Timelake's by name, they are what a drop by 0.7.0 left, or a writer that came too late: a drop
+  deletes them, and a new table can be created beside them.
+- **Dropping a table without its files (2026-12-25),** as `DROP TABLE` in another engine does through the REST catalog
+  ([spec 32](0032-rest-catalog.md)), is the first two steps and the hint. The marker says so (`timelake-files-kept`),
+  and every file stays. The next table under the name has nothing to do with them, and nothing deletes them but a drop
+  that deletes files: `timelake drop`, or a purge through the REST catalog, of the name as it is then or of a later
+  table. If the table was dropped without its files already, such a drop puts another marker, which says that they are
+  gone, and then deletes them. So for each thing that deletes in a table's directory:
+
+  | What deletes | Files kept of an earlier table |
+  |---|---|
+  | Expiry of snapshots, after a compaction or retention took files out of them | Deletes what only its own table's expired snapshots used: none of them |
+  | Lists of files that wait to be deleted (`timelake-expired-*`, [spec 20](0020-compaction.md)) | Each names its table's `table-uuid`. Those of another table stay, and so do their files. Each is read at every maintenance to see that ([#504](https://github.com/polythings/timelake/issues/504)) |
+  | Expiry of old metadata files | Goes down to the newest marker. If that one says that files are kept, all below it stay |
+  | A commit or an append that failed | Deletes the files it wrote itself, unless its version was the table's before the drop, or may have been ([spec 2](0002-commits.md)) |
+  | A create that finds the table dropped already | Leaves its first version |
+  | The hint and the head | The next table replaces them: every table has them under the same names |
+  | A pipeline that saves the state of its rules (`ingest/<pipeline>/rules/<table-uuid>/`, [spec 36](0036-ingest-and-rules.md)) | Each table's is under its own `table-uuid`. The next table's pipeline neither reads nor deletes that of the old one |
+  | A drop with files | Deletes everything in the directory |
+  | A clean-up of stray files ([#50](https://github.com/polythings/timelake/issues/50), not built) | Has to leave all that is older than the newest marker that says so |
+
+  No file of the next table has the name of a kept one: they have UUIDs in their names, or a version number, and the
+  numbers go on. The last version's metadata file stays with the rest, so the drop can be taken back
+  ([#500](https://github.com/polythings/timelake/issues/500)).
 - **Creating a table** puts version 1, or the one after the marker, and lists the versions before it says that the table
   exists, as a commit does: if the marker of a newer drop is there, it tries again above that one. A put that was refused
   or failed is read back. If there is a table without a hint, as after a create that crashed, `create_table` writes the
@@ -58,6 +104,13 @@ concurrent writers need nothing but the bucket.
   process each time), it takes 350 ms instead of 330 with 3 versions per table, and 455 ms instead of 335 with 51.
 - **Stores:** any store with conditional writes, and listings that show a file as soon as it is written: S3, GCS, Azure, R2, Tigris, MinIO, RustFS, local disk. HTTPS for
   reading only.
+- **Listing by directory (2026-12-25):** S3 directory buckets (S3 Express One Zone) refuse a prefix that doesn't end in `/`
+  and a start, and list in no order. The versions of a table are listed with the prefix `metadata/v` elsewhere, and there
+  with `metadata/`, from which the engine picks them: storage option `timelake_list_prefix` (`name` or `directory`),
+  by default `directory` for buckets whose names end in `--x-s3` or `--xa-s3`. One request gives up to 1,000 files, and
+  `metadata/` has about 4 per commit of the last hour, so a commit with 10,000 of them takes 10 LISTs, in sequence.
+  Nothing relies on the order of a listing, on any store: `v10` comes before `v9` in every one. A HEAD for `vN+1` can't
+  replace the listing after a commit ([spec 2](0002-commits.md)).
 - **Testing the store:** before an opened lake creates its first table in object storage, it writes an object of its
   own (`<namespace>/<uuid>.probe`) twice and deletes it. If the store takes the second write, or answers that it has no
   conditional writes, the create fails and names the store. The object isn't one of the table's files, and lies beside
@@ -79,8 +132,6 @@ concurrent writers need nothing but the bucket.
 
 ## Open questions and issues
 
-- [#352](https://github.com/polythings/timelake/issues/352): `drop_table` deletes files that aren't Timelake's in a
-  directory without a table.
 - [#353](https://github.com/polythings/timelake/issues/353): every dropped name costs two requests in each `tables()`,
   `create_table`, and `drop_table`.
 
@@ -97,3 +148,15 @@ concurrent writers need nothing but the bucket.
   all look for, and the put-if-absent decides between them. The marker doesn't have the old table's id under the key
   `table-uuid`, so that a Timelake which checks its commits, but doesn't know markers, can't take it for a version of
   the table.
+- 2026-12-24: without a version or a marker, a drop deletes nothing if there are files of another program, and no table
+  is created beside them (#352).
+- 2026-12-25: dropping a table without its files, for the REST catalog. Considered: refusing a drop that doesn't ask for
+  a purge. It would break the ordinary `DROP TABLE` of every engine, since none asks for one by default.
+- 2026-12-25: a drop that finds a new table before it has deleted the old one's files fails and says that they are still
+  there, or that it can't tell. Before, it returned as if they were gone. Considered: going by the time that the store
+  gives each file. It has whole seconds on S3, and a table can be created in the second of the drop.
+- 2026-12-25: tables in S3 directory buckets, which list whole directories only (#451). Tested by hand in a real one,
+  with one writer and with six: 280 appends, none failed, no rows missing.
+- 2026-12-25: a warehouse is in the folder that was named, whatever characters its path has (#323). Considered: refusing
+  such paths for new warehouses, and moving old ones, whose metadata has the paths of all files. PyIceberg 0.12 and
+  DuckDB 2.0 read tables in such folders, except for `#` and `?` (PyIceberg), and `"` (DuckDB).

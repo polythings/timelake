@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::SchemaRef;
@@ -8,17 +9,20 @@ use futures::future::{BoxFuture, Shared};
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestContentType, ManifestFile,
-    ManifestStatus, NestedFieldRef, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata, TableMetadataBuilder,
-    Type,
+    ManifestStatus, NestedFieldRef, NullOrder, PrimitiveLiteral, PrimitiveType, SnapshotRef, SortDirection, SortField,
+    SortOrderRef, TableMetadata, TableMetadataBuilder, Transform, Type,
 };
 use timelake_format::columns::{NAME_MAPPING, TableColumns};
-use timelake_format::commit::{ManifestCounts, VersionId, count_rows, is_table, rows_uncounted, table_uuid_in};
+use timelake_format::commit::{
+    ManifestCounts, PastSnapshot, VersionId, by_field_id_after, count_rows, is_table, rows_uncounted, table_uuid_in,
+};
 use timelake_format::iceberg as shared;
-use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema};
+use timelake_format::keys::{ColumnHistory, PastColumn, PastPartitionSpec, PastSchema, PastSortOrder};
 use timelake_format::maintain::Owner;
 
 use crate::TableName;
-use crate::contract::{Chunk, Contract};
+use crate::commit::history;
+use crate::contract::Contract;
 use crate::error::{Error, Result};
 use crate::footer::FileColumns;
 use crate::lake::Lake;
@@ -99,8 +103,8 @@ pub struct LiveEntry {
 }
 
 impl LiveEntry {
-    /// The file's lowest and highest value of the column with field id `id`: `None` where the manifest entry has none, and
-    /// for a float column that may hold NaN ([`Self::has_no_nan`]).
+    /// The file's lowest and highest value of the column with field id `id`: `None` where the manifest entry has none,
+    /// and for a float column that may hold NaN ([`Self::has_no_nan`]).
     pub(crate) fn bounds(&self, id: i32) -> (Option<&Datum>, Option<&Datum>) {
         let covers = |bound: &&Datum| {
             let float = matches!(bound.data_type(), PrimitiveType::Float | PrimitiveType::Double);
@@ -116,6 +120,13 @@ impl LiveEntry {
         self.data_file.nan_value_counts().get(&id) == Some(&0)
     }
 
+    /// How many of the file's rows have a value in the column with field id `column` (all for `None`). `None` if the
+    /// manifest entry doesn't tell.
+    pub(crate) fn values(&self, column: Option<i32>) -> Option<u64> {
+        let rows = self.data_file.record_count();
+        column.map_or(Some(rows), |id| Some(rows.saturating_sub(*self.data_file.null_value_counts().get(&id)?)))
+    }
+
     /// The file's lowest and highest value of the time column, field `time_id`, as its manifest
     /// entry records them; `None` where it doesn't.
     pub(crate) fn time_bounds(&self, time_id: i32) -> (Option<i64>, Option<i64>) {
@@ -124,6 +135,15 @@ impl LiveEntry {
             _ => None,
         };
         (bound(self.data_file.lower_bounds()), bound(self.data_file.upper_bounds()))
+    }
+
+    /// Whether all rows of the file have a time in `range`, or none has. `None` if some have, or if its bounds of the
+    /// time column, field `time_id`, don't tell.
+    pub(crate) fn is_within(&self, time_id: Option<i32>, range: &Range<i64>) -> Option<bool> {
+        let (Some(first), Some(last)) = self.time_bounds(time_id?) else { return None };
+        let none = last < range.start || range.end <= first;
+        let all = range.start <= first && last < range.end;
+        (none || all).then_some(all)
     }
 
     /// The entry as `timelake_format` records it (bounds in Iceberg's single-value encoding), for
@@ -232,6 +252,20 @@ fn past_column(f: &NestedFieldRef) -> PastColumn {
     }
 }
 
+/// `None` if a data file can't name the order: its id doesn't fit there.
+fn past_sort_order(order: &SortOrderRef) -> Option<PastSortOrder> {
+    let ascending = |f: &SortField| {
+        f.transform == Transform::Identity
+            && f.direction == SortDirection::Ascending
+            && f.null_order == NullOrder::First
+    };
+    Some(PastSortOrder {
+        id: i32::try_from(order.order_id).ok()?,
+        columns: order.fields.iter().map(|f| f.source_id).collect(),
+        ascending: order.fields.iter().all(ascending),
+    })
+}
+
 /// The columns of a table with `metadata`, now and in earlier schemas.
 pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
     let mut schemas: Vec<_> = metadata
@@ -241,15 +275,15 @@ pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
     schemas.sort_by_key(|s| s.id);
     let mut orders: Vec<_> = metadata.sort_orders_iter().collect();
     orders.sort_by_key(|o| o.order_id);
-    // The first one, as the first sort order: another engine may have added others.
-    let partition = metadata.partition_specs_iter().min_by_key(|s| s.spec_id());
-    let mut fields = partition.iter().flat_map(|s| s.fields());
-    let time = fields.find(|f| Chunk::from_transform(&f.transform.to_string()).is_some());
+    let partition_specs = metadata.partition_specs_iter().map(|spec| PastPartitionSpec {
+        id: spec.spec_id(),
+        fields: spec.fields().iter().map(|f| (f.source_id, f.transform.to_string())).collect(),
+    });
     ColumnHistory {
         schemas,
         current: metadata.current_schema_id(),
-        sort_orders: orders.iter().map(|o| o.fields.iter().map(|f| f.source_id).collect()).collect(),
-        partition_time: time.map(|f| f.source_id),
+        sort_orders: orders.into_iter().filter_map(past_sort_order).collect(),
+        partition_specs: partition_specs.collect(),
     }
 }
 
@@ -432,6 +466,43 @@ impl Table {
         Some(self.version.metadata.current_schema().field_by_name(time)?.id)
     }
 
+    /// The field id of the insertion-time column, if the table has one.
+    pub(crate) fn ingest_time_field_id(&self) -> Option<i32> {
+        let inserted = self.version.contract.ingest_time_column.as_ref()?;
+        Some(self.version.metadata.current_schema().field_by_name(inserted)?.id)
+    }
+
+    /// Whether every file is certain to be in the partition of its rows' times, so that two rows with the same key are
+    /// in files of the same partition. Another program can have partitioned the table in another way, also if it is as
+    /// it was again. And Timelake 0.7.0 and older chose a row's partition by the time column's name, which can have gone
+    /// to another column.
+    pub(crate) fn partitions_tell_times(&self) -> bool {
+        let contract = self.contract();
+        contract.other_partitionings.is_empty() && !contract.key_names_moved
+    }
+
+    /// The partition of `file`, as the number of a time chunk. `None` if the table has no partitions. If they
+    /// [don't tell times](Table::partitions_tell_times), what looks like a chunk can also be a month, a device, or the
+    /// chunk of another column. So a file then counts as in its partition only if all its rows are from that chunk, and
+    /// otherwise as in none.
+    pub(crate) fn partition_of(&self, file: &LiveEntry) -> Option<i32> {
+        let partition = file_partition(&file.data_file)?;
+        if self.partitions_tell_times() {
+            return Some(partition);
+        }
+        let chunk = self.contract().chunk?;
+        let times = chunk.start_micros(partition).ok()?..chunk.end_micros(partition).ok()?;
+        (file.is_within(self.time_field_id(), &times) == Some(true)).then_some(partition)
+    }
+
+    /// The schemas that the table had before the one it has now, the latest first.
+    pub fn earlier_schemas(&self) -> Result<Vec<SchemaRef>> {
+        let current = self.metadata().current_schema_id();
+        let mut earlier: Vec<_> = self.metadata().schemas_iter().filter(|s| s.schema_id() != current).collect();
+        earlier.sort_by_key(|s| std::cmp::Reverse(s.schema_id()));
+        earlier.into_iter().map(|s| Ok(Arc::new(schema_to_arrow_schema(s)?))).collect()
+    }
+
     /// Arrow schema of the table (fields carry Iceberg field ids as `PARQUET:field_id` metadata).
     pub fn schema(&self) -> SchemaRef {
         self.version.schema.clone()
@@ -468,31 +539,38 @@ impl Table {
         self.current_snapshot()?.summary().additional_properties.get(key).map(String::as_str)
     }
 
+    /// The sequence number after which all commits went by the field ids of columns, not by their names, or left the
+    /// rows alone that were there.
+    pub(crate) fn by_field_id_after(&self) -> i64 {
+        let past = history(self).map(|s| {
+            let summary = s.summary();
+            PastSnapshot::new(&summary.additional_properties, summary.operation.as_str(), s.sequence_number())
+        });
+        by_field_id_after(past, self.metadata().last_sequence_number())
+    }
+
     /// Location of the last-value index for the current snapshot, if the table has one.
     pub fn last_value_index(&self) -> Option<String> {
         self.summary_value(summary::LAST_VALUE_INDEX).map(str::to_string)
     }
 
-    /// The last-value index if it can be relied on ([`Contract::index_counts`](timelake_format::Contract::index_counts)).
+    /// The last-value index if it can be relied on
+    /// ([`Contract::index_counts`](timelake_format::Contract::index_counts)).
     pub(crate) fn index_by_series(&self) -> Option<String> {
         self.last_value_index().filter(|_| self.contract().index_counts())
-    }
-
-    /// The id of the table's sort order, as data files written by Timelake carry it.
-    pub(crate) fn sort_order_id(&self) -> Option<i32> {
-        i32::try_from(self.metadata().default_sort_order_id()).ok()
-    }
-
-    /// Whether the rows of `file` are in the order of the key, each key once.
-    pub(crate) fn is_sorted(&self, file: &DataFile) -> bool {
-        self.contract().is_sorted(file.sort_order_id(), self.sort_order_id())
     }
 
     /// Manifests of the current snapshot. A table with delete files (row-level deletes another
     /// engine wrote) is an error: Timelake doesn't apply them, so it would read the deleted rows
     /// back, and carry the delete files over as data when it writes.
     pub async fn manifests(&self) -> Result<Arc<Vec<ManifestFile>>> {
-        let Some(snapshot) = self.current_snapshot() else { return Ok(Arc::default()) };
+        match self.current_snapshot() {
+            Some(snapshot) => self.manifests_at(snapshot).await,
+            None => Ok(Arc::default()),
+        }
+    }
+
+    async fn manifests_at(&self, snapshot: &SnapshotRef) -> Result<Arc<Vec<ManifestFile>>> {
         let manifests =
             self.lake.manifest_list(snapshot.manifest_list(), self.version.metadata.format_version()).await?;
         match manifests.iter().find(|m| m.content != ManifestContentType::Data) {
@@ -501,8 +579,8 @@ impl Table {
         }
     }
 
-    /// The summary of the current snapshot, `None` before the first one, with a `total-records` that can be relied on: its
-    /// own if it says that there are rows, and otherwise that of the manifest list, if that has one.
+    /// The summary of the current snapshot, `None` before the first one, with a `total-records` that can be relied on:
+    /// its own if it says that there are rows, and otherwise that of the manifest list, if that has one.
     pub(crate) async fn summary(&self) -> Result<Option<HashMap<String, String>>> {
         let Some(snapshot) = self.current_snapshot() else { return Ok(None) };
         let mut summary = snapshot.summary().additional_properties.clone();
@@ -522,17 +600,33 @@ impl Table {
     /// All live data files of the current snapshot (an error with delete files, as [`Self::manifests`]).
     /// Shared with the table version that knows them, not copied.
     pub async fn files(&self) -> Result<Arc<Vec<LiveEntry>>> {
-        if let Some(files) = &self.version.files {
-            return Ok(Arc::clone(files));
+        match (&self.version.files, self.current_snapshot()) {
+            (Some(files), _) => Ok(Arc::clone(files)),
+            (None, Some(snapshot)) => Ok(Arc::new(self.files_at(snapshot).await?)),
+            (None, None) => Ok(Arc::default()),
         }
-        let manifests = self.manifests().await?;
-        let loaded = futures::future::try_join_all(manifests.iter().map(|m| self.lake.manifest(m))).await?;
-        let live: Vec<LiveEntry> =
-            loaded.iter().flat_map(|es| es.iter().filter(|e| e.status != ManifestStatus::Deleted).cloned()).collect();
+    }
+
+    /// The live data files of `snapshot`, one of this table.
+    pub(crate) async fn files_at(&self, snapshot: &SnapshotRef) -> Result<Vec<LiveEntry>> {
+        let live = self.live_in(&self.manifests_at(snapshot).await?).await?;
         match live.iter().find(|e| e.data_file.content_type() != DataContentType::Data) {
             Some(e) => Err(self.has_deletes(e.data_file.file_path())),
-            None => Ok(Arc::new(live)),
+            None => Ok(live),
         }
+    }
+
+    /// All live data files at `snapshot`, also if it has delete files: rows that those delete are still in the files.
+    pub(crate) async fn data_files_at(&self, snapshot: &SnapshotRef) -> Result<Vec<LiveEntry>> {
+        let manifests =
+            self.lake.manifest_list(snapshot.manifest_list(), self.version.metadata.format_version()).await?;
+        let of_data = |m: &&ManifestFile| m.content == ManifestContentType::Data;
+        self.live_in(&manifests.iter().filter(of_data).cloned().collect::<Vec<_>>()).await
+    }
+
+    async fn live_in(&self, manifests: &[ManifestFile]) -> Result<Vec<LiveEntry>> {
+        let loaded = futures::future::try_join_all(manifests.iter().map(|m| self.lake.manifest(m))).await?;
+        Ok(loaded.iter().flat_map(|es| es.iter().filter(|e| e.status != ManifestStatus::Deleted).cloned()).collect())
     }
 
     fn has_deletes(&self, path: &str) -> Error {

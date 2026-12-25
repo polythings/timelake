@@ -9,11 +9,11 @@ export APP=timelake-ingest BUCKET=timelake-ingest-lake     # names must be uniqu
 export INGEST_TOKEN=$(openssl rand -hex 32)                  # devices and Tigris send it as a bearer token
 fly apps create $APP
 fly storage create --app $APP --name $BUCKET
-fly secrets set --app $APP --stage AWS_ENDPOINT_URL_S3=https://t3.storage.dev AWS_ENDPOINT=https://t3.storage.dev \
-  AWS_REGION=auto INGEST_TOKEN=$INGEST_TOKEN
+fly secrets set --app $APP --stage AWS_ENDPOINT_URL_S3=https://t3.storage.dev AWS_REGION=auto \
+  INGEST_TOKEN=$INGEST_TOKEN
 ```
 
-`fly storage create` makes a Tigris bucket, billed on your Fly bill, and sets four secrets on the app: `BUCKET_NAME`, `AWS_ENDPOINT_URL_S3`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY`. It prints the keys once; note them. The second command points the endpoint at `t3.storage.dev`, which Fly recommends for new code, and adds `AWS_ENDPOINT`: Timelake recognises Tigris from `AWS_ENDPOINT`, not from `AWS_ENDPOINT_URL_S3`, and on Tigris it checks for new table versions with a LIST, which is faster there than a HEAD ([Storage](/docs/storage#request-options-trade-offs)).
+`fly storage create` makes a Tigris bucket, billed on your Fly bill, and sets four secrets on the app: `BUCKET_NAME`, `AWS_ENDPOINT_URL_S3`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY`. It prints the keys once; note them. The second command points the endpoint at `t3.storage.dev`, which Fly recommends for new code. Timelake recognises Tigris from it, and checks for new table versions with a LIST, which is faster there than a HEAD ([Storage](/docs/storage#request-options-trade-offs)).
 
 ## The table
 
@@ -80,7 +80,9 @@ def read_file(name, body):
     if name.endswith(".parquet"):
         return pq.read_table(io.BytesIO(body))
     if name.endswith(".csv"):
-        return csv.read_csv(io.BytesIO(body))
+        # Text columns stay text, or a device id such as 0012 would be read as the number 12.
+        text = {f.name: f.type for f in table.schema if f.type == "string"}
+        return csv.read_csv(io.BytesIO(body), convert_options=csv.ConvertOptions(column_types=text))
     return pa.Table.from_pylist(read_messages(body.splitlines()))
 
 
@@ -300,4 +302,4 @@ fly scale count web=1 worker=1 jobs=1 --app $APP
 
 When Fly stops a Machine, on a deploy, a restart, or an automatic stop, it sends `kill_signal` and waits up to `kill_timeout` seconds before it stops it. The app then appends what it holds. Run exactly one `jobs` Machine: two would run every check twice and append the same landing objects at the same time. Commits to one table happen one at a time, so every extra `web` or `worker` Machine adds commits that may have to retry; one of each is plenty for most fleets.
 
-**Retries.** A repeated Tigris notification and a repeated `jobs` run carry the same batch id, so they load nothing twice. Batch ids are remembered while their commits are kept: by default the last hour, and at most 100 commits. Beyond that, deduplication keeps one row per device and time.
+**Retries.** A repeated Tigris notification and a repeated `jobs` run carry the same batch id, so they load nothing twice. Batch ids are remembered for 7 days by default. Beyond that, deduplication keeps one row per device and time.

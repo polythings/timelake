@@ -16,21 +16,39 @@ const LONGEST_RETRY: Duration = Duration::from_secs(30);
 pub struct Stats {
     /// Batches accepted.
     pub batches: u64,
+    /// The messages in them.
+    pub messages: u64,
     /// Batches refused because the pipeline was full.
     pub refused: u64,
     /// Rows written to the output table.
     pub rows: u64,
     /// Records written to the dead-letter table.
     pub rejected: u64,
+    /// Lines of line protocol left out, since `unknown_fields: ignore` leaves out all of their fields.
+    pub ignored: u64,
     /// Batches that were in the table already.
     pub duplicates: u64,
     /// Commits of rows to the output table.
     pub commits: u64,
-    /// Attempts to write to a table, or to read one for a processor, that failed.
+    /// Attempts to write to a table, or to read one for a processor or a rule, that failed.
     pub failures: u64,
+    /// Events written: each says that an incident began or ended.
+    pub events: u64,
+    /// Rows that the rules left out, because they were no newer than an earlier row of their series,
+    /// had no time, or had one that is more than an hour ahead of the clock.
+    pub rule_skips: u64,
+    /// Rows that the rules left out, because nobody can tell any more which time they have in the table: they have
+    /// none of their own, and came again after the table's history had lost the commit of their batch. If the rules
+    /// hadn't seen them the first time, an event is missing.
+    pub rule_unknown_times: u64,
+    /// Rows on which a rule's condition failed, such as a division by zero. They don't count for it.
+    pub rule_errors: u64,
     /// Batches whose records made the pipeline panic. They are dead letters, and each is a bug to
     /// report.
     pub panics: u64,
+    /// The rules that nothing is compared with now, each with the reason: the table has lost a column that the rule
+    /// reads, or that column has a type now that the rule can't use.
+    pub failing_rules: BTreeMap<String, String>,
     /// The failure being retried now, or what stopped the pipeline, if there is one.
     pub failing: Option<String>,
     /// Batches accepted and not committed yet.
@@ -44,13 +62,20 @@ pub(crate) struct Counters {
     /// The pipeline's name, for its logs.
     pub pipeline: String,
     pub batches: AtomicU64,
+    pub messages: AtomicU64,
     pub refused: AtomicU64,
     pub rows: AtomicU64,
     pub rejected: AtomicU64,
+    pub ignored: AtomicU64,
     pub duplicates: AtomicU64,
     pub commits: AtomicU64,
     pub panics: AtomicU64,
+    pub events: AtomicU64,
+    pub rule_skips: AtomicU64,
+    pub rule_unknown_times: AtomicU64,
+    pub rule_errors: AtomicU64,
     failures: AtomicU64,
+    failing_rules: Mutex<BTreeMap<String, String>>,
     /// What is being tried again, in the order it was started.
     failing: Mutex<BTreeMap<u64, String>>,
     retries: AtomicU64,
@@ -84,17 +109,36 @@ impl Counters {
         let _ = self.stopped.set(why.into());
     }
 
+    /// The rules that can't work with the table's columns now, and why.
+    pub(crate) fn failing_rules(&self, now: BTreeMap<String, String>) {
+        let mut before = self.failing_rules.lock().unwrap_or_else(PoisonError::into_inner);
+        for (rule, why) in now.iter().filter(|(rule, why)| before.get(*rule) != Some(why)) {
+            tracing::error!(pipeline = %self.pipeline, %rule, "nothing is compared with a rule: {why}");
+        }
+        for rule in before.keys().filter(|rule| !now.contains_key(*rule)) {
+            tracing::info!(pipeline = %self.pipeline, %rule, "the rule works with the table's columns again");
+        }
+        *before = now;
+    }
+
     pub(crate) fn snapshot(&self) -> Stats {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
         Stats {
             batches: get(&self.batches),
+            messages: get(&self.messages),
             refused: get(&self.refused),
             rows: get(&self.rows),
             rejected: get(&self.rejected),
+            ignored: get(&self.ignored),
             duplicates: get(&self.duplicates),
             commits: get(&self.commits),
             failures: get(&self.failures),
             panics: get(&self.panics),
+            events: get(&self.events),
+            rule_skips: get(&self.rule_skips),
+            rule_unknown_times: get(&self.rule_unknown_times),
+            rule_errors: get(&self.rule_errors),
+            failing_rules: self.failing_rules.lock().unwrap_or_else(PoisonError::into_inner).clone(),
             failing: self.stopped.get().cloned().or_else(|| self.failing().values().next().cloned()),
             ..Stats::default()
         }
