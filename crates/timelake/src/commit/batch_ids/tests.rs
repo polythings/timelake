@@ -314,11 +314,11 @@ async fn batches_are_known_only_if_the_newest_version_has_them() {
         let empty = table_with(&lake, opts(), 0..1).await;
         let to = empty.metadata().current_snapshot_id().unwrap();
         let old = send(&empty, &[1, 2]).await.unwrap().0;
-        // The same version: one more request, and none for a batch that is new.
+        // The version is still the newest: one look, besides writing the rows and removing them.
         crate::flush().await;
         store.cut(None);
         assert!(send(&old, &[1, 2]).await.unwrap().1);
-        assert_eq!(store.requests(), 1);
+        assert_eq!(store.requests(), 3);
 
         table(&store).await.rollback(to).await.unwrap();
         assert!(!send(&old, ids).await.unwrap().1, "{ids:?}");
