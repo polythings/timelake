@@ -219,6 +219,8 @@ class Kind:
     """The width of the rollup's buckets."""
     history: int = 0
     """The same in seconds, if the rollup keeps the history that a retention of the table drops."""
+    late: Callable[[int], list[Row]] = compat_retention.late
+    """The rows of the step ``late``."""
     states: tuple[str, ...] = ()
     """Columns of the rollup that hold states: only a query of the table itself turns them into values."""
     since: tuple[int, ...] = ()
@@ -254,7 +256,12 @@ class Kind:
         return (row[self.time or ""], *(row[column] for column in self.series))
 
 
-WIDTHS = {"hour": ("1 hour", HOUR), "day": ("1 day", DAY), "week": ("7 days", 7 * DAY)}
+WIDTHS = {
+    "hour": ("1 hour", HOUR),
+    "day": ("1 day", DAY),
+    "36-hours": ("36 hours", compat_retention.ACROSS),
+    "week": ("7 days", 7 * DAY),
+}
 """The buckets of rollups that keep the history."""
 
 
@@ -273,6 +280,7 @@ def with_history(
         rollup="count(temp) AS n, sum(temp) AS total, min(temp) AS low, max(temp) AS high",
         bucket=bucket,
         history=seconds,
+        late=compat_retention.late_across if seconds == compat_retention.ACROSS else compat_retention.late,
         change=change(seconds) if change else None,
     )
 
@@ -776,8 +784,8 @@ ORDERS = {
 this version's command for that. ``append:before`` appends rows with the columns from before the change, and ``again``
 the ones that it deleted. ``upgrade``
 doesn't compact: in 0.7.0, that would write values into columns that got the name of theirs. ``cut`` sets the retention
-(``compat_retention.CUTS``), ``late`` appends a reading of a day that it drops, and ``backfill`` one of each of these
-days.
+(``compat_retention.CUTS``), ``late`` appends a reading of a day that it drops (``Kind.late``), and ``backfill`` one of
+each of these days.
 
 Only this version drops tables: 0.7.0 leaves nothing that tells its table from the next one of the name. What that leads
 to is in ``dropped-unmarked`` and ``dropped-expired``. There, ``tidy`` deletes the metadata files of the dropped table,
@@ -1516,7 +1524,7 @@ class Case:
         appended = {
             "append": self.kind.rows,
             "again": lambda _: self.deleted,
-            "late": compat_retention.late,
+            "late": self.kind.late,
             "backfill": compat_retention.backfill,
         }
         rows, self.parts = appended[command](self.parts), self.parts + 1

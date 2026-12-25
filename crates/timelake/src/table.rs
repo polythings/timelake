@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::SchemaRef;
@@ -134,6 +135,15 @@ impl LiveEntry {
             _ => None,
         };
         (bound(self.data_file.lower_bounds()), bound(self.data_file.upper_bounds()))
+    }
+
+    /// Whether all rows of the file have a time in `range`, or none has. `None` if some have, or if its bounds of the
+    /// time column, field `time_id`, don't tell.
+    pub(crate) fn is_within(&self, time_id: Option<i32>, range: &Range<i64>) -> Option<bool> {
+        let (Some(first), Some(last)) = self.time_bounds(time_id?) else { return None };
+        let none = last < range.start || range.end <= first;
+        let all = range.start <= first && last < range.end;
+        (none || all).then_some(all)
     }
 
     /// The entry as `timelake_format` records it (bounds in Iceberg's single-value encoding), for

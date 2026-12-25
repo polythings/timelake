@@ -273,10 +273,13 @@ pub(crate) async fn counted(rollup: &Table, counts: &[&str], until: i64) -> Resu
 }
 
 /// How many readings `table` has: rows, but copies of a reading count once. With a `column` that isn't the time, those
-/// that have a value there.
-pub(crate) async fn readings_in(table: &Table, column: Option<&str>) -> Result<u64> {
-    let (time, _) = time_of(table)?;
-    let rows = data(table, true)?;
+/// that have a value there. With `within`, those with a time in it.
+pub(crate) async fn readings_in(table: &Table, column: Option<&str>, within: Option<&Range<i64>>) -> Result<u64> {
+    let (time, tz) = time_of(table)?;
+    let mut rows = data(table, true)?;
+    if let Some(range) = within {
+        rows = rows.filter(is_in(range, &time, tz))?;
+    }
     let columns: Vec<_> = std::iter::once(time.as_str()).chain(column).collect();
     let (mut rows, mut readings) = (rows.select_columns(&columns)?.execute_stream().await?, 0);
     while let Some(batch) = rows.next().await {
@@ -290,10 +293,17 @@ pub(crate) async fn readings_in(table: &Table, column: Option<&str>) -> Result<u
 /// How many readings `files`, data files of `table`, have for sure. Of files that can hold copies of the same readings,
 /// that is as many as the largest has. A file that can hold copies in itself, as its footer shows, has one for sure.
 /// With the field id of a `column`, those that have a value there: none for sure of files with copies, since the newest
-/// of them can be without one.
-pub(crate) async fn sure_readings(table: &Table, files: &[LiveEntry], column: Option<i32>) -> Result<u64> {
-    let contract = table.contract();
-    let mut rows: Vec<u64> = files.iter().map(|f| f.values(column).unwrap_or(0)).collect();
+/// of them can be without one. With `within`, those with a time in it: none for sure of a file that has others, too.
+pub(crate) async fn sure_readings(
+    table: &Table,
+    files: &[LiveEntry],
+    column: Option<i32>,
+    within: Option<&Range<i64>>,
+) -> Result<u64> {
+    let (contract, time) = (table.contract(), table.time_field_id());
+    let is_whole = |f: &LiveEntry| within.is_none_or(|range| f.is_within(time, range) == Some(true));
+    let rows = files.iter().map(|f| f.values(column).filter(|_| is_whole(f)).unwrap_or(0));
+    let mut rows: Vec<u64> = rows.collect();
     if !contract.dedup {
         return Ok(rows.iter().sum());
     }
@@ -342,9 +352,13 @@ async fn times(
 /// The rows of `table` with a time in `range`, the newest copy of each.
 pub(crate) async fn rows_in(table: &Table, range: Range<i64>) -> Result<SendableRecordBatchStream> {
     let (time, tz) = time_of(table)?;
-    let from = ident(&time).gt_eq(time::timestamp_literal(range.start, tz.clone()));
-    let until = ident(&time).lt(time::timestamp_literal(range.end, tz));
-    Ok(data(table, true)?.filter(from.and(until))?.execute_stream().await?)
+    Ok(data(table, true)?.filter(is_in(&range, &time, tz))?.execute_stream().await?)
+}
+
+/// Whether the column `time`, with time zone `tz`, is in `range`.
+fn is_in(range: &Range<i64>, time: &str, tz: Option<Arc<str>>) -> Expr {
+    let from = ident(time).gt_eq(time::timestamp_literal(range.start, tz.clone()));
+    from.and(ident(time).lt(time::timestamp_literal(range.end, tz)))
 }
 
 /// The rows in the data files of `table`: every copy of each, or with `dedup` the newest.

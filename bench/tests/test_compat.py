@@ -270,7 +270,7 @@ def test_a_rollup_keeps_the_bucket_that_a_cut_halves() -> None:
     assert history.replaced == half
 
 
-@pytest.mark.parametrize("width", [compat_retention.DAY, compat_retention.WEEK])
+@pytest.mark.parametrize("width", [compat_retention.DAY, compat_retention.ACROSS, compat_retention.WEEK])
 def test_a_rollup_loses_what_another_program_deletes_and_keeps_what_was_dropped(width: int) -> None:
     history = compat_retention.History(width)
     rows = history.maintain(compat_retention.readings(0), "medium")
@@ -294,6 +294,18 @@ def test_a_bucket_goes_on_if_a_release_replaced_it_or_no_row_of_it_was_dropped()
     assert [left[key] == history.buckets[key] for key in (first, second, third)] == [False, True, False]
     history.go_on(history.buckets | {first: left[first]}, kept, damaged=True)
     assert history.replaced.keys() == {first, second}
+
+
+def test_late_readings_are_behind_the_bucket_of_36_hours_that_a_cut_drops() -> None:
+    history = compat_retention.History(compat_retention.ACROSS)
+    history.maintain(compat_retention.readings(0), "medium")
+    start = compat_retention.day(-33)
+    had = sum(row["n"] for (bucket, _), row in history.buckets.items() if bucket == start)
+    late = compat_retention.late_across(1)
+    inside = [row for row in late if row["time"] < start + compat_retention.ACROSS]
+    next_day = [row for row in late if row["time"] >= start + compat_retention.DAY]
+    assert len(inside) < had <= len(next_day), "they would make up for the dropped ones"
+    assert {row["time"] // compat_retention.DAY for row in late} == {start // compat_retention.DAY + i for i in (0, 1)}
 
 
 def test_a_table_goes_with_the_orders_made_for_it() -> None:

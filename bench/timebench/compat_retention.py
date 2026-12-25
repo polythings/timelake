@@ -23,8 +23,10 @@ if TYPE_CHECKING:
 HOUR = 3600
 DAY = 24 * HOUR
 WEEK = 7 * DAY
+ACROSS = 36 * HOUR
+"""Buckets that can begin and end inside of a partition."""
 DAYS = (-47, -46, -33, -29, -19, -15, -3, -2)
-"""The days with rows, counted from the start of this week's bucket: they begin on Thursdays, as 1970 did."""
+"""The days with rows, counted from a day on which a bucket of a week begins, and one of 36 hours: every 21st does."""
 MEDIUM = -31
 CUTS = {"long": -60, "medium": MEDIUM, "short": -17, "none": None}
 """The day up to which a retention drops partitions. Two of them halve a week that has rows on both sides."""
@@ -34,8 +36,8 @@ TODAY = int(dt.datetime.now(dt.timezone.utc).timestamp()) // DAY * DAY
 
 
 def day(number: int) -> int:
-    """The start of a day, counted from the start of this week's bucket."""
-    return TODAY // WEEK * WEEK + number * DAY
+    """The start of a day, counted as in ``DAYS``."""
+    return TODAY // (3 * WEEK) * (3 * WEEK) + number * DAY
 
 
 def retention(cut: str) -> str | None:
@@ -44,9 +46,9 @@ def retention(cut: str) -> str | None:
     return None if first is None else f"{(TODAY - day(first)) // DAY}d"
 
 
-def reading(number: int, hour: int, device: str, temp: float) -> Row:
+def reading(number: int, hour: int, device: str, temp: float, *, second: int = 0) -> Row:
     """A row."""
-    return {"time": day(number) + hour * HOUR, "device": device, "temp": temp}
+    return {"time": day(number) + hour * HOUR + second, "device": device, "temp": temp}
 
 
 def readings(part: int) -> list[Row]:
@@ -68,6 +70,12 @@ def from_the_halved_week(part: int) -> list[Row]:
 def late(part: int) -> list[Row]:
     """A reading of one device on the last day that the medium retention drops."""
     return [reading(-33, 2 + part, "d0", 90.0 + part)]
+
+
+def late_across(part: int) -> list[Row]:
+    """The same, and more readings of the next afternoon than that day had: a bucket of 36 hours ends before them."""
+    afternoon = [(h, i) for h in range(13, 18) for i in range(3)]
+    return late(part) + [reading(-32, h, f"d{i}", 60.0 + part + h + i, second=part) for h, i in afternoon]
 
 
 def backfill(part: int) -> list[Row]:

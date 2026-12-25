@@ -28,9 +28,9 @@ use crate::write::file_partition;
 /// A column of the raw table: its field id, and its name.
 pub(super) type Column<'a> = (i32, &'a str);
 
-/// How many readings the files of a partition have, by their paths and the field id of the column that has to have a
-/// value.
-type Readings = HashMap<(Vec<String>, Option<i32>), u64>;
+/// How many readings the files of a partition have, by their paths, the field id of the column that has to have a
+/// value, and the time that the readings have to be in.
+type Readings = HashMap<(Vec<String>, Option<i32>, Option<Range<i64>>), u64>;
 
 /// The commits that took files out of a table's old partitions, as far as its snapshots tell.
 pub(super) struct Taken<'a> {
@@ -59,11 +59,18 @@ impl<'a> Taken<'a> {
         Self { raw, files, until, commits: OnceCell::new(), readings: Mutex::default() }
     }
 
-    /// Whether `files`, data files of the table, have `counted` readings: copies of a reading count once. With a
-    /// `column`, as many with a value there. Reads the rows of partitions in which some can be copies, each once, if
-    /// that makes the difference.
-    pub(super) async fn have(&self, files: Vec<LiveEntry>, counted: u64, column: Option<Column<'_>>) -> Result<bool> {
-        let id = column.map(|(id, _)| id);
+    /// Whether `files`, data files of the table, have `counted` readings in `time`: copies of a reading count once.
+    /// With a `column`, as many with a value there. Reads the rows of partitions in which some can be copies, or have
+    /// another time, each once, if that makes the difference.
+    pub(super) async fn have(
+        &self,
+        mut files: Vec<LiveEntry>,
+        time: &Range<i64>,
+        counted: u64,
+        column: Option<Column<'_>>,
+    ) -> Result<bool> {
+        let (id, time_id) = (column.map(|(id, _)| id), self.raw.time_field_id());
+        files.retain(|f| f.is_within(time_id, time) != Some(false));
         let rows = |files: &[LiveEntry]| -> u64 {
             files.iter().map(|f| f.values(id).unwrap_or(f.data_file.record_count())).sum()
         };
@@ -76,39 +83,51 @@ impl<'a> Taken<'a> {
         }
         let (mut readings, mut unsure) = (0, vec![]);
         for files in partitions.into_values() {
-            let sure = crate::query::sure_readings(self.raw, &files, id).await?;
+            // All rows of a partition that begins and ends in `time` are in it. Of another one, the bounds can tell.
+            let is_whole = |f: &LiveEntry| {
+                let is_inside = |times: Range<i64>| time.start <= times.start && times.end <= time.end;
+                times(self.raw, f).is_some_and(is_inside) || f.is_within(time_id, time) == Some(true)
+            };
+            let within = (!files.iter().all(is_whole)).then_some(time);
+            let sure = crate::query::sure_readings(self.raw, &files, id, within).await?;
             readings += sure;
             if sure < rows(&files) {
-                unsure.push((files, sure));
+                unsure.push((files, within, sure));
             }
         }
-        for (files, sure) in unsure {
+        for (files, within, sure) in unsure {
             if readings >= counted {
                 break;
             }
-            readings += self.readings_in(files, column).await?.saturating_sub(sure);
+            readings += self.readings_in(files, within, column).await?.saturating_sub(sure);
         }
         Ok(readings >= counted)
     }
 
-    /// How many readings `files` of one partition have, or with a `column` how many with a value there.
-    async fn readings_in(&self, files: Vec<LiveEntry>, column: Option<Column<'_>>) -> Result<u64> {
+    /// How many readings `files` of one partition have, or how many `within` a time. With a `column`, how many of them
+    /// have a value there.
+    async fn readings_in(
+        &self,
+        files: Vec<LiveEntry>,
+        within: Option<&Range<i64>>,
+        column: Option<Column<'_>>,
+    ) -> Result<u64> {
         let mut paths: Vec<_> = files.iter().map(|f| f.data_file.file_path().to_owned()).collect();
         paths.sort_unstable();
-        let of = (paths, column.map(|(id, _)| id));
+        let of = (paths, column.map(|(id, _)| id), within.cloned());
         let mut known = self.readings.lock().await;
         if let Some(readings) = known.get(&of) {
             return Ok(*readings);
         }
         let raw = self.raw.clone().with_files(Arc::new(files));
-        let readings = crate::query::readings_in(&raw, column.map(|(_, name)| name)).await?;
+        let readings = crate::query::readings_in(&raw, column.map(|(_, name)| name), within).await?;
         known.insert(of, readings);
         Ok(readings)
     }
 
-    /// Whether the partitions that reach into `time` have `counted` readings, or with a `column` as many with a value
-    /// there, together with those that they had before one of the commits: in files that a rollup up to date with
-    /// commit `after` reflects. `false` if one of the commits can be a drop.
+    /// Whether the table has `counted` readings in `time`, or with a `column` as many with a value there, together with
+    /// those that it had before one of the commits: in files that a rollup up to date with commit `after` reflects.
+    /// `false` if one of the commits that took files out of the partitions there can be a drop.
     pub(super) async fn had(
         &self,
         time: &Range<i64>,
@@ -129,7 +148,7 @@ impl<'a> Taken<'a> {
             let before = commit.before.iter().filter(reflected);
             let gone = before.filter(|f| !still_there.contains(f.data_file.file_path()));
             let files = now.iter().copied().chain(gone).cloned().collect();
-            match self.have(files, counted, column).await {
+            match self.have(files, time, counted, column).await {
                 // Another program can have deleted files that only old snapshots have. Then this one tells nothing.
                 Err(e) if is_not_found(&e) => {}
                 had => {
@@ -229,7 +248,9 @@ pub(super) mod tests {
     use serde_json::{Value, json};
     use timelake_format::iceberg::{ManifestContent, ManifestFile, read_manifest_list, write_manifest_list};
 
-    use super::super::tests::{create_rollup, day_number, days, maintain, maintain_with, stored, without_record};
+    use super::super::tests::{
+        DAY, create_rollup, day_number, days, days_ago, maintain, maintain_with, stored, without_record,
+    };
     use super::*;
     use crate::commit::{Change, commit};
     use crate::ranges::FAR;
@@ -281,7 +302,7 @@ pub(super) mod tests {
         maintain_with(store, MaintainOptions { compact: false, ..Default::default() }).await.unwrap();
     }
 
-    async fn append(store: &Arc<FaultyStore>, rows: RecordBatch) {
+    pub(in super::super) async fn append(store: &Arc<FaultyStore>, rows: RecordBatch) {
         let t = reopen(store).table("iot.r").await.unwrap();
         t.append(&[rows], no_maintenance()).await.unwrap();
         crate::flush().await;
@@ -568,6 +589,33 @@ pub(super) mod tests {
             change_list(&store, change).await;
             append(&store, days(&[OLD], 1, &[9])).await;
             assert_eq!(is_taken_for_dropped(&store).await, change.is_none());
+        }
+    }
+
+    /// Rows are only read of files that have some in the time in question, and others. What was read counts for that time
+    /// alone.
+    #[tokio::test]
+    async fn rows_are_read_for_a_part_of_a_partition() {
+        let (morning, afternoon) = (days(&[OLD], 0, &[1, 2, 3]), days(&[OLD], 13 * 60, &[1, 2, 3, 4, 5]));
+        let both = arrow::compute::concat_batches(&morning.schema(), [&morning, &afternoon]).unwrap();
+        for (rows, reads) in [(vec![both], 4), (vec![morning, afternoon], 0)] {
+            let store = refreshed_table(&rows).await;
+            let t = reopen(&store).table("iot.r").await.unwrap();
+            let files = t.files().await.unwrap();
+            let (start, noon) = (days_ago(OLD), days_ago(OLD) + DAY / 2);
+            let taken = Taken::of(&t, &files, FAR);
+            let value = Some((t.metadata().current_schema().field_id_by_name("value").unwrap(), "value"));
+            for (time, there) in
+                [(start..start + DAY, 8), (start..noon, 3), (noon..start + DAY, 5), (start - DAY..start, 0)]
+            {
+                for column in [None, value] {
+                    assert!(taken.have(files.to_vec(), &time, there, column).await.unwrap(), "{there}");
+                    assert!(!taken.have(files.to_vec(), &time, there + 1, column).await.unwrap(), "{there}");
+                }
+            }
+            let read = taken.readings.lock().await;
+            let parts = read.keys().filter(|(_, _, within)| within.is_some());
+            assert_eq!(parts.count(), reads, "{:?}", read.keys());
         }
     }
 

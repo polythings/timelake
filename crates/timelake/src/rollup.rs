@@ -828,8 +828,8 @@ async fn last_dropped(
 
 /// Records that retention dropped the partitions of `raw` before `end` (`-FAR` if it dropped none), unless a record
 /// says more by now. Others can have committed since: if a partition of `raw` is gone, `end` doesn't tell all, and
-/// nothing is recorded. Returns the newest version.
-async fn record_dropped(raw: &Table, end: i64) -> Result<Table> {
+/// nothing is recorded. Returns the newest version, and whether it is the one that this wrote.
+async fn record_dropped(raw: &Table, end: i64) -> Result<(Table, bool)> {
     let millis = end.div_euclid(1000).to_string();
     let published = publish_retrying(raw, |base| {
         let (raw, millis) = (raw.clone(), millis.clone());
@@ -841,7 +841,8 @@ async fn record_dropped(raw: &Table, end: i64) -> Result<Table> {
             with_properties(base, vec![(property::DROPPED_BEFORE.into(), millis)], &[])
         })
     });
-    Ok(published.await?.0)
+    let (newest, written) = published.await?;
+    Ok((newest, written.is_some()))
 }
 
 /// Whether `newer`, a later version of `raw`, still has a file of each partition from before `raw` was committed. One
@@ -882,8 +883,9 @@ pub(crate) async fn begin_record(raw: &Table) -> Result<Option<FirstRecord>> {
             Dropped::Nothing => -FAR,
             Dropped::Unclear => return Ok(None),
         };
-        refilled = labels(&raw, &raw.files().await?, end);
-        raw = record_dropped(&raw, end).await?;
+        let there = labels(&raw, &raw.files().await?, end);
+        let (newest, is_ours) = record_dropped(&raw, end).await?;
+        (raw, refilled) = (newest, if is_ours { there } else { vec![] });
     }
     Ok(Some(FirstRecord { table: raw, refilled }))
 }
@@ -893,7 +895,8 @@ pub(crate) async fn begin_record(raw: &Table) -> Result<Option<FirstRecord>> {
 pub(crate) struct FirstRecord {
     /// Its version with the record.
     pub table: Table,
-    /// The partitions that are there and count as dropped all the same, since rows arrived for them later.
+    /// The partitions that are there and count as dropped all the same, since rows arrived for them later. Empty if
+    /// another run was the first to write a record: that one names them.
     pub refilled: Vec<String>,
 }
 
