@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, ready};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use iceberg::io::{
@@ -60,6 +60,8 @@ pub struct Storage {
     listable: bool,
     /// Lists by raw key prefix (S3, GCS, Azure).
     lister: Option<Lister>,
+    /// Where the files are, if they are on the local disk.
+    disk: Option<Arc<LocalFileSystem>>,
     check: FreshnessCheck,
     /// Connections opened ahead of a cold table load (P3); 0 for local stores.
     warm_connections: usize,
@@ -475,8 +477,8 @@ impl Storage {
         let (scheme, base) = (url.scheme(), base_of(url));
         if let Some(dir) = local_root {
             std::fs::create_dir_all(&dir)?;
-            let store = LocalFileSystem::new_with_prefix(&dir)?;
-            let storage = Self::new(Arc::new(store), base, true)?;
+            let disk = Arc::new(LocalFileSystem::new_with_prefix(&dir)?);
+            let storage = Self { disk: Some(disk.clone()), ..Self::new(disk, base, true)? };
             storage.trust_conditional_writes();
             return Ok(storage);
         }
@@ -498,6 +500,7 @@ impl Storage {
             _ => FreshnessCheck::Head,
         };
         storage.lister = lister.map(|(l, _)| Lister(l));
+        storage.disk = (scheme == "file").then(|| Arc::new(LocalFileSystem::new()));
         storage.version_lookup = read.version_lookup;
         if conditional_writes == Some(ConditionalWriteCheck::Off) || !storage.is_remote() {
             storage.trust_conditional_writes();
@@ -517,6 +520,7 @@ impl Storage {
             url,
             listable,
             lister: None,
+            disk: None,
             check: FreshnessCheck::Head,
             warm_connections: 0,
             version_lookup: VersionLookup::List,
@@ -732,10 +736,31 @@ impl Storage {
         if !self.listable {
             return Ok(None);
         }
-        // Local stores list by directory: list the prefix's directory and filter.
-        let dir = key_prefix.rsplit_once('/').map_or("", |(dir, _)| dir);
+        // The other stores list by directory: list the prefix's directory and filter.
+        let (dir, name) = key_prefix.rsplit_once('/').unwrap_or(("", key_prefix));
+        if let Some(disk) = &self.disk {
+            return Ok(Some(self.list_on_disk(disk, dir, name).await?.iter().map(listed).collect()));
+        }
         let objects: Vec<_> = self.store.list(Some(&Path::parse(dir)?)).try_collect().await?;
         Ok(Some(objects.iter().filter(|o| o.location.as_ref().starts_with(key_prefix)).map(listed).collect()))
+    }
+
+    /// The files in the directory `dir` whose names start with `prefix`. The others are not looked at: thousands of
+    /// files can wait for `expired-file-retention` in a table's `metadata/`, and each look costs a system call.
+    async fn list_on_disk(&self, disk: &LocalFileSystem, dir: &str, prefix: &str) -> Result<Vec<ObjectMeta>> {
+        let (on_disk, prefix) = (disk.path_to_filesystem(&Path::parse(dir)?)?, prefix.to_string());
+        let names = tokio::task::spawn_blocking(move || names_starting_with(&on_disk, &prefix)).await;
+        let paths = names.map_err(std::io::Error::other)??.into_iter().map(|name| Path::parse(format!("{dir}/{name}")));
+        let mut paths = paths.collect::<std::result::Result<Vec<_>, _>>()?;
+        // The store writes a file under another name first, which it doesn't take as a file's.
+        paths.retain(|path| disk.path_to_filesystem(path).is_ok());
+        let look = async |path| match self.store.head(&path).await {
+            Ok(file) => Ok(Some(file)),
+            // Deleted since, or a directory.
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        };
+        futures::stream::iter(paths).map(look).buffered(10).try_filter_map(|file| ready(Ok(file))).try_collect().await
     }
 
     /// Opens connections ahead of the requests that will follow, by sending small HEAD requests
@@ -1406,6 +1431,17 @@ fn cache_config(options: &mut HashMap<String, String>, scheme: &str) -> Result<O
     Ok(Some(CacheConfig { block, request, memory, disk }))
 }
 
+/// The names in the directory `dir` that start with `prefix`; none if there is no such directory.
+fn names_starting_with(dir: &std::path::Path, prefix: &str) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        entries => entries?,
+    };
+    // A name that isn't UTF-8 is no object's.
+    let names = entries.filter_map(|entry| entry.map(|e| e.file_name().into_string().ok()).transpose());
+    names.filter(|name| name.as_ref().map_or(true, |name| name.starts_with(prefix))).collect()
+}
+
 /// `timelake` in the OS cache directory: `~/Library/Caches` on macOS, `%LOCALAPPDATA%` on Windows,
 /// else `$XDG_CACHE_HOME` or `~/.cache`.
 fn default_cache_dir() -> Option<PathBuf> {
@@ -1615,6 +1651,57 @@ mod tests {
             created.unwrap_or_else(|e| panic!("drop at {} ms: {e}", 25 * step));
             dropped.unwrap();
             assert_eq!(probes(&store).await, [""; 0]);
+        }
+    }
+
+    /// Two storages on the local disk, by a directory's path and by a URL mapped to one, each with the URI of a
+    /// `metadata/` and where that is on the disk.
+    fn on_disk(dir: &std::path::Path) -> [(Storage, String, PathBuf); 2] {
+        let lake = dir.join("a lake, 100% #1");
+        let root = HashMap::from([(LOCAL_ROOT_OPTION.to_string(), lake.join("mapped").to_str().unwrap().to_string())]);
+        let mapped = Url::parse("https://lake.example").unwrap();
+        [(warehouse_url(lake.to_str().unwrap()).unwrap(), HashMap::new()), (mapped, root)].map(|(url, options)| {
+            let storage = Storage::open(&url, options).unwrap();
+            let metadata = format!("{}/metadata", url.as_str().trim_end_matches('/'));
+            let disk = storage.disk.as_ref().unwrap();
+            let on_disk = disk.path_to_filesystem(&storage.path(&metadata).unwrap()).unwrap();
+            std::fs::create_dir_all(&on_disk).unwrap();
+            (storage, metadata, on_disk)
+        })
+    }
+
+    #[tokio::test]
+    async fn a_listing_on_disk_has_the_files_of_the_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        // The third is a file that is still being written.
+        let names =
+            ["v1.metadata.json", "v12.metadata.json", "v13.metadata.json#1", "version-hint.text", "snap-1.avro"];
+        for (storage, metadata, on_disk) in on_disk(dir.path()) {
+            names.iter().for_each(|name| std::fs::write(on_disk.join(name), name).unwrap());
+            std::fs::create_dir(on_disk.join("v")).unwrap();
+            let mut listed = storage.list_prefix_all(&format!("{metadata}/v")).await.unwrap();
+            listed.sort_by(|a, b| a.uri.cmp(&b.uri));
+            assert_eq!(listed.iter().map(|o| o.size).collect::<Vec<_>>(), [16, 17, 17], "{metadata}: {listed:?}");
+            for (file, name) in listed.iter().zip(["v1.metadata.json", "v12.metadata.json", "version-hint.text"]) {
+                assert!(file.uri.ends_with(&format!("/metadata/{name}")), "{}", file.uri);
+                let (_, e_tag) = storage.read_tagged(&file.uri).await.unwrap().unwrap();
+                assert!(file.e_tag.matches(&e_tag), "{}", file.uri);
+            }
+            assert!(storage.list_prefix_all(&format!("{metadata}/none/v")).await.unwrap().is_empty(), "{metadata}");
+        }
+    }
+
+    /// Thousands of files can wait in `metadata/` until they are deleted (#433).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listing_on_disk_looks_at_no_other_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for (storage, metadata, on_disk) in on_disk(dir.path()) {
+            std::fs::write(on_disk.join("v1.metadata.json"), "{}").unwrap();
+            // A link to itself can't be looked at.
+            std::os::unix::fs::symlink("snap-1.avro", on_disk.join("snap-1.avro")).unwrap();
+            assert_eq!(storage.list_prefix_all(&format!("{metadata}/v")).await.unwrap().len(), 1, "{metadata}");
+            assert!(storage.list_prefix_all(&format!("{metadata}/snap")).await.is_err(), "{metadata}");
         }
     }
 
