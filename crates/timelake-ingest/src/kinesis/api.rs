@@ -69,7 +69,7 @@ impl Api {
         Ok(Self { http, endpoint, region, credentials, stream })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "http"))]
     pub(super) fn with_keys(self) -> Self {
         let key = object_store::aws::AwsCredential { key_id: "key".into(), secret_key: "secret".into(), token: None };
         Self { credentials: std::sync::Arc::new(object_store::StaticCredentialProvider::new(key)), ..self }
