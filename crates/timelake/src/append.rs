@@ -19,6 +19,9 @@ use timelake_format::rows::{PartitionRows, sort_and_split};
 
 use crate::write::{row_groups, write_partition, writer_properties};
 
+#[cfg(test)]
+mod turns;
+
 /// How many partitions an append writes at once.
 const CONCURRENT_PARTITION_WRITES: usize = 8;
 

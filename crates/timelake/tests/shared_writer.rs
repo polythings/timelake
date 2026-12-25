@@ -480,6 +480,60 @@ async fn shared_maintenance_compacts_and_expires() {
     assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 185);
 }
 
+/// How many small files there are after each of `appends` that `writers` make in turn (`true`: the shared writer), if the
+/// maintenance after those in `cut` ends before it has done anything.
+async fn small_files(writers: &[bool], appends: usize, cut: &[usize], by: &str) -> Vec<usize> {
+    let (dir, lake) = temp_lake();
+    let mut o = opts();
+    o.properties.insert(property::AUTO_MAINTAIN_BY.into(), by.into());
+    let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+    timelake::flush().await;
+    let mut files = vec![];
+    for (n, shared) in (1..=appends).zip(writers.iter().cycle()) {
+        // Each is a process of its own, which knows nothing of the others but what the table says.
+        let lake = reopen(&dir);
+        let rows = value(i32::try_from(n).unwrap());
+        if *shared {
+            let host = EngineHost::new(&lake);
+            let state = TableState::load(&&host, t.location()).await.unwrap();
+            if cut.contains(&n) {
+                *host.faults.unreadable.lock().unwrap() = Some(".parquet");
+            }
+            let (_, report) = append(&&host, state, &[rows], &SharedAppend::default()).await.unwrap();
+            assert_eq!(report.maintenance.is_some_and(|m| m.is_err()), cut.contains(&n), "append {n}");
+        } else {
+            let t = lake.table("iot.r").await.unwrap();
+            let later = AppendOptions { maintain_later: cut.contains(&n), ..AppendOptions::default() };
+            let (_, result) = t.append(&[rows], later).await.unwrap();
+            assert!(result.maintenance.is_none_or(|m| m.is_ok()), "append {n}");
+        }
+        timelake::flush().await;
+        files.push(reopen(&dir).table("iot.r").await.unwrap().files().await.unwrap().len());
+    }
+    let session = Session::new(reopen(&dir));
+    assert_eq!(scalar_i64(&session, "SELECT count(*) FROM iot.r").await, i64::try_from(appends).unwrap());
+    files
+}
+
+/// The append with the eighth small file merges them. If its process ends before that, the 17th append from there on
+/// does it, and then the 33rd, with either writer and with both (#443). The files after them are merged meanwhile. With
+/// `every-append`, the next append does it.
+#[tokio::test(flavor = "multi_thread")]
+async fn small_files_are_merged_if_the_process_that_was_to_do_it_ends() {
+    for writers in [vec![false], vec![true], vec![false, true]] {
+        let run = async |appends, cut: &[usize], by| small_files(&writers, appends, cut, by).await;
+        let all = run(9, &[], "one-append").await;
+        assert_eq!(all, [1, 2, 3, 4, 5, 6, 7, 1, 2], "{writers:?}");
+        let one = run(25, &[8], "one-append").await;
+        let (first, later) = ((1..=15).collect::<Vec<_>>(), (9..=15).collect::<Vec<_>>());
+        assert_eq!(one, [&first[..], &later, &[9, 1, 2]].concat(), "{writers:?}");
+        let two = run(41, &[8, 24], "one-append").await;
+        assert_eq!(two, [&first[..], &later, &later, &later, &[9, 10, 11, 1, 2]].concat(), "{writers:?}");
+        let every = run(9, &[8], "every-append").await;
+        assert_eq!(every, [1, 2, 3, 4, 5, 6, 7, 8, 1], "{writers:?}");
+    }
+}
+
 /// Rows whose maps and lists have other types than the table's, in the names, the kinds, and the sizes of other
 /// programs: `value` for the map `m` and the list `l` of both devices.
 fn nested_rows(second: i64, value: &ArrayRef, large: bool) -> RecordBatch {

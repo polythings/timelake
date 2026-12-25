@@ -253,3 +253,146 @@ pub(super) fn expiry_is_due(contract: &Contract, times: impl IntoIterator<Item =
     n >= c.max_snapshots.saturating_add(EXPIRE_BATCH)
         || (n >= c.min_snapshots.saturating_add(EXPIRE_BATCH) && oldest < c.snapshot_cutoff_ms(now_ms))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::property;
+
+    const MINUTE: i64 = 60_000;
+
+    fn contract(props: &[(&str, &str)]) -> Contract {
+        let base = [(property::TIME_COLUMN, "time"), (property::SERIES_KEY, "device"), (property::CHUNK, "day")];
+        let props = base.iter().chain(props).map(|(k, v)| ((*k).to_string(), (*v).to_string()));
+        Contract::from_properties(&props.collect()).unwrap()
+    }
+
+    /// Commits with the sequence numbers 1, 2, …, one each `every_ms`. `kinds` has a letter for each: an append of the
+    /// engine (`a`), of the shared writer (`f`), one without maintenance (`-`), or a merge that left more (`m`).
+    fn commits(kinds: &str, every_ms: i64) -> Vec<PastCommit> {
+        let commit = |(kind, i): (char, i64)| PastCommit {
+            sequence_number: i,
+            timestamp_ms: i * every_ms,
+            maintains: match kind {
+                'a' => Some(Maintains::All),
+                'f' => Some(Maintains::Files),
+                _ => None,
+            },
+            left_more: kind == 'm',
+        };
+        kinds.chars().zip(1..).map(commit).collect()
+    }
+
+    /// The appends in `commits` that `does` something, each of them asked about the table as it is after all.
+    fn who(commits: &[PastCommit], does: impl Fn(&Turns) -> bool) -> Vec<i64> {
+        let appends = commits.iter().filter(|c| c.maintains.is_some()).map(|c| c.sequence_number);
+        let turns = |own| Turns::new(commits.to_vec(), Appended::new(own, [Some(1)].into()));
+        appends.filter(|&own| does(&turns(own))).collect()
+    }
+
+    #[test]
+    fn the_append_that_made_it_due_merges_and_others_take_over() {
+        let files = |ready| move |t: &Turns| t.merge(ready, None, true);
+        let all = commits(&"a".repeat(60), 1);
+        assert_eq!(who(&all, files(4)), [vec![4, 20, 36], (52..=60).collect()].concat());
+        // Only appends that do maintenance count, with either writer.
+        let some = commits(&"a-f".repeat(12), 1);
+        assert_eq!(who(&some, files(1)), [1, 25]);
+        // An append without maintenance, or a merge, made it due: the next append does it.
+        assert_eq!(who(&some, files(2)), [3, 27]);
+        // It isn't due until the commit that made it so.
+        assert_eq!(who(&all, files(61)), [0; 0]);
+        // Nothing tells how long it has been due: all do it.
+        assert_eq!(who(&all[10..20], files(4)), (11..=20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_slow_table_does_not_wait_for_many_appends() {
+        let files = |t: &Turns| t.merge(4, None, true);
+        assert_eq!(who(&commits(&"a".repeat(9), 60 * MINUTE), files), [4, 5, 6, 7, 8, 9]);
+        assert_eq!(who(&commits(&"a".repeat(12), 4 * MINUTE), files), [4, 7, 9, 12]);
+        assert_eq!(who(&commits(&"a".repeat(24), MINUTE), files), [4, 14, 20, 24]);
+    }
+
+    #[test]
+    fn a_merge_that_left_more_makes_the_rest_due() {
+        let files = |t: &Turns| t.merge(2, None, true);
+        assert_eq!(who(&commits("aaaaaamaaa", 1), files), [2, 8]);
+    }
+
+    /// Where others wrote, an append does what is its turn. From the 49th on, each does it only where it wrote itself,
+    /// and in cold partitions: nobody writes there.
+    #[test]
+    fn partitions_of_others_are_left_when_it_is_everyones_turn() {
+        let all = commits(&"a".repeat(52), 1);
+        assert_eq!(who(&all, |t| t.merge(2, None, false)), [2, 18, 34]);
+        assert_eq!(who(&all, |t| t.merge(2, Some(&[]), true)), [0; 0], "nothing made it cold");
+        let hot = PlanFile { added_by: 2, sequence_number: 2, ..file() };
+        assert_eq!(who(&all, |t| t.merge(1, Some(&[&hot]), false)), [2, 18, 34, 50, 51, 52]);
+        // A merge took the append that data moved on with together with others: it isn't known which one that was.
+        let merged = PlanFile { added_by: 5, sequence_number: 4, ..file() };
+        assert_eq!(who(&all[..6], |t| t.merge(1, Some(&[&merged]), false)), [1, 2, 3, 4]);
+    }
+
+    fn file() -> PlanFile<'static> {
+        PlanFile {
+            path: "f",
+            partition: Some(1),
+            size: 1,
+            sequence_number: 1,
+            added_by: 1,
+            sorted: true,
+            oldest_time: None,
+            newest_time: None,
+            matches: true,
+        }
+    }
+
+    #[test]
+    fn one_append_drops_what_passed_the_retention() {
+        // The end of day 1 is 1 hour old with the third commit.
+        let c = contract(&[(property::RETENTION, "1h")]);
+        let day = 24 * 60 * MINUTE;
+        let from = 2 * day + 60 * MINUTE;
+        let times = |n: i64, every_ms: i64| {
+            let mut all = commits(&"a".repeat(usize::try_from(n).unwrap()), every_ms);
+            all.iter_mut().for_each(|c| c.timestamp_ms += from - 3 * every_ms);
+            all
+        };
+        let drops = |t: &Turns| t.retention(&c, &[file()]);
+        assert_eq!(who(&times(20, 1), drops), [3, 19]);
+        assert_eq!(who(&times(6, 60 * MINUTE), drops), [3, 4, 5, 6]);
+        // Rows that are too old when they are written.
+        let late = |t: &Turns| t.retention(&c, &[PlanFile { added_by: 5, ..file() }]);
+        assert_eq!(who(&times(20, 1), late), [5]);
+        assert_eq!(who(&times(2, 1), drops), [0; 0]);
+    }
+
+    #[test]
+    fn one_append_of_the_engine_refreshes_a_rollup() {
+        let all = commits("fafaafaaaa", 1);
+        assert_eq!(who(&all, |t| t.refresh(3, Some(1))), [4]);
+        // No rows are new.
+        assert_eq!(who(&all, |t| t.refresh(3, Some(10))), [0; 0]);
+        // It was due before, and the first new rows are of the fifth commit.
+        assert_eq!(who(&all, |t| t.refresh(0, Some(4))), [5]);
+        // Not due yet.
+        assert_eq!(who(&all, |t| t.refresh(11, None)), [0; 0]);
+        // It was never refreshed, and it isn't known since when it is due.
+        assert_eq!(who(&all[1..], |t| t.refresh(0, None)), (2..=10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn joined_appends_do_what_each_would() {
+        let all = commits(&"a".repeat(10), 1);
+        let of = |own| Appended::new(own, [Some(1)].into());
+        let mut appended = Appended::default();
+        assert!(appended.is_empty() && !Turns::new(all.clone(), appended.clone()).merge(4, None, true));
+        for own in [3, 4] {
+            appended.join(of(own));
+        }
+        assert!(Turns::new(all.clone(), appended.clone()).merge(4, None, true));
+        assert!(!Turns::new(all, appended.clone()).merge(5, None, true));
+        assert_eq!(appended.partitions(), [Some(1)].into());
+    }
+}
