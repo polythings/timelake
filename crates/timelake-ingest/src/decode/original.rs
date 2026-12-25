@@ -24,31 +24,24 @@ pub(crate) fn count(messages: &[Message]) -> usize {
 }
 
 /// The records of each group of places as one text: a line for each as it was sent, with the fields that
-/// are around it in its message, or as JSON if it came as Arrow. Places ascend in each group, and no
-/// message comes after a later one. Errs if the texts take more than `budget`.
+/// are around it in its message, or as JSON if it came as Arrow. The places of a group are in one message,
+/// and ascend. Errs if the texts take more than `budget`.
 pub(super) fn records_at(
     messages: &[Message],
-    groups: &[Vec<Place>],
+    groups: &[impl AsRef<[Place]>],
     budget: &mut Budget,
     nesting: &Nesting,
     layout: &Layout,
 ) -> Result<Vec<Bytes>, String> {
-    // A group can go through several messages, and a message can have several groups.
-    let alike = groups.iter().enumerate().flat_map(|(g, places)| {
-        places.chunk_by(|a, b| a.message == b.message).map(move |places| {
-            let records: Vec<_> = places.iter().map(|p| p.record).collect();
-            (places[0].message, g, records)
-        })
-    });
-    let parts: Vec<(usize, usize, Vec<usize>)> = alike.collect();
-    let mut texts: Vec<Vec<Bytes>> = vec![vec![]; groups.len()];
-    for parts in parts.chunk_by(|(a, ..), (b, ..)| a == b) {
-        let records: Vec<&[usize]> = parts.iter().map(|(.., records)| &records[..]).collect();
-        let found = messages[parts[0].0].payload.records_at(&records, budget, nesting, layout)?;
-        parts.iter().zip(found).for_each(|((_, group, _), text)| texts[*group].push(text));
+    let message = |places: &[Place]| places[0].message;
+    let mut texts = Vec::with_capacity(groups.len());
+    for alike in groups.chunk_by(|a, b| message(a.as_ref()) == message(b.as_ref())) {
+        let records = |places: &[Place]| places.iter().map(|p| p.record).collect::<Vec<_>>();
+        let records: Vec<_> = alike.iter().map(|places| records(places.as_ref())).collect();
+        let records: Vec<_> = records.iter().map(Vec::as_slice).collect();
+        texts.extend(messages[message(alike[0].as_ref())].payload.records_at(&records, budget, nesting, layout)?);
     }
-    let lines = |mut texts: Vec<Bytes>| if texts.len() == 1 { texts.remove(0) } else { texts.join(&b'\n').into() };
-    Ok(texts.into_iter().map(lines).collect())
+    Ok(texts)
 }
 
 impl Payload {

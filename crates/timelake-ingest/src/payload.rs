@@ -83,7 +83,7 @@ impl Message {
     /// Bytes it takes while it waits to be decoded.
     pub(crate) fn size(&self) -> usize {
         let source = self.source.as_ref().map_or(0, |source| source.len());
-        let fields: usize = self.fields.iter().map(|(name, value)| name.len() + value.len()).sum();
+        let fields: usize = self.fields.iter().map(|field| size_of_val(field) + field.0.len() + field.1.len()).sum();
         self.payload.size() + source + fields
     }
 }

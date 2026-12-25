@@ -130,7 +130,7 @@ fn a_process_ends_although_a_batch_waits() {
     process.shutdown_timeout(LONG);
     assert!(end.elapsed() < SOON, "it took {:?}", end.elapsed());
     let told = Runtime::new().unwrap().block_on(receipt.committed_within(LONG));
-    assert!(told.is_err(), "{told:?}");
+    assert!(matches!(told, Err(WaitError::Stopped)), "{told:?}");
 }
 
 /// Small batches with many rows: they are only read while there is room for them.
@@ -145,11 +145,17 @@ async fn batches_that_grow_are_not_read_beyond_the_limit() {
         }
     }
     drop(table.reached.acquire().await.unwrap());
-    let mut most = 0;
+    let read = async {
+        while pipeline.stats().held_bytes < 1_000 * KIB {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(SOON, read).await.expect("they are read until the limit is reached");
+    // What would be read beyond the limit would be read soon.
     for _ in 0..50 {
-        most = most.max(pipeline.stats().held_bytes);
+        let held = pipeline.stats().held_bytes;
+        // The limit, and what four batches have made of their shares since.
+        assert!(held <= 2_048 * KIB, "{} KiB", held / KIB);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    // The limit, and what four batches have made of their shares since.
-    assert!((1_000 * KIB..=2_048 * KIB).contains(&most), "{} KiB", most / KIB);
 }

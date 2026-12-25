@@ -173,7 +173,7 @@ impl Decoder {
     pub(crate) fn records_at(
         &self,
         messages: &[Message],
-        groups: &[Vec<Place>],
+        groups: &[impl AsRef<[Place]>],
         budget: &mut Budget,
     ) -> Result<Vec<Bytes>, String> {
         original::records_at(messages, groups, budget, &self.nesting, &self.layout)

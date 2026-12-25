@@ -3,6 +3,7 @@
 //! Each has an equal share of what a batch may take, so that together they take no more than one could.
 //! A batch that needs more waits in the middle of its records, and goes on with the whole limit once
 //! everything that arrived before it is committed. So it is read once, and only one at a time is so large.
+//! Those behind it keep their shares meanwhile.
 
 use std::sync::{Mutex, PoisonError, mpsc};
 

@@ -568,11 +568,12 @@ fn messages_are_read_together() {
     assert_eq!(&out.rejected[0].payload[..], br#"[{"count": 10}, {"count": "x"}, {"count": 1"#);
     assert_eq!(count(&messages), 1 + 1 + 2 + 1 + 8 + 1 + 1);
 
-    // The same places give the records back, also for a group that goes through several messages.
-    let groups = [0..2, 2..3, 6..7].map(|rows| out.records_of(rows));
+    // The same places give the records back.
+    let groups = [0..1, 1..2, 2..4, 6..7].map(|rows| out.records_of(rows));
     let texts = d.records_at(&messages, &groups, &mut Budget::new(LIMIT)).unwrap();
     let texts: Vec<_> = texts.iter().map(|t| std::str::from_utf8(t).unwrap().trim_end()).collect();
-    assert_eq!(texts, ["{\"count\": 0}\n{\"count\": 21}", "{\"device\":\"a\",\"count\":1}", "{\"count\": 60}"]);
+    let arrow = "{\"device\":\"a\",\"count\":1}\n{\"device\":\"c\",\"count\":3}";
+    assert_eq!(texts, ["{\"count\": 0}", "{\"count\": 21}", arrow, "{\"count\": 60}"]);
 }
 
 /// Which messages come together is a matter of time, so it can't decide what is a point.
@@ -587,8 +588,8 @@ fn lines_are_joined_within_a_message() {
     let points = [0..1, 1..2, 2..3].map(|rows| out.records_of(rows));
     let texts = d.records_at(&messages, &points, &mut Budget::new(LIMIT)).unwrap();
     assert_eq!(texts, ["m value=1 5\nm count=3 5", "n value=2 5\nn count=4 5", "m value=5 5\nm count=7 5"]);
-    let all = d.records_at(&messages, &[out.records_of(0..3)], &mut Budget::new(LIMIT)).unwrap();
-    assert_eq!(all[0].split(|b| *b == b'\n').count(), 6);
+    let both = d.records_at(&messages, &[out.records_of(0..2)], &mut Budget::new(LIMIT)).unwrap();
+    assert_eq!(both, ["m value=1 5\nn value=2 5\nm count=3 5\nn count=4 5"]);
 }
 
 /// Records found at fault later are taken from the payload again, whatever form it has.
