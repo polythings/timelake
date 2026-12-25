@@ -144,7 +144,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   which is how PyIceberg and DuckDB write and read it. If only the folder with the encoded name has tables, Timelake goes
   on there and says so (`Lake::warning` in Rust, a `UserWarning` in Python). A `file://` or `https://` URL can be encoded
   and means the path without the encoding. In a bucket, the prefix is taken as it is given, too. To open tables that
-  0.7.0 wrote for `s3://bucket/my lake`, name `s3://bucket/my%20lake`.
+  0.7.0 wrote for `s3://bucket/my lake`, name `s3://bucket/my%20lake`. Listings have a space of the prefix as `%20`, since
+  some S3-compatible servers, such as RustFS, take a `+` for a plus and refuse the request. Amazon S3 reads both.
 - `drop_table` deleted files that aren't Timelake's: a name without a table, but with a directory, such as a table of
   another Iceberg catalog, lost everything in it. Now such a drop is an error and deletes nothing, and so is creating a
   table in such a directory ([#352](https://github.com/polythings/timelake/issues/352)). What Timelake itself left

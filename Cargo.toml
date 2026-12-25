@@ -71,8 +71,10 @@ serde_path_to_error = "0.1"
 # What arrow-ipc reads streams with, to check a stream from outside before it does.
 flatbuffers = "25.2.10"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"] }
-# Tests only: how much memory something takes, and calls to an HTTP service without a socket.
+# Tests only: how much memory something takes, the signature of a request to S3 (with what object_store signs it), and
+# calls to an HTTP service without a socket.
 peak_alloc = "0.3"
+ring = "0.17"
 http-body-util = "0.1.5"
 tower = { version = "0.5.3", features = ["util"] }
 
