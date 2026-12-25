@@ -43,6 +43,10 @@ pub struct Stats {
     pub rule_errors: u64,
     /// Series and groups that the rules have forgotten, since there are more than `limits.max_rule_series`.
     pub rule_series_forgotten: u64,
+    /// Rows that rules with `late_rows: count` no longer remember, since there are more than `limits.max_occurrences` of
+    /// a series or group, or more than ten times `limits.max_rule_series` of all. A row that is older than those that
+    /// are left doesn't count any more, and is one of [`Self::rule_skips`].
+    pub rule_rows_forgotten: u64,
     /// Commits that a rule failed on, and has to look at again. Counted for each rule, in the parts of the source
     /// that this process has looked at. Not since the pipeline was opened, but now.
     pub rule_skipped_commits: usize,
@@ -74,6 +78,7 @@ pub(crate) struct Counters {
     pub rule_unknown_times: AtomicU64,
     pub rule_errors: AtomicU64,
     pub rule_series_forgotten: AtomicU64,
+    pub rule_rows_forgotten: AtomicU64,
     /// By part of the source.
     skipped_commits: Mutex<BTreeMap<String, usize>>,
     failures: AtomicU64,
@@ -127,6 +132,7 @@ impl Counters {
             rule_unknown_times: get(&self.rule_unknown_times),
             rule_errors: get(&self.rule_errors),
             rule_series_forgotten: get(&self.rule_series_forgotten),
+            rule_rows_forgotten: get(&self.rule_rows_forgotten),
             rule_skipped_commits: self.skipped().values().sum(),
             failing: self.stopped.get().cloned().or_else(|| self.failing().values().next().cloned()),
             ..Stats::default()

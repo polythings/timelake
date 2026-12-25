@@ -168,6 +168,12 @@ fn render(stats: &Stats) -> String {
             stats.rule_series_forgotten,
         ),
         (
+            "rule_rows_forgotten_total",
+            "counter",
+            "Rows that rules with late_rows: count no longer remember: there are too many.",
+            stats.rule_rows_forgotten,
+        ),
+        (
             "rule_skipped_commits",
             "gauge",
             "Commits that a rule failed on and has to look at again.",

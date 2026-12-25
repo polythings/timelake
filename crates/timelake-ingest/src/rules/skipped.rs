@@ -15,6 +15,7 @@ use super::readings::{Commit, Found};
 use super::state::{Skipped, State};
 use super::{Look, Rules, guarded};
 use crate::destination::AppendError;
+use crate::error::Error;
 
 /// What to do with a commit whose rows are gone, or on which the rule fails again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,10 +56,13 @@ impl Rules {
                 state.whole.skipped.push(skipped);
                 continue;
             }
-            let rows = journal.rows(part, &skipped.file).await?;
-            let looked = match &rows {
-                Some(rows) => self.look_at_one(&skipped, rows, state),
-                None => Err("somebody has removed the file with its rows".into()),
+            // Not an error of the look: a file that can't be read would keep later rows from the table.
+            let rows = journal.rows(part, &skipped.file).await;
+            let is_gone = matches!(rows, Ok(None));
+            let looked = match rows {
+                Ok(Some(rows)) => self.look_at_one(&skipped, &rows, state),
+                Ok(None) => Err("somebody has removed the file with its rows".into()),
+                Err(e) => Err(format!("the file with its rows can't be read: {}", Error::from(e))),
             };
             match looked {
                 Ok(more) => found.join(more),
@@ -69,8 +73,10 @@ impl Rules {
                         pipeline = %self.counters.pipeline, part, rule, batches = ?skipped.batches,
                         "the rule {left} at {} rows that it failed on: {reason}", skipped.rows
                     );
-                    if retry != Some(Otherwise::Forget) {
-                        state.whole.skip_again(skipped, reason, rows.is_none());
+                    if retry == Some(Otherwise::Forget) {
+                        state.never_looks(skipped.rule.as_ref());
+                    } else {
+                        state.whole.skip_again(skipped, reason, is_gone);
                     }
                 }
             }
@@ -85,7 +91,7 @@ impl Rules {
         let found = if let Some(name) = &skipped.rule {
             let rule = self.readings.iter().find(|rule| rule.name == *name);
             let rule = rule.ok_or_else(|| format!("there is no rule {name:?} any more"))?;
-            guarded(|| self.look_again(rule, commit, state))
+            guarded(|| self.look_again(rule, commit, skipped, state))
         } else {
             guarded(|| self.look_at(commit, state))
         };
@@ -100,6 +106,7 @@ impl Rules {
             file: commit.file.into(),
             at: commit.at,
             tries: 0,
+            went_on: false,
             batches: commit.batches.iter().map(Arc::clone).collect(),
             times: None,
             rows: commit.rows.iter().map(RecordBatch::num_rows).sum(),

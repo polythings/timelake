@@ -4,7 +4,7 @@ use super::kinds::{Kind, Log, Row};
 use super::*;
 use object_store::ObjectStoreExt;
 
-fn row(time: i64, device: &'static str, value: f64) -> Row {
+pub(super) fn row(time: i64, device: &'static str, value: f64) -> Row {
     Row { time, arrives: time, site: "x", device, kind: "cmd", value }
 }
 
@@ -13,22 +13,22 @@ async fn states(objects: &InMemory) -> usize {
     objects.list(None).count().await
 }
 
-const HIGH: &str = "{name: high, range: {column: value, max: 80}}";
+pub(super) const HIGH: &str = "{name: high, range: {column: value, max: 80}}";
 
 /// Lets one of the rules fail the next `times` times that it looks at rows.
-fn fail(kind: &Kind, rule: usize, times: u32) {
+pub(super) fn fail(kind: &Kind, rule: usize, times: u32) {
     kind.rules.readings[rule].failures.store(times, Ordering::SeqCst);
 }
 
 /// A process with rules, their files, and their events.
-async fn alone(rules: &str, limits: &str) -> (Kind, Arc<InMemory>, Arc<Log>) {
+pub(super) async fn alone(rules: &str, limits: &str) -> (Kind, Arc<InMemory>, Arc<Log>) {
     let mut kind = Kind::with_limits(rules, limits).await;
     let (objects, log) = (Arc::new(InMemory::new()), Arc::<Log>::default());
     kind.rules.journal = kind.journal(&objects, &log);
     (kind, objects, log)
 }
 
-fn skipped(kind: &Kind) -> usize {
+pub(super) fn skipped(kind: &Kind) -> usize {
     kind.rules.counters.snapshot().rule_skipped_commits
 }
 
@@ -100,15 +100,18 @@ async fn rows_that_no_rule_can_look_at_are_acknowledged() {
     // The time isn't one.
     let time: ArrayRef = Arc::new(StringArray::from(vec!["yesterday"]));
     let odd = [RecordBatch::try_from_iter([("time", time)]).unwrap()];
-    kind.rules.watch(WHOLE, &odd, &["odd".into()]).await.unwrap();
-    for n in 1..=4 {
-        kind.commit(&n.to_string(), &[row(n, "a", 90.0)]).await;
-        assert_eq!((log.lines().len(), skipped(&kind)), (0, usize::try_from(n + 1).unwrap()));
+    // A part that doesn't know the series.
+    let part = "shard-1";
+    kind.rules.watch(part, &odd, &["odd".into()]).await.unwrap();
+    for n in 1..=5 {
+        kind.rules.watch(part, &kind.batch(&[row(n, "a", 90.0)]), &["b".into()]).await.unwrap();
+        let expected = if n < 5 { usize::try_from(n + 1).unwrap() } else { 1 };
+        assert_eq!((log.lines().len(), skipped(&kind)), (0, expected));
     }
-    kind.commit("5", &[row(5, "a", 90.0)]).await;
+    kind.rules.publish(part).await.unwrap();
     assert_eq!((log.lines().len(), skipped(&kind)), (1, 1));
     assert!(log.lines()[0].starts_with("1 raised x/a "), "{:?}", log.lines());
-    kind.rules.retry(WHOLE, Otherwise::Forget).await.unwrap();
+    kind.rules.retry(part, Otherwise::Forget).await.unwrap();
     assert_eq!((log.lines().len(), skipped(&kind)), (1, 0));
 }
 

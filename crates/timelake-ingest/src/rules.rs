@@ -295,6 +295,7 @@ impl Rules {
     /// Goes on from the state that `journal` has of `part`.
     async fn look_from(&self, journal: &Journal, part: &str, look: Look<'_>) -> Result<Looked, AppendError> {
         let mut known = journal.read(part).await?;
+        let old_files = known.state.whole.files();
         // Rules that are gone are no reason to store anything.
         known.state.keep_rules(&self.names);
         let before = known.state.whole.clone();
@@ -312,10 +313,17 @@ impl Rules {
                 known.state.keep_rules(&self.names);
                 let failed = look.rows.iter().map(RecordBatch::num_rows).sum();
                 found = Found { failed, ..Found::default() };
+                if look.retry == Some(Otherwise::Forget) {
+                    known.state.whole.forget_skipped();
+                    known.state.never_looks(None);
+                    known.state.tidy_behind();
+                }
+                known.state.whole.all_failed_again(&reason);
                 if !look.rows.is_empty() {
                     Self::leave_out(commit, &mut known.state, reason);
                 }
-                (Some(look.now.saturating_add(AGAIN)), (!look.rows.is_empty()).then(Vec::new))
+                let has_changed = known.state.whole != before;
+                (Some(look.now.saturating_add(AGAIN)), has_changed.then(Vec::new))
             }
         };
         let (skipped_commits, count) =
@@ -330,13 +338,23 @@ impl Rules {
                 journal.remove_rows(part, is_new.then_some(file)).await;
                 return Ok(Looked::Refused);
             }
-            journal.remove_rows(part, before.files().into_iter().filter(|file| !files.contains(file))).await;
+            journal.remove_rows(part, old_files.into_iter().filter(|file| !files.contains(file))).await;
         } else {
             journal.keep(part, known);
         }
         self.note(journal, part, due, skipped_commits);
         add(&self.counters.rule_skips, found.skipped);
         add(&self.counters.rule_errors, found.failed);
+        let is_first = found.forgotten > 0 && self.counters.rule_rows_forgotten.load(Ordering::Relaxed) == 0;
+        add(&self.counters.rule_rows_forgotten, found.forgotten);
+        if is_first {
+            tracing::warn!(
+                pipeline = %self.counters.pipeline, part,
+                "a series or group has more rows than a rule with late_rows: count remembers: {} (limits.max_occurrences). \
+                 A row that is older than those doesn't count. This is said once",
+                self.most_occurrences
+            );
+        }
         Ok(Looked::Stored { events: count })
     }
 
@@ -404,7 +422,16 @@ impl Rules {
                 forgotten.len(), self.most_series
             );
         }
-        state.shrink_occurrences(self.all_occurrences);
+        let rows = state.shrink_occurrences(self.all_occurrences);
+        if rows > 0 {
+            add(&self.counters.rule_rows_forgotten, rows);
+            tracing::warn!(
+                pipeline = %self.counters.pipeline, part,
+                "the rules with late_rows: count forget {rows} rows: there are more than {} (10 times \
+                 limits.max_rule_series). A row that is older than those that are left doesn't count",
+                self.all_occurrences
+            );
+        }
         events
     }
 
@@ -703,6 +730,8 @@ impl Compiler {
             settle: self.settle(rule),
             #[cfg(test)]
             failures: std::sync::atomic::AtomicU32::default(),
+            #[cfg(test)]
+            clock_failures: std::sync::atomic::AtomicU32::default(),
         }))
     }
 

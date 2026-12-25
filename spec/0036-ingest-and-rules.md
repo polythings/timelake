@@ -367,7 +367,8 @@ of each group and rule (`limits.max_occurrences`), and in all ten times as many 
 (D56), since 100,000 series with 1,000 each would be more than fits into memory. A rule whose `count` is over the limit
 for all could never be reached, so that is an error when the pipeline opens. The hash is of the row as the table
 has it, also for a batch that is sent again. Beyond that limit, the time of the newest one that was forgotten is the
-border: a row that isn't later than it doesn't count, and `stats().rule_skips` says so. So an occurrence can be left out, if it is older than the 1,000
+border: a row that isn't later than it doesn't count, and `stats().rule_skips` says so. The log says when rows begin to be forgotten, and
+`stats().rule_rows_forgotten` counts them. So an occurrence can be left out, if it is older than the 1,000
 newest, and none ever counts twice. Remembering the ids of batches instead wouldn't do: not every batch has one, and a
 sender can cut the same rows differently the second time.
 
@@ -393,14 +394,25 @@ they would be missing for good. So:
   looked at each series of such a commit. Rows that are later count. The others are late by then, and count only for a
   rule with `late_rows: count`. So an incident that began and ended in such a commit can be missing, and none is raised
   that a later row has already shown to be over. The record goes away in the same step.
+- **What it went on without can hide what is true,** so the rule tells less until it has looked, and nothing wrong:
+  - The clock ends no wait into which a row of such a commit falls. A row that comes still can.
+  - A run of rows that is no incident yet begins anew after a gap: rows that hold for some time, `count` of them in a
+    row, a value that doesn't change, or an answer that is waited for.
+  - An incident that is open stays open until a later row ends it.
+  - The rows of a group count only in their order, except for `too_often`. So once a rule about groups has gone on, those
+    that it missed are late. Rows with `late_rows: count` aren't.
+  - One case is left: if not even the series of the rows could be read, nobody knows where the gap is.
 - **The rows are kept in a file of their own** beside the state, `<part>/rows/<id>.arrows`, from before the state that
   refers to it until no state does. The table has them too, but not in the order in which they came, and nothing there
   says which part of the source they came through, or that there were two rows with the same series and time. A process
   that ends between the two steps leaves a file that nobody refers to. It goes with the table's folder.
 - A batch that comes again together with new ones, and that this process has shown to the rules, isn't part of the
   record: the rules get no rows of it. If a rule failed on it the first time, its own record is still there.
-- If somebody deletes the file, the record stays, and says so, until it is removed with `retry --forget`. At most 100
-  records are kept for each part. Of more, only the number is, and the rule goes on as if it had looked at them.
+- If somebody deletes the file, the record stays, and says so, until it is removed with `retry --forget`. If it can't be
+  read, that counts as a failure of the rule, and doesn't hold up new rows.
+- A record names the first three batches and has the reason, cut to 300 characters, since a commit can have thousands of
+  batches. At most 100 records are kept for each part, together less than about 100 kB in the state.
+  Of more, only the number is, and the rule goes on as if it had looked at them.
 - If looking at the clock fails, what the rule remembers of that series stays as it was, and it is tried again after 10
   seconds. If the events can't be made, or series can't be forgotten, the state is read again and nothing of the look
   counts but the record.

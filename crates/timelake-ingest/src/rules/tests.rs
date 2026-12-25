@@ -34,6 +34,7 @@ use super::*;
 mod kinds;
 mod limits;
 mod review;
+mod skipped;
 
 /// The id of the table, for the journals.
 const TABLE: &str = "t";

@@ -120,10 +120,12 @@ impl Log {
         events.into_iter().map(|(_, line)| line).collect()
     }
 
-    /// The rule, group, and state of each event.
+    /// The rule, group, and state of each event, in alphabetical order.
     pub(super) fn keys(&self) -> Vec<String> {
         let keys = self.keys.lock().unwrap();
-        keys.iter().map(|key| key.rsplit_once(' ').unwrap().0.to_string()).collect()
+        let mut keys: Vec<_> = keys.iter().map(|key| key.rsplit_once(' ').unwrap().0.to_string()).collect();
+        keys.sort();
+        keys
     }
 
     /// Sorted by time, so that it doesn't matter in which commit an event was found.
@@ -181,7 +183,7 @@ impl EventLog for Log {
 
 /// Rows of `devices`, each a few seconds after the one before it. They arrive up to 8 seconds late, in the order of
 /// their times.
-fn rows(rng: &mut StdRng, devices: &[(&'static str, &'static str)]) -> Vec<Row> {
+pub(super) fn rows(rng: &mut StdRng, devices: &[(&'static str, &'static str)]) -> Vec<Row> {
     let (mut time, mut arrives) = (0, 0);
     let count = rng.random_range(10..60);
     let row = |_| {
@@ -269,6 +271,56 @@ async fn disturbed(kind: &Kind, rows: &[Row], rng: &mut StdRng) -> Vec<String> {
     }
     journal.publish(WHOLE).await.unwrap();
     log.by_time()
+}
+
+/// Looks at `rows` with a rule that goes on without some of the commits, until it looks at them in the end. Each event
+/// `raised` has to be at a time at which there is an incident if nothing fails. Returns how many there were.
+pub(super) async fn is_within(kind: &Kind, rows: &[Row], rng: &mut StdRng, about: &str) -> usize {
+    let truth = undisturbed(kind, rows).await;
+    let (objects, log) = (Arc::new(InMemory::new()), Arc::<Log>::default());
+    let journal = kind.journal(&objects, &log);
+    let (mut done, mut now) = (0, 0);
+    while done < rows.len() {
+        let end = (done + rng.random_range(1..5)).min(rows.len());
+        now = now.max(rows[end - 1].arrives);
+        let fails = rng.random_bool(0.2);
+        fail(kind, if fails { u32::MAX } else { 0 });
+        kind.look(&journal, &rows[done..end], now).await;
+        for _ in 0..if fails { rng.random_range(0..7) } else { 0 } {
+            kind.look(&journal, &[], now).await;
+        }
+        done = end;
+    }
+    fail(kind, 0);
+    let mut look = Look { rows: &[], batches: &[], now: 0, from: i64::MIN, retry: None };
+    for hours in 1..20 {
+        look.now = START + (now + hours * 3_600) * SECOND;
+        look.retry = (hours == 3).then_some(Otherwise::Keep);
+        kind.rules.look_from(&journal, WHOLE, look).await.unwrap();
+    }
+    journal.publish(WHOLE).await.unwrap();
+    let known = journal.read(WHOLE).await.unwrap();
+    assert_eq!(known.state.whole.count_skipped(), 0, "{about}");
+
+    let read = |line: &str| {
+        let parts: Vec<&str> = line.split(' ').collect();
+        (parts[0].parse::<f64>().unwrap(), parts[1] == "raised", parts[2].to_string())
+    };
+    let truth: Vec<_> = truth.iter().map(|line| read(line)).collect();
+    let events = log.by_time();
+    let raised = events.iter().map(|line| read(line)).filter(|(_, raised, _)| *raised);
+    let mut count = 0;
+    for (time, _, group) in raised {
+        let of_group = || truth.iter().filter(|(_, _, other)| *other == group);
+        let is_open = of_group().any(|(from, raised, _)| {
+            let end =
+                of_group().find(|(time, raised, _)| !raised && time >= from).map_or(f64::INFINITY, |(end, ..)| *end);
+            *raised && *from <= time && time <= end
+        });
+        assert!(is_open, "{about}: {time} {group}\n{events:#?}\n{truth:#?}\n{rows:#?}");
+        count += 1;
+    }
+    count
 }
 
 /// The events that the rows give.

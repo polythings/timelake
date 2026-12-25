@@ -31,6 +31,26 @@ pub(super) struct Waits {
 }
 
 impl Check {
+    /// The first time (µs) of which a row can matter to the wait that is over at `due`.
+    pub(super) fn began(self, due: i64) -> i64 {
+        match self {
+            Self::TooOften { within, .. } | Self::Expected { within } => due.saturating_sub(within),
+            _ => due,
+        }
+    }
+
+    /// Forgets what the rows before said of an incident that hasn't begun: the rule has missed some of the series or
+    /// group, and they can have said something else. Rows that come too often do so whatever else came.
+    pub(super) fn go_on_after_missed_rows(self, memory: &mut Memory) {
+        if memory.raised || matches!(self, Self::TooOften { .. }) {
+            return;
+        }
+        (memory.since, memory.rows, memory.before) = (None, 0, None);
+        if let Some(waits) = &mut memory.waits {
+            (waits.due, waits.start, waits.answered, waits.aborted) = (None, None, None, None);
+        }
+    }
+
     /// Until when the clock has to get for a change that no row has made, and when that wait began.
     pub(super) fn due(memory: &Memory) -> Option<(i64, i64)> {
         let waits = memory.waits.as_deref()?;
@@ -215,20 +235,21 @@ impl Waits {
 
 impl Waits {
     /// Whether the row at `time` with the `hash` counts: not if it is one that is remembered, or not later
-    /// than all that were forgotten. At most `most` are remembered.
-    pub(super) fn see(&mut self, time: i64, hash: u64, most: usize) -> bool {
+    /// than all that were forgotten. At most `most` are remembered. Also returns how many are forgotten for that.
+    pub(super) fn see(&mut self, time: i64, hash: u64, most: usize) -> (bool, usize) {
         let same =
             self.times.partition_point(|other| *other < time)..self.times.partition_point(|other| *other <= time);
         if self.border.is_some_and(|border| time <= border) || self.hashes[same.clone()].contains(&hash) {
-            return false;
+            return (false, 0);
         }
         self.times.insert(same.end, time);
         self.hashes.insert(same.end, hash);
+        let count = self.times.len();
         if let Some(last) = self.times.len().checked_sub(most + 1) {
             self.forget_up_to(self.times[last]);
         }
         // It can be the oldest one itself.
-        self.border.is_none_or(|border| time > border)
+        (self.border.is_none_or(|border| time > border), count - self.times.len())
     }
 
     /// Forgets rows up to the time `border`, if this remembers which ones it has seen. None of them counts any more.
@@ -349,14 +370,14 @@ mod tests {
     #[test]
     fn each_row_is_seen_once_and_old_ones_not_at_all() {
         let mut waits = Waits::default();
-        assert!(waits.see(5, 1, 3) && waits.see(5, 2, 3) && waits.see(4, 1, 3));
-        assert!(!waits.see(5, 1, 3) && !waits.see(5, 2, 3) && !waits.see(4, 1, 3));
+        assert!(waits.see(5, 1, 3).0 && waits.see(5, 2, 3).0 && waits.see(4, 1, 3).0);
+        assert!(!waits.see(5, 1, 3).0 && !waits.see(5, 2, 3).0 && !waits.see(4, 1, 3).0);
         // The oldest ones make place, and don't count again.
-        assert!(waits.see(6, 1, 3));
+        assert!(waits.see(6, 1, 3).0);
         assert_eq!((&waits.times[..], &waits.hashes[..], waits.border), (&[5, 5, 6][..], &[1, 2, 1][..], Some(4)));
-        assert!(!waits.see(4, 9, 3) && !waits.see(1, 9, 3));
+        assert!(!waits.see(4, 9, 3).0 && !waits.see(1, 9, 3).0);
         // Those with the time of the border go together.
-        assert!(waits.see(7, 1, 3));
+        assert!(waits.see(7, 1, 3).0);
         assert_eq!((&waits.times[..], waits.border), (&[6, 7][..], Some(5)));
     }
 

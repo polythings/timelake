@@ -82,7 +82,9 @@ pub(super) struct Skipped {
     pub at: i64,
     /// How many looks have failed since the one that it came with.
     pub tries: u32,
-    /// The ids that its rows were appended under.
+    /// Whether the rule has looked at later ones without having looked at this.
+    pub went_on: bool,
+    /// The first ids that its rows were appended under.
     pub batches: Vec<Arc<str>>,
     /// The times of its first and its last row (µs).
     pub times: Option<(i64, i64)>,
@@ -112,24 +114,50 @@ impl Whole {
             self.more_skipped += 1;
             return false;
         }
-        if self.has_given_up(&skipped) {
+        if self.has_given_up(skipped.rule.as_ref()) {
             skipped.tries = LOOKS;
         }
+        skipped.shorten();
         self.skipped.push(skipped);
         true
     }
 
     /// Remembers that another look at `skipped` has failed. If there is no hope, the rule goes on without it at once.
     pub(super) fn skip_again(&mut self, mut skipped: Skipped, reason: String, is_hopeless: bool) {
-        let is_last = is_hopeless || self.has_given_up(&skipped);
+        let is_last = is_hopeless || self.has_given_up(skipped.rule.as_ref());
         (skipped.tries, skipped.reason) = (if is_last { LOOKS } else { skipped.tries + 1 }, reason);
+        skipped.shorten();
         self.skipped.push(skipped);
+    }
+
+    /// Remembers that a look failed in which rules looked at commits again. Any of these can be the reason.
+    pub(super) fn all_failed_again(&mut self, reason: &str) {
+        for skipped in self.skipped.iter_mut().filter(|skipped| skipped.waits()) {
+            skipped.tries += 1;
+            skipped.reason = reason.into();
+            skipped.shorten();
+        }
+        if self.skipped.iter().any(|skipped| skipped.tries == LOOKS) {
+            self.skipped.iter_mut().for_each(|skipped| skipped.tries = LOOKS);
+        }
+    }
+
+    /// Remembers that `rule` has looked at something else after the commits that it goes on without.
+    pub(super) fn has_gone_on(&mut self, rule: &Arc<str>) {
+        let of_rule = self.skipped.iter_mut().filter(|skipped| skipped.rule.as_ref() == Some(rule));
+        of_rule.filter(|skipped| !skipped.waits()).for_each(|skipped| skipped.went_on = true);
+    }
+
+    /// Gives up all commits that rules failed on.
+    pub(super) fn forget_skipped(&mut self) {
+        self.skipped.clear();
+        self.more_skipped = 0;
     }
 
     /// Whether the rule goes on without a commit that it failed on. Then the failure isn't one that passes, and holding
     /// up the rule for the next one would only make its events late.
-    fn has_given_up(&self, skipped: &Skipped) -> bool {
-        self.skipped.iter().any(|other| other.rule == skipped.rule && !other.waits())
+    pub(super) fn has_given_up(&self, rule: Option<&Arc<str>>) -> bool {
+        self.skipped.iter().any(|skipped| skipped.rule.as_ref() == rule && !skipped.waits())
     }
 
     /// Whether `rule` has to look at an earlier commit first, or all rules, for `None`.
@@ -148,6 +176,23 @@ impl Whole {
 }
 
 impl Skipped {
+    /// Cuts what only a person reads. All records are read and written with every commit, and a commit can have
+    /// thousands of batches.
+    fn shorten(&mut self) {
+        let cut = |text: &str, most| text.char_indices().nth(most).map(|(end, _)| format!("{}...", &text[..end]));
+        self.batches.truncate(3);
+        for id in &mut self.batches {
+            *id = cut(id, 100).map_or_else(|| id.clone(), Arc::from);
+        }
+        self.reason = cut(&self.reason, 300).unwrap_or_else(|| std::mem::take(&mut self.reason));
+    }
+
+    /// Whether a row of this commit can matter to a wait for rows of the times from `began` to `due`, which began at
+    /// `arrived` by the clock.
+    pub(super) fn matters_to(&self, began: i64, due: i64, arrived: i64) -> bool {
+        self.times.map_or(arrived <= self.at, |(first, last)| first <= due && began <= last)
+    }
+
     /// Whether the rule looks at nothing else before it has looked at this.
     pub(super) fn waits(&self) -> bool {
         self.tries < LOOKS
@@ -160,8 +205,8 @@ pub(super) struct Series {
     pub last: i64,
     /// By the rule's name, for those that remember something.
     pub rules: BTreeMap<Arc<str>, Memory>,
-    /// For a rule that has to look at some of the rows again: the time of the newest one that it has looked at, or
-    /// `i64::MIN`. It is never in a group.
+    /// For a rule that has missed the newest rows: the time of the newest one that it has looked at, or `i64::MIN`. Of
+    /// a group, it only says that some were missed: `i64::MIN` if the rule never looks at them.
     pub behind: BTreeMap<Arc<str>, i64>,
 }
 
@@ -204,12 +249,26 @@ impl State {
         self.whole.skipped.retain(|skipped| skipped.rule.as_ref().is_none_or(|rule| names.contains(rule)));
     }
 
-    /// Forgets how far rules have come that have nothing to look at again: as far as all others.
+    /// Puts right how far rules have come that have nothing to look at again.
     pub(super) fn tidy_behind(&mut self) {
         let behind: HashSet<&Arc<str>> =
             self.whole.skipped.iter().filter_map(|skipped| skipped.rule.as_ref()).collect();
         for series in self.series.values_mut().filter(|series| !series.behind.is_empty()) {
-            series.behind.retain(|rule, _| behind.contains(rule));
+            // The rule never looks at those rows, and still has missed them.
+            let left = series.behind.iter_mut().filter(|(rule, _)| !behind.contains(rule));
+            left.for_each(|(_, last)| *last = series.last);
+        }
+        for group in self.groups.values_mut().filter(|group| !group.behind.is_empty()) {
+            group.behind.retain(|rule, last| behind.contains(rule) || *last == i64::MIN);
+        }
+    }
+
+    /// Remembers that `rule` never looks at rows that it has missed. Which groups they are of isn't known any more.
+    pub(super) fn never_looks(&mut self, rule: Option<&Arc<str>>) {
+        for (other, last) in self.groups.values_mut().flat_map(|group| &mut group.behind) {
+            if rule.is_none_or(|rule| rule == other) {
+                *last = i64::MIN;
+            }
         }
     }
 
@@ -249,11 +308,11 @@ impl State {
     }
 
     /// Forgets the oldest of the rows that are remembered since each may count only once, until there are at
-    /// most `most`. They don't count from then on.
-    pub(super) fn shrink_occurrences(&mut self, most: usize) {
+    /// most `most`. They don't count from then on. Returns how many are forgotten.
+    pub(super) fn shrink_occurrences(&mut self, most: usize) -> usize {
         let count = self.count_occurrences();
         if count <= most {
-            return;
+            return 0;
         }
         let all = self.series.values().chain(self.groups.values()).flat_map(|series| series.rules.values());
         let waits = all.filter_map(|memory| memory.waits.as_ref()).filter(|waits| !waits.hashes.is_empty());
@@ -266,6 +325,7 @@ impl State {
                 waits.forget_up_to(border);
             }
         }
+        count - self.count_occurrences()
     }
 
     /// The state for storage, with the id of the `table` it is about, and with `events`, which have
@@ -732,6 +792,7 @@ mod tests {
             file: "f".into(),
             at: 7,
             tries: 1,
+            went_on: true,
             rule: Some("hot".into()),
             batches: vec!["a".into(), "b".into()],
             times: Some((1, 2)),
@@ -822,10 +883,10 @@ mod tests {
         let read = State::decode(state.encode("t", &[]).unwrap().into(), "t").unwrap().unwrap().0;
         assert_eq!(read, state);
         assert_eq!((read.series["b"].last_of("hot"), read.series["b"].last_of("third")), (i64::MIN, 7));
-        // Only as long as there is something to look at again.
+        // It is as far as all others once there is nothing to look at again.
         let mut state = read;
         state.tidy_behind();
-        assert!(state.series.values().all(|series| series.behind.is_empty()));
+        assert!(state.series.values().all(|series| series.last_of("hot") == 7));
     }
 
     /// The columns of a kind of rule that came later are missing in an older file, and those of one that

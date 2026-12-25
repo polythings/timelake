@@ -1,0 +1,273 @@
+//! Commits that a rule failed on: what it catches up with, what it goes on without, and what it can't tell then.
+
+use object_store::ObjectStoreExt;
+
+use super::kinds::{Kind, Row, is_within, rows};
+use super::limits::{HIGH, alone, fail, row, skipped};
+use super::*;
+
+/// Lets rule 0 fail until it goes on without the commit with `rows`, and nothing else is there to look at.
+async fn give_up(kind: &Kind, id: &str, rows: &[Row]) {
+    fail(kind, 0, u32::MAX);
+    kind.commit(id, rows).await;
+    for _ in 0..5 {
+        kind.rules.look_at_clock(WHOLE, i64::MIN).await.unwrap();
+    }
+    fail(kind, 0, 0);
+}
+
+#[tokio::test]
+async fn a_pipeline_looks_again_by_itself_once() {
+    let (kind, _, log) = alone(HIGH, "{}").await;
+    give_up(&kind, "one", &[row(1, "a", 90.0)]).await;
+    kind.rules.on_time(START).await.unwrap();
+    assert_eq!((log.lines().len(), skipped(&kind)), (1, 0));
+    // Another one isn't a failure that passes with a new process.
+    give_up(&kind, "two", &[row(2, "b", 90.0)]).await;
+    kind.rules.on_time(START).await.unwrap();
+    assert_eq!((log.lines().len(), skipped(&kind)), (1, 1));
+}
+
+#[tokio::test]
+async fn at_most_a_hundred_commits_are_kept_and_the_others_counted() {
+    let (kind, objects, _) = alone(HIGH, "{}").await;
+    fail(&kind, 0, u32::MAX);
+    for n in 0..103 {
+        kind.rules.watch(WHOLE, &kind.batch(&[row(n, "a", 90.0)]), &["b".into()]).await.unwrap();
+    }
+    let files = async || objects.list(None).filter(|f| futures::future::ready(is_of_rows(f))).count().await;
+    assert_eq!((skipped(&kind), files().await), (103, 100));
+    kind.rules.retry(WHOLE, Otherwise::Keep).await.unwrap();
+    assert_eq!((skipped(&kind), files().await), (103, 100));
+    fail(&kind, 0, 0);
+    kind.rules.retry(WHOLE, Otherwise::Keep).await.unwrap();
+    assert_eq!((skipped(&kind), files().await), (3, 0), "nobody knows which three these are");
+    kind.rules.retry(WHOLE, Otherwise::Forget).await.unwrap();
+    assert_eq!(skipped(&kind), 0);
+}
+
+/// The limit has made the state forget the series, whose newest row was later than the one that the rule failed on.
+#[tokio::test]
+async fn a_retry_judges_no_old_row_of_a_forgotten_series() {
+    let (kind, _, log) = alone(HIGH, "{max_rule_series: 2}").await;
+    give_up(&kind, "one", &[row(1, "a", 90.0)]).await;
+    for (time, device) in [(2, "a"), (3, "b"), (4, "c"), (5, "d")] {
+        kind.commit(device, &[row(time, device, 20.0)]).await;
+    }
+    let state = kind.rules.journal.read(WHOLE).await.unwrap().state;
+    assert!(state.series.len() < 4 && state.whole.border >= Some(2), "no series was forgotten");
+    kind.rules.retry(WHOLE, Otherwise::Keep).await.unwrap();
+    assert_eq!((log.lines(), skipped(&kind)), (vec![], 0));
+}
+
+/// A wait counts from when the row came, not from when the rule could look at it.
+#[tokio::test]
+async fn a_rule_that_catches_up_waits_no_longer_than_without_the_failure() {
+    let rule = "{name: r, settle: 10m, expected: {start: kind = 'cmd', expect: kind = 'ok', within: 15s}}";
+    let (kind, _, log) = alone(rule, "{}").await;
+    fail(&kind, 0, 3);
+    let an_hour_ago = Utc::now().timestamp_micros() - 3600 * SECOND;
+    let rows = kind.batch(&[row(1, "a", 0.0)]);
+    kind.rules.look(&kind.rules.journal, WHOLE, &rows, &["one".into()], an_hour_ago).await.unwrap();
+    assert_eq!((log.lines().len(), skipped(&kind)), (0, 1));
+    kind.rules.look_at_clock(WHOLE, i64::MIN).await.unwrap();
+    assert_eq!((log.lines().len(), skipped(&kind)), (1, 0));
+}
+
+fn is_of_rows(file: &object_store::Result<object_store::ObjectMeta>) -> bool {
+    file.as_ref().unwrap().location.as_ref().contains("/rows/")
+}
+
+#[tokio::test]
+async fn what_a_rule_failed_on_goes_with_the_rule() {
+    let (kind, objects, log) = alone(HIGH, "{}").await;
+    give_up(&kind, "one", &[row(1, "a", 90.0)]).await;
+    let mut other = Kind::new("{name: other, range: {column: value, max: 80}}").await;
+    other.rules.journal = kind.journal(&objects, &log);
+    other.rules.watch(WHOLE, &kind.batch(&[row(2, "a", 90.0)]), &["two".into()]).await.unwrap();
+    assert_eq!(skipped(&other), 0);
+    assert!(!objects.list(None).any(async |file| is_of_rows(&file)).await, "the file with the rows is left");
+}
+
+/// Another process has looked again. The running one learns that when it looks around, also without new rows.
+#[tokio::test]
+async fn a_retry_elsewhere_ends_the_count_of_a_running_process() {
+    let (kind, objects, log) = alone(HIGH, "{}").await;
+    give_up(&kind, "one", &[row(1, "a", 90.0)]).await;
+    let mut other = Kind::new(HIGH).await;
+    other.rules.journal = kind.journal(&objects, &log);
+    assert_eq!(other.rules.retry_all(Otherwise::Keep).await.unwrap(), 0);
+    assert_eq!((log.lines().len(), skipped(&kind)), (1, 1));
+    for _ in 0..2 {
+        kind.rules.look_around(true).await.unwrap();
+    }
+    assert_eq!(skipped(&kind), 0);
+}
+
+/// It isn't the storage that fails, or the state couldn't be stored either.
+#[tokio::test]
+async fn a_file_with_rows_that_nobody_can_read_holds_up_no_commit() {
+    let (kind, objects, log) = alone(HIGH, "{}").await;
+    fail(&kind, 0, 3);
+    kind.commit("one", &[row(1, "a", 90.0)]).await;
+    let files: Vec<_> = objects.list(None).filter(|f| futures::future::ready(is_of_rows(f))).collect().await;
+    objects.put(&files[0].as_ref().unwrap().location, "nonsense".into()).await.unwrap();
+    for n in 2..7 {
+        kind.commit(&n.to_string(), &[row(n, "b", 90.0)]).await;
+    }
+    assert_eq!((log.lines().len(), skipped(&kind)), (1, 1));
+    assert!(log.lines()[0].starts_with("2 raised x/b "), "{:?}", log.lines());
+    let known = kind.rules.journal.read(WHOLE).await.unwrap();
+    let reason = &known.state.whole.skipped[0].reason;
+    assert!(reason.contains("can't be read"), "{reason}");
+}
+
+/// The rule has found something, and its event can't be made: an error outside of any rule.
+#[tokio::test]
+async fn events_that_can_not_be_made_hold_up_no_commit() {
+    let (mut kind, _, log) = alone(HIGH, "{}").await;
+    kind.rules.readings[0].index = 99;
+    for n in 1..8 {
+        kind.commit(&n.to_string(), &[row(n, "a", 90.0)]).await;
+        assert_eq!((log.lines().len(), skipped(&kind)), (0, usize::try_from(n).unwrap()));
+    }
+    let known = kind.rules.journal.read(WHOLE).await.unwrap();
+    assert!(!known.state.whole.waits(None), "it tries them again forever");
+    kind.rules.journal.keep(WHOLE, known);
+    kind.rules.readings[0].index = 0;
+    assert_eq!(kind.rules.retry_all(Otherwise::Keep).await.unwrap(), 0);
+    assert_eq!(log.lines(), ["1 raised x/a 1-1.000001 1 x1 rows"]);
+    // And if it stays as it is, they can be given up.
+    kind.rules.readings[0].index = 99;
+    kind.commit("cleared", &[row(9, "a", 20.0)]).await;
+    assert_eq!(skipped(&kind), 1);
+    assert_eq!(kind.rules.retry_all(Otherwise::Forget).await.unwrap(), 0);
+}
+
+/// The clock's work fails for one rule. The other one's is done, and the first one's later.
+#[tokio::test]
+async fn a_clock_that_fails_for_a_rule_is_looked_at_again() {
+    let of =
+        |name| format!("{{name: {name}, settle: 1s, expected: {{start: value > 1, expect: value < 1, within: 5s}}}}");
+    let (kind, _, log) = alone(&[of("one"), of("two")].join(", "), "{}").await;
+    kind.rules.readings[0].clock_failures.store(1, Ordering::SeqCst);
+    let journal = &kind.rules.journal;
+    kind.look(journal, &[row(1, "a", 5.0)], 1).await;
+    kind.look(journal, &[], 100).await;
+    journal.publish(WHOLE).await.unwrap();
+    assert_eq!(log.keys(), ["two x/a raised"]);
+    let due = lock(&kind.rules.due)[WHOLE];
+    assert_eq!(due, START + 110 * SECOND);
+    kind.rules.look(journal, WHOLE, &[], &[], due).await.unwrap();
+    journal.publish(WHOLE).await.unwrap();
+    assert_eq!(log.keys(), ["one x/a raised", "two x/a raised"]);
+}
+
+/// The answer is in the commit that the rule went on without. Whether there was one, only that commit can tell.
+#[tokio::test]
+async fn the_clock_does_not_tell_what_a_missed_commit_could_deny() {
+    for late_rows in ["ignore", "count"] {
+        let rule = "settle: 1s, expected: {start: value = 1, expect: value = 2, within: 15s}";
+        let (kind, _, log) = alone(&format!("{{name: r, late_rows: {late_rows}, {rule}}}"), "{}").await;
+        let journal = &kind.rules.journal;
+        kind.look(journal, &[row(1, "a", 1.0)], 1).await;
+        fail(&kind, 0, u32::MAX);
+        kind.look(journal, &[row(5, "a", 2.0)], 5).await;
+        for _ in 0..5 {
+            kind.look(journal, &[], 5).await;
+        }
+        fail(&kind, 0, 0);
+        kind.look(journal, &[], 1_000).await;
+        journal.publish(WHOLE).await.unwrap();
+        assert_eq!((log.lines(), skipped(&kind)), (vec![], 1), "{late_rows}");
+        // The next wait has nothing to do with it.
+        kind.look(journal, &[row(100, "a", 1.0)], 1_000).await;
+        kind.look(journal, &[], 1_001).await;
+        journal.publish(WHOLE).await.unwrap();
+        let expected = ["115 raised x/a 100-115 - x1 overdue"];
+        assert_eq!((&log.lines()[..], skipped(&kind)), (&expected.map(String::from)[..], 1), "{late_rows}");
+        kind.rules.retry(WHOLE, Otherwise::Keep).await.unwrap();
+        assert_eq!((log.lines().len(), skipped(&kind)), (1, 0), "{late_rows}");
+    }
+}
+
+/// A run of bad rows isn't one if the rule has missed what came between them.
+#[tokio::test]
+async fn a_missed_commit_ends_a_run_that_was_no_incident() {
+    let range = "range: {column: value, max: 80, count: 2}";
+    for (rule, retries) in
+        [(format!("{{name: r, {range}}}"), false), (format!("{{name: r, per: [site], {range}}}"), true)]
+    {
+        let (kind, _, log) = alone(&rule, "{}").await;
+        kind.commit("one", &[row(1, "a", 90.0)]).await;
+        give_up(&kind, "two", &[row(2, "a", 20.0)]).await;
+        kind.commit("three", &[row(3, "a", 90.0)]).await;
+        assert_eq!(log.lines(), [""; 0], "{rule}");
+        kind.commit("four", &[row(4, "a", 90.0)]).await;
+        assert_eq!(
+            log.lines(),
+            ["4 raised x/a 3-4.000001 2 x1 rows".replace("x/a", if retries { "x/*" } else { "x/a" })]
+        );
+        // The missing row is late now, and says so.
+        let before = kind.rules.counters.snapshot().rule_skips;
+        kind.rules.retry(WHOLE, Otherwise::Keep).await.unwrap();
+        assert_eq!((log.lines().len(), skipped(&kind)), (1, 0), "{rule}");
+        assert_eq!(kind.rules.counters.snapshot().rule_skips, before + 1, "{rule}");
+    }
+}
+
+/// The same if nobody ever looks at the commit.
+#[tokio::test]
+async fn a_commit_that_is_given_up_ends_a_run_too() {
+    for per in ["", "per: [site], "] {
+        let rule = format!("{{name: r, {per}range: {{column: value, max: 80, count: 2}}}}");
+        let (kind, _, log) = alone(&rule, "{}").await;
+        kind.commit("one", &[row(1, "a", 90.0)]).await;
+        give_up(&kind, "two", &[row(2, "a", 20.0)]).await;
+        fail(&kind, 0, 1);
+        kind.rules.retry(WHOLE, Otherwise::Forget).await.unwrap();
+        assert_eq!(skipped(&kind), 0);
+        kind.commit("three", &[row(3, "a", 90.0)]).await;
+        assert_eq!(log.lines(), [""; 0], "{rule}");
+        kind.commit("four", &[row(4, "a", 90.0)]).await;
+        assert_eq!(log.lines().len(), 1, "{rule}");
+    }
+}
+
+/// A rule of any kind goes on without some commits, and looks at them in the end. Whatever it can't tell, it raises no
+/// event at a time at which it would have found no incident with all rows.
+async fn nothing_wrong_is_raised(seeds: std::ops::Range<u64>) {
+    let answer = "settle: 20s, expected: {start: kind = 'cmd', expect: kind = 'ok', within: 15s}";
+    let mut raised = 0;
+    for (rule, devices) in [
+        ("{name: r, settle: 20s, too_often: {when: kind = 'cmd', count: 3, within: 10s}}".to_string(), 1),
+        ("{name: r, late_rows: count, settle: 20s, too_often: {count: 3, within: 10s}}".into(), 2),
+        (format!("{{name: r, {answer}}}"), 1),
+        (format!("{{name: r, per: [site], {answer}}}"), 4),
+        ("{name: r, per: [site], range: {column: value, max: 80, count: 3, for: 4s}}".into(), 4),
+        ("{name: r, range: {column: value, max: 80, for: 9s}}".into(), 2),
+        ("{name: r, rate_of_change: {column: value, max: 20, per: 1s}}".into(), 2),
+        ("{name: r, per: [site], flatline: {column: value, for: 10s}}".into(), 4),
+        ("{name: r, sql: {when: value > 80, count: 2, column: value}}".into(), 2),
+    ] {
+        let kind = Kind::new(&rule).await;
+        for seed in seeds.clone() {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let all = [("x", "a"), ("x", "b"), ("x", "c"), ("y", "a")];
+            let rows = rows(&mut rng, &all[..devices]);
+            raised += is_within(&kind, &rows, &mut rng, &format!("{rule} {seed}")).await;
+        }
+    }
+    assert!(raised > 100, "{raised}");
+}
+
+#[tokio::test]
+async fn nothing_is_raised_that_a_missed_commit_would_deny() {
+    nothing_wrong_is_raised(0..12).await;
+}
+
+#[tokio::test]
+#[ignore = "takes minutes"]
+async fn nothing_is_raised_that_a_missed_commit_would_deny_with_many_seeds() {
+    nothing_wrong_is_raised(0..400).await;
+}
