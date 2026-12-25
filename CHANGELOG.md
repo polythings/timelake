@@ -187,8 +187,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 ### Fixed
 
 - If another program deleted the last-value index and the head, which Iceberg's metadata doesn't name, every append failed
-  from then on, and so did queries for the newest rows. Both go on now. The append says so (`index_deleted`), and the
-  queries read the data files until `timelake maintain` has built an index
+  from then on, and so did queries for the newest rows. Both go on now. The append says so (`index_deleted`, in
+  TypeScript `indexDeleted`), and the queries read the data files until `timelake maintain` has built an index
   ([#555](https://github.com/polythings/timelake/issues/555)).
 - A batch that is sent again counts as written only if the newest version of the table has it. A process that had the
   table open answered from its own version: also after another one had dropped the table, or taken the batch out with a
