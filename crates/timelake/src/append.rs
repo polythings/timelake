@@ -17,7 +17,7 @@ use crate::summary;
 use crate::table::{LiveEntry, Table};
 use timelake_format::AutoMaintainBy;
 use timelake_format::maintain::{Maintains, PastCommit};
-use timelake_format::rows::{PartitionRows, sort_and_split};
+use timelake_format::rows::{PartitionRows, latest_of_sorted, newest_time, sort_and_split};
 
 use crate::write::{row_groups, write_partition, writer_properties};
 
@@ -79,7 +79,8 @@ impl Table {
         let rows = partitions.iter().flat_map(|(_, b)| b).map(RecordBatch::num_rows).sum();
         let touched: HashSet<Option<i32>> = partitions.iter().map(|(p, _)| *p).collect();
         // Each partition is sorted: its last row per series is its newest (no second sort).
-        let latest = timelake_format::rows::latest_of_sorted(&self.schema(), self.contract(), &partitions)?;
+        let latest = latest_of_sorted(&self.schema(), self.contract(), &partitions)?;
+        let newest = newest_time(self.contract(), latest.as_ref())?;
         let uploads = Uploads::default();
         let files = match self.write_partitions(partitions, &uploads).await {
             Ok(files) => files,
@@ -101,7 +102,7 @@ impl Table {
         }
         let maintains = opts.maintain.unwrap_or(self.contract().auto_maintain);
         if maintains && self.contract().auto_maintain_by == AutoMaintainBy::OneAppend {
-            props.insert(summary::MAINTAINS.into(), Maintains::All.as_str().into());
+            props.extend(Maintains::All.summary(newest));
         }
         let committed = commit(self, Change::Append { files, latest }, props, uploads).await;
         if !matches!(&committed, Ok((_, info)) if !info.duplicate) && !matches!(committed, Err(Error::CommitUnknown(_)))
@@ -115,7 +116,7 @@ impl Table {
             return Ok((table, AppendResult::nothing(info)));
         }
 
-        let own = table.current_snapshot().map_or(0, |s| s.sequence_number());
+        let own = table.metadata().snapshot_by_id(info.snapshot_id).map_or(0, |s| s.sequence_number());
         let appended = if maintains { Appended::new(own, touched) } else { Appended::default() };
         let mut result = AppendResult { rows, files: n_files, bytes, commit: info, maintenance: None, appended };
         if !maintains || opts.maintain_later {

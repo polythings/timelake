@@ -6,8 +6,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use timelake_format::maintain::{MaintainOptions, PlanFile, compaction_plan};
-use timelake_format::{Contract, property};
+use timelake_format::maintain::{Appended, MaintainOptions, Maintains, PastCommit, PlanFile, Turns, compaction_plan};
+use timelake_format::{Contract, property, summary};
 
 const HISTORIES: u64 = 500;
 const STEPS: u64 = 40;
@@ -34,7 +34,7 @@ impl Random {
 }
 
 /// A live file, with the number of the write of each key in it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct File {
     path: String,
     size: u64,
@@ -101,11 +101,39 @@ impl Table {
         }
     }
 
-    /// The options of an inline run or a full one, with or without a limit.
+    /// The options of an inline run or a full one, with or without a limit. Half of the inline ones do only what is an
+    /// append's turn.
     fn options(&mut self, tiered: bool) -> MaintainOptions {
         let max_bytes = self.random.one_in(3).then(|| self.random.below(3 * TARGET));
         let min_small_files = if tiered { 2 + self.random.index(9) } else { 2 };
-        MaintainOptions { tiered, min_small_files, max_bytes, ..MaintainOptions::default() }
+        let turns = (tiered && self.commits > 0 && self.random.one_in(2)).then(|| self.turns());
+        MaintainOptions { tiered, min_small_files, max_bytes, turns, ..MaintainOptions::default() }
+    }
+
+    /// The turns of one of the commits that the table lists, or of two. Some commits are appends without maintenance, or
+    /// merges, of which some left more to do.
+    fn turns(&mut self) -> Turns {
+        let last = u64::try_from(self.commits).unwrap();
+        let first = 1 + self.random.below(last);
+        let mut commits = vec![];
+        for n in first..=last {
+            let of = match self.random.below(8) {
+                0 => HashMap::new(),
+                1 => HashMap::from([(summary::MORE_TO_COMPACT.to_string(), "true".to_string())]),
+                _ => Maintains::All.summary(None).collect(),
+            };
+            let n = i64::try_from(n).unwrap();
+            commits.push(PastCommit::new(n, n * 1000, &of));
+        }
+        let mut append = || {
+            let own = first + self.random.below(last - first + 1);
+            Appended::new(i64::try_from(own).unwrap(), [Some(0)].into())
+        };
+        let mut appended = append();
+        if self.random.one_in(4) {
+            appended.join(append());
+        }
+        Turns::new(commits, appended)
     }
 
     /// The groups of files that a run would merge now.
@@ -133,6 +161,7 @@ impl Table {
             return false;
         }
         self.files.retain(|f| !inputs.contains(&f.path.as_str()));
+        self.commits += i64::from(!groups.is_empty());
         for group in groups {
             let sequence_number = group.iter().map(|f| f.sequence_number).max().unwrap();
             let size: u64 = group.iter().map(|f| f.size).sum();
@@ -189,7 +218,7 @@ impl Table {
 
 #[test]
 fn reads_get_the_last_write_after_any_runs() {
-    let (mut won, mut lost) = (0, 0);
+    let (mut won, mut lost, mut parts) = (0, 0, 0);
     for seed in 0..HISTORIES {
         let mut table = Table::new(seed);
         let other_engine = table.random.one_in(2);
@@ -202,6 +231,9 @@ fn reads_get_the_last_write_after_any_runs() {
                     let tiered = !table.random.one_in(4);
                     let opts = table.options(tiered);
                     let groups = table.plan(&opts);
+                    if opts.turns.is_some() && !groups.is_empty() {
+                        parts += u32::from(table.plan(&MaintainOptions { turns: None, ..opts }) != groups);
+                    }
                     if step == 2 {
                         others = groups;
                     } else {
@@ -218,4 +250,5 @@ fn reads_get_the_last_write_after_any_runs() {
         table.finish();
     }
     assert!(won > 50 && lost > 50, "{won} runs of the other process were in time, {lost} weren't");
+    assert!(parts > 50, "{parts} runs took a part of what was due");
 }
