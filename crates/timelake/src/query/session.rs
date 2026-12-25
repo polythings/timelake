@@ -82,8 +82,9 @@ impl Session {
             .with_default_features()
             .with_optimizer_rule(Arc::new(LatestRewrite))
             .with_optimizer_rule(Arc::new(super::newest::NewestFirst))
-            .with_optimizer_rule(Arc::new(super::series_order::SeriesOrder))
+            // Before the rule that sorts readings: rollups answer aggregates of a scan, not of rows that are sorted.
             .with_optimizer_rule(Arc::new(RollupRewrite { routes: routes.clone() }))
+            .with_optimizer_rule(Arc::new(super::series_order::SeriesOrder))
             .with_optimizer_rule(Arc::new(super::shared_state::SharedState))
             .with_optimizer_rule(Arc::new(super::asof::AsofFilterPushdown))
             .with_analyzer_rule(Arc::new(super::asof::AsofRule))
