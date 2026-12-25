@@ -409,7 +409,9 @@ mod tests {
     use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
     use super::*;
-    use crate::testing::{T0, answer, batch, faulty_lake, no_maintenance, opts, reopen, schema};
+    use crate::testing::{
+        T0, answer, assert_rows_once, batch, faulty_lake, in_partitions, no_maintenance, opts, readings, reopen, schema,
+    };
     use crate::{Session, TableOptions};
 
     /// A session with `settings` (`SET name = value`).
@@ -425,6 +427,16 @@ mod tests {
             Err(Error::LimitExceeded(m)) => m,
             other => panic!("not stopped by a limit: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn rows_come_once_from_an_input_with_other_partitions() {
+        let rows = readings(200);
+        let timeout = Some(Duration::from_secs(3600));
+        let limits = QueryLimits { timeout, ..Default::default() };
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        let operator = LimitedExec { input: in_partitions(&rows, 3), limits, deadline };
+        assert_rows_once(Arc::new(operator), &rows).await;
     }
 
     /// Two million groups don't fit 24 MiB: the query spills, or says what stopped it. Without a limit it answers the

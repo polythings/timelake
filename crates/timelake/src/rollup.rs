@@ -1127,7 +1127,8 @@ pub(crate) async fn drop(lake: &Lake, name: &TableName) -> Result<()> {
         Ok(_) | Err(Error::NotFound(_)) => {}
         Err(e) => return Err(e),
     }
-    lake.drop_table(name).await
+    lake.drop_table(name).await?;
+    Ok(())
 }
 
 #[cfg(test)]
