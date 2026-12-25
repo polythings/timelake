@@ -357,7 +357,8 @@ remembered besides. Not without a word:
 (D47): a batch comes again if a process ended between storing the state and acknowledging, and a device may send a row
 twice. So the state has the time and a hash of all values, without the insertion time, of the newest 1,000 occurrences
 of each group and rule (`limits.max_occurrences`), and in all ten times as many as `max_rule_series` allows series
-(D56), since 100,000 series with 1,000 each would be more than fits into memory. The hash is of the row as the table has it, also for a batch that is
+(D56), since 100,000 series with 1,000 each would be more than fits into memory. The hash is of the row as the table
+has it, also for a batch that is
 sent again. Beyond that limit, the time of the newest one that was forgotten is the border: a row that isn't later than
 it doesn't count, and `stats().rule_skips` says so. So an occurrence can be left out, if it is older than the 1,000
 newest, and none ever counts twice. Remembering the ids of batches instead wouldn't do: not every batch has one, and a
@@ -539,6 +540,15 @@ Planned for 100,000 series with three rules each in one process, a commit every 
 | Short windows (rate of change, flatline, z-score, hysteresis) | Small per-series state (last values, running stats) | Affinity via the source's partitioning (Kinesis shard / Kafka partition keyed by series), so one consumer sees a series in order. State is checkpointed with the source offset to object storage or the hot store, and restored on cold start. |
 | Absence of data (heartbeat, missing data) | "Last seen" per series | Can't be triggered by data that never arrives. A **scheduled sweep** (e.g. EventBridge every minute, or a timer in the container) checks the last-value index / hot store for overdue series. |
 
+### Today: the quick start's Lambda handler
+Until the library has a Lambda form, [`examples/aws-lambda`](../examples/aws-lambda) is it: one file that loads readings
+from Kinesis, SQS, and S3 with `Table.append` and the event's own batch id, so a batch that comes again while its id is
+remembered loads nothing twice. It opens the lake in every call, because with Timelake 0.7 and older several functions
+on one table can lose rows ([#256](https://github.com/polythings/timelake/issues/256)), and that makes it unlikely. What
+it can't read goes to `rejected/` in the lake bucket with the reason, before the rest commits, and never fails the
+batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it on AWS and checks every row ([spec
+44](0044-timebench.md)).
+
 ### Scaling
 - Horizontal.
 - Stateless stages scale freely.
@@ -597,6 +607,8 @@ Planned for 100,000 series with three rules each in one process, a commit every 
 - 2026-10-11: D11 accepted (SPEC.md §13)
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 35; specs regrouped one per feature, with milestones on the roadmap.
+- 2026-12-23: the quick start's Lambda handler is a tested file. The end-to-end run on AWS found #256: an idle
+  function's commits were lost.
 - 2026-12-23: the library: configuration, decoding, SQL processors, buffering, batch ids, dead letters, limits
 - 2026-12-23: processors see the whole client batch, and dead letters have the record as sent (review of #266)
 - 2026-12-23: other processes can commit to a pipeline's table (#256)
@@ -609,6 +621,8 @@ Planned for 100,000 series with three rules each in one process, a commit every 
 - 2026-12-24: the later of two copies of a row counts, also after a join and with an insertion time that records bring
 - 2026-12-24: rules: range, rate of change, flatline, missing data, and conditions in SQL; events table and state
 - 2026-12-25: serving HTTP is the crate `timelake-service`, shared with the REST catalog (spec 32)
+- 2026-12-25: the quick start's Lambda handler ran end to end on AWS with main (after #276 and #294): all 1,200,000
+  readings are there once, with the lake opened in each call and with it kept open.
 - 2026-12-25: D34 and D35 accepted
 - 2026-12-25: the design of the rules' second part: triggers, groups, rule sets, other writers' rows, and moving state;
   with what the review of #473 left for it (R1 to R8)

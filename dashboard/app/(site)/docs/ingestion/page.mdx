@@ -327,7 +327,7 @@ A value that a column can’t hold is rejected instead of being changed. `3.0` f
 Two kinds of values are rounded:
 
 - **Fractions in `float` and `double` columns** become the nearest value the type has, as in any program: `0.1` isn’t exact in either. That goes for numbers in JSON and in text. An Arrow column that already has a type isn’t rounded: a `Float64` value goes into a `float` column only if it has the same value there, and `0.1` doesn’t. Whole numbers are exact or rejected, so `9007199254740993` doesn’t fit a `double`, which has only the numbers next to it. Use a `long` or a `decimal` column for those.
-- **Times** are stored in microseconds, and finer digits are cut off.
+- **Times** in JSON, line protocol, and numbers are stored in microseconds, and finer digits are cut off. An Arrow column with finer digits, as `timestamp[ns]` or as text, is rejected.
 
 ## Processors
 
