@@ -733,7 +733,9 @@ async fn a_sweep_looks_at_the_table_after_it_has_read_the_state() {
 
     fixture.append(minutes_ago(30)).await;
     one.sweep(0).await.unwrap();
-    let session = Session::new(fixture.lake.clone());
+    // The fixture's lake knows the events table as it was when it created it.
+    let lake = Lake::open(fixture.config.warehouse.as_deref().unwrap(), HashMap::new()).unwrap();
+    let session = Session::new(lake);
     let rows = session.sql("SELECT device, time, state, since FROM iot.r_events ORDER BY time").await.unwrap();
     let events: Vec<_> = rows.collect().await.unwrap().iter().flat_map(told).collect();
     let since = now - 300 * 60;
