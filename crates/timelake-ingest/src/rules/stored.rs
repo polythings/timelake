@@ -28,7 +28,7 @@ impl Rules {
         stored: &[RecordBatch],
     ) -> Result<Vec<RecordBatch>, ArrowError> {
         let rows = sent.iter().chain(stored).map(|rows| self.in_schema(rows)).collect::<Result<Vec<_>, _>>()?;
-        let located = Located::new(&rows, &self.keys, self.time)?;
+        let located = Located::new(&rows, &self.groupings[0], self.time)?;
         let order = as_stored(&located, sent.iter().map(RecordBatch::num_rows).sum());
         if order.is_empty() {
             return Ok(vec![]);

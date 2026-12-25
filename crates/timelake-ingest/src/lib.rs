@@ -74,7 +74,7 @@ pub use error::{Error, PushError, Result, WaitError};
 #[cfg(feature = "http")]
 pub use http::HttpServer;
 pub use payload::{Batch, Payload};
-pub use pipeline::{Input, Pipeline, Reservation};
+pub use pipeline::{Input, Pipeline, Reservation, retry_rules};
 pub use receipt::{Committed, Receipt, Rejection};
 #[cfg(feature = "http")]
 pub use service::Service;

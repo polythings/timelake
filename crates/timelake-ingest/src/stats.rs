@@ -41,6 +41,11 @@ pub struct Stats {
     pub rule_unknown_times: u64,
     /// Rows on which a rule's condition failed, such as a division by zero. They don't count for it.
     pub rule_errors: u64,
+    /// Series and groups that the rules have forgotten, since there are more than `limits.max_rule_series`.
+    pub rule_series_forgotten: u64,
+    /// Commits that a rule failed on, and has to look at again. Counted for each rule, in the parts of the source
+    /// that this process has looked at. Not since the pipeline was opened, but now.
+    pub rule_skipped_commits: usize,
     /// Batches whose records made the pipeline panic. They are dead letters, and each is a bug to
     /// report.
     pub panics: u64,
@@ -68,6 +73,9 @@ pub(crate) struct Counters {
     pub rule_skips: AtomicU64,
     pub rule_unknown_times: AtomicU64,
     pub rule_errors: AtomicU64,
+    pub rule_series_forgotten: AtomicU64,
+    /// By part of the source.
+    skipped_commits: Mutex<BTreeMap<String, usize>>,
     failures: AtomicU64,
     /// What is being tried again, in the order it was started.
     failing: Mutex<BTreeMap<u64, String>>,
@@ -118,9 +126,25 @@ impl Counters {
             rule_skips: get(&self.rule_skips),
             rule_unknown_times: get(&self.rule_unknown_times),
             rule_errors: get(&self.rule_errors),
+            rule_series_forgotten: get(&self.rule_series_forgotten),
+            rule_skipped_commits: self.skipped().values().sum(),
             failing: self.stopped.get().cloned().or_else(|| self.failing().values().next().cloned()),
             ..Stats::default()
         }
+    }
+
+    /// So many commits have to be looked at again in `part` of the source.
+    pub(crate) fn skipped_commits(&self, part: &str, count: usize) {
+        self.skipped().insert(part.into(), count);
+    }
+
+    /// The parts of the source with commits that a rule failed on.
+    pub(crate) fn parts_with_skipped(&self) -> Vec<String> {
+        self.skipped().iter().filter(|(_, count)| **count > 0).map(|(part, _)| part.clone()).collect()
+    }
+
+    fn skipped(&self) -> MutexGuard<'_, BTreeMap<String, usize>> {
+        self.skipped_commits.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn failing(&self) -> MutexGuard<'_, BTreeMap<u64, String>> {

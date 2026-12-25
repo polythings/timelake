@@ -29,8 +29,10 @@ use timelake::arrow::datatypes::TimestampMicrosecondType;
 use timelake::{AppendOptions, TableOptions};
 
 use super::journal::EventLog;
-use super::state::State;
 use super::*;
+
+mod kinds;
+mod limits;
 
 /// The id of the table, for the journals.
 const TABLE: &str = "t";
@@ -125,6 +127,8 @@ struct Seen {
     states: Vec<(HashMap<String, i64>, Vec<String>)>,
     /// The ids of the events that somebody was told are in their table.
     written: HashSet<String>,
+    /// What the process was doing that stored each of `states` ([`GatedStore::doing`]).
+    looks: Vec<usize>,
 }
 
 /// A process's way to the store.
@@ -136,6 +140,8 @@ struct GatedStore {
     faults: Arc<Faults>,
     objects: Arc<dyn ObjectStore>,
     seen: Arc<Mutex<Seen>>,
+    /// What its process is doing now, as a number that a test gives it.
+    doing: Arc<AtomicUsize>,
 }
 
 impl fmt::Display for GatedStore {
@@ -171,6 +177,7 @@ impl ObjectStore for GatedStore {
                 let name: HashMap<String, String> = serde_json::from_str(name).unwrap();
                 (name["device"].clone(), series.last)
             };
+            self.seen.lock().unwrap().looks.push(self.doing.load(Ordering::SeqCst));
             let ids = events.iter().flat_map(|rows| column(rows, "id").iter().flatten().map(String::from));
             self.seen.lock().unwrap().states.push((state.series.iter().map(last).collect(), ids.collect()));
         }
@@ -328,7 +335,8 @@ impl Fixture {
         let folder = lake.storage().path(&format!("{}/ingest/p/rules", table.location())).unwrap();
         let (gate, faults) = (gate.clone(), Faults::new(0, 0.0));
         let (id, objects) = (table.metadata().uuid().to_string(), lake.storage().object_store());
-        let objects = GatedStore { table: id.clone(), gate, faults, objects, seen: Arc::default() };
+        let objects =
+            GatedStore { table: id.clone(), gate, faults, objects, seen: Arc::default(), doing: Arc::default() };
         rules.journal = Journal::new(Arc::new(objects), folder, id, rules.events.log(), Arc::default());
         rules
     }
@@ -402,6 +410,11 @@ impl Process<'_> {
     }
 }
 
+/// The time of the clock.
+fn now() -> i64 {
+    Utc::now().timestamp_micros()
+}
+
 /// Tries until the events of the newest state are in their table.
 async fn published(journal: &Journal) {
     while let Err(e) = journal.publish(WHOLE).await {
@@ -423,7 +436,15 @@ impl<'f> World<'f> {
         let (gate, taken) = (Arc::<Gate>::default(), Arc::<Mutex<Option<usize>>>::default());
         let (objects, faults, seen) = (self.objects.clone(), self.faults.clone(), self.seen.clone());
         let table = TABLE.into();
-        let objects = GatedStore { table, gate: gate.clone(), faults: faults.clone(), objects, seen: seen.clone() };
+        let (gate_of_store, faults_of_store, seen_by_store) = (gate.clone(), faults.clone(), seen.clone());
+        let objects = GatedStore {
+            table,
+            gate: gate_of_store,
+            faults: faults_of_store,
+            objects,
+            seen: seen_by_store,
+            doing: Arc::default(),
+        };
         let log = GatedLog { gate: gate.clone(), faults, log, seen };
         let journal = Journal::new(Arc::new(objects), self.folder.clone(), TABLE.into(), Arc::new(log), Arc::default());
         let work = {
@@ -435,7 +456,7 @@ impl<'f> World<'f> {
                     *taken.lock().unwrap() = Some(batch);
                     let rows = self.fixture.rows(&self.batches[batch]);
                     let events = loop {
-                        match self.fixture.rules.look(&journal, WHOLE, &rows).await {
+                        match self.fixture.rules.look(&journal, WHOLE, &rows, &[], now()).await {
                             Ok(Looked::Stored { events }) => break events,
                             Ok(Looked::Refused) | Err(AppendError::Retry(_)) => {}
                             Err(e) => panic!("{e:?}"),
@@ -698,7 +719,7 @@ async fn the_events_table_has_every_incident_once() {
         history(&world, &mut rng, log).await;
         let expected = world.expected();
         assert_ne!(expected, []);
-        let session = Session::new(fixture.lake.clone());
+        let session = Session::new(Lake::open(fixture.config.warehouse.as_deref().unwrap(), HashMap::new()).unwrap());
         let rows = session.sql("SELECT device, time, state, since FROM iot.r_events").await.unwrap();
         let mut rows: Vec<_> = rows.collect().await.unwrap().iter().flat_map(told).collect();
         rows.sort();
@@ -733,7 +754,8 @@ async fn a_sweep_looks_at_the_table_after_it_has_read_the_state() {
 
     fixture.append(minutes_ago(30)).await;
     one.sweep(0).await.unwrap();
-    let session = Session::new(fixture.lake.clone());
+    // Another one than the fixture's, which knows the events table from when it was empty, and trusts that for a second.
+    let session = Session::new(Lake::open(fixture.config.warehouse.as_deref().unwrap(), HashMap::new()).unwrap());
     let rows = session.sql("SELECT device, time, state, since FROM iot.r_events ORDER BY time").await.unwrap();
     let events: Vec<_> = rows.collect().await.unwrap().iter().flat_map(told).collect();
     let since = now - 300 * 60;

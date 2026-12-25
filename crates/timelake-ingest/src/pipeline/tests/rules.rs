@@ -765,6 +765,58 @@ async fn missing_data_is_looked_for_while_the_pipeline_runs() {
     pipeline.close(LONG).await.unwrap();
 }
 
+/// A row that didn't come: no other row says so, and nobody has to ask.
+#[tokio::test]
+async fn a_deadline_is_noticed_while_the_pipeline_runs() {
+    let dir = TempDir::new().unwrap();
+    let rules = "rules:
+  - {name: no-answer, settle: 0s, expected: {start: value = 1, expect: value = 2, within: 1s}}
+  - {name: any, per: [], range: {column: value, max: 80, count: 2}}\n";
+    let pipeline = Pipeline::open(config(&dir, rules)).await.unwrap();
+    let state = async |s| count(&dir, &format!("SELECT count(*) FROM iot.r_events WHERE state = '{s}'")).await;
+    let rows = [ago("a", 0), ago("b", 0).replace("\"value\": 1", "\"value\": 90")];
+    commit(&pipeline, ndjson(&rows)).await;
+    commit(&pipeline, ndjson(&[ago("c", 0).replace("\"value\": 1", "\"value\": 95")])).await;
+    // Two devices are too hot, one after the other.
+    let of_all = "SELECT count(*) FROM iot.r_events WHERE rule = 'any' AND device IS NULL AND rows = 2";
+    assert_eq!((count(&dir, of_all).await, state("raised").await), (1, 1));
+    let found = async {
+        while state("raised").await < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(SOON, found).await.expect("nobody looks at the clock");
+    let second = "SELECT count(*) FROM iot.r_events WHERE reason = 'overdue' AND time = since + INTERVAL '1 second'";
+    assert_eq!(count(&dir, second).await, 1);
+    pipeline.close(LONG).await.unwrap();
+}
+
+/// A process ended while a rule waited, in a part of the source that nobody else has.
+#[tokio::test]
+async fn a_sweep_ends_the_waits_in_every_part_of_the_source() {
+    let dir = TempDir::new().unwrap();
+    let rules = "rules: [{name: often, settle: 1h, too_often: {count: 2, within: 2s}}]\n";
+    let pipeline = Pipeline::open(config(&dir, rules)).await.unwrap();
+    let rows = [ago("a", 0), ago("a", 0)];
+    commit(&pipeline, ndjson(&rows).with_partition("shard-1")).await;
+    pipeline.sweep().await.unwrap();
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.r_events").await, 1);
+    drop(pipeline);
+    // Nobody waits so long for late rows any more.
+    let rules = rules.replace("1h", "0s");
+    let sweeps = Pipeline::open(config(&dir, &rules)).await.unwrap();
+    let cleared = "SELECT count(*) FROM iot.r_events WHERE state = 'cleared' AND part = 'shard-1'";
+    let found = async {
+        while count(&dir, cleared).await == 0 {
+            sweeps.sweep().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(SOON, found).await.expect("the sweep doesn't look at the part");
+    sweeps.sweep().await.unwrap();
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.r_events").await, 2);
+}
+
 /// A mistake in a rule is found when the pipeline is opened, not when nothing is reported.
 #[tokio::test]
 async fn a_rule_that_does_not_fit_the_table_is_refused() {
@@ -776,6 +828,10 @@ async fn a_rule_that_does_not_fit_the_table_is_refused() {
         ("sql: {when: value}", "not a condition"),
         ("sql: {when: value > 1, clear_when: now() > time}", "sql.clear_when: "),
         ("where: random() > 0.5, missing_data: {after: 2h}", "random"),
+        ("per: [site], range: {column: value, max: 1}", "per: \"site\" isn't in the table's series key (device)"),
+        ("per: [value], missing_data: {after: 2h}", "per: \"value\""),
+        ("too_often: {when: valeu = 1, count: 2, within: 1m}", "too_often.when: "),
+        ("expected: {start: value = 1, expect: device, within: 1m}", "expected.expect: "),
     ] {
         let config = config(&dir, &format!("rules: [{{name: r1, {rule}}}]"));
         let error = Pipeline::open(config).await.expect_err(rule).to_string();

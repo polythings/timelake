@@ -34,7 +34,9 @@ Turn incoming data into events and publish them into whatever event system the u
 - **Delivery:** at least once. Every event carries a deterministic ID (table, series, time, rule), so consumers can deduplicate. Events are emitted only after the commit succeeds and are also written to the `events` Iceberg table, which is the durable record and the replay source after a crash (a commit-driven outbox). The events of rules are stored with the rules' state before that, so that several processes with one state raise an incident once ([spec 36](0036-ingest-and-rules.md)).
 
 ### The events table, part 2
-Not built yet. `raised` and `cleared` remain, and a third `state`, `fired`, is for rules without an end. New columns:
+Built with [#482](https://github.com/polythings/timelake/issues/482), except for what the new kinds of rules fill:
+`setting`, `target`, and `params` are null so far. `raised` and `cleared` remain, and a third `state`, `fired`, is for
+rules without an end. The columns besides the first ones:
 
 | Column | |
 |---|---|
@@ -58,10 +60,9 @@ Not built yet. `raised` and `cleared` remain, and a third `state`, `fired`, is f
   `state`, and `time`, since a repeat has the incident of the first event, and two events that fire can have one
   `since`.
 - **The columns of the series key have the widest type** that Iceberg lets their own become: `long` for `int`, `double`
-  for `float`, and 38 digits for a decimal. So the events table still fits when another engine widens one. Today the
-  pipeline doesn't open then.
-- **All of these columns come with the first change to the table,** null where nothing fills them yet. An events table
-  without one of them stays an error, since Timelake can't add columns to a table. A kind of rule that comes later has
+  for `float`, and 38 digits for a decimal. So the events table still fits when another engine widens one.
+- **All of these columns are there from the start,** null where nothing fills them yet. An events table without one of
+  them is an error, since Timelake can't add columns to a table. A kind of rule that comes later has
   to do with these columns, or needs a new events table until that is possible.
 - The events table has the events of all rules, also of those without a sink. Such a rule is a trial.
 
@@ -144,3 +145,4 @@ by how often a series usually sends, with its rate and its gaps. Where it goes i
 - 2026-12-24: the events table of the rules (spec 36), with ids and incidents
 - 2026-12-25: D36 accepted
 - 2026-12-25: the design of delivery, and of events that fire once and cover a span (rules, part 2)
+- 2026-12-25: the events table has spans, counts, reasons, and numbers (#482)

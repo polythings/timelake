@@ -10,11 +10,12 @@
 //! leaves events that only the state has. The next state doesn't have them, so whoever reads a state
 //! writes its events first. Events that are in their table already write nothing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::TryStreamExt;
 use object_store::ObjectStore;
 use object_store::path::Path;
 use timelake::Table;
@@ -24,8 +25,10 @@ use timelake_format::layout::ingest_dir;
 use super::events::batch_id;
 use super::state::State;
 use crate::destination::AppendError;
-use crate::numbered::{Numbered, Version};
+use crate::numbered::{Numbered, Version, number};
 use crate::stats::{Counters, add};
+
+const EXTENSION: &str = "parquet";
 
 /// Where the events go.
 #[async_trait]
@@ -88,7 +91,7 @@ impl Journal {
     }
 
     fn files(&self, part: &str) -> Numbered {
-        Numbered::new(self.objects.clone(), self.folder.clone().join(part), "parquet")
+        Numbered::new(self.objects.clone(), self.folder.clone().join(part), EXTENSION)
     }
 
     /// The newest state of `part`, whoever stored it. Its events are in their table then.
@@ -103,6 +106,30 @@ impl Journal {
             known.events.clear();
         }
         Ok(known)
+    }
+
+    /// The parts that have a state, and the number of the newest one.
+    pub(super) async fn parts(&self) -> Result<BTreeMap<String, u64>, AppendError> {
+        let mut parts = BTreeMap::new();
+        let mut files = self.objects.list(Some(&self.folder));
+        while let Some(file) = files.try_next().await.map_err(timelake::Error::from)? {
+            let path = file.location.prefix_match(&self.folder).map(Iterator::collect::<Vec<_>>);
+            let Some([part, name]) = path.as_deref() else { continue };
+            let Some(number) = number(name.as_ref(), EXTENSION) else { continue };
+            let newest = parts.entry(part.as_ref().to_string()).or_default();
+            *newest = number.max(*newest);
+        }
+        Ok(parts)
+    }
+
+    /// Whether `number` is that of the state of `part` that this process has read or written last.
+    pub(super) fn knows(&self, part: &str, number: u64) -> bool {
+        self.known().get(part).is_some_and(|known| known.version.number() == number)
+    }
+
+    /// Gives back the memory of the state of `part`.
+    pub(super) fn forget(&self, part: &str) {
+        self.known().remove(part);
     }
 
     async fn newest(&self, part: &str) -> Result<Known, AppendError> {

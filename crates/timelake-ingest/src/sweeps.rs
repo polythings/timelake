@@ -1,7 +1,10 @@
-//! What the rules do without new rows: write the events that the last process left, and look for
-//! missing data from time to time.
+//! What the rules do without new rows: write the events that the last process left, look for missing data from
+//! time to time, and end waits when their time is over.
 
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use crate::commit::on_blocking_thread;
 use crate::destination::AppendError;
@@ -11,7 +14,48 @@ use crate::stats::Counters;
 /// What the rules do beside the commits, for as long as the pipeline runs.
 pub(crate) async fn work_without_rows(steps: Arc<Steps>, counters: Arc<Counters>) {
     publish_left(&steps, &counters).await;
-    sweep_regularly(&steps, &counters).await;
+    futures::join!(sweep_regularly(&steps, &counters), keep_time(&steps, &counters));
+}
+
+/// How often it is compared with the clock whether it is time for something.
+const TICK: Duration = Duration::from_secs(1);
+/// How often to look at parts of the source that other processes have worked on. One that ended can have left a
+/// deadline there.
+const LOOK_AROUND: Duration = Duration::from_mins(1);
+
+/// Lets the rules do what it is time for. Failures are tried again and never stop the pipeline.
+async fn keep_time(steps: &Steps, counters: &Counters) {
+    let mut around = Instant::now() + LOOK_AROUND;
+    let mut known = steps.current().rules.clone();
+    while let Some(rules) = steps.current().rules.clone().filter(|rules| rules.look_at_rows()) {
+        tokio::time::sleep(TICK).await;
+        // Another schema makes other rules, which haven't read any state.
+        let is_new = !known.as_ref().is_some_and(|known| Arc::ptr_eq(known, &rules));
+        let looks_around = around <= Instant::now();
+        let mut retry = counters.retry("do what it is time for by the rules");
+        loop {
+            let rules = rules.clone();
+            let work = async move {
+                if is_new {
+                    rules.publish_left().await?;
+                }
+                if looks_around {
+                    rules.look_around(true).await?;
+                }
+                rules.on_time(chrono::Utc::now().timestamp_micros()).await
+            };
+            match on_blocking_thread(work).await {
+                Some(Ok(())) => break,
+                Some(Err(AppendError::Retry(e))) => retry.after(e).await,
+                Some(Err(AppendError::Never(why))) => retry.after(why).await,
+                None => retry.after("it panicked").await,
+            }
+        }
+        if looks_around {
+            around = Instant::now() + LOOK_AROUND;
+        }
+        known = Some(rules);
+    }
 }
 
 /// Writes the events that a process left when it ended before it got to that. Failures are tried again,
@@ -43,6 +87,16 @@ async fn sweep_regularly(steps: &Steps, counters: &Counters) {
             }
         }
     }
+}
+
+/// Does everything once that the rules do without new rows, in all parts of the source.
+pub(crate) async fn sweep_all(steps: &Steps) -> Result<(), AppendError> {
+    let Some(rules) = steps.current().rules.clone() else { return Ok(()) };
+    if rules.look_at_rows() {
+        let looked = on_blocking_thread(async move { rules.look_around(false).await }).await;
+        looked.unwrap_or_else(|| Err(timelake::Error::Invalid("looking at the clock panicked".into()).into()))?;
+    }
+    sweep(steps, i64::MIN).await
 }
 
 /// Looks for missing data once. A series counts as heard of at `from` (µs) at the latest.

@@ -9,6 +9,7 @@ use timelake::arrow::array::RecordBatch;
 use timelake::{AppendOptions, Table};
 
 use crate::config::WhenReplaced;
+use crate::error::Error;
 use crate::target::Target;
 
 /// The rows of one client batch, or of all the batches without an id in a flush.
@@ -37,6 +38,15 @@ pub(crate) enum AppendError {
     Retry(timelake::Error),
     /// It never will, and this is why.
     Never(String),
+}
+
+impl From<AppendError> for Error {
+    fn from(e: AppendError) -> Self {
+        match e {
+            AppendError::Retry(e) => Self::Engine(e),
+            AppendError::Never(why) => Self::Config(why),
+        }
+    }
 }
 
 impl From<timelake::Error> for AppendError {

@@ -68,6 +68,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   hysteresis, one that changes too fast or not at all, a series without new rows, or any condition in SQL on a row. When
   it begins and when it ends, an event goes to the table `<table>_events`, before the batch is acknowledged. Several
   processes can take the rows of one source: each incident is raised once and cleared once, also if one of them ends.
+  A rule can also ask for several bad readings in a row (`count`), too many rows in a short time (`too_often`), or a row
+  that has to follow another one (`expected`), and look at a group of series as one (`per`). `min_interval` joins events
+  that come too fast into one that counts them, and with `late_rows: count` every row counts once, whenever it arrives.
+  A commit that a rule fails on is looked at again later, or with `timelake-ingest rules retry`.
 - `Table::rows_of_batch` in Rust returns the rows that the append with a batch id wrote, while the table's history has it.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog. It
   keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request. So

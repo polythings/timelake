@@ -161,6 +161,18 @@ fn render(stats: &Stats) -> String {
             stats.rule_unknown_times,
         ),
         ("rule_errors_total", "counter", "Rows on which a rule's condition failed.", stats.rule_errors),
+        (
+            "rule_series_forgotten_total",
+            "counter",
+            "Series and groups that the rules have forgotten: there are too many.",
+            stats.rule_series_forgotten,
+        ),
+        (
+            "rule_skipped_commits",
+            "gauge",
+            "Commits that a rule failed on and has to look at again.",
+            gauge(stats.rule_skipped_commits),
+        ),
         ("failures_total", "counter", "Reads and writes of tables that failed and were tried again.", stats.failures),
         ("panics_total", "counter", "Batches whose records made the pipeline panic.", stats.panics),
         ("failing", "gauge", "1 while a table can't be read or written.", u64::from(stats.failing.is_some())),

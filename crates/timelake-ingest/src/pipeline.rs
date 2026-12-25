@@ -13,14 +13,15 @@ use tokio::time::Instant;
 use crate::commit::Committer;
 use crate::config::{Config, TableConfig};
 use crate::dead_letter::DeadLetters;
-use crate::destination::{AppendError, Destination, LakeTable};
+use crate::destination::{Destination, LakeTable};
 use crate::error::{Error, PushError, Result, WaitError, panic_message};
 use crate::gauge::{Gauge, Share};
 use crate::payload::Batch;
 use crate::prepare::{Accepted, Steps};
 use crate::receipt::{InFlight, Key, Receipt};
+use crate::rules::{Otherwise, Rules};
 use crate::stats::{Counters, Stats, add};
-use crate::sweeps::{sweep, work_without_rows};
+use crate::sweeps::{sweep_all, work_without_rows};
 use crate::worker::{Message, Worker};
 
 /// The longest batch id, in bytes: the table's history keeps one per commit.
@@ -28,6 +29,20 @@ pub(crate) const MAX_ID: usize = 256;
 
 /// The longest name of a partition, in bytes: it is part of a file's name.
 const MAX_PARTITION: usize = 128;
+
+impl Config {
+    /// Opens the lake at [`Config::warehouse`].
+    fn lake(&self) -> Result<Lake> {
+        let Some(warehouse) = &self.warehouse else {
+            return Err(Error::config("warehouse: the pipeline needs one"));
+        };
+        let lake = Lake::open(warehouse, self.storage.0.clone())?;
+        if let Some(warning) = lake.warning() {
+            tracing::warn!("{warning}");
+        }
+        Ok(lake)
+    }
+}
 
 /// A running pipeline. Cheap to clone; clones feed the same one.
 ///
@@ -54,6 +69,21 @@ struct Shared {
     gauge: Arc<Gauge>,
     in_flight: Arc<InFlight>,
     counters: Arc<Counters>,
+}
+
+/// Lets the rules of `config` look again at the commits that they failed on, as a pipeline does once when it starts: for
+/// somebody who has removed the reason. Returns on how many a rule failed again. With `forget`, those aren't kept for
+/// another time. Can run beside the pipeline.
+pub async fn retry_rules(config: Config, forget: bool) -> Result<usize> {
+    config.validate()?;
+    let lake = config.lake()?;
+    let table = open_table(&lake, &config.outputs.table).await?;
+    let counters = Arc::new(Counters::new(config.name.clone()));
+    let Some(rules) = Rules::new(&lake, &config, &counters, &table).await? else {
+        return Err(Error::config("rules: the pipeline has none"));
+    };
+    let otherwise = if forget { Otherwise::Forget } else { Otherwise::Keep };
+    rules.retry_all(otherwise).await.map_err(Error::from)
 }
 
 /// The way to the worker, and when the last batch on it arrived.
@@ -103,13 +133,7 @@ fn ended(worker: JoinHandle<Result<(), String>>) -> Ended {
 impl Pipeline {
     /// Opens the lake at `config.warehouse` and starts the pipeline.
     pub async fn open(config: Config) -> Result<Self> {
-        let Some(warehouse) = &config.warehouse else {
-            return Err(Error::config("warehouse: the pipeline needs one"));
-        };
-        let lake = Lake::open(warehouse, config.storage.0.clone())?;
-        if let Some(warning) = lake.warning() {
-            tracing::warn!("{warning}");
-        }
+        let lake = config.lake()?;
         Self::open_in(&lake, config).await
     }
 
@@ -193,14 +217,11 @@ impl Pipeline {
         done.await.map_err(|_| WaitError::Stopped)
     }
 
-    /// Looks for missing data now, as the pipeline does by itself while it runs: for a process that a
-    /// schedule starts for this. Every series counts whose newest row is too old, however long no
-    /// pipeline ran.
+    /// Looks for missing data now, and ends the waits of rules whose time is over, as the pipeline does by itself
+    /// while it runs: for a process that a schedule starts for this. Every series counts whose newest row is too
+    /// old, however long no pipeline ran.
     pub async fn sweep(&self) -> Result<()> {
-        sweep(&self.shared.steps, i64::MIN).await.map_err(|e| match e {
-            AppendError::Retry(e) => Error::Engine(e),
-            AppendError::Never(why) => Error::Config(why),
-        })
+        sweep_all(&self.shared.steps).await.map_err(Error::from)
     }
 
     /// Counts since the pipeline was opened, and what it holds now.

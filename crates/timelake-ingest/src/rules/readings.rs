@@ -1,23 +1,31 @@
-//! Looking at the rows of a flush: each series by itself, one row after the other.
+//! Looking at the rows of a flush: each series or group by itself, one row after the other.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use timelake::align_batch;
 use timelake::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, Float64Array, RecordBatch};
-use timelake::arrow::compute::{cast, concat};
+use timelake::arrow::compute::{cast, concat, filter_record_batch};
 use timelake::arrow::datatypes::DataType;
 use timelake::arrow::error::ArrowError;
+use uuid::Uuid;
 
-use super::Rules;
-use super::check::{Change, Check, Memory, Seen};
+use super::check::{Check, Memory, Seen};
 use super::condition::Condition;
-use super::events::Event;
-use super::located::Located;
-use super::state::State;
+use super::events::{Event, NAMESPACE};
+use super::located::{Located, named};
+use super::state::{Skipped, State};
+use super::telling::{Telling, Told};
+use super::waits::Waits;
+use super::{Rules, guarded};
+use crate::decode::json_lines;
 
 /// How far ahead of the clock the time of a row may be (µs). A device whose clock is wrong could
 /// otherwise keep the rules from looking at anything it sends until that time has come.
 pub(super) const AHEAD: i64 = 3_600_000_000;
+
+/// How often a rule looks at a commit before it is left out: a failure can pass, such as one for lack of memory.
+const TRIES: u32 = 3;
 
 /// A rule that looks at each row.
 #[derive(Debug)]
@@ -28,17 +36,28 @@ pub(super) struct ReadingRule {
     pub filter: Option<Condition>,
     /// The column of the value, for a rule about one or for its events.
     pub column: Option<usize>,
-    /// `when` and `clear_when` of a rule in SQL.
-    pub conditions: Option<(Condition, Option<Condition>)>,
+    /// What the check asks of a row in SQL: `when` and `clear_when`, or `start`, `expect`, and `abort`.
+    pub conditions: Vec<Option<Condition>>,
     pub check: Check,
+    /// What it takes for one, as a position in [`Rules::groupings`].
+    pub grouping: usize,
+    /// Whether each row counts once, whenever it arrives, and not only those that are newer than all before.
+    pub counts_late_rows: bool,
+    pub telling: Telling,
+    /// How long the clock waits for rows that are on their way (µs).
+    pub settle: i64,
+    /// How often it is to fail from now on.
+    #[cfg(test)]
+    pub failures: std::sync::atomic::AtomicU32,
 }
 
 /// What a rule has to know about each row of a flush.
 struct Signals {
+    check: Check,
     /// Whether the row counts (`where`).
     counts: Option<BooleanArray>,
     value: Option<Float64Array>,
-    conditions: Option<(BooleanArray, Option<BooleanArray>)>,
+    conditions: Vec<Option<BooleanArray>>,
 }
 
 impl ReadingRule {
@@ -54,10 +73,8 @@ impl ReadingRule {
             joined(&parts.collect::<Vec<_>>())
         };
         let counts = self.filter.as_ref().map(&mut evaluate).transpose()?;
-        let conditions = match &self.conditions {
-            Some((when, clear)) => Some((evaluate(when)?, clear.as_ref().map(&mut evaluate).transpose()?)),
-            None => None,
-        };
+        let conditions = self.conditions.iter().map(|condition| condition.as_ref().map(&mut evaluate).transpose());
+        let conditions = conditions.collect::<Result<_, _>>()?;
         let value = match self.column {
             Some(column) => {
                 let parts = rows.iter().map(|rows| cast(rows.column(column), &DataType::Float64));
@@ -67,7 +84,12 @@ impl ReadingRule {
             }
             None => None,
         };
-        Ok((Signals { counts, value, conditions }, failed))
+        Ok((Signals { check: self.check, counts, value, conditions }, failed))
+    }
+
+    /// Whether it only ever sees rows of a series that are later than all before.
+    fn goes_forward(&self) -> bool {
+        self.grouping == 0 && !self.counts_late_rows
     }
 }
 
@@ -94,70 +116,302 @@ impl Signals {
         if self.counts.as_ref().is_some_and(|counts| at(counts, row) != Some(true)) {
             return None;
         }
-        let Some((when, clear)) = &self.conditions else { return self.value(row).map(Seen::Value) };
-        let when = at(when, row)?;
-        let clear = match clear {
-            Some(clear) => at(clear, row).unwrap_or(false),
-            None => !when,
-        };
-        Some(Seen::Condition { when, clear })
+        let condition = |i: usize| self.conditions.get(i)?.as_ref().map(|condition| at(condition, row));
+        let is = |i| condition(i).flatten() == Some(true);
+        match self.check {
+            Check::Range { .. } | Check::Rate { .. } | Check::Flatline { .. } => self.value(row).map(Seen::Value),
+            Check::Sql { .. } => {
+                let when = condition(0)??;
+                let clear = condition(1).map_or(!when, |clear| clear.unwrap_or(false));
+                Some(Seen::Condition { when, clear })
+            }
+            Check::TooOften { .. } => condition(0).is_none_or(|when| when == Some(true)).then_some(Seen::Counted(true)),
+            Check::Expected { .. } => {
+                let (start, expect, abort) = (is(0), is(1), is(2));
+                (start || expect || abort).then_some(Seen::Answer { start, expect, abort })
+            }
+        }
     }
 }
 
 /// What the rules found in the rows of a flush, or in the newest ones of all series.
 #[derive(Debug, Default)]
 pub(super) struct Found {
-    pub located: Located,
     /// In the order of their times.
     pub events: Vec<Event>,
     /// Rows that weren't gone by: late ones, and those from the future.
     pub skipped: usize,
     /// How often a condition failed on a row.
     pub failed: usize,
+    /// Whether the state isn't what it was.
+    pub changed: bool,
+}
+
+/// The rows of a flush, and which of them the rules look at.
+pub(super) struct Flush {
+    rows: Vec<RecordBatch>,
+    located: Located,
+    /// Those that are newer than every row of their series before them. So what is found depends on the order
+    /// of the rows only, and not on how they were cut into batches and commits.
+    new: Vec<bool>,
+    /// Those with a time, which isn't in the future.
+    timely: Vec<bool>,
+    /// By position in [`Rules::groupings`]: the group of each row, and the groups' names.
+    groups: BTreeMap<usize, (Vec<usize>, Vec<Arc<str>>)>,
+}
+
+/// What a rule makes of a flush: nothing of it counts if the rule fails halfway.
+#[derive(Default)]
+struct Outcome {
+    /// What it remembers from now on, with the time of the newest row.
+    memories: Vec<(Arc<str>, i64, Memory)>,
+    events: Vec<Event>,
+    failed: usize,
+    /// Rows that are older than all that are remembered.
+    too_old: Vec<usize>,
 }
 
 impl Rules {
     /// Whether the rules would look at one of `rows`, going on from `state`.
     pub(super) fn is_new(&self, rows: &[RecordBatch], state: &State, now: i64) -> Result<bool, ArrowError> {
-        let rows = rows.iter().map(|rows| self.in_schema(rows)).collect::<Result<Vec<_>, _>>()?;
-        Ok(!in_order(&Located::new(&rows, &self.keys, self.time)?, state, now).is_empty())
+        let flush = self.flush(rows, state, now)?;
+        // Which rows were counted is known by their values in the table.
+        let counts_late_rows = self.readings.iter().any(|rule| rule.counts_late_rows);
+        Ok(flush.new.contains(&true) || counts_late_rows && flush.timely.contains(&true))
     }
 
-    /// What the rules find in `rows`, in the order they arrived, and remember of them in `state`.
-    /// `now` is the time of the clock (µs).
-    pub(super) fn look_at(&self, rows: &[RecordBatch], state: &mut State, now: i64) -> Result<Found, ArrowError> {
+    /// `rows` in the order they arrived, compared with what `state` knows.
+    pub(super) fn flush(&self, rows: &[RecordBatch], state: &State, now: i64) -> Result<Flush, ArrowError> {
         let rows = rows.iter().filter(|rows| rows.num_rows() > 0).map(|rows| self.in_schema(rows));
         let rows = rows.collect::<Result<Vec<_>, _>>()?;
-        let located = Located::new(&rows, &self.keys, self.time)?;
-        let order = in_order(&located, state, now);
-        let mut found = Found { skipped: located.times.len() - order.len(), ..Found::default() };
-        let mut signals = vec![];
-        for rule in self.readings.iter().filter(|_| !order.is_empty()) {
-            let (of_rule, failed) = rule.signals(&rows)?;
-            signals.push(of_rule);
-            found.failed += failed;
+        let located = Located::new(&rows, &self.groupings[0], self.time)?;
+        let mut newest: Vec<_> = located.names.iter().map(|name| state.last(name)).collect();
+        let latest = now.saturating_add(AHEAD);
+        let timely: Vec<bool> = located.times.iter().map(|time| time.is_some_and(|time| time <= latest)).collect();
+        let is_new = |(row, time): (usize, &Option<i64>)| {
+            let newest = &mut newest[located.series[row]];
+            let is_new = timely[row] && newest.is_none_or(|newest| *time > Some(newest));
+            if is_new {
+                *newest = *time;
+            }
+            is_new
+        };
+        let new = located.times.iter().enumerate().map(is_new).collect();
+        let mut groups = BTreeMap::new();
+        for grouping in self.readings.iter().map(|rule| rule.grouping).filter(|grouping| *grouping > 0) {
+            if let std::collections::btree_map::Entry::Vacant(place) = groups.entry(grouping) {
+                place.insert(named(&rows, &self.groupings[grouping])?);
+            }
         }
-        for of_series in order.chunk_by(|a, b| located.series[*a] == located.series[*b]) {
-            let series = located.series[of_series[0]];
-            let known = state.series.entry(located.names[series].clone()).or_default();
-            for (rule, signals) in self.readings.iter().zip(&signals) {
-                let mut memory = known.rules.remove(&rule.name).unwrap_or_default();
-                for &row in of_series {
-                    let (Some(time), Some(seen)) = (located.times[row], signals.seen(row)) else { continue };
-                    if let Some(Change { raised, since }) = rule.check.next(&mut memory, time, seen) {
-                        let value = signals.value(row);
-                        found.events.push(Event { rule: rule.index, series, raised, time, since, value });
-                    }
+        Ok(Flush { rows, located, new, timely, groups })
+    }
+
+    /// What the rules find in `rows`, in the order they arrived, and remember of them in `state`. `batches` are the ids
+    /// that they were appended under. `now` is the time of the clock (µs).
+    ///
+    /// A rule that fails is left out alone, and `state` remembers that it has to look at them again.
+    pub(super) fn look_at(
+        &self,
+        rows: &[RecordBatch],
+        batches: &[Arc<str>],
+        state: &mut State,
+        now: i64,
+    ) -> Result<Found, ArrowError> {
+        let flush = self.flush(rows, state, now)?;
+        let mut found = Found::default();
+        let mut left_out: Vec<bool> = flush.timely.iter().map(|timely| !timely).collect();
+        let border = state.whole.border;
+        for rule in &self.readings {
+            let looks_at = if rule.counts_late_rows { &flush.timely } else { &flush.new };
+            if !rule.counts_late_rows {
+                left_out.iter_mut().zip(looks_at).for_each(|(left_out, new)| *left_out |= !new);
+            }
+            let order: Vec<usize> = (0..looks_at.len()).filter(|row| looks_at[*row]).collect();
+            if order.is_empty() {
+                continue;
+            }
+            let mut tries = 1;
+            let outcome = loop {
+                match guarded(|| self.look_with(rule, &flush, &order, state, border, now)) {
+                    Err(_) if tries < TRIES => tries += 1,
+                    outcome => break outcome,
                 }
-                if memory != Memory::default() {
-                    known.rules.insert(rule.name.clone(), memory);
+            };
+            match outcome {
+                Ok(outcome) => {
+                    outcome.too_old.iter().for_each(|row| left_out[*row] = true);
+                    found.add(rule, state, outcome);
+                }
+                Err(reason) => {
+                    tracing::error!(
+                        pipeline = %self.counters.pipeline, rule = %rule.name,
+                        "the rule can't look at a commit, and is left out: {reason}"
+                    );
+                    let times = || order.iter().filter_map(|row| flush.located.times[*row]);
+                    state.whole.skip(Skipped {
+                        rule: Some(rule.name.clone()),
+                        batches: batches.to_vec(),
+                        times: times().min().zip(times().max()),
+                        rows: order.len(),
+                        reason,
+                    });
                 }
             }
-            known.last = of_series.last().and_then(|row| located.times[*row]).unwrap_or(known.last);
         }
-        found.events.sort_by_key(|event| event.time);
-        found.located = located;
+        for (row, _) in flush.new.iter().enumerate().filter(|(_, new)| **new) {
+            let series = state.series.entry(flush.located.names[flush.located.series[row]].clone()).or_default();
+            series.last = flush.located.times[row].unwrap_or(series.last);
+            found.changed = true;
+        }
+        found.skipped = left_out.iter().filter(|left_out| **left_out).count();
         Ok(found)
+    }
+
+    /// What one rule finds in the rows of a commit that it failed on before.
+    pub(super) fn look_again(
+        &self,
+        rule: &ReadingRule,
+        rows: &[RecordBatch],
+        is_whole: bool,
+        state: &mut State,
+        now: i64,
+    ) -> Result<Found, String> {
+        guarded(|| {
+            let flush = self.flush(rows, state, now)?;
+            let located = &flush.located;
+            let border = state.whole.border;
+            let matters = |row: &usize| {
+                // The commit can have rows that came through other parts of the source, which have a state of their own.
+                let series = state.series.get(&located.names[located.series[*row]]);
+                flush.timely[*row]
+                    && (is_whole || series.is_some())
+                    // A rule that doesn't count rows goes by the newest one, and has seen all that came since.
+                    && (rule.check.counts_rows() || series.is_some_and(|s| Some(s.last) == located.times[*row]))
+            };
+            let mut order: Vec<usize> = (0..located.times.len()).filter(matters).collect();
+            order.sort_by_key(|row| located.times[*row]);
+            let mut found = Found::default();
+            let outcome = self.look_with(rule, &flush, &order, state, border, now)?;
+            found.add(rule, state, outcome);
+            Ok(found)
+        })
+    }
+
+    /// Goes through the rows of `flush` in `order` with one rule. `border` is that of the state before.
+    fn look_with(
+        &self,
+        rule: &ReadingRule,
+        flush: &Flush,
+        order: &[usize],
+        state: &State,
+        border: Option<i64>,
+        now: i64,
+    ) -> Result<Outcome, ArrowError> {
+        #[cfg(test)]
+        rule.fail_if_asked()?;
+        let (signals, failed) = rule.signals(&flush.rows)?;
+        let mut outcome = Outcome { failed, ..Outcome::default() };
+        let (of_rows, names) =
+            flush.groups.get(&rule.grouping).map_or((&flush.located.series, &flush.located.names), |(r, n)| (r, n));
+        let mut order = order.to_vec();
+        order.sort_by_key(|row| of_rows[*row]);
+        let hashes = if rule.counts_late_rows { self.hashes(&flush.rows, &order, &signals)? } else { vec![] };
+        let known = if rule.grouping == 0 { &state.series } else { &state.groups };
+        let (mut changes, mut told) = (vec![], vec![]);
+        for of_group in order.chunk_by(|a, b| of_rows[*a] == of_rows[*b]) {
+            let name = &names[of_rows[of_group[0]]];
+            let before = known.get(name);
+            let old = before.and_then(|series| series.rules.get(&rule.name));
+            let mut memory = old.cloned().unwrap_or_default();
+            rule.adopt(&mut memory, border);
+            let mut last = before.map_or(i64::MIN, |series| series.last);
+            for &row in of_group {
+                let Some(time) = flush.located.times[row] else { continue };
+                last = last.max(time);
+                let Some(seen) = signals.seen(row) else { continue };
+                if let Some(hash) = hashes.get(row).copied().flatten() {
+                    let waits = memory.waits.get_or_insert_default();
+                    let is_old = waits.border.is_some_and(|border| time <= border);
+                    if !waits.see(time, hash, self.most_occurrences) {
+                        outcome.too_old.extend(is_old.then_some(row));
+                        continue;
+                    }
+                }
+                rule.check.next(&mut memory, time, seen, now, &mut changes);
+                for change in changes.drain(..) {
+                    rule.telling.tell(&mut memory, change, signals.value(row), now, &mut told);
+                }
+            }
+            if rule.goes_forward() {
+                rule.telling.tidy(&mut memory, last);
+                rule.check.tidy(&mut memory, last);
+            }
+            outcome.events.extend(told.drain(..).map(|told| rule.event(name, told)));
+            if old.is_none() && rule.is_new(&memory, border) {
+                continue;
+            }
+            let is_later = before.is_none_or(|before| last > before.last);
+            if Some(&memory) != old && (old.is_some() || memory != Memory::default()) || rule.grouping > 0 && is_later {
+                outcome.memories.push((name.clone(), last, memory));
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// For each row of `order` that says something, what tells it from others: a hash of all its values, but not
+    /// of the time at which it was inserted. A row that is sent again has another one of these.
+    fn hashes(&self, rows: &[RecordBatch], order: &[usize], signals: &Signals) -> Result<Vec<Option<u64>>, ArrowError> {
+        let mut says = vec![false; rows.iter().map(RecordBatch::num_rows).sum()];
+        for row in order {
+            says[*row] = signals.seen(*row).is_some();
+        }
+        let mut hashes = vec![None; says.len()];
+        let mut first = 0;
+        for rows in rows {
+            let says = &says[first..first + rows.num_rows()];
+            let which = (0..says.len()).filter(|row| says[*row]);
+            let rows = filter_record_batch(&rows.project(&self.values)?, &BooleanArray::from(says.to_vec()))?;
+            for (row, line) in which.zip(json_lines(&rows)?.lines()) {
+                let (hash, _) = Uuid::new_v5(&NAMESPACE, line.as_bytes()).as_u64_pair();
+                hashes[first + row] = Some(hash);
+            }
+            first += says.len();
+        }
+        Ok(hashes)
+    }
+
+    /// Adds to `found` what nobody can wait for any longer when the clock says `now`. Returns when it is time for the
+    /// next one.
+    pub(super) fn what_is_over(&self, state: &mut State, now: i64, found: &mut Found) -> Option<i64> {
+        let rules: BTreeMap<&str, &ReadingRule> = self.readings.iter().map(|rule| (&*rule.name, rule)).collect();
+        let mut next = None::<i64>;
+        let (mut changes, mut told) = (vec![], vec![]);
+        for (name, series) in state.series.iter_mut().chain(&mut state.groups) {
+            for (rule, memory) in &mut series.rules {
+                if memory.waits.is_none() && memory.joined.is_none() {
+                    continue;
+                }
+                let Some(rule) = rules.get(&**rule) else { continue };
+                while let Some((at, what)) = rule.next_wait(memory) {
+                    if at > now {
+                        next = Some(next.map_or(at, |next| next.min(at)));
+                        break;
+                    }
+                    found.changed = true;
+                    match what {
+                        Wait::OfCheck => {
+                            rule.check.over(memory, &mut changes);
+                            for change in changes.drain(..) {
+                                rule.telling.tell(memory, change, None, now, &mut told);
+                            }
+                        }
+                        Wait::OfTelling => rule.telling.over(memory, &mut told),
+                    }
+                }
+                found.events.extend(told.drain(..).map(|told| rule.event(name, told)));
+            }
+        }
+        next
     }
 
     /// `rows`, which may be from before a change of the table's schema, in the one it has now.
@@ -169,23 +423,72 @@ impl Rules {
     }
 }
 
-/// The rows to look at, series by series and in the order they arrived. One that isn't newer than
-/// every earlier row of its series is left out. So what is found depends on the order of the rows
-/// only, and not on how they were cut into batches and commits. A row from the future is left out
-/// too.
-fn in_order(located: &Located, state: &State, now: i64) -> Vec<usize> {
-    let mut newest: Vec<_> = located.names.iter().map(|name| state.last(name)).collect();
-    let latest = now.saturating_add(AHEAD);
-    let mut rows: Vec<usize> = (0..located.times.len()).collect();
-    rows.retain(|row| {
-        let newest = &mut newest[located.series[*row]];
-        let Some(time) = located.times[*row] else { return false };
-        let is_new = time <= latest && newest.is_none_or(|newest| time > newest);
-        if is_new {
-            *newest = Some(time);
+/// What a series or group waits for.
+enum Wait {
+    /// For rows to come, or not to come.
+    OfCheck,
+    /// For `min_interval` to be over.
+    OfTelling,
+}
+
+impl ReadingRule {
+    /// The next thing that `memory` waits for, and when the clock has to act on it.
+    fn next_wait(&self, memory: &Memory) -> Option<(i64, Wait)> {
+        let at = |(due, arrived): (i64, i64)| due.max(arrived).saturating_add(self.settle);
+        let check = Check::due(memory).map(|due| (due.0, at(due), Wait::OfCheck));
+        let telling = self.telling.due(memory).map(|due| (due.0, at(due), Wait::OfTelling));
+        // In the order of the times that their events have.
+        let first = check.into_iter().chain(telling).min_by_key(|(due, ..)| *due)?;
+        Some((first.1, first.2))
+    }
+
+    /// Makes `memory` fit the rule, which can have been another one when it was stored, or be new.
+    fn adopt(&self, memory: &mut Memory, border: Option<i64>) {
+        if !self.counts_late_rows {
+            memory.waits.iter_mut().for_each(|waits| waits.hashes.clear());
+            return;
         }
-        is_new
-    });
-    rows.sort_by_key(|row| located.series[*row]);
-    rows
+        let waits = memory.waits.get_or_insert_with(|| Box::new(Waits { border, ..Waits::default() }));
+        if waits.hashes.len() != waits.times.len() {
+            waits.times.clear();
+            waits.hashes.clear();
+        }
+    }
+
+    /// Whether `memory` is that of a series or group of which the rule knows nothing.
+    fn is_new(&self, memory: &Memory, border: Option<i64>) -> bool {
+        let mut new = Memory::default();
+        self.adopt(&mut new, border);
+        *memory == new
+    }
+
+    pub(super) fn event(&self, name: &Arc<str>, told: Told) -> Event {
+        Event { rule: self.index, name: name.clone(), told }
+    }
+
+    #[cfg(test)]
+    fn fail_if_asked(&self) -> Result<(), ArrowError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let asked = self.failures.try_update(SeqCst, SeqCst, |left| left.checked_sub(1));
+        if asked.is_ok() { Err(ArrowError::ComputeError("a test wants it to fail".into())) } else { Ok(()) }
+    }
+}
+
+impl Found {
+    fn add(&mut self, rule: &ReadingRule, state: &mut State, outcome: Outcome) {
+        self.failed += outcome.failed;
+        self.events.extend(outcome.events);
+        for (name, last, memory) in outcome.memories {
+            self.changed = true;
+            let known = state.of(rule.grouping > 0).entry(name).or_default();
+            if rule.grouping > 0 {
+                known.last = known.last.max(last);
+            }
+            if memory == Memory::default() {
+                known.rules.remove(&rule.name);
+            } else {
+                known.rules.insert(rule.name.clone(), memory);
+            }
+        }
+    }
 }

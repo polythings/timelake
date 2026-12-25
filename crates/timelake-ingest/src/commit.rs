@@ -91,8 +91,11 @@ impl Ready {
 struct InTable {
     batch: Ready,
     duplicate: bool,
-    /// Its id, if the table had it already. The rows it has are those of the time before.
-    known_as: Option<String>,
+    /// The id that its rows were appended under.
+    id: Arc<str>,
+    /// Whether the table had this id already, and it is that of this batch only. The rows it has are those of the time
+    /// before.
+    is_known: bool,
 }
 
 /// Writes flushes, one at a time.
@@ -152,9 +155,13 @@ impl Committer {
             for (part, committed) in parts {
                 let part = Arc::<str>::from(part);
                 let rows = Arc::<[RecordBatch]>::from(self.as_stored(&rules, &part, &committed).await?);
+                let mut ids: Vec<_> = committed.iter().map(|one| one.id.clone()).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                let ids = Arc::<[_]>::from(ids);
                 let watched = self.persist("store what the rules found", || {
-                    let (rules, part, rows) = (rules.clone(), part.clone(), rows.clone());
-                    async move { rules.watch(&part, &rows).await }
+                    let (rules, part, rows, ids) = (rules.clone(), part.clone(), rows.clone(), ids.clone());
+                    async move { rules.watch(&part, &rows, &ids).await }
                 });
                 let (has_events, _) = watched.await?;
                 if has_events {
@@ -182,7 +189,7 @@ impl Committer {
         committed: &[&InTable],
     ) -> Result<Vec<RecordBatch>, String> {
         let mut rows: Vec<Arc<[RecordBatch]>> = committed.iter().map(|one| one.batch.rows.clone().into()).collect();
-        let known: Vec<usize> = (0..committed.len()).filter(|i| committed[*i].known_as.is_some()).collect();
+        let known: Vec<usize> = (0..committed.len()).filter(|i| committed[*i].is_known).collect();
         if rules.look_at_rows() && !known.is_empty() {
             let sent: Arc<[_]> = known.iter().map(|i| rows[*i].clone()).collect();
             let are_new = self.persist("read the rules' state", || {
@@ -191,7 +198,7 @@ impl Committer {
             });
             let (are_new, _) = are_new.await?;
             for i in known.into_iter().zip(are_new).filter_map(|(i, is_new)| is_new.then_some(i)) {
-                let Some(id) = committed[i].known_as.as_deref().map(Arc::<str>::from) else { continue };
+                let id = committed[i].id.clone();
                 let received_at = committed[i].batch.origin.received_at;
                 let read = self.persist("read a batch that was committed before", || {
                     let (table, rules, id, sent) =
@@ -273,7 +280,8 @@ impl Committer {
         let has_rules = self.steps.current().rules.is_some();
         let duplicate = how == In::Before;
         // It may have been another process whose attempt landed.
-        let known_as = (group.has_id && how != In::Written).then_some(group.part.id);
+        let is_known = group.has_id && how != In::Written;
+        let id = Arc::<str>::from(group.part.id);
         for batch in group.batches {
             if duplicate {
                 add(&self.counters.duplicates, 1);
@@ -281,7 +289,7 @@ impl Committer {
                 add(&self.counters.rows, batch.outcome.rows);
             }
             if has_rules {
-                committed.push(InTable { batch, duplicate, known_as: known_as.clone() });
+                committed.push(InTable { batch, duplicate, id: id.clone(), is_known });
             } else {
                 batch.settle(duplicate);
             }

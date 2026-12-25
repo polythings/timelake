@@ -293,7 +293,8 @@ With `when_replaced: continue` under `outputs.table`, the pipeline goes on when 
 | `max_held_bytes` | 256 MiB | Bytes accepted and not committed: as received until a batch is decoded, as rows in memory after |
 | `max_held_batches` | 10,000 | Batches accepted and not committed |
 | `max_bad_records` | 1,000 | How many records of a batch are looked for that [a query fails on](#when-a-query-fails-on-a-value) |
-| `max_rule_series` | 100,000 | Series that the [rules](#rules) remember, for each part of a source |
+| `max_rule_series` | 100,000 | Series that the [rules](#rules) remember, for each part of a source, and as many groups of series |
+| `max_occurrences` | 1,000 | Rows that a rule with [`late_rows: count`](#rows-that-come-too-often) remembers for each series or group. All of them together remember at most 10 for each series that `max_rule_series` allows |
 
 `PushError::Full` means try later. `PushError::TooLarge` means the batch alone is over `max_held_bytes`, or over 1 GiB, the most one batch can have.
 
@@ -377,21 +378,100 @@ rules:
 
 Each rule has a `name` and one of these keys, with its settings and their defaults in parentheses:
 
-- **`range`** (`column`, `min`, `max`, `hysteresis: 0`, `for: 0s`) is raised when the value is over `max` or under `min`, of which one can be left out. It is cleared when the value is inside again by at least `hysteresis`.
+- **`range`** (`column`, `min`, `max`, `hysteresis: 0`, `for: 0s`, `count: 1`) is raised when the value is over `max` or under `min`, of which one can be left out. It is cleared when the value is inside again by at least `hysteresis`.
 - **`rate_of_change`** (`column`, `max`, `per`) is raised when the value changes by more than `max` per `per`, up or down, from one row of the series to the next. It is cleared when the value changes by no more than that.
 - **`flatline`** (`column`, `for`, `tolerance: 0`) is raised when the value stays the same for as long as `for`, and cleared when it changes. `tolerance` is how far from the first value still counts as the same.
 - **`missing_data`** (`after`, `check_every: 1m`) is raised when the newest row of the series is older than `after`, and cleared when there is a newer row.
-- **`sql`** (`when`, `clear_when`, `for: 0s`, `column`) is raised when the condition `when` is true for a row. It is cleared when `clear_when` is true or, without one, when `when` is false. The events have the value of `column`, if there is one.
+- **`sql`** (`when`, `clear_when`, `for: 0s`, `count: 1`, `column`) is raised when the condition `when` is true for a row. It is cleared when `clear_when` is true or, without one, when `when` is false. The events have the value of `column`, if there is one.
+- **`too_often`** (`when`, `count`, `within`) is raised when `count` rows have times within `within` of each other. [More below](#rows-that-come-too-often).
+- **`expected`** (`start`, `expect`, `abort`, `within`) is raised when a row with `start` isn’t followed by one with `expect` within `within`. [More below](#a-row-that-is-expected).
 
 `where` is a condition in SQL that chooses the rows a rule is about, and `severity` is copied into the events. Both can be left out. A series is what the table’s `series_key` says, and the table needs a time column.
 
 `where`, `when`, and `clear_when` are conditions on the columns of one row, such as `value > 2 * setpoint AND mode <> 'service'`. Aggregates, window functions, subqueries, and functions such as `now()` and `random()` are errors when the pipeline opens: what they return depends on when the pipeline commits, so a batch that is sent again could give other events. A row for which a condition is null doesn’t count. If a condition fails on a row, for example because it divides by zero, the row doesn’t count either, and `stats().rule_errors` counts it.
 
-`for` goes by the times of the rows, not by the clock: `max: 80, for: 30s` raises an event with the first row that is over 80 and at least 30 seconds later than the first of an unbroken run of such rows. A null in `column`, or a `NaN`, doesn’t break the run.
+`for` goes by the times of the rows, not by the clock: `max: 80, for: 30s` raises an event with the first row that is over 80 and at least 30 seconds later than the first of an unbroken run of such rows. A null in `column`, or a `NaN`, doesn’t break the run. `count: 3` asks for three such rows in a row. With both, both have to be true.
+
+These settings go beside `name`, for each kind of rule:
+
+| Setting | Default | |
+|---|---|---|
+| `per` | the whole series key | [Which series are looked at together](#groups-of-series) |
+| `min_interval` | `0s` | [The least time between two events `raised`](#fewer-events) |
+| `late_rows` | `ignore` | With `count`, `too_often` and `expected` count [rows that arrive late](#rows-that-come-too-often), too |
+| `settle` | twice `buffer.max_age` | How long the clock [waits for rows that are on their way](#a-row-that-is-expected) |
+
+### Groups of series
+
+`per` names columns of the series key. The rule then takes all series with the same values in them for one. If the key is `site, pump, sensor`, this rule is raised once for a pump, whichever of its sensors is too hot:
+
+```yaml
+rules:
+  - name: pump-overheated
+    per: [site, pump]
+    where: sensor LIKE 'temperature%'
+    range: { column: value, max: 80, count: 3 }
+```
+
+`per: []` is about the whole table. In the events, the other columns of the key are null.
+
+- The rows of a group are one sequence, in the order they arrive. So three readings in a row can come from three sensors. A reading that isn’t too hot, from any of them, clears the event.
+- `rate_of_change` compares each row of the group with the one before it, whichever series that is from.
+- `missing_data` is raised when none of the series has a new row. `where` chooses the series that count.
+- Rows have to come through [one part of the source](#what-the-rules-remember) for each group.
+
+### Rows that come too often
+
+A device that connects again and again:
+
+```yaml
+rules:
+  - name: reconnects
+    late_rows: count
+    too_often: { when: "event = 'connected'", count: 5, within: 10m }
+```
+
+The event is raised with the time of the fifth of such rows. It is cleared 10 minutes after the first of the last five that were that close together. No row shows that, so the clock does, after [`settle`](#a-row-that-is-expected). `rows` is how many there were. Without `when`, every row counts.
+
+`late_rows` says what a row is to the rule:
+
+- **`ignore`**: a signal, of which only [the newest value](#which-rows-are-looked-at) matters.
+- **`count`**: something that happened. It counts whenever it arrives, in any order, and only once. A row counts as sent again if all its values are the same, so two that happened at the same time need something that tells them apart, such as an id. Each group’s newest 1,000 rows are remembered for this (`limits.max_occurrences`), and older rows than those don’t count any more.
+
+### A row that is expected
+
+A valve that has to confirm each command:
+
+```yaml
+rules:
+  - name: no-confirmation
+    expected: { start: "event = 'open'", expect: "event = 'opened'", abort: "event = 'fault'", within: 30s }
+```
+
+The event is raised when 30 seconds have passed since `open`, by the times of the rows, and no `opened` came. It is raised at once by a row with `abort`, which can be left out. The next `opened` clears it. Another `open` before the time is over begins the 30 seconds again.
+
+**That nothing came is decided by the clock.** It gives rows that are still on their way the time `settle` to arrive: by default twice `buffer.max_age`, so 20 seconds. If devices send late, make it longer. The event has the time at which the row was due, whenever the pipeline notices. If the row arrives after that, it clears the event.
+
+The time also counts from the arrival of `start`. So a device that was offline and sends `open` and `opened` an hour late, one after the other, raises nothing.
+
+The pipeline compares with the clock once a second, which takes no requests. It also looks once a minute, with one listing, for parts of the source whose process has ended and left something to wait for.
+
+### Fewer events
+
+With `min_interval`, a rule raises at most one event in that time for each series or group:
+
+```yaml
+rules:
+  - name: overheated
+    min_interval: 1h
+    range: { column: value, max: 80 }
+```
+
+Nothing is left out. What is found within the hour is raised as one event when the hour is over, with `reason` `delay`. `periods` says how many incidents it stands for, and `since` and `until` when the first began and the last ended. If the last one has ended, a `cleared` follows at once. The `cleared` of an event that was raised never has to wait.
 
 ### Which rows are looked at
 
-A rule looks at the rows of a series in the order they arrive, and only at those that are newer than every row of the series before them. **A row that arrives late is stored, but raises and clears nothing,** and neither does a correction of a row that they have looked at. So send the rows of a series in the order of their times. Rows more than one hour ahead of the clock are left out too, or a device with a wrong clock could silence its rules until that time has come. `stats().rule_skips` counts both. Rows that another program writes to the table aren’t looked at, except by `missing_data`.
+A rule looks at the rows of a series in the order they arrive, and only at those that are newer than every row of the series before them. **A row that arrives late is stored, but raises and clears nothing,** unless the rule has [`late_rows: count`](#rows-that-come-too-often), and neither does a correction of a row that they have looked at. So send the rows of a series in the order of their times. Rows more than one hour ahead of the clock are left out too, or a device with a wrong clock could silence its rules until that time has come. `stats().rule_skips` counts both. Rows that another program writes to the table aren’t looked at, except by `missing_data`.
 
 Only rows of the same series make a row late. So what a device that was offline raises depends on what it sends first:
 
@@ -408,15 +488,21 @@ Events go to `<table>_events`, or to `outputs.events.table`. The table is create
 
 | Column | |
 |---|---|
-| `time` | The time of the row that raised or cleared the event. For missing data, when the series was overdue: the time of its last row and `after` |
+| `time` | The time of the row that raised or cleared the event, or the time that was over: for missing data, that of the last row and `after`. A rule’s events for a series have different times: if two would have the same, the second one gets the next microsecond |
 | `rule`, `state` | The rule’s name, and `raised` or `cleared` |
-| the columns of the series key | Which series it is about. A column with the name of another one in this list gets `series_` in front, so `state` is `series_state` |
-| `since` | When the condition began to hold, the same in both events. For missing data, the time of the last row |
+| the columns of the series key | Which series it is about. A column with the name of another one in this list gets `series_` in front, so `state` is `series_state`. They have the widest type of their kind, such as `long` for an `int` |
+| `since` | When the condition began to hold, the same in both events. For missing data, the time of the last row. For `expected`, that of `start` |
+| `until` | The end of what the event is about, which isn’t part of it: one microsecond after the last row, or the time that was over |
+| `rows` | How many rows the rule counted from `since` to `until`. Null for `missing_data` and `expected` |
+| `periods` | How many incidents the event stands for: 1, or more with [`min_interval`](#fewer-events) |
 | `value` | The value in the rule’s `column` |
+| `reason` | `rows` if a row shows it, `overdue` if a time was over, `aborted` for a row with `abort`, `delay` after `min_interval`, and `forgotten` if the series [is forgotten](#what-the-rules-remember) |
 | `severity`, `message` | From the rule, and what happened in words |
 | `id` | A UUID that is different for each event |
 | `incident` | A UUID that `raised` and `cleared` have in common |
 | `pipeline`, `source` | The pipeline’s name, and the table that the rows are in |
+| `part`, `seq` | The [part of the source](#what-the-rules-remember), and a number that is higher for each later event of the part |
+| `target`, `params`, `setting` | Null, for what [comes later](https://github.com/polythings/timelake/issues/484) |
 
 The incidents that are open now:
 
@@ -434,9 +520,11 @@ It is an error when the pipeline opens if the table can’t be created, or if th
 
 No row shows that rows are missing, so the pipeline compares the newest row of each series with the clock, every `check_every`. It reads them from the [last-value index](/docs/how-it-works) of the table’s newest version, and rows from every writer count. With several rules, all are looked at together, at the shortest `check_every`. `where` is about the newest row of a series.
 
-`after` has to be longer than `buffer.max_age`, since rows aren’t in the table before their commit. After the pipeline is opened, a series is overdue at the earliest after `after` has passed, so that what was sent while it didn’t run has time to arrive. `Pipeline::sweep()` looks once and without this delay, for a process that a schedule starts.
+`after` has to be longer than `buffer.max_age`, since rows aren’t in the table before their commit. After the pipeline is opened, a series is overdue at the earliest after `after` has passed, so that what was sent while it didn’t run has time to arrive. `Pipeline::sweep()` looks once and without this delay, for a process that a schedule starts. It also does what is due for the rules that [wait for rows](#a-row-that-is-expected).
 
-A series that is no longer in the table, for example because of its retention, is forgotten, and its event isn’t cleared.
+A series that is no longer in the table, for example because of its retention, is forgotten. Its event is cleared, with `reason` `forgotten`.
+
+At most `limits.max_rule_series` series can have an open event. Of the others, the log says how many there are.
 
 **A row from the future hides the other rows of its series.** The index has only the newest row of each series. If that one is more than an hour ahead of the clock, it doesn’t say when the device was last heard of, so it raises nothing and clears nothing. An event that is open stays open, and rules with a longer `after` go by the last row before it. The log says how many series this is about when there are more of them. It lasts until the time of the row has come: Timelake [can’t delete rows yet](/docs/limitations). A processor keeps such rows out of the table: `SELECT * FROM batch WHERE time < now() + INTERVAL '1 hour'`.
 
@@ -456,9 +544,10 @@ For example, a pipeline that gets rows all the time and commits them every 10 se
 
 - **Several processes can take the rows of one source**, for example behind a load balancer. They share the files, and every incident is raised once and cleared once, also if one of them ends or is held up. Only one of them can store the next file. The others read it and look at their rows again, so each flush waits for those of the other processes: more processes make the service safer, not faster. If another process has already stored a newer row of a series, a row is late and [raises nothing](#rules).
 - **To share the work**, give each process a part of the source with files of its own: name it with `Batch::with_partition`, for example the Kafka partition, and send all rows of a series through one part. Without a name, the part is `_all`, also for every batch that comes by [HTTP](#http).
-- **A rule or a pipeline that is renamed begins anew**, and doesn’t clear what was raised under the old name.
+- **A rule or a pipeline that is renamed begins anew**, and doesn’t clear what was raised under the old name. What a rule remembers is deleted when the rule is.
 - **Dropping the table deletes what the pipelines keep for it.** A table that is created again under the name begins anew, also if whoever dropped the old one left its files there. A pipeline that still runs for the old table doesn’t change what is kept for the new one.
-- **Over `limits.max_rule_series`**, the series with the oldest rows are forgotten, those with an open event last, and begin anew with their next row. A forgotten event isn’t cleared; the log says so.
+- **Over `limits.max_rule_series`**, the series with the oldest rows are forgotten, those with an open event last. Such an event is cleared, with `reason` `forgotten`. A series that isn’t known counts from its first row that is later than all that was forgotten. `stats().rule_series_forgotten` counts them.
+- **If a rule fails on a commit**, for example because a computation needs too much memory, it is tried three times and then left out for this commit. The other rules go on, and the batches are acknowledged. The state remembers up to 100 such commits. A pipeline looks at them again once after it has started, and `timelake-ingest rules retry pipeline.yaml` does so at any time. `stats().rule_skipped_commits` stays above 0 until then. The rows are read from the table, which has them as long as [its history](#where-the-guarantee-ends) has the commit. After that, or if the rule fails each time, `--forget` gives them up.
 - **A state that can’t be read stops the pipeline**, for example one that a newer Timelake wrote in a form that this one doesn’t know. `stats().failing` names the file. Without that folder’s files, the rules begin anew.
 
 ## Dead letters
