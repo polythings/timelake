@@ -93,10 +93,13 @@ fn answer(Served { stream, reads, .. }: &Served, headers: &HeaderMap, body: &[u8
             json!({"Shards": listed.into_iter().collect::<Vec<_>>(), "NextToken": next})
         }),
         "GetShardIterator" => {
+            let number = || input["StartingSequenceNumber"].as_str().unwrap().to_owned();
             let from = match input["ShardIteratorType"].as_str().unwrap() {
                 "TRIM_HORIZON" => From::Oldest,
                 "AT_TIMESTAMP" => From::Time(millis(input["Timestamp"].as_f64().unwrap())),
-                "AFTER_SEQUENCE_NUMBER" => From::After(input["StartingSequenceNumber"].as_str().unwrap().into()),
+                "AFTER_SEQUENCE_NUMBER" => From::After(number()),
+                // The one before it need not be there.
+                "AT_SEQUENCE_NUMBER" => From::After((number().parse::<u128>().unwrap() - 1).to_string()),
                 other => panic!("{other}"),
             };
             let pointer = stream.pointer(input["ShardId"].as_str().unwrap(), &from);
@@ -249,6 +252,22 @@ async fn records_go_to_the_table_with_what_the_stream_knows_of_them() {
     process.stop().await;
 }
 
+/// A reading and its correction can be in two shards. The one that the stream got last counts, and not the one that is
+/// read last.
+#[tokio::test]
+async fn the_record_that_the_stream_got_last_counts() {
+    let (dir, served) = (TempDir::new().unwrap(), serve(2, Duration::from_hours(24)));
+    let process = Process::start(&served, config(&dir, "", ""), None).await;
+    let now = clock(&served.ahead).now();
+    let (shard, _) = served.stream.put_at("a", reading("d", 1, 2), now - 10_000);
+    process.until("the correction", |stats| stats.rows == 1).await;
+    let elsewhere = (0..100).map(|n| format!("key-{n}")).find(|key| !served.stream.has_key(&shard, key)).unwrap();
+    served.stream.put_at(&elsewhere, reading("d", 1, 1), now - 20_000);
+    process.until("the reading", |stats| stats.rows == 2).await;
+    process.stop().await;
+    assert_eq!(rows(&dir, "SELECT CAST(value AS INT) FROM iot.r").await, ["2"]);
+}
+
 /// A second process waits, and goes on where the first one ended. Nothing is stored twice.
 #[tokio::test]
 async fn another_process_goes_on() {
@@ -313,13 +332,13 @@ async fn a_new_table_begins_at_the_start() {
 /// The stream deletes a record while nobody reads. The next process says so and goes on, or stops.
 #[tokio::test]
 async fn lost_records_are_reported() {
-    let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(1)));
+    let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
     let process = Process::start(&served, config(&dir, "", ""), None).await;
     served.stream.put("a", reading("a", 1, 1));
     process.until("the first record", |stats| stats.rows == 1).await;
     process.stop().await;
     served.stream.put("a", reading("a", 2, 2));
-    served.ahead.store(2 * 3_600_000, Ordering::Relaxed);
+    served.ahead.store(48 * 3_600_000, Ordering::Relaxed);
     served.stream.put("a", reading("a", 3, 3));
 
     let stops = Process::start(&served, config(&dir, "    on_gap: stop\n", ""), None).await;
@@ -375,6 +394,47 @@ async fn a_decoder_sees_the_records_of_a_key_in_order() {
     assert_eq!(rows(&dir, sql).await, ["a 820", "b 40"]);
     let letter = "SELECT payload, reason FROM iot.r_dead_letter";
     assert_eq!(rows(&dir, letter).await, ["b one invalid digit found in string"]);
+}
+
+/// The records of one answer fit in the table, but not all at once in the memory for a batch. So they come in parts, and
+/// each goes through the decoder once.
+#[tokio::test]
+async fn records_that_take_too_much_memory_together_are_stored() {
+    let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
+    let wide: Vec<_> = (0..500).map(|n| format!("c{n}:double")).collect();
+    let limits = "limits: {max_held_bytes: 32MiB}\nbuffer: {max_bytes: 16MiB}\n";
+    let mut config = config(&dir, "", limits);
+    let schema = &mut config.outputs.table.create.as_mut().unwrap().schema;
+    *schema = format!("{schema}, {}", wide.join(", "));
+    config.buffer.max_age = Duration::from_millis(100);
+    let ones = vec![("a", None, &b"a 1"[..]); 500];
+    for _ in 0..20 {
+        served.stream.put("a", pack(&ones));
+    }
+    let process = Process::start(&served, config, Some(Counts(HashMap::new()))).await;
+    process.until("all records", |stats| stats.rows + stats.rejected == 10_000).await;
+    let stats = process.pipeline.stats();
+    assert_eq!((stats.rows, stats.duplicates), (10_000, 0));
+    process.stop().await;
+    assert_eq!(rows(&dir, "SELECT CAST(max(value) AS INT) FROM iot.r").await, ["10000"]);
+}
+
+/// The stream is deleted and created again. What was read of the first one counts.
+#[tokio::test]
+async fn records_of_a_stream_that_was_replaced_are_stored() {
+    let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
+    let mut config = config(&dir, "", "");
+    config.buffer.max_age = Duration::from_secs(5);
+    let process = Process::start(&served, config, None).await;
+    process.until("the process", |stats| stats.streams["plant"].reads).await;
+    served.stream.put("a", reading("a", 1, 1));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(process.pipeline.stats().rows, 0);
+    served.stream.replace();
+    served.stream.put("a", reading("a", 2, 2));
+    process.until("both records", |stats| stats.rows == 2).await;
+    process.stop().await;
+    assert_eq!(rows(&dir, "SELECT CAST(value AS INT) FROM iot.r ORDER BY 1").await, ["1", "2"]);
 }
 
 /// Refused calls, answers without records, and pointers that expire only cost time.

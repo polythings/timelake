@@ -10,7 +10,7 @@ use rand::{RngExt, SeedableRng};
 
 use super::packed;
 use super::positions::{Clock, From};
-use super::stream::{Description, Problem, Read, Record, Shard, Stream};
+use super::stream::{Description, Problem, Read, Record, Shard, Stream, millis};
 
 /// How long a pointer is good for.
 const POINTER: i64 = 300_000;
@@ -24,7 +24,7 @@ pub(super) struct Faults {
     pub other: f64,
     /// A pointer that expires early.
     pub expired: f64,
-    /// A list without the shards that began less than 5 seconds ago.
+    /// A list that is out of date by [`State::list_age`].
     pub old_list: f64,
 }
 
@@ -39,6 +39,12 @@ struct State {
     id: String,
     created_at: i64,
     retention: Duration,
+    /// What had arrived before this time was deleted before the retention was changed, and stays so.
+    deleted: i64,
+    /// The shortest retention that it can be told.
+    shortest: Duration,
+    /// How old a list can be (ms).
+    list_age: i64,
     shards: Vec<FakeShard>,
     sequence: u128,
     /// The most records of an answer.
@@ -70,7 +76,7 @@ impl State {
     }
 
     fn kept_since(&self, now: i64) -> i64 {
-        now - i64::try_from(self.retention.as_millis()).unwrap()
+        self.deleted.max(now - millis(self.retention))
     }
 
     fn fails(&mut self, chance: f64) -> bool {
@@ -85,6 +91,9 @@ impl FakeStream {
             id: format!("arn/{now}"),
             created_at: now,
             retention,
+            deleted: i64::MIN,
+            shortest: retention,
+            list_age: 5_000,
             shards: vec![],
             // Of different lengths, since they are numbers and no texts.
             sequence: 97,
@@ -107,6 +116,52 @@ impl FakeStream {
     pub(super) fn set(&self, most: usize, faults: Faults) {
         let mut state = self.lock();
         (state.most, state.faults) = (most, faults);
+    }
+
+    /// Says how old a list can be that is out of date.
+    pub(super) fn set_list_age(&self, age: Duration) {
+        self.lock().list_age = millis(age);
+    }
+
+    /// Keeps records for another time from now on. What is deleted by now doesn't come back.
+    pub(super) fn set_retention(&self, retention: Duration) {
+        let now = self.clock.now();
+        let mut state = self.lock();
+        assert!(retention >= state.shortest);
+        (state.deleted, state.retention) = (state.kept_since(now), retention);
+    }
+
+    /// Deletes the stream, and creates another one of the same name.
+    pub(super) fn replace(&self) {
+        let now = self.clock.now();
+        let mut state = self.lock();
+        let shards = state.shards.iter().filter(|s| s.closed_at.is_none()).map(|s| s.shard.hashes.unwrap());
+        let shards: Vec<_> = shards.collect();
+        state.id = format!("{} again", state.id);
+        state.created_at = now;
+        state.sequence = 97;
+        state.shards.clear();
+        for hashes in shards {
+            state.open(hashes, vec![], now);
+        }
+    }
+
+    /// The time (ms) before which everything is deleted.
+    pub(super) fn kept_since(&self) -> i64 {
+        self.lock().kept_since(self.clock.now())
+    }
+
+    /// Whether `shard` is `other`, or was made from it.
+    pub(super) fn comes_from(&self, shard: &str, other: &str) -> bool {
+        let state = self.lock();
+        let mut before = vec![shard.to_string()];
+        // Each is listed after those that it was made from.
+        for shard in state.shards.iter().rev() {
+            if before.contains(&shard.shard.id) {
+                before.extend(shard.shard.parents.clone());
+            }
+        }
+        before.iter().any(|before| before == other)
     }
 
     /// Puts a record. Its time of arrival can be a little before that of the one before it.
@@ -144,7 +199,7 @@ impl FakeStream {
     }
 
     /// Whether the records of `key` can be in `shard`.
-    pub(super) fn has(&self, shard: &str, key: &str) -> bool {
+    pub(super) fn has_key(&self, shard: &str, key: &str) -> bool {
         let (hash, state) = (packed::hash(key), self.lock());
         let hashes = state.shards.iter().find(|s| s.shard.id == shard).and_then(|s| s.shard.hashes);
         hashes.is_some_and(|(first, last)| (first..=last).contains(&hash))
@@ -178,7 +233,12 @@ impl FakeStream {
         if state.fails(chance) {
             return Err(Problem::Other("an error of the service".into()));
         }
-        Ok(Description { id: state.id.clone(), created_at: state.created_at, retention: state.retention })
+        Ok(Description {
+            id: state.id.clone(),
+            created_at: state.created_at,
+            retention: state.retention,
+            shortest_retention: state.shortest,
+        })
     }
 
     pub(super) fn shards(&self) -> Result<Vec<Shard>, Problem> {
@@ -188,11 +248,11 @@ impl FakeStream {
         if state.fails(other) {
             return Err(Problem::Other("an error of the service".into()));
         }
-        let (kept_since, old) = (state.kept_since(now), state.fails(old));
-        let there = state
-            .shards
-            .iter()
-            .filter(|s| s.closed_at.is_none_or(|at| at >= kept_since) && !(old && s.opened_at > now - 5_000));
+        // It has shards that are deleted by now, and doesn't have those that began since.
+        let age = if state.fails(old) { state.list_age } else { 0 };
+        let kept_since = state.kept_since(now) - age;
+        let is_there = |s: &&FakeShard| s.closed_at.is_none_or(|at| at >= kept_since) && s.opened_at <= now - age;
+        let there = state.shards.iter().filter(is_there);
         Ok(there.map(|s| s.shard.clone()).collect())
     }
 
@@ -242,6 +302,24 @@ impl FakeStream {
         let next = (!ended).then(|| format!("{now} {id} {}", serde_json::to_string(&from).unwrap()));
         Ok(Read { records, next, behind: Duration::from_millis(u64::try_from(behind).unwrap()) })
     }
+
+    pub(super) fn has(&self, shard: &str, sequence_number: &str) -> Result<bool, Problem> {
+        let now = self.clock.now();
+        let mut state = self.lock();
+        let Faults { busy, other, .. } = state.faults;
+        if state.fails(busy) {
+            return Err(Problem::Busy);
+        }
+        if state.fails(other) {
+            return Err(Problem::Other("an error of the service".into()));
+        }
+        let kept_since = state.kept_since(now);
+        let shard = state.shards.iter().find(|s| s.shard.id == shard).ok_or(Problem::NoShard)?;
+        let of = |record: &Record| record.sequence_number == sequence_number;
+        // As in `read`.
+        let deleted = shard.records.iter().rposition(|r| r.arrived_at < kept_since).map_or(0, |last| last + 1);
+        Ok(shard.records[deleted..].iter().any(of))
+    }
 }
 
 #[async_trait]
@@ -260,5 +338,9 @@ impl Stream for FakeStream {
 
     async fn read(&self, pointer: &str) -> Result<Read, Problem> {
         self.read(pointer)
+    }
+
+    async fn has(&self, shard: &str, sequence_number: &str) -> Result<bool, Problem> {
+        self.has(shard, sequence_number)
     }
 }

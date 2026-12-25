@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -64,6 +65,8 @@ pub(crate) struct Ready {
     outcome: Committed,
     pub share: Share,
     reply: Reply,
+    /// Set if nothing was read, since the batch is too large and can come in parts: see [`Batch`](crate::Batch).
+    pub unread: Option<Arc<AtomicBool>>,
 }
 
 impl Ready {
@@ -88,7 +91,7 @@ impl Ready {
             duplicate: false,
             bytes: share.bytes(),
         };
-        Self { origin, rows, letters, outcome, share, reply }
+        Self { origin, rows, letters, outcome, share, reply, unread: None }
     }
 
     /// Rows and rejected records.
@@ -178,12 +181,15 @@ impl Committer {
         appended
     }
 
-    /// Acknowledges `batches`, of which no rows are left. Returns those that the table has rows of: the processors
-    /// left them in when the batch came the first time, and the rules may not have seen them.
+    /// Acknowledges `batches`, of which no rows are left, unless they are too large to be read. Returns those that the
+    /// table has rows of: the processors left them in when the batch came the first time, and the rules may not have
+    /// seen them.
     async fn with_rows_before(&self, batches: Vec<Ready>) -> Result<Vec<InTable>, String> {
         let rules = self.steps.current().rules.clone();
         let look = self.commit_per_batch_id && rules.is_some_and(|rules| rules.look_at_rows());
-        let ids = batches.iter().map(|batch| self.key(batch).filter(|id| look && !self.seen.has(id)));
+        // One that is too large now was not when it came the first time, if the table has it.
+        let asks = |batch: &Ready, id: &str| (look && !self.seen.has(id)) || batch.unread.is_some();
+        let ids = batches.iter().map(|batch| self.key(batch).filter(|id| asks(batch, id)));
         let ids: Vec<_> = ids.collect();
         let asked: Arc<[String]> = ids.iter().flatten().map(ToString::to_string).collect();
         let mut known = vec![];
@@ -202,10 +208,11 @@ impl Committer {
             if seen || found {
                 add(&self.counters.duplicates, 1);
             }
-            if found {
-                there.push(InTable { batch, id, how: In::Before });
-            } else {
-                batch.settle(seen);
+            match &batch.unread {
+                _ if found => there.push(InTable { batch, id, how: In::Before }),
+                // Its sender sees this before it learns that there is no answer.
+                Some(too_large) if !seen => too_large.store(true, Ordering::Release),
+                _ => batch.settle(seen),
             }
         }
         Ok(there)

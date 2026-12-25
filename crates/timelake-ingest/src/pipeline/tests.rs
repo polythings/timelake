@@ -21,6 +21,8 @@ use crate::payload::{Message, Payload};
 use crate::receipt::Committed;
 
 mod changes;
+#[cfg(feature = "kinesis")]
+mod claims;
 #[cfg(feature = "http")]
 mod http;
 mod limits;

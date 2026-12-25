@@ -4,16 +4,20 @@
 //! The [format](https://github.com/awslabs/amazon-kinesis-producer/blob/master/aggregation-format.md) is
 //! public. The message has the partition keys once, and each packed record has the position of its own.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use md5::{Digest, Md5};
 
 const MAGIC: [u8; 4] = [0xf3, 0x89, 0x9a, 0xc2];
 const DIGEST: usize = 16;
+const LONGEST_KEY: usize = 256;
 
 /// A record that was packed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Packed {
-    pub partition_key: String,
+    /// Shared by all that have it.
+    pub partition_key: Arc<str>,
     /// Where it belongs, if that isn't the hash of its key.
     hash: Option<u128>,
     pub data: Bytes,
@@ -41,11 +45,15 @@ pub(super) fn unpack(data: &Bytes) -> Option<Vec<Packed>> {
     if Md5::digest(message)[..] != *digest {
         return None;
     }
-    let (mut keys, mut hashes, mut records) = (vec![], vec![], vec![]);
+    let (mut keys, mut hashes, mut records) = (Vec::<Arc<str>>::new(), vec![], vec![]);
     let mut fields = Fields(message);
     while let Some(field) = fields.next()? {
         match field {
-            (1, Value::Bytes(key)) => keys.push(std::str::from_utf8(key).ok()?),
+            (1, Value::Bytes(key)) => {
+                let key = std::str::from_utf8(key).ok()?;
+                // No stream takes a longer one.
+                keys.push((key.chars().count() <= LONGEST_KEY).then(|| key.into())?);
+            }
             (2, Value::Bytes(hash)) => hashes.push(std::str::from_utf8(hash).ok()?.parse().ok()?),
             (3, Value::Bytes(record)) => records.push(record),
             _ => {}
@@ -56,13 +64,13 @@ pub(super) fn unpack(data: &Bytes) -> Option<Vec<Packed>> {
         let mut fields = Fields(record);
         while let Some(field) = fields.next()? {
             match field {
-                (1, Value::Number(n)) => key = Some(*keys.get(usize::try_from(n).ok()?)?),
+                (1, Value::Number(n)) => key = Some(keys.get(usize::try_from(n).ok()?)?),
                 (2, Value::Number(n)) => hash = Some(*hashes.get(usize::try_from(n).ok()?)?),
                 (3, Value::Bytes(bytes)) => content = Some(data.slice_ref(bytes)),
                 _ => {}
             }
         }
-        Some(Packed { partition_key: key?.into(), hash, data: content? })
+        Some(Packed { partition_key: key?.clone(), hash, data: content? })
     };
     records.into_iter().map(record).collect()
 }
@@ -167,7 +175,7 @@ mod tests {
         let long = "x".repeat(300);
         let packed = pack(&[("a", None, b"1"), ("b", Some(7), long.as_bytes()), ("a", None, b"")]);
         let records = unpack(&packed).unwrap();
-        let found: Vec<_> = records.iter().map(|r| (r.partition_key.as_str(), &r.data[..])).collect();
+        let found: Vec<_> = records.iter().map(|r| (&*r.partition_key, &r.data[..])).collect();
         assert_eq!(found, [("a", &b"1"[..]), ("b", long.as_bytes()), ("a", b"")]);
         let there = |hashes| records.iter().map(|r| r.belongs_to(hashes)).collect::<Vec<_>>();
         assert_eq!(there(None), [true; 3]);
@@ -194,5 +202,8 @@ mod tests {
             assert_eq!(unpack(&whole.into()), None, "{message:?}");
         }
         assert_eq!(unpack(&Bytes::from_static(b"{}")), None);
+        let key = |length| "é".repeat(length);
+        assert!(unpack(&pack(&[(&key(256), None, b"1")])).is_some());
+        assert_eq!(unpack(&pack(&[(&key(257), None, b"1")])), None);
     }
 }

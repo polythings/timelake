@@ -162,7 +162,15 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     it isn't there, as commits are. A drop deletes them, so for a new table of that name reading begins at `start`. The
     process that wrote the newest one reads. A file names the next batch, with where its records end in each shard and
     which gaps it found, before the batch goes to the table. Whoever takes over reads it again and sends it under the
-    same id.
+    same id. One file more comes within 10 s of a commit (a third of `takeover_after`), and says that the batch is in
+    the table.
+  - **Rows can be there twice** as long as the table knows a batch only by an id that it forgets (#48): if a process
+    ends between a commit and that file, and none reads on until the table has forgotten the id, or if one stands still
+    between its last look at the files and the commit for that long. With `dedup` on, queries return them once. The
+    batches of an input have ascending numbers for this, which are in the files already. Once the table keeps the
+    highest one, it knows a batch without a time limit, which has to come before a release
+    ([#551](https://github.com/polythings/timelake/issues/551)). It needs them in their order. So an input commits one
+    batch at a time, and a test fails if one comes after a higher number.
   - **A batch that is read again has exactly the records it had**, with the same insertion times, also after shards
     were split or merged and with records that were packed together. The table looks only at the id, so it depends on
     this. Records of shards that were found later stay out, and a shard is only read once its range of hash keys is
@@ -174,8 +182,13 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     reads.
   - **The insertion time comes from the stream**: the time of arrival, made to ascend within a shard with the sequence
     number. So a record that is written again, by anyone and at any time, has the rank it had, and can't replace a
-    correction. What is left is a process that stands still between its last look and the commit until the table has
-    forgotten the batch id (#48): then rows are there twice, which matters without `dedup` only.
+    correction.
+  - **A batch that takes too much memory comes in parts.** How large the rows of a batch are shows only when they are
+    there, and an answer of the stream can have 10 MiB. If they take more than `limits.max_held_bytes`, nothing is
+    written, and nothing is rejected: the input halves the batch, stores the first half in its files with an id of its
+    own, and learns from it how large the next ones may be. Before that, the table is asked whether it has the whole
+    batch, from a process with a higher limit. A single record isn't split. If a producer library has packed so many
+    into it that their rows don't fit, those without room are dead letters.
   - **A time to begin at is a place in the stream, not a filter.** Kinesis starts at the first record that arrived then
     or later. Its times are approximate, and records behind that one can have arrived a few ms earlier. They count, or
     a batch wouldn't have the same records when it is read again, and a later value could be left out for an earlier
@@ -189,11 +202,23 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     parents alone aren't enough. When a batch is read again, a shard without records in it is at its end from the
     start, whatever was before it. One that the stream has deleted counts as read, with a gap if it wasn't. Lost
     records are a line in the log, a dead letter, and a metric; `on_gap: stop` ends the service instead.
+  - **What the stream has deleted** (`kept.rs`) isn't what its retention says today, since somebody can have changed it.
+    The files say until when the stream has surely deleted, as the latest that anybody saw. Where the retention was
+    raised between two looks, nobody knows when: then the stream is asked for the last record that was read. If it still
+    has that one, nothing is missing. If it doesn't, records *may* be lost, which is a gap, too. One case can't be
+    seen: a shard in which nothing was read yet, while the retention was lowered and raised again between two looks.
+  - **A list of shards can be out of date.** It can lack shards, also those that a process before has read. Those that
+    have to be there are asked for again every 10 s: one with records to read, and what goes on with the keys of a closed
+    one. A shard that isn't listed any more is only given up as deleted if the stream says so for that shard.
+  - **A reader that gets nowhere says so.** A shard of which nothing comes into the table for 10 minutes, although this
+    process reads, is an error in the log with the reason, and in the metric `stream_stalled_shards`. A call that fails
+    for a minute is in the log, too.
   - **The model** (`model.rs`) runs these parts as they are, with a stream, a store, and a clock that are made up.
     Processes end or stand still at each step, for longer than the table remembers ids, and thousands of random
-    histories have splits, merges, refused calls, lists of shards that are late, and records that expire. Each record
-    has to be in the table or in a reported gap, the later value has to count, and a batch that comes again has to be
-    the same.
+    histories have splits, merges, refused calls, lists of shards that are late, records that expire, a retention that
+    is raised and lowered, times without any process, and limits that a batch doesn't fit. Each record has to be in the
+    table or in a reported gap, the later value has to count, and a batch that comes again has to be the same. Once
+    nothing goes wrong any more, every shard that the stream has is read to its end in bounded time.
   - Records that Amazon's producer library has packed together are taken apart (`packed.rs`). One whose key belongs to
     another shard is a dead letter: the library sends it again, but another program that packs records may not, and
     then it would be missing without a trace. A decoder of one's own gets the records of a key in order, which leaves

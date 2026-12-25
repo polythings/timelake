@@ -234,13 +234,14 @@ fn of_inputs(stats: &Stats, out: &mut String) {
     let connected = stats.connected.iter().map(|(input, connected)| (of(input), whole(u64::from(*connected))));
     let reading = stats.streams.iter().map(|(input, stream)| (of(input), whole(u64::from(stream.reads))));
     let gaps = stats.streams.iter().map(|(input, stream)| (of(input), whole(stream.gaps)));
+    let stalled = stats.streams.iter().map(|(input, stream)| (of(input), whole(stream.stalled as u64)));
     let behind = stats.streams.iter().flat_map(|(input, stream)| {
         stream
             .behind
             .iter()
             .map(move |(shard, behind)| (format!("{},shard=\"{shard}\"", of(input)), behind.as_secs_f64()))
     });
-    let metrics: [(&str, &str, &str, Values); 4] = [
+    let metrics: [(&str, &str, &str, Values); 5] = [
         ("connected", "gauge", "1 while the service that the input reads from answers.", connected.collect()),
         ("stream_reading", "gauge", "1 while this process reads the stream, and not another.", reading.collect()),
         (
@@ -250,6 +251,12 @@ fn of_inputs(stats: &Stats, out: &mut String) {
             gaps.collect(),
         ),
         ("stream_behind_seconds", "gauge", "How far the table is behind the shard.", behind.collect()),
+        (
+            "stream_stalled_shards",
+            "gauge",
+            "Shards of which nothing gets into the table, although this process reads them.",
+            stalled.collect(),
+        ),
     ];
     for (name, kind, help, values) in metrics {
         if values.is_empty() {

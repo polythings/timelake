@@ -9,6 +9,8 @@
 //! file: done up to a, batch b goes to c → batch b in the table → file: done up to c, batch d …
 //! ```
 //!
+//! The batches of an input are numbered in the order in which they reach the table.
+//!
 //! The one that reads writes a file at least three times in `takeover_after`. Others only look, and take
 //! over when they have seen no new file for that long. Nobody compares the clocks of two processes.
 
@@ -21,7 +23,8 @@ use object_store::{Error, Result};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use super::reading::Gap;
+use super::kept::{Described, Kept};
+use super::reading::{Gap, time};
 use super::stream::{Description, millis};
 use crate::numbered::{Numbered, Version};
 
@@ -87,6 +90,19 @@ pub(super) struct Pending {
     pub gaps: Vec<Gap>,
 }
 
+/// How far a stream is in the table, and what comes next.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct State {
+    /// What is in the table. Empty if nobody has read the stream.
+    pub shards: Shards,
+    pub kept: Kept,
+    /// The number of the last batch: `batch`, if there is one. The next one gets one more. No other batch of this
+    /// input has it, since only one process can write the file that gives it.
+    pub batches: u64,
+    /// The batch on its way to the table.
+    pub batch: Option<Pending>,
+}
+
 /// What a file says.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct File {
@@ -97,9 +113,7 @@ struct File {
     reader: Option<String>,
     /// Where the shards began that were there when the stream was read for the first time.
     start: From,
-    /// What is in the table.
-    shards: Shards,
-    batch: Option<Pending>,
+    state: State,
 }
 
 /// The part of a file that every version of the format has.
@@ -174,13 +188,8 @@ impl Held {
         &self.file.start
     }
 
-    /// How far the table has the stream. Empty if nobody has read it.
-    pub(super) fn shards(&self) -> &Shards {
-        &self.file.shards
-    }
-
-    pub(super) fn batch(&self) -> Option<&Pending> {
-        self.file.batch.as_ref()
+    pub(super) fn state(&self) -> &State {
+        &self.file.state
     }
 }
 
@@ -207,8 +216,8 @@ impl Journal {
         Self { files, start, me, takeover_after, clock }
     }
 
-    /// Takes over if nobody reads `stream`.
-    pub(super) async fn look(&self, stream: &Description, seen: &mut Seen) -> Result<Look> {
+    /// Takes over if nobody reads the stream that is `described`.
+    pub(super) async fn look(&self, described: &Described, seen: &mut Seen) -> Result<Look> {
         let version = self.files.newest().await?;
         let (version, since, file) = match seen.newest.take() {
             Some(known) if known.0.is(&version) => known,
@@ -222,15 +231,30 @@ impl Journal {
         let silent = self.takeover_after.map_or(first, |limit| since.elapsed() >= limit);
         let free = |file: &File| file.reader.as_ref().is_none_or(|reader| *reader == self.me);
         if silent || file.as_ref().is_none_or(free) {
-            let known = file.filter(|file| file.stream == stream.id);
-            let file = known.unwrap_or_else(|| File {
-                format: FORMAT,
-                stream: stream.id.clone(),
-                reader: None,
-                start: self.begins(stream),
-                shards: Shards::new(),
-                batch: None,
+            // Batches of another stream went to the same table, so the numbers go on.
+            let batches = file.as_ref().map_or(0, |file| file.state.batches);
+            let stream = &described.stream;
+            if let Some(File { stream: before, state, .. }) = file.as_ref().filter(|file| file.stream != stream.id) {
+                let read_until = state.shards.values().filter(|shard| !shard.ended).map(|shard| shard.complete_until);
+                let files = self.files.path(&version);
+                let read_until = time(read_until.min().unwrap_or(stream.created_at));
+                tracing::error!(
+                    %files, before, now = %stream.id, read_until,
+                    "the stream was deleted and created again: what the one before had, and nobody had read, is lost"
+                );
+            }
+            let mut file = file.filter(|file| file.stream == stream.id).unwrap_or_else(|| {
+                let kept = Kept::first(described);
+                let state = State { shards: Shards::new(), kept, batches, batch: None };
+                File {
+                    format: FORMAT,
+                    stream: stream.id.clone(),
+                    reader: None,
+                    start: self.begins(stream, kept),
+                    state,
+                }
             });
+            file.state.kept = file.state.kept.after(described);
             return Ok(match self.write(version, File { reader: Some(self.me.clone()), ..file }).await? {
                 Some(held) => Look::Mine(Box::new(held)),
                 // Somebody else was faster.
@@ -243,8 +267,8 @@ impl Journal {
 
     /// Where to begin in `stream`. It is a time if the stream has deleted records, so that those are
     /// missed that it deletes from now on.
-    fn begins(&self, stream: &Description) -> From {
-        let from = stream.kept_since(&self.clock).saturating_add(millis(BEGIN));
+    fn begins(&self, stream: &Description, kept: Kept) -> From {
+        let from = kept.since.saturating_add(millis(BEGIN));
         if self.start == From::Oldest && from > stream.created_at { From::Time(from) } else { self.start.clone() }
     }
 
@@ -273,13 +297,13 @@ impl Journal {
 
     /// Says how far the table has the stream now, and which batch comes next. `None` if another process
     /// has taken over: then this one hasn't said anything.
-    pub(super) async fn store(&self, held: &Held, shards: Shards, batch: Option<Pending>) -> Result<Option<Held>> {
-        self.write(held.version.clone(), File { shards, batch, ..held.file.clone() }).await
+    pub(super) async fn store(&self, held: &Held, state: State) -> Result<Option<Held>> {
+        self.write(held.version.clone(), File { state, ..held.file.clone() }).await
     }
 
     /// Says how far the table has the stream, and lets another process take over at once.
-    pub(super) async fn give_up(&self, held: &Held, shards: Shards, batch: Option<Pending>) -> Result<()> {
-        self.write(held.version.clone(), File { shards, batch, reader: None, ..held.file.clone() }).await.map(drop)
+    pub(super) async fn give_up(&self, held: &Held, state: State) -> Result<()> {
+        self.write(held.version.clone(), File { state, reader: None, ..held.file.clone() }).await.map(drop)
     }
 
     /// How long until the next file has to be written, so that nobody takes over, and so that something

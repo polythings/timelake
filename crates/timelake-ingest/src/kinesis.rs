@@ -2,6 +2,7 @@
 //! batch, and how far the table is, is in small files next to the table, so that a process can go on where
 //! another one ended.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -13,19 +14,22 @@ use self::api::Api;
 use self::follow::{Claim, Follower, Output, Settings, Unsettled};
 use self::packed::unpack;
 use self::positions::{Clock, From, Journal};
-use self::reading::{Arrived, Pace, Taken, time};
+use self::reading::{Arrived, Gap, Pace, Taken, time};
 use self::stream::Record;
+use crate::commit;
 use crate::config::{KinesisConfig, OnGap, StreamStart};
-use crate::error::{Error, Result};
+use crate::error::{Error, PushError, Result};
 use crate::numbered::Numbered;
 use crate::payload::{Batch, Message, Payload};
-use crate::pipeline::{Input, Pipeline};
+use crate::pipeline::{Input, LeftAlone, Pipeline};
 
 mod api;
 mod follow;
+mod kept;
 mod packed;
 mod positions;
 mod reading;
+mod report;
 mod stream;
 
 #[cfg(test)]
@@ -118,14 +122,15 @@ impl KinesisReader {
         let stream = Api::new(&config.stream, region, endpoint).map_err(invalid)?;
         // From now on the metrics have the input, also while it waits.
         input.stream();
-        let output = ToPipeline { input, config: Arc::new(config), decoder: None };
+        let fields = config.fields.names().map(|field| field.map(Into::into));
+        let output = ToPipeline { input, config: Arc::new(config), fields, decoder: None };
         Ok(Self { stream: Arc::new(stream), output, clock: Clock::system() })
     }
 
     /// Gives every record to `decoder`, instead of reading it as `format` says.
     #[must_use]
     pub fn with_decoder(mut self, decoder: impl RecordDecoder + 'static) -> Self {
-        self.output.decoder = Some(Arc::new(Mutex::new(decoder)));
+        self.output.decoder = Some(Arc::new(Mutex::new(Decoding { decoder, done: HashMap::new() })));
         self
     }
 
@@ -173,27 +178,36 @@ impl KinesisReader {
 struct ToPipeline {
     input: Input,
     config: Arc<KinesisConfig>,
-    decoder: Option<Arc<Mutex<dyn RecordDecoder>>>,
+    /// The fields for the shard, the sequence number, the partition key, and the time of arrival.
+    fields: [Option<Arc<str>>; 4],
+    decoder: Option<Arc<Mutex<Decoding>>>,
+}
+
+/// A decoder of somebody's own, and what it made of the records on their way to the table, by their sources. A batch that
+/// is too large comes again in parts, and the decoder still gets each record once.
+struct Decoding<D: ?Sized = dyn RecordDecoder> {
+    done: HashMap<Arc<str>, Result<Payload, String>>,
+    decoder: D,
 }
 
 impl ToPipeline {
-    fn messages(&self, taken: Taken) -> Vec<Message> {
+    fn messages(&self, taken: &Taken) -> Vec<Message> {
         // Whoever looks for records that are missing finds the reason with the dead letters.
         let gaps = taken.gaps.iter().map(|gap| Message {
             unusable: Some(gap.to_string()),
             ..Message::new(Payload::Raw(Bytes::new())).with_source(gap.shard.as_str())
         });
         let mut messages: Vec<_> = gaps.collect();
-        for arrived in taken.records {
+        for arrived in &taken.records {
             match unpack(&arrived.record.data) {
                 None => {
                     let Record { sequence_number, partition_key, data, .. } = &arrived.record;
-                    messages.push(self.message(&arrived, sequence_number, partition_key, data));
+                    messages.push(self.message(arrived, sequence_number, partition_key.as_str().into(), data));
                 }
                 Some(packed) => messages.extend(packed.into_iter().enumerate().map(|(n, packed)| {
                     let number = format!("{}/{n}", arrived.record.sequence_number);
                     if packed.belongs_to(arrived.shard.hashes) {
-                        return self.message(&arrived, &number, &packed.partition_key, &packed.data);
+                        return self.message(arrived, &number, packed.partition_key, &packed.data);
                     }
                     let shard = &arrived.shard.id;
                     let why = format!("its key {:?} belongs to another shard than {shard}", packed.partition_key);
@@ -209,53 +223,84 @@ impl ToPipeline {
         &self,
         Arrived { shard, record, inserted }: &Arrived,
         sequence_number: &str,
-        partition_key: &str,
+        partition_key: Arc<str>,
         data: &Bytes,
     ) -> Message {
         let (shard, config) = (shard.id.as_str(), &self.config);
+        let source: Arc<str> = format!("{shard}/{sequence_number}").into();
         let mut message = match &self.decoder {
             None => Message::new(config.format.payload(data.clone(), &config.decode)),
             Some(decoder) => {
-                let record =
-                    StreamRecord { shard, partition_key, sequence_number, arrived_at: record.arrived_at, data };
-                let mut decoder = decoder.lock().unwrap_or_else(PoisonError::into_inner);
-                match decoder.decode(&record) {
+                let record = StreamRecord {
+                    shard,
+                    partition_key: &partition_key,
+                    sequence_number,
+                    arrived_at: record.arrived_at,
+                    data,
+                };
+                let Decoding { decoder, done } = &mut *decoder.lock().unwrap_or_else(PoisonError::into_inner);
+                match done.entry(source.clone()).or_insert_with(|| decoder.decode(&record)).clone() {
                     Ok(payload) => Message::new(payload),
                     Err(why) => Message { unusable: Some(why), ..Message::new(Payload::Raw(data.clone())) },
                 }
             }
         };
-        let fields = &config.fields;
-        let arrived_at = fields.arrived_at.as_ref().map_or_default(|_| time(record.arrived_at));
-        for (field, value) in [
-            (&fields.shard, shard),
-            (&fields.sequence_number, sequence_number),
-            (&fields.partition_key, partition_key),
-            (&fields.arrived_at, &arrived_at),
-        ] {
-            if let Some(field) = field {
-                message = message.with_field(field, value);
+        let [of_shard, of_sequence_number, of_partition_key, of_arrival] = &self.fields;
+        let fields = [
+            of_shard.as_ref().map(|field| (field, shard.into())),
+            of_sequence_number.as_ref().map(|field| (field, sequence_number.into())),
+            // Many records that are packed in one can have the same key.
+            of_partition_key.as_ref().map(|field| (field, partition_key)),
+            of_arrival.as_ref().map(|field| (field, time(record.arrived_at).into())),
+        ];
+        for (field, value) in fields.into_iter().flatten() {
+            message = message.with_field(field.clone(), value);
+        }
+        Message { inserted: Some(*inserted), ..message }.with_source(source)
+    }
+
+    /// Forgets what the decoder made of the records from `sources`.
+    fn forget(&self, sources: &[Arc<str>]) {
+        if let Some(decoder) = &self.decoder {
+            let mut decoder = decoder.lock().unwrap_or_else(PoisonError::into_inner);
+            for source in sources {
+                decoder.done.remove(source);
             }
         }
-        Message { inserted: Some(*inserted), ..message }.with_source(format!("{shard}/{sequence_number}"))
     }
 }
 
 impl Output for ToPipeline {
-    fn commit(&self, id: String, taken: Taken, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>> {
-        let messages = self.messages(taken);
+    fn commit(&self, id: String, taken: Arc<Taken>, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>> {
+        let messages = self.messages(&taken);
+        let in_parts = taken.records.len() > 1;
         if messages.is_empty() {
             // Nothing was packed in them.
             return future::ready(Ok(0)).boxed();
         }
-        let input = self.input.clone();
+        let decoded = self.decoder.as_ref().map(|_| messages.iter().filter_map(|message| message.source.clone()));
+        let decoded: Vec<_> = decoded.into_iter().flatten().collect();
+        let this = self.clone();
         async move {
             // The rules see the stream as a whole. A shard has no part of its own there, since its keys move to
             // others when it is split or merged.
-            let batch = Batch { messages, id: Some(id), partition: None, claim: Some(Arc::new(claim)) };
-            match input.commit(batch).await {
+            let claim: Arc<dyn commit::Claim> = Arc::new(claim);
+            let batch = |messages: Vec<_>| Batch {
+                claim: Some(claim.clone()),
+                ..Batch::from_iter(messages).with_id(id.as_str())
+            };
+            let mut done = this.input.commit(batch(messages), in_parts).await;
+            if let Err(why @ PushError::TooLarge { .. }) = &done {
+                // One record, in which so many are packed that they take too much before they are read.
+                done = this.input.commit(batch(Self::refused(&taken, &why.to_string())), false).await;
+            }
+            if !matches!(done, Ok(Err(LeftAlone::TooLarge))) {
+                this.forget(&decoded);
+            }
+            match done {
                 Ok(Ok(committed)) => Ok(committed.bytes),
-                Ok(Err(_)) => Err(Unsettled::NotOurs),
+                Ok(Err(LeftAlone::NotOurs)) => Err(Unsettled::NotOurs),
+                Ok(Err(LeftAlone::TooLarge)) => Err(Unsettled::TooLarge),
                 Err(_) => Err(Unsettled::Stopped),
             }
         }

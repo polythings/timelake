@@ -31,9 +31,9 @@ use tokio::time::{Instant, Sleep};
 
 use super::fake::{FakeStream, Faults};
 use super::follow::{Claim, Follower, Output, Settings, Unsettled};
-use super::positions::{Clock, From, Journal};
+use super::positions::{Clock, From, Journal, State};
 use super::reading::{Arrived, Gap, Pace, Taken};
-use super::stream::{Description, Problem, Read, Record, Shard, Stream};
+use super::stream::{Description, Problem, Read, Record, Shard, Stream, millis};
 use crate::commit::Claim as _;
 use crate::numbered::Numbered;
 use crate::stats::StreamStatus;
@@ -69,9 +69,15 @@ struct Steps {
     random: Mutex<Option<StdRng>>,
     /// How often the store doesn't say whether it did as told.
     store_fails: Mutex<f64>,
+    /// The calls to the store that cost something, by their kinds.
+    calls: Mutex<BTreeMap<&'static str, usize>>,
 }
 
 impl Steps {
+    fn count(&self, call: &'static str) {
+        *self.calls.lock().unwrap().entry(call).or_default() += 1;
+    }
+
     async fn step(&self) -> Option<Harm> {
         let n = self.done.fetch_add(1, Ordering::SeqCst);
         let harm = self.harms.lock().unwrap().iter().find(|(at, _)| *at == n).map(|(_, harm)| *harm);
@@ -170,6 +176,7 @@ impl Store {
 #[async_trait]
 impl ObjectStore for Store {
     async fn put_opts(&self, path: &Path, payload: PutPayload, options: PutOptions) -> StoreResult<PutResult> {
+        self.steps.count("PUT");
         self.call(self.objects.put_opts(path, payload, options)).await
     }
 
@@ -182,6 +189,7 @@ impl ObjectStore for Store {
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
+        self.steps.count("GET");
         self.call(self.objects.get_opts(path, options)).await
     }
 
@@ -201,10 +209,12 @@ impl ObjectStore for Store {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+        self.steps.count("LIST");
         self.objects.list(prefix)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
+        self.steps.count("LIST");
         self.call(self.objects.list_with_delimiter(prefix)).await
     }
 
@@ -244,6 +254,10 @@ impl Stream for Way {
 
     async fn read(&self, pointer: &str) -> Result<Read, Problem> {
         self.call(|stream| stream.read(pointer)).await
+    }
+
+    async fn has(&self, shard: &str, sequence_number: &str) -> Result<bool, Problem> {
+        self.call(|stream| stream.has(shard, sequence_number)).await
     }
 }
 
@@ -287,9 +301,19 @@ fn covers(gap: &Gap, arrived_at: i64) -> bool {
     (gap.times.0 - 50..=gap.times.1 + 50).contains(&arrived_at)
 }
 
+/// The number of the batch `id`.
+fn number(id: &str) -> u64 {
+    id.split_once('-').unwrap().0.parse().unwrap()
+}
+
 /// A table that remembers ids for some time only.
 #[derive(Debug, Default)]
 struct Table {
+    /// Bytes that a record takes as a row, besides a few.
+    row: AtomicUsize,
+    /// The most records that fit in one batch, if there is a limit, and the least that this ever was.
+    most: Mutex<Option<usize>>,
+    least: Mutex<Option<usize>>,
     rows: Mutex<Vec<Row>>,
     /// What came with each id the last time.
     sent: Mutex<HashMap<String, Sent>>,
@@ -298,20 +322,33 @@ struct Table {
 }
 
 impl Table {
+    /// Changes how many records fit in one batch. Several processes needn't agree on it.
+    fn limit(&self, most: Option<usize>) {
+        *self.most.lock().unwrap() = most;
+        let mut least = self.least.lock().unwrap();
+        *least = least.into_iter().chain(most).min();
+    }
+
     /// Adds the rows, unless it still knows the id. Whoever sends a batch has to send the same records each
     /// time, or some would be lost, or there twice. What the stream deletes meanwhile is a gap: for the one who
     /// reads the batch again, which can come before the one who read it first, and stood still since.
+    ///
+    /// Batches come the first time in the order of their numbers, each with one of its own. A table that knows
+    /// batches by their numbers, too, would take one that comes later for known.
     fn append(&self, id: &str, taken: &Taken) {
         let now = Sent::new(taken);
         let mut sent = self.sent.lock().unwrap();
         if let Some(before) = sent.get(id) {
             let same = now.accounts_for(before) && before.accounts_for(&now);
             assert!(same, "batch {id} came as {before:?} before, and now as {now:?}");
+        } else {
+            let last = sent.keys().map(|id| number(id)).max().unwrap_or(0);
+            // Another process can have made smaller batches of one that was too large for it, while this one stood still.
+            let comes_in_parts = taken.records.len() > self.least.lock().unwrap().unwrap_or(usize::MAX);
+            assert!(number(id) > last || comes_in_parts, "batch {id} came after number {last}");
         }
         sent.insert(id.into(), now);
-        let mut known = self.known.lock().unwrap();
-        known.retain(|(_, since)| since.elapsed() < REMEMBERED);
-        if known.iter().any(|(other, _)| other == id) {
+        if self.knows(id) {
             return;
         }
         let mut rows = self.rows.lock().unwrap();
@@ -324,7 +361,13 @@ impl Table {
             batch: id.into(),
         }));
         self.gaps.lock().unwrap().extend(taken.gaps.clone());
-        known.push((id.into(), Instant::now()));
+        self.known.lock().unwrap().push((id.into(), Instant::now()));
+    }
+
+    fn knows(&self, id: &str) -> bool {
+        let mut known = self.known.lock().unwrap();
+        known.retain(|(_, since)| since.elapsed() < REMEMBERED);
+        known.iter().any(|(other, _)| other == id)
     }
 }
 
@@ -337,7 +380,8 @@ struct Writer {
 }
 
 impl Output for Writer {
-    fn commit(&self, id: String, taken: Taken, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>> {
+    fn commit(&self, id: String, taken: Arc<Taken>, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>> {
+        let is_too_large = taken.records.len() > self.table.most.lock().unwrap().unwrap_or(usize::MAX).max(1);
         let mut jobs = self.jobs.lock().unwrap();
         if let Some((_, first)) = jobs.iter().find(|(other, _)| *other == id) {
             return first.clone().boxed();
@@ -351,12 +395,16 @@ impl Output for Writer {
                     Err(_) => tokio::time::sleep(SECOND).await,
                 }
             }
+            if is_too_large {
+                steps.step().await;
+                return if table.knows(&name) { Ok(0) } else { Err(Unsettled::TooLarge) };
+            }
             steps.before_the_table.store(true, Ordering::SeqCst);
             steps.step().await;
             table.append(&name, &taken);
             steps.before_the_table.store(false, Ordering::SeqCst);
             steps.step().await;
-            Ok(taken.records.len() * 100)
+            Ok(taken.records.len() * (100 + table.row.load(Ordering::Relaxed)))
         };
         let job = job.boxed().shared();
         jobs.push((id, job.clone()));
@@ -367,6 +415,7 @@ impl Output for Writer {
 /// A value that was put into the stream.
 #[derive(Clone, Debug)]
 struct Put {
+    shard: String,
     arrived_at: i64,
     /// The latest time of the records up to this one, of the shard and of those that it was made from. A start at a
     /// time is a place, the first record of that time or a later one, so this one lies behind it if this time isn't
@@ -441,7 +490,7 @@ impl World {
         let values = all.entry(key.into()).or_default();
         let (shard, Record { arrived_at, .. }) = put(values.len().to_string());
         let latest = self.stream.latest(&shard).unwrap();
-        values.push(Put { arrived_at, latest });
+        values.push(Put { shard, arrived_at, latest });
     }
 
     fn process(&self, harms: &[(usize, Harm)], random: Option<StdRng>, store_fails: f64) -> Running {
@@ -489,11 +538,55 @@ impl World {
         }
     }
 
+    /// What the newest file of positions says.
+    async fn stored(&self) -> Option<State> {
+        let files: Vec<_> = self.objects.list(None).map(|file| file.unwrap().location).collect().await;
+        let number = |path: &Path| path.filename()?.strip_prefix('v')?.strip_suffix(".json")?.parse::<u64>().ok();
+        let newest = files.into_iter().max_by_key(number)?;
+        let file = self.objects.get(&newest).await.ok()?.bytes().await.unwrap();
+        let mut file: serde_json::Value = serde_json::from_slice(&file).unwrap();
+        Some(serde_json::from_value(file["state"].take()).unwrap())
+    }
+
+    /// Tells the stream to keep its records for `retention`, unless the last change of it is in no file yet. If nobody
+    /// looks between two changes, nobody can know of the first one.
+    async fn change_the_retention(&self, retention: Duration) {
+        let now = millis(self.stream.describe().map_or(retention, |stream| stream.retention));
+        if self.stored().await.is_none_or(|state| state.kept.retention == now) {
+            self.stream.set_retention(retention);
+        }
+    }
+
+    /// Waits until every shard that the stream has was read to its end. Whatever has happened before, this comes in
+    /// bounded time once nothing goes wrong any more.
+    async fn read_to_the_end(&self) {
+        let now = clock(self.began, 0).now();
+        let open: BTreeSet<_> = self.stream.open_shards().into_iter().map(|shard| shard.id).collect();
+        let left = async || {
+            let stored = self.stored().await;
+            let shards = self.stream.shards().unwrap().into_iter().map(|shard| shard.id);
+            let is_read = |shard: &String| {
+                stored.as_ref().and_then(|state| state.shards.get(shard)).is_some_and(|position| {
+                    if open.contains(shard) { position.complete_until >= now } else { position.ended }
+                })
+            };
+            shards.filter(|shard| !is_read(shard)).collect::<Vec<_>>()
+        };
+        let all = async {
+            while !left().await.is_empty() {
+                tokio::time::sleep(SECOND).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_mins(30), all).await.is_err() {
+            panic!("{:?} aren't read to their end: {:?}", left().await, self.stored().await);
+        }
+    }
+
     /// Waits until everything is in the table that somebody asked for and that wasn't deleted before.
     async fn settle(&self) {
         let left = || {
             let mut missing = self.missing();
-            missing.retain(|(key, n)| !self.is_left_out(key, &self.put.lock().unwrap()[key][*n]));
+            missing.retain(|(key, n)| !self.is_left_out(&self.put.lock().unwrap()[key][*n]));
             missing
         };
         let all = async {
@@ -515,14 +608,21 @@ impl World {
         }
     }
 
-    /// Whether a value of `key` lies before the start, or was deleted before a process read it, and one has said so.
-    fn is_left_out(&self, key: &str, put: &Put) -> bool {
+    /// When the last record of `shard` had arrived (ms) that the table has, of those that came until `time`.
+    fn last_stored(&self, shard: &str, time: i64) -> Option<i64> {
+        let (rows, put) = (self.table.rows.lock().unwrap(), self.put.lock().unwrap());
+        let stored = rows.iter().map(|row| &put[&row.key][usize::try_from(row.value).unwrap()]);
+        stored.filter(|put| put.shard == shard && put.arrived_at <= time).map(|put| put.arrived_at).max()
+    }
+
+    /// Whether a value lies before the start, or was deleted before a process read it, and one has said so.
+    fn is_left_out(&self, put: &Put) -> bool {
         if self.begins.lock().unwrap().is_some_and(|begins| put.latest < begins) {
             return true;
         }
         let gaps = self.table.gaps.lock().unwrap();
-        // The shard is the one that they were in, or one before or after it if nobody has seen that one.
-        gaps.iter().any(|gap| covers(gap, put.arrived_at) && self.stream.has(&gap.shard, key))
+        // The shard is the one that it was in, or one after that if nobody has seen it.
+        gaps.iter().any(|gap| covers(gap, put.arrived_at) && self.stream.comes_from(&gap.shard, &put.shard))
     }
 
     /// Checks what a table with `dedup` returns, and returns how many rows are there twice. That may only be if
@@ -540,7 +640,7 @@ impl World {
         for (key, row) in &newest {
             let last = put[*key].len() - 1;
             let mut after = put[*key][usize::try_from(row.value).unwrap() + 1..].iter();
-            let lost = after.all(|put| self.is_left_out(key, put));
+            let lost = after.all(|put| self.is_left_out(put));
             assert!(lost, "{key} is {row:?}, and its last value {last}");
         }
         if let Some(begins) = *self.begins.lock().unwrap() {
@@ -550,10 +650,18 @@ impl World {
             let gaps = self.table.gaps.lock().unwrap();
             assert!(gaps.iter().all(|gap| gap.times.0 >= begins), "begins at {begins}: {gaps:?}");
         }
-        let once: BTreeSet<_> = rows.iter().map(|row| (&row.key, row.value)).collect();
-        let by_batch: BTreeSet<_> = rows.iter().map(|row| (&row.key, row.value, &row.batch)).collect();
-        assert_eq!(once.len(), by_batch.len(), "a row came with two batches: {rows:?}");
-        rows.len() - once.len()
+        let mut batches: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        for row in rows.iter() {
+            batches.entry((&row.key, row.value)).or_default().insert(&row.batch);
+        }
+        let least = self.table.least.lock().unwrap().unwrap_or(usize::MAX);
+        let sent = self.table.sent.lock().unwrap();
+        for (row, batches) in &batches {
+            // One that the table had forgotten comes in parts if it is too large by now.
+            let large = batches.iter().filter(|id| sent[**id].records.len() > least).count();
+            assert!(batches.len() <= 1 + large, "{row:?} came with {batches:?}");
+        }
+        rows.len() - batches.len()
     }
 
     /// Stops the processes as somebody would who wants to, and looks that nothing is left to do.
@@ -661,7 +769,7 @@ async fn a_first_start_misses_nothing_that_was_deleted_before() {
 fn change(stream: &FakeStream, change: char) {
     let mut open = stream.open_shards();
     if change == 's' {
-        stream.split(&open.iter().find(|shard| stream.has(&shard.id, "a")).unwrap().id);
+        stream.split(&open.iter().find(|shard| stream.has_key(&shard.id, "a")).unwrap().id);
     } else {
         open.sort_unstable_by_key(|shard| shard.hashes);
         stream.merge(&open[0].id, &open[1].id);
@@ -801,10 +909,229 @@ async fn what_was_there_at_the_first_start_and_is_deleted_is_a_gap() {
     }
 }
 
+/// A process ends after a commit and before the next file, and the next one comes when the table has forgotten the id of
+/// that batch. Its rows are there twice then, as the documentation says, until the table knows a batch by its
+/// number (#48).
+#[tokio::test(start_paused = true)]
+async fn a_batch_that_is_sent_again_after_the_table_has_forgotten_it_is_there_twice() {
+    let mut twice = BTreeSet::new();
+    for at in 0..120 {
+        let world = World::new(1, Duration::from_hours(24), 1);
+        let first = world.process(&[(at, Harm::Ends)], None, 0.0);
+        for _ in 0..15 {
+            world.put("a");
+            tokio::time::sleep(SECOND).await;
+        }
+        first.stop.notify_one();
+        tokio::time::sleep(2 * REMEMBERED).await;
+        let second = world.process(&[], None, 0.0);
+        world.settle().await;
+        if world.check() > 0 {
+            twice.insert(at);
+        }
+        world.stop(vec![first, second]).await;
+    }
+    assert!(!twice.is_empty(), "the window that the documentation names is never hit");
+}
+
+/// Nobody reads for two days. The stream had been told to keep its records for one day, and is told a week at some time
+/// meanwhile, when some that nobody has read are deleted. The shard was split before or not. Whatever is lost is
+/// reported as something that may be, and everything else is stored soon.
+#[tokio::test(start_paused = true)]
+async fn records_that_were_deleted_before_the_retention_was_raised_are_reported() {
+    let hour = Duration::from_hours(1);
+    for (split, raised_after) in [false, true].into_iter().flat_map(|split| [0, 12, 30, 47].map(|after| (split, after)))
+    {
+        let world = World::new(1, 24 * hour, 1);
+        world.put("a");
+        let first = world.process(&[], None, 0.0);
+        tokio::time::sleep(60 * SECOND).await;
+        world.stop(vec![first]).await;
+        tokio::time::sleep(hour).await;
+        world.put("a");
+        if split {
+            change(&world.stream, 's');
+        }
+        for after in 1..48 {
+            if after == raised_after {
+                world.stream.set_retention(168 * hour);
+            }
+            tokio::time::sleep(hour).await;
+        }
+        if raised_after == 0 {
+            world.stream.set_retention(168 * hour);
+        }
+        world.put("a");
+        let began = Instant::now();
+        let second = world.process(&[], None, 0.0);
+        world.settle().await;
+        world.read_to_the_end().await;
+        assert!(began.elapsed() < Duration::from_mins(2), "split: {split}: {:?}", began.elapsed());
+        world.check();
+        let there: BTreeSet<_> = world.table.rows.lock().unwrap().iter().map(|row| row.value).collect();
+        let gaps = world.table.gaps.lock().unwrap().clone();
+        let is_lost = raised_after == 0 || raised_after > 24;
+        assert_eq!(there.contains(&1), !is_lost, "split: {split}, raised after {raised_after} h: {there:?}");
+        assert_eq!(
+            gaps.iter().any(|gap| !gap.certain),
+            is_lost,
+            "split: {split}, raised after {raised_after} h: {gaps:?}"
+        );
+        assert!(is_lost || gaps.is_empty(), "{gaps:?}");
+        world.stop(vec![second]).await;
+    }
+}
+
+/// A process is a day and more behind, and goes on, when the stream is told to keep its records for a shorter time.
+#[tokio::test(start_paused = true)]
+async fn records_that_are_deleted_since_the_retention_was_lowered_are_reported() {
+    let hour = Duration::from_hours(1);
+    let world = World::new(1, 24 * hour, 1);
+    world.stream.set_retention(168 * hour);
+    world.stream.set(1, Faults::default());
+    for _ in 0..100 {
+        world.put("a");
+        tokio::time::sleep(hour).await;
+    }
+    let process = world.process(&[], None, 0.0);
+    tokio::time::sleep(20 * SECOND).await;
+    let read = world.table.rows.lock().unwrap().len();
+    assert!((5..50).contains(&read), "{read}");
+    world.stream.set_retention(24 * hour);
+    world.settle().await;
+    let gaps = world.table.gaps.lock().unwrap().clone();
+    assert!(matches!(gaps[..], [Gap { certain: true, .. }]), "{gaps:?}");
+    assert_eq!(world.check(), 0);
+    assert!(world.table.rows.lock().unwrap().len() < 60);
+    world.stop(vec![process]).await;
+}
+
+/// A reader that goes on writing its files, and gets nothing into the table, says so. Without records there is nothing to
+/// say.
+#[tokio::test(start_paused = true)]
+async fn a_reader_that_gets_nowhere_says_so() {
+    let world = World::new(2, Duration::from_hours(24), 1);
+    let process = world.process(&[], None, 0.0);
+    let stalled = || process.status.lock().stalled;
+    world.put("a");
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_mins(1)).await;
+        assert_eq!(stalled(), 0);
+    }
+    world.stream.set(1_000, Faults { other: 1.0, ..Faults::default() });
+    world.put("a");
+    tokio::time::sleep(Duration::from_mins(9)).await;
+    assert_eq!(stalled(), 0);
+    tokio::time::sleep(Duration::from_mins(3)).await;
+    assert_eq!(stalled(), 2);
+    world.stream.set(1_000, Faults::default());
+    world.settle().await;
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    assert_eq!(stalled(), 0);
+    world.stop(vec![process]).await;
+}
+
+/// How large the rows are decides how much is stored at a time, and not how many shards are read.
+#[tokio::test(start_paused = true)]
+async fn large_rows_let_no_shard_wait_for_another() {
+    let world = World::new(16, Duration::from_hours(24), 1);
+    world.table.row.store(1 << 20, Ordering::Relaxed);
+    let shards = world.stream.open_shards();
+    let key_of = |shard: &Shard| (0..).map(|n| n.to_string()).find(|key| world.stream.has_key(&shard.id, key)).unwrap();
+    let keys: Vec<_> = shards.iter().map(key_of).collect();
+    let process = world.process(&[], None, 0.0);
+    for second in 0..120 {
+        keys.iter().for_each(|key| world.put(key));
+        tokio::time::sleep(SECOND).await;
+        let complete_until = process.status.lock().complete_until.clone();
+        let behind = complete_until.values().map(|until| clock(world.began, 0).now() - until).max();
+        // A record waits for the next read, then for others, and then the batch before has to be done.
+        assert!(second < 20 || (complete_until.len(), behind < Some(9_000)) == (16, true), "{complete_until:?}");
+    }
+    world.settle().await;
+    world.stop(vec![process]).await;
+}
+
+/// A process that is told to stop says that it reads no more. So the next one doesn't have to find out.
+#[tokio::test(start_paused = true)]
+async fn the_next_process_goes_on_soon_after_a_stop() {
+    let world = World::new(1, Duration::from_hours(24), 1);
+    world.put("a");
+    let first = world.process(&[], None, 0.0);
+    world.settle().await;
+    let second = world.process(&[], None, 0.0);
+    tokio::time::sleep(5 * SECOND).await;
+    world.stop(vec![first]).await;
+    let stopped = Instant::now();
+    while !second.status.lock().reads {
+        tokio::time::sleep(SECOND / 10).await;
+    }
+    assert!(stopped.elapsed() <= TAKEOVER / 3 + SECOND, "{:?}", stopped.elapsed());
+    world.stop(vec![second]).await;
+}
+
+/// What the documentation says about the cost of the files, for a stream in which something arrives all the time.
+#[tokio::test(start_paused = true)]
+async fn the_files_of_a_batch_cost_as_much_as_the_documentation_says() {
+    let mut world = World::new(1, Duration::from_hours(24), 1);
+    world.settings.max_age = 10 * SECOND;
+    let process = world.process(&[], None, 0.0);
+    tokio::time::sleep(60 * SECOND).await;
+    let calls = || process.steps.calls.lock().unwrap().clone();
+    let batches = || world.table.sent.lock().unwrap().len();
+    let (calls_before, before) = (calls(), batches());
+    for _ in 0..3600 {
+        world.put("a");
+        tokio::time::sleep(SECOND).await;
+    }
+    let calls: BTreeMap<_, _> = calls().into_iter().map(|(call, n)| (call, n - calls_before[call])).collect();
+    println!("{} batches in an hour: {calls:?}", batches() - before);
+    world.settle().await;
+    world.stop(vec![process]).await;
+}
+
+/// The next process gets a list of shards that is older than the ones of the batch that it reads again. It asks for a
+/// newer one then.
+#[tokio::test(start_paused = true)]
+async fn an_old_list_only_delays_a_batch_that_is_read_again() {
+    for at in 0..160 {
+        let mut world = World::new(1, Duration::from_hours(24), 1);
+        world.takeover_after = None;
+        world.put("a");
+        tokio::time::sleep(10 * SECOND).await;
+        let first = world.process(&[(at, Harm::Ends)], None, 0.0);
+        tokio::time::sleep(SECOND / 2).await;
+        change(&world.stream, 's');
+        world.put("a");
+        tokio::time::sleep(4 * SECOND).await;
+        first.task.abort();
+        world.stream.set(1_000, Faults { old_list: 1.0, ..Faults::default() });
+        let second = world.process(&[], None, 0.0);
+        tokio::time::sleep(6 * SECOND).await;
+        world.stream.set(1_000, Faults::default());
+        world.put("a");
+        let began = Instant::now();
+        world.settle().await;
+        world.read_to_the_end().await;
+        assert!(began.elapsed() < Duration::from_mins(1), "ended at step {at}: {:?}", began.elapsed());
+        world.stop(vec![second]).await;
+    }
+}
+
+/// What a history can have besides processes, shards, and faults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum With {
+    Nothing,
+    /// The stream is told to keep its records for longer or for shorter, there are times in which nobody reads, lists of
+    /// shards can be old, and few records fit in one batch.
+    Changes,
+}
+
 /// Some minutes of up to four processes that come and go, with everything that can go wrong on the way.
-async fn history(seed: u64) {
+async fn history(seed: u64, with: With) {
     let mut random = StdRng::seed_from_u64(seed);
-    let short = random.random_bool(0.2);
+    let mut changes = StdRng::seed_from_u64(seed.wrapping_mul(7919));
+    let short = random.random_bool(0.2) || with == With::Changes;
     let retention = if short { Duration::from_mins(4) } else { Duration::from_hours(24) };
     let mut world = World::new(random.random_range(1..4), retention, seed);
     world.takeover_after = Some(TAKEOVER);
@@ -826,6 +1153,11 @@ async fn history(seed: u64) {
         old_list: *[0.0, 0.5].choose(&mut random).unwrap(),
     };
     world.stream.set(*[1, 3, 1_000].choose(&mut random).unwrap(), faults);
+    if with == With::Changes {
+        world.stream.set_list_age(Duration::from_secs(changes.random_range(5..90)));
+        world.table.limit(*[None, Some(1), Some(3), Some(10)].choose(&mut changes).unwrap());
+        world.stream.set_retention(Duration::from_mins(*[4, 8, 20].choose(&mut changes).unwrap()));
+    }
     let store_fails = *[0.0, 0.0, 0.02].choose(&mut random).unwrap();
     let keys: Vec<_> = (0..random.random_range(1..12)).map(|n| format!("key-{n}")).collect();
     let mut processes: Vec<Running> = vec![];
@@ -869,6 +1201,19 @@ async fn history(seed: u64) {
             }
             _ => {}
         }
+        if with == With::Changes {
+            if changes.random_bool(0.05) {
+                // They all end, and nobody comes for a while.
+                processes.drain(..).for_each(|process| process.task.abort());
+                tokio::time::sleep(Duration::from_secs(changes.random_range(10..900))).await;
+            }
+            if changes.random_bool(0.05) {
+                world.table.limit(*[None, Some(1), Some(3), Some(10)].choose(&mut changes).unwrap());
+            }
+            if changes.random_bool(0.1) {
+                world.change_the_retention(Duration::from_mins(*[4, 8, 20].choose(&mut changes).unwrap())).await;
+            }
+        }
         tokio::time::sleep(Duration::from_millis(random.random_range(100..15_000))).await;
     }
     world.stream.set(1_000, Faults::default());
@@ -876,9 +1221,18 @@ async fn history(seed: u64) {
     let last = world.process(&[], None, 0.0);
     processes.push(last);
     world.settle().await;
+    world.read_to_the_end().await;
     world.check();
     let gaps = world.table.gaps.lock().unwrap().clone();
     assert!(short || gaps.is_empty(), "nothing was deleted: {gaps:?}");
+    for gap in &gaps {
+        // It is only doubtful whether something was lost if the retention was changed.
+        assert!(gap.certain || with == With::Changes, "{gap:?}");
+        // As long as the last record before it is still there, nothing after that is lost. A shard can have none.
+        let before = if gap.certain { Some(gap.times.0) } else { world.last_stored(&gap.shard, gap.times.0) };
+        let deleted = world.stream.kept_since() + 20_000;
+        assert!(before.is_none_or(|before| before < deleted), "nothing was deleted then: {gap:?}, {before:?}");
+    }
     for process in &processes {
         *process.steps.store_fails.lock().unwrap() = 0.0;
     }
@@ -892,13 +1246,26 @@ async fn history(seed: u64) {
 /// that 6534 found was the model's: [`a_time_to_begin_at_is_a_place_in_the_stream`].
 const TAUGHT: [u64; 9] = [1017, 6043, 2019, 4046, 5026, 266, 1111, 1547, 6534];
 
-#[tokio::test(start_paused = true)]
-async fn whatever_happens_every_record_is_stored_and_the_later_one_counts() {
+/// The histories to go through besides those of which something was learned.
+fn histories() -> std::ops::Range<u64> {
     let histories = std::env::var("HISTORIES").map_or(300, |n| n.parse().unwrap());
     let first = std::env::var("FIRST").map_or(0, |n| n.parse().unwrap());
-    for seed in TAUGHT.into_iter().chain(first..first + histories) {
+    first..first + histories
+}
+
+#[tokio::test(start_paused = true)]
+async fn whatever_happens_every_record_is_stored_and_the_later_one_counts() {
+    for seed in TAUGHT.into_iter().chain(histories()) {
         // Printed only if it fails.
         println!("history {seed}");
-        history(seed).await;
+        history(seed, With::Nothing).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn whatever_the_stream_deletes_is_reported_and_the_rest_is_stored() {
+    for seed in histories() {
+        println!("history {seed} with changes");
+        history(seed, With::Changes).await;
     }
 }

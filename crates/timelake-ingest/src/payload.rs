@@ -1,6 +1,7 @@
 //! What an input hands to the pipeline.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use bytes::Bytes;
 use timelake::arrow::array::RecordBatch;
@@ -57,7 +58,7 @@ pub struct Message {
     pub(crate) payload: Payload,
     pub(crate) source: Option<Arc<str>>,
     /// Fields every record has, unless it brings them.
-    pub(crate) fields: Vec<(String, String)>,
+    pub(crate) fields: Vec<(Arc<str>, Arc<str>)>,
     /// When its source got it (µs), if that decides which copy of a row counts, instead of when the
     /// pipeline got it.
     pub(crate) inserted: Option<i64>,
@@ -81,7 +82,7 @@ impl Message {
     /// Gives every record the field `name`, unless it has one of its own: for what is known of the
     /// whole message, such as a device in its topic. It wins over `decode.set`.
     #[must_use]
-    pub fn with_field(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+    pub fn with_field(mut self, name: impl Into<Arc<str>>, value: impl Into<Arc<str>>) -> Self {
         self.fields.push((name.into(), value.into()));
         self
     }
@@ -102,6 +103,9 @@ pub struct Batch {
     pub(crate) partition: Option<String>,
     /// Asked before the batch is written.
     pub(crate) claim: Option<Arc<dyn Claim>>,
+    /// Set if nothing of the batch is written, since its messages take too much memory together. Without this, those for
+    /// which there is no room left are dead letters, also if they would fit alone.
+    pub(crate) too_large: Option<Arc<AtomicBool>>,
 }
 
 impl Batch {
@@ -152,14 +156,14 @@ impl Batch {
 
 impl From<Message> for Batch {
     fn from(message: Message) -> Self {
-        Self { messages: vec![message], id: None, partition: None, claim: None }
+        Self::from_iter([message])
     }
 }
 
 /// Small messages make a batch together: each batch has a cost of its own.
 impl FromIterator<Message> for Batch {
     fn from_iter<I: IntoIterator<Item = Message>>(messages: I) -> Self {
-        Self { messages: messages.into_iter().collect(), id: None, partition: None, claim: None }
+        Self { messages: messages.into_iter().collect(), id: None, partition: None, claim: None, too_large: None }
     }
 }
 

@@ -370,7 +370,7 @@ pub struct StreamFields {
 }
 
 impl StreamFields {
-    fn names(&self) -> [Option<&str>; 4] {
+    pub(crate) fn names(&self) -> [Option<&str>; 4] {
         [&self.shard, &self.sequence_number, &self.partition_key, &self.arrived_at].map(Option::as_deref)
     }
 }

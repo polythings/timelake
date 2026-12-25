@@ -179,26 +179,39 @@ impl Preparer {
     }
 
     /// Whatever is in the batch, something comes of it: rows, or records with the reason they are
-    /// rejected. May hold up the thread until the batch gets its turn for more of `room`.
+    /// rejected. Only one that is too large, and can come in parts, stays unread. May hold up the thread until the
+    /// batch gets its turn for more of `room`.
     pub(crate) async fn prepare(&self, batch: Accepted, room: Room) -> Ready {
-        let Accepted { input, batch: Batch { messages, id, partition, claim }, received_at, mut share, reply, .. } =
-            batch;
+        let Accepted { input, batch, received_at, mut share, reply, .. } = batch;
+        let Batch { messages, id, partition, claim, too_large } = batch;
         let source = &self.sources[input];
         let origin = Arc::new(Origin { input: source.name.clone(), id, partition, received_at, claim });
-        let Prepared { rows, rejected, ignored } = self.messages(source, &messages, &origin, &Arc::new(room)).await;
+        let prepared = self.messages(source, &messages, &origin, &Arc::new(room), too_large.is_some()).await;
+        let unread = too_large.filter(|_| prepared.is_none());
+        let Prepared { rows, rejected, ignored } = prepared.unwrap_or_default();
         let letter = |rejected: Rejected| {
             let source = messages[rejected.message].source.clone();
             Letter { origin: origin.clone(), source, rejected }
         };
         let letters: Vec<_> = rejected.into_iter().map(letter).collect();
         share.resize(held(&rows) + letters.iter().map(Letter::size).sum::<usize>());
-        Ready::new(origin, rows, letters, ignored, share, reply)
+        let mut ready = Ready::new(origin, rows, letters, ignored, share, reply);
+        ready.unread = unread;
+        ready
     }
 
     /// What comes of `messages`. They are read together, which costs less than one by one. When that
     /// fails, the halves are tried, until the messages at fault are alone: they only came together
-    /// because they arrived at the same time. All of them share the memory that a batch may take.
-    async fn messages(&self, source: &Source, messages: &[Message], origin: &Origin, room: &Arc<Room>) -> Prepared {
+    /// because they arrived at the same time. All of them share the memory that a batch may take. `None` if that is
+    /// too little for all, and they come `in_parts` then.
+    async fn messages(
+        &self,
+        source: &Source,
+        messages: &[Message],
+        origin: &Origin,
+        room: &Arc<Room>,
+        in_parts: bool,
+    ) -> Option<Prepared> {
         let (mut done, mut failed, mut taken) = (vec![], vec![], 0);
         let mut halves = Halves::new(messages.len(), messages.len());
         while let Some(range) = halves.pop() {
@@ -212,6 +225,9 @@ impl Preparer {
                 Err(whole) if !halves.split(&range) => failed.push((range.start, whole)),
                 Err(_) => {}
             }
+            if in_parts && room.exceeded() {
+                return None;
+            }
         }
         // Written last, or their texts would take the room of messages that can be stored.
         let mut budget = Budget::after(taken, room.clone());
@@ -222,6 +238,9 @@ impl Preparer {
             let rejected = vec![Rejected::whole(0, records, &reason, text)];
             done.push((first, Prepared { rejected, ..Prepared::default() }));
         }
+        if in_parts && room.exceeded() {
+            return None;
+        }
         done.sort_unstable_by_key(|(first, _)| *first);
         let mut all = Prepared::default();
         for (first, Prepared { rows, rejected, ignored }) in done {
@@ -229,7 +248,7 @@ impl Preparer {
             all.ignored += ignored;
             all.rejected.extend(rejected.into_iter().map(|r| Rejected { message: first + r.message, ..r }));
         }
-        all
+        Some(all)
     }
 
     /// What `read` makes of `messages`, or why nothing can be. If reading panics, that is a mistake of

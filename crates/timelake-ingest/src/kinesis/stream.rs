@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 
-use super::positions::{Clock, From};
+use super::positions::From;
 
 /// A stream with shards.
 #[async_trait]
@@ -19,6 +19,10 @@ pub(super) trait Stream: Send + Sync + 'static {
     /// The records from `pointer` on. It can be none although there are more.
     async fn read(&self, pointer: &str) -> Result<Read, Problem>;
 
+    /// Whether the shard still has the record with this sequence number. The oldest ones are deleted first, so
+    /// then it has all that came after that one, too.
+    async fn has(&self, shard: &str, sequence_number: &str) -> Result<bool, Problem>;
+
     async fn describe(&self) -> Result<Description, Problem>;
 }
 
@@ -27,15 +31,10 @@ pub(super) struct Description {
     /// Tells the stream from another one that had its name before.
     pub id: String,
     pub created_at: i64,
-    /// How long it keeps records.
+    /// How long it keeps records now.
     pub retention: Duration,
-}
-
-impl Description {
-    /// The time (ms) from which on it has its records.
-    pub(super) fn kept_since(&self, clock: &Clock) -> i64 {
-        clock.now().saturating_sub(millis(self.retention))
-    }
+    /// How long it keeps them at least, whatever it is told.
+    pub shortest_retention: Duration,
 }
 
 pub(super) fn millis(duration: Duration) -> i64 {

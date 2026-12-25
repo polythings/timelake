@@ -71,6 +71,9 @@ pub struct StreamStats {
     pub behind: BTreeMap<String, Duration>,
     /// How often records were lost, since the stream had deleted them before they were read.
     pub gaps: u64,
+    /// The shards of which nothing has come into the table for more than ten minutes, although this process reads
+    /// them. One without new records isn't among them.
+    pub stalled: usize,
 }
 
 /// What an input that reads a stream reports.
@@ -87,6 +90,7 @@ pub(crate) struct StreamNow {
     /// For each shard, until when (ms) the table has what arrived.
     pub complete_until: BTreeMap<String, i64>,
     pub gaps: u64,
+    pub stalled: usize,
 }
 
 #[cfg(feature = "kinesis")]
@@ -96,11 +100,11 @@ impl StreamStatus {
     }
 
     fn stats(&self) -> StreamStats {
-        let StreamNow { reads, complete_until, gaps, .. } = self.lock().clone();
+        let StreamNow { reads, complete_until, gaps, stalled, .. } = self.lock().clone();
         let now = chrono::Utc::now().timestamp_millis();
         let behind = |until: i64| Duration::from_millis(u64::try_from(now.saturating_sub(until)).unwrap_or(0));
         let behind = complete_until.into_iter().map(|(shard, until)| (shard, behind(until))).collect();
-        StreamStats { reads, behind, gaps }
+        StreamStats { reads, behind, gaps, stalled }
     }
 }
 

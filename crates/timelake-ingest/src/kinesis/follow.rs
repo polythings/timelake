@@ -11,34 +11,32 @@ use futures::FutureExt;
 use futures::future::{self, BoxFuture, FusedFuture};
 use tokio::time::Instant;
 
-use super::positions::{Clock, From, Held, Journal, Look, Pending, Seen, Shards};
-use super::reading::{Gap, Pace, Reading, Taken, time};
-use super::stream::{Description, Stream};
+use super::kept::{Described, Known};
+use super::positions::{Clock, From, Held, Journal, Look, Pending, Seen, Shards, State};
+use super::reading::{Gap, Pace, Reading, Taken};
+use super::report::Reporter;
+use super::stream::Stream;
 use crate::commit;
 use crate::stats::{Backoff, LONGEST_RETRY, StreamStatus};
-
-/// How often the log says again that the table is far behind.
-const SAY_AGAIN: Duration = Duration::from_secs(600);
-/// How long a process has to read what is old by the time it begins, before it says so.
-const SAY_FIRST: Duration = Duration::from_secs(60);
 
 /// Where the records go.
 pub(super) trait Output: Clone + Send + Sync + 'static {
     /// Stores what was read as the batch `id`, unless the table has that already. Before each attempt to
     /// write, `claim` says whether the batch is still this process's. Returns how many bytes it took as
-    /// rows.
-    fn commit(&self, id: String, taken: Taken, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>>;
+    /// rows. Several records that take too much memory together are left alone, or those behind them would be
+    /// refused, though each fits.
+    fn commit(&self, id: String, taken: Arc<Taken>, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>>;
 }
 
-/// Why it isn't known whether a batch is in the table.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Why this process hasn't stored a batch.
+#[derive(Clone, Debug)]
 pub(super) enum Unsettled {
     /// Another process has taken over, and stores it.
     NotOurs,
-    /// The pipeline has ended.
+    /// The pipeline has ended. The batch may be in the table.
     Stopped,
-    /// Records are missing in it, and the input is to stop then.
-    Gap(Gap),
+    /// It has several records, which take too much memory together. Nobody has written any of them.
+    TooLarge,
 }
 
 /// Whether this process may still write a batch.
@@ -53,7 +51,7 @@ impl commit::Claim for Claim {
     async fn holds(&self) -> object_store::Result<bool> {
         let held = self.holding.lock().clone();
         match held {
-            Some(held) if held.batch().is_some_and(|batch| batch.id == self.batch) => {
+            Some(held) if held.state().batch.as_ref().is_some_and(|batch| batch.id == self.batch) => {
                 self.holding.journal.still_reads(&held).await
             }
             _ => Ok(false),
@@ -87,8 +85,8 @@ pub(super) struct Settings {
     pub stop_at_gaps: bool,
 }
 
-/// How much to read ahead of the table: twice what makes a batch. Rows can take far more memory than the
-/// records they are made of, and how much more shows only afterwards. So a process begins with little.
+/// How large a batch may be, in bytes of its records. Rows can take far more memory than the records they are made of,
+/// and how much more shows only afterwards. So a process begins with little.
 #[derive(Debug)]
 struct Room {
     now: usize,
@@ -99,7 +97,7 @@ struct Room {
 
 impl Room {
     fn new(Settings { pace, memory, .. }: &Settings) -> Self {
-        Self { now: pace.ahead.min(2 << 20), most: pace.ahead, rows: memory / 4 }
+        Self { now: pace.ahead.min(4 << 20), most: pace.ahead, rows: memory / 4 }
     }
 
     /// A batch of `read` bytes took `held` as rows.
@@ -107,7 +105,15 @@ impl Room {
         let grew = held.div_ceil(read.max(1)).max(1);
         self.now = (self.rows / grew).min(self.now.saturating_mul(4)).max(64 << 10).min(self.most);
     }
+
+    /// Whether `taken` has to come in parts.
+    fn is_too_small_for(&self, taken: &Taken) -> bool {
+        taken.bytes > self.now && taken.records.len() > 1
+    }
 }
+
+/// A batch that was read, once more if another process had begun it, and what became of it.
+type Settled = Result<(Arc<Taken>, Result<usize, Unsettled>), Gap>;
 
 /// Why a process doesn't read any more.
 enum Left {
@@ -155,12 +161,12 @@ impl<S: Stream, O: Output> Follower<S, O> {
             let began = Instant::now();
             *self.holding.lock() = Some(held.clone());
             self.status.lock().reads = true;
-            tracing::info!(input = %self.settings.name, stream = %stream.id, "reading the stream");
+            tracing::info!(input = %self.settings.name, stream = %stream.stream.id, "reading the stream");
             let left = self.follow(&stream, held, stop.as_mut()).await;
             *self.holding.lock() = None;
             {
                 let mut now = self.status.lock();
-                (now.reads, now.complete_until) = (false, BTreeMap::new());
+                (now.reads, now.stalled, now.complete_until) = (false, 0, BTreeMap::new());
             }
             match left {
                 Left::Stopped => return Ok(()),
@@ -190,15 +196,17 @@ impl<S: Stream, O: Output> Follower<S, O> {
 
     /// Waits until this process is the one that reads. It has to reach the stream first, or it would keep
     /// others from reading it.
-    async fn claim(&self, seen: &mut Seen) -> (Description, Held) {
+    async fn claim(&self, seen: &mut Seen) -> (Known, Held) {
         let mut backoff = Backoff::default();
         let mut waits = false;
         loop {
-            let failed = match self.stream.describe().await {
-                Ok(stream) => {
+            let failed = match Described::by(&*self.stream, &self.clock).await {
+                Ok(described) => {
                     self.status.lock().connected = true;
-                    match self.holding.journal.look(&stream, seen).await {
-                        Ok(Look::Mine(held)) => return (stream, *held),
+                    match self.holding.journal.look(&described, seen).await {
+                        Ok(Look::Mine(held)) => {
+                            return (Known { stream: described.stream, kept: held.state().kept }, *held);
+                        }
                         Ok(Look::Wait(wait)) => {
                             if !std::mem::replace(&mut waits, true) {
                                 tracing::info!(input = %self.settings.name, "waiting: another process reads the stream");
@@ -220,7 +228,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
         }
     }
 
-    fn reading(&self, stream: &Description, positions: &Shards, start: &From) -> Reading<S> {
+    fn reading(&self, stream: &Known, positions: &Shards, start: &From) -> Reading<S> {
         let (pace, clock) = (self.settings.pace, self.clock.clone());
         Reading::new(self.stream.clone(), pace, clock, stream.clone(), positions, start)
     }
@@ -229,124 +237,148 @@ impl<S: Stream, O: Output> Follower<S, O> {
     fn commit(
         &self,
         id: &str,
-        taken: impl Future<Output = Taken> + Send + 'static,
-    ) -> BoxFuture<'static, Result<usize, Unsettled>> {
+        taken: impl Future<Output = Arc<Taken>> + Send + 'static,
+    ) -> BoxFuture<'static, Settled> {
         let claim = Claim { holding: self.holding.clone(), batch: id.into() };
         let (output, id, stops, status) =
             (self.output.clone(), id.into(), self.settings.stop_at_gaps, self.status.clone());
         async move {
             let taken = taken.await;
             if let Some(gap) = taken.gaps.first().filter(|_| stops) {
-                return Err(Unsettled::Gap(gap.clone()));
+                return Err(gap.clone());
             }
-            status.lock().gaps += u64::try_from(taken.gaps.len()).unwrap_or(0);
-            output.commit(id, taken, claim).await
+            let settled = output.commit(id, taken.clone(), claim).await;
+            if !matches!(settled, Err(Unsettled::TooLarge)) {
+                status.lock().gaps += u64::try_from(taken.gaps.len()).unwrap_or(0);
+            }
+            Ok((taken, settled))
         }
         .boxed()
     }
 
     /// Reads as long as this process is the one that does.
-    async fn follow(&self, stream: &Description, mut held: Held, mut stop: Pin<&mut impl Future<Output = ()>>) -> Left {
+    async fn follow(&self, stream: &Known, mut held: Held, mut stop: Pin<&mut impl Future<Output = ()>>) -> Left {
         let journal = &self.holding.journal;
-        // What the table has, and the batch that is on its way there.
-        let (mut done, mut batch) = (held.shards().clone(), held.batch().cloned());
-        let mut ahead = done.clone();
-        ahead.extend(batch.iter().flat_map(|batch| batch.shards.clone()));
+        let mut state = held.state().clone();
+        let mut ahead = state.shards.clone();
+        ahead.extend(state.batch.iter().flat_map(|batch| batch.shards.clone()));
         let mut reading = self.reading(stream, &ahead, held.start());
         let mut room = Room::new(&self.settings);
-        reading.read_ahead(room.now);
-        // Bytes of the batch, if this process has read them for the first time.
-        let mut read = None;
         // Whoever read before may not have got to it.
-        let mut committing = match &batch {
-            Some(batch) => self.commit(&batch.id, self.reading(stream, &done, held.start()).again(batch.clone())),
+        let mut committing = match state.batch.clone() {
+            Some(batch) => {
+                let again = self.reading(stream, &state.shards, held.start());
+                self.commit(&batch.id.clone(), again.again(self.settings.name.clone(), batch).map(Arc::new))
+            }
             None => future::pending().boxed(),
         };
-        let mut since = None;
-        let mut say = Instant::now() + SAY_FIRST;
-        let mut stopping = false;
+        // What comes after the batch, and was read already: the last one first.
+        let mut later: Vec<Arc<Taken>> = vec![];
+        let mut reporter = Reporter::new(self.settings.clone(), self.clock.clone(), self.status.clone());
+        let (mut since, mut stopping, mut replaced) = (None, false, false);
         loop {
             let due = since.map(|since: Instant| since + self.settings.max_age);
-            let full = reading.bytes() >= room.now / 2 || due.is_some_and(|due| due <= Instant::now());
-            let next = (batch.is_none() && !stopping && full && reading.has_more()).then(|| {
-                read = Some(reading.bytes());
-                reading.take()
-            });
-            if stopping && batch.is_none() {
-                return self.give_up(&held, done, None, Left::Stopped).await;
+            // What was read of a stream counts, also if somebody has deleted it since.
+            if replaced && state.batch.is_none() && later.is_empty() && !reading.has_more() {
+                return Left::Failed("the stream was deleted and created again".into());
             }
-            if let Some(taken) = next {
-                since = None;
-                if let Some(gap) = taken.gaps.first().filter(|_| self.settings.stop_at_gaps) {
-                    let gap = gap.clone();
-                    return self.give_up(&held, done, None, Left::Gap(gap)).await;
-                }
-                for gap in &taken.gaps {
-                    tracing::error!(input = %self.settings.name, "{gap}");
-                }
-                let (shards, gaps) = (taken.shards.clone(), taken.gaps.clone());
-                let next = Pending { id: uuid::Uuid::new_v4().to_string(), shards, gaps };
-                held = match self.store(&held, &done, Some(&next)).await {
-                    Ok(held) => held,
-                    Err(left) => return left,
-                };
-                committing = self.commit(&next.id, future::ready(taken));
-                batch = Some(next);
+            if stopping && state.batch.is_none() {
+                return self.give_up(&held, state, Left::Stopped).await;
             }
-            let news = batch.is_none() && done != *held.shards();
+            // One batch at a time, each with the next number. The table will know a batch by its number, too: one that
+            // came after a later one would count as known, and its records would be missing.
+            if state.batch.is_none() {
+                let full = replaced || reading.bytes() >= room.now / 2 || due.is_some_and(|due| due <= Instant::now());
+                let next = later.pop().or_else(|| {
+                    (full && reading.has_more()).then(|| {
+                        since = None;
+                        Arc::new(reading.take())
+                    })
+                });
+                if let Some(mut taken) = next {
+                    while room.is_too_small_for(&taken) {
+                        let (first, rest) = taken.halves(&state.shards);
+                        later.push(rest.into());
+                        taken = first.into();
+                    }
+                    if let Some(gap) = taken.gaps.first().filter(|_| self.settings.stop_at_gaps) {
+                        let gap = gap.clone();
+                        return self.give_up(&held, state, Left::Gap(gap)).await;
+                    }
+                    for gap in &taken.gaps {
+                        tracing::error!(input = %self.settings.name, "{gap}");
+                    }
+                    state.batches += 1;
+                    let id = format!("{}-{}", state.batches, uuid::Uuid::new_v4());
+                    let (shards, gaps) = (taken.shards.clone(), taken.gaps.clone());
+                    state.batch = Some(Pending { id: id.clone(), shards, gaps });
+                    held = match self.store(&held, &state).await {
+                        Ok(held) => held,
+                        Err(left) => return left,
+                    };
+                    committing = self.commit(&id, future::ready(taken));
+                }
+            }
+            let waiting = later.iter().map(|taken| taken.bytes).sum();
+            reading.read_ahead(self.settings.pace.ahead.saturating_sub(waiting));
+            let is_new = state.shards != held.state().shards || state.kept.retention != held.state().kept.retention;
             tokio::select! {
-                settled = &mut committing, if batch.is_some() => match (settled, batch.take()) {
-                    (Ok(rows), stored) => {
-                        if let Some(read) = read.take() {
-                            room.learn(read, rows);
-                            reading.read_ahead(room.now);
-                        }
-                        done.extend(stored.map_or_default(|stored| stored.shards));
+                settled = &mut committing, if state.batch.is_some() => match settled {
+                    Ok((taken, Ok(rows))) => {
+                        room.learn(taken.bytes, rows);
+                        state.shards.extend(state.batch.take().map_or_default(|stored| stored.shards));
                         // A shard that waits needs those that it was made from, also if it begins in the next batch.
-                        if !done.values().any(|position| position.waits) {
-                            done.retain(|id, _| reading.knows(id));
+                        if !state.shards.values().any(|position| position.waits) {
+                            state.shards.retain(|id, _| reading.knows(id));
                         }
                     }
-                    (Err(Unsettled::NotOurs), _) => return Left::Lost,
-                    (Err(Unsettled::Stopped), batch) => {
-                        return self.give_up(&held, done, batch, Left::Stopped).await;
+                    Ok((taken, Err(Unsettled::TooLarge))) => {
+                        room.now = taken.bytes / 2;
+                        later.push(taken);
+                        state.batch = None;
                     }
-                    (Err(Unsettled::Gap(gap)), batch) => {
-                        return self.give_up(&held, done, batch, Left::Gap(gap)).await;
-                    }
+                    Ok((_, Err(Unsettled::NotOurs))) => return Left::Lost,
+                    Ok((_, Err(Unsettled::Stopped))) => return self.give_up(&held, state, Left::Stopped).await,
+                    Err(gap) => return self.give_up(&held, state, Left::Gap(gap)).await,
                 },
-                () = reading.read(), if !stopping => {
-                    if reading.stream().id != stream.id {
-                        return Left::Failed("the stream was deleted and created again".into());
-                    }
+                () = reading.read(), if !stopping && !replaced => {
                     if reading.has_more() && since.is_none() {
                         since = Some(Instant::now());
                     }
-                    done.extend(reading.found());
+                    let known = reading.known();
+                    replaced = known.stream.id != stream.stream.id;
+                    if !replaced {
+                        state.kept = known.kept;
+                        state.shards.extend(reading.found());
+                    }
                 }
                 () = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)),
-                    if due.is_some() && batch.is_none() && !stopping => {}
-                () = tokio::time::sleep(journal.renew_in(&held, news)) => {
-                    if batch.is_none() {
+                    if due.is_some() && state.batch.is_none() && !stopping => {}
+                () = tokio::time::sleep(journal.renew_in(&held, state.batch.is_none() && is_new)) => {
+                    if state.batch.is_none() && later.is_empty() {
                         // Nothing came in these, so they are as far as they were read.
                         let read = reading.positions().filter(|(.., more)| !more);
-                        done.extend(read.map(|(id, position, _)| (id.clone(), position.clone())));
+                        state.shards.extend(read.map(|(id, position, _)| (id.clone(), position.clone())));
                     }
-                    held = match self.store(&held, &done, batch.as_ref()).await {
+                    held = match self.store(&held, &state).await {
                         Ok(held) => held,
                         Err(left) => return left,
                     };
                 }
                 () = &mut stop, if !stopping => stopping = true,
+                () = reporter.due() => {}
             }
-            self.report(stream, &reading, &done, batch.as_ref(), &mut say);
+            let on_its_way =
+                state.batch.iter().map(|batch| &batch.shards).chain(later.iter().map(|taken| &taken.shards));
+            let on_its_way: Vec<_> = on_its_way.collect();
+            reporter.report(&reading, &state, |shard| on_its_way.iter().any(|shards| shards.contains_key(shard)));
         }
     }
 
     /// Writes the next file. Errs if this process doesn't read any more, or doesn't know: then it has to
     /// look again.
-    async fn store(&self, held: &Held, done: &Shards, batch: Option<&Pending>) -> Result<Held, Left> {
-        match self.holding.journal.store(held, done.clone(), batch.cloned()).await {
+    async fn store(&self, held: &Held, state: &State) -> Result<Held, Left> {
+        match self.holding.journal.store(held, state.clone()).await {
             Ok(Some(held)) => {
                 *self.holding.lock() = Some(held.clone());
                 Ok(held)
@@ -357,49 +389,10 @@ impl<S: Stream, O: Output> Follower<S, O> {
     }
 
     /// Lets another process go on at once.
-    async fn give_up(&self, held: &Held, done: Shards, batch: Option<Pending>, left: Left) -> Left {
-        if let Err(e) = self.holding.journal.give_up(held, done, batch).await {
+    async fn give_up(&self, held: &Held, state: State, left: Left) -> Left {
+        if let Err(e) = self.holding.journal.give_up(held, state).await {
             tracing::warn!(input = %self.settings.name, "another process has to wait before it takes over: {e}");
         }
         left
-    }
-
-    /// Shows how far the table is, and says so when it is so far behind that records may be lost soon.
-    fn report(
-        &self,
-        stream: &Description,
-        reading: &Reading<S>,
-        done: &Shards,
-        batch: Option<&Pending>,
-        say: &mut Instant,
-    ) {
-        let on_its_way = |id: &String| batch.is_some_and(|batch| batch.shards.contains_key(id));
-        let complete_until: BTreeMap<_, _> = reading
-            .positions()
-            .filter_map(|(id, position, more)| {
-                let table = if more || on_its_way(id) { done.get(id)? } else { position };
-                (!table.ended && !table.waits).then(|| (id.clone(), table.complete_until))
-            })
-            .collect();
-        let half = i64::try_from(stream.retention.as_millis() / 2).unwrap_or(i64::MAX);
-        let last = complete_until.iter().min_by_key(|(_, until)| **until);
-        let late = last.filter(|(_, until)| **until < self.clock.now().saturating_sub(half));
-        match late {
-            Some((shard, until)) if *say <= Instant::now() => {
-                tracing::error!(
-                    input = %self.settings.name,
-                    "the table has records of {shard} only until {}, and the stream deletes them after {:?}: more than \
-                     half of that has passed",
-                    time(*until),
-                    stream.retention,
-                );
-                *say = Instant::now() + SAY_AGAIN;
-            }
-            Some(_) => {}
-            None => *say = (*say).min(Instant::now() + SAY_FIRST),
-        }
-        let mut now = self.status.lock();
-        now.connected = reading.problem.is_none();
-        now.complete_until = complete_until;
     }
 }

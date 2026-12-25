@@ -210,7 +210,7 @@ impl Decoder {
         if message.fields.is_empty() {
             return Ok(Cow::Borrowed(&self.layout));
         }
-        let fields = message.fields.iter().map(|(name, value)| (&name[..], Ok(Value::Text(value.into()))));
+        let fields = message.fields.iter().map(|(name, value)| (&name[..], Ok(Value::Text(value[..].into()))));
         self.layout.with(fields).map(Cow::Owned)
     }
 

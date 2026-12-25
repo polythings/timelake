@@ -20,6 +20,12 @@ use super::stream::{Description, Problem, Read, Record, Shard, Stream};
 
 /// The most records that one answer can have.
 const MOST_RECORDS: usize = 10_000;
+/// How long a stream keeps its records at least, whatever it is told.
+const SHORTEST_RETENTION: Duration = Duration::from_hours(24);
+/// How long to wait before a record is looked for again, after an answer without one, and after one that says that the
+/// shard is read too often.
+const LOOK_AGAIN: Duration = Duration::from_millis(250);
+const LOOK_LATER: Duration = Duration::from_secs(1);
 /// An answer of 10 MiB takes some seconds on a slow line.
 const TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -102,6 +108,39 @@ impl Api {
     fn of_stream(&self, mut input: Value) -> Value {
         input[self.stream.0] = self.stream.1.clone().into();
         input
+    }
+
+    /// A pointer into `shard`, to a place of this `kind`.
+    async fn point(&self, shard: &str, kind: &str, place: Option<(&str, Value)>) -> Result<String, Problem> {
+        let mut input = self.of_stream(json!({ "ShardId": shard, "ShardIteratorType": kind }));
+        if let Some((name, place)) = place {
+            input[name] = place;
+        }
+        Ok(self.call::<Pointer>("GetShardIterator", &input).await?.shard_iterator)
+    }
+
+    /// The next records from `pointer` on, as many as `most`.
+    async fn records(&self, pointer: &str, most: usize) -> Result<Read, Problem> {
+        let mut input = json!({ "ShardIterator": pointer, "Limit": most });
+        if self.stream.0 == "StreamARN" {
+            input = self.of_stream(input);
+        }
+        let GetRecords { records, next_shard_iterator, millis_behind_latest } = self.call("GetRecords", &input).await?;
+        let record = |record: OneRecord| {
+            let data = BASE64.decode(&record.data);
+            let data = data.map_err(|e| Problem::Other(format!("GetRecords: {}: {e}", record.sequence_number)))?;
+            Ok(Record {
+                sequence_number: record.sequence_number,
+                partition_key: record.partition_key,
+                arrived_at: millis(record.approximate_arrival_timestamp),
+                data: Bytes::from(data),
+            })
+        };
+        Ok(Read {
+            records: records.into_iter().map(record).collect::<Result<_, _>>()?,
+            next: next_shard_iterator,
+            behind: Duration::from_millis(millis_behind_latest),
+        })
     }
 }
 
@@ -212,7 +251,8 @@ impl Stream for Api {
         Ok(Description {
             id: format!("{stream_arn} created at {created_at}"),
             created_at,
-            retention: Duration::from_secs(u64::from(retention_period_hours) * 3_600),
+            retention: Duration::from_hours(retention_period_hours.into()),
+            shortest_retention: SHORTEST_RETENTION,
         })
     }
 
@@ -241,42 +281,37 @@ impl Stream for Api {
     }
 
     async fn pointer(&self, shard: &str, from: &From) -> Result<String, Problem> {
-        let mut input = self.of_stream(json!({ "ShardId": shard }));
-        match from {
-            From::Oldest => input["ShardIteratorType"] = "TRIM_HORIZON".into(),
-            From::Time(ms) => {
-                input["ShardIteratorType"] = "AT_TIMESTAMP".into();
-                input["Timestamp"] = seconds(*ms).into();
-            }
-            From::After(sequence_number) => {
-                input["ShardIteratorType"] = "AFTER_SEQUENCE_NUMBER".into();
-                input["StartingSequenceNumber"] = sequence_number.clone().into();
-            }
-        }
-        Ok(self.call::<Pointer>("GetShardIterator", &input).await?.shard_iterator)
+        let (kind, place) = match from {
+            From::Oldest => ("TRIM_HORIZON", None),
+            From::Time(ms) => ("AT_TIMESTAMP", Some(("Timestamp", seconds(*ms).into()))),
+            From::After(last) => ("AFTER_SEQUENCE_NUMBER", Some(("StartingSequenceNumber", last.clone().into()))),
+        };
+        self.point(shard, kind, place).await
     }
 
     async fn read(&self, pointer: &str) -> Result<Read, Problem> {
-        let mut input = json!({ "ShardIterator": pointer, "Limit": MOST_RECORDS });
-        if self.stream.0 == "StreamARN" {
-            input = self.of_stream(input);
+        self.records(pointer, MOST_RECORDS).await
+    }
+
+    async fn has(&self, shard: &str, sequence_number: &str) -> Result<bool, Problem> {
+        let place = Some(("StartingSequenceNumber", sequence_number.into()));
+        let mut pointer = self.point(shard, "AT_SEQUENCE_NUMBER", place).await?;
+        loop {
+            let wait = match self.records(&pointer, 1).await {
+                Ok(Read { records, next, behind }) => match (records.first(), next) {
+                    // If that one is deleted, it is the first one that isn't.
+                    (Some(first), _) => return Ok(first.sequence_number == sequence_number),
+                    (None, Some(next)) if !behind.is_zero() => {
+                        pointer = next;
+                        LOOK_AGAIN
+                    }
+                    (None, _) => return Ok(false),
+                },
+                Err(Problem::Busy) => LOOK_LATER,
+                Err(problem) => return Err(problem),
+            };
+            tokio::time::sleep(wait).await;
         }
-        let GetRecords { records, next_shard_iterator, millis_behind_latest } = self.call("GetRecords", &input).await?;
-        let record = |record: OneRecord| {
-            let data = BASE64.decode(&record.data);
-            let data = data.map_err(|e| Problem::Other(format!("GetRecords: {}: {e}", record.sequence_number)))?;
-            Ok(Record {
-                sequence_number: record.sequence_number,
-                partition_key: record.partition_key,
-                arrived_at: millis(record.approximate_arrival_timestamp),
-                data: Bytes::from(data),
-            })
-        };
-        Ok(Read {
-            records: records.into_iter().map(record).collect::<Result<_, _>>()?,
-            next: next_shard_iterator,
-            behind: Duration::from_millis(millis_behind_latest),
-        })
     }
 }
 

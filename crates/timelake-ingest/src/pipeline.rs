@@ -1,5 +1,7 @@
 //! [`Pipeline`]: opened from a [`Config`], fed through its inputs.
 
+#[cfg(feature = "kinesis")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -391,19 +393,29 @@ impl Input {
         shared.counters.stream(&shared.inputs[self.index])
     }
 
-    /// Commits a batch at once, without waiting for others. The first `Err` says that the pipeline has
-    /// ended, and the second that the batch's claim doesn't hold.
+    /// Commits a batch at once, without waiting for others. The first `Err` says that the pipeline has ended, and the
+    /// second that nothing of the batch was written. If it can come `in_parts`, that is so when its messages take too much
+    /// memory together, and the table doesn't have it.
     #[cfg(feature = "kinesis")]
-    pub(crate) async fn commit(&self, batch: Batch) -> Result<Result<crate::Committed, NotOurs>, PushError> {
+    pub(crate) async fn commit(
+        &self,
+        batch: Batch,
+        in_parts: bool,
+    ) -> Result<Result<crate::Committed, LeftAlone>, PushError> {
+        let too_large = in_parts.then(Arc::<AtomicBool>::default);
+        let batch = Batch { too_large: too_large.clone(), ..batch };
         let receipt = self.push_when_ready(batch).await?;
         // The receipt says what comes of it.
         let _ = self.pipeline.flush().await;
         match receipt.committed().await {
             Ok(committed) => Ok(Ok(committed)),
+            Err(_) if too_large.is_some_and(|too_large| too_large.load(Ordering::Acquire)) => {
+                Ok(Err(LeftAlone::TooLarge))
+            }
             Err(_) if self.pipeline.queue().as_ref().is_none_or(|queue| queue.sender.is_closed()) => {
                 Err(PushError::Closed)
             }
-            Err(_) => Ok(Err(NotOurs)),
+            Err(_) => Ok(Err(LeftAlone::NotOurs)),
         }
     }
 
@@ -428,10 +440,14 @@ impl Input {
     }
 }
 
-/// Another process writes the batch.
+/// Why nothing of a batch was written.
 #[cfg(feature = "kinesis")]
 #[derive(Debug)]
-pub(crate) struct NotOurs;
+pub(crate) enum LeftAlone {
+    /// Another process writes it.
+    NotOurs,
+    TooLarge,
+}
 
 /// Room for one batch in a pipeline, given back when dropped.
 #[derive(Debug)]
