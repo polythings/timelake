@@ -38,7 +38,7 @@ async fn an_iot_rule_s_envelope_with_many_readings() {
     ];
     let done = commit(&pipeline, ndjson(&batch)).await;
     assert_eq!((done.rows, done.rejected, done.rejections[0].record), (4, 1, Some(3)));
-    assert_eq!(rows(&dir).await, ["a 1.5 1.0", "a 2.0 9.0", "b 3.0 2.0", "c 4.0 9.0"]);
+    assert_eq!(rows(&dir).await, ["a 1.5 1", "a 2.0 9", "b 3.0 2", "c 4.0 9"]);
     let letter = "SELECT count(*) FROM iot.r_dead_letter WHERE payload = \
                   '{\"received_at\":1767225609000,\"topic\":\"plant/c/data\",\"payload\":{\"readings\":[{\"value\":\"?\"}]}}'";
     assert_eq!(count(&dir, letter).await, 1);
@@ -56,5 +56,5 @@ async fn several_shapes_in_one_stream() {
     let other = r#"{"ts": "2026-01-01T00:00:02Z", "id": "b", "temp_f": 212}"#;
     let done = commit(&pipeline, ndjson(&[record("a", 1), other.into()])).await;
     assert_eq!((done.rows, done.rejected), (2, 0));
-    assert_eq!(rows(&dir).await, ["a 1.0 1.0", "b 100.0 2.0"]);
+    assert_eq!(rows(&dir).await, ["a 1.0 1", "b 100.0 2"]);
 }

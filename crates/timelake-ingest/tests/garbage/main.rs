@@ -194,7 +194,8 @@ fn bombs() -> Vec<Payload> {
 async fn one_text_for_many_readings(pipeline: &Pipeline, lake: &Lake) -> usize {
     let message = |readings: usize| {
         let readings = vec![r#"{"value": 1}"#; readings].join(",");
-        format!(r#"{{"device": "{}", "readings": [{readings}]}}"#, "x".repeat(100_000))
+        let device = "x".repeat(100_000);
+        format!(r#"{{"time": "2026-01-01T00:00:00Z", "device": "{device}", "readings": [{readings}]}}"#)
     };
     let (large, small) = (message(100_000), message(3));
     let batch = [&large, &small].map(|text| Message::new(Payload::Json(text.clone().into())));
@@ -204,8 +205,9 @@ async fn one_text_for_many_readings(pipeline: &Pipeline, lake: &Lake) -> usize {
     pipeline.flush().await.unwrap();
     let done = receipt.committed_within(Duration::from_secs(60)).await.unwrap();
     let most = MEMORY.peak_usage() - before;
-    assert_eq!((done.rows, done.rejected, done.rejections[0].message), (3, 1, 0));
-    assert!(done.rejections[0].reason.contains("limits.max_held_bytes"), "{:?}", done.rejections);
+    assert_eq!((done.rows, done.rejected), (3, 1), "{:?}", done.rejections);
+    let rejection = &done.rejections[0];
+    assert!(rejection.message == 0 && rejection.reason.contains("limits.max_held_bytes"), "{rejection:?}");
     assert_eq!(pipeline.stats().failing, None);
     let sql = "SELECT payload FROM iot.r_dead_letter WHERE input = 'nested'";
     let letters = Session::new(lake.clone()).sql(sql).await.unwrap().collect().await.unwrap();
@@ -229,7 +231,7 @@ async fn garbage_is_answered_within_the_memory_limit() {
     lake.create_table("iot.r", &schema, options).await.unwrap();
     let yaml = format!(
         "name: p\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}\n\
-         inputs: [{{type: push}}, {{type: push, name: nested, decode: {{records: readings}}}}]\n\
+         inputs: [{{type: push, name: push}}, {{type: push, name: nested, decode: {{records: readings}}}}]\n\
          buffer: {{max_age: 1h, max_bytes: 1MiB}}\nlimits: {{max_held_bytes: {HELD}}}"
     );
     let pipeline = Pipeline::open(Config::from_yaml(&yaml).unwrap()).await.unwrap();
