@@ -28,6 +28,13 @@ concurrent writers need nothing but the bucket.
 - **Readers:** plain DuckDB `iceberg_scan('<table dir>')` and Spark's HadoopCatalog read the newest version through
   the hint. The Timelake reader finds it with a listing or the head ([spec 7](0007-table-head.md)).
 - **Lake:** a lake is a prefix in a bucket; `timelake-tables.json` lists its tables.
+- **Locations (2026-12-25)** have the path as it is, not percent-encoded: `file:///data/a b`. PyIceberg 0.12 and DuckDB 2.0
+  write them like that, and take an encoded one for a folder with `%20` in its name. So a local path, or a prefix in a
+  bucket, goes into the metadata as it was given, and a `file://` or `http(s)://` URL without its encoding. Timelake 0.7.0
+  and older encoded the path, and wrote to the folder with the encoded name (#323). If only that one has tables, the lake
+  opens it and gives a warning. In a bucket, that would cost requests, so there it doesn't look.
+- **Listings** have the prefix as S3 signs it, a space as `%20`. `object_store` sends a `+` and signs `%20` (0.13.2, and
+  0.14.3 too). Amazon S3 accepts both, RustFS answers 403.
 - **Dropping a table (2026-12-24)** is a commit: it puts a marker, a small JSON file, as `vN+1.metadata.json`, where N
   is the highest version there. The marker stays, and so does the hint, which names it. All other files are deleted.
   The next `create_table` of that name starts at N+2. So no version number is used twice under a name, and a file, a
@@ -136,4 +143,7 @@ concurrent writers need nothing but the bucket.
   is created beside them (#352).
 - 2026-12-25: tables in S3 directory buckets, which list whole directories only (#451). Tested by hand in a real one,
   with one writer and with six: 280 appends, none failed, no rows missing.
+- 2026-12-25: a warehouse is in the folder that was named, whatever characters its path has (#323). Considered: refusing
+  such paths for new warehouses, and moving old ones, whose metadata has the paths of all files. PyIceberg 0.12 and
+  DuckDB 2.0 read tables in such folders, except for `#` and `?` (PyIceberg), and `"` (DuckDB).
 - 2026-12-25: the hint and the head are written at most once a second where the store takes no more (#469).

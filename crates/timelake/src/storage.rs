@@ -477,7 +477,7 @@ impl Backend {
 }
 
 /// What the URLs of all objects in the store of `url` start with.
-fn base_of(url: &Url) -> String {
+pub(crate) fn base_of(url: &Url) -> String {
     let host = url.host_str().unwrap_or_default();
     match (url.scheme(), url.username()) {
         // Keep the port for HTTP origins (e.g. http://127.0.0.1:4000).
@@ -580,7 +580,7 @@ impl Storage {
         Ok(storage)
     }
 
-    fn new(store: Arc<dyn ObjectStore>, base: String, listable: bool) -> Result<Self> {
+    pub(crate) fn new(store: Arc<dyn ObjectStore>, base: String, listable: bool) -> Result<Self> {
         let url = Url::parse(&format!("{base}/")).map_err(|e| Error::config(format!("bad store URL {base}: {e}")))?;
         Ok(Self {
             store,
@@ -1590,19 +1590,6 @@ fn default_cache_dir() -> Option<PathBuf> {
     base.map(|b| b.join("timelake"))
 }
 
-/// Normalizes a warehouse location: absolute and relative local paths become `file://` URLs.
-pub fn warehouse_url(location: &str) -> Result<Url> {
-    if location.contains("://") {
-        let s = location.trim_end_matches('/');
-        return Url::parse(s).map_err(|e| Error::config(format!("bad warehouse URL {location}: {e}")));
-    }
-    let p = std::path::Path::new(location);
-    std::fs::create_dir_all(p)?;
-    let abs = p.canonicalize()?;
-    let url = Url::from_directory_path(&abs).map_err(|()| Error::config(format!("bad local path {location}")))?;
-    Url::parse(url.as_str().trim_end_matches('/')).map_err(|e| Error::config(format!("bad local path {location}: {e}")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1610,6 +1597,7 @@ mod tests {
     use crate::requests::tests::{FakeServer, respond, server_with_credentials};
     use crate::testing::commits::{append, devices, expire, expiring, table_with};
     use crate::testing::{FaultyStore, Op, T0, answer, batch, opts, reopen_directory_bucket, schema};
+    use crate::warehouse::Warehouse;
 
     /// Larger than `BufWriter`'s buffer, so the file is uploaded in parts.
     const LARGE: usize = 11 << 20;
@@ -1793,10 +1781,10 @@ mod tests {
     fn on_disk(dir: &std::path::Path) -> [(Storage, String, PathBuf); 2] {
         let lake = dir.join("a lake, 100% #1");
         let root = HashMap::from([(LOCAL_ROOT_OPTION.to_string(), lake.join("mapped").to_str().unwrap().to_string())]);
-        let mapped = Url::parse("https://lake.example").unwrap();
-        [(warehouse_url(lake.to_str().unwrap()).unwrap(), HashMap::new()), (mapped, root)].map(|(url, options)| {
-            let storage = Storage::open(&url, options).unwrap();
-            let metadata = format!("{}/metadata", url.as_str().trim_end_matches('/'));
+        [(lake.to_str().unwrap(), HashMap::new()), ("https://lake.example", root)].map(|(given, options)| {
+            let warehouse = Warehouse::find(given).unwrap();
+            let storage = Storage::open(&warehouse.store, options).unwrap();
+            let metadata = format!("{}/metadata", warehouse.location);
             let disk = storage.disk.as_ref().unwrap();
             let on_disk = disk.path_to_filesystem(&storage.path(&metadata).unwrap()).unwrap();
             std::fs::create_dir_all(&on_disk).unwrap();

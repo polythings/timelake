@@ -66,10 +66,14 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   told to stop, it commits what it holds and answers the requests that wait for it.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog. It
   keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request. So
-  far it serves what readers ask for: the configuration, namespaces, and tables. The program listens on this machine only
-  unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where
-  other machines reach it. In the repository, not on crates.io yet
-  ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+  far it serves the configuration, namespaces, tables, and commits to a table, while Timelake's own writers commit to the
+  same bucket. A commit after which Timelake couldn't read or write the table is refused with the reason, such as one with
+  row-level deletes. The program listens on this machine only unless told otherwise, and needs a token
+  (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines reach it. In the repository, not
+  on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+- For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a table's
+  newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
+  `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
@@ -129,6 +133,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `time-above-limit` 396 → 327 ms. Over a week of files merging is slower (2.0 → 3.0 s), so `auto` leaves it.
 - Setting `shared-signal-state` (on by default): signal aggregates of the same column in one query compute their runs
   of readings once. All four, hourly for 1,000 tags over 30 days: 3.5 → 2.1 s.
+- Docs: [recipes](https://timelake.dev/docs/recipes) for factory sensors, vehicles, energy meters, buildings, service
+  metrics, trades and quotes, and moving from TimescaleDB, InfluxDB, or S3 Tables with Glue. Their commands run in a
+  test that compares what they print with the page.
 - TypeScript client: `table.info()` has the table's `ingestTimeColumn` and `retention` (`90d`), as the CLI and Python
   give them.
 - Setting `expired-file-retention` (1 hour by default, `off` to delete at once): how long files stay after the last
@@ -143,6 +150,14 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   process writes each of the two at most once a second there (new storage option `timelake_overwrite_interval`), and a
   429 for one of them, or for a new version that another writer has just created, no longer lowers the request rate
   ([#469](https://github.com/polythings/timelake/issues/469)).
+- A warehouse is in the folder that you name ([#323](https://github.com/polythings/timelake/issues/323)). If the path had
+  a space, `%`, `#`, `?`, `{`, `}`, or a letter such as `ü`, Timelake wrote to another folder beside it, whose name had
+  the encoded character: `/data/my lake` became `/data/my%20lake`. The tables' metadata has the path as it is now, too,
+  which is how PyIceberg and DuckDB write and read it. If only the folder with the encoded name has tables, Timelake goes
+  on there and says so (`Lake::warning` in Rust, a `UserWarning` in Python). A `file://` or `https://` URL can be encoded
+  and means the path without the encoding. In a bucket, the prefix is taken as it is given, too. To open tables that
+  0.7.0 wrote for `s3://bucket/my lake`, name `s3://bucket/my%20lake`. Listings have a space of the prefix as `%20`, since
+  some S3-compatible servers, such as RustFS, take a `+` for a plus and refuse the request. Amazon S3 reads both.
 - `drop_table` deleted files that aren't Timelake's: a name without a table, but with a directory, such as a table of
   another Iceberg catalog, lost everything in it. Now such a drop is an error and deletes nothing, and so is creating a
   table in such a directory ([#352](https://github.com/polythings/timelake/issues/352)). What Timelake itself left

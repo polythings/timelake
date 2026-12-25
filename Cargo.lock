@@ -4516,8 +4516,10 @@ dependencies = [
  "lakekit-core",
  "object_store",
  "parquet",
+ "percent-encoding",
  "polythings-iceberg",
  "rand 0.10.5",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",
@@ -4534,9 +4536,15 @@ name = "timelake-catalog"
 version = "0.7.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
+ "bytes",
  "clap",
+ "futures",
  "http-body-util",
+ "object_store",
+ "parquet",
+ "polythings-iceberg",
  "serde",
  "serde_json",
  "tempfile",
@@ -4548,6 +4556,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
