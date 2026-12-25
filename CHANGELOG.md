@@ -761,6 +761,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Compaction with a byte limit, as the TypeScript writer runs it after appends, could rewrite the same files each time
   and get nowhere. That needed a partition with more than 24 files, one of which another program had written unsorted
   (#359).
+- `timelake::flush()` waits for the writes in the background that were started before it. It also waited for those of
+  commits that came later, and had no end in a program that commits all the time.
 
 ### Changed
 
