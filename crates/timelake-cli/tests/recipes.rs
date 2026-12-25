@@ -6,6 +6,7 @@
 //! - Any other block is only shown, such as the commands of another program (` ```sh `).
 
 #![cfg(unix)]
+#![expect(clippy::unwrap_used, reason = "test code")]
 
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
