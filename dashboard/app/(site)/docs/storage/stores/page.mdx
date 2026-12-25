@@ -7,6 +7,7 @@ What a lake needs in each store: a bucket, credentials, an endpoint and a region
 | Store | Conditional writes | Tested by us |
 | --- | --- | --- |
 | [AWS S3](#aws-s3) | [Documented](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) | The weekly [benchmark](/benchmarks), with one writer per table |
+| [S3 Express One Zone](#s3-express-one-zone) | [Documented](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) | By hand in December 2026, with six writers that committed at once |
 | [Tigris](#tigris) | [Documented](https://www.tigrisdata.com/docs/objects/conditionals/), with a limit that depends on the bucket’s location | By hand in October 2026, with one writer |
 | [RustFS](#rustfs) | Tested | By CI on every change, with several writers that commit at once |
 | [Cloudflare R2](#cloudflare-r2) | [Documented](https://developers.cloudflare.com/r2/api/s3/api/) | No |
@@ -41,6 +42,23 @@ eval "$(aws configure export-credentials --format env)"    # a profile or an SSO
 - **Endpoint:** none to set. Run writers and queries in the bucket’s region: requests are faster, and traffic within the region is free.
 - **Cost:** [S3 pricing](https://aws.amazon.com/s3/pricing/).
 - **Whole setups:** [AWS quick start](/docs/quick-start/aws).
+
+## S3 Express One Zone
+
+A storage class of S3 with faster requests, in a bucket of its own kind, a directory bucket. With Timelake 0.7.0, appends and queries fail there, so it needs a newer version.
+
+```bash
+aws s3api create-bucket --bucket my-lake--use2-az1--x-s3 --region us-east-2 --create-bucket-configuration \
+  'Location={Type=AvailabilityZone,Name=use2-az1},Bucket={DataRedundancy=SingleAvailabilityZone,Type=Directory}'
+export AWS_S3_EXPRESS=true AWS_REGION=us-east-2
+export TIMELAKE_WAREHOUSE=s3://my-lake--use2-az1--x-s3/lake
+eval "$(aws configure export-credentials --format env)"    # a profile or an SSO login on your machine
+```
+
+- **What works:** creating and dropping tables, appends by several writers at once, queries, and maintenance.
+- **Credentials:** as for [AWS S3](#aws-s3), but one permission for all reads and writes, `s3express:CreateSession` on the bucket ([example policies](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-express-security-iam-example-bucket-policies.html)).
+- **What costs more requests:** each commit lists all of the table’s metadata files, which takes one LIST for each 1,000 of them. In other buckets it takes one in all. How many files there are, and what helps, is under [S3 directory buckets](/docs/storage#s3-directory-buckets). The [prices](https://aws.amazon.com/s3/pricing/) for storage and requests are different, too.
+- **One availability zone:** the data is [stored in one zone only](https://docs.aws.amazon.com/AmazonS3/latest/userguide/directory-bucket-high-performance.html). Run writers and queries in the same zone, and keep a copy elsewhere of what you can’t lose. These buckets have no versioning and no replication.
 
 ## Tigris
 

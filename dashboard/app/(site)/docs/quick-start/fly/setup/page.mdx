@@ -80,7 +80,9 @@ def read_file(name, body):
     if name.endswith(".parquet"):
         return pq.read_table(io.BytesIO(body))
     if name.endswith(".csv"):
-        return csv.read_csv(io.BytesIO(body))
+        # Text columns stay text, or a device id such as 0012 would be read as the number 12.
+        text = {f.name: f.type for f in table.schema if f.type == "string"}
+        return csv.read_csv(io.BytesIO(body), convert_options=csv.ConvertOptions(column_types=text))
     return pa.Table.from_pylist(read_messages(body.splitlines()))
 
 
