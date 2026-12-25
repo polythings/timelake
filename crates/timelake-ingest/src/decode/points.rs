@@ -48,7 +48,7 @@ impl<'l> Points<'l> {
     pub(super) fn of(&self, line: &[u8]) -> Option<PointId> {
         let mut stored = self.layout.unknown_fields == UnknownFields::Reject;
         // A sum, since the order of the tags makes no difference, and a line can have millions of them.
-        let (mut id, mut nanos) = ([0; 2], None);
+        let (mut id, mut nanos): (PointId, _) = ([0; 2], None);
         let mut add = |part: (u8, &str, &str, i128)| {
             for (sum, more) in id.iter_mut().zip(self.hash(part)) {
                 *sum = sum.wrapping_add(more);

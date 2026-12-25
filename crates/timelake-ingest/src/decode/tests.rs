@@ -353,9 +353,10 @@ fn a_line_without_a_field_that_has_a_column_makes_no_row() {
     let payload = Payload::LineProtocol { lines: lines.into(), unit: EpochUnit::Nanos };
     let out = decode(&decoder("{unknown_fields: ignore}"), &payload);
     assert_eq!((&out.records[..], out.ignored, &out.rejected[..]), (&[0, 3][..], 2, &[][..]));
-    // It is a mistake otherwise.
+    // It is a mistake otherwise, of the first two lines together: they are one point.
     let out = decode(&decoder("{rename: {measurement: device}}"), &payload);
-    assert_eq!((out.records.len(), out.ignored, out.rejected.len()), (0, 0, 4));
+    let rejected: Vec<_> = out.rejected.iter().map(|r| r.records).collect();
+    assert_eq!((out.records.len(), out.ignored, rejected), (0, 0, vec![2, 1, 1]));
 }
 
 /// The example of Telegraf's `system` input, whose lines are one point.
@@ -506,7 +507,7 @@ fn a_batch_that_takes_too_much_memory_is_rejected_whole() {
         (Payload::Ndjson("{}\n".repeat(5_000).into()), 5_000),
         (Payload::Json(format!("[{}{{}}]", "{},".repeat(4_999)).into()), 5_000),
         (Payload::Ndjson("x\n".repeat(200_000).into()), 200_000),
-        (line_protocol((0..5_000).map(|i| format!("m c1=1 {i}\n")).collect::<String>()), 5_000),
+        (line_protocol((0..5_000).map(|i| format!("m c1=1 {i}\n")).collect::<Vec<_>>().concat()), 5_000),
         // One row, but its lines are kept until all are read.
         (line_protocol("m c1=1\n".repeat(LIMIT / 60)), LIMIT / 60),
         (Payload::Arrow(vec![nothing(3), nothing(1 << 40)]), (1 << 40) + 3),
