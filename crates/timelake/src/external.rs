@@ -14,17 +14,17 @@ use timelake_format::{Contract, FormatError};
 use crate::commit::publish_retrying;
 use crate::error::{Error, Result};
 use crate::lake::Lake;
-use crate::storage::{Storage, warehouse_url};
+use crate::storage::{Storage, base_of};
 use crate::table::{Table, column_history};
+use crate::warehouse::Warehouse;
 use crate::{property, rollup};
 
 impl Lake {
     /// Opens (or initializes) a warehouse at `location`, a URL such as `memory://name/warehouse`, on a store that the
     /// caller made: one that it shares with the rest of its program, or a test's.
     pub fn on_store(store: Arc<dyn ObjectStore>, location: &str) -> Result<Self> {
-        let url = warehouse_url(location)?;
-        let base = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
-        Ok(Self::with_storage(Storage::new(store, base, true)?, url.as_str().trim_end_matches('/')))
+        let Warehouse { store: url, location, warning } = Warehouse::find(location)?;
+        Ok(Self::new(Storage::new(store, base_of(&url), true)?, &location, warning))
     }
 }
 
