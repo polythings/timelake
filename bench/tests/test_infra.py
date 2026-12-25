@@ -131,6 +131,18 @@ def test_a_server_is_started_again_only_if_its_options_changed(tmp_path: Path) -
     assert (runs(), runs()) == (2, 2)
 
 
+def test_a_server_starts_with_the_data_directory_that_it_took_over(tmp_path: Path) -> None:
+    """ClickHouse and QuestDB make it their own, and then nobody but root can change its mode."""
+    env = servers(tmp_path)
+    up = ["bash", INFRA / "servers.sh", "up", "clickhouse"]
+    subprocess.run(up, cwd=tmp_path, env=env, check=True)
+    assert (tmp_path / "data/clickhouse").stat().st_mode & 0o777 == 0o777
+    (tmp_path / "chmod").write_text("#!/bin/sh\nexit 1\n")
+    (tmp_path / "chmod").chmod(0o755)
+    (tmp_path / "options").unlink()  # it was stopped
+    subprocess.run(up, cwd=tmp_path, env=env, check=True)
+
+
 # Answers the second request. The first one has no answer, however long curl waits.
 ANSWERS_LATER = """
 echo "$*" >> asked

@@ -31,8 +31,9 @@ start() {
     return
   fi
   docker rm -f "$c" > /dev/null 2>&1 || true
-  mkdir -p "$DIR/$name"
-  chmod 0777 "$DIR/$name"  # images that run as their own user (InfluxDB) write here too
+  # Images that run as their own user (InfluxDB) write here too. ClickHouse and QuestDB make it their own directory, so
+  # that only root could change it later.
+  [ -d "$DIR/$name" ] || { mkdir -p "$DIR/$name"; chmod 0777 "$DIR/$name"; }
   # ${a[@]+"${a[@]}"}: an empty array under set -u, which bash before 4.4 (macOS's 3.2) calls unbound
   docker run -d --name "$c" --label "options=$options" --restart unless-stopped ${opts[@]+"${opts[@]}"} "$image" ${cmd[@]+"${cmd[@]}"} > /dev/null
   echo "$name: started ($image)"
