@@ -18,7 +18,7 @@ import json
 import subprocess
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 
 import numpy as np
 
@@ -26,7 +26,7 @@ from timebench import BENCH, meta
 from timebench.queries import raw_queries
 from timebench.results import INGESTED, MAINTAINED, append_jsonl
 from timebench.systems import systems
-from timebench.worker import command, failure, job_for
+from timebench.worker import command, job_for, measurements
 from timebench.workloads import Query
 
 if TYPE_CHECKING:
@@ -148,9 +148,7 @@ def ask(system: System, reader: str, reads: list[dict[str, str]]) -> list[ReadRe
         check=False,
         env=system.place.config.environ(),
     )
-    if proc.returncode != 0:
-        raise RuntimeError(failure(proc.stderr)[:300])
-    return json.loads(proc.stdout.strip().splitlines()[-1])
+    return cast("list[ReadResult]", measurements(proc.returncode, proc.stdout, proc.stderr))
 
 
 def summary(system: System, reader: str, process: str, results: Sequence[ReadResult]) -> list[KindRecord]:

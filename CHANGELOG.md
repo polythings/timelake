@@ -50,23 +50,34 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `--writer js`, the writer is JavaScript. The tests run a small set, the release script all.
 - Benchmarks: runs report write amplification, files per partition, and requests, uploads, and dollars per GB of rows
   appended. The industrial workload can let a share of its rows arrive late (`--param late=20:6`).
+- Benchmarks: runs record how much of the storage a system deletes by itself later, which the monthly cost leaves out,
+  and the five slowest commits, with what they did and what the machine waited for meanwhile.
 - `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
   pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
   and commits them by age, size or row count. Batches sent again to an input with the same id are written once while
   the table's history has their commit; records that can't be read or don't fit go to a dead-letter table as they were
-  sent, with the reason; a full pipeline refuses new batches at once, and a batch can take only so much memory. In the
-  repository, not on crates.io yet.
+  sent, with the reason; a full pipeline refuses new batches at once, and a batch can take only so much memory. Of two
+  values for one reading, the one accepted later counts, also after a join. In the repository, not on crates.io yet.
 - `timelake-ingest` takes batches by HTTP too: JSON, newline-delimited JSON, Arrow IPC, and InfluxDB line protocol, with
   gzip or zstd. A request is answered once its rows are committed, with 429 when the pipeline is full, and with 503 when
   the commit takes too long. It listens on localhost by default, and other addresses need a bearer token. Lines of one
   request with the same measurement, tags, and time make one row, as in InfluxDB.
+- `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
+  told to stop, it commits what it holds and answers the requests that wait for it.
+- `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog. It
+  keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request. So
+  far it serves what readers ask for: the configuration, namespaces, and tables. The program listens on this machine only
+  unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where
+  other machines reach it. In the repository, not on crates.io yet
+  ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
   dark.
 - `ASOF [LEFT] JOIN r ON l.key = r.key AND l.time >= r.time` (DuckDB's form) and `ASOF JOIN r MATCH_CONDITION
-  (l.time >= r.time) ON l.key = r.key` (Snowflake's): each left row with the right row nearest in time. A day of 8.6 M
-  IIoT readings matched with machine states: 0.23 s, against 78 s as a range join.
+  (l.time >= r.time) ON l.key = r.key` (Snowflake's): each left row with the right row nearest in time. The right side
+  can be a table, a subquery, or another join, and without keys all rows are one series. A form that isn't supported is
+  an error. A day of 8.6 M IIoT readings matched with machine states: 0.23 s, against 78 s as a range join.
 - Aggregates `ohlc(time, price)`, a group's open, high, low and close; `lttb(time, value, n)`, a series downsampled
   to `n` points for a chart (Largest-Triangle-Three-Buckets); and `histogram(x, low, high, bins)`, counts per bin as
   numpy's.
@@ -118,6 +129,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `time-above-limit` 396 → 327 ms. Over a week of files merging is slower (2.0 → 3.0 s), so `auto` leaves it.
 - Setting `shared-signal-state` (on by default): signal aggregates of the same column in one query compute their runs
   of readings once. All four, hourly for 1,000 tags over 30 days: 3.5 → 2.1 s.
+- Docs: [recipes](https://timelake.dev/docs/recipes) for factory sensors, vehicles, energy meters, buildings, service
+  metrics, trades and quotes, and moving from TimescaleDB, InfluxDB, or S3 Tables with Glue. Their commands run in a
+  test that compares what they print with the page.
 - TypeScript client: `table.info()` has the table's `ingestTimeColumn` and `retention` (`90d`), as the CLI and Python
   give them.
 - Setting `expired-file-retention` (1 hour by default, `off` to delete at once): how long files stay after the last
@@ -127,6 +141,18 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A warehouse is in the folder that you name ([#323](https://github.com/polythings/timelake/issues/323)). If the path had
+  a space, `%`, `#`, `?`, `{`, `}`, or a letter such as `ü`, Timelake wrote to another folder beside it, whose name had
+  the encoded character: `/data/my lake` became `/data/my%20lake`. The tables' metadata has the path as it is now, too,
+  which is how PyIceberg and DuckDB write and read it. If only the folder with the encoded name has tables, Timelake goes
+  on there and says so (`Lake::warning` in Rust, a `UserWarning` in Python). A `file://` or `https://` URL can be encoded
+  and means the path without the encoding. In a bucket, the prefix is taken as it is given, too. To open tables that
+  0.7.0 wrote for `s3://bucket/my lake`, name `s3://bucket/my%20lake`. Listings have a space of the prefix as `%20`, since
+  some S3-compatible servers, such as RustFS, take a `+` for a plus and refuse the request. Amazon S3 reads both.
+- `drop_table` deleted files that aren't Timelake's: a name without a table, but with a directory, such as a table of
+  another Iceberg catalog, lost everything in it. Now such a drop is an error and deletes nothing, and so is creating a
+  table in such a directory ([#352](https://github.com/polythings/timelake/issues/352)). What Timelake itself left
+  there is still deleted.
 - A process that had read a table never found a column that another program renamed or added since, if all its queries
   named that column: each stopped with "No field named …" until the process was restarted
   ([#369](https://github.com/polythings/timelake/issues/369)). If a query can't be planned, the reader now looks for a
@@ -463,6 +489,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - The TypeScript client failed to return rows or latest values from files with different columns (written before a
   column was added, or by another writer), or with a column at a narrower type (`int` before it became `long`). Rows
   now have every column of the table, with nulls where a file lacks it.
+- Benchmarks: on Linux, an outgoing connection could hold one of the benchmark's ports by chance, and the S3 proxy didn't
+  start. CI and the runs on AWS reserve these ports now, and if a proxy can't start, they stop with its message
+  (`run_aws.sh` waited without end).
 - The TypeScript client ignored a series filter or time column the table doesn't have (a typo such as `tags_Id`) and
   returned every row; such a query is now an error naming the column. A file written before a filtered column was
   added has no rows matching the filter, rather than all of them.
@@ -582,6 +611,23 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - The engine (and so the CLI and Python) read the delete files of a table another engine had written row-level deletes
   to as data, so deleted rows came back, and its commits and compaction would carry them on. Reads and writes of such
   a table are now an error naming the delete file, as in the TypeScript client.
+- **`timelake import` and `append` lost corrections, and rows of a load that was started again**
+  ([#456](https://github.com/polythings/timelake/issues/456)). A file over 10 MB, and the files of a folder, were read in
+  pieces at once, and appended as they came. Of two rows with the same series and time, the older one could win. A load
+  cut short and started again under its `--batch-id` skipped commits that had other rows than its own. Files are now
+  read in the order in which they're given, those of a folder or a pattern by name, and each from start to end. Every
+  commit with a `--batch-id` says which rows of the load it has, and if they aren't the same, the load stops with an
+  error. That includes a load that an older version began: start it again under a new id. A folder's subfolders aren't
+  loaded, as before, but the command now says so.
+- **CSV files: values that `timelake import` and `append` changed without an error**
+  ([#454](https://github.com/polythings/timelake/issues/454)). Each column's type was guessed from the first 1,000 rows,
+  also if the table or `--schema` had it: `0012` became 12, fractions of a second were cut off if the first rows had
+  none, and `1200.5` failed after 1,000 whole numbers. The columns of the table now count, and are found by the header of
+  each file; a pattern read all files with the first one's. A value that would change is an error with the file, the row,
+  and the column. If `import` creates the table, numbers that begin with a zero are text, as is each column of the
+  series key that has anything but whole numbers (`12E4` became 120000). The table is created with the first commit, so
+  that a file with an error leaves none behind. Rust API: `Lake::new_table` returns the columns and
+  the contract that a new table would have.
 - `timelake import` and `append` failed on a file whose extension isn't lower case (`data.CSV`). Any case works.
 - `timelake sql` printed nothing for an empty result with `--format csv` and `++` as a table; both now show the
   result's columns. A statement without columns (`SET`) prints nothing.
@@ -612,6 +658,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   say. The per-system storage column divided by 1,024, so it showed the same bytes as about 5% fewer MB than elsewhere.
 - The website shows a time just under a second as "1.00 s" instead of "1000 ms", and likewise at the other unit
   boundaries.
+- S3 directory buckets (S3 Express One Zone): appends, queries, and maintenance failed there, because these buckets only
+  list whole directories, and Timelake asked for the files whose names start with `metadata/v`. It now lists all of
+  `metadata/` in buckets whose names end in `--x-s3` or `--xa-s3`, which takes one request per 1,000 files. The storage
+  option `timelake_list_prefix` (`name` or `directory`) chooses it for other stores. Tested by hand on S3 Express One
+  Zone, with six writers at once ([#451](https://github.com/polythings/timelake/issues/451)).
 - The website draws a system it has no color for in gray, listed after the known ones, instead of in S3 Tables' color
   and first.
 - On the website's benchmark pages, closing a query's results on a narrow screen and then widening the window no longer
@@ -719,6 +770,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   naming the column; it used to be written as NULL or truncated without a word. Conversions that are never exact, such
   as a boolean or a timestamp to an integer, are an error too. The same goes for values inside structs, lists of any
   kind, and maps, and for two keys of a map that would become the same one. The architecture page lists what converts.
+- The docs on the website say above every page which release is the latest, and that they describe the development
+  version, as long as something is unreleased. Settings that no release has yet are marked, and the Querying page says
+  which of its functions 0.7.0 has.
 - The website's Spec section opens on the first spec, with every spec in the sidebar (and in the menu on phones),
   instead of a list page. Spec pages are wider, and table cells break long words only when they don't fit.
 - The website's roadmap is a board with a column per status and a small card per milestone; a milestone's page has no

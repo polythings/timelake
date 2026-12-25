@@ -4,11 +4,12 @@ import datetime as dt
 import json
 from pathlib import Path
 from types import MappingProxyType
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import duckdb
 import polars as pl
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from conftest import SCHEMA, START, readings
 
@@ -17,6 +18,28 @@ import timelake
 
 def test_lake_location_is_a_url(lake: timelake.Lake) -> None:
     assert lake.location.startswith("file://")
+
+
+@pytest.mark.parametrize("name", ["my lake", "a%20b", "100% #1?", "{ü}"])
+def test_a_lake_is_in_the_folder_that_was_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    monkeypatch.chdir(tmp_path)
+    folder = tmp_path.resolve() / name
+    for location in [name, str(folder), f"file://{quote(str(folder))}"]:
+        lake = timelake.Lake(location)
+        assert lake.location == f"file://{folder}"
+        table = lake.create_table("iot.readings", SCHEMA, time_column="time", series_key=["device"])
+        table.append(readings())
+        assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 300}]
+        assert (folder / f"iot/readings/metadata/v{table.version}.metadata.json").exists()
+        lake.drop_table("iot.readings")
+    assert [entry.name for entry in tmp_path.iterdir()] == [name]
+
+
+def test_a_lake_in_the_folder_of_an_older_version_is_found(tmp_path: Path) -> None:
+    timelake.Lake(str(tmp_path / "my%20lake")).create_table("iot.readings", SCHEMA)
+    with pytest.warns(UserWarning, match="the tables are in .*/my%20lake, not in .*/my lake"):
+        lake = timelake.Lake(str(tmp_path / "my lake"))
+    assert lake.tables() == ["iot.readings"]
 
 
 def test_lake_repr_shows_location(lake: timelake.Lake) -> None:
@@ -67,6 +90,17 @@ def test_tables_lists_qualified_names(lake: timelake.Lake) -> None:
 def test_drop_table_removes_it(lake: timelake.Lake, table: timelake.Table) -> None:
     lake.drop_table(table.name)
     assert lake.tables() == []
+
+
+def test_files_of_another_program_are_not_dropped(lake: timelake.Lake, tmp_path: Path) -> None:
+    file = tmp_path / "warehouse" / "iot" / "exports" / "readings.parquet"
+    file.parent.mkdir(parents=True)
+    pq.write_table(readings(), file)
+    with pytest.raises(ValueError, match=r"files of another program, which stay, such as .*readings\.parquet"):
+        lake.drop_table("iot.exports")
+    with pytest.raises(ValueError, match="another program's files are where the table would be"):
+        lake.create_table("iot.exports", SCHEMA)
+    assert pq.read_table(file) == readings()
 
 
 def test_table_opens_latest_version(lake: timelake.Lake, table: timelake.Table) -> None:
@@ -374,7 +408,10 @@ def test_info_has_documented_keys(table: timelake.Table) -> None:
 
 
 @pytest.mark.network  # DuckDB downloads its iceberg extension on first use
-def test_duckdb_reads_the_table(table: timelake.Table) -> None:
+@pytest.mark.parametrize("name", ["warehouse", "my lake", "a%20b", "100% #1", "{ü}"])
+def test_duckdb_reads_the_table(tmp_path: Path, name: str) -> None:
+    lake = timelake.Lake(str(tmp_path / name))
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", series_key=["device"])
     table.append(readings())
     con = duckdb.connect()
     con.execute("INSTALL iceberg; LOAD iceberg")
