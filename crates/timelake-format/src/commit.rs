@@ -44,7 +44,7 @@ mod versions;
 
 pub use dropped::Dropped;
 pub use put::{MAX_SENDS, Put, Sends};
-pub use verify::{Check, Doubt, NewVersion, Outcome, Step, Verdict, other_table};
+pub use verify::{COMMITTED_AND_KEPT, Check, Doubt, NewVersion, Outcome, Step, Verdict, other_table};
 pub use versions::{Newest, VersionId, is_table, newest_version, same_table, table_uuid_in};
 
 /// Above this many manifests, an append merges the existing ones into one, keeping scan planning
@@ -671,6 +671,7 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
         Verdict::Outdated => Ok(false),
         Verdict::Replaced => Err(replaced(base, newest.as_ref())),
         Verdict::Dropped => Err(dropped(&base.location)),
+        Verdict::Kept => Err(unknown(COMMITTED_AND_KEPT.into())),
         Verdict::Unknown(doubt) => {
             let failure = failure.map_or_default(|e| format!(" ({e})"));
             let other =

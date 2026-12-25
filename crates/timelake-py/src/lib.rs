@@ -292,10 +292,19 @@ impl Lake {
     }
 
     /// Deletes a table and its files. A marker and the version hint stay, for processes that still write to it.
-    /// If a drop was cut short, dropping the table again deletes the rest.
-    fn drop_table(&self, py: Python<'_>, name: String) -> PyResult<()> {
+    /// If a drop was cut short, dropping the table again deletes the rest. With `keep_files`, all files stay.
+    #[pyo3(signature = (name, keep_files = false))]
+    fn drop_table(&self, py: Python<'_>, name: String, keep_files: bool) -> PyResult<()> {
         let lake = self.inner.clone();
-        run(py, async move { lake.drop_table(&name).await })
+        run(py, async move {
+            if !keep_files {
+                return lake.drop_table(&name).await.map(|_| ());
+            }
+            match lake.drop_table_keeping_files(&name).await {
+                Err(Error::NotFound(_)) => Ok(()),
+                dropped => dropped,
+            }
+        })
     }
 
     /// Runs SQL and returns a pyarrow Table. Unqualified names resolve in `namespace`.

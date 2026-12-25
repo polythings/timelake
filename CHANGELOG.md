@@ -85,13 +85,17 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `Table::rows_of_append` returns the rows that an append wrote, as long as the table has its snapshot, and
   `Table::rows_of_batch` those of the append with a batch id.
 - `Table::earlier_schemas` in Rust returns the schemas that the table had before the one it has now.
-- `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog. It
-  keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request. So
-  far it serves the configuration, namespaces, tables, and commits to a table, while Timelake's own writers commit to the
-  same bucket. A commit after which Timelake couldn't read or write the table is refused with the reason, such as one with
-  row-level deletes. The program listens on this machine only unless told otherwise, and needs a token
-  (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines reach it. In the repository, not
-  on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+- `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog.
+  It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
+  So far it serves the configuration, namespaces, tables, commits to a table, and drops, while Timelake's own writers
+  commit to the same bucket. A commit after which Timelake couldn't read or write the table is refused with the reason,
+  such as one with row-level deletes. The program listens on this machine only unless told otherwise, and needs a token
+  (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines reach it. In the repository,
+  not on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+- A table can be dropped without its files, as `DROP TABLE` in most engines does, and they ask the REST catalog for it:
+  `timelake drop --keep-files`, `drop_table(…, keep_files=True)` in Python, and `Lake::drop_table_keeping_files` in Rust.
+  A new table under the name has nothing to do with the files, and `timelake drop` deletes them, before or after
+  ([Dropping a table](https://timelake.dev/docs/architecture#dropping-a-table)).
 - For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a table's
   newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
   `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.
@@ -447,7 +451,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   table's last version, and the version hint: two small files. The next table goes on from the marker's number instead
   of starting at version 1 again, so nothing of the old table is ever above it. A drop that was cut short is finished
   by the next one. As before, `drop_table` drops the table that has the name when it is called: if another process has
-  created a new one since, repeating the drop deletes that one. The errors say so. **If you write to a table from
+  created a new one since, repeating the drop deletes that one. The errors say so. If the new one is there before the
+  files of the old one were deleted, they stay beside it, and the drop is an error. **If you write to a table from
   several processes, or read the lake from them, upgrade all of them before you drop it.** With Timelake 0.7.0 beside
   newer versions:
   - `SHOW TABLES` and queries on `information_schema` fail in 0.7.0 for the whole lake as long as there is a name whose

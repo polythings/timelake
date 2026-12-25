@@ -61,9 +61,9 @@ class Client:
         self.held.refresh()
         return self.held.version
 
-    def drop(self, table: str) -> None:
-        """Drops a table."""
-        self.lake.drop_table(table)
+    def drop(self, table: str, **options: bool) -> None:
+        """Drops a table. ``options``: ``keep_files``, which older releases don't know."""
+        self.lake.drop_table(table, **options)
 
     def append(self, name: str, first: int, batch_id: str | None = None, number: int | None = None) -> int:
         """Appends one row, as the batch ``number`` of an input if there is one; returns the version."""
@@ -80,6 +80,11 @@ class Client:
         lake = self.new_lake() if new else self.lake
         rows = lake.sql(f"SELECT name, count(*) AS n FROM {table} GROUP BY name").to_pylist()
         return {row["name"]: row["n"] for row in rows}
+
+    def compact(self, table: str) -> None:
+        """Compacts the table, as a new process."""
+        self.open(table)
+        self.held.maintain(retention=False, expire=False, rollups=False)
 
     def retain(self, table: str) -> None:
         """Drops the partitions past the retention, as a new process."""

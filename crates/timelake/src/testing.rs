@@ -11,11 +11,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use arrow::array::{Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
-use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use arrow::array::{AsArray, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit, TimestampMicrosecondType};
 use async_trait::async_trait;
 use bytes::Bytes;
 use datafusion::catalog::{CatalogProvider, MemTable, MemoryCatalogProvider, MemorySchemaProvider};
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
+use datafusion::physical_plan::{ExecutionPlan, collect};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
@@ -658,6 +661,40 @@ pub(crate) async fn new_files(table: &Table, batches: &[RecordBatch], micros: i6
         files.extend(write_partition(table, partition, batches, &props, uploads).await.unwrap());
     }
     files
+}
+
+/// `rows` readings of four series, in the order of the value and the time. Each row has a time of its own.
+pub(crate) fn readings(rows: i32) -> RecordBatch {
+    let mut readings: Vec<_> = (0..rows).map(|i| (T0 + i64::from(i), i, f64::from(i % 4))).collect();
+    readings.sort_by(|a, b| a.2.total_cmp(&b.2));
+    batch(&readings)
+}
+
+/// `rows` as the output of an operator with that many `partitions`, to which batches of a few rows go in turns.
+pub(crate) fn in_partitions(rows: &RecordBatch, partitions: usize) -> Arc<dyn ExecutionPlan> {
+    let mut parts = vec![vec![]; partitions];
+    for (i, first) in (0..rows.num_rows()).step_by(7).enumerate() {
+        parts[i % partitions].push(rows.slice(first, 7.min(rows.num_rows() - first)));
+    }
+    MemorySourceConfig::try_new_exec(&parts, rows.schema(), None).unwrap()
+}
+
+/// Asserts that `operator` returns each of `rows` once if they come from its inputs with fewer partitions than those it
+/// was made with, and with more. The optimizer changes that, and an operator can miss it.
+pub(crate) async fn assert_rows_once(operator: Arc<dyn ExecutionPlan>, rows: &RecordBatch) {
+    let times = |batches: &[RecordBatch]| {
+        let times = batches.iter().flat_map(|b| b["time"].as_primitive::<TimestampMicrosecondType>().values().to_vec());
+        let mut times: Vec<_> = times.collect();
+        times.sort_unstable();
+        times
+    };
+    let children = operator.children().len();
+    for partitions in [1, 2, 3, 5, 16] {
+        let inputs = (0..children).map(|_| in_partitions(rows, partitions)).collect();
+        let changed = replace_children_if_necessary(Arc::clone(&operator), inputs).unwrap();
+        let found = collect(changed, Arc::default()).await.unwrap();
+        assert!(times(&found) == times(std::slice::from_ref(rows)), "{}, {partitions} partitions", operator.name());
+    }
 }
 
 /// Appends rows as another Iceberg engine might: in the given order (unsorted, keys may repeat),

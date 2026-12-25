@@ -4,7 +4,9 @@
 use std::collections::BTreeSet;
 
 use bytes::Bytes;
-use timelake_format::commit::{Check, NewVersion, Outcome, Put, Step, Verdict, VersionId, other_table};
+use timelake_format::commit::{
+    COMMITTED_AND_KEPT, Check, NewVersion, Outcome, Put, Step, Verdict, VersionId, other_table,
+};
 use timelake_format::layout::metadata_uri;
 
 use super::PutResult;
@@ -102,6 +104,7 @@ pub(super) async fn confirm(
         Verdict::Outdated => Ok(Confirmed::Lost { newest }),
         Verdict::Replaced => Err(replaced(base, newest.as_ref())),
         Verdict::Dropped => Err(dropped(base.name())),
+        Verdict::Kept => Err(unknown(COMMITTED_AND_KEPT.into())),
         Verdict::Unknown(doubt) => {
             let failure = failure.map_or_default(|e| format!(" ({e})"));
             let other = newest
