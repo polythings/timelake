@@ -127,7 +127,7 @@ impl PastCommit {
 enum Since {
     /// Since the commit with this sequence number.
     Commit(i64),
-    /// Since before the oldest snapshot that the table lists.
+    /// Since before the oldest of [`Turns::commits`].
     Unknown,
 }
 
@@ -145,17 +145,28 @@ enum Turn {
 /// Tells what of the maintenance that is due some appends do.
 #[derive(Clone, Debug)]
 pub struct Turns {
-    /// The commits of the version that the maintenance starts from, oldest first.
+    /// The commits of the version that the maintenance starts from, oldest first: the newest one, and those before it as
+    /// far as each has the sequence number before the next one's. So if one of them is older than some commit, that one is
+    /// here as well.
     commits: Vec<PastCommit>,
+    /// When the others were made, oldest first (ms since the epoch). A branch or a tag keeps its snapshot, however long
+    /// ago the ones after it expired.
+    apart: Vec<i64>,
     appended: Appended,
 }
 
 impl Turns {
     /// For the appends in `appended`, in a table with these `commits`, theirs among them.
+    ///
+    /// An expiry leaves a gap in the sequence numbers after a snapshot that a branch or a tag keeps. A commit that skips a
+    /// number would make one, too: more than one append would do the same then. Timelake's writers, Iceberg's Java
+    /// library, and PyIceberg take the next number.
     pub fn new(commits: impl IntoIterator<Item = PastCommit>, appended: Appended) -> Self {
         let mut commits: Vec<_> = commits.into_iter().collect();
         commits.sort_unstable_by_key(|c| c.sequence_number);
-        Self { commits, appended }
+        let gap = commits.windows(2).rposition(|pair| pair[1].sequence_number > pair[0].sequence_number + 1);
+        let newest = commits.split_off(gap.map_or(0, |i| i + 1));
+        Self { commits: newest, apart: commits.iter().map(|c| c.timestamp_ms).collect(), appended }
     }
 
     /// Whether to drop `expired`, files that are past the retention now.
@@ -184,12 +195,14 @@ impl Turns {
 
     /// Whether to expire snapshots.
     pub(super) fn expiry(&self, contract: &Contract) -> bool {
-        let due = |commits: &[PastCommit]| {
-            let newest = commits.last().map_or(i64::MIN, |c| c.timestamp_ms);
-            expiry_is_due(contract, commits.iter().map(|c| c.timestamp_ms), newest)
-        };
-        let since = (0..self.commits.len()).find(|&i| due(&self.commits[..=i]));
-        since.is_some_and(|i| self.any(Since::Commit(self.commits[i].sequence_number), |_| true))
+        // All snapshots count, as for the expiry itself. If only those after the last gap did, they might never be enough
+        // while another engine takes some out of the middle.
+        let made: Vec<_> = self.apart.iter().copied().chain(self.commits.iter().map(|c| c.timestamp_ms)).collect();
+        let due = (0..made.len()).find(|&i| expiry_is_due(contract, made[..=i].iter().copied(), made[i]));
+        due.is_some_and(|i| {
+            let commit = i.checked_sub(self.apart.len()).map(|i| self.commits[i].sequence_number);
+            self.any(commit.map_or(Since::Unknown, Since::Commit), |_| true)
+        })
     }
 
     /// The commit with which data moved on from a partition, so that it is cold: the first listed one with rows of the
@@ -451,6 +464,8 @@ mod tests {
                 commit.newest_time = commit.maintains.map(|_| if late[i] { 10 } else { 9 });
             }
             let (max, batch) = (1 + random(100), 1 + random(20));
+            // In some, a tag keeps an old one: the last one with rows of the cold partition, or any.
+            let tag = [None, Some(0), usize::try_from(random(150)).ok()][usize::try_from(random(3)).unwrap()];
             let (mut from, mut since) = (0, None);
             for n in 1..=all.len() {
                 // An expiry leaves `max`, once there are `batch` more.
@@ -465,7 +480,9 @@ mod tests {
                 }
                 let since = since.get_or_insert(0);
                 *since += 1;
-                let turns = Turns::new(all[from..n].to_vec(), Appended::new(append.sequence_number, [Some(1)].into()));
+                let tagged = tag.filter(|tag| *tag < from).map(|tag| all[tag]);
+                let listed = tagged.into_iter().chain(all[from..n].iter().copied());
+                let turns = Turns::new(listed, Appended::new(append.sequence_number, [Some(1)].into()));
                 if turns.merge(1, Some(turns.moved_on(&[hot], 10)), false) {
                     (most, every) = (most.max(*since), every + 1);
                     *since = 0;
@@ -473,7 +490,52 @@ mod tests {
                 assert!(*since < 48, "history {history}, append {n}, {max} snapshots");
             }
         }
-        println!("at most {most} appends, {every} merges");
+        assert!(most > 1 && every > 600, "{most} appends, {every} merges");
+    }
+
+    /// A branch or a tag keeps its snapshot listed when the ones after it have expired. The first one after that gap is
+    /// another one after each expiry. Whatever is due, one of 48 appends does it all the same.
+    #[test]
+    fn a_tag_on_an_old_commit_keeps_nobody_from_taking_over() {
+        // Everything is due with commit 40. Day 1 ended an hour before.
+        let due_ms = 49 * 60 * MINUTE;
+        let retention = contract(&[(property::RETENTION, "1h")]);
+        let no_tags: &[usize] = &[];
+        // Of the last three, half of the commits or more are no appends with maintenance.
+        for (kinds, tags) in [("a", no_tags), ("a", &[1]), ("a-", no_tags), ("a-", &[1]), ("a--", &[1, 20, 45])] {
+            let mut all = commits(&kinds.repeat(300), 1);
+            for commit in &mut all {
+                commit.timestamp_ms += due_ms - 40;
+                commit.newest_time = commit.maintains.map(|_| if commit.sequence_number < 40 { 9 } else { 10 });
+            }
+            for (max, batch) in [1, 2, 5, 10, 16, 30].into_iter().flat_map(|max| [(max, 1), (max, 5), (max, 20)]) {
+                let (mut from, mut left) = (0, [0; 4]);
+                for n in 40..=300 {
+                    // An expiry leaves `max`, once there are `batch` more, and the tagged ones.
+                    if n - from >= max + batch {
+                        from = n - max;
+                    }
+                    if all[n - 1].maintains.is_none() {
+                        continue;
+                    }
+                    let tagged = tags.iter().filter(|&&tag| tag <= from).map(|tag| all[tag - 1]);
+                    let own = all[n - 1].sequence_number;
+                    let listed = tagged.chain(all[from..n].iter().copied());
+                    let turns = Turns::new(listed, Appended::new(own, [Some(1)].into()));
+                    let newest = PlanFile { sequence_number: own, added_by: 999, newest_time: Some(10), ..file() };
+                    let done = [
+                        ("hot", turns.merge(40, None, true)),
+                        ("cold", turns.merge(2, Some(turns.moved_on(&[newest], 10)), false)),
+                        ("retention", turns.retention(&retention, &[PlanFile { added_by: 2, ..file() }])),
+                        ("refresh", turns.refresh(due_ms, Some(10))),
+                    ];
+                    for (left, (what, done)) in left.iter_mut().zip(done) {
+                        *left = if done { 0 } else { *left + 1 };
+                        assert!(*left < 48, "{what}: {kinds}, tags {tags:?}, {max} snapshots and {batch}, commit {n}");
+                    }
+                }
+            }
+        }
     }
 
     /// Whatever the list begins with: a merge, an append with later rows, or one with older rows, by a process that is
@@ -579,6 +641,21 @@ mod tests {
         let c = contract(&[]);
         assert_eq!(who(&commits(&"a".repeat(28), 60 * MINUTE), |t| t.expiry(&c)), [25, 26, 27, 28]);
         assert_eq!(who(&commits(&"a".repeat(24), 60 * MINUTE), |t| t.expiry(&c)), [0; 0]);
+    }
+
+    /// All snapshots count for that, also those before a gap: a tagged one, and what another engine left when it took some
+    /// out of the middle. If only those after the last gap did, and gaps came again and again, they might never be enough.
+    #[test]
+    fn an_expiry_counts_the_snapshots_before_a_gap() {
+        let c = contract(&[(property::MIN_SNAPSHOTS, "1"), (property::MAX_SNAPSHOTS, "2")]);
+        let all = commits(&"a".repeat(160), 1);
+        let with = |before: &[PastCommit]| [before, &all[100..]].concat();
+        assert_eq!(who(&with(&[]), |t| t.expiry(&c)), [122, 138, 154]);
+        assert_eq!(who(&with(&all[..1]), |t| t.expiry(&c)), [121, 137, 153]);
+        assert_eq!(who(&with(&all[..15]), |t| t.expiry(&c)), [107, 123, 139, 155, 156, 157, 158, 159, 160]);
+        // There were enough before the gap, and nothing tells how long ago: all do it.
+        let every: Vec<_> = (101..=160).collect();
+        assert!(who(&with(&all[..22]), |t| t.expiry(&c)).ends_with(&every));
     }
 
     #[test]
