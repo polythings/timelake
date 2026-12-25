@@ -429,13 +429,9 @@ impl Due<'_> {
     fn of(&self, group: Vec<usize>) -> Vec<Vec<usize>> {
         let Some(turns) = &self.opts.turns else { return vec![group] };
         let written = self.opts.partitions.as_ref().is_none_or(|given| given.contains(&self.partition));
-        let hot = self.cold.map(|from| {
-            let hot = |f: &&PlanFile<'_>| f.newest_time.is_some_and(|newest| newest >= from);
-            self.files.iter().filter(hot).collect::<Vec<_>>()
-        });
-        if hot.is_some() {
-            let ready = self.ready(&group);
-            return if turns.merge(ready, hot.as_deref(), written) { vec![group] } else { vec![] };
+        if let Some(from) = self.cold {
+            let moved_on = turns.moved_on(self.files, from);
+            return if turns.merge(self.ready(&group), Some(moved_on), written) { vec![group] } else { vec![] };
         }
         let mut merged: Vec<Vec<usize>> = vec![];
         let mut joins = false;
