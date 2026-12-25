@@ -52,8 +52,8 @@ const CONCURRENT_METADATA_READS: usize = 16;
 
 impl Table {
     /// Runs maintenance on the table's newest version, whichever this one is: refreshing rollups, then
-    /// retention, then compaction, then the last-value index if there is none, then snapshot expiry and file cleanup. Returns the new table
-    /// version. If another process replaces files that a step works on, the step starts again with
+    /// retention, then compaction, then the last-value index if there is none, then snapshot expiry and file cleanup.
+    /// Returns the new table version. If another process replaces files that a step works on, the step starts again with
     /// what is left, and fails after [`MAX_PLANS`] times ([`Error::Conflict`]).
     ///
     /// If a rollup can't be refreshed, the rest is done, and the error is [`Error::RollupNotRefreshed`]

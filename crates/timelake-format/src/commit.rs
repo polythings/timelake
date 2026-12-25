@@ -621,7 +621,14 @@ impl Attempts {
     /// How the commit went that made `table` the newest version, or found that it is in it.
     fn ended<H: Host>(&self, host: &H, table: &TableState, snapshot_id: i64, duplicate: bool) -> CommitInfo {
         let duration = self.elapsed(host);
-        CommitInfo { snapshot_id, version: table.version, attempts: self.made, duration, duplicate }
+        CommitInfo {
+            snapshot_id,
+            version: table.version,
+            attempts: self.made,
+            duration,
+            duplicate,
+            index_deleted: false,
+        }
     }
 
     /// The commit was made by an attempt that seemed to be lost: it is in `newest`, or its snapshot has expired there.

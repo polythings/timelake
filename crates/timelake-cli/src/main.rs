@@ -450,9 +450,10 @@ fn maintained(r: &MaintainReport) -> String {
         0 => String::new(),
         n => format!(", up to {n} rows not in them: dropped, or the rest of their bucket was"),
     };
-    let index = match r.index_built {
-        false => String::new(),
-        true => format!(", built the last-value index ({:.1} MB read)", info::megabytes(r.index_bytes_read)),
+    let index = if r.index_built {
+        format!(", built the last-value index ({:.1} MB read)", info::megabytes(r.index_bytes_read))
+    } else {
+        String::new()
     };
     format!(
         "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), \

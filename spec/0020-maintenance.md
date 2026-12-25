@@ -209,7 +209,8 @@ An expiry that listed the files, or was about to, when another process did that 
   The numbers are those with merges of four steps. If no append can finish a merge any more, there is no limit, as with
   one writer. One writer that goes on alone after the others merges what they left within its next 60 appends.
 - **`timelake maintain`** (`Table.maintain()`) runs a full pass: every partition rewritten into one file, every rollup
-  refreshed (`--no-rollups` to skip), retention and expiry. Stateless: a cron job, a Kubernetes CronJob, a Lambda, or
+  refreshed (`--no-rollups` to skip), retention, a last-value index if the table has none (`--no-index` to skip,
+  [spec 6](0006-last-value-index.md)), and expiry. Stateless: a cron job, a Kubernetes CronJob, a Lambda, or
   triggered by commit events (catalog events, S3 notifications).
 - **Concurrency:** safe through Iceberg optimistic commits and conflict-aware retries ([spec 2](0002-commits.md)).
   - A run begins with the newest version, whichever one its caller has (#337). Inline maintenance begins with the version
