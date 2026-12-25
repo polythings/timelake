@@ -27,6 +27,8 @@
 pub mod append;
 pub mod bounds;
 #[cfg(feature = "write")]
+pub mod columns;
+#[cfg(feature = "write")]
 pub mod commit;
 pub mod contract;
 #[cfg(feature = "write")]
@@ -37,8 +39,10 @@ pub mod file;
 pub mod footer;
 #[cfg(feature = "head")]
 pub mod head;
+pub mod history;
 #[cfg(feature = "write")]
 pub mod iceberg;
+pub mod keys;
 pub mod layout;
 #[cfg(feature = "write")]
 pub mod lvi;
@@ -49,6 +53,8 @@ pub mod merge;
 #[cfg(feature = "write")]
 pub mod metadata;
 pub mod name;
+#[cfg(feature = "write")]
+pub mod nested;
 pub mod rollup;
 #[cfg(feature = "write")]
 pub mod rows;
@@ -93,6 +99,9 @@ pub mod property {
     pub const MIN_SNAPSHOTS: &str = "timelake.min-snapshots";
     /// Snapshots kept at most.
     pub const MAX_SNAPSHOTS: &str = "timelake.max-snapshots";
+    /// How long files only expired snapshots used are kept after the last of those snapshots was
+    /// replaced, or `off` to delete them as soon as the snapshots expire.
+    pub const EXPIRED_FILE_RETENTION: &str = "timelake.expired-file-retention";
     /// Files per size tier that trigger inline compaction.
     pub const COMPACT_MIN_FILES: &str = "timelake.compact-min-files";
     /// Inline maintenance rewrites a partition whole (sorted, duplicates removed) once the table
@@ -119,6 +128,14 @@ pub mod property {
     pub const WINDOW_SERIES_ORDER: &str = "timelake.window-series-order";
     /// Signal aggregates of the same readings in one query compute one state (default true).
     pub const SHARED_SIGNAL_STATE: &str = "timelake.shared-signal-state";
+    /// The most memory, in bytes, a session's queries may use together (0, the default: no limit).
+    pub const MEMORY_LIMIT: &str = "timelake.memory-limit";
+    /// Queries at the memory limit write to temporary files instead of failing (default true).
+    pub const SPILL_TO_DISK: &str = "timelake.spill-to-disk";
+    /// How long a query may run, or `off` (the default).
+    pub const QUERY_TIMEOUT: &str = "timelake.query-timeout";
+    /// The most time buckets a query may group by (0: no cap).
+    pub const MAX_TIME_BUCKETS: &str = "timelake.max-time-buckets";
     /// Format of the head object (`metadata/timelake-head`): `arrow` (default), `json`, another
     /// registered codec, or `none` to not write one.
     pub const HEAD_FORMAT: &str = "timelake.head-format";
@@ -127,10 +144,20 @@ pub mod property {
     /// No snapshot expires before this time (milliseconds since the epoch). Set by `timelake upgrade`
     /// so the table can be rolled back to its state before the upgrade.
     pub const KEEP_SNAPSHOTS_UNTIL: &str = "timelake.keep-snapshots-until";
+    /// The Iceberg field ids of the time column, the series key, and the insertion-time column, as
+    /// JSON ([`crate::keys::KeyIds`]): another program can rename a column, but its field id stays.
+    pub const KEY_FIELD_IDS: &str = "timelake.key-field-ids";
     /// The table format version (see [`crate::FORMAT_VERSION`]); absent means 0.1.0.
     pub const FORMAT_VERSION: &str = "timelake.format-version";
     /// On a raw table: its rollups, comma-separated table names (spec 27).
     pub const ROLLUPS: &str = "timelake.rollups";
+    /// Retention has dropped the time partitions that ended by this time (milliseconds since the epoch). Set by the
+    /// commit that drops them; it never moves back. A table with rollups that has dropped nothing has a time before all
+    /// others.
+    pub const DROPPED_BEFORE: &str = "timelake.dropped-before";
+    /// The sequence numbers of snapshots that rollbacks took out of the table's history
+    /// ([`crate::history::RolledBack`]). Set by rollbacks and expiry.
+    pub const ROLLED_BACK: &str = "timelake.rolled-back";
     /// `false` to stop the Timelake reader answering queries on this table from its rollups.
     pub const ROLLUP_ROUTING: &str = "timelake.rollup-routing";
     /// On a rollup: the raw table it summarises.
@@ -139,6 +166,8 @@ pub mod property {
     pub const ROLLUP_BUCKET: &str = "timelake.rollup-bucket";
     /// On a rollup: its aggregates, as JSON (`[{"name": "avg_value", "function": "avg", "column": "value"}]`).
     pub const ROLLUP_AGGREGATES: &str = "timelake.rollup-aggregates";
+    /// On a rollup: the sequence number of the raw table's snapshot when the rollup was created, 0 if there was none.
+    pub const ROLLUP_CREATED_AFTER: &str = "timelake.rollup-created-after";
     /// On a rollup: inline maintenance of the raw table refreshes the rollup once its last refresh
     /// is this old, or `off`.
     pub const ROLLUP_REFRESH_INTERVAL: &str = "timelake.rollup-refresh-interval";
@@ -167,6 +196,14 @@ pub mod summary {
     /// On a rollup: the sequence number of that snapshot. Data files of the raw table with a higher
     /// data sequence number hold rows the rollup doesn't reflect yet.
     pub const ROLLUP_SOURCE_SEQUENCE: &str = "timelake.rollup-source-sequence";
+    /// On a rollup: the Iceberg field ids of the columns that its definition names, in the raw table and in the rollup,
+    /// as JSON ([`crate::rollup::RollupFieldIds`]). A commit of Timelake 0.7.0 or older, which goes by the names, loses
+    /// them: it carries over the two above and nothing else.
+    pub const ROLLUP_FIELD_IDS: &str = "timelake.rollup-field-ids";
+    /// All commits after this sequence number, up to the snapshot, were made by a Timelake that finds columns by their
+    /// field ids, or only added files. Each commit of such a Timelake carries it over; one of 0.7.0 or older, or of
+    /// another program, leaves it out.
+    pub const BY_FIELD_ID_AFTER: &str = "timelake.by-field-id-after";
 
     /// Data files added by the snapshot.
     pub const ADDED_DATA_FILES: &str = "added-data-files";
@@ -201,7 +238,8 @@ pub mod summary {
 /// - 0.1.0: tables written by Timelake 0.1 and 0.2 (no property).
 /// - 0.2.0: the head object (`metadata/timelake-head`), from Timelake 0.3 (which wrote it as `2`).
 /// - 0.3.0: an insertion-time column (`timelake.ingest-time-column`) that writers fill.
-pub const FORMAT_VERSION: FormatVersion = FormatVersion::new(0, 3, 0);
+/// - 0.3.1: the field ids of the key columns (`timelake.key-field-ids`), from Timelake 0.8.
+pub const FORMAT_VERSION: FormatVersion = FormatVersion::new(0, 3, 1);
 
 /// The name of the insertion-time column of new time-series tables.
 pub const INGEST_TIME_COLUMN: &str = "_ingest_ts";

@@ -1,60 +1,80 @@
 //! Committing a flush: dead letters first, then the rows, then the acknowledgements. A crash
 //! between any two of these leaves batches unacknowledged, never acknowledged and missing.
 
-use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 
 use timelake::arrow::array::RecordBatch;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
-use crate::dead_letter::{DeadLetters, Letter};
+use crate::dead_letter::{DeadLetters, Letter, parts};
 use crate::decode::Rejected;
-use crate::destination::{Appended, Destination, Part};
+use crate::destination::{AppendError, Appended, Destination, Part};
 use crate::gauge::Share;
+use crate::prepare::{Prepared, Steps};
 use crate::receipt::{Committed, Rejection, Reply};
 use crate::stats::{Counters, add};
 
 /// How many reasons an acknowledgement carries; the dead-letter table has all of them.
 const REJECTIONS_LISTED: usize = 20;
 
-/// The wait before the first retry of a failed write; it doubles up to the longest.
-const FIRST_RETRY: Duration = Duration::from_millis(200);
-const LONGEST_RETRY: Duration = Duration::from_secs(30);
+/// About how many bytes of dead letters go into one append.
+const LETTERS_PER_APPEND: usize = 512 << 20;
 
 /// A batch that is decoded and fits the table. Its rows stay apart from other batches' until they
 /// are committed, so that a batch found to be in the table already can be left out.
 #[derive(Debug)]
 pub(crate) struct Ready {
-    pub id: Option<String>,
-    pub input: Arc<str>,
-    pub received_at: i64,
-    pub rows: Vec<RecordBatch>,
-    pub rejected: Vec<Rejected>,
+    id: Option<String>,
+    input: Arc<str>,
+    received_at: i64,
+    rows: Vec<RecordBatch>,
+    /// Empty once they are dead letters.
+    rejected: Vec<Rejected>,
+    /// What the sender is told once the batch is committed.
+    outcome: Committed,
     pub share: Share,
-    pub reply: Reply,
+    reply: Reply,
 }
 
 impl Ready {
-    pub(crate) fn row_count(&self) -> usize {
-        self.rows.iter().map(RecordBatch::num_rows).sum()
+    pub(crate) fn new(
+        id: Option<String>,
+        input: Arc<str>,
+        received_at: i64,
+        Prepared { rows, rejected, ignored }: Prepared,
+        share: Share,
+        reply: Reply,
+    ) -> Self {
+        let listed = rejected.iter().take(REJECTIONS_LISTED);
+        let outcome = Committed {
+            rows: rows.iter().map(RecordBatch::num_rows).sum(),
+            rejected: rejected.iter().map(|r| r.records).sum(),
+            rejections: listed.map(|r| Rejection { record: r.record, reason: r.reason.clone() }).collect(),
+            ignored,
+            duplicate: false,
+        };
+        Self { id, input, received_at, rows, rejected, outcome, share, reply }
     }
 
-    fn rejected_count(&self) -> usize {
-        self.rejected.iter().map(|r| r.records).sum()
+    /// Rows and rejected records.
+    pub(crate) fn records(&self) -> usize {
+        self.outcome.rows + self.outcome.rejected
+    }
+
+    fn take_letters(&mut self) -> impl Iterator<Item = Letter> + use<> {
+        let (received_at, input, batch_id) = (self.received_at, self.input.clone(), self.id.clone());
+        let rejected = std::mem::take(&mut self.rejected).into_iter();
+        rejected.map(move |rejected| Letter { received_at, input: input.clone(), batch_id: batch_id.clone(), rejected })
     }
 
     /// Acknowledges the batch and gives its memory back.
     fn settle(self, duplicate: bool) {
-        let rows = if duplicate { 0 } else { self.row_count() };
-        let rejected = self.rejected_count();
-        let rejections = self.rejected.into_iter().take(REJECTIONS_LISTED);
-        let rejections = rejections.map(|r| Rejection { record: r.record, reason: r.reason }).collect();
+        let rows = if duplicate { 0 } else { self.outcome.rows };
         // First, so that a sender told its batch is committed finds room for the next one.
         drop(self.share);
-        self.reply.send(Committed { rows, rejected, rejections, duplicate });
+        self.reply.send(Committed { rows, duplicate, ..self.outcome });
     }
 }
 
@@ -66,42 +86,67 @@ pub(crate) struct Committer {
     pub commit_per_batch_id: bool,
     pub destination: Arc<dyn Destination>,
     pub dead_letters: Arc<DeadLetters>,
+    pub steps: Arc<Steps>,
     pub counters: Arc<Counters>,
 }
 
 impl Committer {
-    /// Commits `batches` and acknowledges each. Writes that fail are tried again until they work:
-    /// nothing is given up, and meanwhile the pipeline fills and refuses new batches.
-    pub(crate) async fn commit(&self, batches: Vec<Ready>) {
+    /// Commits `batches`, in order of arrival, and acknowledges each. Writes that fail are tried
+    /// again until they work: nothing is given up, and meanwhile the pipeline fills and refuses new
+    /// batches. Errs with the reason if they never can; the batches left aren't acknowledged.
+    pub(crate) async fn commit(&self, mut batches: Vec<Ready>) -> Result<(), String> {
         let flush = format!("{}/flush/{}", self.pipeline, uuid::Uuid::new_v4());
-        self.write_dead_letters(&flush, &batches).await;
+        self.write_dead_letters(&flush, &mut batches).await?;
+        add(&self.counters.ignored, batches.iter().map(|b| b.outcome.ignored).sum());
 
-        let (with_rows, without): (Vec<_>, Vec<_>) = batches.into_iter().partition(|b| b.row_count() > 0);
+        let (with_rows, without): (Vec<_>, Vec<_>) = batches.into_iter().partition(|b| b.outcome.rows > 0);
         for batch in without {
             batch.settle(false);
         }
-        let (named, unnamed): (Vec<_>, Vec<_>) =
-            with_rows.into_iter().partition(|b| self.commit_per_batch_id && b.id.is_some());
-        let mut groups: Vec<Group> = named.into_iter().map(|b| Group::named(&self.pipeline, b)).collect();
-        if !unnamed.is_empty() {
-            groups.push(Group::new(flush, unnamed));
-        }
+        let mut groups = self.groups(&flush, with_rows);
         while !groups.is_empty() {
             let rest = groups.split_off(groups.len().min(self.destination.parts_per_append()));
-            self.append(groups).await;
+            self.append(groups).await?;
             groups = rest;
         }
+        Ok(())
+    }
+
+    /// `batches` by the id they are appended under: each batch the client named under its own, and
+    /// neighbours without one together. They stay in the order of arrival. Where no insertion time
+    /// says which copy of a row is the last, or records brought the same one, the last commit does.
+    fn groups(&self, flush: &str, batches: Vec<Ready>) -> Vec<Group> {
+        let (mut groups, mut together) = (vec![], vec![]);
+        for batch in batches {
+            if let Some(id) = batch.id.as_deref().filter(|_| self.commit_per_batch_id) {
+                let key = batch_key(&self.pipeline, &batch.input, id);
+                if !together.is_empty() {
+                    groups.push(Group::new(format!("{flush}/{}", groups.len()), std::mem::take(&mut together)));
+                }
+                groups.push(Group::new(key, vec![batch]));
+            } else {
+                together.push(batch);
+            }
+        }
+        if !together.is_empty() {
+            groups.push(Group::new(format!("{flush}/{}", groups.len()), together));
+        }
+        groups
     }
 
     /// Appends `groups` in one commit, leaving out those already in the table.
-    async fn append(&self, mut groups: Vec<Group>) {
+    async fn append(&self, mut groups: Vec<Group>) -> Result<(), String> {
         while !groups.is_empty() {
             let parts: Arc<[Part]> = groups.iter().map(|g| g.part.clone()).collect();
             let appended = self.persist("append rows", || {
-                let (destination, parts) = (self.destination.clone(), parts.clone());
-                async move { destination.append(&parts).await }
+                let (destination, steps, parts) = (self.destination.clone(), self.steps.clone(), parts.clone());
+                async move { append_to(&*destination, &steps, &parts).await }
             });
-            match appended.await {
+            let appended = appended.await?;
+            // Before anyone is told: a sender may go on with records for the table's new columns.
+            // What is committed is acknowledged also if nothing can follow it.
+            let followed = follow(&*self.destination, &self.steps).await.map_err(|why| self.stop(why));
+            match appended {
                 (Appended::Written(_), _) => {
                     add(&self.counters.commits, 1);
                     groups.drain(..).for_each(|g| self.settle(g, false));
@@ -114,14 +159,18 @@ impl Committer {
                 (Appended::AllKnown(_), false) => groups.drain(..).for_each(|g| self.settle(g, true)),
                 (Appended::SomeKnown(ids), _) => {
                     let (known, new): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| ids.contains(&g.part.id));
-                    assert!(!known.is_empty(), "the table knows {ids:?}, none of which were in the append");
+                    if known.is_empty() {
+                        return Err(self.stop(format!("the table knows {ids:?}, none of which were in the append")));
+                    }
                     for group in known {
                         self.settle(group, true);
                     }
                     groups = new;
                 }
             }
+            followed?;
         }
+        Ok(())
     }
 
     fn settle(&self, group: Group, duplicate: bool) {
@@ -129,67 +178,82 @@ impl Committer {
             if duplicate {
                 add(&self.counters.duplicates, 1);
             } else {
-                add(&self.counters.rows, batch.row_count());
+                add(&self.counters.rows, batch.outcome.rows);
             }
             batch.settle(duplicate);
         }
     }
 
-    async fn write_dead_letters(&self, flush: &str, batches: &[Ready]) {
-        let letters: Arc<[Letter]> = batches
-            .iter()
-            .flat_map(|b| {
-                b.rejected.iter().map(|r| Letter {
-                    received_at: b.received_at,
-                    input: b.input.clone(),
-                    batch_id: b.id.clone(),
-                    rejected: r.clone(),
-                })
+    async fn write_dead_letters(&self, flush: &str, batches: &mut [Ready]) -> Result<(), String> {
+        let letters = batches.iter_mut().flat_map(Ready::take_letters).collect();
+        for (i, letters) in parts(letters, LETTERS_PER_APPEND).into_iter().enumerate() {
+            let (id, letters) = (format!("{flush}/{i}"), Arc::<[Letter]>::from(letters));
+            self.persist("write dead letters", || {
+                let (table, letters, id) = (self.dead_letters.clone(), letters.clone(), id.clone());
+                async move { table.write(&id, &letters).await }
             })
-            .collect();
-        if letters.is_empty() {
-            return;
+            .await?;
+            add(&self.counters.rejected, letters.iter().map(|l| l.rejected.records).sum());
         }
-        self.persist("write dead letters", || {
-            let (table, letters, id) = (self.dead_letters.clone(), letters.clone(), flush.to_string());
-            async move { table.write(&id, &letters).await }
-        })
-        .await;
-        add(&self.counters.rejected, letters.iter().map(|l| l.rejected.records).sum());
+        Ok(())
     }
 
-    /// Runs `attempt` until it works. Also returns whether an attempt before that one ended
-    /// without its outcome being known.
-    async fn persist<T, F>(&self, what: &str, attempt: impl Fn() -> F) -> (T, bool)
+    /// The pipeline ends with `why`: known before the senders of its batches learn that it ended.
+    fn stop(&self, why: String) -> String {
+        self.counters.stop(&why);
+        why
+    }
+
+    /// Runs `attempt` until it works, or errs if it never will. Also returns whether an attempt
+    /// before that one ended without its outcome being known.
+    async fn persist<T, F>(&self, what: &str, attempt: impl Fn() -> F) -> Result<(T, bool), String>
     where
         T: Send + 'static,
-        F: Future<Output = timelake::Result<T>> + Send + 'static,
+        F: Future<Output = Result<T, AppendError>> + Send + 'static,
     {
-        let (mut wait, mut uncertain) = (FIRST_RETRY, false);
+        let (mut retry, mut uncertain) = (self.counters.retry(what), false);
         loop {
             match on_blocking_thread(attempt()).await {
-                Some(Ok(done)) => {
-                    self.counters.set_failing(None);
-                    return (done, uncertain);
+                Some(Ok(done)) => return Ok((done, uncertain)),
+                Some(Err(AppendError::Never(why))) => {
+                    self.counters.failed();
+                    return Err(self.stop(format!("can't {what}: {why}")));
                 }
-                Some(Err(e)) => {
+                Some(Err(AppendError::Retry(e))) => {
                     uncertain |= matches!(e, timelake::Error::CommitUnknown(_));
-                    self.failed(what, &e, wait);
+                    retry.after(e).await;
                 }
                 None => {
                     uncertain = true;
-                    self.failed(what, &"it panicked", wait);
+                    retry.after("it panicked").await;
                 }
             }
-            tokio::time::sleep(wait.mul_f64(rand::random_range(0.5..1.0))).await;
-            wait = (wait * 2).min(LONGEST_RETRY);
         }
     }
+}
 
-    fn failed(&self, what: &str, error: &impl fmt::Display, wait: Duration) {
-        tracing::error!(pipeline = %self.pipeline, %error, "can't {what}; trying again within {wait:?}");
-        add(&self.counters.failures, 1);
-        self.counters.set_failing(Some(format!("can't {what}: {error}")));
+/// What the table remembers the batch `id` by: the pipeline's and the input's own, so another one can
+/// use the same id. Their names have no `/`, so two batches never share a key, and none has that of a
+/// flush. A key of another form has to begin with a character that names can't have.
+fn batch_key(pipeline: &str, input: &str, id: &str) -> String {
+    format!("{pipeline}/{input}/batch/{id}")
+}
+
+/// Appends `parts`. Another attempt may find another table than this one did, so whether the
+/// configuration works with that one is checked first.
+async fn append_to(destination: &dyn Destination, steps: &Steps, parts: &[Part]) -> Result<Appended, AppendError> {
+    let appended = destination.append(parts).await;
+    if matches!(appended, Err(AppendError::Retry(_))) {
+        follow(destination, steps).await.map_err(AppendError::Never)?;
+    }
+    appended
+}
+
+/// Reads batches into the schema that the table has now, from the next one on.
+async fn follow(destination: &dyn Destination, steps: &Steps) -> Result<(), String> {
+    match destination.table() {
+        Some(table) => steps.follow(&table).await,
+        None => Ok(()),
     }
 }
 
@@ -204,12 +268,6 @@ impl Group {
     fn new(id: String, batches: Vec<Ready>) -> Self {
         let rows = batches.iter().flat_map(|b| b.rows.iter().cloned()).collect();
         Self { part: Part { id, rows }, batches }
-    }
-
-    /// A batch the client named. Its id is the pipeline's, so two pipelines can use the same one.
-    fn named(pipeline: &str, batch: Ready) -> Self {
-        let id = format!("{pipeline}/batch/{}", batch.id.as_deref().unwrap_or_default());
-        Self::new(id, vec![batch])
     }
 }
 
@@ -235,5 +293,29 @@ pub(crate) fn on_blocking_thread<T: Send + 'static>(
         let done = thread.await.ok().flatten();
         drop(waiting);
         done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    /// Two batches with one key would be one batch to the table, and the second would be lost.
+    #[test]
+    fn different_batches_have_different_keys() {
+        let names = ["p", "a", "flush", "batch", "p.a", "-"];
+        let ids = ["1", "/", "", "batch/1", "a/batch/1", "flush/1", "a/batch/batch/1"];
+        let mut keys = HashSet::new();
+        for (pipeline, input) in names.iter().flat_map(|p| names.iter().map(move |i| (p, i))) {
+            for id in ids {
+                let key = batch_key(pipeline, input, id);
+                // A flush has a random id here, which is never this word.
+                let (_, rest) = key.split_once('/').unwrap();
+                assert!(rest.strip_prefix("flush/").is_none_or(|rest| rest.starts_with("batch/")), "{key}");
+                assert!(keys.insert(key), "{pipeline} {input} {id}");
+            }
+        }
     }
 }

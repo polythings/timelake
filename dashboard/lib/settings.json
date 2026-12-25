@@ -123,7 +123,7 @@
     "default": {
       "value": "merge"
     },
-    "description": "How the reader removes copies: `merge` merges the files that may share keys in key order; `keys-first` lists the older copies from the key columns, then reads the files like any scan and leaves them out (slower on the industrial IoT benchmark).",
+    "description": "How the reader removes copies: `merge` merges the files that may share keys in key order; `keys-first` lists the older copies from the key columns, then reads the files like any scan and leaves them out (slower on the industrial IoT benchmark). Files that aren't sorted by the key, such as another engine's, are always merged.",
     "kind": "merge or keys-first",
     "levels": ["table", "session"],
     "name": "read-dedup-strategy",
@@ -205,6 +205,54 @@
   },
   {
     "default": {
+      "value": "0"
+    },
+    "description": "The most memory the session's queries may use together for sorts, aggregations, and joins; 0 is no limit. A query that needs more writes to temporary files (`spill-to-disk`), and fails where it can't. Leaves out the block and metadata caches, which have limits of their own, the batches a scan is decoding, and the rows that a window function holds. A limit under 16 MiB per core also lowers the number of partitions a query runs in.",
+    "kind": "bytes",
+    "levels": ["session"],
+    "name": "memory-limit",
+    "property": "timelake.memory-limit",
+    "since": "0.8.0",
+    "sql": "timelake.memory_limit"
+  },
+  {
+    "default": {
+      "value": "true"
+    },
+    "description": "Queries at the `memory-limit` write sorts and aggregations to the system's temporary directory (`TMPDIR`), slower than memory. With `false`, or where there is no disk, they fail instead. Has no effect without a memory limit.",
+    "kind": "boolean",
+    "levels": ["session"],
+    "name": "spill-to-disk",
+    "property": "timelake.spill-to-disk",
+    "since": "0.8.0",
+    "sql": "timelake.spill_to_disk"
+  },
+  {
+    "default": {
+      "value": "off"
+    },
+    "description": "A query that runs longer, its planning included, ends with an error, and its requests are cancelled.",
+    "kind": "duration or off",
+    "levels": ["session"],
+    "name": "query-timeout",
+    "property": "timelake.query-timeout",
+    "since": "0.8.0",
+    "sql": "timelake.query_timeout"
+  },
+  {
+    "default": {
+      "value": "0"
+    },
+    "description": "A query that groups by more buckets of the time column than this (`time_bucket(INTERVAL '1 second', time)` over a year is 31 million) fails before it reads any data, and so does `time_buckets` for more. Counted from the time range the filters and the files leave, and at most one per row; the series in each bucket aren't counted. 0 is no cap, except that `time_buckets` makes at most 10 million.",
+    "kind": "count",
+    "levels": ["session"],
+    "name": "max-time-buckets",
+    "property": "timelake.max-time-buckets",
+    "since": "0.8.0",
+    "sql": "timelake.max_time_buckets"
+  },
+  {
+    "default": {
       "value": "268435456"
     },
     "description": "Size at which compaction output and writes roll to a new file (256 MiB).",
@@ -262,6 +310,18 @@
     "property": "timelake.max-snapshots",
     "since": "0.1.0",
     "sql": "timelake.max_snapshots"
+  },
+  {
+    "default": {
+      "value": "1h"
+    },
+    "description": "How long files that only expired snapshots used are kept, counted from when the last of those snapshots stopped being the current one. Set it above the longest query: one that started on such a snapshot still reads its files. Files that have to wait stay for at least 10 minutes. Measured with the writers' clocks, which must roughly agree. `off` deletes files as soon as their snapshots expire.",
+    "kind": "duration or off",
+    "levels": ["table"],
+    "name": "expired-file-retention",
+    "property": "timelake.expired-file-retention",
+    "since": "0.8.0",
+    "sql": "timelake.expired_file_retention"
   },
   {
     "default": {
@@ -375,6 +435,30 @@
     "default": {
       "unset": "none"
     },
+    "description": "Retention has dropped the partitions that ended by this time. Set by the commit that drops them, and never moved back. If the table has rollups, their buckets that start before it are not computed again. In a raw table or a rollup, buckets that start before it don't answer queries on the raw table.",
+    "kind": "milliseconds since the epoch",
+    "levels": [],
+    "name": "dropped-before",
+    "property": "timelake.dropped-before",
+    "since": "0.8.0",
+    "sql": "timelake.dropped_before"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "The sequence numbers of snapshots that rollbacks took out of the table's history, for example `9-10`. Set by rollbacks and by snapshot expiry. A rollup that reflects one of them isn't used, and is computed again by its next refresh.",
+    "kind": "ranges",
+    "levels": [],
+    "name": "rolled-back",
+    "property": "timelake.rolled-back",
+    "since": "0.8.0",
+    "sql": "timelake.rolled_back"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
     "description": "On a rollup: the raw table it summarises.",
     "kind": "table name",
     "levels": [],
@@ -406,6 +490,30 @@
     "property": "timelake.rollup-aggregates",
     "since": "0.5.0",
     "sql": "timelake.rollup_aggregates"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "On a rollup: the sequence number of the raw table's snapshot when the rollup was created. After another program wrote to the rollup, it tells whether the raw table has a record of all partitions that were dropped since.",
+    "kind": "count",
+    "levels": [],
+    "name": "rollup-created-after",
+    "property": "timelake.rollup-created-after",
+    "since": "0.8.0",
+    "sql": "timelake.rollup_created_after"
+  },
+  {
+    "default": {
+      "derived": "taken from the table's first sort order if absent"
+    },
+    "description": "The Iceberg field ids of the series key, the time column, and the insertion-time column. They stay the same when another program renames a column.",
+    "kind": "JSON",
+    "levels": [],
+    "name": "key-field-ids",
+    "property": "timelake.key-field-ids",
+    "since": "0.8.0",
+    "sql": "timelake.key_field_ids"
   },
   {
     "default": {

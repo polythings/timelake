@@ -2,22 +2,12 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+mod common;
+
 use std::path::Path;
 use std::process::Command;
 
-/// Runs `timelake -w <warehouse> <args…>` and returns stdout and stderr; panics if it fails.
-fn timelake(warehouse: &Path, args: &[&str]) -> (String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_timelake"))
-        .arg("--warehouse")
-        .arg(warehouse)
-        .args(args)
-        .env_remove("TIMELAKE_WAREHOUSE")
-        .output()
-        .unwrap();
-    let (stdout, stderr) = (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap());
-    assert!(out.status.success(), "timelake {args:?} failed:\n{stderr}");
-    (stdout, stderr)
-}
+use common::{failing, timelake};
 
 #[test]
 fn create_import_query_maintain() {
@@ -91,6 +81,45 @@ fn create_import_query_maintain() {
     assert_eq!(out.trim(), "dropped iot.readings");
 }
 
+/// After another program swapped the names of two columns, Timelake 0.7.0 can have written the values of one as the
+/// other's into the last-value index. Queries don't read it then, and DuckDB isn't sent there either.
+#[test]
+fn duckdb_is_not_sent_to_an_index_that_does_not_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    let csv = dir.path().join("readings.csv");
+    std::fs::write(&csv, "time,device,low,high\n2026-01-01T00:00:00Z,1,1.5,2.5\n").unwrap();
+    let csv = csv.to_str().unwrap();
+    timelake(&warehouse, &["import", "iot.readings", csv, "--time-column", "time", "--series-key", "device"]);
+    let (out, _) = timelake(&warehouse, &["duckdb", "iot.readings"]);
+    assert!(out.contains("SELECT * FROM read_parquet('"), "{out}");
+
+    let metadata = warehouse.join("iot/readings/metadata");
+    let hint = metadata.join("version-hint.text");
+    let version: u64 = std::fs::read_to_string(&hint).unwrap().trim().parse().unwrap();
+    let file = |version: u64| metadata.join(format!("v{version}.metadata.json"));
+    let mut table: serde_json::Value = serde_json::from_slice(&std::fs::read(file(version)).unwrap()).unwrap();
+    let mut schema = table["schemas"][0].clone();
+    schema["schema-id"] = 1.into();
+    for field in schema["fields"].as_array_mut().unwrap() {
+        let swapped = match field["name"].as_str().unwrap() {
+            "low" => "high",
+            "high" => "low",
+            _ => continue,
+        };
+        field["name"] = swapped.into();
+    }
+    table["schemas"].as_array_mut().unwrap().push(schema);
+    table["current-schema-id"] = 1.into();
+    std::fs::write(file(version + 1), table.to_string()).unwrap();
+    std::fs::write(hint, (version + 1).to_string()).unwrap();
+
+    let (out, _) = timelake(&warehouse, &["latest", "iot.readings", "--format", "json"]);
+    assert!(out.contains(r#""high":1.5,"low":2.5"#) || out.contains(r#""low":2.5,"high":1.5"#), "{out}");
+    let (out, _) = timelake(&warehouse, &["duckdb", "iot.readings"]);
+    assert!(out.contains(&format!("v{}.metadata.json", version + 1)) && !out.contains("read_parquet"), "{out}");
+}
+
 #[test]
 fn rollups_from_sql() {
     let dir = tempfile::tempdir().unwrap();
@@ -108,7 +137,7 @@ fn rollups_from_sql() {
                   FROM iot.readings GROUP BY device, day; \
                   SELECT device, peak FROM iot.daily ORDER BY device, day";
     let (out, _) = timelake(&warehouse, &["sql", "--format", "csv", create]);
-    assert_eq!(out, "rollup,rows\niot.daily,3\ndevice,peak\n1,2.5\n2,10.0\n2,11.0\n");
+    assert_eq!(out, "rollup,rows,rows_skipped\niot.daily,3,0\ndevice,peak\n1,2.5\n2,10.0\n2,11.0\n");
 
     write("2026-01-01T12:00:00Z,1,9.0\n");
     timelake(&warehouse, &["append", "iot.readings", csv_path]);
@@ -118,11 +147,38 @@ fn rollups_from_sql() {
     let (out, _) = timelake(&warehouse, &["sql", "--format", "csv", "SELECT peak FROM iot.daily WHERE device = 1"]);
     assert_eq!(out, "peak\n9.0\n");
 
+    let (out, _) = timelake(&warehouse, &["info", "iot.daily"]);
+    assert!(out.contains("rollup     of iot.readings, buckets of 1d\n") && !out.contains("not used"), "{out}");
+
+    // A rollup that can't be refreshed keeps the rows it lacks. The line of what was done is there, and other tables
+    // get their maintenance.
+    timelake(&warehouse, &["append", "iot.readings", csv_path]);
+    timelake(&warehouse, &["import", "iot.zz", csv_path, "--time-column", "time"]);
+    timelake(&warehouse, &["alter", "iot.readings", "--set", "retention=30d"]);
+    with_unknown_aggregate(&warehouse.join("iot/daily/metadata"));
+    let (out, err) = failing(&warehouse, &["maintain"]);
+    assert!(out.contains("iot.readings: compacted") && out.contains("dropped 0 partitions"), "{out}");
+    assert!(out.contains("iot.zz: compacted"), "{out}");
+    assert!(err.contains("iot.readings: rollup iot.daily was not refreshed"), "{err}");
+    assert!(err.contains("keeps 2 partitions past its retention (2026-01-01 to 2026-01-02)"), "{err}");
+
     let (out, _) = timelake(&warehouse, &["settings", "iot.readings"]);
     assert!(out.lines().any(|l| l.starts_with("rollups") && l.contains("iot.daily")), "{out}");
+    // It can still be dropped.
     timelake(&warehouse, &["sql", "DROP MATERIALIZED ROLLUP iot.daily"]);
     let (out, _) = timelake(&warehouse, &["ls"]);
-    assert_eq!(out.trim(), "iot.readings");
+    assert_eq!(out.trim(), "iot.readings\niot.zz");
+}
+
+/// Puts an aggregate this version doesn't know into the rollup's newest metadata, as a later version would.
+fn with_unknown_aggregate(metadata: &Path) {
+    let version = std::fs::read_to_string(metadata.join("version-hint.text")).unwrap();
+    let current = metadata.join(format!("v{}.metadata.json", version.trim()));
+    let whole = std::fs::read_to_string(&current).unwrap();
+    let changed = whole.replace(r#"\"function\":\"max\""#, r#"\"function\":\"later\""#);
+    assert_ne!(changed, whole);
+    std::fs::write(&current, changed).unwrap();
+    std::fs::remove_file(metadata.join("timelake-head")).unwrap();
 }
 
 /// Commits the table's metadata again without `timelake.format-version`, as Timelake 0.2 wrote it.
@@ -192,7 +248,7 @@ fn upgrade_and_rollback() {
     timelake(&warehouse, &["append", "iot.r", csv]);
 
     let (out, _) = timelake(&warehouse, &["upgrade", "--dry-run"]);
-    assert!(out.contains("iot.r: would:") && out.contains("set table format 0.1.0 → 0.3.0"), "{out}");
+    assert!(out.contains("iot.r: would:") && out.contains("set table format 0.1.0 → 0.3.1"), "{out}");
     let (out, _) = timelake(&warehouse, &["upgrade", "iot.r"]);
     let undo = out.lines().find_map(|l| l.split("undo: ").nth(1)).unwrap_or_else(|| panic!("{out}"));
     let (out, _) = timelake(&warehouse, &["upgrade", "iot.r"]);
@@ -205,9 +261,7 @@ fn upgrade_and_rollback() {
 
 /// Runs `timelake -w <warehouse> <args…>`, expecting it to fail; returns stderr.
 fn fails(warehouse: &Path, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_timelake")).arg("-w").arg(warehouse).args(args).output().unwrap();
-    assert!(!out.status.success(), "{args:?} succeeded");
-    String::from_utf8(out.stderr).unwrap()
+    failing(warehouse, args).1
 }
 
 #[test]

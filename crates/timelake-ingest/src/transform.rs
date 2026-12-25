@@ -1,21 +1,26 @@
 //! SQL processors: each replaces a batch's rows with the result of a query over them.
+//!
+//! Of two rows for one reading the later one counts, so the rows a query makes have to come out in
+//! the order of the records they are made of. SQL promises no order, and a hash join gives the rows
+//! in that of the other table. So a number is carried along with each record ([`numbered`]).
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use timelake::arrow::array::RecordBatch;
-use timelake::arrow::datatypes::SchemaRef;
+use timelake::arrow::array::{Int64Array, RecordBatch};
+use timelake::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use timelake::arrow::error::ArrowError;
 use timelake::datafusion::catalog::{
     CatalogProvider, CatalogProviderList, MemoryCatalogProvider, MemoryCatalogProviderList, MemorySchemaProvider,
 };
 use timelake::datafusion::common::JoinType;
 use timelake::datafusion::common::tree_node::TreeNodeRecursion;
-use timelake::datafusion::datasource::MemTable;
+use timelake::datafusion::datasource::{MemTable, provider_as_source};
 use timelake::datafusion::error::DataFusionError;
 use timelake::datafusion::execution::context::SQLOptions;
 use timelake::datafusion::execution::session_state::{SessionState, SessionStateBuilder};
-use timelake::datafusion::logical_expr::LogicalPlan;
-use timelake::datafusion::prelude::{DataFrame, SessionContext};
+use timelake::datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Sort, SortExpr, TableSource, Union};
+use timelake::datafusion::prelude::{DataFrame, SessionContext, ident};
 use timelake::{Lake, Session};
 
 use crate::config::ProcessorConfig;
@@ -26,14 +31,17 @@ const CATALOG: &str = "pipeline";
 const SCHEMA: &str = "public";
 /// The lake's tables, as `timelake.<namespace>.<table>`.
 const LAKE: &str = "timelake";
+/// The column with the number of the record a row is made of. No query sees it.
+const RECORD: &str = "_timelake_record";
 
 /// Why the processors gave no result.
 #[derive(Debug)]
 pub(crate) enum Failure {
-    /// A value of the rows, such as a cast that isn't possible.
+    /// A value of the rows, such as a cast that isn't possible, or a query that can't run on their
+    /// columns.
     Rows(String),
     /// Reading a lake table, so not the rows' fault: try again.
-    Table(DataFusionError),
+    Table(Box<DataFusionError>),
 }
 
 /// The pipeline's processors.
@@ -67,17 +75,23 @@ impl Transform {
 
     /// The schema `input` rows have after every processor, and whether the processors make rows of
     /// each record by itself. Or which one can't run on them.
-    pub(crate) async fn output(&self, input: SchemaRef) -> Result<(SchemaRef, bool), String> {
+    pub(crate) async fn output(&self, input: SchemaRef) -> Result<(SchemaRef, bool), Failure> {
         let (mut schema, mut by_record) = (input, true);
         for (i, query) in self.queries.iter().enumerate() {
             let none = vec![RecordBatch::new_empty(schema)];
-            let frame = self.plan(none, query).await.map_err(|e| failed(i, &e))?;
-            by_record &= keeps_records_apart(frame.logical_plan()).map_err(|e| failed(i, &e))?;
+            // Planning reads the metadata of lake tables.
+            let (written, frame) = match self.plan(none, query).await {
+                Ok(planned) => planned,
+                Err(e) if is_storage_error(&e) => return Err(Failure::Table(Box::new(e))),
+                Err(e) => return Err(Failure::Rows(failed(i, &e))),
+            };
+            by_record &= keeps_records_apart(&written).map_err(|e| Failure::Rows(failed(i, &e)))?;
             schema = Arc::new(frame.schema().as_arrow().clone());
             let mut names = HashSet::new();
             // `a.value, b.value` of a join: only one of them could be stored.
             if let Some(twice) = schema.fields().iter().find(|f| !names.insert(f.name().as_str())) {
-                return Err(format!("processor {}: column {:?} is given twice", i + 1, twice.name()));
+                let why = format!("processor {}: column {:?} is given twice", i + 1, twice.name());
+                return Err(Failure::Rows(why));
             }
         }
         Ok((schema, by_record))
@@ -89,14 +103,14 @@ impl Transform {
             rows = match self.run(rows, query).await {
                 Ok(rows) => rows,
                 Err(e) if is_data_error(&e) => return Err(Failure::Rows(failed(i, &e))),
-                Err(e) => return Err(Failure::Table(e)),
+                Err(e) => return Err(Failure::Table(Box::new(e))),
             };
         }
         Ok(rows)
     }
 
     async fn run(&self, rows: Vec<RecordBatch>, query: &str) -> Result<Vec<RecordBatch>, DataFusionError> {
-        let frame = self.plan(rows, query).await?;
+        let (_, frame) = self.plan(rows, query).await?;
         let schema = Arc::new(frame.schema().as_arrow().clone());
         let mut rows = frame.collect().await?;
         if rows.is_empty() {
@@ -106,8 +120,9 @@ impl Transform {
         Ok(rows)
     }
 
-    /// Plans `query` in a context of its own, whose `batch` is these rows.
-    async fn plan(&self, rows: Vec<RecordBatch>, query: &str) -> Result<DataFrame, DataFusionError> {
+    /// Plans `query` in a context of its own, whose `batch` is these rows. Returns it as it is
+    /// written, and ready to run.
+    async fn plan(&self, rows: Vec<RecordBatch>, query: &str) -> Result<(LogicalPlan, DataFrame), DataFusionError> {
         let catalogs = Arc::new(MemoryCatalogProviderList::new());
         let own = Arc::new(MemoryCatalogProvider::new());
         own.register_schema(SCHEMA, Arc::new(MemorySchemaProvider::new()))?;
@@ -117,9 +132,109 @@ impl Transform {
         }
         let state = SessionStateBuilder::new_from_existing(self.state.clone()).with_catalog_list(catalogs).build();
         let context = SessionContext::new_with_state(state);
+        let with_numbers = with_record_numbers(&rows)?;
         context.register_table(BATCH, Arc::new(MemTable::try_new(rows[0].schema(), vec![rows])?))?;
         let only_queries = SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
-        context.sql_with_options(query, only_queries).await
+        let (state, written) = context.sql_with_options(query, only_queries).await?.into_parts();
+        let plan = in_order_of_records(&written, &with_numbers)?;
+        Ok((written, DataFrame::new(state, plan)))
+    }
+}
+
+/// `rows` with the column [`RECORD`], in whose order they are.
+fn with_record_numbers(rows: &[RecordBatch]) -> Result<Arc<dyn TableSource>, DataFusionError> {
+    let number = Arc::new(Field::new(RECORD, DataType::Int64, false));
+    let fields: Vec<_> = rows[0].schema().fields().iter().cloned().chain([number]).collect();
+    let schema = Arc::new(Schema::new(fields));
+    let mut numbers = 0..;
+    let rows = rows.iter().map(|batch| {
+        let numbers = Int64Array::from_iter_values(numbers.by_ref().take(batch.num_rows()));
+        let columns = batch.columns().iter().cloned().chain([Arc::new(numbers) as _]);
+        RecordBatch::try_new(schema.clone(), columns.collect())
+    });
+    let rows = rows.collect::<Result<_, _>>()?;
+    let table = MemTable::try_new(schema.clone(), vec![rows])?.with_sort_order(vec![vec![ascending(ident(RECORD))]]);
+    Ok(provider_as_source(Arc::new(table)))
+}
+
+fn ascending(column: Expr) -> SortExpr {
+    column.sort(true, true)
+}
+
+/// `written` with its rows in the order of the records they are made of. A query that ends with an
+/// `ORDER BY` keeps that order, and only rows that are equal in it follow their records. One whose
+/// rows aren't made of one record each stays as it is.
+fn in_order_of_records(written: &LogicalPlan, batch: &Arc<dyn TableSource>) -> Result<LogicalPlan, DataFusionError> {
+    let Some(plan) = numbered(written, batch)? else { return Ok(written.clone()) };
+    let mut ordered = LogicalPlanBuilder::from(plan);
+    if !ends_with_order_by(written) {
+        let number = record_number(ordered.plan())?;
+        ordered = ordered.sort([ascending(number)])?;
+    }
+    ordered.project(written.schema().columns().into_iter().map(Expr::Column))?.build()
+}
+
+/// `plan` with the column [`RECORD`] after its own, which it reads from `batch`. `None` if a row
+/// can be made of several records, as by an aggregate or `DISTINCT`, or of none.
+fn numbered(plan: &LogicalPlan, batch: &Arc<dyn TableSource>) -> Result<Option<LogicalPlan>, DataFusionError> {
+    let inputs = match plan {
+        LogicalPlan::TableScan(scan) if is_batch(plan) => {
+            return LogicalPlanBuilder::scan(scan.table_name.clone(), batch.clone(), None)?.build().map(Some);
+        }
+        LogicalPlan::Projection(_)
+        | LogicalPlan::Filter(_)
+        | LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Unnest(_)
+        | LogicalPlan::Window(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::Union(_) => {
+            plan.inputs().into_iter().map(|input| numbered(input, batch)).collect::<Result<Option<Vec<_>>, _>>()?
+        }
+        LogicalPlan::Join(join) => {
+            let (left, right) = passed_on(join.join_type);
+            let left = if left { numbered(&join.left, batch)? } else { None };
+            let right = if right { numbered(&join.right, batch)? } else { None };
+            match (left, right) {
+                (Some(left), None) => Some(vec![left, join.right.as_ref().clone()]),
+                (None, Some(right)) => Some(vec![join.left.as_ref().clone(), right]),
+                // Both sides are the batch: a row is made of two records.
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let Some(mut inputs) = inputs else { return Ok(None) };
+    let mut expressions = plan.expressions();
+    match plan {
+        LogicalPlan::Projection(_) => expressions.push(record_number(&inputs[0])?),
+        LogicalPlan::Sort(sort) => {
+            let number = ascending(record_number(&inputs[0])?);
+            let expr = sort.expr.iter().cloned().chain([number]).collect();
+            return Ok(Some(LogicalPlan::Sort(Sort { expr, input: Arc::new(inputs.remove(0)), fetch: sort.fetch })));
+        }
+        // With new expressions, its columns would get the name of the first input's table, as they never
+        // have it.
+        LogicalPlan::Union(_) => {
+            let inputs = inputs.into_iter().map(Arc::new).collect();
+            return Union::try_new_with_loose_types(inputs).map(|union| Some(LogicalPlan::Union(union)));
+        }
+        _ => {}
+    }
+    plan.with_new_exprs(expressions, inputs).map(Some)
+}
+
+/// The column [`RECORD`] of what `plan` returns.
+fn record_number(plan: &LogicalPlan) -> Result<Expr, DataFusionError> {
+    Ok(Expr::Column(plan.schema().qualified_field_with_unqualified_name(RECORD)?.into()))
+}
+
+fn ends_with_order_by(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Sort(_) => true,
+        // `ORDER BY` a column that isn't selected, and `LIMIT`.
+        LogicalPlan::Projection(_) | LogicalPlan::Limit(_) => plan.inputs().into_iter().all(ends_with_order_by),
+        _ => false,
     }
 }
 
@@ -130,7 +245,26 @@ fn failed(processor: usize, e: &DataFusionError) -> String {
 /// Whether the values of the rows made a query fail (a cast, a division by zero), rather than
 /// reading a table it joins.
 fn is_data_error(e: &DataFusionError) -> bool {
-    matches!(e.find_root(), DataFusionError::ArrowError(..) | DataFusionError::Execution(_))
+    match e.find_root() {
+        DataFusionError::Execution(_) => true,
+        DataFusionError::ArrowError(e, _) => matches!(
+            **e,
+            ArrowError::CastError(_)
+                | ArrowError::ParseError(_)
+                | ArrowError::ComputeError(_)
+                | ArrowError::DivideByZero
+                | ArrowError::ArithmeticOverflow(_)
+                | ArrowError::InvalidArgumentError(_)
+                | ArrowError::OffsetOverflowError(_)
+        ),
+        _ => false,
+    }
+}
+
+/// Whether reading the lake failed, which may work the next time.
+fn is_storage_error(e: &DataFusionError) -> bool {
+    use DataFusionError as E;
+    matches!(e.find_root(), E::ObjectStore(_) | E::IoError(_) | E::External(_) | E::ParquetError(_))
 }
 
 /// Whether a query makes rows of each record by itself, so that half a batch gives that half of the
@@ -153,16 +287,22 @@ fn passes_records(plan: &LogicalPlan) -> bool {
         | LogicalPlan::Filter(_)
         | LogicalPlan::SubqueryAlias(_)
         | LogicalPlan::Unnest(_) => plan.inputs().into_iter().any(passes_records),
-        // The other side is a lake table, and its rows without a match would come once per half.
-        LogicalPlan::Join(join) => match join.join_type {
-            JoinType::Inner => passes_records(&join.left) || passes_records(&join.right),
-            JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => passes_records(&join.left),
-            JoinType::Right | JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => {
-                passes_records(&join.right)
-            }
-            JoinType::Full => false,
-        },
+        LogicalPlan::Join(join) => {
+            let (left, right) = passed_on(join.join_type);
+            (left && passes_records(&join.left)) || (right && passes_records(&join.right))
+        }
         _ => false,
+    }
+}
+
+/// Whether each row of a join is made of one on its left side, and of one on its right side. Rows of
+/// the other side without a match would come once for each half of a batch, and belong to no record.
+fn passed_on(join: JoinType) -> (bool, bool) {
+    match join {
+        JoinType::Inner => (true, true),
+        JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => (true, false),
+        JoinType::Right | JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => (false, true),
+        JoinType::Full => (false, false),
     }
 }
 
@@ -175,7 +315,10 @@ fn is_batch(plan: &LogicalPlan) -> bool {
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
-    use timelake::TableOptions;
+    use timelake::arrow::array::{ArrayRef, AsArray, Float64Array};
+    use timelake::arrow::compute::concat_batches;
+    use timelake::arrow::datatypes::Float64Type;
+    use timelake::{AppendOptions, TableOptions};
 
     use super::*;
 
@@ -221,5 +364,86 @@ mod tests {
                 assert_eq!(transform.output(schema.clone()).await.unwrap().1, expected, "{query}");
             }
         }
+    }
+
+    /// Rows with a `site` each, and their own number, from 1 on, as `n`.
+    fn records(sites: &[i64]) -> RecordBatch {
+        let n = (1..=sites.len()).map(|n| f64::from(u32::try_from(n).unwrap()));
+        let schema = timelake::parse_schema("site:long, n:double").unwrap();
+        let columns: Vec<ArrayRef> =
+            vec![Arc::new(Int64Array::from(sites.to_vec())), Arc::new(Float64Array::from_iter_values(n))];
+        RecordBatch::try_new(schema, columns).unwrap()
+    }
+
+    /// The later of two rows for one reading counts, so rows follow their records also where a plan
+    /// would give them in the order of another table, or in none.
+    #[tokio::test]
+    async fn rows_follow_the_records_they_are_made_of() {
+        let dir = TempDir::new().unwrap();
+        let lake = Lake::open(&dir.path().display().to_string(), std::collections::HashMap::new()).unwrap();
+        let sites = records(&(0..200).collect::<Vec<_>>());
+        for (name, copies) in [("iot.site", 1), ("iot.twice", 2)] {
+            let table = lake.create_table(name, &sites.schema(), TableOptions::default()).await.unwrap();
+            table.append(&vec![sites.clone(); copies], AppendOptions::default()).await.unwrap();
+        }
+        // Whether the batch or the table is larger decides on the plan of a join. The site of each
+        // record is lower than that of the one before, or as high.
+        let few = records(&[150, 90, 90, 90, 20, 3]);
+        let many = records(&(0..3_000).rev().map(|i| i / 20).collect::<Vec<_>>());
+        let queries = [
+            ("SELECT n FROM batch", 1),
+            ("SELECT b.n FROM batch b JOIN timelake.iot.site s ON s.site = b.site", 1),
+            ("SELECT b.n FROM timelake.iot.site s JOIN batch b ON s.site = b.site", 1),
+            ("SELECT b.n FROM batch b LEFT JOIN timelake.iot.site s USING (site)", 1),
+            ("SELECT b.n FROM timelake.iot.site s RIGHT JOIN batch b ON s.site = b.site", 1),
+            ("SELECT b.n FROM batch b LEFT JOIN timelake.iot.site s ON s.site = b.site AND s.site > 1000", 1),
+            ("SELECT b.n FROM batch b JOIN timelake.iot.twice s ON s.site = b.site", 2),
+            ("SELECT n FROM batch WHERE site IN (SELECT site FROM timelake.iot.site)", 1),
+            ("SELECT n FROM batch WHERE site NOT IN (SELECT -1 - site FROM timelake.iot.site)", 1),
+            (
+                "WITH b AS (SELECT site, n FROM batch WHERE n > 0) SELECT b.n FROM b JOIN timelake.iot.site s \
+                 ON s.site = b.site JOIN timelake.iot.site t ON t.site = s.site",
+                1,
+            ),
+            ("SELECT b.n FROM batch b JOIN (SELECT site, max(n) AS top FROM batch GROUP BY site) t USING (site)", 1),
+            ("SELECT n, sum(n) OVER (PARTITION BY site ORDER BY n DESC) AS total FROM batch", 1),
+            ("SELECT n, site FROM batch UNION ALL SELECT n, 0.5 FROM batch", 2),
+            ("SELECT unnest([n, n]) AS n FROM batch", 2),
+            // Equal rows of an `ORDER BY` follow their records too.
+            ("SELECT n FROM batch ORDER BY n > 0", 1),
+            ("SELECT n FROM batch ORDER BY n * 0 LIMIT 100000", 1),
+        ];
+        for (query, copies) in queries {
+            for records in [&few, &many] {
+                let half = records.num_rows() / 2;
+                let batches = vec![records.slice(0, half), records.slice(half, half)];
+                let transform = Transform::new(&lake, &[ProcessorConfig::Sql(query.into())]);
+                let rows = transform.apply(batches).await.unwrap();
+                let rows = concat_batches(&rows[0].schema(), &rows).unwrap();
+                let found = rows.column_by_name("n").unwrap().as_primitive::<Float64Type>().values().to_vec();
+                assert_eq!(found.len(), copies * records.num_rows(), "{query}");
+                assert!(found.is_sorted(), "{query}: {found:?}");
+            }
+        }
+
+        // What the query asks for comes first.
+        let own = "SELECT n FROM batch ORDER BY site, n > 100";
+        let rows = Transform::new(&lake, &[ProcessorConfig::Sql(own.into())]).apply(vec![few]).await.unwrap();
+        let found: Vec<f64> =
+            rows.iter().flat_map(|r| r.column(0).as_primitive::<Float64Type>().values().to_vec()).collect();
+        assert_eq!(found, [6.0, 5.0, 2.0, 3.0, 4.0, 1.0]);
+    }
+
+    /// The number of a record is nobody's column.
+    #[tokio::test]
+    async fn a_query_doesnt_see_the_number_of_a_record() {
+        let dir = TempDir::new().unwrap();
+        let lake = Lake::open(&dir.path().display().to_string(), std::collections::HashMap::new()).unwrap();
+        let transform = |query: &str| Transform::new(&lake, &[ProcessorConfig::Sql(query.into())]);
+        let schema = records(&[]).schema();
+        let (all, _) = transform("SELECT * FROM (SELECT * FROM batch) b").output(schema.clone()).await.unwrap();
+        assert_eq!(all.fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["site", "n"]);
+        let named = transform("SELECT _timelake_record FROM batch").output(schema).await;
+        assert!(matches!(named, Err(Failure::Rows(_))), "{named:?}");
     }
 }

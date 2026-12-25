@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 import duckdb
 import polars as pl
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from conftest import SCHEMA, START, readings
 
@@ -67,6 +68,17 @@ def test_tables_lists_qualified_names(lake: timelake.Lake) -> None:
 def test_drop_table_removes_it(lake: timelake.Lake, table: timelake.Table) -> None:
     lake.drop_table(table.name)
     assert lake.tables() == []
+
+
+def test_files_of_another_program_are_not_dropped(lake: timelake.Lake, tmp_path: Path) -> None:
+    file = tmp_path / "warehouse" / "iot" / "exports" / "readings.parquet"
+    file.parent.mkdir(parents=True)
+    pq.write_table(readings(), file)
+    with pytest.raises(ValueError, match=r"files of another program, which stay, such as .*readings\.parquet"):
+        lake.drop_table("iot.exports")
+    with pytest.raises(ValueError, match="another program's files are where the table would be"):
+        lake.create_table("iot.exports", SCHEMA)
+    assert pq.read_table(file) == readings()
 
 
 def test_table_opens_latest_version(lake: timelake.Lake, table: timelake.Table) -> None:
@@ -175,6 +187,34 @@ def test_refresh_follows_a_recreated_table(lake: timelake.Lake, table: timelake.
     assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": appends + 1}]
 
 
+def test_a_handle_goes_on_from_the_newest_version_after_an_unknown_outcome(tmp_path: Path) -> None:
+    """A handle at version 1 commits version 2 once more, whose metadata file expiry has deleted.
+
+    Nothing in the table tells whether that commit is in it, but the next one has to work.
+    """
+    lake = timelake.Lake(str(tmp_path))
+    settings = {
+        "timelake.max-snapshots": "3",
+        "timelake.min-snapshots": "1",
+        "write.metadata.previous-versions-max": "4",
+    }
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", properties=settings)
+    other = timelake.Lake(lake.location).table(table.name)
+    first = tmp_path / "iot/readings/metadata/v1.metadata.json"
+    metadata = first.read_bytes()
+    for minute in range(12):
+        other.append(readings(START + dt.timedelta(minutes=minute), minutes=1, devices=1))
+    other.maintain()
+    assert not first.exists()
+    first.write_bytes(metadata)  # as if the delete hadn't arrived yet
+    batch = readings(START + dt.timedelta(hours=1), minutes=1, devices=1)
+    with pytest.raises(RuntimeError, match="commit outcome unknown"):
+        table.append(batch, batch_id="one")
+    assert table.version == other.version
+    assert table.append(batch, batch_id="one")["version"] > other.version
+    assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 13}]
+
+
 def test_sql_resolves_unqualified_names_in_namespace(lake: timelake.Lake, table: timelake.Table) -> None:
     table.append(readings())
     assert lake.sql("SELECT count(*) AS n FROM readings", namespace="iot").to_pylist() == [{"n": 300}]
@@ -205,6 +245,17 @@ def test_maintain_compacts_partitions(table: timelake.Table) -> None:
     table.append(readings(), maintain=False)
     table.append(readings(START + dt.timedelta(hours=1)), maintain=False)
     assert table.maintain(expire=False)["partitions_compacted"] == 1
+
+
+def test_maintain_starts_from_the_newest_version(lake: timelake.Lake, table: timelake.Table) -> None:
+    """A handle that others have left behind maintains the table as it is now, and moves there."""
+    table.append(readings(), maintain=False)
+    table.append(readings(START + dt.timedelta(hours=1)), maintain=False)
+    other = timelake.Lake(lake.location).table("iot.readings")
+    assert other.maintain()["files_rewritten"] == 2
+    other.append(readings(START + dt.timedelta(hours=2)), maintain=False)
+    assert table.maintain()["files_rewritten"] == 2
+    assert table.version > other.version
 
 
 def test_maintain_report_has_documented_keys(table: timelake.Table) -> None:
@@ -238,7 +289,7 @@ def test_upgrade_and_rollback(lake: timelake.Lake) -> None:
     version = table.info()["version"]
 
     plan = table.upgrade(dry_run=True)
-    assert plan["steps"][0] == "set table format 0.1.0 → 0.3.0"
+    assert plan["steps"][0] == "set table format 0.1.0 → 0.3.1"
     assert table.info()["version"] == version
     report = table.upgrade()
     assert report["steps"] == plan["steps"]
@@ -361,10 +412,13 @@ def test_rollups_from_sql(lake: timelake.Lake, table: timelake.Table) -> None:
         "SELECT device, time_bucket(INTERVAL '1 hour', time) AS hour, avg(value) AS mean, count(*) AS n "
         "FROM iot.readings GROUP BY device, hour"
     )
-    assert created.to_pylist() == [{"rollup": "iot.hourly", "rows": 4}], "2 devices × 2 hours"
+    assert created.to_pylist() == [{"rollup": "iot.hourly", "rows": 4, "rows_skipped": 0}], "2 devices × 2 hours"
     hourly = lake.sql("SELECT device, hour, mean, n FROM iot.hourly ORDER BY device, hour").to_pylist()
     expected = [(0, 30.5, 60), (0, 90.5, 60), (1, 30.5, 60), (1, 90.5, 60)]
     assert [(r["device"], r["mean"], r["n"]) for r in hourly] == expected
+    rollup = lake.table("iot.hourly").info()["rollup"]
+    assert rollup == {"source": "iot.readings", "bucket": "1h", "problem": None}
+    assert table.info()["rollup"] is None
 
     # The same query on the raw table is answered from the rollup, with the same rows.
     query = (
@@ -377,9 +431,118 @@ def test_rollups_from_sql(lake: timelake.Lake, table: timelake.Table) -> None:
 
     table.append(readings(minutes=1, devices=1, value=100.0), maintain=False)
     report = table.maintain(compact=False, expire=False)
-    assert (report["rollups_refreshed"], report["rollup_rows"]) == (1, 2)
+    assert (report["rollups_refreshed"], report["rollup_rows"], report["rollup_rows_skipped"]) == (1, 2, 0)
     assert lake.sql("DROP MATERIALIZED ROLLUP iot.hourly").num_rows == 1
     assert lake.tables() == ["iot.readings"]
+
+
+def test_a_rollup_that_cannot_be_refreshed(lake: timelake.Lake, table: timelake.Table) -> None:
+    table.append(readings())
+    lake.sql(
+        "CREATE MATERIALIZED ROLLUP iot.hourly AS SELECT time_bucket(INTERVAL '1 hour', time) AS hour, count(*) AS n "
+        "FROM iot.readings GROUP BY hour"
+    )
+    table.append(readings(minutes=1, value=100.0), maintain=False)
+    yesterday = dt.datetime.now(dt.UTC) - dt.timedelta(days=1)
+    for value in (1.0, 2.0):
+        table.append(readings(yesterday, minutes=1, value=value), maintain=False)
+    table.set_properties({"retention": "30d"})
+    warehouse = Path(urlparse(lake.location).path)
+    metadata = warehouse / "iot/hourly/metadata"
+    current = metadata / f"v{lake.table('iot.hourly').version}.metadata.json"
+    text = current.read_text()
+    changed = text.replace(r"\"function\":\"count", r"\"function\":\"later")
+    assert changed != text
+    current.write_text(changed)
+    (metadata / "timelake-head").unlink()
+
+    table = timelake.Lake(str(warehouse)).table("iot.readings")
+    with pytest.raises(
+        timelake.RollupError, match=r"iot\.hourly was not refreshed.*partition 2026-01-01 past its"
+    ) as raised:
+        table.maintain()
+    report = raised.value.report
+    # Of the two partitions, the one past the retention stays as it is.
+    assert (report["partitions_dropped"], report["partitions_compacted"], report["rollups_refreshed"]) == (0, 1, 0)
+
+    done = table.append(readings(minutes=1, value=200.0))
+    assert done["rows"] == 5
+    assert "iot.hourly was not refreshed" in done["maintenance_error"]
+    assert done["maintenance"]["partitions_dropped"] == 0
+
+
+def test_a_rollup_that_cannot_be_refreshed_after_an_unknown_outcome(tmp_path: Path) -> None:
+    """The handle goes on from the newest version after both errors, and the second one keeps its report."""
+    lake = timelake.Lake(str(tmp_path))
+    settings = {
+        "timelake.max-snapshots": "3",
+        "timelake.min-snapshots": "1",
+        "write.metadata.previous-versions-max": "4",
+    }
+    lake.create_table("iot.readings", SCHEMA, time_column="time", properties=settings)
+    lake.sql(
+        "CREATE MATERIALIZED ROLLUP iot.hourly AS SELECT time_bucket(INTERVAL '1 hour', time) AS hour, count(*) AS n "
+        "FROM iot.readings GROUP BY hour"
+    )
+    table = timelake.Lake(str(tmp_path)).table("iot.readings")
+    start = tmp_path / f"iot/readings/metadata/v{table.version}.metadata.json"
+    metadata = start.read_bytes()
+    other = timelake.Lake(str(tmp_path)).table("iot.readings")
+    for minute in range(12):
+        other.append(readings(START + dt.timedelta(minutes=minute), minutes=1, devices=1))
+    other.maintain()
+    assert not start.exists()
+    start.write_bytes(metadata)  # as if the delete hadn't arrived yet
+
+    batch = readings(START + dt.timedelta(hours=1), minutes=1, devices=1)
+    with pytest.raises(RuntimeError, match="commit outcome unknown"):
+        table.append(batch, batch_id="one", maintain=False)
+    assert table.version == other.version
+    table.append(batch, batch_id="one", maintain=False)
+    appended = table.version
+
+    rollup = tmp_path / "iot/hourly/metadata"
+    current = rollup / f"v{timelake.Lake(str(tmp_path)).table('iot.hourly').version}.metadata.json"
+    text = current.read_text()
+    changed = text.replace(r"\"function\":\"count", r"\"function\":\"later")
+    assert changed != text
+    current.write_text(changed)
+    (rollup / "timelake-head").unlink()
+    with pytest.raises(timelake.RollupError, match=r"iot\.hourly was not refreshed") as raised:
+        table.maintain()
+    report = raised.value.report
+    assert (report["partitions_compacted"], report["rollups_refreshed"]) == (1, 0)
+    newest = timelake.Lake(str(tmp_path)).table("iot.readings").version
+    assert appended < table.version == newest
+
+    later = readings(START + dt.timedelta(hours=2), minutes=1, devices=1)
+    assert table.append(later, maintain=False)["version"] > newest
+    settled = timelake.Lake(str(tmp_path), settings={"rollup_routing": "false"})
+    assert settled.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 14}]
+
+
+def test_a_rollup_that_is_behind_answers_like_the_raw_table(lake: timelake.Lake, table: timelake.Table) -> None:
+    """The reader looks for a newer rollup once an hour, and another lake, as in another process, refreshes it."""
+    table.set_properties({"version_check_interval": "0s"})
+    table.append(readings(minutes=120, devices=2))
+    hourly = "time_bucket(INTERVAL '1 hour', time) AS hour, sum(value) AS total, count(value) AS n FROM iot.readings"
+    lake.sql(
+        f"CREATE MATERIALIZED ROLLUP iot.hourly AS SELECT device, {hourly} GROUP BY device, hour "
+        "WITH (version_check_interval = '1h')"
+    )
+    root = table.location.rsplit("/iot/", 1)[0]
+    reader, unrouted = timelake.Lake(root), timelake.Lake(root, settings={"rollup_routing": "false"})
+    query, own = f"SELECT device, {hourly} GROUP BY 1, 2 ORDER BY 1, 2", "SELECT sum(total) AS s FROM iot.hourly"
+    before = reader.sql(own).to_pylist()
+    for value in (500.0, 900.0):
+        table.append(readings(minutes=60, devices=1, value=value), maintain=False)
+        for refreshed in (False, True):
+            if refreshed:
+                lake.sql("REFRESH MATERIALIZED ROLLUP iot.hourly")
+            assert any("hourly" in step for step in reader.sql(f"EXPLAIN {query}").column("plan").to_pylist())
+            assert reader.sql(query).to_pylist() == unrouted.sql(query).to_pylist()
+    assert reader.sql(own).to_pylist() == before, "the rollup's own table is read as it was"
+    assert lake.sql(own).to_pylist() != before
 
 
 def test_sql_with_stats(table: timelake.Table) -> None:

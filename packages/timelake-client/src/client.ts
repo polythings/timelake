@@ -29,6 +29,7 @@ import {
   headUri,
   heapPeakBytes,
   hintUri,
+  isDropped,
   memoryBytes,
   metadataUri,
   tableLocation,
@@ -126,6 +127,7 @@ export interface TableInfo {
   retention: string | null
   properties: Record<string, string>
   currentSnapshot: SnapshotInfo | null
+  /** The object with the newest row of each series, if the table has one that can be relied on. */
   lastValueIndex: string | null
   snapshotCount: number
   /** Newest first, at most 50. */
@@ -173,6 +175,9 @@ export interface QueryStats {
 // --- helpers ---------------------------------------------------------------------------------------
 
 const DEFAULT_CONCURRENCY = 16
+
+/** The size limit of the marker of a dropped table (`Dropped::MAX_BYTES` in `timelake-format`): metadata is longer. */
+const MAX_MARKER_BYTES = 512
 
 const optionalMicros = (t: TimeInput | undefined) => (t === undefined ? undefined : timeMicros(t))
 
@@ -247,10 +252,10 @@ class Requests {
 }
 
 /** Runs a query over one Parquet file held in memory (the last-value index). */
-function queryWholeFile(bytes: Uint8Array, spec: object): unknown[] {
+function queryWholeFile(table: WasmTable, path: string, bytes: Uint8Array, spec: object): unknown[] {
   const query = new Query(spec)
   try {
-    const file = new ParquetFile(bytes.length, bytes)
+    const file = table.openFile(path, bytes.length, bytes) as ParquetFile
     try {
       file.plan(spec)
       file.addRange(0, bytes)
@@ -392,18 +397,21 @@ export class TableHandle<T = Row> {
     return this.keep(this.newestFrom(version, requests))
   }
 
-  /** Makes `loaded` the version later calls reuse. */
+  /**
+   * Makes `loaded` the version later calls reuse, unless it can't be loaded, or its check for a newer
+   * version fails: the calls waiting for either get the error, and the next one loads the table again.
+   */
   private keep(loaded: Promise<Loaded>): Promise<Loaded> {
     this.loadedAt = Date.now()
     this.checkIntervalMs = undefined
-    loaded.then(
-      (l) => {
-        if (this.loaded === loaded) this.checkIntervalMs = l.info.versionCheckIntervalMs
-      },
-      () => {
-        if (this.loaded === loaded) this.loaded = null
-      },
-    )
+    const drop = () => {
+      if (this.loaded === loaded) this.loaded = null
+    }
+    // First in line on both promises: dropped before a caller has the error and can ask again.
+    loaded.then((l) => {
+      if (this.loaded === loaded) this.checkIntervalMs = l.info.versionCheckIntervalMs
+      l.stale.catch(drop)
+    }, drop)
     this.loaded = loaded
     return loaded
   }
@@ -412,9 +420,11 @@ export class TableHandle<T = Row> {
    * Loads the current version: from the table's head object (`metadata/timelake-head`: metadata,
    * files, and when they fit the last-value index and file footers) when it has one, checked for
    * a newer version while the first query runs; otherwise through the version hint, metadata,
-   * manifest list and manifests.
+   * manifest list and manifests. Only versions after `dropped` count, the marker of a table that was
+   * dropped, if one was found: the first versions of the next table may have expired, so that no
+   * request for the number after the marker finds it, but its head and its hint name a later one.
    */
-  private async fetchVersion(requests: Requests): Promise<Loaded> {
+  private async fetchVersion(requests: Requests, dropped = 0): Promise<Loaded> {
     ensureWasm()
     const [head, hintResponse] = await Promise.all([
       requests.open(headUri(this.location)),
@@ -427,9 +437,10 @@ export class TableHandle<T = Row> {
       throw new Error(`${this.name}: bad version hint ${JSON.stringify(hint)}`)
     }
     if (head) {
-      const loaded = this.fromHead(await requests.read(head), hinted, requests)
+      const loaded = this.fromHead(await requests.read(head), hinted, dropped, requests)
       if (loaded) return loaded
     }
+    if (dropped > 0 && (hinted ?? 0) <= dropped) throw new Error(`${this.name}: the table was dropped`)
     if (hinted === undefined) {
       throw new Error(`${this.name}: table not found (no head or version hint; HTTP 403 or 404 for both)`)
     }
@@ -488,7 +499,9 @@ export class TableHandle<T = Row> {
       response = await requests.open(this.metadataUrl(version))
     }
     if (!response) return undefined
-    const wasm = new WasmTable(new TextDecoder().decode(await requests.read(response)))
+    const metadata = new TextDecoder().decode(await requests.read(response))
+    if (metadata.length <= MAX_MARKER_BYTES && isDropped(metadata)) return this.fetchVersion(requests, version)
+    const wasm = new WasmTable(metadata)
     let manifests: string[] = []
     try {
       if (wasm.manifestList) {
@@ -509,8 +522,16 @@ export class TableHandle<T = Row> {
     }
   }
 
-  /** The version a head describes; `undefined` if it can't be read here or the hint is newer. */
-  private fromHead(bytes: Uint8Array, hinted: number | undefined, requests: Requests): Loaded | undefined {
+  /**
+   * The version a head describes; `undefined` if it can't be read here, the hint is newer, or it isn't
+   * after `dropped`.
+   */
+  private fromHead(
+    bytes: Uint8Array,
+    hinted: number | undefined,
+    dropped: number,
+    requests: Requests,
+  ): Loaded | undefined {
     let wasm: WasmTable
     try {
       wasm = WasmTable.fromHead(bytes)
@@ -518,7 +539,7 @@ export class TableHandle<T = Row> {
       return undefined // a format or layout this reader doesn't know
     }
     const version = wasm.version
-    if (version === undefined || (hinted !== undefined && hinted > version)) {
+    if (version === undefined || version <= dropped || (hinted !== undefined && hinted > version)) {
       wasm.free()
       return undefined
     }
@@ -595,7 +616,7 @@ export class TableHandle<T = Row> {
             let tail = await requests.bytes(path, [Math.max(0, size - prefetch), size])
             const footer = ParquetFile.footerLength(tail)
             if (footer > tail.length) tail = await requests.bytes(path, [size - footer, size])
-            file = new ParquetFile(size, tail)
+            file = wasm.openFile(path, size, tail) as ParquetFile
           }
           opened[i] = file
           const ranges = file.plan(spec) as [number, number][]
@@ -652,7 +673,7 @@ export class TableHandle<T = Row> {
       // The index came with the head, or it is one small file.
       const inline = wasm.queryLastValues(spec)
       if (inline !== undefined) return JSON.parse(inline) as unknown[]
-      return queryWholeFile(await requests.bytes(index), spec)
+      return queryWholeFile(wasm, index, await requests.bytes(index), spec)
     })
     return this.validate(rows, opts.columns)
   }
@@ -717,6 +738,8 @@ function zodType(icebergType: string): string {
       return "z.number()"
     case "boolean":
       return "z.boolean()"
+    case "nested":
+      return "z.unknown()"
     default:
       return "z.string()"
   }

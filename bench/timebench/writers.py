@@ -24,6 +24,7 @@ import pyarrow as pa
 
 from timebench import BENCH, meta
 from timebench.cost import PRICES, requests_cost
+from timebench.process import end_with_parent
 from timebench.results import append_jsonl
 from timebench.s3 import S3Endpoint
 from timebench.systems import package_versions, store_options
@@ -255,6 +256,7 @@ class Writer:
 
 def write(job: Job, number: int, results: Queue[Appends]) -> None:
     """One writer process: appends until the time is up, then reports."""
+    end_with_parent()
     writer = Writer(job, number)
     try:
         writer.run()
@@ -383,6 +385,7 @@ def run(target: Target, cases: Sequence[Case], config: BenchConfig, ttfb_ms: int
         "dirty": meta.dirty(),
         "machine": meta.machine(config.machine),
         "versions": package_versions("timelake"),
+        "build": meta.build(meta.library()),
         "rows_per_batch": cases[0].rows,
         "series_per_writer": cases[0].series,
         "redeliver": cases[0].redeliver,

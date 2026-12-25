@@ -13,15 +13,17 @@
 //!    push them to the query in that order, so that of two rows with the same key and time the
 //!    later write wins.
 //! 3. Per file: `table.openFile(path, size)` if the head carried its footer; otherwise fetch the
-//!    tail, `new ParquetFile(size, tail)` (call `ParquetFile.footerLength`
-//!    first if the tail might be short), `file.plan(query)` returns byte ranges, fetch them,
-//!    `file.addRange(start, bytes)`, then `query.push(file)`.
+//!    tail, `table.openFile(path, size, tail)` (call `ParquetFile.footerLength` first if the tail
+//!    might be short). Then `file.plan(query)` returns byte ranges, fetch them,
+//!    `file.addRange(start, bytes)`, and `query.push(file)`. The table's columns are found in the
+//!    file by their Iceberg field ids.
 //! 4. `query.finish()` returns the result as a JSON string.
 //!
 //! The same steps are available to Rust through [`TableMeta`], [`plan_files`], [`FileReader`] and
 //! [`Collector`].
 
 mod aggregate;
+mod columns;
 mod error;
 mod file;
 mod filter;
@@ -45,12 +47,13 @@ use timelake_format::iceberg::ManifestFile;
 use wasm_bindgen::prelude::*;
 
 pub use aggregate::bucket_start;
+pub use columns::FileColumns;
 pub use error::{Error, Result};
 pub use file::{COALESCE_GAP, FileReader, coalesce, footer_len};
 pub use head::Head;
 pub use layout::{
-    footer_prefetch_bytes, head_uri, hint_uri, metadata_uri, metadata_version, parse_duration_micros, parse_table_name,
-    table_location, tables_index_uri,
+    footer_prefetch_bytes, head_uri, hint_uri, is_dropped, metadata_uri, metadata_version, parse_duration_micros,
+    parse_table_name, table_location, tables_index_uri,
 };
 pub use meta::{DataFile, Field, SnapshotInfo, TableMeta, data_manifests, parse_manifest};
 pub use prune::plan_files;
@@ -310,22 +313,30 @@ impl Table {
     }
 
     /// Runs `query` on the last-value index the head carried; returns the result as a JSON array
-    /// string, or undefined when the index wasn't in the head.
+    /// string, or undefined when the index wasn't in the head. Throws for a column that the table
+    /// doesn't have, also if the index wasn't in the head: a filter on it would match nothing.
     #[wasm_bindgen(js_name = queryLastValues)]
     pub fn query_last_values(&self, query: &JsValue) -> Result<Option<String>, JsValue> {
-        let Some(batch) = &self.last_values else { return Ok(None) };
         let spec = parse_query(query)?;
-        spec.check_columns(&self.meta.schema)?;
+        self.meta.check_columns(&spec)?;
+        let Some(batch) = &self.last_values else { return Ok(None) };
         let mut collector = Collector::new(spec)?;
         collector.push_batch(batch)?;
         Ok(Some(collector.finish()?))
     }
 
-    /// Opens a data file from the footer the head carried; undefined if it didn't carry one.
+    /// Opens the data file or last-value index at `path`, of `size` bytes, from its `tail`: the last
+    /// `ParquetFile.footerLength` bytes or more. Without a `tail`, from the footer the head carried;
+    /// undefined if it didn't carry one.
     #[wasm_bindgen(js_name = openFile)]
-    pub fn open_file(&self, path: &str, size: f64) -> Result<Option<ParquetFile>, JsValue> {
-        let Some(footer) = self.footers.get(path) else { return Ok(None) };
-        Ok(Some(ParquetFile { reader: FileReader::from_footer(byte_offset(size)?, footer)? }))
+    pub fn open_file(&self, path: &str, size: f64, tail: Option<Vec<u8>>) -> Result<Option<ParquetFile>, JsValue> {
+        let size = byte_offset(size)?;
+        let reader = match (tail, self.footers.get(path)) {
+            (Some(tail), _) => FileReader::new(&self.meta, path, size, &tail)?,
+            (None, Some(footer)) => FileReader::from_footer(&self.meta, path, size, footer)?,
+            (None, None) => return Ok(None),
+        };
+        Ok(Some(ParquetFile { reader }))
     }
 
     /// Contract, schema and snapshot summary (a plain object).
@@ -373,11 +384,11 @@ impl Table {
     }
 
     /// Data files that may contain rows matching `query`, in the same shape as `files()`. Throws
-    /// for a query naming a column the table doesn't have.
+    /// for a query naming a column the table doesn't have, and if the key columns can't be told.
     #[wasm_bindgen(js_name = planFiles)]
     pub fn plan_files(&self, query: &JsValue) -> Result<JsValue, JsValue> {
         let spec = parse_query(query)?;
-        spec.check_columns(&self.meta.schema)?;
+        self.meta.check(&spec)?;
         let files = prune::plan_files(&self.files, &spec);
         to_js(&files.into_iter().map(FileView::from).collect::<Vec<_>>())
     }
@@ -398,16 +409,10 @@ impl ParquetFile {
         Ok(footer_len(tail)? as f64)
     }
 
-    /// `tail` must contain the whole footer (the last `footerLength` bytes or more).
-    #[wasm_bindgen(constructor)]
-    pub fn new(size: f64, tail: &[u8]) -> Result<ParquetFile, JsValue> {
-        Ok(ParquetFile { reader: FileReader::new(byte_offset(size)?, tail)? })
-    }
-
     /// Selects row groups and columns for `query`; returns the byte ranges to fetch,
     /// `[[start, end), …]`.
     pub fn plan(&mut self, query: &JsValue) -> Result<JsValue, JsValue> {
-        let ranges = self.reader.plan(&parse_query(query)?);
+        let ranges = self.reader.plan(&parse_query(query)?)?;
         to_js(&ranges.into_iter().map(|r| [r.start as f64, r.end as f64]).collect::<Vec<_>>())
     }
 

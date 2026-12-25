@@ -1,21 +1,24 @@
 //! `timelake`: create, load, query, and maintain Timelake tables.
 
+mod ahead;
 mod bench;
+mod files;
 mod info;
 mod load;
 mod settings;
+mod text;
 
 use std::io::{Read, Write};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use timelake::arrow::array::RecordBatch;
 use timelake::arrow::datatypes::SchemaRef;
 use timelake::datafusion::prelude::DataFrame;
-use timelake::{Lake, MaintainOptions, MaintainReport, MaintainSteps, Session, TableName, UpgradeOptions};
+use timelake::{Error, Lake, MaintainOptions, MaintainReport, MaintainSteps, Session, TableName, UpgradeOptions};
 
-use crate::load::{LoadArgs, TableDef};
+use crate::load::{Destination, LoadArgs, TableDef};
 
 #[derive(Parser)]
 #[expect(clippy::doc_markdown, reason = "doc comments are clap help text, shown verbatim")]
@@ -207,7 +210,10 @@ async fn run(cli: Cli) -> Result<()> {
     let lake = Lake::open(&cli.warehouse, cli.options.into_iter().collect())?;
     match cli.cmd {
         Cmd::Create { table, def } => create(&lake, &table, &def).await,
-        Cmd::Append { table, files, load } => load::load_files(lake.table(&table).await?, &files, &load).await,
+        Cmd::Append { table, files, load } => {
+            let table = Destination::Table(Box::new(lake.table(&table).await?));
+            Box::pin(load::load_files(table, &files, &load)).await
+        }
         Cmd::Import { table, files, def, load } => import(&lake, &table, &files, &def, &load).await,
         Cmd::Sql(args) => sql(lake, args, started).await,
         Cmd::Latest { table, format } => print_df(Session::new(lake).latest(&table).await?, format).await,
@@ -273,24 +279,22 @@ async fn run(cli: Cli) -> Result<()> {
 }
 
 async fn create(lake: &Lake, table: &str, def: &TableDef) -> Result<()> {
-    let schema = def.schema(None).await?;
-    let t = lake.create_table(table, &schema, def.options()).await?;
+    let columns = def.columns(None).await?;
+    let t = lake.create_table(table, &columns.schema, def.options()).await?;
     println!("created {} at {}", t.name(), t.location());
     Ok(())
 }
 
-async fn import(lake: &Lake, table: &str, files: &[String], def: &TableDef, load: &LoadArgs) -> Result<()> {
-    let t = match lake.table(table).await {
-        Ok(t) => t,
+async fn import(lake: &Lake, name: &str, files: &[String], def: &TableDef, load: &LoadArgs) -> Result<()> {
+    let destination = match lake.table(name).await {
+        Ok(table) => Destination::Table(Box::new(table)),
         Err(timelake::Error::NotFound(_)) => {
-            let schema = def.schema(files.first().map(String::as_str)).await?;
-            let t = lake.create_table(table, &schema, def.options()).await?;
-            eprintln!("created {}", t.name());
-            t
+            let columns = def.columns(files.first().map(String::as_str)).await?;
+            Destination::New { lake, name, columns, options: def.options() }
         }
         Err(e) => return Err(e.into()),
     };
-    load::load_files(t, files, load).await
+    Box::pin(load::load_files(destination, files, load)).await
 }
 
 async fn sql(lake: Lake, args: SqlArgs, started: Instant) -> Result<()> {
@@ -352,20 +356,67 @@ async fn upgrade(lake: &Lake, tables: Vec<String>, opts: &UpgradeOptions) -> Res
     Ok(())
 }
 
+/// The files that compaction left alone, the first [`LISTED_FILES`] of them.
+fn list_unmatched(r: &MaintainReport) {
+    for file in r.files_unmatched.iter().take(LISTED_FILES) {
+        println!("  left {file}");
+    }
+}
+
 async fn maintain(lake: &Lake, tables: Vec<String>, opts: MaintainOptions) -> Result<()> {
+    let mut failed = 0;
     for (name, label) in targets(lake, tables).await? {
-        let (t, r) = lake.table(name).await?.maintain(opts.clone()).await?;
-        println!("{label}: {} → v{}", maintained(&r), t.version());
+        match lake.table(name).await?.maintain(opts.clone()).await {
+            Ok((t, r)) => {
+                println!("{label}: {} → v{}", maintained(&r), t.version());
+                list_unmatched(&r);
+            }
+            // The rest of the run is done, and the other tables don't depend on it.
+            Err(Error::RollupNotRefreshed { message, report, .. }) => {
+                println!("{label}: {}", maintained(&report));
+                list_unmatched(&report);
+                eprintln!("{label}: {message}");
+                failed += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} tables have rollups that were not refreshed");
     }
     Ok(())
 }
 
+/// How many of the files that compaction left alone are printed.
+const LISTED_FILES: usize = 20;
+
 /// What a maintenance run did, in one line.
 fn maintained(r: &MaintainReport) -> String {
+    let waiting = match r.objects_waiting {
+        0 => String::new(),
+        n => format!(" ({n} more once no running query can need them)"),
+    };
+    let kept = match r.objects_kept {
+        0 => String::new(),
+        n => format!(", kept {n} due for deletion but still in use"),
+    };
+    let outside = match r.objects_outside {
+        0 => String::new(),
+        n => format!(", left {n} no longer used in another store"),
+    };
     let more = if r.more_to_compact { "; more to compact, run again" } else { "" };
+    let unmatched = match r.files_unmatched.len() {
+        0 => String::new(),
+        n => format!("; left {n} files whose columns can't be matched with the table's"),
+    };
+    let skipped = match r.rollup_rows_skipped {
+        0 => String::new(),
+        n => format!(", up to {n} rows not in them: dropped, or the rest of their bucket was"),
+    };
     format!(
-        "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}), dropped {} \
-         partitions ({} files), refreshed {} rollups ({} rows), expired {} snapshots, deleted {} objects in {:.2}s",
+        "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), \
+         dropped {} partitions ({} files), refreshed {} rollups ({} rows{skipped}), expired {} snapshots, deleted {} \
+         objects{waiting}{kept}{outside} in {:.2}s",
         r.partitions_compacted,
         r.files_rewritten,
         r.files_written,
@@ -405,7 +456,8 @@ async fn duckdb(lake: &Lake, table: &str) -> Result<()> {
     println!("SELECT * FROM iceberg_scan('{}');", t.location());
     println!("-- only v{}, without the requests that look up the newest version for every query:", t.version());
     println!("SELECT * FROM iceberg_scan('{}/metadata/v{}.metadata.json');", t.location(), t.version());
-    if let Some(lvi) = t.last_value_index() {
+    // An index that queries don't read can have another column's values, or lack series.
+    if let Some(lvi) = t.last_value_index().filter(|_| t.contract().index_counts()) {
         println!("-- newest row per series (Timelake last-value index for v{}):", t.version());
         println!("SELECT * FROM read_parquet('{lvi}');");
     }
@@ -465,11 +517,20 @@ mod tests {
             files_dropped: 3,
             bytes_rewritten: 2_500_000,
             more_to_compact: true,
+            objects_deleted: 7,
+            objects_waiting: 5,
+            objects_kept: 2,
+            objects_outside: 1,
             ..Default::default()
         };
         let line = maintained(&r);
         assert!(line.contains("2.5 MB read; more to compact, run again)"), "{line}");
         assert!(line.contains("dropped 0 partitions (3 files)"), "{line}");
+        let deleted = "deleted 7 objects (5 more once no running query can need them), kept 2 due for deletion but";
+        assert!(line.contains(deleted), "{line}");
+        assert!(line.contains("still in use, left 1 no longer used in another store in "), "{line}");
+        let line = maintained(&MaintainReport { files_unmatched: vec!["a".into(), "b".into()], ..Default::default() });
+        assert!(line.contains("0.0 MB read; left 2 files whose columns can't be matched"), "{line}");
     }
 
     /// A cause the message before it ends with is left out; one that only appears inside it is kept.

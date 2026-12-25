@@ -19,6 +19,7 @@ async fn append_query_latest_compact_expire() {
     // Expiry at the end should keep only the current snapshot.
     let mut o = opts();
     o.properties.insert(property::SNAPSHOT_RETENTION.into(), "0s".into());
+    o.properties.insert(property::EXPIRED_FILE_RETENTION.into(), "off".into());
     o.properties.insert(property::MIN_SNAPSHOTS.into(), "1".into());
     let mut t = lake.create_table("iot.readings", &schema(), o.clone()).await.unwrap();
     assert!(lake.create_table("iot.readings", &schema(), o).await.is_err());
@@ -191,6 +192,31 @@ async fn auto_maintain_retention_idempotency_concurrency() {
     assert_eq!(scalar_i64(&s, "SELECT count(*) FROM m").await, 90);
 }
 
+/// The last-value index holds the series that have rows, no more and no fewer: retention takes out those whose rows it
+/// drops, not one whose newest row is past the retention in a partition that stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_leaves_the_series_that_have_rows_in_the_index() {
+    let (_dir, lake) = temp_lake();
+    let mut o = opts();
+    o.retention = Some(Duration::from_hours(24));
+    let t = lake.create_table("m", &schema(), o).await.unwrap();
+    let now = chrono::Utc::now().timestamp_micros();
+    let yesterday = now.div_euclid(DAY) * DAY - DAY;
+    // Device 0 was last seen when yesterday began, more than a day ago; device 1 just now; 2 to 5 three days ago.
+    let of = |device: usize, time: i64| batch(time, 1, 1, 6, |d, _| f64::from(d)).slice(device, 1);
+    let old: Vec<RecordBatch> = (2..6).map(|d| of(d, now - 3 * DAY)).collect();
+    let (t, _) = t.append(&old, no_maintenance()).await.unwrap();
+    let (t, _) = t.append(&[of(0, yesterday), of(1, now)], no_maintenance()).await.unwrap();
+    let s = Session::new(lake.clone());
+    let latest = async || s.latest("m").await.unwrap().count().await.unwrap();
+    assert_eq!(latest().await, 6);
+
+    let (_, report) = t.maintain(MaintainOptions::default()).await.unwrap();
+    assert_eq!(report.partitions_dropped, 1);
+    assert_eq!(scalar_i64(&s, "SELECT count(DISTINCT device) FROM m").await, 2);
+    assert_eq!(latest().await, 2);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn dimension_tables_and_schema_alignment() {
     let (_dir, lake) = temp_lake();
@@ -236,6 +262,7 @@ async fn expiry_deletes_nothing_when_a_kept_snapshot_is_broken() {
     let (dir, lake) = temp_lake();
     let mut o = opts();
     o.properties.insert(property::SNAPSHOT_RETENTION.into(), "0s".into());
+    o.properties.insert(property::EXPIRED_FILE_RETENTION.into(), "off".into());
     o.properties.insert(property::MIN_SNAPSHOTS.into(), "1".into());
     let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
     for i in 0..3 {

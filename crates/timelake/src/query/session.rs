@@ -1,6 +1,6 @@
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arrow::array::{RecordBatch, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -13,7 +13,9 @@ use datafusion::sql::sqlparser::dialect::dialect_from_str;
 
 use super::CATALOG;
 use super::catalog::{INFORMATION_SCHEMA, LakeCatalog};
-use super::provider::TimelakeProvider;
+use super::limits::{QueryLimits, SessionMemory, check_time_buckets, query_timeout, within};
+use super::map_entries::split_map_entries;
+use super::provider::{TimelakeProvider, keys_known};
 use super::query_stats::{PlanCounters, QueryResult, ScanStats, Shared};
 use super::rewrite::LatestRewrite;
 use super::rollup::{definition_of, refresh_session, rollup_frame};
@@ -22,9 +24,9 @@ use super::settings::{SessionSettings, VERSION_CHECK_INTERVAL};
 use super::statement::{self, Options, RollupStatement, Statement, only};
 use crate::error::{Error, Result};
 use crate::lake::Lake;
-use crate::rollup::{Definition, RollupRefresh};
+use crate::rollup::{Definition, Refresh, RollupRefresh};
 use crate::{Chunk, TableOptions, parse_duration, property};
-use crate::{DEFAULT_NAMESPACE, TableName};
+use crate::{DEFAULT_NAMESPACE, Table, TableName};
 use timelake_format::rollup::FunctionFamily;
 
 /// Name of the helper column of [`Session::latest`]'s fallback query.
@@ -49,6 +51,7 @@ pub struct Session {
     catalog: Arc<LakeCatalog>,
     /// What rollup routing may use, worked out before each query is planned.
     pub(super) routes: RouteMap,
+    memory: SessionMemory,
 }
 
 impl Session {
@@ -57,14 +60,20 @@ impl Session {
         Self::with_config(lake, Self::config())
     }
 
-    /// DataFusion's default configuration with Timelake's settings registered, so `timelake.*`
+    /// DataFusion's default configuration with Timelake's own defaults, and with its settings registered, so `timelake.*`
     /// keys can be set on it ([`SessionSettings`]).
+    ///
+    /// The default number of partitions depends on the lake, so until there is a session it is 0: one per core on local
+    /// disk, and four per core, at least 32, on object storage. A number set here counts, whatever it is.
     pub fn config() -> SessionConfig {
-        SessionConfig::new().with_option_extension(SessionSettings::default())
+        let mut config = SessionConfig::new().with_option_extension(SessionSettings::default());
+        config.options_mut().execution.target_partitions = PARTITIONS_BY_STORAGE;
+        config.options_mut().optimizer.repartition_file_min_size = FILE_MIN_SIZE;
+        config
     }
 
-    /// A session with a custom DataFusion configuration. Its default schema, if set, is the
-    /// namespace unqualified table names resolve in.
+    /// A session with a custom DataFusion configuration, best one from [`Session::config`], which has Timelake's defaults.
+    /// Its default schema, if set, is the namespace unqualified table names resolve in.
     pub fn with_config(lake: Lake, config: SessionConfig) -> Self {
         let config = session_config(&lake, config);
         let routes = RouteMap::default();
@@ -85,7 +94,7 @@ impl Session {
         let catalog = Arc::new(LakeCatalog::new(lake.clone()));
         ctx.register_catalog(CATALOG, catalog.clone());
         register_functions(&ctx);
-        Self { lake, ctx, catalog, routes }
+        Self { lake, ctx, catalog, routes, memory: SessionMemory::default() }
     }
 
     /// The lake this session reads.
@@ -123,7 +132,7 @@ impl Session {
     /// Plans one parsed statement. Statements about rollups run here and return a summary.
     pub async fn execute(&self, statement: Statement) -> Result<DataFrame> {
         match statement {
-            Statement::Sql(s) => self.execute_sql(*s).await,
+            Statement::Sql(s) => self.limited(self.plan_sql(*s)).await,
             Statement::Rollup(r) => self.execute_rollup(r).await,
         }
     }
@@ -151,7 +160,7 @@ impl Session {
         Ok(QueryResult { schema, batches, stats })
     }
 
-    async fn execute_sql(&self, statement: datafusion::sql::parser::Statement) -> Result<DataFrame> {
+    async fn plan_sql(&self, statement: datafusion::sql::parser::Statement) -> Result<DataFrame> {
         let state = self.ctx.state();
         // DataFusion resolves tables one after another; on object storage each costs several
         // round trips (version hint, metadata, manifest list, manifests). Load every table the
@@ -171,25 +180,29 @@ impl Session {
             let interval = self.version_check_interval();
             self.catalog.set_interval(interval);
             futures::future::join_all(names.iter().map(|n| self.prefetch(n, interval))).await;
-            let options = state.config().options();
-            futures::future::join_all(names.iter().map(|n| prepare(&self.lake, n, options, &self.routes, None))).await;
+            // Finding a table's rollups takes another round trip.
+            if statement::aggregates(&statement, state.aggregate_functions()) {
+                let options = state.config().options();
+                let routes = names.iter().map(|n| prepare(&self.lake, n, options, &self.routes, None));
+                futures::future::join_all(routes).await;
+            }
         }
         let plan = state.statement_to_plan(statement).await?;
         Ok(self.ctx.execute_logical_plan(plan).await?)
     }
 
-    /// `CREATE`, `DROP` or `REFRESH MATERIALIZED ROLLUP`: one row with the rollup and the rows
-    /// it took.
+    /// `CREATE`, `DROP` or `REFRESH MATERIALIZED ROLLUP`: one row with the rollup, the rows
+    /// it took, and the rows of the raw table it will never have ([`Refresh`]).
     async fn execute_rollup(&self, statement: RollupStatement) -> Result<DataFrame> {
-        let (name, rows) = match statement {
+        let (name, Refresh { rows, skipped }) = match statement {
             RollupStatement::Create { name, query, options, if_not_exists } => {
                 let name = self.table_name(&name)?;
                 match self.lake.table(&name).await {
-                    Ok(_) if if_not_exists => (name, 0),
+                    Ok(_) if if_not_exists => (name, Refresh::default()),
                     Ok(_) => return Err(Error::AlreadyExists(name.to_string())),
                     Err(Error::NotFound(_)) => {
                         let rows = self.create_rollup(&name, &query, options).await?;
-                        (name, rows)
+                        (name, Refresh { rows, skipped: 0 })
                     }
                     Err(e) => return Err(e),
                 }
@@ -201,21 +214,26 @@ impl Session {
                     Err(Error::NotFound(_)) if if_exists => {}
                     Err(e) => return Err(e),
                 }
-                (name, 0)
+                (name, Refresh::default())
             }
             RollupStatement::Refresh { name } => {
                 let name = self.table_name(&name)?;
-                let rows = crate::rollup::refresh(&self.lake, &name, None, RollupRefresh::Always).await?;
-                (name, rows)
+                let done = crate::rollup::refresh(&self.lake, &name, None, RollupRefresh::Always).await?;
+                (name, done)
             }
         };
         let schema = Arc::new(Schema::new(vec![
             Field::new("rollup", DataType::Utf8, false),
             Field::new("rows", DataType::UInt64, false),
+            Field::new("rows_skipped", DataType::UInt64, false),
         ]));
         let batch = RecordBatch::try_new(
             schema,
-            vec![Arc::new(StringArray::from(vec![name.to_string()])), Arc::new(UInt64Array::from(vec![rows]))],
+            vec![
+                Arc::new(StringArray::from(vec![name.to_string()])),
+                Arc::new(UInt64Array::from(vec![rows])),
+                Arc::new(UInt64Array::from(vec![skipped])),
+            ],
         )?;
         Ok(self.ctx.read_batch(batch)?)
     }
@@ -229,7 +247,7 @@ impl Session {
         let Some(Statement::Sql(select)) = only(planner.parse(query)?) else {
             return Err(Error::invalid(format!("rollup {name}: AS must be followed by one SELECT")));
         };
-        let plan = planner.execute_sql(*select).await?.into_optimized_plan()?;
+        let plan = planner.plan_sql(*select).await?.into_optimized_plan()?;
         let (raw, def, order) = definition_of(&plan, name)?;
         let ctx = refresh_session(&self.lake, raw.name(), name).await?;
         let order: Vec<&str> = order.iter().map(String::as_str).collect();
@@ -258,7 +276,7 @@ impl Session {
     /// Errors are left for planning to report.
     async fn prefetch(&self, name: &TableName, interval: Option<Duration>) {
         let Ok(table) = self.lake.table_recent(name, interval, Duration::ZERO).await else { return };
-        let index = table.last_value_index();
+        let index = table.index_by_series();
         let read_index = async {
             if let Some(uri) = index {
                 let _ = crate::lvi::read(&table, &uri).await;
@@ -273,23 +291,41 @@ impl Session {
         N: TryInto<TableName>,
         Error: From<N::Error>,
     {
+        self.limited(self.plan_latest(table.try_into()?)).await
+    }
+
+    /// The query `plan` makes, to run within the session's limits.
+    fn limited(&self, plan: impl Future<Output = Result<DataFrame>>) -> impl Future<Output = Result<DataFrame>> {
+        // On the heap: planning's future is large, and would be part of every caller's.
+        let plan = Box::pin(plan);
+        async move {
+            let started = Instant::now();
+            let timeout = query_timeout(self.ctx.state().config().options());
+            self.memory.limited(within(timeout, plan).await?, started.elapsed())
+        }
+    }
+
+    async fn plan_latest(&self, table: TableName) -> Result<DataFrame> {
         let interval = self.version_check_interval();
         self.catalog.set_interval(interval);
-        let table = self.lake.table_recent(&table.try_into()?, interval, Duration::ZERO).await?;
+        let table = self.lake.table_recent(&table, interval, Duration::ZERO).await?;
+        keys_known(&table)?;
         let Some(time_column) = table.contract().time_column.clone() else {
             return Err(Error::invalid(format!("{} has no time column", table.name())));
         };
-        if table.last_value_index().is_some() {
+        if table.index_by_series().is_some() {
             return Ok(self.ctx.read_table(Arc::new(TimelakeProvider::latest(table)))?);
         }
-        // Fallback for tables without an index: the newest row per series with a window function.
+        self.newest_rows(table, &time_column)
+    }
+
+    /// The newest row of every series among the files of `table`, which are all read.
+    pub(crate) fn newest_rows(&self, table: Table, time_column: &str) -> Result<DataFrame> {
         let keys = table.contract().series_key.iter().map(ident).collect();
         let rn = row_number().partition_by(keys).order_by(vec![ident(time_column).sort(false, true)]).build()?;
-        let name = table.name();
         let df = self
             .ctx
-            .table(TableReference::full(CATALOG, name.namespace(), name.name()))
-            .await?
+            .read_table(Arc::new(TimelakeProvider::data(table)))?
             .window(vec![rn.alias(ROW_NUMBER)])?
             .filter(ident(ROW_NUMBER).eq(lit(1u64)))?
             .drop_columns(&[ROW_NUMBER])?;
@@ -297,22 +333,25 @@ impl Session {
     }
 }
 
-/// The smallest scan DataFusion splits into byte ranges by default, and the smallest Timelake splits.
-const DATAFUSION_FILE_MIN_SIZE: usize = 1024 * 1024;
+/// The number of partitions in a configuration that nobody has set it in. DataFusion doesn't take 0 for a number: it
+/// means one per core there, and is replaced when it is set.
+const PARTITIONS_BY_STORAGE: usize = 0;
+
+/// The smallest scan that is split into byte ranges, as in DataFusion before 55 (now 1 MiB): a Timelake file holds few
+/// row groups, a range without one reads nothing, and a smaller scan runs on more cores with its batches spread after it.
 const FILE_MIN_SIZE: usize = 10 * 1024 * 1024;
 
-/// `config` with what a Timelake session needs: its settings, the lake's catalog with the default
-/// schema as the namespace of unqualified names, more partitions on remote storage, and larger
-/// scans before files are split.
+/// `config` with what a Timelake session needs: its settings, the lake's catalog with the default schema as the namespace
+/// of unqualified names, and as many partitions as suit the lake's storage, if it has no number yet.
 fn session_config(lake: &Lake, config: SessionConfig) -> SessionConfig {
     let namespace = match config.options().catalog.default_schema.as_str() {
         "public" => DEFAULT_NAMESPACE.to_string(),
         s => s.to_string(),
     };
-    // Raise the default (one partition per core) on remote storage, unless the caller changed it.
-    let cores = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
-    let config = if lake.storage().is_remote() && config.target_partitions() == cores {
-        config.with_target_partitions((cores * REMOTE_PARTITIONS_PER_CORE).max(MIN_REMOTE_PARTITIONS))
+    let config = if config.options().execution.target_partitions == PARTITIONS_BY_STORAGE {
+        let cores = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+        let remote = (cores * REMOTE_PARTITIONS_PER_CORE).max(MIN_REMOTE_PARTITIONS);
+        config.with_target_partitions(if lake.storage().is_remote() { remote } else { cores })
     } else {
         config
     };
@@ -325,13 +364,6 @@ fn session_config(lake: &Lake, config: SessionConfig) -> SessionConfig {
     // field ids: DataFusion's logical union drops metadata its inputs disagree on, the physical
     // union merges it, and its check of an aggregate's input schema rejects the difference.
     config.options_mut().execution.skip_physical_aggregate_schema_check = true;
-    // Split files into byte ranges from 10 MiB of a scan on, as DataFusion did before 55 (now 1 MiB), unless the
-    // caller changed it: a Timelake file holds few row groups, a range without one reads nothing, and a smaller scan
-    // runs on more cores with its batches spread after it.
-    let optimizer = &mut config.options_mut().optimizer;
-    if optimizer.repartition_file_min_size == DATAFUSION_FILE_MIN_SIZE {
-        optimizer.repartition_file_min_size = FILE_MIN_SIZE;
-    }
     config.with_information_schema(true).with_default_catalog_and_schema(CATALOG, namespace)
 }
 
@@ -417,9 +449,13 @@ impl datafusion::execution::context::QueryPlanner for Planner {
         session: &dyn datafusion::catalog::Session,
     ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
-        DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(super::asof::AsofPlanner)])
-            .create_physical_plan(logical_plan, session)
-            .await
+        let planner = DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(super::asof::AsofPlanner)]);
+        let plan = async {
+            check_time_buckets(logical_plan, session.config_options()).await?;
+            let plan = split_map_entries(logical_plan)?;
+            planner.create_physical_plan(&plan, session).await
+        };
+        QueryLimits::of(session.config()).enforce(plan).await
     }
 }
 
@@ -432,7 +468,8 @@ mod tests {
 
     use super::*;
     use crate::TableOptions;
-    use crate::testing::{T0, append_without_index, faulty_lake};
+    use crate::storage::Storage;
+    use crate::testing::{FaultyStore, T0, append_without_index, faulty_lake};
 
     /// Without a last-value index, `latest` runs a window query; odd column and table names must
     /// not break it.
@@ -470,9 +507,9 @@ mod tests {
         assert_eq!(values.values(), &[2.0, 4.0]);
     }
 
-    /// With rollup routing off, a query doesn't look up the table's rollups.
+    /// A query looks up the table's rollups only if one could answer it: with rollup routing on, and if it aggregates.
     #[tokio::test]
-    async fn no_routes_are_prepared_with_routing_off() {
+    async fn rollups_are_looked_up_for_queries_they_could_answer() {
         let (lake, _store) = faulty_lake();
         let t = lake.create_table("iot.r", &crate::testing::schema(), crate::testing::opts()).await.unwrap();
         t.append(&[crate::testing::batch(&[(T0, 1, 1.0)])], crate::AppendOptions::default()).await.unwrap();
@@ -486,18 +523,56 @@ mod tests {
         s.sql(query).await.unwrap().collect().await.unwrap();
         assert!(!prepared());
         s.sql("SET timelake.rollup_routing = true").await.unwrap();
-        s.sql(query).await.unwrap().collect().await.unwrap();
-        assert!(prepared());
+        for (query, looked_up) in [
+            ("SELECT * FROM iot.r WHERE device = 1", false),
+            ("SELECT time_bucket(INTERVAL '1 hour', time), abs(value) FROM iot.r ORDER BY 1", false),
+            ("SELECT max(value) FROM iot.r", true),
+            ("SELECT DISTINCT device FROM iot.r", true),
+            ("SELECT * FROM (SELECT device FROM iot.r GROUP BY device) WHERE device > 0", true),
+            ("SELECT 1 UNION ALL SELECT COUNT(value) FROM iot.r", true),
+            ("EXPLAIN SELECT avg(value) FROM iot.r", true),
+            (query, true),
+        ] {
+            s.routes.write().unwrap().clear();
+            s.sql(query).await.unwrap().collect().await.unwrap();
+            assert_eq!(prepared(), looked_up, "{query}");
+        }
     }
 
-    /// Scans are split into byte ranges from 10 MiB on, unless the caller chose otherwise.
+    /// Scans are split into byte ranges from 10 MiB on, unless the caller chose otherwise, DataFusion's own default too.
     #[tokio::test]
     async fn files_split_from_ten_mib_unless_set() {
         let min_size = |s: &Session| s.context().state().config().options().optimizer.repartition_file_min_size;
         assert_eq!(min_size(&Session::new(faulty_lake().0)), FILE_MIN_SIZE);
-        let mut config = Session::config();
-        config.options_mut().optimizer.repartition_file_min_size = 4096;
-        assert_eq!(min_size(&Session::with_config(faulty_lake().0, config)), 4096);
+        for size in [4096, SessionConfig::new().options().optimizer.repartition_file_min_size] {
+            let mut config = Session::config();
+            config.options_mut().optimizer.repartition_file_min_size = size;
+            assert_eq!(min_size(&Session::with_config(faulty_lake().0, config)), size);
+        }
+    }
+
+    /// A caller's number of partitions counts, the default ones of any storage and any machine too (#429).
+    #[tokio::test]
+    async fn as_many_partitions_as_the_caller_asks_for() {
+        let partitions = |s: &Session| s.context().state().config().target_partitions();
+        let cores = std::thread::available_parallelism().unwrap().get();
+        let (local, _store) = faulty_lake();
+        let remote =
+            Lake::with_storage(Storage::from_store(Arc::new(FaultyStore::default()), "s3://bucket"), "s3://bucket/wh");
+        for (lake, default) in [(local, cores), (remote, (4 * cores).max(32))] {
+            assert_eq!(partitions(&Session::new(lake.clone())), default);
+            for asked in [1, cores, default, default + 1] {
+                let mut config = Session::config();
+                config.options_mut().set("datafusion.execution.target_partitions", &asked.to_string()).unwrap();
+                assert_eq!(partitions(&Session::with_config(lake.clone(), config)), asked);
+                let config = Session::config().with_target_partitions(asked);
+                let session = Session::with_config(lake.clone(), config);
+                assert_eq!(partitions(&session), asked);
+                // A session with the configuration of another one.
+                let config = session.context().copied_config();
+                assert_eq!(partitions(&Session::with_config(lake.clone(), config)), asked);
+            }
+        }
     }
 
     /// Planning can run on a multi-threaded runtime (the Python package's does), DDL included.

@@ -11,6 +11,7 @@ uv run timebench report latest
 uv run timebench gate latest                                   # request and byte counts against the baseline
 uv run timebench history --workload tsbs-iot
 uv run timebench orders                                        # what a commit can meet, in every order
+uv run timebench compat                                        # beside the last release, on the same tables
 """
 
 from __future__ import annotations
@@ -21,11 +22,11 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import tomllib
 
-from timebench import BENCH, RUNS, orders
+from timebench import BENCH, RUNS, compat, orders
 from timebench.config import BenchConfig, ConfigError
 from timebench.harness import REFERENCE, RunSpec, run, set_proxy
 from timebench.queries import SITE_SUITES, described_queries, site_sql
@@ -34,6 +35,9 @@ from timebench.results import INGESTED, MAINTAINED, read_jsonl
 from timebench.systems import systems
 from timebench.targets import Place, Target, Tuning
 from timebench.workloads import Workload, workloads
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
 
 PROFILES = BENCH / "profiles"
 PROFILE_SETTINGS = (
@@ -272,7 +276,9 @@ def add_reads(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
     )
     r.add_argument("--reads", type=int, default=1000, help="reads in one process that keeps its reader open")
     r.add_argument("--fresh", type=int, default=100, help="reads that get a new process each; 0 = none")
-    r.add_argument("--mix", help="share of each kind, e.g. latest=85,latest-all=5,hour=9,range=1 (the default)")
+    r.add_argument(
+        "--mix", help="share of each kind, e.g. latest=84,alarms=1,latest-all=5,hour=9,range=1 (the default)"
+    )
     r.add_argument("--zipf", type=float, default=1.1, help="how skewed the choice of series is; 0 = all alike")
     r.add_argument("--seed", type=int, default=1, help="of the stream; the same seed gives the same reads")
     r.add_argument("--ttfb-ms", type=int, default=0, help="latency the proxy adds per request (local object stores)")
@@ -305,13 +311,22 @@ def cmd_orders(args: argparse.Namespace, _: BenchConfig) -> None:
             print(f"{title}:", *(f"  {name:11} {about}" for name, about in names.items()), sep="\n")
         print("Open bugs:", *(f"  {bug}: {', '.join(bug.shown_by())}" for bug in orders.BUGS), sep="\n")
         return
-    options = orders.Options(tuple(args.groups), args.quick, args.jobs, args.engine, args.others, args.issue)
+    js = args.writer == "js"
+    options = orders.Options(tuple(args.groups), args.quick, args.jobs, args.engine, args.others, js, args.issue)
     try:
         options.chosen()
     except ValueError as e:
         sys.exit(f"timebench: {e}")
     if not orders.main(options, args.out):
         sys.exit(1)
+
+
+def at_least_one(value: str) -> int:
+    """An argument type: a whole number from 1 on."""
+    if (number := int(value)) < 1:
+        msg = f"{value} is less than 1"
+        raise argparse.ArgumentTypeError(msg)
+    return number
 
 
 def add_orders(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -321,11 +336,78 @@ def add_orders(commands: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     o.add_argument("--list", action="store_true", help="what the positions, events and orders are")
     o.add_argument("--quick", action="store_true", help="the set the tests run: a commit's first, middle and last step")
     o.add_argument("--issue", type=int, default=0, help="only the orders that show this open bug, which then fail")
-    o.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="groups side by side (default: one per core)")
+    o.add_argument(
+        "--jobs", type=at_least_one, default=os.cpu_count() or 1, help="groups at once (default: one per core)"
+    )
     o.add_argument("--engine", type=Path, help="a folder with the timelake package to check (default: the installed)")
+    o.add_argument("--writer", choices=("python", "js"), default="python", help="js: the JavaScript writer, with Bun")
     o.add_argument("--others", type=Path, help="the same for the processes beside the writer, e.g. an older release")
     o.add_argument("--out", type=Path, help="a JSON Lines file for the outcome of each order")
     o.set_defaults(func=cmd_orders)
+
+
+def some_of(names: Iterable[str]) -> Callable[[str], list[str]]:
+    """An argument type: some of these names, comma-separated."""
+    known = [*names]
+
+    def parse(value: str) -> list[str]:
+        chosen = split(value) or known
+        if unknown := [name for name in chosen if name not in known]:
+            msg = f"unknown: {', '.join(unknown)} (one of {', '.join(known)})"
+            raise argparse.ArgumentTypeError(msg)
+        return chosen
+
+    return parse
+
+
+def cmd_compat(args: argparse.Namespace, _: BenchConfig) -> None:
+    """This Timelake and the last release on the same tables; fails if one can't use what the other wrote."""
+    if args.list:
+        kinds = {name: kind.about for name, kind in compat.KINDS.items()}
+        orders = {name: "; ".join(steps) for name, steps in compat.ORDERS.items()}
+        for title, names in (("Tables", kinds), ("Heads", compat.HEADS), ("Orders", orders)):
+            print(f"{title}:", *(f"  {name:22} {about}" for name, about in names.items()), sep="\n")
+        return
+    version = args.release or compat.last_release()
+    options = compat.Options(
+        tuple(args.tables),
+        tuple(args.heads),
+        tuple(args.orders),
+        args.quick,
+        args.jobs,
+        args.engine,
+        compat.install(version),
+        version,
+        args.partitions,
+    )
+    if not compat.main(options, args.out):
+        sys.exit(1)
+
+
+def add_compat(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Adds the ``compat`` command."""
+    c = commands.add_parser("compat", help="this Timelake and the last release on the same tables")
+    c.add_argument("--tables", type=some_of(compat.KINDS), default=[*compat.KINDS], help="which, comma-separated")
+    c.add_argument("--list", action="store_true", help="what the tables, heads and orders are")
+    c.add_argument("--quick", action="store_true", help="only the cases that CI runs")
+    c.add_argument(
+        "--heads", type=some_of(compat.HEADS), default=[*compat.HEADS], help="what the head holds, comma-separated"
+    )
+    c.add_argument(
+        "--orders", type=some_of(compat.ORDERS), default=[*compat.ORDERS], help="who does what when, comma-separated"
+    )
+    c.add_argument("--release", help="another version than the last release")
+    c.add_argument(
+        "--jobs", type=at_least_one, default=os.cpu_count() or 1, help="kinds at once (default: one per core)"
+    )
+    c.add_argument("--engine", type=Path, help="a folder with the timelake package to check (default: the installed)")
+    c.add_argument(
+        "--partitions",
+        type=at_least_one,
+        help="of each query (default: 4 with the head json, else the engine's, which depends on the cores)",
+    )
+    c.add_argument("--out", type=Path, help="a JSON Lines file for the outcome of each case")
+    c.set_defaults(func=cmd_compat)
 
 
 def add_results(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -435,6 +517,7 @@ def main() -> None:
 
     add_results(commands)
     add_orders(commands)
+    add_compat(commands)
 
     q = commands.add_parser("queries", help="the website's query descriptions and SQL, as JSON")
     q.add_argument("--site", required=True, help="the JSON file to write, e.g. dashboard/lib/bench-queries.json")

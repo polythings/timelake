@@ -11,7 +11,7 @@ use bytes::Bytes;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::parquet::DefaultParquetFileReaderFactory;
-use datafusion::error::Result as DfResult;
+use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -24,8 +24,7 @@ use parquet::file::metadata::ParquetMetaData;
 
 use crate::error::{Error, Result};
 use crate::footer;
-use crate::lake::Lake;
-use crate::table::LiveEntry;
+use crate::table::{LiveEntry, Table};
 
 /// The metric of a scan's plan that counts the files it opened, each once: the partitions that share a file each open
 /// it, as does a second pass over the files. Files that a filter found while the scan runs rules out aren't opened.
@@ -36,27 +35,36 @@ pub(super) const FILES_OPENED: &str = "data_files_opened";
 #[derive(Debug)]
 pub(super) struct ScanFiles {
     files: DefaultParquetFileReaderFactory,
+    /// The columns that the scan uses, by name.
+    used: HashSet<String>,
     footers: Mutex<HashMap<Path, Arc<ParquetMetaData>>>,
     opened: Arc<Mutex<HashSet<Path>>>,
 }
 
 impl ScanFiles {
-    pub(super) fn new(store: Arc<dyn ObjectStore>) -> Self {
-        Self { files: DefaultParquetFileReaderFactory::new(store), footers: Mutex::default(), opened: Arc::default() }
+    /// For a scan that uses the columns `used`, those of its filters and of the table's key included.
+    pub(super) fn new(store: Arc<dyn ObjectStore>, used: HashSet<String>) -> Self {
+        let files = DefaultParquetFileReaderFactory::new(store);
+        Self { files, used, footers: Mutex::default(), opened: Arc::default() }
     }
 
-    /// Gets the footers of `files`, data files of `lake`, all at once: before planning, which prunes with them, and
+    /// Gets the footers of `files`, data files of `table`, all at once: before planning, which prunes with them, and
     /// before the scan's partitions, which would each read the footers of the files they share. `prefetch` is how
-    /// many bytes of a file's end are read first.
+    /// many bytes of a file's end are read first. Those it has already aren't read again. An error if a file doesn't tell
+    /// which of its columns is one that the scan uses.
     pub(super) async fn read_footers(
         &self,
-        lake: &Lake,
+        table: &Table,
         files: impl Iterator<Item = &LiveEntry>,
         prefetch: Option<usize>,
     ) -> Result<()> {
-        let reads = files.map(|file| async move {
-            let path = lake.storage().path(file.data_file.file_path())?;
-            Ok::<_, Error>((path, footer::read(lake, file, prefetch).await?))
+        let paths = files.map(|file| Ok((table.lake().storage().path(file.data_file.file_path())?, file)));
+        let mut missing = paths.collect::<Result<Vec<_>>>()?;
+        missing.retain(|(path, _)| self.footer(path).is_none());
+        let reads = missing.into_iter().map(|(path, file)| async move {
+            let footer = footer::read(table, file, prefetch).await?;
+            footer.check_known(&self.used, file.data_file.file_path())?;
+            Ok::<_, Error>((path, Arc::clone(footer.metadata())))
         });
         let read = futures::future::try_join_all(reads).await?;
         self.footers().extend(read);
@@ -82,13 +90,12 @@ impl ParquetFileReaderFactory for ScanFiles {
         metrics: &ExecutionPlanMetricsSet,
     ) -> DfResult<Box<dyn AsyncFileReader + Send>> {
         let path = file.object_meta.location.clone();
+        // Without it, the file would be read by the names of its own footer.
         let footer = self.footer(&path);
+        let footer = footer.ok_or_else(|| DataFusionError::Internal(format!("the footer of {path} wasn't read")))?;
         let file = self.files.create_reader(partition, file, prefetch, metrics)?;
         let (opened, metrics) = (Arc::clone(&self.opened), metrics.clone());
-        Ok(match footer {
-            Some(footer) => Box::new(OpenFile { file, footer, path, partition, opened, metrics }),
-            None => file,
-        })
+        Ok(Box::new(OpenFile { file, footer, path, partition, opened, metrics }))
     }
 }
 

@@ -6,10 +6,13 @@ import { formatUsd, orDash } from "@/lib/format"
 export function CostPanel({ run }: { run: Run }) {
   const rows = costRows(run)
   if (rows.length === 0) return null
+  const expiring = run.phases.some((p) => p.expiring_bytes != null)
   return (
     <SystemTable
       title={`On ${targetLabel(run.header.target)}`}
-      note="Ingest is scaled to a month of data arriving at this rate."
+      note={`Ingest is scaled to a month of data arriving at this rate.${
+        expiring ? " Storage leaves out the files that a system deletes by itself soon after the run." : ""
+      }`}
       columns={["Ingest, per month", "Storage, per month", "Per query"]}
     >
       {rows.map((r) => (

@@ -1,18 +1,25 @@
 //! SQL text split into statements: DataFusion's, and Timelake's own about rollups
 //! (`CREATE`, `DROP` and `REFRESH MATERIALIZED ROLLUP`, spec 27).
 
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
 use datafusion::common::TableReference;
-use datafusion::sql::parser::DFParserBuilder;
+use datafusion::logical_expr::AggregateUDF;
+use datafusion::sql::parser::{DFParserBuilder, Statement as DfStatement};
+use datafusion::sql::sqlparser::ast::{Distinct, Expr, GroupByExpr, Select, Visit, Visitor};
 use datafusion::sql::sqlparser::dialect::Dialect;
 use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 
+use super::asof;
 use crate::error::{Error, Result};
 
 /// One SQL statement, as [`Session::parse`](super::Session::parse) splits a script.
 #[derive(Clone, Debug)]
 pub enum Statement {
     /// A statement DataFusion plans: queries, `SET`, `SHOW`, `EXPLAIN` and the rest.
-    Sql(Box<datafusion::sql::parser::Statement>),
+    Sql(Box<DfStatement>),
     /// A statement about a rollup.
     Rollup(RollupStatement),
 }
@@ -48,6 +55,36 @@ pub enum RollupStatement {
     },
 }
 
+/// Whether `statement` groups or aggregates rows, given the aggregate functions there are. Only such a query can be
+/// answered from a rollup. `true` when in doubt.
+pub(super) fn aggregates(statement: &DfStatement, functions: &HashMap<String, Arc<AggregateUDF>>) -> bool {
+    match statement {
+        DfStatement::Statement(s) => s.visit(&mut FindAggregate(functions)).is_break(),
+        DfStatement::Explain(e) => aggregates(&e.statement, functions),
+        _ => true,
+    }
+}
+
+/// Stops at the first aggregate.
+struct FindAggregate<'a>(&'a HashMap<String, Arc<AggregateUDF>>);
+
+impl Visitor for FindAggregate<'_> {
+    type Break = ();
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        let grouped = !matches!(&select.group_by, GroupByExpr::Expressions(by, _) if by.is_empty());
+        let distinct = matches!(select.distinct, Some(Distinct::Distinct | Distinct::On(_)));
+        if grouped || distinct { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    }
+
+    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+        let Expr::Function(f) = e else { return ControlFlow::Continue(()) };
+        let name = f.name.0.last().and_then(|part| part.as_ident()).map(|i| i.value.to_ascii_lowercase());
+        let aggregate = name.is_none_or(|n| self.0.contains_key(&n));
+        if aggregate { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    }
+}
+
 /// The one item of `items`, if there is exactly one.
 pub(super) fn only<T>(items: impl IntoIterator<Item = T>) -> Option<T> {
     let mut items = items.into_iter();
@@ -67,9 +104,10 @@ pub(super) fn parse(sql: &str, dialect: &dyn Dialect, recursion_limit: usize) ->
             out.push(Statement::Rollup(rollup_statement(sql, &offsets, &words)?));
             continue;
         }
-        let (text, duckdb_asof) = without_asof(&sql[offsets.at(first.span.start)..offsets.at(last.span.end)], dialect)?;
-        let text = text.as_str();
-        let statements = DFParserBuilder::new(text)
+        let text = &sql[offsets.at(first.span.start)..offsets.at(last.span.end)];
+        let tokens =
+            Tokenizer::new(dialect, text).tokenize_with_location().map_err(|e| Error::invalid(e.to_string()))?;
+        let statements = DFParserBuilder::new(asof::with_match_conditions(tokens).map_err(Error::invalid)?)
             .with_dialect(dialect)
             .with_recursion_limit(recursion_limit)
             .build()?
@@ -77,43 +115,10 @@ pub(super) fn parse(sql: &str, dialect: &dyn Dialect, recursion_limit: usize) ->
         let Some(mut s) = only(statements) else {
             return Err(Error::invalid(format!("can't parse {text:?} as one statement")));
         };
-        super::asof::rewrite_statement(&mut s, &duckdb_asof).map_err(Error::invalid)?;
+        asof::rewrite_statement(&mut s).map_err(Error::invalid)?;
         out.push(Statement::Sql(Box::new(s)));
     }
     Ok(out)
-}
-
-/// `text` with the `ASOF` of each of DuckDB's `ASOF [LEFT] JOIN r ON …` blanked out (which
-/// DataFusion's parser can't read), and where each such join's right side starts, with whether it
-/// is a `LEFT` join. Snowflake's `ASOF JOIN … MATCH_CONDITION (…)` is left as it is.
-fn without_asof(text: &str, dialect: &dyn Dialect) -> Result<(String, Vec<(Location, bool)>)> {
-    let tokens = Tokenizer::new(dialect, text).tokenize_with_location().map_err(|e| Error::invalid(e.to_string()))?;
-    let words: Vec<&TokenWithSpan> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
-    let offsets = LineOffsets::new(text);
-    let mut blanked = text.to_owned();
-    let mut found = vec![];
-    for (i, w) in words.iter().enumerate() {
-        if !is_word(w, "ASOF") {
-            continue;
-        }
-        let rest = &words[i + 1..];
-        let (left, join) = match rest {
-            [l, o, j, ..] if is_word(l, "LEFT") && is_word(o, "OUTER") && is_word(j, "JOIN") => (true, 3),
-            [l, j, ..] if is_word(l, "LEFT") && is_word(j, "JOIN") => (true, 2),
-            [j, ..] if is_word(j, "JOIN") => (false, 1),
-            _ => continue,
-        };
-        // Snowflake's form names its match condition before the next ASOF.
-        let next = rest.iter().position(|t| is_word(t, "ASOF")).unwrap_or(rest.len());
-        if rest[..next].iter().any(|t| is_word(t, "MATCH_CONDITION")) {
-            continue;
-        }
-        let Some(right) = rest.get(join) else { continue };
-        let (start, end) = (offsets.at(w.span.start), offsets.at(w.span.end));
-        blanked.replace_range(start..end, &" ".repeat(end - start));
-        found.push((right.span.start, left));
-    }
-    Ok((blanked, found))
 }
 
 /// Byte offsets of the tokenizer's line and column locations.
@@ -137,7 +142,8 @@ impl<'a> LineOffsets<'a> {
     }
 }
 
-fn is_word(t: &TokenWithSpan, word: &str) -> bool {
+/// Whether `t` is `word` in any case, and without quotes.
+pub(super) fn is_word(t: &TokenWithSpan, word: &str) -> bool {
     matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
 }
 

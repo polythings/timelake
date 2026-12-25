@@ -50,20 +50,20 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 <!-- index:start -->
 
-47 specs: 19 done, 10 in progress, 18 planned. Milestones group them on the [roadmap](milestones/README.md).
+47 specs: 19 done, 11 in progress, 17 planned. Milestones group them on the [roadmap](milestones/README.md).
 
 ### Tables and storage
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
 | 1 | [Iceberg tables](0001-iceberg-tables.md) | Done | 0.1.0, unreleased | 2026-12-23 |
-| 2 | [Commits](0002-commits.md) | Done | 0.1.0, 0.2.0, unreleased | 2026-12-23 |
-| 3 | [Object-store catalog](0003-object-store-catalog.md) | Done | 0.1.0, unreleased | 2026-12-23 |
-| 4 | [Time-series table contract](0004-table-contract.md) | In progress | 0.1.0, 0.5.0 | 2026-10-18 |
-| 5 | [File layout and encodings](0005-file-layout.md) | In progress | 0.1.0, 0.6.0, 0.7.0, unreleased | 2026-10-20 |
-| 6 | [Last-value index](0006-last-value-index.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-23 |
-| 7 | [One-request table state and version checks](0007-table-head.md) | Done | 0.3.0, 0.6.0, 0.7.0, unreleased | 2026-12-23 |
-| 8 | [Table format versions and upgrades](0008-format-versions.md) | Done | 0.3.0, 0.4.0, 0.5.0 | 2026-12-23 |
+| 2 | [Commits](0002-commits.md) | Done | 0.1.0, 0.2.0, unreleased | 2026-12-24 |
+| 3 | [Object-store catalog](0003-object-store-catalog.md) | Done | 0.1.0, unreleased | 2026-12-25 |
+| 4 | [Time-series table contract](0004-table-contract.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-24 |
+| 5 | [File layout and encodings](0005-file-layout.md) | In progress | 0.1.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
+| 6 | [Last-value index](0006-last-value-index.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-24 |
+| 7 | [One-request table state and version checks](0007-table-head.md) | Done | 0.3.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
+| 8 | [Table format versions and upgrades](0008-format-versions.md) | Done | 0.3.0, 0.4.0, 0.5.0, unreleased | 2026-12-24 |
 | 9 | [Settings](0009-settings.md) | Done | 0.5.0, unreleased | 2026-10-20 |
 | 10 | [Supplemental timestamps](0010-supplemental-timestamps.md) | Planned | – | 2026-10-16 |
 | 47 | [Table and file formats behind boundaries](0047-format-boundaries.md) | Planned | – | 2026-10-21 |
@@ -72,12 +72,12 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 11 | [Appends](0011-appends.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased | 2026-10-20 |
-| 12 | [Late data and dedup on read](0012-late-data-and-dedup.md) | Done | 0.5.0 | 2026-10-16 |
+| 11 | [Appends](0011-appends.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
+| 12 | [Late data and dedup on read](0012-late-data-and-dedup.md) | Done | 0.5.0, unreleased | 2026-12-24 |
 | 13 | [Writes from WebAssembly](0013-wasm-writes.md) | Done | 0.6.0, unreleased | 2026-12-01 |
 | 14 | [Hot tier and seconds-fresh reads](0014-hot-tier.md) | Planned | – | 2026-10-12 |
 | 15 | [Backfill](0015-backfill.md) | Planned | – | 2026-10-11 |
-| 16 | [Import and migration](0016-import.md) | In progress | 0.1.0 | 2026-11-30 |
+| 16 | [Import and migration](0016-import.md) | In progress | 0.1.0, unreleased | 2026-12-25 |
 | 17 | [Deletes](0017-deletes.md) | Planned | – | 2026-10-11 |
 | 18 | [GDPR erasure](0018-gdpr-erasure.md) | Planned | – | 2026-10-11 |
 
@@ -85,26 +85,26 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 19 | [Compaction](0019-compaction.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased | 2026-10-20 |
-| 20 | [Maintenance runs, retention and expiry](0020-maintenance.md) | In progress | 0.1.0, 0.3.0, 0.5.0, unreleased | 2026-10-20 |
+| 19 | [Compaction](0019-compaction.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
+| 20 | [Maintenance runs, retention and expiry](0020-maintenance.md) | In progress | 0.1.0, 0.3.0, 0.5.0, unreleased | 2026-12-24 |
 
 ### Reading
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 21 | [Timelake reader](0021-reader.md) | In progress | 0.1.0, unreleased | 2026-12-23 |
+| 21 | [Timelake reader](0021-reader.md) | In progress | 0.1.0, unreleased | 2026-12-24 |
 | 22 | [Block cache](0022-block-cache.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-23 |
-| 23 | [Filter pushdown](0023-filter-pushdown.md) | Done | 0.7.0 | 2026-10-17 |
+| 23 | [Filter pushdown](0023-filter-pushdown.md) | Done | 0.7.0, unreleased | 2026-12-24 |
 | 24 | [Pruning with long IN lists](0024-in-list-pruning.md) | Done | 0.7.0 | 2026-10-18 |
-| 25 | [Newest-first scans](0025-newest-first.md) | Done | 0.7.0, unreleased | 2026-10-19 |
+| 25 | [Newest-first scans](0025-newest-first.md) | Done | 0.7.0, unreleased | 2026-12-24 |
 | 26 | [Scans in series order](0026-series-order.md) | Done | 0.7.0, unreleased | 2026-10-19 |
-| 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-10-21 |
+| 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-24 |
 
 ### SQL functions
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 28 | [Function library](0028-function-library.md) | In progress | 0.1.0, 0.7.0, unreleased | 2026-10-20 |
+| 28 | [Function library](0028-function-library.md) | In progress | 0.1.0, 0.7.0, unreleased | 2026-12-25 |
 | 29 | [Time buckets and gap filling](0029-gap-filling.md) | Done | 0.1.0, unreleased | 2026-10-19 |
 | 30 | [Signal aggregates](0030-signal-aggregates.md) | Done | 0.7.0, unreleased | 2026-10-19 |
 | 31 | [Downsampling with m4](0031-m4.md) | Done | 0.7.0 | 2026-10-18 |
@@ -113,16 +113,16 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 32 | [REST catalog](0032-rest-catalog.md) | Planned | – | 2026-10-12 |
+| 32 | [REST catalog](0032-rest-catalog.md) | In progress | unreleased | 2026-12-25 |
 | 33 | [DuckDB extension](0033-duckdb-extension.md) | Planned | – | 2026-10-12 |
 | 34 | [Snowflake connection](0034-snowflake.md) | Planned | – | 2026-11-30 |
-| 35 | [Multitenancy](0035-multitenancy.md) | Planned | – | 2026-10-16 |
+| 35 | [Multitenancy](0035-multitenancy.md) | Planned | – | 2026-12-25 |
 
 ### Services
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 36 | [Ingestion and rules](0036-ingest-and-rules.md) | In progress | unreleased | 2026-12-23 |
+| 36 | [Ingestion and rules](0036-ingest-and-rules.md) | In progress | unreleased | 2026-12-25 |
 | 37 | [Data to events](0037-data-to-events.md) | Planned | – | 2026-10-13 |
 | 38 | [Static read models](0038-read-models.md) | Planned | – | 2026-10-13 |
 | 39 | [Computed metrics](0039-computed-metrics.md) | Planned | – | 2026-11-30 |
@@ -135,7 +135,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 44 | [Benchmark harness: timebench](0044-timebench.md) | In progress | – | 2026-12-23 |
+| 44 | [Benchmark harness: timebench](0044-timebench.md) | In progress | – | 2026-12-24 |
 | 45 | [Industrial IoT benchmark](0045-iiot-benchmark.md) | In progress | – | 2026-10-20 |
 | 46 | [Agent benchmark](0046-agent-benchmark.md) | Planned | – | 2026-10-15 |
 

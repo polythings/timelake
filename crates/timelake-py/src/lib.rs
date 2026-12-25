@@ -13,7 +13,7 @@ use pyo3::exceptions::{PyFileExistsError, PyKeyError, PyRuntimeError, PyValueErr
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyMapping};
 use timelake::arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
-use timelake::arrow::datatypes::{Schema, SchemaRef};
+use timelake::arrow::datatypes::{DataType, FieldRef, Fields, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
 use timelake::datafusion::prelude::{DataFrame, SessionConfig};
 use timelake::{AppendOptions, Chunk, Error, MaintainSteps, Session, TableOptions, UpgradeOptions};
@@ -23,6 +23,12 @@ create_exception!(
     ConflictError,
     PyRuntimeError,
     "Another writer committed first and the operation could not be rebased onto its commit."
+);
+create_exception!(
+    timelake,
+    RollupError,
+    PyRuntimeError,
+    "Maintenance could not refresh a rollup, or read one before dropping partitions. `report` says what it did."
 );
 
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -43,10 +49,22 @@ fn to_py_err(err: Error) -> PyErr {
         Error::NotFound(msg) => PyKeyError::new_err(msg),
         Error::AlreadyExists(msg) => PyFileExistsError::new_err(msg),
         Error::Conflict(msg) => ConflictError::new_err(msg),
+        Error::RollupNotRefreshed { message, .. } => RollupError::new_err(message),
         Error::Invalid(msg) | Error::Config(msg) => PyValueError::new_err(msg),
         Error::Format(err) => PyValueError::new_err(err.to_string()),
         Error::Arrow(err) => arrow_err(err),
         err => PyRuntimeError::new_err(err.to_string()),
+    }
+}
+
+/// The exception for maintenance that failed: with what it did as `report`, if only a rollup wasn't refreshed.
+fn maintain_err(py: Python<'_>, err: Error) -> PyErr {
+    let Error::RollupNotRefreshed { report, .. } = &err else { return to_py_err(err) };
+    let report = report_dict(py, report);
+    let raised = to_py_err(err);
+    match report.and_then(|report| raised.value(py).setattr("report", report)) {
+        Ok(()) => raised,
+        Err(failed) => failed,
     }
 }
 
@@ -100,10 +118,59 @@ fn collect(py: Python<'_>, query: impl Future<Output = timelake::Result<DataFram
     into_table(py, schema, batches)
 }
 
+/// The batches as a `pyarrow.Table`. pyarrow reads their memory as the types of `schema` without a check of its own.
 fn into_table(py: Python<'_>, schema: SchemaRef, batches: Vec<RecordBatch>) -> PyResult<Py<PyAny>> {
+    batches.iter().try_for_each(|batch| check_types(&schema, batch)).map_err(PyRuntimeError::new_err)?;
     let reader: Box<dyn RecordBatchReader + Send> =
         Box::new(RecordBatchIterator::new(batches.into_iter().map(Ok), schema));
     Ok(reader.into_pyarrow(py)?.call_method0("read_all")?.unbind())
+}
+
+/// Errs unless `batch` has the columns of `schema`, by their types. Their names may differ.
+fn check_types(schema: &Schema, batch: &RecordBatch) -> Result<(), String> {
+    let (expected, given) = (schema.fields(), batch.schema_ref().fields());
+    if expected.len() != given.len() {
+        let names = |fields: &Fields| fields.iter().map(|field| field.name().as_str()).collect::<Vec<_>>().join(", ");
+        return Err(format!("the result has the columns {} instead of {}", names(given), names(expected)));
+    }
+    for (field, column) in expected.iter().zip(batch.columns()) {
+        let (expected, given) = (field.data_type(), column.data_type());
+        if !reads_as(given, expected) {
+            return Err(format!("column {:?} of the result is {given} instead of {expected}", field.name()));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the memory of values of type `given` can be read as `expected`, with the same meaning. What lists and maps
+/// call their elements, keys, and values differs between writers, and whether a value may be null changes nothing.
+fn reads_as(given: &DataType, expected: &DataType) -> bool {
+    use DataType::{Decimal32, Decimal64, Decimal128, Decimal256, Dictionary};
+    use DataType::{FixedSizeList, LargeList, LargeListView, List, ListView, Map, Struct, Timestamp};
+    let same = |(given, expected): (&FieldRef, &FieldRef)| reads_as(given.data_type(), expected.data_type());
+    match (given, expected) {
+        (List(a), List(b))
+        | (LargeList(a), LargeList(b))
+        | (ListView(a), ListView(b))
+        | (LargeListView(a), LargeListView(b)) => same((a, b)),
+        (FixedSizeList(a, length), FixedSizeList(b, expected)) => length == expected && same((a, b)),
+        (Struct(a), Struct(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.name() == b.name() && same((a, b)))
+        }
+        (Map(a, _), Map(b, _)) => match (a.data_type(), b.data_type()) {
+            (Struct(a), Struct(b)) => a.len() == b.len() && a.iter().zip(b).all(same),
+            _ => false,
+        },
+        (Dictionary(keys, a), Dictionary(other, b)) => keys == other && reads_as(a, b),
+        // An instant is the same in every time zone, and UTC has several names.
+        (Timestamp(a, zone), Timestamp(b, other)) => a == b && zone.is_some() == other.is_some(),
+        // The precision is only a limit, the scale changes the number.
+        (Decimal32(_, a), Decimal32(_, b))
+        | (Decimal64(_, a), Decimal64(_, b))
+        | (Decimal128(_, a), Decimal128(_, b))
+        | (Decimal256(_, a), Decimal256(_, b)) => a == b,
+        _ => given == expected,
+    }
 }
 
 /// A warehouse of Timelake tables on any object store or local disk.
@@ -197,14 +264,15 @@ impl Lake {
         Ok(Table::new(table))
     }
 
-    /// Names of all tables as "namespace.table".
+    /// Names of all tables as "namespace.table", without dropped ones.
     fn tables(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         let lake = self.inner.clone();
         let names = run(py, async move { lake.all_tables().await })?;
         Ok(names.iter().map(ToString::to_string).collect())
     }
 
-    /// Deletes a table and its files.
+    /// Deletes a table and its files. A marker and the version hint stay, for processes that still write to it.
+    /// If a drop was cut short, dropping the table again deletes the rest.
     fn drop_table(&self, py: Python<'_>, name: String) -> PyResult<()> {
         let lake = self.inner.clone();
         run(py, async move { lake.drop_table(&name).await })
@@ -260,6 +328,7 @@ impl Lake {
 }
 
 /// A Timelake table. Methods that commit (append, maintain) advance this handle to the new version.
+/// After "commit outcome unknown" it is at the newest one.
 #[pyclass(frozen, module = "timelake")]
 struct Table {
     inner: Mutex<timelake::Table>,
@@ -275,9 +344,39 @@ impl Table {
         lock(&self.inner).clone()
     }
 
-    /// Advances the handle to `table`, a version the handle's table committed.
-    fn set(&self, table: timelake::Table) {
+    /// [`Table::try_commit`], with the call's own error raised as [`to_py_err`] has it.
+    fn commit<T, F>(&self, py: Python<'_>, call: impl FnOnce(timelake::Table) -> F + Send) -> PyResult<T>
+    where
+        T: Send,
+        F: Future<Output = timelake::Result<(timelake::Table, T)>> + Send,
+    {
+        self.try_commit(py, call)?.map_err(to_py_err)
+    }
+
+    /// Runs a call that commits, and advances the handle to the version it made. If the outcome is
+    /// unknown, or maintenance did all but a rollup's refresh, the error has no version: the handle
+    /// goes on from the table's newest one.
+    fn try_commit<T, F>(
+        &self,
+        py: Python<'_>,
+        call: impl FnOnce(timelake::Table) -> F + Send,
+    ) -> PyResult<timelake::Result<T>>
+    where
+        T: Send,
+        F: Future<Output = timelake::Result<(timelake::Table, T)>> + Send,
+    {
+        let from = self.get();
+        let (table, done) = run(py, async move {
+            Ok(match call(from.clone()).await {
+                Ok((table, done)) => (table, Ok(done)),
+                Err(err @ (Error::CommitUnknown(_) | Error::RollupNotRefreshed { .. })) => {
+                    (from.caught_up().await, Err(err))
+                }
+                Err(err) => (from, Err(err)),
+            })
+        })?;
         self.advance(&table.clone(), table);
+        Ok(done)
     }
 
     /// Advances the handle to `table`, which a call that began on `from` got. Calls on one handle
@@ -331,25 +430,32 @@ impl Table {
         maintain: Option<bool>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let batches = read_batches(data)?;
-        let table = self.get();
         let options = AppendOptions { batch_id, maintain, ..AppendOptions::default() };
-        let (table, result) = run(py, async move { table.append(&batches, options).await })?;
+        let (version, result) = self.commit(py, |table| async move {
+            let (table, result) = table.append(&batches, options).await?;
+            let version = table.version();
+            Ok((table, (version, result)))
+        })?;
         let summary = AppendSummary {
             rows: result.rows,
             files: result.files,
             bytes: result.bytes,
-            version: table.version(),
+            version,
             commit_ms: result.commit.duration.as_secs_f64() * 1000.0,
             attempts: result.commit.attempts,
             duplicate: result.commit.duplicate,
         };
-        self.set(table);
         let dict = summary.into_pyobject(py)?;
         // `maintenance` is only present when inline maintenance ran. A failed one doesn't undo the committed append:
-        // report it instead of raising.
+        // report it instead of raising, with what it did if only a rollup failed.
         match &result.maintenance {
             Some(Ok(report)) => dict.set_item("maintenance", report_dict(py, report)?)?,
-            Some(Err(err)) => dict.set_item("maintenance_error", err.to_string())?,
+            Some(Err(err)) => {
+                dict.set_item("maintenance_error", err.to_string())?;
+                if let Error::RollupNotRefreshed { report, .. } = err {
+                    dict.set_item("maintenance", report_dict(py, report)?)?;
+                }
+            }
             None => {}
         }
         Ok(dict)
@@ -367,10 +473,9 @@ impl Table {
         expire: bool,
         rollups: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let table = self.get();
         let options = MaintainSteps { compact, retention, rollups, expire }.into();
-        let (table, report) = run(py, async move { table.maintain(options).await })?;
-        self.set(table);
+        let done = self.try_commit(py, |table| async move { table.maintain(options).await })?;
+        let report = done.map_err(|err| maintain_err(py, err))?;
         report_dict(py, &report)
     }
 
@@ -379,9 +484,7 @@ impl Table {
     fn upgrade(&self, py: Python<'_>, dry_run: bool, compact: bool, keep_snapshots: &str) -> PyResult<UpgradeSummary> {
         let keep_snapshots = timelake::parse_duration(keep_snapshots).map_err(|err| to_py_err(err.into()))?;
         let options = UpgradeOptions { dry_run, compact, keep_snapshots };
-        let table = self.get();
-        let (table, report) = run(py, async move { table.upgrade(&options).await })?;
-        self.set(table);
+        let report = self.commit(py, |table| async move { table.upgrade(&options).await })?;
         Ok(UpgradeSummary {
             steps: report.steps.iter().map(ToString::to_string).collect(),
             version_before: report.version_before,
@@ -393,22 +496,16 @@ impl Table {
     /// Sets table settings and properties; `None` removes one (back to its default).
     fn set_properties(&self, py: Python<'_>, properties: &Bound<'_, PyMapping>) -> PyResult<()> {
         let properties = mapping::<Option<String>>(Some(properties))?;
-        let table = self.get();
-        let table = run(py, async move {
+        self.commit(py, |table| async move {
             let changes: Vec<(&str, Option<&str>)> =
                 properties.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
-            table.set_properties(&changes).await
-        })?;
-        self.set(table);
-        Ok(())
+            Ok((table.set_properties(&changes).await?, ()))
+        })
     }
 
     /// Makes an earlier snapshot current again.
     fn rollback(&self, py: Python<'_>, snapshot_id: i64) -> PyResult<()> {
-        let table = self.get();
-        let table = run(py, async move { table.rollback(snapshot_id).await })?;
-        self.set(table);
-        Ok(())
+        self.commit(py, |table| async move { Ok((table.rollback(snapshot_id).await?, ())) })
     }
 
     /// Reloads the latest committed version; of the new table, if this one was dropped and created
@@ -482,6 +579,7 @@ fn timelake_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Lake>()?;
     m.add_class::<Table>()?;
     m.add("ConflictError", m.py().get_type::<ConflictError>())?;
+    m.add("RollupError", m.py().get_type::<RollupError>())?;
     let flush = wrap_pyfunction!(flush_background_writes, m)?;
     m.py().import("atexit")?.call_method1("register", (flush,))?;
     Ok(())
@@ -489,6 +587,77 @@ fn timelake_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use timelake::arrow::array::new_null_array;
+    use timelake::arrow::datatypes::Field;
+    use timelake::arrow::datatypes::TimeUnit::{Microsecond, Nanosecond};
+
+    use super::*;
+
+    fn list(element: &str, of: DataType) -> DataType {
+        DataType::List(Arc::new(Field::new(element, of, true)))
+    }
+
+    fn structure(fields: &[(&str, DataType)]) -> DataType {
+        DataType::Struct(fields.iter().map(|(name, of)| Field::new(*name, of.clone(), true)).collect())
+    }
+
+    fn map(names: [&str; 3], value: DataType) -> DataType {
+        let fields = [Field::new(names[1], DataType::Utf8, false), Field::new(names[2], value, true)];
+        DataType::Map(Arc::new(Field::new(names[0], DataType::Struct(fields.into_iter().collect()), false)), false)
+    }
+
+    /// pyarrow would read the memory of these batches as what the schema says.
+    #[test]
+    fn a_batch_that_is_not_what_the_schema_says_is_an_error() {
+        use DataType::{Decimal128, Decimal256, Float32, Float64, Int32, Int64};
+        let time = |unit, zone: Option<&str>| DataType::Timestamp(unit, zone.map(Into::into));
+        let (utc, zero) = (time(Microsecond, Some("UTC")), time(Microsecond, Some("+00:00")));
+        let schema = |fields: &[(&str, DataType)]| {
+            Schema::new(fields.iter().map(|(name, of)| Field::new(*name, of.clone(), true)).collect::<Vec<_>>())
+        };
+        let check = |given: &[(&str, DataType)], expected: &[(&str, DataType)]| {
+            let columns = given.iter().map(|(_, of)| new_null_array(of, 2)).collect();
+            check_types(&schema(expected), &RecordBatch::try_new(Arc::new(schema(given)), columns).unwrap())
+        };
+        for (given, expected) in [
+            (Int32, Int64),
+            (Float32, Float64),
+            (list("item", Int32), list("item", Int64)),
+            (structure(&[("x", Int32)]), structure(&[("x", Int64)])),
+            (structure(&[("x", Int32), ("y", Int32)]), structure(&[("y", Int32), ("x", Int32)])),
+            (structure(&[("x", Int32)]), structure(&[("x", Int32), ("y", Int32)])),
+            (map(["entries", "keys", "values"], Int32), map(["entries", "keys", "values"], Int64)),
+            (list("item", structure(&[("x", Int32)])), list("item", structure(&[("x", Int64)]))),
+            (utc.clone(), time(Microsecond, None)),
+            (time(Microsecond, None), utc.clone()),
+            (utc.clone(), time(Nanosecond, Some("UTC"))),
+            (Decimal128(9, 2), Decimal128(9, 3)),
+            (Decimal128(9, 2), Decimal256(9, 2)),
+            (list("item", utc.clone()), list("item", time(Microsecond, None))),
+            (structure(&[("x", Decimal128(9, 2))]), structure(&[("x", Decimal128(9, 3))])),
+        ] {
+            let error = check(&[("a", Int32), ("b", given.clone())], &[("a", Int32), ("b", expected.clone())]);
+            assert_eq!(error.unwrap_err(), format!("column \"b\" of the result is {given} instead of {expected}"));
+        }
+        let error = check(&[("a", Int32), ("b", Int32)], &[("b", Int32)]).unwrap_err();
+        assert_eq!(error, "the result has the columns a, b instead of b");
+
+        for (given, expected) in [
+            (Int32, Int32),
+            (list("item", Int32), list("element", Int32)),
+            (map(["entries", "keys", "values"], Int32), map(["key_value", "key", "value"], Int32)),
+            (list("item", structure(&[("x", Int32)])), list("element", structure(&[("x", Int32)]))),
+            (utc.clone(), zero.clone()),
+            (Decimal128(9, 2), Decimal128(38, 2)),
+            (list("item", utc.clone()), list("item", zero.clone())),
+            (structure(&[("x", utc), ("y", Decimal128(9, 2))]), structure(&[("x", zero), ("y", Decimal128(38, 2))])),
+        ] {
+            assert_eq!(check(&[("count(*)", given)], &[("n", expected)]), Ok(()));
+        }
+        let required = DataType::List(Arc::new(Field::new("item", Int32, false)));
+        assert_eq!(check(&[("a", required)], &[("a", list("item", Int32))]), Ok(()));
+    }
+
     /// The stub's default for `Table.upgrade(keep_snapshots=…)` is the engine's. Python signatures need a literal, so
     /// the module repeats it; `tests/test_package.py` checks the module against the stub.
     #[test]

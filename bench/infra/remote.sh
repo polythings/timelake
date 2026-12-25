@@ -24,6 +24,7 @@ export PATH=$HOME/.cargo/bin:$HOME/.local/bin:$PATH GOTOOLCHAIN=auto
 # for.
 export GOPROXY=https://proxy.golang.org,direct GOSUMDB=sum.golang.org
 cd ~/timelake/bench
+source infra/ports.sh
 PY="uv run python"
 LOGS=/mnt/bench/logs
 
@@ -38,14 +39,8 @@ sync_out() {
 proxy() {
   pkill -f '.bin/s3proxy' || true
   sleep 1
-  nohup .bin/s3proxy -aws-bucket "$1" -listen :59100 -listen-uncounted :59102 -admin :59101 -ttfb 0ms >> "$LOGS/s3proxy.log" 2>&1 &
-  nohup .bin/s3proxy -aws-bucket "$1" -listen :59000 -admin :59001 -ttfb 0ms >> "$LOGS/s3proxy-setup.log" 2>&1 &
-  for _ in $(seq 150); do
-    curl -sf localhost:59101/stats > /dev/null && curl -sf localhost:59001/stats > /dev/null && return
-    sleep 0.2
-  done
-  echo "the S3 proxies didn't start within 30 s: see $LOGS/s3proxy.log and $LOGS/s3proxy-setup.log" >&2
-  return 1
+  start_proxy "$LOGS/s3proxy.log" 59101 .bin/s3proxy -aws-bucket "$1" -listen :59100 -listen-uncounted :59102 -ttfb 0ms
+  start_proxy "$LOGS/s3proxy-setup.log" 59001 .bin/s3proxy -aws-bucket "$1" -listen :59000 -ttfb 0ms
 }
 
 target() {
@@ -62,6 +57,8 @@ build_timebench() {
   export CARGO_PROFILE_RELEASE_DEBUG=false  # smaller, faster links on small instances
   uv sync  # Python (.python-version), the engines, and timelake built from crates/timelake-py
   (cd .. && cargo build --release -p timelake-cli)
+  # The results name the commit of both builds (timebench/meta.py).
+  (cd .. && git rev-parse HEAD | tee target/release/COMMIT > crates/timelake-py/python/timelake/COMMIT)
   (cd tools/s3proxy && go build -o ../../.bin/s3proxy .)
   GOBIN=$PWD/.bin go install github.com/timescale/tsbs/cmd/tsbs_generate_data@v0.0.0-20260527045238-8323e59c7402  # pinned: the data must not change
 }
@@ -158,6 +155,7 @@ stage() {
   name=${name// /-}
   echo "== $name $(date -u +%FT%TZ)"
   rm -f "$LOGS/$name".{done,failed}
+  reserve_ports || echo "the benchmark's ports aren't reserved: a connection may take one" >&2
   # A fresh bash process, so set -e stops the stage at its first failing command (bash ignores -e inside
   # functions called from `if`, `&&` or `||`).
   if ! bash "$SELF" _run "$@"; then touch "$LOGS/$name.failed"; sync_out; return 1; fi

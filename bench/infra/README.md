@@ -31,6 +31,7 @@ All S3 traffic goes through `tools/s3proxy` in AWS mode:
 - Engines keep reading `s3://bench/...` over plain HTTP with dummy keys. The proxy maps that path to the real bucket and re-signs each request (SigV4; `CreateSession` for S3 Express).
 - It counts requests by kind (GET, HEAD, LIST, PUT, ...) and the bytes returned. Those counts give the per-query request cost. Probes that run while a system ingests use its uncounted listener (`:59102`), so the ingest counts are the writer's alone.
 - Each client connection gets its own upstream TLS connection, so a fresh process pays the same connection setup it would pay talking to S3 directly.
+- `ports.sh` keeps Linux from giving the ports of the proxies and the database servers to outgoing connections, and starts the proxies: a stage ends with the proxy's message if one can't start.
 - `remote.sh direct` measures what the proxy itself adds, by running plain DuckDB straight against S3.
 
 ```bash
@@ -50,9 +51,10 @@ bench/infra/down.sh                             # empties the buckets and delete
 A second, long-lived stack (`timelake-bench-weekly`) holds one fixed instance, stopped between runs, plus a role that
 GitHub Actions on `main` can assume to start it, run commands on it and read its results, and nothing else.
 `.github/workflows/bench-weekly.yml` runs `weekly.sh` in two parts, so a run can take longer than a GitHub job may:
-1. **start** (Mondays and Thursdays 06:00 UTC): start the instance, mount its NVMe SSD (stopping wipes it), check out
-   the commit and start the run in the background: build, then `timebench profile weekly` (Mondays: TSBS on the local
-   disk and on S3) or `timebench profile iiot` (Thursdays: industrial IoT on the local disk, which takes longest).
+1. **start** (Mondays and Thursdays at 06:13 UTC; GitHub may be hours late, or skip it): start the instance, mount its
+   NVMe SSD (stopping wipes it), check out the commit and start the run in the background: build, then
+   `timebench profile weekly` (Mondays: TSBS on the local disk and on S3) or `timebench profile iiot` (Thursdays:
+   industrial IoT on the local disk, which takes longest).
    Each database server runs in a container (`servers.sh`) only during its own system's turn. Each target's run files
    go to the bucket as soon as they're done, and the instance stops itself at the end (or after 24 hours). When AWS
    has no free machine of the type (`InsufficientInstanceCapacity`), the job asks again every 15 minutes for up to 5
@@ -63,8 +65,14 @@ GitHub Actions on `main` can assume to start it, run commands on it and read its
    them (`main` takes changes only through pull requests). Merging it publishes the runs. A run file already in the
    repository is never replaced.
 
+On Tuesdays and Fridays, the job "Look for a start that never came" fails if GitHub skipped the start of the day before.
+
 Same machine, workloads and pinned competitor versions every week, so the history shows Timelake's changes. Stopped,
 the instance costs only its 100 GB EBS volume.
+
+Only the first run of a session finds an empty disk. In each run after it, one commit of the bulk load takes several
+seconds longer, for Timelake as for Iceberg (#436, cause not known yet). So compare the slowest commit and the load rate
+of a run with those of a run at the same place in the session. The runs with late rows come first since 2026-12-24.
 
 One-time setup (with `aws login --profile timelake`; the commit must be pushed):
 ```bash

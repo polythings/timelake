@@ -31,6 +31,8 @@ Found a security problem? Don't open an issue: report it privately as [SECURITY.
 - **Comments explain why, not what.** Don't restate the code. Do explain a non-obvious choice, a workaround, or a
   number that came from a measurement.
 - **No long comments.** If an explanation needs a page, it belongs in a spec or the docs. Link to it from the code.
+- **The docs describe `main`,** and say so above every page. A sentence that is only true until the next release goes
+  into `<Until version="0.8.0">` (`dashboard/components/docs/release.tsx`), and disappears with that release.
 
 ```rust
 // Bad: restates the code.
@@ -113,7 +115,11 @@ ideas we took and the projects we're studying.
   log text.
 - **Benchmarks are not tests.** They run by hand (`timebench`) or in the weekly run on AWS, never in CI.
 - **A change to commits, maintenance, or dropping a table** runs `uv run timebench orders`: every order of events around
-  a commit, on an S3 server in memory. `bench/tests` runs a small set of them.
+  a commit, on an S3 server in memory. A change to `timelake-format` or the TypeScript client runs it with `--writer js`,
+  too. `bench/tests` runs a small set of both.
+- **A change to what is written to a table**, the head included, runs `uv run timebench compat`: this version and the last
+  release write to and read the same tables, because an upgrade doesn't reach every process at once. CI runs a part of
+  it, with the release from PyPI and npm.
 
 ## Checks
 
@@ -126,6 +132,8 @@ cargo test --workspace                                                      # Ru
 uv run pytest crates/timelake-py/tests && uv run pytest bench/tests         # Python
 uv run pytest examples/aws-lambda                                          # the quick start's Lambda handler
 cargo build -p timelake-cli && (cd packages/timelake-client && bun test)    # TypeScript client vs the engine
+cargo build -p timelake-cli -p timelake-catalog \
+  && uv run pytest crates/timelake-catalog/tests/clients                    # REST catalog with PyIceberg and DuckDB
 ```
 
 After changing `crates/timelake-wasm` or `crates/timelake-format`, rebuild the embedded WASM with
@@ -148,9 +156,10 @@ pulled within days. Merge its pull requests once CI passes, fixing the code on t
 - **Arrow, Parquet, object_store, Avro and PyO3** follow the newest DataFusion, which fixes the Arrow version (PyO3
   follows `arrow-pyarrow`, and `pythonize` follows PyO3). `iceberg` is
   [`polythings-iceberg`](https://github.com/polythings/iceberg-rust), iceberg 0.10.1 with only its Arrow version
-  raised, until an iceberg-rust release is on DataFusion's Arrow. Dependabot only proposes their compatible updates;
-  when a DataFusion major comes out, raise the fork's Arrow (a new `polythings-iceberg`, its minor version the Arrow
-  major) and update them together.
+  raised, until an iceberg-rust release is on DataFusion's Arrow. `flatbuffers` and `zstd` stay at the versions that
+  Arrow uses, and Vortex in `bench/rust-reader` at the newest one that is built on our DataFusion. Dependabot only
+  proposes their compatible updates; when a DataFusion major comes out, raise the fork's Arrow (a new
+  `polythings-iceberg`, its minor version the Arrow major) and update them together.
 - **Held back on purpose:** Geist in `brand/` (the logo lockup is outlined from 1.3.1) and the major version of
   `@types/node` (it matches the Node.js the website runs on). The reasons are in `dependabot.yml`.
 - **Tool versions:** Rust in `rust-toolchain.toml` (and in `crates/timelake-wasm/rust-toolchain.toml`, which adds the
@@ -207,8 +216,10 @@ uv run python scripts/release.py 0.4.0 --push  # the same, then pushes main, wai
 ```
 
 The script runs `cargo semver-checks` on the library crates against the previous tag, so a patch release can't break the
-API, and `timebench orders`, which tries every order of events around a commit
-([bench/README.md](bench/README.md#orders-of-events-around-a-commit)). It then sets the version in every package, turns
+API; `timebench orders`, which tries every order of events around a commit
+([bench/README.md](bench/README.md#orders-of-events-around-a-commit)); and `timebench compat`, which uses tables with
+this version and the last release in turns ([bench/README.md](bench/README.md#beside-the-last-release)). What `compat`
+names as wrong in the last release belongs in the release notes. The script then sets the version in every package, turns
 `## Unreleased` into the release's section, rebuilds the WASM bundle, adds the release's upgrade fixture, runs the
 checks, commits and tags. With `--push`, it pushes `main` first and waits
 for CI to pass on that commit; only then does it push the tag. If CI fails, the tag stays local: fix `main` and tag the

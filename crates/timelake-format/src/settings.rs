@@ -18,6 +18,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::history::RolledBack;
+use crate::keys::KeyIds;
 use crate::name::TableName;
 use crate::value::{
     AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder, SettingValue,
@@ -118,6 +120,10 @@ pub enum Kind {
     Version,
     /// A rollup's aggregates, as JSON ([`crate::rollup::Aggregate`]).
     RollupAggregates,
+    /// The field ids of the key columns, as JSON ([`KeyIds`]).
+    KeyIds,
+    /// Ranges of sequence numbers ([`RolledBack`]).
+    SequenceRanges,
 }
 
 impl Kind {
@@ -136,10 +142,7 @@ impl Kind {
             Self::TableName => parses::<TableName>(s),
             Self::TableNames => list(s, parses::<TableName>, "must name a table"),
             Self::Boolean => bool::parse_setting(s).map(drop),
-            Self::Count | Self::Bytes | Self::EpochMillis => s
-                .parse::<u64>()
-                .map(drop)
-                .map_err(|_| FormatError::new(format!("must be a non-negative integer, got {s:?}"))),
+            Self::Count | Self::Bytes | Self::EpochMillis => u64::parse_setting(s).map(drop),
             Self::PositiveCount | Self::PositiveBytes => match s.parse::<u64>() {
                 Ok(n) if n > 0 => Ok(()),
                 _ => Err(FormatError::new(format!("must be a positive integer, got {s:?}"))),
@@ -148,6 +151,8 @@ impl Kind {
             Self::DurationOrOff => parse_duration_or_off(s).map(drop),
             Self::OneOf { check, .. } => check(s),
             Self::Version => parses::<FormatVersion>(s),
+            Self::KeyIds => parses::<KeyIds>(s),
+            Self::SequenceRanges => parses::<RolledBack>(s),
         }
     }
 }
@@ -168,7 +173,8 @@ impl fmt::Display for Kind {
             Self::OneOf { names, .. } => return f.write_str(&names()),
             Self::HeadFormat => "codec name or none",
             Self::Version => "semantic version",
-            Self::RollupAggregates => "JSON",
+            Self::RollupAggregates | Self::KeyIds => "JSON",
+            Self::SequenceRanges => "ranges",
         })
     }
 }
@@ -400,7 +406,8 @@ pub static SETTINGS: &[Setting] = &[
         since: "0.5.0",
         description: "How the reader removes copies: `merge` merges the files that may share keys in key order; \
                       `keys-first` lists the older copies from the key columns, then reads the files like any scan \
-                      and leaves them out (slower on the industrial IoT benchmark).",
+                      and leaves them out (slower on the industrial IoT benchmark). Files that aren't sorted \
+                      by the key, such as another engine's, are always merged.",
     },
     Setting {
         name: "filter-pushdown",
@@ -473,6 +480,49 @@ pub static SETTINGS: &[Setting] = &[
                       storage by default), the key lists of a join's runtime filter.",
     },
     Setting {
+        name: "memory-limit",
+        kind: Kind::Bytes,
+        default: DefaultValue::Value("0"),
+        levels: &[Level::Session],
+        since: "0.8.0",
+        description: "The most memory the session's queries may use together for sorts, aggregations, and joins; 0 \
+                      is no limit. A query that needs more writes to temporary files (`spill-to-disk`), and fails \
+                      where it can't. Leaves out the block and metadata caches, which have limits of their own, the \
+                      batches a scan is decoding, and the rows that a window function holds. A limit under 16 MiB per \
+                      core also lowers the number of partitions a query runs in.",
+    },
+    Setting {
+        name: "spill-to-disk",
+        kind: Kind::Boolean,
+        default: DefaultValue::Value("true"),
+        levels: &[Level::Session],
+        since: "0.8.0",
+        description: "Queries at the `memory-limit` write sorts and aggregations to the system's temporary directory \
+                      (`TMPDIR`), slower than memory. With `false`, or where there is no disk, they fail instead. Has \
+                      no effect without a memory limit.",
+    },
+    Setting {
+        name: "query-timeout",
+        kind: Kind::DurationOrOff,
+        default: DefaultValue::Value("off"),
+        levels: &[Level::Session],
+        since: "0.8.0",
+        description: "A query that runs longer, its planning included, ends with an error, and its requests are \
+                      cancelled.",
+    },
+    Setting {
+        name: "max-time-buckets",
+        kind: Kind::Count,
+        default: DefaultValue::Value("0"),
+        levels: &[Level::Session],
+        since: "0.8.0",
+        description: "A query that groups by more buckets of the time column than this (`time_bucket(INTERVAL '1 \
+                      second', time)` over a year is 31 million) fails before it reads any data, and so does \
+                      `time_buckets` for more. Counted from the time range the filters and the files leave, and at \
+                      most one per row; the series in each bucket aren't counted. 0 is no cap, except that `time_buckets` \
+                      makes at most 10 million.",
+    },
+    Setting {
         name: "target-file-size-bytes",
         kind: Kind::PositiveBytes,
         default: DefaultValue::Value("268435456"),
@@ -513,6 +563,18 @@ pub static SETTINGS: &[Setting] = &[
         levels: &[Level::Table],
         since: "0.1.0",
         description: "Snapshots kept at most: older ones expire even if younger than `snapshot-retention`.",
+    },
+    Setting {
+        name: "expired-file-retention",
+        kind: Kind::DurationOrOff,
+        default: DefaultValue::Value("1h"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "How long files that only expired snapshots used are kept, counted from when the last of those \
+                      snapshots stopped being the current one. Set it above the longest query: one that started on \
+                      such a snapshot still reads its files. Files that have to wait stay for at least 10 minutes. \
+                      Measured with the writers' clocks, which must roughly agree. `off` deletes files as soon as \
+                      their snapshots expire.",
     },
     Setting {
         name: "head-format",
@@ -605,6 +667,27 @@ pub static SETTINGS: &[Setting] = &[
         description: "On a raw table: its rollups, comma-separated. `CREATE` and `DROP MATERIALIZED ROLLUP` keep it.",
     },
     Setting {
+        name: "dropped-before",
+        kind: Kind::EpochMillis,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "Retention has dropped the partitions that ended by this time. Set by the commit that drops \
+                      them, and never moved back. If the table has rollups, their buckets that start before it are \
+                      not computed again. In a raw table or a rollup, buckets that start before it don't answer \
+                      queries on the raw table.",
+    },
+    Setting {
+        name: "rolled-back",
+        kind: Kind::SequenceRanges,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "The sequence numbers of snapshots that rollbacks took out of the table's history, for example \
+                      `9-10`. Set by rollbacks and by snapshot expiry. A rollup that reflects one of them isn't used, \
+                      and is computed again by its next refresh.",
+    },
+    Setting {
         name: "rollup-source",
         kind: Kind::TableName,
         default: DefaultValue::Unset("none"),
@@ -627,6 +710,25 @@ pub static SETTINGS: &[Setting] = &[
         levels: &[],
         since: "0.5.0",
         description: "On a rollup: its aggregates, each an output column, a function, and the column it reads.",
+    },
+    Setting {
+        name: "rollup-created-after",
+        kind: Kind::Count,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "On a rollup: the sequence number of the raw table's snapshot when the rollup was created. After \
+                      another program wrote to the rollup, it tells whether the raw table has a record of all \
+                      partitions that were dropped since.",
+    },
+    Setting {
+        name: "key-field-ids",
+        kind: Kind::KeyIds,
+        default: DefaultValue::Derived("taken from the table's first sort order if absent"),
+        levels: &[],
+        since: "0.8.0",
+        description: "The Iceberg field ids of the series key, the time column, and the insertion-time column. They stay \
+                      the same when another program renames a column.",
     },
     Setting {
         name: "format-version",
@@ -695,6 +797,7 @@ mod tests {
             property::SNAPSHOT_RETENTION,
             property::MIN_SNAPSHOTS,
             property::MAX_SNAPSHOTS,
+            property::EXPIRED_FILE_RETENTION,
             property::COMPACT_MIN_FILES,
             property::COMPACT_COLD_AFTER,
             property::INGEST_TIME_COLUMN,
@@ -710,19 +813,27 @@ mod tests {
             property::HEAD_INLINE_BYTES,
             property::KEEP_SNAPSHOTS_UNTIL,
             property::FORMAT_VERSION,
+            property::KEY_FIELD_IDS,
             property::ROLLUPS,
+            property::DROPPED_BEFORE,
+            property::ROLLED_BACK,
             property::ROLLUP_ROUTING,
             property::ROLLUP_SOURCE,
             property::ROLLUP_BUCKET,
             property::ROLLUP_AGGREGATES,
+            property::ROLLUP_CREATED_AFTER,
             property::ROLLUP_REFRESH_INTERVAL,
             property::VERSION_CHECK_INTERVAL,
             property::DATA_PAGE_ROWS,
             property::FLOAT_ENCODING,
+            property::MEMORY_LIMIT,
+            property::SPILL_TO_DISK,
+            property::QUERY_TIMEOUT,
+            property::MAX_TIME_BUCKETS,
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 35, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 44, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

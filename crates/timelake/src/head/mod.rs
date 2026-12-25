@@ -12,6 +12,7 @@
 
 mod codec;
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -21,10 +22,9 @@ use iceberg::spec::TableMetadata;
 pub(crate) use self::codec::Codecs;
 use crate::TableName;
 use crate::background;
-use crate::cache::MetadataFile;
 use crate::error::Result;
 use crate::lake::Lake;
-use crate::storage::{Storage, VersionedWrite};
+use crate::storage::VersionedWrite;
 use crate::table::{LiveEntry, Table};
 use crate::{footer, lvi};
 pub use timelake_format::FormatError;
@@ -32,11 +32,12 @@ use timelake_format::head::content::{Contents, HeadBuilder, footer_order};
 pub use timelake_format::head::{ArrowCodec, HeadCodec, HeadDoc, JsonCodec};
 use timelake_format::head::{Header, MAX_HEADER};
 use timelake_format::iceberg::Entry;
-use timelake_format::layout::head_uri;
-use timelake_format::lvi::fit;
+use timelake_format::layout::{head_uri, metadata_uri};
+use timelake_format::maintain::Owner;
 
-/// Attempts to replace a head that other writers keep changing; they write newer ones anyway.
-const WRITE_ATTEMPTS: usize = 5;
+/// Attempts to replace a head that other writers keep changing. Each time, one of them has written its own, which can be
+/// older than this one, but is newer than the one before. So a writer is only late as often as others write at that time.
+const WRITE_ATTEMPTS: usize = 20;
 /// Footers read from the store at once while writing a head.
 const FOOTER_READS: usize = 16;
 
@@ -83,7 +84,7 @@ pub(crate) async fn write(table: &Table) -> Result<()> {
         head.last_values(&lvi::read(table, &index).await?)?;
     }
     add_footers(table, &uri, &footer_order(&files), &mut head).await?;
-    write_if_newer(storage, &uri, table.version(), Bytes::from(head.finish()?)).await
+    write_if_newer(table, &uri, Bytes::from(head.finish()?)).await
 }
 
 /// Adds the footers of `files`, in this order, until one doesn't fit. Those that neither this process nor the stored
@@ -128,20 +129,55 @@ async fn stored_footers(table: &Table, uri: &str, files: &[&Entry]) -> Result<Ha
     Ok(footers.unwrap_or_default().into_iter().map(|(path, footer)| (path, footer.into())).collect())
 }
 
-/// Writes a head unless the stored one is for `version` or newer. The write is conditional on the
-/// stored head being unchanged since it was read, so two writers can't move it backwards.
-async fn write_if_newer(storage: &Storage, uri: &str, version: u64, bytes: Bytes) -> Result<()> {
+/// Writes the head `bytes` of `table` unless the stored one is for its version or a newer one. The write is
+/// conditional on the stored head being unchanged since it was read, so two writers can't move it backwards.
+/// One of a dropped table is replaced whatever its version is.
+async fn write_if_newer(table: &Table, uri: &str, bytes: Bytes) -> Result<()> {
+    let storage = table.lake().storage();
     for _ in 0..WRITE_ATTEMPTS {
-        let expected = match storage.read_prefix_versioned(uri, MAX_HEADER).await? {
-            Some((prefix, _)) if Header::parse(&prefix).is_some_and(|h| h.version >= version) => return Ok(()),
-            Some((_, stored)) => Some(stored),
-            None => None,
+        let stored = storage.read_prefix_versioned(uri, MAX_HEADER).await?;
+        let version = stored.as_ref().and_then(|(prefix, _)| Header::parse(prefix)).map(|h| h.version);
+        let keep = match version {
+            Some(version) => match version.cmp(&table.version()) {
+                Ordering::Less => false,
+                Ordering::Equal => is_head_of(table).await?,
+                Ordering::Greater => !is_left_over(table, version).await?,
+            },
+            None => false,
         };
+        if keep {
+            return Ok(());
+        }
+        let expected = stored.map(|(_, stored)| stored);
         if storage.write_versioned(uri, bytes.clone(), expected).await? == VersionedWrite::Written {
             break;
         }
     }
     Ok(())
+}
+
+/// Whether the stored head is of `table`. One of the same version can be another table's, which was dropped
+/// without a marker (spec 3).
+async fn is_head_of(table: &Table) -> Result<bool> {
+    let head = read(table.lake(), table.name(), table.location()).await?;
+    Ok(head.is_some_and(|head| head.same_table(table)))
+}
+
+/// Whether the stored head, of a version above `table`'s, was left by a table that was dropped without a marker, and is
+/// not of a commit after `table`'s.
+///
+/// Usually that version's metadata file is this table's. If it isn't there, it can have expired: expiry deletes many
+/// versions with one request, in no order that is known, so an older one can still be there. A listing tells, since
+/// no version is newer than `table`'s if the head was left. The file of `table`'s version has to be its own, too:
+/// if the table was dropped itself, it is gone, or the next one's, and so is the head.
+async fn is_left_over(table: &Table, version: u64) -> Result<bool> {
+    let owner = async |version| table.owner_of(&metadata_uri(table.location(), version)).await;
+    let own = Some(Owner::Table);
+    if owner(version).await? == own {
+        return Ok(false);
+    }
+    let newest = table.lake().newest_listed(table.location()).await?;
+    Ok(newest == Some(table.version()) && owner(table.version()).await? == own)
 }
 
 /// Loads a table from its head, without checking for newer versions. `None` if the table has no
@@ -157,7 +193,7 @@ fn decode(lake: &Lake, name: &TableName, location: &str, bytes: &[u8]) -> Result
     let table = Table::new(lake.clone(), name.clone(), location.to_string(), head.version, metadata)?;
     let files = head.files.iter().map(|e| LiveEntry::from_shared(e, table.metadata())).collect::<Result<Vec<_>>>()?;
     if let (Some(uri), Some(index)) = (table.last_value_index(), &head.last_values) {
-        lake.caches().metadata.insert(uri, MetadataFile::LastValues(fit(index, &table.schema())?));
+        lvi::keep(lake, uri, index.clone());
     }
     for (path, encoded) in head.footers {
         footer::keep_encoded(lake, path, encoded.into());
@@ -169,7 +205,9 @@ fn decode(lake: &Lake, name: &TableName, location: &str, bytes: &[u8]) -> Result
 mod tests {
     use std::time::Duration;
 
-    use arrow::array::{Int64Array, RecordBatch};
+    use arrow::array::{AsArray, Int64Array, RecordBatch};
+    use arrow::datatypes::Float64Type;
+    use datafusion::prelude::col;
     use timelake_format::head::encode;
 
     use super::*;
@@ -382,12 +420,39 @@ mod tests {
         let (lake, _) = faulty_lake();
         let storage = lake.storage();
         let uri = "memory://test/wh/h";
+        let v1 = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let (v2, _) = v1.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+        let (v3, _) = v2.append(&[batch(&[(T0 + 1, 1, 1.0)])], no_maintenance()).await.unwrap();
+        assert_eq!([v1.version(), v2.version(), v3.version()], [1, 2, 3]);
         let head = |v: u64| Bytes::from(encode(v, &JsonCodec, &HeadDoc::default()).unwrap());
-        write_if_newer(storage, uri, 5, head(5)).await.unwrap();
-        write_if_newer(storage, uri, 4, head(4)).await.unwrap();
-        assert_eq!(Header::parse(&storage.read(uri).await.unwrap()).unwrap().version, 5);
-        write_if_newer(storage, uri, 6, head(6)).await.unwrap();
-        assert_eq!(Header::parse(&storage.read(uri).await.unwrap()).unwrap().version, 6);
+        write_if_newer(&v2, uri, head(2)).await.unwrap();
+        write_if_newer(&v1, uri, head(1)).await.unwrap();
+        assert_eq!(Header::parse(&storage.read(uri).await.unwrap()).unwrap().version, 2);
+        write_if_newer(&v3, uri, head(3)).await.unwrap();
+        assert_eq!(Header::parse(&storage.read(uri).await.unwrap()).unwrap().version, 3);
+    }
+
+    /// JSON has no NaN. If a head gave null for it, the next commit would write the null into its last-value index.
+    #[tokio::test]
+    async fn the_latest_value_stays_nan_with_any_head() {
+        for format in ["arrow", "json", "none"] {
+            let (lake, store) = faulty_lake();
+            let options = with_properties(&[(property::HEAD_FORMAT, format)]);
+            let mut table = lake.create_table("iot.r", &schema(), options).await.unwrap();
+            for (device, value) in [(1, f64::NAN), (2, 2.0), (3, f64::INFINITY)] {
+                table.append(&[batch(&[(T0, device, value)])], no_maintenance()).await.unwrap();
+                crate::flush().await;
+                table = reopen(&store).table("iot.r").await.unwrap();
+            }
+            let latest = Session::new(table.lake().clone()).latest("iot.r").await.unwrap();
+            let latest = latest.sort_by(vec![col("device")]).unwrap().collect().await.unwrap();
+            let values: Vec<_> = latest
+                .iter()
+                .flat_map(|rows| rows.column_by_name("value").unwrap().as_primitive::<Float64Type>())
+                .map(|v| v.map(|v| v.to_string()))
+                .collect();
+            assert_eq!(values, ["NaN", "2", "inf"].map(|v| Some(v.to_string())), "{format}");
+        }
     }
 
     #[tokio::test]
@@ -550,5 +615,51 @@ mod tests {
         assert!(cold.caches().metadata.peek(&table.last_value_index().unwrap()).is_some());
         let file = table.files().await.unwrap()[0].data_file.file_path().to_string();
         assert!(cold.caches().metadata.peek(&file).is_some());
+    }
+
+    /// The first `n` versions of a table, each as a process has it that knows of no newer one.
+    async fn versions(open: impl Fn() -> Lake, n: usize) -> Vec<Table> {
+        let mut table = open().create_table("iot.r", &schema(), opts()).await.unwrap();
+        let mut versions = vec![table.clone()];
+        for i in 1..n {
+            let lake = open();
+            table = lake.table("iot.r").await.unwrap();
+            let row = batch(&[(T0 + i64::try_from(i).unwrap(), 1, 1.0)]);
+            versions.push(table.append(&[row], no_maintenance()).await.unwrap().0);
+            crate::flush().await;
+        }
+        versions
+    }
+
+    /// Writes the heads of all `versions` at once, `rounds` times, and says how often another one than the newest was
+    /// left. No write fails.
+    async fn left_behind(versions: &[Table], rounds: usize) -> usize {
+        let newest = versions.last().unwrap();
+        let mut behind = 0;
+        for _ in 0..rounds {
+            newest.lake().storage().delete(&head_uri(newest.location())).await.unwrap();
+            let writes = versions.iter().cloned().map(|t| tokio::spawn(async move { write(&t).await }));
+            for written in futures::future::join_all(writes).await {
+                written.unwrap().unwrap();
+            }
+            behind += usize::from(stored_version(newest).await.unwrap() != Some(newest.version()));
+        }
+        behind
+    }
+
+    /// Writers of several versions write their heads at the same time, on the local disk and on an object store. The one
+    /// of the newest version stays, however often it was too late with a write.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn heads_written_at_once_leave_the_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let on_disk = || Lake::open(dir.path().to_str().unwrap(), HashMap::new()).unwrap();
+        let (_, store) = faulty_lake();
+        let (on_disk, in_store) = (versions(on_disk, 16).await, versions(|| reopen(&store), 16).await);
+        store.set_latency(Duration::from_millis(1));
+        let mut behind = vec![];
+        for n in [2, 4, 8, 16] {
+            behind.push((n, left_behind(&on_disk[..n], 200).await, left_behind(&in_store[..n], 200).await));
+        }
+        assert_eq!(behind, [(2, 0, 0), (4, 0, 0), (8, 0, 0), (16, 0, 0)], "writers, on disk, in the store");
     }
 }

@@ -3,14 +3,19 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
+use serde::Deserialize;
+use serde::de::{Deserializer as _, MapAccess, Visitor};
+use serde_json::value::RawValue;
 use timelake::arrow::array::{
-    ArrayBuilder, ArrayRef, BooleanArray, BooleanBuilder, Decimal128Builder, FixedSizeBinaryBuilder, Float32Builder,
-    Float64Builder, Int32Builder, Int64Builder, LargeBinaryBuilder, RecordBatch, StringBuilder, new_null_array,
+    Array, ArrayBuilder, ArrayRef, BooleanArray, BooleanBuilder, Decimal128Builder, FixedSizeBinaryBuilder,
+    Float32Builder, Float64Builder, Int32Builder, Int64Builder, LargeBinaryBuilder, RecordBatch, StringBuilder,
+    new_null_array,
 };
 use timelake::arrow::compute::kernels::cast_utils::{Parser, string_to_datetime};
 use timelake::arrow::compute::{cast, filter};
@@ -19,8 +24,14 @@ use timelake::arrow::datatypes::{
 };
 use timelake::arrow::error::ArrowError;
 
+use super::line_protocol::{self, Part};
 use super::number::scaled;
+use super::points::Record;
 use crate::config::{EpochUnit, UnknownFields};
+use crate::memory::row_width;
+
+/// The field that line protocol's measurement is.
+const MEASUREMENT: &str = "measurement";
 
 /// Longest piece of a value quoted in a reason; the dead letter has the whole record.
 const QUOTED: usize = 80;
@@ -33,29 +44,125 @@ pub(crate) enum Value<'a> {
     /// A number, as written.
     Number(Cow<'a, str>),
     Text(Cow<'a, str>),
+    /// A time as a number since the epoch, whose unit is known.
+    Time(Cow<'a, str>, EpochUnit),
     /// A JSON object or array, as written.
     Nested(&'a str),
 }
 
-impl std::fmt::Display for Value<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let text = match self {
-            Self::Null => "null",
-            Self::Bool(b) => return write!(f, "{b}"),
-            Self::Number(s) => s,
-            Self::Text(s) => return write!(f, "{:?}", shorten(s)),
-            Self::Nested(s) => s,
-        };
-        f.write_str(&shorten(text))
+impl<'a> Value<'a> {
+    fn read(raw: &'a RawValue) -> Result<Self, String> {
+        let text = raw.get();
+        Ok(match text.as_bytes().first() {
+            Some(b'"') => {
+                let Text(s) = serde_json::from_str(text).map_err(|e| format!("not JSON text: {e}"))?;
+                Self::Text(s)
+            }
+            Some(b't') => Self::Bool(true),
+            Some(b'f') => Self::Bool(false),
+            Some(b'n') => Self::Null,
+            Some(b'{' | b'[') => Self::Nested(text),
+            _ => Self::Number(text.into()),
+        })
+    }
+
+    /// Bytes of text, which a column of text keeps.
+    pub(crate) fn text_len(&self) -> usize {
+        match self {
+            Self::Number(s) | Self::Text(s) | Self::Time(s, _) => s.len(),
+            Self::Nested(s) => s.len(),
+            Self::Null | Self::Bool(_) => 0,
+        }
     }
 }
 
-fn shorten(s: &str) -> Cow<'_, str> {
-    match s.char_indices().nth(QUOTED) {
+impl fmt::Display for Value<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Self::Null => "null",
+            Self::Bool(b) => return write!(f, "{b}"),
+            Self::Number(s) | Self::Time(s, _) => s,
+            Self::Text(s) => return write!(f, "{:?}", quoted(s)),
+            Self::Nested(s) => s,
+        };
+        f.write_str(&quoted(text))
+    }
+}
+
+/// The first `most` characters of `s`.
+pub(super) fn shorten(s: &str, most: usize) -> Cow<'_, str> {
+    match s.char_indices().nth(most) {
         Some((end, _)) => format!("{}…", &s[..end]).into(),
         None => s.into(),
     }
 }
+
+/// What a reason quotes of `text`.
+pub(super) fn quoted(text: &str) -> Cow<'_, str> {
+    shorten(text, QUOTED)
+}
+
+/// The fields of a record, each put in its column's place as it is read. What is wrong with one is
+/// kept until the end: a record that can't be read at all says that instead.
+struct Fields<'l, 'a> {
+    layout: &'l Layout,
+    row: Vec<Option<Value<'a>>>,
+    wrong: Option<String>,
+}
+
+impl<'l, 'a> Fields<'l, 'a> {
+    fn new(layout: &'l Layout) -> Self {
+        Self { layout, row: vec![None; layout.schema.fields().len()], wrong: None }
+    }
+
+    fn set(&mut self, name: &str, value: impl FnOnce() -> Result<Value<'a>, String>) {
+        if self.wrong.is_none() {
+            self.wrong = self.try_set(name, value).err();
+        }
+    }
+
+    fn try_set(&mut self, name: &str, value: impl FnOnce() -> Result<Value<'a>, String>) -> Result<(), String> {
+        match self.layout.fields.get(name) {
+            Some(&c) if self.row[c].is_some() => {
+                Err(format!("column {:?} has two values in the record", self.layout.schema.field(c).name()))
+            }
+            Some(&c) => {
+                self.row[c] = Some(value()?);
+                Ok(())
+            }
+            None if self.layout.unknown_fields == UnknownFields::Ignore => Ok(()),
+            None => Err(format!("field {:?} has no column", quoted(name))),
+        }
+    }
+
+    /// The value of each column, with those of `defaults` where the record has none.
+    fn finish(self) -> Result<Vec<Value<'a>>, String> {
+        if let Some(why) = self.wrong {
+            return Err(why);
+        }
+        let row = self.row.into_iter().zip(&self.layout.defaults);
+        Ok(row.map(|(value, default)| value.or_else(|| default.clone()).unwrap_or(Value::Null)).collect())
+    }
+}
+
+impl<'de> Visitor<'de> for &mut Fields<'_, 'de> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some((Text(name), value)) = map.next_entry::<Text<'de>, &'de RawValue>()? {
+            self.set(&name, || Value::read(value));
+        }
+        Ok(())
+    }
+}
+
+/// JSON text, borrowed unless it has escapes.
+#[derive(Deserialize)]
+struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
 
 /// The columns records are read into, and the rules for reading them.
 #[derive(Clone, Debug)]
@@ -70,19 +177,75 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+    /// Bytes a row takes without the text of its values: the row, whether it fits, and the position
+    /// of its record.
+    pub(crate) fn row_width(&self) -> usize {
+        row_width(self.schema.fields()) + size_of::<bool>() + size_of::<usize>()
+    }
+
+    /// The values of a JSON object for each column, with those of `defaults` where it has none.
+    pub(crate) fn json<'a>(&self, record: &'a [u8]) -> Result<Vec<Value<'a>>, String> {
+        let text = std::str::from_utf8(record).map_err(|_| "not UTF-8 text")?;
+        let mut fields = Fields::new(self);
+        let mut json = serde_json::Deserializer::from_str(text);
+        json.deserialize_map(&mut fields).and_then(|()| json.end()).map_err(|e| format!("not a JSON object: {e}"))?;
+        fields.finish()
+    }
+
+    /// The same for a point of line protocol, which has the fields of all its `lines`. `now` (µs) is the
+    /// time of a line without one. `None` if no field has a column: a row of the tags and time alone
+    /// would replace the row that has the values, in a table that keeps one row for each series key and
+    /// time.
+    pub(super) fn point<'a>(
+        &self,
+        lines: &[Record<'a>],
+        unit: EpochUnit,
+        now: i64,
+    ) -> Result<Option<Vec<Value<'a>>>, String> {
+        let (mut fields, mut stored) = (Fields::new(self), false);
+        // The last line that has each field, if there are several lines.
+        let mut last = HashMap::new();
+        for (n, line) in lines.iter().enumerate() {
+            let measurement = line_protocol::fields(line.text, unit, now, |part, name, value| {
+                if part != Part::Field && n > 0 {
+                    // The same as in the first line.
+                    return;
+                }
+                if part == Part::Field
+                    && let Some(&c) = self.fields.get(name.as_ref())
+                {
+                    stored = true;
+                    if lines.len() > 1 && last.insert(name.clone(), n).is_some_and(|earlier| earlier < n) {
+                        fields.row[c] = None;
+                    }
+                }
+                fields.set(&name, || Ok(value));
+            })?;
+            if n > 0 {
+                continue;
+            }
+            // Two measurements can have the same tags, time, and field names, so leaving it out is up to
+            // `unknown_fields` too.
+            if self.unknown_fields == UnknownFields::Reject && !self.fields.contains_key(MEASUREMENT) {
+                fields.wrong.get_or_insert_with(|| {
+                    let name = quoted(&measurement);
+                    format!("the measurement {name:?} has no column: the table has none named {MEASUREMENT:?}")
+                });
+            }
+            fields.set(MEASUREMENT, || Ok(Value::Text(measurement)));
+        }
+        let row = fields.finish()?;
+        Ok(stored.then_some(row))
+    }
+
     /// Column `c`'s default in each of `rows` rows, if it has one.
     pub(crate) fn constant(&self, c: usize, rows: usize) -> Result<Option<ArrayRef>, String> {
         let Some(value) = &self.defaults[c] else { return Ok(None) };
         let field = self.schema.field(c).clone().with_nullable(true);
-        let alone = Self {
-            fields: HashMap::from([(field.name().clone(), 0)]),
-            schema: Arc::new(Schema::new(vec![field.clone()])),
-            defaults: vec![None],
-            ..self.clone()
-        };
+        let alone = Self { schema: Arc::new(Schema::new(vec![field])), ..self.clone() };
         let mut built = Rows::new(&alone);
         for _ in 0..rows {
-            built.push([(Cow::Borrowed(field.name().as_str()), value.clone())])?;
+            built.push(std::slice::from_ref(value))?;
         }
         Ok(Some(built.finish().map_err(|e| e.to_string())?.column(0).clone()))
     }
@@ -102,15 +265,10 @@ impl<'l> Rows<'l> {
         Self { layout, columns, fits: vec![] }
     }
 
-    /// Adds one record, or says why it doesn't fit.
-    pub(crate) fn push<'v>(
-        &mut self,
-        record: impl IntoIterator<Item = (Cow<'v, str>, Value<'v>)>,
-    ) -> Result<(), String> {
-        let result = self.values(record).and_then(|row| {
-            let mut columns = self.columns.iter_mut().zip(self.layout.schema.fields()).zip(row);
-            columns.try_for_each(|((column, field), value)| column.push(field, &value, self.layout.time_unit))
-        });
+    /// Adds one record with a value for each column, or says why it doesn't fit.
+    pub(crate) fn push(&mut self, row: &[Value<'_>]) -> Result<(), String> {
+        let mut columns = self.columns.iter_mut().zip(self.layout.schema.fields()).zip(row);
+        let result = columns.try_for_each(|((column, field), value)| column.push(field, value, self.layout.time_unit));
         self.fits.push(result.is_ok());
         // Columns without a value for this record, because it is null or an earlier one failed.
         let rows = self.fits.len();
@@ -120,44 +278,18 @@ impl<'l> Rows<'l> {
         result
     }
 
-    /// The record's value for each column.
-    fn values<'v>(
-        &self,
-        record: impl IntoIterator<Item = (Cow<'v, str>, Value<'v>)>,
-    ) -> Result<Vec<Value<'v>>, String> {
-        let mut row: Vec<Option<Value<'v>>> = vec![None; self.columns.len()];
-        for (name, value) in record {
-            match self.layout.fields.get(name.as_ref()) {
-                Some(&i) if row[i].is_some() => {
-                    let column = self.layout.schema.field(i).name();
-                    return Err(format!("column {column:?} has two values in the record"));
-                }
-                Some(&i) => row[i] = Some(value),
-                None if self.layout.unknown_fields == UnknownFields::Ignore => {}
-                None => return Err(format!("field {:?} has no column", shorten(&name))),
-            }
-        }
-        let defaults = self.layout.defaults.iter();
-        Ok(row.into_iter().zip(defaults).map(|(v, d)| v.or_else(|| d.clone()).unwrap_or(Value::Null)).collect())
-    }
-
     /// The rows that fit, as one batch.
     pub(crate) fn finish(self) -> Result<RecordBatch, ArrowError> {
         let fits = BooleanArray::from(self.fits);
         let columns = self.columns.into_iter().map(|c| {
             let column = c.finish()?;
-            if fits.true_count() == fits.len() { Ok(column) } else { filter(&column, &fits) }
+            let mut column = if fits.true_count() == fits.len() { column } else { filter(&column, &fits)? };
+            // A builder starts with room for 1,024 values, which would be held until the commit.
+            column.shrink_to_fit();
+            Ok(column)
         });
         RecordBatch::try_new(self.layout.schema.clone(), columns.collect::<Result<_, ArrowError>>()?)
     }
-}
-
-/// The schema records are decoded into: `schema` with `nullable` columns allowed to be missing.
-pub(crate) fn relaxed(schema: &Schema, nullable: &str) -> SchemaRef {
-    let relax = |f: &FieldRef| {
-        if f.name() == nullable { Arc::new(f.as_ref().clone().with_nullable(true)) } else { f.clone() }
-    };
-    Arc::new(Schema::new(schema.fields().iter().map(relax).collect::<Vec<_>>()))
 }
 
 /// Whether records can carry a column of this type.
@@ -223,6 +355,10 @@ impl Values {
     }
 
     fn push(&mut self, data_type: &DataType, value: &Value<'_>, unit: Option<EpochUnit>) -> Result<(), String> {
+        if matches!(value, Value::Time(..)) && !matches!(data_type, DataType::Timestamp(..)) {
+            // As a number it would lose its unit, which can be another one in the next request.
+            return Err("is a time, and the column isn't a timestamp".into());
+        }
         match self {
             Self::Bool(b) => b.append_value(boolean(value)?),
             Self::Int(b) if *data_type == DataType::Date32 => b.append_value(date(value)?),
@@ -246,7 +382,7 @@ impl Values {
                     }
                 }
                 Value::Nested(s) => s,
-                Value::Null => return Err("has no text".into()),
+                Value::Null | Value::Time(..) => return Err("has no text".into()),
             }),
             Self::Binary(b) => b.append_value(binary(value)?),
             Self::Uuid(b) => b.append_value(uuid(value)?).map_err(|e| format!("can't be stored: {e}"))?,
@@ -308,11 +444,21 @@ fn integer<T: TryFrom<i128>>(value: &Value<'_>) -> Result<T, String> {
     T::try_from(n.value).map_err(|_| "is out of range for the column".into())
 }
 
+/// The nearest value to a fraction. A number written as a whole one is a count or an id, and is
+/// held exactly or not at all.
 fn float<T: std::str::FromStr + Copy + Into<f64>>(value: &Value<'_>) -> Result<T, String> {
-    let n: T = number(value)?.parse().map_err(|_| "isn't a number")?;
+    let text = number(value)?;
+    let n: T = text.parse().map_err(|_| "isn't a number")?;
+    let held: f64 = n.into();
     // JSON can't write an infinity, so this is a number too large for the type.
-    if matches!(value, Value::Number(_)) && n.into().is_infinite() {
+    if matches!(value, Value::Number(_)) && held.is_infinite() {
         return Err("is out of range for the column".into());
+    }
+    let digits = text.trim_start_matches(['-', '+']).trim_start_matches('0');
+    // Seven digits fit in either type.
+    let long = digits.len() > 7 && digits.bytes().all(|b| b.is_ascii_digit());
+    if long && format!("{:.0}", held.abs()) != digits {
+        return Err("can't be held exactly by the column's type".into());
     }
     Ok(n)
 }
@@ -336,12 +482,16 @@ fn text<'v>(value: &'v Value<'_>, what: &str) -> Result<&'v str, String> {
 
 fn date(value: &Value<'_>) -> Result<i32, String> {
     const DATE: &str = "a date such as \"2026-01-31\"";
-    Date32Type::parse(text(value, DATE)?).ok_or_else(|| format!("isn't {DATE}"))
+    // The parser takes a time too, and cuts it off after moving it to UTC.
+    let date = Some(text(value, DATE)?).filter(|s| s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+')));
+    date.and_then(Date32Type::parse).ok_or_else(|| format!("isn't {DATE}"))
 }
 
 fn time_of_day(value: &Value<'_>) -> Result<i64, String> {
     const TIME: &str = "a time such as \"13:45:00\"";
-    Time64MicrosecondType::parse(text(value, TIME)?).ok_or_else(|| format!("isn't {TIME}"))
+    // The parser takes a number too, as microseconds since midnight.
+    let time = Some(text(value, TIME)?).filter(|s| s.contains(':'));
+    time.and_then(Time64MicrosecondType::parse).ok_or_else(|| format!("isn't {TIME}"))
 }
 
 /// A time in units of `10^-digits` seconds: RFC 3339 text (UTC unless it says otherwise), or a
@@ -353,7 +503,8 @@ fn timestamp(value: &Value<'_>, digits: i32, unit: Option<EpochUnit>) -> Result<
             let t = string_to_datetime(&Utc, s).map_err(|_| "isn't a time such as \"2026-01-31T13:45:00Z\"")?;
             if digits == 9 { t.timestamp_nanos_opt().ok_or_else(out_of_range) } else { Ok(t.timestamp_micros()) }
         }
-        Value::Number(s) => {
+        Value::Number(s) | Value::Time(s, _) => {
+            let unit = if let Value::Time(_, own) = value { Some(*own) } else { unit };
             let unit = unit.ok_or("is a number, and decode.time_unit doesn't say in which unit")?;
             let n = scaled(s, digits - unit.digits()).ok_or("isn't a number, or has too many digits")?;
             i64::try_from(n.value).map_err(|_| out_of_range())

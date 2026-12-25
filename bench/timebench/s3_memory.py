@@ -1,12 +1,14 @@
 """An S3 server in memory that lets a test decide what happens to each request of a process.
 
 To hold a request back, to refuse it, or to lose its answer tries an order of events that chance would rarely bring. The
-server answers what Timelake asks for: reads with ranges and conditions, conditional writes, listings, and deletes.
+server answers what Timelake asks for: reads with ranges and conditions, conditional writes, listings, and deletes. It
+also takes uploads in parts, which is how PyArrow writes.
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
 import re
 import threading
 import time
@@ -20,6 +22,7 @@ from xml.sax.saxutils import escape, unescape
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from io import BufferedIOBase
 
 BUCKET = "bucket"
 MODIFIED = "Thu, 01 Jan 2026 00:00:00 GMT"
@@ -39,6 +42,10 @@ class Fate(Enum):
     """Answered with 503, which clients try again; the store doesn't change."""
     LOSE = auto()
     """Served, but the connection closes before the answer."""
+    STORED = auto()
+    """Served, but answered with 503."""
+    TWICE = auto()
+    """Served twice, as behind a load balancer that repeats requests. The answer is that to the second one."""
 
 
 @dataclass(frozen=True)
@@ -58,31 +65,47 @@ class Request:
         found = re.search(r"/metadata/v(\d+)\.metadata\.json$", self.key)
         return int(found[1]) if found else None
 
+    @property
+    def deleted(self) -> list[str]:
+        """The objects it deletes: one, or as many as a POST lists."""
+        if self.method == "POST":
+            return [unescape(key) for key in re.findall(r"<Key>(.*?)</Key>", self.body.decode())]
+        return [self.key] if self.method == "DELETE" else []
+
     def deletes(self, name: str) -> bool:
         """Whether it deletes the object of this name, alone or with others."""
-        return (self.method == "DELETE" and self.key.endswith(name)) or (
-            self.method == "POST" and name.encode() in self.body
-        )
+        return any(key.endswith(name) for key in self.deleted)
+
+    @property
+    def kind(self) -> str:
+        """What it does, and with which files of a table: the same in every run, unlike its number and the names."""
+        if self.deleted:
+            return f"DELETE {', '.join(sorted({file_kind(key) for key in self.deleted}))}"
+        if self.listing:
+            return f"LIST {self.key.rstrip('/').rsplit('/', 1)[-1]}"
+        return f"{self.method} {file_kind(self.key)}"
 
     @override
     def __str__(self) -> str:
-        name = self.key.rsplit("/", 1)[-1]
-        if self.listing:
-            return f"LIST {name or self.key.rstrip('/').rsplit('/', 1)[-1]}"
-        if self.version:
-            return f"{self.method} v{self.version}"
-        return (
-            f"{self.method} {next((kind for found, kind in KINDS.items() if re.search(found, name)), name or '(many)')}"
-        )
+        return f"{self.method} v{self.version}" if self.version else self.kind
+
+
+def file_kind(key: str) -> str:
+    """What a file is, by its name."""
+    name = key.rsplit("/", 1)[-1]
+    return next((kind for found, kind in KINDS.items() if re.search(found, name)), name)
 
 
 KINDS = {
+    r"^v\d+\.metadata\.json$": "v",
     r"^lvi.*\.parquet$": "index",
     r"\.parquet$": "data",
     r"^snap-": "manifest list",
     r"-m\d*\.avro$": "manifest",
     r"^version-hint": "hint",
     r"^timelake-head$": "head",
+    r"^timelake-expired-": "expired files",
+    r"\.probe$": "probe",
 }
 """What a table's files are, by name."""
 
@@ -111,6 +134,8 @@ class Bucket:
 
     def __init__(self) -> None:
         self.objects: dict[str, bytes] = {}
+        self.uploads: list[dict[int, bytes]] = []
+        """The parts of each upload."""
         self.lock = threading.Lock()
 
     def restore(self, objects: Mapping[str, bytes]) -> None:
@@ -123,11 +148,12 @@ class Bucket:
         with self.lock:
             if request.listing:
                 return self.list(query)
+            if "uploads" in query or "uploadId" in query:
+                return self.upload(request, query)
             if request.method == "POST":
-                keys = [unescape(k) for k in re.findall(r"<Key>(.*?)</Key>", request.body.decode())]
-                for key in keys:
+                for key in request.deleted:
                     self.objects.pop(key, None)
-                gone = "".join(f"<Deleted><Key>{escape(k)}</Key></Deleted>" for k in keys)
+                gone = "".join(f"<Deleted><Key>{escape(k)}</Key></Deleted>" for k in request.deleted)
                 return Answer(200, f"<DeleteResult>{gone}</DeleteResult>".encode())
             if request.method == "DELETE":
                 self.objects.pop(request.key, None)
@@ -145,6 +171,21 @@ class Bucket:
             return error(404 if old is None else 412, "NoSuchKey" if old is None else "PreconditionFailed")
         self.objects[request.key] = request.body
         return Answer(200, headers={"etag": etag(request.body)})
+
+    def upload(self, request: Request, query: Mapping[str, str]) -> Answer:
+        """Starts an upload in parts, takes a part, or makes the parts an object. One that is given up stays."""
+        if "uploads" in query:
+            self.uploads.append({})
+            return Answer(
+                200, f"<R><Key>{escape(request.key)}</Key><UploadId>{len(self.uploads)}</UploadId></R>".encode()
+            )
+        parts = self.uploads[int(query["uploadId"]) - 1]
+        if request.method == "PUT":
+            parts[int(query["partNumber"])] = request.body
+            return Answer(200, headers={"etag": etag(request.body)})
+        if request.method == "POST":
+            self.objects[request.key] = b"".join(data for _, data in sorted(parts.items()))
+        return Answer(200, b"<CompleteMultipartUploadResult><ETag/></CompleteMultipartUploadResult>")
 
     def get(self, key: str, headers: Mapping[str, str]) -> Answer:
         """An object, or a range of it."""
@@ -270,6 +311,29 @@ class Gate:
             self.reached.set()
 
 
+def carry_out(fate: Fate, serve: Callable[[], Answer]) -> Answer:
+    """The answer to a request with this fate, which is served or not."""
+    if fate is Fate.REFUSE:
+        return error(403, "AccessDenied")
+    if fate is Fate.BUSY:
+        return error(503, "SlowDown")
+    answer = serve()
+    if fate is Fate.TWICE:
+        answer = serve()
+    return error(503, "SlowDown") if fate is Fate.STORED else answer
+
+
+def unchunked(stream: BufferedIOBase) -> bytes:
+    """A body that comes in chunks, each after its size, with checksums at the end. S3 has this too, inside HTTP's."""
+    data = b""
+    while size := int(stream.readline().split(b";")[0], 16):
+        data += stream.read(size)
+        stream.readline()
+    while stream.readline().strip():
+        pass
+    return data
+
+
 class Server:
     """Serves a bucket on a port of its own, through a gate if it has one."""
 
@@ -285,20 +349,28 @@ class Server:
             def log_message(self, format: str, *args: object) -> None:
                 """Prints nothing."""
 
+            @override
+            def handle_expect_100(self) -> bool:
+                """Asks for the body at once."""
+                self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                self.wfile.flush()
+                return True
+
+            def body(self) -> bytes:
+                chunked = self.headers.get("transfer-encoding") == "chunked"
+                body = unchunked(self.rfile) if chunked else self.rfile.read(int(self.headers["content-length"] or 0))
+                return unchunked(io.BytesIO(body)) if self.headers.get("content-encoding") == "aws-chunked" else body
+
             def handle_request(self) -> None:
-                body = self.rfile.read(int(self.headers.get("content-length") or 0))
+                body = self.body()
                 parts = urlsplit(self.path)
                 key = unquote(parts.path).removeprefix(f"/{BUCKET}").removeprefix("/")
                 query = {k: v[0] for k, v in parse_qs(parts.query, keep_blank_values=True).items()}
                 listing = "list-type" in query
                 name = query.get("prefix", "") if listing else key
                 request, fate = gate.admit(self.command, name, body, listing=listing)
-                if fate is Fate.REFUSE:
-                    answer = error(403, "AccessDenied")
-                elif fate is Fate.BUSY:
-                    answer = error(503, "SlowDown")
-                else:
-                    answer = bucket.answer(request, query, {k.lower(): v for k, v in self.headers.items()})
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                answer = carry_out(fate, lambda: bucket.answer(request, query, headers))
                 gate.done(request, answer.status)
                 if fate is Fate.LOSE:
                     self.close_connection = True

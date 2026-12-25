@@ -27,6 +27,11 @@ impl Error {
     pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self::Invalid(message.into())
     }
+
+    /// The same error with the `path` of the file it is about.
+    pub(crate) fn in_file(&self, path: &str) -> Self {
+        Self::Invalid(format!("{path}: {self}"))
+    }
 }
 
 /// Result with this crate's [`Error`].

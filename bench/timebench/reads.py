@@ -18,7 +18,7 @@ import json
 import subprocess
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 
 import numpy as np
 
@@ -26,7 +26,7 @@ from timebench import BENCH, meta
 from timebench.queries import raw_queries
 from timebench.results import INGESTED, MAINTAINED, append_jsonl
 from timebench.systems import systems
-from timebench.worker import command, failure, job_for
+from timebench.worker import command, job_for, measurements
 from timebench.workloads import Query
 
 if TYPE_CHECKING:
@@ -39,11 +39,16 @@ if TYPE_CHECKING:
     from timebench.workloads import Workload
 
 RESULTS = BENCH / "results" / "reads"
-MIX: Mapping[str, float] = {"latest": 85, "latest-all": 5, "hour": 9, "range": 1}
-"""Share of each kind of read, in percent."""
+MIX: Mapping[str, float] = {"latest": 84, "alarms": 1, "latest-all": 5, "hour": 9, "range": 1}
+"""Share of each kind of read, in percent.
+
+``alarms`` came later. It took its share from ``latest`` and stands beside it, so all other reads of a stream are the
+ones that they were before."""
 ZIPF = 1.1
 """How skewed the choice of series is: the r-th most popular one is asked for in proportion to 1 / r**ZIPF."""
 SERIES = "@SERIES"
+MACHINE = "@MACHINE"
+"""What the series is of: its name up to the first dot."""
 TIMEOUT_S = 1800
 
 
@@ -124,7 +129,10 @@ def statements(workload: Workload, stream: Stream, reader: str, tuning: Tuning) 
         msg = f"unknown kinds of read {sorted(unknown)} (kinds: {', '.join(queries)})"
         raise SystemExit(msg)
     sql = {kind: queries[kind].sql_for(reader, tuning, now) for kind in stream.mix}
-    return [{"name": kind, "sql": sql[kind].replace(SERIES, s)} for kind, s in stream.draw(workload.series())]
+    return [
+        {"name": kind, "sql": sql[kind].replace(SERIES, s).replace(MACHINE, s.partition(".")[0])}
+        for kind, s in stream.draw(workload.series())
+    ]
 
 
 def ask(system: System, reader: str, reads: list[dict[str, str]]) -> list[ReadResult]:
@@ -140,9 +148,7 @@ def ask(system: System, reader: str, reads: list[dict[str, str]]) -> list[ReadRe
         check=False,
         env=system.place.config.environ(),
     )
-    if proc.returncode != 0:
-        raise RuntimeError(failure(proc.stderr)[:300])
-    return json.loads(proc.stdout.strip().splitlines()[-1])
+    return cast("list[ReadResult]", measurements(proc.returncode, proc.stdout, proc.stderr))
 
 
 def summary(system: System, reader: str, process: str, results: Sequence[ReadResult]) -> list[KindRecord]:
@@ -256,6 +262,8 @@ def run(workload: Workload, places: Sequence[Place], stream: Stream, state: str 
         "zipf": stream.zipf,
         "seed": stream.seed,
     }
+    if "timelake" in chosen:
+        header["builds"] = meta.builds(config.timelake_cli)
     if config.timelake_options:
         header["reader_options"] = dict(config.timelake_options)
     for record in (header, *records, {"kind": "end", "differing": differing(answers)}):

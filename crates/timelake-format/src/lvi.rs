@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_array::{Int64Array, RecordBatch, RecordBatchOptions};
 use arrow_cast::cast;
 use arrow_ord::cmp::gt_eq;
-use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use arrow_select::filter::filter_record_batch;
 use bytes::Bytes;
@@ -29,36 +29,54 @@ pub fn encode(batch: &RecordBatch) -> WriteResult<Vec<u8>> {
     Ok(buf)
 }
 
-/// An index file, its rows with the columns of the table's `schema` ([`fit`]).
-pub fn decode(bytes: Bytes, schema: &SchemaRef) -> WriteResult<RecordBatch> {
-    let batches = ParquetRecordBatchReaderBuilder::try_new(bytes)?
-        .build()?
-        .map(|b| fit(&b?, schema))
-        .collect::<WriteResult<Vec<_>>>()?;
-    Ok(concat_batches(schema, &batches)?)
+/// The rows of an index file, with the columns it was written with. [`fit`] gives them the table's.
+pub fn decode(bytes: Bytes) -> WriteResult<RecordBatch> {
+    let file = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
+    let schema = file.schema().clone();
+    Ok(concat_batches(&schema, &file.build()?.collect::<Result<Vec<_>, _>>()?)?)
 }
 
 /// The rows of an index with the columns of the table's `schema`, which another program may have
 /// changed since they were written. As in Iceberg, a column is known by its field id: one that was
-/// renamed keeps its values, one that was dropped is left out, and a new one is null.
+/// renamed keeps its values, one that was dropped is left out, and a new one is null. Names count
+/// only if none of the columns has an id.
 pub fn fit(rows: &RecordBatch, schema: &SchemaRef) -> WriteResult<RecordBatch> {
     if rows.schema_ref() == schema {
         return Ok(rows.clone());
     }
-    let id = |f: &Field| f.metadata().get(PARQUET_FIELD_ID_META_KEY).cloned();
+    let by_id = has_ids(rows);
     let (mut fields, mut columns) = (vec![], vec![]);
     for (field, column) in rows.schema_ref().fields().iter().zip(rows.columns()) {
-        let same = |now: &&FieldRef| match (id(field), id(now)) {
-            (Some(then), Some(now)) => then == now,
-            _ => field.name() == now.name(),
-        };
-        if let Some(now) = schema.fields().iter().find(same) {
+        if let Some(now) = schema.fields().iter().find(|now| is_column(field, now, by_id)) {
             fields.push(field.as_ref().clone().with_name(now.name()));
             columns.push(column.clone());
         }
     }
     let options = RecordBatchOptions::new().with_row_count(Some(rows.num_rows()));
     align_batch(&RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), columns, &options)?, schema)
+}
+
+/// Whether `rows` have every column of the table's `schema`, so that [`fit`] adds none.
+pub fn has_columns(rows: &RecordBatch, schema: &SchemaRef) -> bool {
+    let (written, by_id) = (rows.schema_ref().fields(), has_ids(rows));
+    schema.fields().iter().all(|now| written.iter().any(|field| is_column(field, now, by_id)))
+}
+
+fn field_id(field: &Field) -> Option<&String> {
+    field.metadata().get(PARQUET_FIELD_ID_META_KEY)
+}
+
+fn has_ids(rows: &RecordBatch) -> bool {
+    rows.schema_ref().fields().iter().any(|f| field_id(f).is_some())
+}
+
+/// Whether `written`, a column of an index that has field ids or not (`by_id`), is the table's column `now`.
+fn is_column(written: &Field, now: &Field, by_id: bool) -> bool {
+    match field_id(written) {
+        Some(id) => field_id(now) == Some(id),
+        // Among columns with ids, one without is none of the table's.
+        None => !by_id && written.name() == now.name(),
+    }
 }
 
 /// The rows of `index` whose `time_column` is at or after `cutoff` (µs since the epoch): what
@@ -92,8 +110,10 @@ mod tests {
         // `a` and `b` changed names, `c` is another column, and `d` has a wider type.
         let wide = field(4, "d", DataType::Float64);
         let now = Arc::new(Schema::new(vec![long(2, "a"), long(1, "b"), long(5, "c"), wide]));
-        let read = decode(Bytes::from(encode(&rows).unwrap()), &now).unwrap();
+        let read = fit(&decode(Bytes::from(encode(&rows).unwrap())).unwrap(), &now).unwrap();
         assert_eq!(read, fit(&rows, &now).unwrap());
+        assert!(!has_columns(&rows, &now) && has_columns(&read, &now));
+        assert!(has_columns(&rows, &Arc::new(now.project(&[0, 1, 3]).unwrap())));
         assert_eq!(read.schema(), now);
         assert_eq!((read.column(0), read.column(1)), (&column(2), &column(1)));
         assert_eq!(read.column(2).null_count(), 1);
@@ -108,7 +128,7 @@ mod tests {
             Field::new("t", DataType::Int64, true),
             Field::new("v", DataType::Float64, true),
         ]));
-        let read = decode(Bytes::from(encode(&batch).unwrap()), &table).unwrap();
+        let read = fit(&decode(Bytes::from(encode(&batch).unwrap())).unwrap(), &table).unwrap();
         assert_eq!(read.schema(), table);
         assert_eq!(read.column(0).null_count(), 1);
         assert_eq!(read.column(1).as_any().downcast_ref::<Float64Array>().unwrap().value(0), 1.5);

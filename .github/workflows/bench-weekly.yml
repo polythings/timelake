@@ -6,11 +6,14 @@
 # Setup: bench/infra/README.md, "Weekly runs".
 name: Weekly benchmark
 
+# GitHub starts scheduled workflows late, or skips them, when it is busy, most of all on the full hour. Hence the odd
+# minutes. A start can still be hours late (in December 2026, 6 and 8 hours), and of the hourly collects about 4 a day
+# ran. "missed" fails the day after a start that never came.
 on:
   schedule:
-    - cron: "0 6 * * 1" # start weekly: Mondays 06:00 UTC
-    - cron: "0 6 * * 4" # start iiot: Thursdays 06:00 UTC
-    - cron: "30 * * * 1-5" # collect: hourly, Monday to Friday
+    - cron: "13 6 * * 1" # start weekly: Mondays 06:13 UTC
+    - cron: "13 6 * * 4" # start iiot: Thursdays 06:13 UTC
+    - cron: "43 * * * 1-5" # collect: hourly, Monday to Friday
   workflow_dispatch:
     inputs:
       action:
@@ -35,7 +38,7 @@ jobs:
     name: Start the run
     if: >-
       vars.BENCH_ROLE_ARN != '' &&
-      (github.event.schedule == '0 6 * * 1' || github.event.schedule == '0 6 * * 4' || inputs.action == 'start')
+      (github.event.schedule == '13 6 * * 1' || github.event.schedule == '13 6 * * 4' || inputs.action == 'start')
     runs-on: ubuntu-latest
     # weekly.sh asks for the instance every 15 minutes for up to 5 hours when AWS has no capacity for it.
     timeout-minutes: 350
@@ -50,18 +53,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.BENCH_ROLE_ARN }}
           role-duration-seconds: 21600 # as long as the job may wait for capacity (the role's maximum)
           aws-region: us-east-2
       - run: bench/infra/weekly.sh start "$GITHUB_SHA" "$PROFILE"
         env:
-          PROFILE: ${{ github.event.schedule == '0 6 * * 4' && 'iiot' || inputs.profile || 'weekly' }}
+          PROFILE: ${{ github.event.schedule == '13 6 * * 4' && 'iiot' || inputs.profile || 'weekly' }}
 
   collect:
     name: Commit finished runs
-    if: vars.BENCH_ROLE_ARN != '' && (github.event.schedule == '30 * * * 1-5' || inputs.action == 'collect')
+    if: vars.BENCH_ROLE_ARN != '' && (github.event.schedule == '43 * * * 1-5' || inputs.action == 'collect')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
@@ -73,7 +76,7 @@ jobs:
       id-token: write # assume the benchmark role in AWS
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.BENCH_ROLE_ARN }}
           aws-region: us-east-2
@@ -100,3 +103,24 @@ jobs:
             gh pr create --base main --head "$BRANCH" --title "Bench: new benchmark runs" \
               --body "Finished runs from the weekly benchmark (bench/results/runs) and the website's copy. Updated by each hourly collect; merge to publish them on timelake.dev/benchmarks."
           fi
+
+  missed:
+    name: Look for a start that never came
+    if: vars.BENCH_ROLE_ARN != '' && github.event.schedule == '43 * * * 1-5'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read # list this workflow's runs
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          case "$(date -u +%u)" in 2 | 5) ;; *) echo "no start was due yesterday"; exit 0 ;; esac
+          since=$(date -u -d yesterday +%F)
+          for run in $(gh run list --workflow bench-weekly.yml --created ">=$since" --limit 100 --json databaseId --jq '.[].databaseId'); do
+            started=$(gh run view "$run" --json jobs --jq '.jobs[] | select(.name == "Start the run" and .conclusion != "skipped") | .name')
+            if [ -n "$started" ]; then echo "started by run $run"; exit 0; fi
+          done
+          echo "::error::GitHub skipped the start that was due on $since. Start it by hand: Actions, Weekly benchmark, Run workflow."
+          exit 1

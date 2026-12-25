@@ -21,8 +21,11 @@ pub struct Committed {
     pub rows: usize,
     /// Records in the dead-letter table.
     pub rejected: usize,
-    /// Why the first of them were rejected (at most 20).
+    /// Why the first of them were rejected (at most 20 reasons). One can be about several records.
     pub rejections: Vec<Rejection>,
+    /// Lines of line protocol left out because none of their fields has a column, with
+    /// `unknown_fields: ignore`.
+    pub ignored: usize,
     /// The batch was in the table already, so its rows were not written again.
     pub duplicate: bool,
 }
@@ -58,34 +61,37 @@ impl Receipt {
     }
 }
 
+/// A batch's name in the pipeline: the input it came to, and the id its sender gave it.
+pub(crate) type Key = (usize, String);
+
 /// Batches with an id that are in the pipeline: one sent again meanwhile shares the first one's
 /// outcome instead of being decoded and buffered twice.
 #[derive(Debug, Default)]
 pub(crate) struct InFlight {
-    outcomes: Mutex<HashMap<String, Outcome>>,
+    outcomes: Mutex<HashMap<Key, Outcome>>,
 }
 
 impl InFlight {
-    /// The receipt of the batch `id` that is in the pipeline, if there is one.
-    pub(crate) fn receipt(&self, id: &str) -> Option<Receipt> {
-        self.lock().get(id).map(|outcome| Receipt { outcome: outcome.clone() })
+    /// The receipt of the batch `key` that is in the pipeline, if there is one.
+    pub(crate) fn receipt(&self, key: &Key) -> Option<Receipt> {
+        self.lock().get(key).map(|outcome| Receipt { outcome: outcome.clone() })
     }
 
     /// A receipt for a new batch, and the pipeline's end of it. Errs with the receipt of the batch
-    /// with the same id if one got in first: an id is never in the pipeline twice.
-    pub(crate) fn enter(self: &Arc<Self>, id: Option<&str>) -> Result<(Receipt, Reply), Receipt> {
+    /// with the same key if one got in first: it is never in the pipeline twice.
+    pub(crate) fn enter(self: &Arc<Self>, key: Option<Key>) -> Result<(Receipt, Reply), Receipt> {
         let (sender, receiver) = oneshot::channel();
         let outcome = receiver.map(Result::ok).boxed().shared();
-        if let Some(id) = id {
-            match self.lock().entry(id.to_string()) {
+        if let Some(key) = &key {
+            match self.lock().entry(key.clone()) {
                 Entry::Occupied(first) => return Err(Receipt { outcome: first.get().clone() }),
                 Entry::Vacant(free) => drop(free.insert(outcome.clone())),
             }
         }
-        Ok((Receipt { outcome }, Reply { sender: Some(sender), id: id.map(str::to_string), in_flight: self.clone() }))
+        Ok((Receipt { outcome }, Reply { sender: Some(sender), key, in_flight: self.clone() }))
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Outcome>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<Key, Outcome>> {
         self.outcomes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -95,7 +101,7 @@ impl InFlight {
 #[derive(Debug)]
 pub(crate) struct Reply {
     sender: Option<oneshot::Sender<Arc<Committed>>>,
-    id: Option<String>,
+    key: Option<Key>,
     in_flight: Arc<InFlight>,
 }
 
@@ -110,8 +116,8 @@ impl Reply {
 
 impl Drop for Reply {
     fn drop(&mut self) {
-        if let Some(id) = &self.id {
-            self.in_flight.lock().remove(id);
+        if let Some(key) = &self.key {
+            self.in_flight.lock().remove(key);
         }
     }
 }
