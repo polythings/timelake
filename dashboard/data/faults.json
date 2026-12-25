@@ -1,0 +1,24 @@
+[
+  {
+    "id": "import-while-timed", "issue": 560, "from": "2026-10-16", "runs": "first",
+    "affected": [
+      {"phase": "query", "workload": "iiot", "reader": ["influxdb3+influxdb3", "influxdb3-defaults+influxdb3"], "query": ["*"], "up_to_ms": {"c8gd.2xlarge": 165}},
+      {"phase": "query", "workload": "iiot", "reader": ["parquet+duckdb", "timelake+duckdb"], "query": ["trend-30d"], "up_to_ms": {"c8gd.2xlarge": 140}},
+      {"phase": "query", "workload": "tsbs-iot", "reader": ["parquet+duckdb", "timelake+duckdb"], "query": ["one-truck-last-hour", "one-truck-all-history", "one-truck-latest", "one-truck-hourly-avg"], "up_to_ms": {"c8gd.2xlarge": 140}},
+      {"phase": "query", "workload": "tsbs-devops", "reader": ["parquet+duckdb", "timelake+duckdb"], "query": ["*"], "up_to_ms": {"c8gd.2xlarge": 140}},
+      {"phase": "live", "workload": "iiot", "reader": ["influxdb3+influxdb3", "influxdb3-defaults+influxdb3"], "query": ["*"], "up_to_ms": {"c8gd.2xlarge": 165}},
+      {"phase": "live", "workload": "iiot", "reader": ["parquet+duckdb", "timelake+timelake"], "query": ["trend-30d"], "up_to_ms": {"c8gd.2xlarge": 140}},
+      {"phase": "live", "workload": "tsbs-iot", "reader": ["parquet+duckdb", "timelake+timelake"], "query": ["one-truck-last-hour", "one-truck-all-history", "one-truck-latest", "one-truck-hourly-avg"], "up_to_ms": {"c8gd.2xlarge": 140}},
+      {"phase": "live", "workload": "tsbs-devops", "reader": ["parquet+duckdb", "timelake+timelake"], "query": ["*"], "up_to_ms": {"c8gd.2xlarge": 140}}
+    ]
+  },
+  {
+    "id": "answer-checked-while-timed", "issue": 560, "from": "2026-10-16", "runs": "every",
+    "affected": [
+      {"phase": "query", "workload": "*", "reader": ["timescaledb+postgres", "questdb+questdb"], "query": ["*"], "up_to_ms": {"c8gd.2xlarge": [[2000, 1.5], [8000, 4.5], [12000, 6.5], [56000, 35], [120000, 65], [340000, 170], [580000, 295], [21500000, 10800]]}},
+      {"phase": "query", "workload": "*", "reader": ["timelake+duckdb", "reference+duckdb", "iceberg+duckdb", "lance+duckdb", "lance+datafusion", "parquet+duckdb", "parquet+datafusion", "clickhouse+clickhouse", "influxdb3+influxdb3", "influxdb3-defaults+influxdb3"], "query": ["*"], "up_to_ms": {"c8gd.2xlarge": [[600000, 1.7], [23100000, 15]]}},
+      {"phase": "live", "workload": "*", "reader": ["timescaledb+postgres", "questdb+questdb"], "query": ["*"], "up_to_ms": {"c8gd.2xlarge": [[8000, 4.5], [120000, 65]]}},
+      {"phase": "live", "workload": "*", "reader": ["timelake+timelake", "iceberg+duckdb", "lance+duckdb", "parquet+duckdb", "clickhouse+clickhouse", "influxdb3+influxdb3", "influxdb3-defaults+influxdb3"], "query": ["*"], "up_to_ms": {"c8gd.2xlarge": [[600000, 1.7]]}}
+    ]
+  }
+]

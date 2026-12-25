@@ -24,6 +24,7 @@ import { Race, type Racer } from "@/components/race"
 import { Button } from "@/components/ui/button"
 import { SYSTEM_ORDER, TIMELAKE_ENGINE, systemColor, systemLabel } from "@/lib/bench-systems"
 import {
+  fasterOnFreshData,
   lastLoc,
   lastLocRacers,
   loadRuns,
@@ -278,9 +279,7 @@ async function Kit() {
   const run = await latestS3()
   const ranked = run ? rankings(run) : []
   const own = (id: string) => ranked.find((r) => r.id === id)?.rows.find((r) => r.timelake)
-  const fresh = ranked.find((r) => r.id === queriesRankingId("ingested"))?.rows ?? []
-  const freshOwn = fresh.find((r) => r.timelake)?.value
-  const others = fresh.filter((r) => r.system !== "timelake").map((r) => r.value)
+  const faster = run ? fasterOnFreshData(run) : null
   const raced = run ? lastLoc(run) : []
   const mine = raced.find((x) => x.engine === TIMELAKE_ENGINE)?.query
   const iceberg = raced.find((x) => x.engine === "iceberg+duckdb")?.query
@@ -292,12 +291,11 @@ async function Kit() {
       label: "Per query, after maintenance",
       note: "Geometric mean of 17 TSBS IoT queries on S3.",
     },
-    freshOwn &&
-      others.length > 0 && {
-        value: `${Math.round(Math.min(...others) / freshOwn)}–${Math.round(Math.max(...others) / freshOwn)}×`,
-        label: "Faster on fresh data",
-        note: "Than Iceberg, Lance, and Parquet files, right after ingest.",
-      },
+    faster && {
+      value: `${faster[0]}–${faster[1]}×`,
+      label: "Faster on fresh data",
+      note: "Than Iceberg, Lance, and Parquet files, right after ingest.",
+    },
     mine?.requests && {
       value: `${mine.requests[0]} req`,
       label: `Latest position of ${mine.rows == null ? "every" : formatNumber(mine.rows)} trucks`,
