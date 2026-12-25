@@ -228,11 +228,11 @@ async fn records_go_to_the_table_with_what_the_stream_knows_of_them() {
     stream.put("a", pack(&packed));
     let (_, bad) = stream.put("a", "?");
     let stats = |rows, rejected| move |stats: &crate::Stats| (stats.rows, stats.rejected) == (rows, rejected);
-    process.until("the first records", stats(3, 1)).await;
+    process.until("the first records", stats(3, 2)).await;
     stream.split(&shard);
     // It replaces the first one, whichever shard has it now.
     let (_, later) = stream.put("a", reading("a", 1, 5));
-    process.until("the record after the split", stats(4, 1)).await;
+    process.until("the record after the split", stats(4, 2)).await;
 
     let sql = "SELECT device, CAST(value AS INT), key, sequence FROM iot.r ORDER BY device, time";
     let found = rows(&dir, sql).await;
@@ -243,8 +243,11 @@ async fn records_go_to_the_table_with_what_the_stream_knows_of_them() {
     let arrived = "SELECT count(*) FROM iot.r WHERE shard LIKE 'shardId-%' AND arrived > now() - INTERVAL '1 minute' \
                    AND arrived <= now()";
     assert_eq!(rows(&dir, arrived).await, ["3"]);
-    let letters = "SELECT payload, source FROM iot.r_dead_letter";
+    let letters = "SELECT payload, source FROM iot.r_dead_letter WHERE reason NOT LIKE '%another shard%'";
     assert_eq!(rows(&dir, letters).await, [format!("? {shard}/{}", bad.sequence_number)]);
+    // The producer library would send it again. Another program might not, so it isn't left out without a word.
+    let letters = "SELECT payload FROM iot.r_dead_letter WHERE reason LIKE 'its key \"c\" belongs to another shard%'";
+    assert_eq!(rows(&dir, letters).await, [other]);
 
     let of_stream = process.pipeline.stats().streams["plant"].clone();
     assert!(of_stream.reads && of_stream.gaps == 0, "{of_stream:?}");

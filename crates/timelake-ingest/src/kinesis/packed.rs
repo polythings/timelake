@@ -21,7 +21,8 @@ pub(super) struct Packed {
 
 impl Packed {
     /// Whether it belongs to the shard with these hashes. When a stream is split, a producer can still
-    /// pack records for both halves together. It sends those of the other half again then.
+    /// pack records for both halves together. The library sends all of them again then, so that readers can
+    /// leave out those of the other half.
     pub(super) fn belongs_to(&self, hashes: Option<(u128, u128)>) -> bool {
         let hash = self.hash.unwrap_or_else(|| hash(&self.partition_key));
         hashes.is_none_or(|(first, last)| (first..=last).contains(&hash))

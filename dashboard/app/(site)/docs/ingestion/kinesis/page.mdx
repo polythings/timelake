@@ -41,7 +41,9 @@ Run it [as a service](/docs/ingestion#as-a-service). To append with a Lambda fun
 
 Credentials come from where the lake’s S3 credentials do: the environment, the container, or the instance.
 
-Records that Amazon’s producer library has packed into one (KPL aggregation) are taken apart first. A record can have up to 10 MiB, so `limits.max_held_bytes` has to be at least 32 MiB.
+Records that Amazon’s producer library has packed into one (KPL aggregation) are taken apart first. Each of them belongs to the shard that its partition key says. One that arrives in another shard, as happens for a moment when shards are split, becomes a dead letter and not a row, since the library sends it again to the right shard. A program of your own that packs records has to pack only those of one shard together, for example those of one partition key.
+
+A record can have up to 10 MiB, so `limits.max_held_bytes` has to be at least 32 MiB.
 
 ## Messages of AWS IoT Core
 

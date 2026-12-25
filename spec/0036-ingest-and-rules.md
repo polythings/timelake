@@ -166,7 +166,7 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   - **A batch that is read again has exactly the records it had**, with the same insertion times, also after shards
     were split or merged and with records that were packed together. The table looks only at the id, so it depends on
     this. Records of shards that were found later stay out, and a shard is only read once its range of hash keys is
-    known, since packed records of other shards couldn't be left out otherwise. What the stream has deleted in the
+    known, since packed records of other shards couldn't be told apart otherwise. What the stream has deleted in the
     meantime is missing the second time, and is reported as a gap.
   - **Two processes** (a rolling update, or a standby) don't stop each other in turns: one that waits takes over when
     the other gives up, or when it has seen no new file for `takeover_after`. It measures that itself, so clocks aren't
@@ -194,8 +194,10 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     histories have splits, merges, refused calls, lists of shards that are late, and records that expire. Each record
     has to be in the table or in a reported gap, the later value has to count, and a batch that comes again has to be
     the same.
-  - Records that Amazon's producer library has packed together are taken apart (`packed.rs`). A decoder of one's own
-    gets the records of a key in order, which leaves room for formats with state.
+  - Records that Amazon's producer library has packed together are taken apart (`packed.rs`). One whose key belongs to
+    another shard is a dead letter: the library sends it again, but another program that packs records may not, and
+    then it would be missing without a trace. A decoder of one's own gets the records of a key in order, which leaves
+    room for formats with state.
 - **As a service** (`service.rs`, `main.rs`, feature `service`): the program `timelake-ingest FILE` opens the inputs
   and answers `/health`, `/ready`, and `/metrics` at an address of its own, whose connections have limits too
   (`timelake-service`). On SIGTERM it takes no more requests, commits, answers those that wait, and exits. A second signal, or

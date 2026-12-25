@@ -11,7 +11,7 @@ use futures::future::{self, BoxFuture};
 
 use self::api::Api;
 use self::follow::{Claim, Follower, Output, Settings, Unsettled};
-use self::packed::{Packed, unpack};
+use self::packed::unpack;
 use self::positions::{Clock, From, Journal};
 use self::reading::{Arrived, Pace, Taken, time};
 use self::stream::Record;
@@ -191,13 +191,16 @@ impl ToPipeline {
                     let Record { sequence_number, partition_key, data, .. } = &arrived.record;
                     messages.push(self.message(&arrived, sequence_number, partition_key, data));
                 }
-                Some(packed) => {
-                    let here = packed.iter().enumerate().filter(|(_, p)| p.belongs_to(arrived.shard.hashes));
-                    messages.extend(here.map(|(n, Packed { partition_key, data, .. })| {
-                        let number = format!("{}/{n}", arrived.record.sequence_number);
-                        self.message(&arrived, &number, partition_key, data)
-                    }));
-                }
+                Some(packed) => messages.extend(packed.into_iter().enumerate().map(|(n, packed)| {
+                    let number = format!("{}/{n}", arrived.record.sequence_number);
+                    if packed.belongs_to(arrived.shard.hashes) {
+                        return self.message(&arrived, &number, &packed.partition_key, &packed.data);
+                    }
+                    let shard = &arrived.shard.id;
+                    let why = format!("its key {:?} belongs to another shard than {shard}", packed.partition_key);
+                    Message { unusable: Some(why), ..Message::new(Payload::Raw(packed.data)) }
+                        .with_source(format!("{shard}/{number}"))
+                })),
             }
         }
         messages
@@ -243,7 +246,7 @@ impl Output for ToPipeline {
     fn commit(&self, id: String, taken: Taken, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>> {
         let messages = self.messages(taken);
         if messages.is_empty() {
-            // All of them belong to other shards.
+            // Nothing was packed in them.
             return future::ready(Ok(0)).boxed();
         }
         let input = self.input.clone();
