@@ -153,14 +153,23 @@ An expiry that listed the files, or was about to, when another process did that 
     - Appends of 0.7.0, of other programs, and those without maintenance don't say it. For them, the number of their file
       counts. Once that is merged, and no snapshot says when data moved on, the count is from the last file of the cold
       partition. That is earlier, so another append can take over sooner, and more than one can do it.
-    - If the first snapshot that the table lists has such rows already, an earlier one can have been the first. The count
-      is from the last file of the cold partition then, too, and if that commit isn't listed either, each append does it.
+    - Data can have moved on with any commit after the one that added the partition's last file. As long as the table
+      lists that one, it lists all later ones, too, and the first of them with later rows is the right one. With the
+      defaults, it's never listed by then: a partition becomes cold an hour after its last rows, and a snapshot is kept
+      for an hour. Then the first listed commit with later rows counts if 16 appends with earlier rows are listed before
+      it. If it expires in turn, and another one becomes the first, 16 appends or more are between the two, and the one
+      whose turn it was to take over was among them.
+    - If there aren't 16, nobody can tell with which commit data moved on. The first listed one with later rows can be
+      another one after each expiry: counted from there, no append takes over in a table that keeps few snapshots. So
+      each append that finds the partition merges it, until one of the merges is committed. That costs the merges that
+      lose, as before. It happens in a table with less than 16 appends in the time that snapshots are kept, or with
+      `max-snapshots` below that, and once the first commit with later rows has expired and nobody has merged.
     - Late rows in a cold partition make it due again: the count is from their commit.
     - A row from the future counts as one of now (unreleased, #531): a partition is cold once the table has later rows
       and that time has come by the clock. Before, one row in 100 years made every partition cold for good, and each
       append rewrote the partition that it wrote to as a whole: in 100 appends of 200 rows, merges read 1,009,800 rows
       instead of 149,800. The count is from the first commit after that time, or from the one with the later rows if that
-      came last. `timelake.newest-time` stays as it is in the rows: with the time of the commits, it tells when both had
+      came last. The first is known as long as a commit from before that time is listed. `timelake.newest-time` stays as it is in the rows: with the time of the commits, it tells when both had
       come.
     - A process with a clock that is behind finds a partition cold later, and leaves it to another one until then.
     - A table without a time column has no cold partitions, and its snapshots have no such time.

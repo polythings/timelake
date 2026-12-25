@@ -110,7 +110,12 @@ pub fn in_store(location: &str, uri: &str) -> bool {
 
 /// A new file of batch ids: an append's, or a table's record of those of expired snapshots.
 pub fn batch_ids_uri(location: &str, unique: impl Display) -> String {
-    format!("{location}/metadata/batch-ids-{unique}.parquet")
+    format!("{}{unique}.parquet", batch_ids_prefix(location))
+}
+
+/// What the URIs of all files of batch ids start with.
+pub fn batch_ids_prefix(location: &str) -> String {
+    format!("{location}/metadata/batch-ids-")
 }
 
 /// The directory of a partition's data files: `<location>/data/<time>_<chunk>=<label>`

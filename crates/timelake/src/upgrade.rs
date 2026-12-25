@@ -174,14 +174,11 @@ impl Table {
                 let snapshot = base.metadata().snapshot_by_id(snapshot_id);
                 let snapshot =
                     snapshot.ok_or_else(|| Error::NotFound(format!("{}: snapshot {snapshot_id}", base.name())))?;
-                // The batches committed since leave the table, and may be sent again.
-                let record = batch_ids::after_rollback(base, snapshot).await?;
-                batch_ids::replace(base, &record).await?;
                 let reference = SnapshotReference::new(snapshot_id, SnapshotRetention::branch(None, None, None));
                 let next = base.next_metadata().set_ref(MAIN_BRANCH, reference)?;
                 let next = next.set_properties(rolled_back(base, Some(snapshot_id)))?;
                 let next = batch_ids::roll_back_state(base, next, snapshot)?;
-                Ok(Some((batch_ids::point_to(&record, next)?.build()?.metadata, None, ())))
+                Ok(Some((next.build()?.metadata, None, ())))
             })
         })
         .await?

@@ -470,6 +470,7 @@ mod tests {
     use std::sync::{Arc, OnceLock};
 
     use timelake_format::Contract;
+    use timelake_format::batch_ids::IdFiles;
     use timelake_format::metadata::Metadata;
 
     use super::*;
@@ -486,6 +487,7 @@ mod tests {
             manifest_list: OnceLock::new(),
             last_values: None,
             footers: BTreeMap::new(),
+            batch_ids: IdFiles::default(),
             confirmed: true,
         }
     }

@@ -31,6 +31,9 @@ pub enum WriteError {
     /// belong to which batch, only the caller knows.
     #[error("{}", batches_known(.0))]
     BatchesKnown(Vec<String>),
+    /// Somebody deleted this file, which has ids of batches in the table.
+    #[error("{}", batch_ids_lost(.0))]
+    BatchIdsLost(String),
     /// An object the table needs is missing.
     #[error("not found: {0}")]
     NotFound(String),
@@ -60,6 +63,16 @@ pub fn batches_known(known: &[String]) -> String {
     let more = known.len().saturating_sub(IDS_SHOWN);
     let more = if more == 0 { String::new() } else { format!(", and {more} more") };
     format!("nothing was written: the table has some of these batches already: {shown}{more}. Append the others alone")
+}
+
+/// What an append with a batch id says if the table's file `uri` of such ids is missing.
+pub fn batch_ids_lost(uri: &str) -> String {
+    format!(
+        "can't tell whether the table has this batch, so nothing was written: somebody deleted {uri}, which has ids of \
+         batches in the table. (Another engine that removes orphan files does so, if it isn't told to leave out \
+         metadata/batch-ids-*.) Maintenance, such as `timelake maintain`, puts an empty file in its place. Then appends \
+         go on, and the batches that were in it count as new"
+    )
 }
 
 impl WriteError {

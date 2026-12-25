@@ -11,7 +11,14 @@ import pyarrow as pa
 import pytest
 from conftest import TOKEN
 from pyiceberg.catalog.rest import RestCatalog
-from pyiceberg.exceptions import BadRequestError, CommitFailedException, NoSuchTableError, UnauthorizedError
+from pyiceberg.exceptions import (
+    BadRequestError,
+    CommitFailedException,
+    NamespaceNotEmptyError,
+    NoSuchTableError,
+    TableAlreadyExistsError,
+    UnauthorizedError,
+)
 from pyiceberg.types import StringType
 
 if TYPE_CHECKING:
@@ -158,6 +165,35 @@ def test_deletes_by_rewriting_files(client: RestCatalog, warehouse: Warehouse) -
     with pytest.raises(BadRequestError, match="timelake maintain"):
         table.delete("device = 1")
     assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 2 ORDER BY time") == [("12.0",), ("11.0",)]
+
+
+def test_creates_tables(client: RestCatalog, warehouse: Warehouse) -> None:
+    client.create_namespace("lab", {"owner": "ada"})
+    assert client.list_namespaces() == [("iot",), ("lab",)]
+    settings = {"timelake.time-column": "time", "timelake.series-key": "device", "timelake.chunk-interval": "hour"}
+    table = client.create_table("lab.samples", SCHEMA, properties=settings)
+    with pytest.raises(TableAlreadyExistsError):
+        client.create_table("lab.samples", SCHEMA)
+    # It is a Timelake table: both write to it, and the later version of a row wins.
+    warehouse.append("lab.samples", "time,device,value\n2026-01-01T00:00:00Z,1,1.0\n2026-01-01T01:00:00Z,1,2.0\n")
+    table.refresh().append(readings((0, 1, 3.0), (120, 1, 4.0)))
+    warehouse.timelake("maintain", "lab.samples")
+    assert warehouse.rows("SELECT value FROM lab.samples ORDER BY time") == [("3.0",), ("2.0",), ("4.0",)]
+    assert table.refresh().scan().to_arrow().num_rows == 3
+
+    # Without settings it is laid out as the client says, and Timelake reads it.
+    with client.create_table("lab.notes", pa.schema({"device": pa.int64(), "note": pa.string()})).update_spec() as spec:
+        spec.add_identity("device")
+    client.load_table("lab.notes").append(pa.table({"device": [1, 2], "note": ["a", "b"]}))
+    assert warehouse.rows("SELECT note FROM lab.notes ORDER BY device") == [("a",), ("b",)]
+    assert "plain table (no time column)" in warehouse.timelake("info", "lab.notes")
+
+    with pytest.raises(NamespaceNotEmptyError):
+        client.drop_namespace("lab")
+    for name in ("lab.samples", "lab.notes"):
+        client.drop_table(name)
+    client.drop_namespace("lab")
+    assert client.list_namespaces() == [("iot",)]
 
 
 def test_drops_and_purges(client: RestCatalog, warehouse: Warehouse) -> None:

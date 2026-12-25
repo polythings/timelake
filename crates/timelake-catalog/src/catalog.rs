@@ -3,6 +3,7 @@
 use timelake::{Lake, Table, TableName};
 
 use crate::error::{Error, Result};
+use crate::namespace::can_have_tables;
 
 /// An Iceberg catalog over a warehouse in object storage.
 ///
@@ -25,30 +26,14 @@ impl Catalog {
         &self.lake
     }
 
-    /// The warehouse's namespaces, sorted: its directories, also those whose tables were all dropped.
-    pub async fn namespaces(&self) -> Result<Vec<String>> {
-        let mut found = self.lake.namespaces().await?;
-        found.retain(|directory| can_have_tables(directory));
-        Ok(found)
-    }
-
-    /// Errors with [`Error::NoSuchNamespace`] unless the namespace exists.
-    pub async fn check_namespace(&self, namespace: &str) -> Result<()> {
-        if self.namespaces().await?.iter().any(|found| found == namespace) {
-            return Ok(());
-        }
-        Err(Error::NoSuchNamespace(namespace.to_string()))
-    }
-
     /// The tables of a namespace, sorted.
     pub async fn tables(&self, namespace: &str) -> Result<Vec<TableName>> {
-        // Not a path in the warehouse, whatever a client sends.
         if !can_have_tables(namespace) {
             return Err(Error::NoSuchNamespace(namespace.to_string()));
         }
         let tables = self.lake.tables(namespace).await?;
         if tables.is_empty() {
-            self.check_namespace(namespace).await?;
+            self.namespace(namespace).await?;
         }
         Ok(tables)
     }
@@ -76,9 +61,4 @@ impl Catalog {
             Err(e) => Err(Error::CommitStateUnknown(format!("{name}: {e}"))),
         }
     }
-}
-
-/// Whether a table's name can have this namespace.
-fn can_have_tables(namespace: &str) -> bool {
-    TableName::new(namespace, "t").is_ok()
 }

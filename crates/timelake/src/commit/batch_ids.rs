@@ -7,15 +7,15 @@ use std::sync::Arc;
 use futures::StreamExt;
 use iceberg::spec::{SnapshotRef, TableMetadataBuilder};
 use timelake_format::batch_ids::{
-    BatchId, BatchIdRecord, Committed, Known, Leaving, Limits, NextRecord, READS_AT_ONCE, Sources, decode,
+    BatchId, BatchIdRecord, Committed, Known, Leaving, Limits, Lost, NextRecord, READS_AT_ONCE, Sources, Wanted, decode,
 };
 use timelake_format::history::Commit;
 use timelake_format::ingest_state::IngestState;
-use timelake_format::maintain::{Replaced, RunLists};
+use timelake_format::layout::batch_ids_prefix;
 
-use super::{history, history_of};
+use super::{history, history_of, rebase};
 use crate::cache::MetadataFile;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::maintain::is_not_found;
 use crate::table::Table;
 use crate::{property, summary};
@@ -39,10 +39,19 @@ pub(crate) fn ingest_state(table: &Table) -> IngestState {
 
 /// The state that they had in the table's `snapshot`.
 fn state_of(table: &Table, snapshot: Option<&SnapshotRef>) -> IngestState {
-    let commit =
-        |s: &SnapshotRef| Commit { id: s.snapshot_id(), parent: s.parent_snapshot_id(), sequence: s.sequence_number() };
-    let history = history_of(table, snapshot).map(|s| (commit(s), &s.summary().additional_properties));
-    IngestState::of(history, table.metadata().properties(), &table.contract().rolled_back)
+    let commits = history_of(table, snapshot).map(commit);
+    IngestState::of(commits, table.metadata().properties(), &table.contract().rolled_back)
+}
+
+/// A snapshot of the table's history, with its summary.
+fn commit(s: &SnapshotRef) -> (Commit, &HashMap<String, String>) {
+    let commit = Commit { id: s.snapshot_id(), parent: s.parent_snapshot_id(), sequence: s.sequence_number() };
+    (commit, &s.summary().additional_properties)
+}
+
+/// Where the ids of the table's batches are.
+fn sources(table: &Table) -> Sources<'_> {
+    Sources::of(history(table).map(commit), table.metadata().properties(), &table.contract().rolled_back)
 }
 
 /// Makes the metadata that `builder` builds from that of `table` have the `state` of its new snapshot, which has the
@@ -83,37 +92,35 @@ pub(crate) fn record_uri(table: &Table) -> Option<&String> {
 /// Which of `batches` the table has. An error if a file that says it is missing, as `table` can be an outdated
 /// version.
 pub(super) async fn known(table: &Table, batches: &[BatchId]) -> Result<Known> {
-    let (known, ids) = Known::by_number(batches, || ingest_state(table));
-    if ids.is_empty() { Ok(known) } else { Ok(known.and(known_ids(table, &ids).await?)) }
+    let (known, others) = Known::by_number(batches, || ingest_state(table));
+    if others.is_empty() { Ok(known) } else { Ok(known.and(known_ids(table, &others).await?)) }
 }
 
-/// Which of the `ids` the table has.
-async fn known_ids(table: &Table, ids: &[String]) -> Result<Known> {
-    let summaries = history(table).map(|s| &s.summary().additional_properties);
-    let sources = Sources::of(summaries, table.metadata().properties());
-    if sources.suffice(ids) {
-        return Ok(sources.known(ids, &[], None));
+/// Which of `batches` the table has, by their ids.
+async fn known_ids(table: &Table, batches: &[Wanted]) -> Result<Known> {
+    let sources = sources(table);
+    if sources.suffice(batches) {
+        return Ok(sources.known(batches, &[], None)?);
     }
     // Created up front, not in a stream's closure, so that the commit's future stays `Send`.
     let files: Vec<_> = sources.files.iter().map(|uri| ids_in(table, uri)).collect();
     let files = futures::stream::iter(files).buffered(READS_AT_ONCE);
     let record = async {
         match sources.record {
-            Some(uri) => read_record(table, uri).await.map(Some),
+            Some(uri) => if_there(read_record(table, uri).await),
             None => Ok(None),
         }
     };
     let (files, record) = futures::join!(files.collect::<Vec<_>>(), record);
-    let files = files.into_iter().collect::<Result<Vec<_>>>()?;
-    Ok(sources.known(ids, &files, record?.as_deref()))
+    let files = files.into_iter().map(if_there).collect::<Result<Vec<_>>>()?;
+    Ok(sources.known(batches, &files, record?.as_deref())?)
 }
 
 /// Which of the batches `ids` the table has, each with the snapshot of its append. `None` if that has expired, and only
-/// the record still knows the batch.
+/// the record still knows the batch. An error if a file is missing that could have one of the others.
 pub(crate) async fn find(table: &Table, ids: &[String]) -> Result<HashMap<String, Option<i64>>> {
     let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
-    let mut found = HashMap::new();
-    let mut with_files = vec![];
+    let (mut found, mut with_files, mut missing) = (HashMap::new(), vec![], None);
     for snapshot in history(table) {
         let summary = &snapshot.summary().additional_properties;
         if let Some(id) = summary.get(summary::BATCH_ID).filter(|id| ids.contains(id.as_str())) {
@@ -124,21 +131,33 @@ pub(crate) async fn find(table: &Table, ids: &[String]) -> Result<HashMap<String
     if found.len() < ids.len() {
         let files: Vec<_> = with_files
             .into_iter()
-            .map(|(snapshot, uri)| async move { Ok((snapshot, ids_in(table, uri).await?)) })
+            .map(|(snapshot, uri)| async move { Ok((snapshot, uri, if_there(ids_in(table, uri).await)?)) })
             .collect();
         let files: Vec<Result<_>> = futures::stream::iter(files).buffered(READS_AT_ONCE).collect().await;
         for file in files {
-            let (snapshot, file) = file?;
+            let (snapshot, uri, file) = file?;
+            let Some(file) = file else {
+                missing = Some(uri);
+                continue;
+            };
             found.extend(ids.iter().filter(|id| file.contains(**id)).map(|id| ((*id).to_string(), Some(snapshot))));
         }
     }
     if let Some(uri) = record_uri(table).filter(|_| found.len() < ids.len()) {
-        let record = read_record(table, uri).await?;
-        for id in ids.iter().filter(|id| record.contains(id)) {
-            found.entry((*id).to_string()).or_insert(None);
+        let sources = sources(table);
+        match if_there(read_record(table, uri).await)? {
+            Some(record) => {
+                for id in ids.iter().filter(|id| record.has(id, &sources)) {
+                    found.entry((*id).to_string()).or_insert(None);
+                }
+            }
+            None => missing = Some(uri),
         }
     }
-    Ok(found)
+    match missing.filter(|_| found.len() < ids.len()) {
+        Some(uri) => Err(Error::BatchIdsLost(uri.clone())),
+        None => Ok(found),
+    }
 }
 
 /// Keeps what this process writes to `uri`, a name that nobody has used: the next append doesn't read it.
@@ -167,16 +186,15 @@ async fn read_record(table: &Table, uri: &str) -> Result<Arc<BatchIdRecord>> {
     Ok(record)
 }
 
-/// `read`, or nothing if the file isn't there: somebody deleted it, or the table went on without it, and what is
-/// built on this version is never published.
-fn or_nothing<T: Default>(read: Result<Arc<T>>) -> Result<Arc<T>> {
+/// What was `read`, or `None` if the file isn't there: another program deleted it, or the table went on without it.
+fn if_there<T>(read: Result<Arc<T>>) -> Result<Option<Arc<T>>> {
     match read {
-        Err(e) if is_not_found(&e) => Ok(Arc::default()),
-        read => read,
+        Err(e) if is_not_found(&e) => Ok(None),
+        read => read.map(Some),
     }
 }
 
-/// The table's record once the snapshots `expired` are gone.
+/// The table's record once the snapshots `expired` are gone. A file that isn't there counts as empty.
 pub(crate) async fn after_expiry(table: &Table, expired: &[i64], now_ms: i64) -> Result<NextRecord> {
     let of = |s: &SnapshotRef| Committed { sequence_number: s.sequence_number(), timestamp_ms: s.timestamp_ms() };
     let history = history(table).map(|s| (s.snapshot_id(), of(s), &s.summary().additional_properties));
@@ -185,29 +203,19 @@ pub(crate) async fn after_expiry(table: &Table, expired: &[i64], now_ms: i64) ->
     let Some(limits) = Limits::of(table.contract(), now_ms) else {
         return Ok(if current.is_some() { NextRecord::Gone } else { NextRecord::Same });
     };
-    if leaving.is_empty() {
+    let record = match current {
+        Some(uri) => if_there(read_record(table, uri).await)?,
+        None => None,
+    };
+    let mut record = record.map_or_else(BatchIdRecord::default, |record| BatchIdRecord::clone(&record));
+    if !record.drop_rolled_back(&sources(table)) && leaving.is_empty() {
         return Ok(NextRecord::Same);
     }
-    let mut record = match current {
-        Some(uri) => BatchIdRecord::clone(&*or_nothing(read_record(table, uri).await)?),
-        None => BatchIdRecord::default(),
-    };
     let files: Vec<_> = leaving.files.iter().map(|(uri, _)| ids_in(table, uri)).collect();
     let files: Vec<_> = futures::stream::iter(files).buffered(READS_AT_ONCE).collect().await;
-    record.add(&leaving, &files.into_iter().map(or_nothing).collect::<Result<Vec<_>>>()?);
+    let files = files.into_iter().map(|file| if_there(file).map(Option::unwrap_or_default));
+    record.add(&leaving, &files.collect::<Result<Vec<_>>>()?);
     Ok(NextRecord::new(record, limits, table.location(), uuid::Uuid::new_v4()))
-}
-
-/// The table's record once `snapshot` is the current one again: without the batches committed after it, whose
-/// rows leave the table. (Should somebody go back to a snapshot after that one, those it had whose own snapshots
-/// have expired stay forgotten.)
-pub(crate) async fn after_rollback(table: &Table, snapshot: &SnapshotRef) -> Result<NextRecord> {
-    let Some(uri) = record_uri(table) else { return Ok(NextRecord::Same) };
-    let mut record = BatchIdRecord::clone(&*or_nothing(read_record(table, uri).await)?);
-    if !record.roll_back(snapshot.sequence_number()) {
-        return Ok(NextRecord::Same);
-    }
-    Ok(NextRecord::new(record, Limits::NONE, table.location(), uuid::Uuid::new_v4()))
 }
 
 /// Makes the metadata that `builder` builds name the `next` record.
@@ -230,18 +238,36 @@ pub(crate) async fn write(table: &Table, next: &NextRecord) -> Result<()> {
     Ok(())
 }
 
-/// Writes a new record in place of the table's, for a change that isn't an expiry. Both files are put on a list
-/// before: a later expiry deletes the one that the table doesn't use.
-pub(crate) async fn replace(table: &Table, next: &NextRecord) -> Result<()> {
-    if !next.replaces() {
-        return Ok(());
+/// Writes an empty file in place of each file of batch ids that `table` names and somebody deleted. No append with a
+/// batch id goes through before, since nobody can tell which batches those had. Returns how many there were.
+///
+/// Expiry deletes such files too, once it has published a version without them. So this looks at the newest version
+/// after it has written, and deletes what that doesn't name. An expiry that publishes later deletes the others.
+pub(crate) async fn replace_lost(table: &Table) -> Result<usize> {
+    let storage = table.lake().storage();
+    if lost(table, &[]).is_empty() {
+        return Ok(0);
     }
-    let due = record_uri(table).cloned().into_iter().collect();
-    let replaced = Replaced { due, written: next.uri().map(str::to_string), ..Replaced::default() };
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let mut lists = RunLists::new(table.location(), &table.id().table_uuid);
-    for (uri, bytes) in lists.add(replaced, now_ms, || uuid::Uuid::new_v4().to_string())? {
-        table.lake().storage().write(&uri, bytes.into()).await?;
+    let listed = storage.list_prefix_all(&batch_ids_prefix(table.location())).await?;
+    let lost = lost(table, &listed.into_iter().map(|file| file.uri).collect::<Vec<_>>());
+    if lost.is_empty() {
+        return Ok(0);
     }
-    write(table, next).await
+    for uri in lost.files() {
+        storage.write(uri, Lost::replacement()?.into()).await?;
+    }
+    let newest = rebase(table, None).await?;
+    let (lost, unused) = lost.split(summaries(&newest), newest.metadata().properties());
+    storage.delete_many(unused).await?;
+    Ok(lost.len())
+}
+
+/// The files of batch ids that `table` names and that aren't `listed`.
+fn lost(table: &Table, listed: &[String]) -> Lost {
+    Lost::of(summaries(table), table.metadata().properties(), listed.iter().map(String::as_str))
+}
+
+/// Those of all snapshots that the table has.
+fn summaries(table: &Table) -> impl Iterator<Item = &HashMap<String, String>> {
+    table.metadata().snapshots().map(|s| &s.summary().additional_properties)
 }

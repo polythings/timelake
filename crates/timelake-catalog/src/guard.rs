@@ -23,8 +23,8 @@ use crate::error::{Error, Result};
 type Verdict = Result<(), String>;
 
 /// Whether a table with these properties is a Timelake table.
-fn is_timelake(properties: &HashMap<String, String>) -> bool {
-    properties.keys().any(|key| key.starts_with(settings::PREFIX))
+pub(crate) fn is_timelake(properties: &HashMap<String, String>) -> bool {
+    properties.keys().any(|key| key.trim().to_ascii_lowercase().starts_with(settings::PREFIX))
 }
 
 /// What the manifests that a commit's snapshots wrote say: the files they add, remove, and keep.

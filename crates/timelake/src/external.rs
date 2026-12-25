@@ -1,23 +1,24 @@
-//! Versions of a table that another program made: what a catalog that takes other engines' commits needs
-//! (`timelake-catalog`, spec 32). They are published as the engine's own commits are, after a check that Timelake can go
-//! on with the table.
+//! Tables, and versions of them, that another program describes in Iceberg's terms: what a catalog that takes other
+//! engines' commits needs (`timelake-catalog`, spec 32). They are published as the engine's own are, after a check that
+//! Timelake can go on with the table.
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::future::BoxFuture;
-use iceberg::spec::{TableMetadata, TableMetadataBuilder};
+use iceberg::spec::{NestedFieldRef, PrimitiveType, Schema, TableMetadata, TableMetadataBuilder, Type};
 use object_store::ObjectStore;
 use timelake_format::settings::{self, Level};
-use timelake_format::{Contract, FormatError};
+use timelake_format::{Contract, FormatError, INGEST_TIME_COLUMN};
 
 use crate::commit::publish_retrying;
 use crate::error::{Error, Result};
-use crate::lake::Lake;
+use crate::lake::{Lake, metadata_of};
 use crate::storage::{Storage, base_of};
 use crate::table::{Table, column_history};
 use crate::warehouse::Warehouse;
-use crate::{property, rollup};
+use crate::{TableName, TableOptions, property, rollup};
 
 impl Lake {
     /// Opens (or initializes) a warehouse at `location`, a URL such as `memory://name/warehouse`, on a store that the
@@ -26,6 +27,88 @@ impl Lake {
         let Warehouse { store: url, location, warning } = Warehouse::find(location)?;
         Ok(Self::new(Storage::new(store, base_of(&url), true)?, &location, warning))
     }
+
+    /// The metadata of a new Timelake table with the columns `schema` and these properties, for
+    /// [`create_table_from_metadata`](Self::create_table_from_metadata). Creates nothing.
+    ///
+    /// The settings among the properties (`timelake.time-column`, `timelake.series-key`, …) mean the same as the options
+    /// of [`create_table`](Self::create_table), and the partitioning and the sort order follow from them. The time column
+    /// becomes required, as in every Timelake table. The table has insertion times only if the schema has a column
+    /// `_ingest_ts` for them: the program that sends it is the one that writes the rows, and has to fill it.
+    pub fn time_series_metadata(
+        &self,
+        name: &TableName,
+        schema: Schema,
+        properties: HashMap<String, String>,
+    ) -> Result<TableMetadata> {
+        let is_setting = |key: &str| key.trim().to_ascii_lowercase().starts_with(settings::PREFIX);
+        let (given, others) = properties.into_iter().partition(|(key, _)| is_setting(key));
+        let opts = options_of(given, schema.field_by_name(INGEST_TIME_COLUMN).is_some())?;
+        let schema = with_required(schema, opts.time_column.as_deref())?;
+        metadata_of(name, &self.table_location(name), &schema, &opts, others)
+    }
+
+    /// Creates a table whose first version has `metadata`: the table's location, and no snapshots.
+    pub async fn create_table_from_metadata(&self, name: &TableName, metadata: TableMetadata) -> Result<Table> {
+        let location = self.table_location(name);
+        if metadata.location() != location || metadata.snapshots().next().is_some() {
+            return Err(Error::invalid(format!("{name}: a new table is at {location}, and has no snapshots")));
+        }
+        self.create_table_of(name, metadata).await
+    }
+}
+
+/// What the settings of a new table say. `has_ingest_time`: whether it has a column for insertion times.
+fn options_of(given: HashMap<String, String>, has_ingest_time: bool) -> Result<TableOptions> {
+    let mut named = HashMap::new();
+    for (key, value) in given {
+        let setting = settings::find(&key).ok_or_else(|| settings::unknown(&key))?;
+        setting.check(&value)?;
+        if named.insert(setting.property(), value.trim().to_string()).is_some() {
+            return Err(Error::invalid(format!("{} is given twice, in two spellings", setting.property())));
+        }
+    }
+    let contract = Contract::from_properties(&named)?;
+    let dedup = named.contains_key(property::DEDUP).then_some(contract.dedup);
+    if let Some(column) = contract.ingest_time_column.filter(|column| column != INGEST_TIME_COLUMN || !has_ingest_time)
+    {
+        let why = format!("the column for insertion times is {INGEST_TIME_COLUMN}, and has to be in the schema");
+        return Err(Error::invalid(format!("{}={column}: {why}", property::INGEST_TIME_COLUMN)));
+    }
+    let of_time = [property::SERIES_KEY, property::CHUNK, property::DEDUP, property::INGEST_TIME_COLUMN];
+    let alone = of_time.into_iter().find(|key| named.contains_key(*key)).filter(|_| contract.time_column.is_none());
+    if let Some(key) = alone {
+        return Err(Error::invalid(format!("{key} needs a time column ({})", property::TIME_COLUMN)));
+    }
+    named.retain(|key, _| key != property::TIME_COLUMN && !of_time.contains(&key.as_str()));
+    Ok(TableOptions {
+        time_column: contract.time_column,
+        series_key: contract.series_key,
+        chunk: contract.chunk,
+        dedup,
+        ingest_time: Some(has_ingest_time),
+        properties: named,
+        ..TableOptions::default()
+    })
+}
+
+/// `schema` with a value in every row for the time column, and for the insertion time if it has a column for it.
+fn with_required(schema: Schema, time_column: Option<&str>) -> Result<Schema> {
+    let Some(time_column) = time_column else { return Ok(schema) };
+    let mut fields: Vec<NestedFieldRef> = schema.as_struct().fields().to_vec();
+    for field in fields.iter_mut().filter(|f| f.name == time_column || f.name == INGEST_TIME_COLUMN) {
+        if field.name == INGEST_TIME_COLUMN && *field.field_type != Type::Primitive(PrimitiveType::Timestamptz) {
+            let why = format!("must be a timestamp with a time zone, got {}", field.field_type);
+            return Err(Error::invalid(format!("{INGEST_TIME_COLUMN} {why}")));
+        }
+        Arc::make_mut(field).required = true;
+    }
+    let identifiers = schema.identifier_field_ids().collect::<Vec<_>>();
+    Ok(Schema::builder()
+        .with_schema_id(schema.schema_id())
+        .with_fields(fields)
+        .with_identifier_field_ids(identifiers)
+        .build()?)
 }
 
 impl Table {
