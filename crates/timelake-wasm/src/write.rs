@@ -295,6 +295,7 @@ struct JsAppendReport {
     snapshot_id: String,
     attempts: usize,
     duplicate: bool,
+    index_deleted: bool,
     /// Inline maintenance, if it did something; an error message if it failed (the append is
     /// committed either way).
     maintenance: Option<serde_json::Value>,
@@ -428,6 +429,7 @@ impl Writer {
                 snapshot_id: report.commit.snapshot_id.to_string(),
                 attempts: report.commit.attempts,
                 duplicate: report.commit.duplicate,
+                index_deleted: report.commit.index_deleted,
                 maintenance,
                 maintenance_error,
             };

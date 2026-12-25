@@ -18,8 +18,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   100 commits by any writer. The settings `batch-id-retention` and `max-batch-ids` change that. The ids of expired
   snapshots are in one file that writers read and queries don't. If another program deletes such a file, appends with an
   id fail and name it, until `timelake maintain` has put an empty one in its place (`batch_id_files_lost`). Exclude
-  `metadata/batch-ids-*` when another engine removes orphan files, and `metadata/lvi-*` too: without the last-value index
-  and the head, every append fails ([#555](https://github.com/polythings/timelake/issues/555)).
+  `metadata/batch-ids-*` when another engine removes orphan files, and `metadata/lvi-*` too, the last-value index.
+- `timelake maintain` builds a last-value index for a table that has none, since another engine has committed or has
+  deleted it. Before, only `timelake upgrade` did. It reads the series key and the time of every row, and says how much
+  that was. `--no-index` (`index=False` in Python) leaves the table as it is: where another engine commits often, each run
+  would read them again. `timelake info` has a warning for a table without an index.
 - A batch can have a number beside its id, for senders that number their batches and append them in that order:
   `append(…, batch_number=("line 1", 42))` in Python, `BatchId::number` in Rust. The table keeps the last number of each
   input without a time limit (`Table.batch_number(input)`). A batch with that number or a lower one is a duplicate.
@@ -183,6 +186,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- If another program deleted the last-value index and the head, which Iceberg's metadata doesn't name, every append failed
+  from then on, and so did queries for the newest rows. Both go on now. The append says so (`index_deleted`), and the
+  queries read the data files until `timelake maintain` has built an index
+  ([#555](https://github.com/polythings/timelake/issues/555)).
 - A batch that is sent again counts as written only if the newest version of the table has it. A process that had the
   table open answered from its own version: also after another one had dropped the table, or taken the batch out with a
   rollback.
@@ -809,6 +816,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- Rust and Python: commits that one lake object makes to the same table wait in a queue, first come, first served, so
+  threads and tasks of one process no longer race for the next version. On S3 with 8 writers in one process, each with an
+  append a second, one in twenty appends took more than 0.7 seconds instead of 2.4, half of them more than 0.3 instead of
+  0.4, and requests per append went from 36 to 14. If all 8 append without a pause, one in a hundred took more than 2.6
+  seconds instead of 12. The median rises if there are more commits than the table takes, since each waits for its turn: from
+  0.1 seconds to 0.7 with those 8, and from 0.9 to 2.7 with 32 writers that each append once a second. Nothing changes
+  with one writer per process. The new storage option `timelake_commit_queue=off` turns the queue off.
 - With several writers on a table, one append does the maintenance that is due. Before, each writer merged the same files
   at the same time, and one of the merges could be committed. If the append whose turn it is fails or its process ends,
   another one takes over after 16 appends or 10 minutes. Nothing changes with one writer. On S3 with 8 writers that

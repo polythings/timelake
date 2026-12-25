@@ -654,8 +654,8 @@ export class TableHandle<T = Row> {
   }
 
   /**
-   * The newest row of each series, from the table's last-value index (one small file). Tables
-   * without the index (e.g. written by another Iceberg writer) are scanned instead.
+   * The newest row of each series, from the table's last-value index (one small file). Tables without the index are
+   * scanned instead: another Iceberg writer has committed, or a program that removes orphan files has deleted it.
    */
   async latest<C extends keyof T & string>(opts: { series?: SeriesFilter; columns: C[] }): Promise<Pick<T, C>[]>
   async latest(opts?: { series?: SeriesFilter; columns?: string[] }): Promise<T[]>
@@ -668,12 +668,15 @@ export class TableHandle<T = Row> {
         columns: opts.columns ?? [],
       }
       const index = info.lastValueIndex
-      if (!index) return this.scan(wasm, { ...spec, latestBy: info.seriesKey }, requests)
-      requests.stats.files = 1
-      // The index came with the head, or it is one small file.
-      const inline = wasm.queryLastValues(spec)
-      if (inline !== undefined) return JSON.parse(inline) as unknown[]
-      return queryWholeFile(wasm, index, await requests.bytes(index), spec)
+      if (index) {
+        // The index came with the head, or it is one small file.
+        const inline = wasm.queryLastValues(spec)
+        const file = inline === undefined ? await requests.open(index) : undefined
+        if (inline !== undefined || file) requests.stats.files = 1
+        if (inline !== undefined) return JSON.parse(inline) as unknown[]
+        if (file) return queryWholeFile(wasm, index, await requests.read(file), spec)
+      }
+      return this.scan(wasm, { ...spec, latestBy: info.seriesKey }, requests)
     })
     return this.validate(rows, opts.columns)
   }

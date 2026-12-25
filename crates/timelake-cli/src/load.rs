@@ -12,8 +12,8 @@ use timelake::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use timelake::datafusion::prelude::SessionContext;
 use timelake::text::{Misfit, is_read_as, parse};
 use timelake::{
-    AppendOptions, AppendResult, BatchId, Chunk, Contract, Error, Lake, MaintainReport, Table, TableOptions,
-    format_duration,
+    AppendOptions, AppendResult, BatchId, Chunk, Contract, Error, INDEX_DELETED, Lake, MaintainReport, Table,
+    TableOptions, format_duration,
 };
 
 use crate::ahead::{Ahead, Limits};
@@ -480,6 +480,9 @@ impl<'a> Loader<'a> {
             r.commit.duration.as_secs_f64() * 1000.0,
             self.started.elapsed().as_secs_f64()
         );
+        if r.commit.index_deleted {
+            eprintln!("Warning: {INDEX_DELETED}");
+        }
     }
 
     fn summary(&self, table: &Table) {

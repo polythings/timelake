@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use timelake::arrow::array::RecordBatch;
-use timelake::{AppendOptions, Table};
+use timelake::{AppendOptions, INDEX_DELETED, Table};
 
 use crate::config::WhenReplaced;
 use crate::target::Target;
@@ -131,6 +131,9 @@ impl Destination for LakeTable {
             Err(timelake::Error::BatchesKnown(ids)) => return Ok(Appended::SomeKnown(ids)),
             Err(e) => return Err(self.judge(e, parts).await),
         };
+        if result.commit.index_deleted {
+            tracing::warn!(table = %table.name(), "{INDEX_DELETED}");
+        }
         if let Some(Err(e)) = &result.maintenance {
             // The rows are committed; the next append's maintenance picks up what this one left.
             tracing::warn!(table = %table.name(), error = %e, "maintenance after an append failed");

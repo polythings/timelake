@@ -75,6 +75,8 @@ pub struct Storage {
     requests: Arc<Requests>,
     /// How much table metadata a lake on this store keeps in memory.
     metadata_cache_bytes: u64,
+    /// Whether the commits of a lake on this store wait in a queue.
+    commit_queue: bool,
     /// Whether conditional writes need no test: one passed, the option is `off`, or the files are on the local disk.
     /// Clones share it.
     conditional_writes_trusted: Arc<AtomicBool>,
@@ -160,6 +162,11 @@ pub(crate) struct Listed {
     pub size: u64,
     pub e_tag: ETag,
 }
+
+/// Storage option choosing whether the commits that a lake makes to the same table at the same time wait in a
+/// queue (spec 2): `on` (the default) or `off`. With `off`, they race as those of several processes do: one of them is
+/// committed, and the others try again.
+pub const COMMIT_QUEUE_OPTION: &str = "timelake_commit_queue";
 
 /// Storage option mapping a warehouse URL onto a local directory (see [`Storage::open`]).
 pub const LOCAL_ROOT_OPTION: &str = "timelake_local_root";
@@ -313,25 +320,6 @@ impl Listings {
     }
 }
 
-/// Whether creating a table tests the store's conditional writes (see [`CONDITIONAL_WRITE_CHECK_OPTION`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ConditionalWriteCheck {
-    On,
-    Off,
-}
-
-impl FromStr for ConditionalWriteCheck {
-    type Err = Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "on" => Ok(Self::On),
-            "off" => Ok(Self::Off),
-            _ => Err(Error::config(format!("{CONDITIONAL_WRITE_CHECK_OPTION} must be on or off, got {s:?}"))),
-        }
-    }
-}
-
 /// The block cache (see [`CACHE_OPTION`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CacheMode {
@@ -357,6 +345,16 @@ impl FromStr for CacheMode {
 /// Removes option `key` from `options` and parses it.
 fn take_option<T: FromStr<Err = Error>>(options: &mut HashMap<String, String>, key: &str) -> Result<Option<T>> {
     options.remove(key).map(|v| v.parse()).transpose()
+}
+
+/// Removes option `key`, which is `on` or `off`, from `options`.
+fn take_switch(options: &mut HashMap<String, String>, key: &str) -> Result<Option<bool>> {
+    let read = |value: String| match value.trim().to_ascii_lowercase().as_str() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(Error::config(format!("{key} must be on or off, got {value:?}"))),
+    };
+    options.remove(key).map(read).transpose()
 }
 
 /// Removes option `key`, a number of bytes, from `options`.
@@ -525,7 +523,8 @@ impl Storage {
     /// [`CONDITIONAL_WRITE_CHECK_OPTION`]).
     pub fn open(url: &Url, mut options: HashMap<String, String>) -> Result<Self> {
         let metadata_cache_bytes = take_bytes(&mut options, METADATA_CACHE_BYTES_OPTION, DEFAULT_METADATA_CACHE_BYTES)?;
-        Ok(Self { metadata_cache_bytes, ..Self::open_store(url, options, ReqwestConnector::default())? })
+        let commit_queue = take_switch(&mut options, COMMIT_QUEUE_OPTION)?.unwrap_or(true);
+        Ok(Self { metadata_cache_bytes, commit_queue, ..Self::open_store(url, options, ReqwestConnector::default())? })
     }
 
     pub(crate) fn open_store(
@@ -534,7 +533,7 @@ impl Storage {
         http: impl HttpConnector,
     ) -> Result<Self> {
         let local_root = options.remove(LOCAL_ROOT_OPTION);
-        let conditional_writes = take_option(&mut options, CONDITIONAL_WRITE_CHECK_OPTION)?;
+        let conditional_writes = take_switch(&mut options, CONDITIONAL_WRITE_CHECK_OPTION)?;
         let read = ReadOptions::take(&mut options)?;
         let cache = cache_config(&mut options, url.scheme())?;
         let (scheme, base) = (url.scheme(), base_of(url));
@@ -560,7 +559,7 @@ impl Storage {
         storage.version_lookup = read.version_lookup;
         storage.lister = lister;
         storage.disk = (scheme == "file").then(|| Arc::new(LocalFileSystem::new()));
-        if conditional_writes == Some(ConditionalWriteCheck::Off) || !storage.is_remote() {
+        if conditional_writes == Some(false) || !storage.is_remote() {
             storage.trust_conditional_writes();
         }
         if scheme != "file" && scheme != "memory" {
@@ -586,6 +585,7 @@ impl Storage {
             cache: None,
             requests: Arc::default(),
             metadata_cache_bytes: DEFAULT_METADATA_CACHE_BYTES,
+            commit_queue: true,
             conditional_writes_trusted: Arc::default(),
             upload_buffer: UPLOAD_BUFFER,
         })
@@ -599,6 +599,11 @@ impl Storage {
     /// How much table metadata a lake on this store keeps (see [`METADATA_CACHE_BYTES_OPTION`]).
     pub(crate) fn metadata_cache_bytes(&self) -> u64 {
         self.metadata_cache_bytes
+    }
+
+    /// Whether the commits of a lake on this store wait in a queue (see [`COMMIT_QUEUE_OPTION`]).
+    pub(crate) fn commit_queue(&self) -> bool {
+        self.commit_queue
     }
 
     /// The requests sent to the store since it was opened, by any query, append or maintenance: retries included, and
@@ -618,6 +623,13 @@ impl Storage {
     pub(crate) fn into_remote(mut self) -> Self {
         let store = self.store.clone();
         self.once = Some(Once::new(move || Ok(store.clone())));
+        self
+    }
+
+    /// This store as `timelake_commit_queue=off` would open it.
+    #[cfg(test)]
+    pub(crate) fn without_commit_queue(mut self) -> Self {
+        self.commit_queue = false;
         self
     }
 
@@ -1815,6 +1827,18 @@ mod tests {
         assert_eq!(trusted("s3://b", &[local, (CONDITIONAL_WRITE_CHECK_OPTION, "off")]), Ok(true));
         let error = "timelake_conditional_write_check must be on or off, got \"maybe\"";
         assert_eq!(trusted("s3://b", &[(CONDITIONAL_WRITE_CHECK_OPTION, "maybe")]), Err(error.to_string()));
+    }
+
+    #[test]
+    fn commits_wait_in_a_queue_unless_told() {
+        let queue = |value: Option<&str>| {
+            let options = value.map(|value| (COMMIT_QUEUE_OPTION.to_string(), value.to_string())).into_iter().collect();
+            Storage::open(&Url::parse("memory://").unwrap(), options)
+                .map(|s| s.commit_queue())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!([queue(None), queue(Some("on")), queue(Some(" Off "))], [Ok(true), Ok(true), Ok(false)]);
+        assert_eq!(queue(Some("1")), Err("timelake_commit_queue must be on or off, got \"1\"".to_string()));
     }
 
     /// The options of an S3, a GCS, and an Azure store whose URL names another bucket than they do.
