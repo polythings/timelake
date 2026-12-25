@@ -705,14 +705,14 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
             removed.map_err(|e| unknown(format!("the table was dropped, and removing this version failed: {e}")))?;
         }
     }
-    Ok(if is_committed(base, &uri, outcome, failure)? { Published::Yes } else { Published::Lost })
+    Ok(if is_committed(base, &uri, &outcome, failure)? { Published::Yes } else { Published::Lost })
 }
 
 /// Whether the version at `uri`, built on `base`, is one of the table's, by the `outcome` of its check. `failure` is what
 /// the store answered when it was sent.
-fn is_committed(base: &TableState, uri: &str, outcome: Outcome, failure: Option<StoreError>) -> WriteResult<bool> {
+fn is_committed(base: &TableState, uri: &str, outcome: &Outcome, failure: Option<StoreError>) -> WriteResult<bool> {
     let newest = outcome.newest.as_ref();
-    match outcome.verdict {
+    match &outcome.verdict {
         Verdict::Committed => Ok(true),
         Verdict::Outdated => Ok(false),
         Verdict::Replaced => Err(replaced(base, newest)),
@@ -747,7 +747,7 @@ async fn after_refusal<H: Host>(
         Err(_) => Check::new(base.id(), new, Put::Refused),
     };
     let outcome = settle(host, base, &mut check).await.map_err(unknown)?;
-    match (is_committed(base, &uri, outcome, None)?, failed) {
+    match (is_committed(base, &uri, &outcome, None)?, failed) {
         (false, Some(e)) => Err(e),
         _ => newest.map_err(unknown),
     }
