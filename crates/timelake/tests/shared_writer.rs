@@ -3632,9 +3632,9 @@ fn numbers(batch: &RecordBatch) -> Vec<Vec<Option<i64>>> {
     (0..batch.num_rows()).map(value).collect()
 }
 
-/// A merge holds the rows of files that aren't in order, so it takes only as many of them as `compact-memory` has
-/// room for. A larger file stays as it is and is in the report, and no file is merged with one on its other side. However
-/// far compaction comes, reads give the same rows.
+/// A merge takes only as many files as `compact-memory` has room for: of one in order a part of the rows, and of any other
+/// all of them. A larger file stays as it is and is in the report, and no file is merged with one on its other side.
+/// However far compaction comes, reads give the same rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn compaction_sorts_as_much_as_it_may_hold() {
     let mut expected: Vec<_> = MORE.map(third_device).collect();
@@ -3660,17 +3660,12 @@ async fn compaction_sorts_as_much_as_it_may_hold() {
                 let read: Vec<_> = rows(&session, sql).await.iter().flat_map(numbers).collect();
                 assert_eq!(read, expected, "{what}");
                 let unsorted: Vec<_> = [&small, &large, &last].map(|f| report.files_too_large.contains(f)).into();
-                assert_eq!(
-                    unsorted.iter().filter(|unsorted| **unsorted).count(),
-                    report.files_too_large.len(),
-                    "{what}"
-                );
                 if report.files_rewritten == 0 {
                     assert!(!report.more_to_compact, "{what}");
                     if unsorted == [false; 3] {
                         assert_eq!(stored_in_order(&table, &[2, 1, 3]).await, expected, "{what}");
                     }
-                    outcomes.push((runs, unsorted));
+                    outcomes.push((runs, unsorted, report.files_too_large.len()));
                     break;
                 }
                 runs.push((report.files_rewritten, report.files_written, report.more_to_compact));
