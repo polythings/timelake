@@ -78,7 +78,7 @@ pub use http::HttpServer;
 #[cfg(feature = "kinesis")]
 pub use kinesis::{KinesisReader, RecordDecoder, StreamRecord};
 pub use payload::{Batch, Message, Payload};
-pub use pipeline::{Input, Pipeline, Reservation};
+pub use pipeline::{Input, Pipeline, Reservation, retry_rules};
 pub use receipt::{Committed, Receipt, Rejection};
 #[cfg(feature = "http")]
 pub use service::Service;

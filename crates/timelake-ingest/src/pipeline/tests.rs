@@ -420,6 +420,8 @@ struct Faulty {
     reached: Semaphore,
     /// How often the rows of a batch were asked for, and what the table says to that.
     looked_up: AtomicUsize,
+    /// How many rows it gave as answers.
+    rows_read: AtomicUsize,
     history: Mutex<History>,
 }
 
@@ -488,11 +490,14 @@ impl Destination for Faulty {
     async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
         let asked = self.looked_up.fetch_add(1, Ordering::SeqCst);
         let history = *self.history.lock().unwrap();
-        match history {
+        let rows = match history {
             History::FailsOnce if asked == 0 => Err(timelake::Error::Invalid("the store is down".into()).into()),
             History::Expired => Ok(None),
             _ => self.table.rows(id).await,
-        }
+        };
+        let count = rows.as_ref().ok().and_then(Option::as_ref).into_iter().flatten().map(RecordBatch::num_rows).sum();
+        self.rows_read.fetch_add(count, Ordering::SeqCst);
+        rows
     }
 }
 
@@ -509,6 +514,7 @@ async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) -> (Pipeline,
         attempts: AtomicUsize::new(0),
         reached: Semaphore::new(0),
         looked_up: AtomicUsize::new(0),
+        rows_read: AtomicUsize::new(0),
         history: Mutex::default(),
     });
     (Pipeline::start(&lake, config, &table, destination.clone()).await.unwrap(), destination)

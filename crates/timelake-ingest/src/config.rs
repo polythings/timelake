@@ -20,7 +20,9 @@ use crate::error::{Error, Result};
 #[cfg(feature = "kinesis")]
 use crate::payload::Payload;
 
-pub use rules::{FlatlineRule, MissingRule, RangeRule, RateRule, RuleConfig, RuleKind, SqlRule};
+pub use rules::{
+    ExpectedRule, FlatlineRule, LateRows, MissingRule, RangeRule, RateRule, RuleConfig, RuleKind, SqlRule, TooOftenRule,
+};
 
 const MIB: usize = 1 << 20;
 
@@ -707,9 +709,14 @@ pub struct LimitsConfig {
     /// `2k·log₂(n/k)` runs of the processors for `k` bad records among `n`. In a batch with more,
     /// the parts that still fail are one dead letter each, which may have good records among them.
     pub max_bad_records: usize,
-    /// Series that the rules remember (default 100,000), at some hundred bytes each. Over it, those
-    /// that were heard of the longest time ago are forgotten, and begin anew with their next row.
+    /// Series that the rules remember in each part of the source (default 100,000), at some hundred bytes each,
+    /// and as many groups of rules with `per`. Over it, those that were heard of the longest time ago are
+    /// forgotten: their open events are cleared, and they begin anew with their next row.
     pub max_rule_series: usize,
+    /// Rows that each series or group remembers for a rule with `late_rows: count` (default 1,000), at 16 bytes
+    /// each, so that none counts twice. A row that is older than all of them doesn't count any more. In all,
+    /// ten times as many as `max_rule_series` are remembered.
+    pub max_occurrences: usize,
 }
 
 impl Default for LimitsConfig {
@@ -720,11 +727,17 @@ impl Default for LimitsConfig {
             max_decoding_batches: 4,
             max_bad_records: 1_000,
             max_rule_series: 100_000,
+            max_occurrences: 1_000,
         }
     }
 }
 
 impl LimitsConfig {
+    /// How many rows all series of a part together remember for `late_rows: count`.
+    pub(crate) fn all_occurrences(&self) -> usize {
+        self.max_rule_series.saturating_mul(10)
+    }
+
     /// Bytes one batch may take, as received and once it is decoded. An Arrow array of text holds
     /// 2 GiB, and a dead letter may be a whole batch in base64.
     pub(crate) fn max_batch_bytes(&self) -> usize {
@@ -837,7 +850,7 @@ impl Config {
         if [self.dead_letter_table()?, self.outputs.table.name.clone()].contains(&self.events_table()?) {
             return Err(Error::config("outputs.events.table: must not be the output table or the dead-letter table"));
         }
-        rules::validate(&self.rules, self.buffer.max_age)?;
+        rules::validate(&self.rules, self.buffer.max_age, &self.limits)?;
         for (key, zero) in [
             ("buffer.max_age", self.buffer.max_age.is_zero()),
             ("buffer.max_bytes", self.buffer.max_bytes == 0),
@@ -845,6 +858,7 @@ impl Config {
             ("limits.max_held_batches", self.limits.max_held_batches == 0),
             ("limits.max_decoding_batches", self.limits.max_decoding_batches == 0),
             ("limits.max_rule_series", self.limits.max_rule_series == 0),
+            ("limits.max_occurrences", self.limits.max_occurrences == 0),
         ] {
             if zero {
                 return Err(Error::config(format!("{key}: must be more than 0")));
@@ -1011,6 +1025,18 @@ limits: {max_held_bytes: 134217728}
 
     fn vars(name: &str) -> Option<String> {
         (name == "BUCKET").then(|| "b".to_string())
+    }
+
+    #[test]
+    fn the_rules_in_the_docs_are_read() {
+        let docs = include_str!("../../../dashboard/app/(site)/docs/ingestion/page.mdx");
+        let examples = docs.split("```yaml\n").skip(1).map(|rest| rest.split("```").next().unwrap());
+        let examples: Vec<_> = examples.filter(|yaml| yaml.starts_with("rules:")).collect();
+        assert!(examples.len() >= 5, "{examples:?}");
+        for yaml in examples {
+            let config = Config::from_yaml_with(&format!("{FULL}{yaml}"), vars);
+            assert_ne!(config.unwrap_or_else(|e| panic!("{e}: {yaml}")).rules.len(), 0);
+        }
     }
 
     #[test]

@@ -121,8 +121,10 @@ impl Ready {
 /// A batch whose rows are in the table, and whose sender waits for the rules.
 struct InTable {
     batch: Ready,
-    /// What the table knows it by, if it came with an id.
-    id: Option<Arc<str>>,
+    /// The id that its rows were appended under.
+    id: Arc<str>,
+    /// Whether that is the id it came with, and of this batch only.
+    has_id: bool,
     how: In,
 }
 
@@ -210,11 +212,13 @@ impl Committer {
             if seen || found {
                 add(&self.counters.duplicates, 1);
             }
-            match &batch.unread {
-                _ if found => there.push(InTable { batch, id, how: In::Before }),
+            if let Some(id) = id.filter(|_| found) {
+                there.push(InTable { batch, id, has_id: true, how: In::Before });
+            } else if let Some(too_large) = batch.unread.as_ref().filter(|_| !seen) {
                 // Its sender sees this before it learns that there is no answer.
-                Some(too_large) if !seen => too_large.store(true, Ordering::Release),
-                _ => batch.settle(seen),
+                too_large.store(true, Ordering::Release);
+            } else {
+                batch.settle(seen);
             }
         }
         Ok(there)
@@ -249,10 +253,17 @@ impl Committer {
             }
             for (part, committed) in parts {
                 let part = Arc::<str>::from(part);
-                let rows = Arc::<[RecordBatch]>::from(self.as_stored(&rules, &committed).await?);
+                let rows = self.as_stored(&rules, &committed).await?;
+                // One that the rules have seen already has no rows here. If a rule fails now, that isn't about it.
+                let with_rows = committed.iter().zip(&rows).filter(|(_, rows)| rows.iter().any(|b| b.num_rows() > 0));
+                let mut ids: Vec<_> = with_rows.map(|(one, _)| one.id.clone()).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                let ids = Arc::<[_]>::from(ids);
+                let rows: Arc<[RecordBatch]> = rows.into_iter().flatten().collect();
                 let watched = self.persist("store what the rules found", || {
-                    let (rules, part, rows) = (rules.clone(), part.clone(), rows.clone());
-                    async move { rules.watch(&part, &rows).await }
+                    let (rules, part, rows, ids) = (rules.clone(), part.clone(), rows.clone(), ids.clone());
+                    async move { rules.watch(&part, &rows, &ids).await }
                 });
                 let (has_events, _) = watched.await?;
                 if has_events {
@@ -262,7 +273,8 @@ impl Committer {
                     })
                     .await?;
                 }
-                committed.iter().filter_map(|one| one.id.as_ref()).for_each(|id| self.seen.add(id));
+                // Also if a rule failed on it: its state remembers that, and keeps the rows.
+                committed.iter().filter(|one| one.has_id).for_each(|one| self.seen.add(&one.id));
             }
         }
         for InTable { batch, how, .. } in committed {
@@ -271,27 +283,27 @@ impl Committer {
         Ok(())
     }
 
-    /// The rows of `committed` as they are in the table. Those of a batch that it had already are read there: what the
-    /// processors make of the batch now can be something else, so only the table can tell whether the rules have seen
-    /// them. That takes some requests for each batch, but not for those that this process has shown to the rules.
-    async fn as_stored(&self, rules: &Arc<Rules>, committed: &[&InTable]) -> Result<Vec<RecordBatch>, String> {
+    /// The rows of each of `committed` as they are in the table. Those of a batch that it had already are read there:
+    /// what the processors make of the batch now can be something else, so only the table can tell whether the rules
+    /// have seen them. That takes some requests for each batch, but not for those that this process has shown to the
+    /// rules.
+    async fn as_stored(&self, rules: &Arc<Rules>, committed: &[&InTable]) -> Result<Vec<Vec<RecordBatch>>, String> {
         // The futures are created up front so the returned future stays `Send`.
         let rows: Vec<_> = committed.iter().map(|one| self.rows_of(rules, one)).collect();
-        let rows: Vec<Vec<_>> = stream::iter(rows).buffered(READS).try_collect().await?;
-        Ok(rows.into_iter().flatten().collect())
+        stream::iter(rows).buffered(READS).try_collect().await
     }
 
     async fn rows_of(&self, rules: &Arc<Rules>, one: &InTable) -> Result<Vec<RecordBatch>, String> {
         // It may have been another process whose attempt landed.
-        let Some(id) = one.id.as_ref().filter(|_| one.how != In::Written && rules.look_at_rows()) else {
+        if !one.has_id || one.how == In::Written || !rules.look_at_rows() {
             return Ok(one.batch.rows.clone());
-        };
-        if self.seen.has(id) {
+        }
+        if self.seen.has(&one.id) {
             return Ok(vec![]);
         }
         let (sent, received_at) = (Arc::<[_]>::from(one.batch.rows.clone()), one.batch.origin.received_at);
         let read = self.persist("read a batch that was committed before", || {
-            let (table, rules, id, sent) = (self.destination.clone(), rules.clone(), id.clone(), sent.clone());
+            let (table, rules, id, sent) = (self.destination.clone(), rules.clone(), one.id.clone(), sent.clone());
             async move {
                 let stored = table.rows(&id).await?;
                 Ok(rules.as_stored(&sent, stored.as_deref(), received_at))
@@ -408,7 +420,7 @@ impl Committer {
     /// `group` is in the table. Without rules, that is all its senders wait for.
     fn is_in(&self, group: Group, how: In, committed: &mut Vec<InTable>) {
         let has_rules = self.steps.current().rules.is_some();
-        let id = group.has_id.then(|| Arc::<str>::from(group.part.id.id));
+        let id = Arc::<str>::from(group.part.id.id);
         for batch in group.batches {
             if how == In::Before {
                 add(&self.counters.duplicates, 1);
@@ -416,7 +428,7 @@ impl Committer {
                 add(&self.counters.rows, batch.outcome.rows);
             }
             if has_rules {
-                committed.push(InTable { batch, id: id.clone(), how });
+                committed.push(InTable { batch, id: id.clone(), has_id: group.has_id, how });
             } else {
                 batch.settle(how == In::Before);
             }
@@ -474,7 +486,7 @@ impl Committer {
 /// What the table remembers the batch `id` by: the pipeline's and the input's own, so another one can
 /// use the same id. Their names have no `/`, so two batches never share a key, and none has that of a
 /// flush. A key of another form has to begin with a character that names can't have.
-fn batch_key(pipeline: &str, input: &str, id: &str) -> String {
+pub(crate) fn batch_key(pipeline: &str, input: &str, id: &str) -> String {
     format!("{pipeline}/{input}/batch/{id}")
 }
 
