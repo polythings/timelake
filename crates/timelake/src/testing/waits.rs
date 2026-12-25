@@ -1,7 +1,7 @@
-//! What a flush waits for in tests. [`crate::flush`] waits for the background writes of the whole test process. So a
-//! test that holds one of them at the store and flushes waits for itself, and so does every other test that flushes.
-//! Only the test with the mistake fails, and its writes end with it. The others go on: on a loaded machine, a flush can
-//! wait long for their writes though nobody made a mistake.
+//! What a flush waits for in tests. [`crate::flush`] waits for the background writes that the whole test process has
+//! started before. So a test that holds one of them at the store and flushes waits for itself, and so does every other
+//! test that flushes. Only the test with the mistake fails, and its writes end with it. The others go on: on a loaded
+//! machine, a flush can wait long for their writes though nobody made a mistake.
 
 use std::collections::BTreeMap;
 use std::panic::Location;
@@ -106,13 +106,16 @@ impl Watch {
 /// What to say about a flush of this test that waits since `start`, if it has waited too long for a write of its own.
 fn too_long(start: Instant, now: Instant) -> Option<String> {
     let (test, open) = (this_test(), open());
-    let own: Vec<_> = open.values().filter(|entry| entry.test == test).collect();
+    // A write that began before the flush can be held after that.
+    let counts = |entry: &&Entry| entry.test == test && (!entry.in_background || entry.since <= start);
+    let own: Vec<_> = open.values().filter(counts).collect();
     let waited = own.iter().map(|entry| now.saturating_duration_since(start.max(entry.since))).max()?;
     let list: Vec<_> = own.iter().map(|entry| format!("- {}", entry.what)).collect();
     (waited >= LIMIT).then(|| {
         format!(
-            "timelake::flush() has waited for {} s. It waits for every background write of this process, also for one \
-             that the test holds: release the request first, or don't flush. Not finished yet in this test:\n{}",
+            "timelake::flush() has waited for {} s. It waits for every background write that this process started \
+             before, also for one that the test holds: release the request first, or don't flush. Not finished yet in \
+             this test:\n{}",
             waited.as_secs(),
             list.join("\n")
         )
@@ -145,5 +148,10 @@ mod tests {
         assert!(!own.block_on(async { writes_in_background() }), "it is no background write");
         drop(held);
         assert_eq!(too_long(&own, start, LIMIT), None);
+
+        let write = own.block_on(own.spawn(async { Open::write(Location::caller()) })).unwrap();
+        assert_eq!(too_long(&own, start, 100 * LIMIT), None, "a flush doesn't wait for a write that began after it");
+        assert!(too_long(&own, Instant::now(), LIMIT).is_some());
+        drop(write);
     }
 }

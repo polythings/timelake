@@ -194,6 +194,14 @@ impl EngineHost {
         Self { storage, opened, seed, faults: Arc::default(), row_group_bytes: None }
     }
 
+    /// With a clock that is `days` ahead.
+    fn with_clock(lake: &Lake, days: i64) -> Self {
+        let mut host = Self::new(lake);
+        let by = std::time::Duration::from_secs(days.unsigned_abs() * 86_400);
+        host.opened.0 = if days < 0 { host.opened.0 - by } else { host.opened.0 + by };
+        host
+    }
+
     /// Another writer commits the version at `uri`: the one before it, a millisecond later.
     async fn commit_as_another(&self, uri: &str) {
         let version = timelake_format::layout::metadata_version(uri).unwrap();
@@ -603,6 +611,63 @@ async fn a_shared_append_leaves_the_retention_to_the_one_whose_turn_it_is() {
             appends += 1;
             assert!(appends <= nth, "{by}");
             state = append(&&host, state, &rows(today + appends), &SharedAppend::default()).await.unwrap().0;
+        }
+        assert_eq!(appends, nth, "{by}");
+    }
+}
+
+/// A device with a wrong clock sent a row from 100 years ahead. The partition of today still gets rows, so it isn't cold:
+/// the shared writer merges its files in size tiers, as without that row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_from_the_future_makes_no_partition_cold_for_the_shared_writer() {
+    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+    let rewritten = async |first: i64| {
+        let (_dir, lake) = temp_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        timelake::flush().await;
+        let host = EngineHost::new(&lake);
+        let mut state = TableState::load(&&host, t.location()).await.unwrap();
+        let mut files = vec![];
+        for time in (0..7).chain([first]).chain(10..30) {
+            let rows = [batch(today + time, 1, 1, 1, |_, _| 1.0)];
+            let (next, report) = append(&&host, state, &rows, &SharedAppend::default()).await.unwrap();
+            files.push(report.maintenance.map_or(0, |report| report.unwrap().files_rewritten));
+            state = next;
+        }
+        files
+    };
+    let without = rewritten(-2 * DAY).await;
+    assert!(without.contains(&8), "{without:?}");
+    assert_eq!(rewritten(36_500 * DAY).await, without);
+}
+
+/// To a process with a clock that is behind, a partition isn't cold yet. It leaves its files, and another process merges
+/// them: the 17th append, or with `every-append` the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clock_that_is_behind_delays_the_merge_of_a_cold_partition() {
+    for (by, nth) in [("one-append", 17), ("every-append", 2)] {
+        let (_dir, lake) = temp_lake();
+        let mut o = opts();
+        o.properties.insert(property::AUTO_MAINTAIN_BY.into(), by.into());
+        let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+        let rows = |time| [batch(time, 1, 1, 1, |_, _| 1.0)];
+        for time in 0..2 {
+            t.append(&rows(today - 5 * DAY + time), no_maintenance()).await.unwrap();
+        }
+        timelake::flush().await;
+        let mut state = TableState::load(&&EngineHost::new(&lake), t.location()).await.unwrap();
+        let old = |e: &&Entry| i64::from(time_partition(&e.file).unwrap()) == today / DAY - 5;
+        let mut appends = 0;
+        loop {
+            // The first one's clock is 10 days behind.
+            let host = if appends == 0 { EngineHost::with_clock(&lake, -10) } else { EngineHost::new(&lake) };
+            appends += 1;
+            state = append(&&host, state, &rows(today + appends), &SharedAppend::default()).await.unwrap().0;
+            if state.live_files(&&host).await.unwrap().iter().filter(old).count() == 1 {
+                break;
+            }
+            assert!(appends < nth, "{by}");
         }
         assert_eq!(appends, nth, "{by}");
     }
