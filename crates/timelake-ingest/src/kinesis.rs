@@ -32,7 +32,6 @@ mod stream;
 mod fake;
 #[cfg(test)]
 mod model;
-#[cfg(feature = "http")]
 #[cfg(test)]
 mod tests;
 

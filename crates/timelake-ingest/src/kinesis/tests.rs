@@ -1,22 +1,21 @@
-//! Whole pipelines that read a stream through its API: the requests go to a server in this process, which
-//! has the [`FakeStream`] behind it.
+//! Whole pipelines that read a stream through its API: a function in this process answers the requests,
+//! with the [`FakeStream`] behind it, so there is no connection.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
-use axum::routing::post;
+use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use http::{HeaderMap, Response, StatusCode};
+use object_store::client::{HttpClient, HttpError, HttpRequest, HttpResponse, HttpService};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use timelake::arrow::util::display::array_value_to_string;
 use timelake::{Lake, Session};
-use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinHandle;
 
 use super::api::{millis, seconds};
 use super::fake::FakeStream;
@@ -29,30 +28,27 @@ use crate::config::{Config, InputConfig};
 const SOON: Duration = Duration::from_secs(20);
 
 /// The API of one stream.
+#[derive(Clone, Debug)]
 struct Served {
     stream: Arc<FakeStream>,
-    endpoint: String,
-    calls: Arc<Calls>,
+    reads: Arc<AtomicU64>,
     /// Ms that the stream and its readers are ahead of the time.
     ahead: Arc<AtomicI64>,
-    _server: JoinSet<()>,
 }
 
-#[derive(Default)]
-struct Calls {
-    reads: AtomicU64,
-}
-
-async fn serve(shards: u32, retention: Duration) -> Served {
+fn serve(shards: u32, retention: Duration) -> Served {
     let ahead = Arc::new(AtomicI64::new(0));
     let stream = Arc::new(FakeStream::new(clock(&ahead), shards, retention, 1));
-    let calls = Arc::new(Calls::default());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let router = axum::Router::new().route("/", post(answer)).with_state((stream.clone(), calls.clone()));
-    let mut server = JoinSet::new();
-    server.spawn(async move { axum::serve(listener, router).await.unwrap() });
-    Served { stream, endpoint, calls, ahead, _server: server }
+    Served { stream, reads: Arc::default(), ahead }
+}
+
+#[async_trait]
+impl HttpService for Served {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        assert_eq!((request.method().as_str(), request.uri().to_string().as_str()), ("POST", "http://kinesis.test/"));
+        let (status, answer) = answer(self, request.headers(), request.body().as_bytes().unwrap());
+        Ok(Response::builder().status(status).body(answer.into()).unwrap())
+    }
 }
 
 fn clock(ahead: &Arc<AtomicI64>) -> Clock {
@@ -60,21 +56,17 @@ fn clock(ahead: &Arc<AtomicI64>) -> Clock {
     Clock(Arc::new(move || system.now() + ahead.load(Ordering::Relaxed)))
 }
 
-async fn answer(
-    State((stream, calls)): State<(Arc<FakeStream>, Arc<Calls>)>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> (StatusCode, String) {
+fn answer(Served { stream, reads, .. }: &Served, headers: &HeaderMap, body: &[u8]) -> (StatusCode, String) {
     let header = |name: &str| headers.get(name).map_or("", |value| value.to_str().unwrap());
     let signed = header("authorization");
     assert!(signed.starts_with("AWS4-HMAC-SHA256 Credential=key/"), "{signed}");
     assert!(signed.contains("/eu-west-1/kinesis/aws4_request"), "{signed}");
     assert!(signed.contains("x-amz-target"), "what is asked for is signed: {signed}");
     assert_eq!(header("content-type"), "application/x-amz-json-1.1");
-    let input: Value = serde_json::from_slice(&body).unwrap();
+    let input: Value = serde_json::from_slice(body).unwrap();
     let action = header("x-amz-target").strip_prefix("Kinesis_20131202.").unwrap();
     if action == "GetRecords" {
-        calls.reads.fetch_add(1, Ordering::Relaxed);
+        reads.fetch_add(1, Ordering::Relaxed);
     }
     let answered = match action {
         "DescribeStreamSummary" => stream.describe().map(|stream| {
@@ -135,15 +127,14 @@ async fn answer(
 }
 
 /// A pipeline with one input. Its `input` and what comes after it is up to the test.
-fn config(dir: &TempDir, served: &Served, input: &str, more: &str) -> Config {
+fn config(dir: &TempDir, input: &str, more: &str) -> Config {
     let yaml = format!(
         "name: p\nwarehouse: {}\ninputs:\n  - type: kinesis\n    name: plant\n    \
-         stream: plant\n    region: eu-west-1\n    endpoint: {}\n    takeover_after: 3s\n{input}\
+         stream: plant\n    region: eu-west-1\n    endpoint: http://kinesis.test\n    takeover_after: 3s\n{input}\
          outputs:\n  table:\n    name: iot.r\n    create:\n      time_column: time\n      \
          series_key: [device]\n      schema: >-\n        time:timestamptz, device:string, value:double, \
          shard:string, sequence:string, key:string, arrived:timestamptz\n{more}",
-        dir.path().display(),
-        served.endpoint
+        dir.path().display()
     );
     let mut config = Config::from_yaml_with(&yaml, |_| None).unwrap();
     // Shorter than a file can say.
@@ -165,8 +156,8 @@ impl Process {
         let pipeline = Pipeline::open(config).await.unwrap();
         let [InputConfig::Kinesis(kinesis)] = &inputs[..] else { panic!("{inputs:?}") };
         let mut reader = KinesisReader::new(&pipeline, kinesis.clone()).unwrap();
-        reader.stream =
-            Arc::new(Api::new("plant", Some("eu-west-1"), kinesis.endpoint.as_deref()).unwrap().with_keys());
+        let api = Api::new("plant", Some("eu-west-1"), kinesis.endpoint.as_deref()).unwrap();
+        reader.stream = Arc::new(api.answered_by(HttpClient::new(served.clone())));
         reader.clock = clock(&served.ahead);
         if let Some(decoder) = decoder {
             reader = reader.with_decoder(decoder);
@@ -215,9 +206,9 @@ const FIELDS: &str = "    fields: {shard: shard, sequence_number: sequence, part
 /// and what the stream knows of each.
 #[tokio::test]
 async fn records_go_to_the_table_with_what_the_stream_knows_of_them() {
-    let (dir, served) = (TempDir::new().unwrap(), serve(2, Duration::from_hours(24)).await);
+    let (dir, served) = (TempDir::new().unwrap(), serve(2, Duration::from_hours(24)));
     let stream = &served.stream;
-    let process = Process::start(&served, config(&dir, &served, FIELDS, ""), None).await;
+    let process = Process::start(&served, config(&dir, FIELDS, ""), None).await;
     let (shard, first) = stream.put("a", reading("a", 1, 1));
     // One of the two belongs to the other shard, as after a split that the producer hasn't noticed yet.
     let (one, two, other) = (reading("a", 2, 2), reading("b", 1, 7), reading("c", 1, 1));
@@ -261,8 +252,8 @@ async fn records_go_to_the_table_with_what_the_stream_knows_of_them() {
 /// A second process waits, and goes on where the first one ended. Nothing is stored twice.
 #[tokio::test]
 async fn another_process_goes_on() {
-    let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)).await);
-    let config = || config(&dir, &served, "", "");
+    let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
+    let config = || config(&dir, "", "");
     let first = Process::start(&served, config(), None).await;
     served.stream.put("a", reading("a", 1, 1));
     first.until("the first record", |stats| stats.rows == 1).await;
@@ -289,7 +280,7 @@ async fn another_process_goes_on() {
 /// that the stream has, and nothing is left of the first one.
 #[tokio::test]
 async fn a_new_table_begins_at_the_start() {
-    let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)).await);
+    let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
     // A drop leaves the empty folders of a local disk.
     let positions = || {
         let all = std::fs::read_dir(dir.path().join("iot/r/ingest/p/positions")).unwrap().map(Result::unwrap);
@@ -297,7 +288,7 @@ async fn a_new_table_begins_at_the_start() {
         kept.map(|table| table.file_name().into_string().unwrap()).collect::<Vec<_>>()
     };
     served.stream.put("a", reading("a", 1, 1));
-    let first = Process::start(&served, config(&dir, &served, "", ""), None).await;
+    let first = Process::start(&served, config(&dir, "", ""), None).await;
     first.until("the first record", |stats| stats.rows == 1).await;
     first.stop().await;
     let before = positions();
@@ -307,7 +298,7 @@ async fn a_new_table_begins_at_the_start() {
     assert_eq!(positions(), <[String; 0]>::default());
 
     served.stream.put("a", reading("a", 2, 2));
-    let second = Process::start(&served, config(&dir, &served, "", ""), None).await;
+    let second = Process::start(&served, config(&dir, "", ""), None).await;
     second.until("both records", |stats| stats.rows == 2).await;
     second.stop().await;
     assert!(positions().len() == 1 && positions() != before);
@@ -322,8 +313,8 @@ async fn a_new_table_begins_at_the_start() {
 /// The stream deletes a record while nobody reads. The next process says so and goes on, or stops.
 #[tokio::test]
 async fn lost_records_are_reported() {
-    let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(1)).await);
-    let process = Process::start(&served, config(&dir, &served, "", ""), None).await;
+    let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(1)));
+    let process = Process::start(&served, config(&dir, "", ""), None).await;
     served.stream.put("a", reading("a", 1, 1));
     process.until("the first record", |stats| stats.rows == 1).await;
     process.stop().await;
@@ -331,12 +322,12 @@ async fn lost_records_are_reported() {
     served.ahead.store(2 * 3_600_000, Ordering::Relaxed);
     served.stream.put("a", reading("a", 3, 3));
 
-    let stops = Process::start(&served, config(&dir, &served, "    on_gap: stop\n", ""), None).await;
+    let stops = Process::start(&served, config(&dir, "    on_gap: stop\n", ""), None).await;
     let why = tokio::time::timeout(SOON, stops.reader).await.unwrap().unwrap().unwrap_err().to_string();
     assert!(why.contains("deleted records of shardId-000000000000") && why.contains("on_gap: continue"), "{why}");
     stops.pipeline.close(SOON).await.unwrap();
 
-    let goes_on = Process::start(&served, config(&dir, &served, "", ""), None).await;
+    let goes_on = Process::start(&served, config(&dir, "", ""), None).await;
     goes_on.until("the third record", |stats| stats.rows == 1).await;
     assert_eq!(goes_on.pipeline.stats().streams["plant"].gaps, 1);
     goes_on.stop().await;
@@ -364,7 +355,7 @@ impl RecordDecoder for Counts {
 /// A format of one's own, whose records mean nothing without the ones before them.
 #[tokio::test]
 async fn a_decoder_sees_the_records_of_a_key_in_order() {
-    let (dir, served) = (TempDir::new().unwrap(), serve(3, Duration::from_hours(24)).await);
+    let (dir, served) = (TempDir::new().unwrap(), serve(3, Duration::from_hours(24)));
     let mut open = vec![];
     for n in 1..=40 {
         served.stream.put("a", format!("a {n}"));
@@ -377,7 +368,7 @@ async fn a_decoder_sees_the_records_of_a_key_in_order() {
     }
     served.stream.put("b", "b one");
     assert_eq!(open.len(), 3);
-    let process = Process::start(&served, config(&dir, &served, "", ""), Some(Counts(HashMap::new()))).await;
+    let process = Process::start(&served, config(&dir, "", ""), Some(Counts(HashMap::new()))).await;
     process.until("all records", |stats| stats.rows == 80 && stats.rejected == 1).await;
     process.stop().await;
     let sql = "SELECT device, CAST(max(value) AS INT) FROM iot.r GROUP BY device ORDER BY device";
@@ -389,20 +380,20 @@ async fn a_decoder_sees_the_records_of_a_key_in_order() {
 /// Refused calls, answers without records, and pointers that expire only cost time.
 #[tokio::test]
 async fn refused_calls_are_repeated() {
-    let (dir, served) = (TempDir::new().unwrap(), serve(2, Duration::from_hours(24)).await);
+    let (dir, served) = (TempDir::new().unwrap(), serve(2, Duration::from_hours(24)));
     let some = 0.2;
     let faults = super::fake::Faults { busy: some, empty: some, other: some, expired: some, old_list: 0.0 };
     served.stream.set(3, faults);
     for n in 0..20 {
         served.stream.put(&format!("key-{n}"), reading(&format!("d{n}"), n, n));
     }
-    let process = Process::start(&served, config(&dir, &served, "", ""), None).await;
+    let process = Process::start(&served, config(&dir, "", ""), None).await;
     process.until("all records", |stats| stats.rows == 20).await;
     assert_eq!(rows(&dir, "SELECT count(*), sum(CAST(value AS INT)) FROM iot.r").await, ["20 190"]);
     // At most five a second for each shard.
-    let reads = served.calls.reads.load(Ordering::Relaxed);
+    let reads = served.reads.load(Ordering::Relaxed);
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(served.calls.reads.load(Ordering::Relaxed) - reads <= 2 * 6);
+    assert!(served.reads.load(Ordering::Relaxed) - reads <= 2 * 6);
     served.stream.set(3, super::fake::Faults::default());
     process.stop().await;
 }

@@ -69,10 +69,11 @@ impl Api {
         Ok(Self { http, endpoint, region, credentials, stream })
     }
 
-    #[cfg(all(test, feature = "http"))]
-    pub(super) fn with_keys(self) -> Self {
+    /// Sends its requests to `http`, signed with a key that is made up.
+    #[cfg(test)]
+    pub(super) fn answered_by(self, http: HttpClient) -> Self {
         let key = object_store::aws::AwsCredential { key_id: "key".into(), secret_key: "secret".into(), token: None };
-        Self { credentials: std::sync::Arc::new(object_store::StaticCredentialProvider::new(key)), ..self }
+        Self { http, credentials: std::sync::Arc::new(object_store::StaticCredentialProvider::new(key)), ..self }
     }
 
     async fn call<T: DeserializeOwned>(&self, action: &str, input: &Value) -> Result<T, Problem> {
