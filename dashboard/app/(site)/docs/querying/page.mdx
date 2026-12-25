@@ -1,8 +1,16 @@
+import { Until } from "@/components/docs/release"
+
 export const metadata = { title: "Querying" }
 
 # Querying
 
 The Timelake reader is Apache DataFusion with a Timelake table provider. You write standard SQL (DataFusion’s dialect); tables are addressed as `namespace.table` and always read at their latest committed version.
+
+<Until version="0.8.0">
+
+Of the functions on this page that Timelake adds to DataFusion’s, 0.7.0 has only `time_bucket`, `time_weighted_mean`, and `m4`. The others, and `ASOF JOIN`, come with 0.8.0.
+
+</Until>
 
 ## Time buckets
 

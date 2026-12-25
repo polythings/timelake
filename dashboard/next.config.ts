@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { fileURLToPath } from "node:url"
 
@@ -5,10 +6,16 @@ import createMDX from "@next/mdx"
 import type { NextConfig } from "next"
 import { createCssVariablesTheme } from "shiki"
 
+import { parseRelease } from "./lib/release"
 import { REPO_URL } from "./lib/site"
+
+const read = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8")
+const release = parseRelease(read("Cargo.toml"), read("CHANGELOG.md"))
 
 const nextConfig: NextConfig = {
   cacheComponents: true,
+  // For lib/release.ts, which the pages use.
+  env: { TIMELAKE_RELEASE: release.version, TIMELAKE_UNRELEASED: String(release.pending) },
   // Docs pages are MDX (app/(site)/docs/**/page.mdx).
   pageExtensions: ["ts", "tsx", "mdx"],
   // Files read from disk at runtime: benchmark runs (when /benchmarks revalidates) and the OG image fonts.
