@@ -300,14 +300,14 @@ With `when_replaced: continue` under `outputs.table`, the pipeline goes on when 
 
 `PushError::Full` means try later. `PushError::TooLarge` means the batch alone is over `max_held_bytes`, or over 1 GiB, the most one batch can have.
 
-**The process needs more memory than `max_held_bytes`.** Measured on Linux with 32 cores and the default settings, with more messages than the pipeline could take:
+**The process needs more memory than `max_held_bytes`.** Measured on Linux with 32 cores and the default settings, with more messages than the pipeline could take, in three runs of 90 seconds each:
 
 | Messages | Highest peak | With `MALLOC_ARENA_MAX=2` |
 |---|---|---|
-| Ordinary ones, 50,000 rows each | 1.6 GiB | 0.4 GiB |
-| The same, messages of under 1 MB that make rows of up to 1 GB, and messages of 1 MB that can’t be read, all at once | 4.8 GiB | 1.6 GiB |
+| Ordinary ones, 50,000 rows each | 1.8 GiB | 0.4 GiB |
+| The same, messages of under 1 MB that make rows of up to 1 GB, and messages of 1 MB that can’t be read, all at once | 5.4 GiB | 1.6 GiB |
 
-So plan 2 GiB for a process, or 5 GiB if anybody can send it anything. The peak has these parts:
+So plan 2 GiB for a process, or 6 GiB if anybody can send it anything. The peak has these parts:
 
 - **What the pipeline holds**, up to `limits.max_held_bytes`. While a column of one large message grows, it can take three times that for a moment.
 - **The engine’s [metadata cache](/docs/storage#metadata-cache)**, up to `timelake_metadata_cache_bytes` under `storage`, 256 MiB by default.
