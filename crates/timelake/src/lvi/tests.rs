@@ -185,7 +185,7 @@ async fn an_index_is_built_from_the_newest_version_once_files_have_expired() {
         let t = t.set_properties(&at_once).await.unwrap();
         crate::flush().await;
         let t = delete_index(&store, &t, true).await;
-        let mut held = store.hold(Op::Get, ".parquet");
+        let mut held = store.hold(Op::Get, "iot/r/data/");
         let only = MaintainOptions { compact: false, retention: false, expire: false, ..MaintainOptions::default() };
         let building = tokio::spawn(async move { t.maintain(only).await.map(|(_, report)| report.index_built) });
         for i in 0..times {
@@ -197,7 +197,7 @@ async fn an_index_is_built_from_the_newest_version_once_files_have_expired() {
             let report = other.maintain(options).await.unwrap().1;
             assert!(report.files_rewritten >= 2 && report.objects_deleted >= 2, "{i}: {report:?}");
             crate::flush().await;
-            let next = store.hold(Op::Get, ".parquet");
+            let next = store.hold(Op::Get, "iot/r/data/");
             std::mem::replace(&mut held, next).release();
         }
         held.release();
