@@ -35,7 +35,8 @@ pub struct Stats {
     /// Events written: each says that an incident began or ended.
     pub events: u64,
     /// Rows that the rules left out, because they were no newer than an earlier row of their series,
-    /// had no time, or had one that is more than an hour ahead of the clock.
+    /// had no time, or had one that is more than an hour ahead of the clock. Also those that a rule failed on and never
+    /// looks at again, for each rule.
     pub rule_skips: u64,
     /// Rows that the rules left out, because nobody can tell any more which time they have in the table: they have
     /// none of their own, and came again after the table's history had lost the commit of their batch. If the rules
@@ -55,8 +56,8 @@ pub struct Stats {
     /// Batches whose records made the pipeline panic. They are dead letters, and each is a bug to
     /// report.
     pub panics: u64,
-    /// The rules that nothing is compared with now, each with the reason: the table has lost a column that the rule
-    /// reads, or that column has a type now that the rule can't use.
+    /// The rules that don't do all of their work now, each with the reason. Nothing is compared with one whose column the
+    /// table has lost, or has with a type that the rule can't use. Others go on without a commit that they failed on.
     pub failing_rules: BTreeMap<String, String>,
     /// The failure being retried now, or what stopped the pipeline, if there is one.
     pub failing: Option<String>,
@@ -86,13 +87,21 @@ pub(crate) struct Counters {
     pub rule_series_forgotten: AtomicU64,
     pub rule_rows_forgotten: AtomicU64,
     /// By part of the source.
-    skipped_commits: Mutex<BTreeMap<String, usize>>,
+    skipped_commits: Mutex<BTreeMap<String, SkippedCommits>>,
     failures: AtomicU64,
     failing_rules: Mutex<BTreeMap<String, String>>,
     /// What is being tried again, in the order it was started.
     failing: Mutex<BTreeMap<u64, String>>,
     retries: AtomicU64,
     stopped: OnceLock<String>,
+}
+
+/// The commits that rules failed on, in one part of the source.
+#[derive(Debug, Default)]
+pub(crate) struct SkippedCommits {
+    pub count: usize,
+    /// The rules that go on without one, and why.
+    pub failing: BTreeMap<String, String>,
 }
 
 /// Adds `n` to a counter.
@@ -136,6 +145,8 @@ impl Counters {
 
     pub(crate) fn snapshot(&self) -> Stats {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        // By itself: a lock that is taken in the expression below is held until its end.
+        let rule_skipped_commits = self.skipped().values().map(|skipped| skipped.count).sum();
         Stats {
             batches: get(&self.batches),
             messages: get(&self.messages),
@@ -153,24 +164,32 @@ impl Counters {
             rule_errors: get(&self.rule_errors),
             rule_series_forgotten: get(&self.rule_series_forgotten),
             rule_rows_forgotten: get(&self.rule_rows_forgotten),
-            rule_skipped_commits: self.skipped().values().sum(),
-            failing_rules: self.failing_rules.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+            rule_skipped_commits,
+            failing_rules: self.all_failing_rules(),
             failing: self.stopped.get().cloned().or_else(|| self.failing().values().next().cloned()),
             ..Stats::default()
         }
     }
 
-    /// So many commits have to be looked at again in `part` of the source.
-    pub(crate) fn skipped_commits(&self, part: &str, count: usize) {
-        self.skipped().insert(part.into(), count);
+    fn all_failing_rules(&self) -> BTreeMap<String, String> {
+        let mut failing = self.failing_rules.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        for (rule, why) in self.skipped().values().flat_map(|skipped| &skipped.failing) {
+            failing.entry(rule.clone()).or_insert_with(|| why.clone());
+        }
+        failing
+    }
+
+    /// These commits have to be looked at again in `part` of the source.
+    pub(crate) fn skipped_commits(&self, part: &str, skipped: SkippedCommits) {
+        self.skipped().insert(part.into(), skipped);
     }
 
     /// The parts of the source with commits that a rule failed on.
     pub(crate) fn parts_with_skipped(&self) -> Vec<String> {
-        self.skipped().iter().filter(|(_, count)| **count > 0).map(|(part, _)| part.clone()).collect()
+        self.skipped().iter().filter(|(_, skipped)| skipped.count > 0).map(|(part, _)| part.clone()).collect()
     }
 
-    fn skipped(&self) -> MutexGuard<'_, BTreeMap<String, usize>> {
+    fn skipped(&self) -> MutexGuard<'_, BTreeMap<String, SkippedCommits>> {
         self.skipped_commits.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

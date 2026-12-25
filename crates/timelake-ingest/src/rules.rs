@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use timelake::arrow::array::RecordBatch;
 use timelake::arrow::datatypes::{FieldRef, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
@@ -45,7 +45,7 @@ use uuid::Uuid;
 use self::check::Check;
 use self::condition::Condition;
 use self::events::{Event, Events};
-use self::journal::Journal;
+use self::journal::{Journal, RowsFile};
 use self::missing::{Missing, MissingData, Silent};
 use self::readings::{AGAIN, Commit, Found, ReadingRule};
 pub(crate) use self::skipped::Otherwise;
@@ -54,7 +54,7 @@ use self::telling::Telling;
 use crate::config::{Config, LateRows, RuleConfig, RuleKind};
 use crate::destination::AppendError;
 use crate::error::{Error, Result, panic_message};
-use crate::stats::{Counters, add};
+use crate::stats::{Counters, SkippedCommits, add};
 
 /// The part of the state for rows whose source has no partitions, and the one for missing data.
 /// The names of partitions begin with a letter or a digit, so none can have these.
@@ -63,6 +63,9 @@ const MISSING: &str = "_missing_data";
 
 /// How often in a row other processes may store the state of a part first, before it is reported.
 const REFUSALS: u32 = 20;
+
+/// How long a file with rows is left alone that no state refers to. Its writer stores such a state right after it.
+const STAYS: TimeDelta = TimeDelta::days(1);
 
 /// A pipeline's rules, for the schema its table has now.
 #[derive(Debug)]
@@ -102,6 +105,8 @@ pub(crate) struct Rules {
     seen: Mutex<BTreeMap<String, Seen>>,
     /// The parts whose failed commits this process has tried again.
     tried: Mutex<HashSet<String>>,
+    /// Old files with rows that a state refers to.
+    used: Mutex<HashSet<String>>,
     counters: Arc<Counters>,
 }
 
@@ -244,6 +249,7 @@ impl Rules {
             from: AtomicI64::new(i64::MIN),
             seen: Mutex::default(),
             tried: Mutex::default(),
+            used: Mutex::default(),
             counters: counters.clone(),
             schema,
         };
@@ -363,20 +369,21 @@ impl Rules {
                 let failed = look.rows.iter().map(RecordBatch::num_rows).sum();
                 found = Found { failed, ..Found::default() };
                 if look.retry == Some(Otherwise::Forget) {
+                    found.skipped += known.state.whole.skipped.iter().map(|skipped| skipped.rows).sum::<usize>();
                     known.state.whole.forget_skipped();
                     known.state.never_looks(None);
                     known.state.tidy_behind();
                 }
                 known.state.whole.all_failed_again(&reason);
                 if !look.rows.is_empty() {
-                    Self::leave_out(commit, &mut known.state, reason);
+                    self.leave_out(commit, &mut known.state, &mut found, reason);
                 }
                 let has_changed = known.state.whole != before;
                 (Some(look.now.saturating_add(AGAIN)), has_changed.then(Vec::new))
             }
         };
-        let (skipped_commits, count) =
-            (known.state.whole.count_skipped(), events.iter().flatten().map(RecordBatch::num_rows).sum());
+        let (skipped, count) =
+            (self.skipped_in(&known.state.whole), events.iter().flatten().map(RecordBatch::num_rows).sum());
         if let Some(events) = events {
             let files = known.state.whole.files();
             let is_new = files.contains(&file);
@@ -391,7 +398,7 @@ impl Rules {
         } else {
             journal.keep(part, known);
         }
-        self.note(journal, part, due, skipped_commits);
+        self.note(journal, part, due, skipped);
         add(&self.counters.rule_skips, found.skipped);
         add(&self.counters.rule_errors, found.failed);
         let is_first = found.forgotten > 0 && self.counters.rule_rows_forgotten.load(Ordering::Relaxed) == 0;
@@ -420,7 +427,7 @@ impl Rules {
     ) -> Result<(Option<i64>, Option<Vec<RecordBatch>>), ArrowError> {
         if !commit.rows.is_empty() {
             if state.whole.waits(None) {
-                Self::leave_out(commit, state, "the rules have to look at an earlier commit first".into());
+                self.leave_out(commit, state, found, "the rules have to look at an earlier commit first".into());
             } else {
                 found.join(self.look_at(commit, state)?);
             }
@@ -497,9 +504,22 @@ impl Rules {
         all.find(|(known, ..)| ***known == *name).map(|(_, index, telling)| (index, telling))
     }
 
+    /// The commits that rules failed on, for those who watch this process.
+    fn skipped_in(&self, whole: &Whole) -> SkippedCommits {
+        let mut failing = BTreeMap::new();
+        for (rule, why) in whole.given_up() {
+            // Without one, it was no rule by itself that failed.
+            let all = self.readings.iter().map(|rule| &rule.name).filter(|_| rule.is_none());
+            for rule in rule.into_iter().chain(all) {
+                failing.entry(rule.to_string()).or_insert_with(|| why.clone());
+            }
+        }
+        SkippedCommits { count: whole.count_skipped(), failing }
+    }
+
     /// Remembers what this process has to know of the state of `part` while it does something else.
-    fn note(&self, journal: &Journal, part: &str, due: Option<i64>, skipped_commits: usize) {
-        self.counters.skipped_commits(part, skipped_commits);
+    fn note(&self, journal: &Journal, part: &str, due: Option<i64>, skipped: SkippedCommits) {
+        self.counters.skipped_commits(part, skipped);
         lock(&self.looked_at).insert(part.into(), journal.number(part));
         let mut all = lock(&self.due);
         match due {
@@ -566,9 +586,14 @@ impl Rules {
     }
 
     /// Looks at the states of all parts of the source, for deadlines that nobody else will notice. With `idle`, only at
-    /// those that nobody has written since the last time: the others belong to a process that is there.
+    /// those that nobody has written since the last time: the others belong to a process that is there. Also deletes
+    /// rows for the rules that no state refers to.
     pub(crate) async fn look_around(&self, idle: bool) -> Result<(), AppendError> {
-        let mut parts = self.journal.parts().await?;
+        self.look_around_at(idle, Utc::now()).await
+    }
+
+    async fn look_around_at(&self, idle: bool, now: DateTime<Utc>) -> Result<(), AppendError> {
+        let (mut parts, rows) = self.journal.list().await?;
         parts.remove(MISSING);
         lock(&self.seen).retain(|part, _| parts.contains_key(part));
         for (part, newest) in parts {
@@ -587,6 +612,29 @@ impl Rules {
                 self.journal.forget(&part);
                 lock(&self.looked_at).remove(&part);
             }
+        }
+        self.remove_unused(rows, now).await
+    }
+
+    /// Deletes those of `files` that a process has left which ended before it stored the state that refers to them, or
+    /// before it deleted them itself.
+    async fn remove_unused(&self, files: Vec<RowsFile>, now: DateTime<Utc>) -> Result<(), AppendError> {
+        let mut left = BTreeMap::<String, Vec<String>>::new();
+        for file in files {
+            if now - file.written > STAYS && !lock(&self.used).contains(&file.name) {
+                left.entry(file.part).or_default().push(file.name);
+            }
+        }
+        for (part, mut names) in left {
+            let is_known = self.journal.number(&part) > 0;
+            let known = self.journal.read(&part).await?;
+            let files = known.state.whole.files();
+            if is_known {
+                self.journal.keep(&part, known);
+            }
+            // Whoever ends their use deletes them. If that fails, the next process does.
+            lock(&self.used).extend(names.extract_if(.., |name| files.contains(name)));
+            self.journal.remove_rows(&part, names).await;
         }
         Ok(())
     }

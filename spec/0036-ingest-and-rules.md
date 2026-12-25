@@ -450,14 +450,25 @@ they would be missing for good. So:
 - **The rows are kept in a file of their own** beside the state, `<part>/rows/<id>.arrows`, from before the state that
   refers to it until no state does. The table has them too, but not in the order in which they came, and nothing there
   says which part of the source they came through, or that there were two rows with the same series and time. A process
-  that ends between the two steps leaves a file that nobody refers to. It goes with the table's folder.
+  that ends between the two steps leaves a file that nobody refers to.
+  - **What limits them:** the 100 records of a part. Each file has the rows of one commit, so at most what
+    `limits.max_held_bytes` lets a pipeline hold, and rules that fail on the same commit share it.
+  - **Who deletes them:** the process that stores a state without the record, right after that. The record goes when the
+    rule has looked, when somebody gives it up, or when the rule isn't in the configuration any more. A rule that is
+    changed and keeps its name looks at the rows as it is then. The files of a table that is dropped go with its folder.
+  - **After a crash:** a running pipeline looks around every minute, and lists the folder for that anyway. It deletes a
+    file that is older than a day and that no state refers to. The day is for a process that has written the file and is
+    about to store the state.
+  - **What is given up is counted:** `stats().rule_skips` has the rows of each record that `retry --forget` removes, and
+    of each commit that there is no place for. The log says how many rows of which rule these are.
 - A batch that comes again together with new ones, and that this process has shown to the rules, isn't part of the
   record: the rules get no rows of it. If a rule failed on it the first time, its own record is still there.
 - If somebody deletes the file, the record stays, and says so, until it is removed with `retry --forget`. If it can't be
   read, that counts as a failure of the rule, and doesn't hold up new rows.
 - A record names the first three batches and has the reason, cut to 300 characters, since a commit can have thousands of
   batches. At most 100 records are kept for each part, together less than about 100 kB in the state.
-  Of more, only the number is, and the rule goes on as if it had looked at them.
+  Of more, only the number is, and the rule goes on without their rows for good.
+- A rule that goes on without a commit is one of `stats().failing_rules`, with the reason.
 - If looking at the clock fails, what the rule remembers of that series stays as it was, and it is tried again after 10
   seconds. If the events can't be made, or series can't be forgotten, the state is read again and nothing of the look
   counts but the record.

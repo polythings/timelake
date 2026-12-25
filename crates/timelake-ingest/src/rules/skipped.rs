@@ -74,6 +74,7 @@ impl Rules {
                         "the rule {left} at {} rows that it failed on: {reason}", skipped.rows
                     );
                     if retry == Some(Otherwise::Forget) {
+                        found.skipped += skipped.rows;
                         state.never_looks(skipped.rule.as_ref());
                     } else {
                         state.whole.skip_again(skipped, reason, is_gone);
@@ -100,8 +101,9 @@ impl Rules {
 
     /// No rule looks at the rows of `commit` now. They are in the table, and acknowledged: otherwise a mistake in the
     /// rules would keep the pipeline from storing anything.
-    pub(super) fn leave_out(commit: Commit<'_>, state: &mut State, reason: String) {
-        state.whole.skip(Skipped {
+    pub(super) fn leave_out(&self, commit: Commit<'_>, state: &mut State, found: &mut Found, reason: String) {
+        let rows = commit.rows.iter().map(RecordBatch::num_rows).sum();
+        let is_kept = state.whole.skip(Skipped {
             rule: None,
             file: commit.file.into(),
             at: commit.at,
@@ -109,8 +111,20 @@ impl Rules {
             went_on: false,
             batches: commit.batches.iter().map(Arc::clone).collect(),
             times: None,
-            rows: commit.rows.iter().map(RecordBatch::num_rows).sum(),
+            rows,
             reason,
         });
+        if !is_kept {
+            found.skipped += self.give_up("all rules", rows);
+        }
+    }
+
+    /// Says that there is no place for `rows` that `rule` failed on. Returns how many these are.
+    pub(super) fn give_up(&self, rule: &str, rows: usize) -> usize {
+        tracing::error!(
+            pipeline = %self.counters.pipeline, rule,
+            "the rule never looks at {rows} rows that it failed on: there are too many such commits"
+        );
+        rows
     }
 }

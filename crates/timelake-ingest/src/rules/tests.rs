@@ -717,11 +717,30 @@ async fn whatever_happens_to_two_processes_every_incident_is_raised_and_cleared_
     histories(0..600).await;
 }
 
-/// `cargo test --release -p timelake-ingest --lib -- --ignored many_histories`
-#[tokio::test]
-#[ignore = "takes minutes"]
-async fn many_histories() {
-    histories(1_000..50_000).await;
+/// Parts that run side by side: `cargo test --release -p timelake-ingest --lib -- --ignored many_histories`
+macro_rules! many_histories {
+    ($($name:ident: $seeds:expr,)*) => {
+        mod many_histories {
+            $(
+                #[tokio::test]
+                #[ignore = "takes minutes"]
+                async fn $name() {
+                    super::histories($seeds).await;
+                }
+            )*
+        }
+    };
+}
+
+many_histories! {
+    part_1: 1_000..7_000,
+    part_2: 7_000..13_000,
+    part_3: 13_000..19_000,
+    part_4: 19_000..25_000,
+    part_5: 25_000..31_000,
+    part_6: 31_000..37_000,
+    part_7: 37_000..43_000,
+    part_8: 43_000..50_000,
 }
 
 /// The same with files on a disk, and with an events table that each process opens for itself.

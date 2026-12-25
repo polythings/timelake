@@ -175,6 +175,17 @@ impl Whole {
         self.skipped.iter().map(|skipped| skipped.file.clone()).collect()
     }
 
+    /// The rules that go on without a commit that they failed on, and why, with `None` for all at once.
+    pub(super) fn given_up(&self) -> BTreeMap<Option<&Arc<str>>, String> {
+        let mut given_up = BTreeMap::<_, (usize, &str)>::new();
+        for skipped in self.skipped.iter().filter(|skipped| !skipped.waits()) {
+            let (count, reason) = given_up.entry(skipped.rule.as_ref()).or_default();
+            (*count, *reason) = (*count + 1, &skipped.reason);
+        }
+        let why = |(count, reason)| format!("it goes on without {count} commits that it failed on: {reason}");
+        given_up.into_iter().map(|(rule, given_up)| (rule, why(given_up))).collect()
+    }
+
     pub(super) fn count_skipped(&self) -> usize {
         self.skipped.len() + self.more_skipped
     }

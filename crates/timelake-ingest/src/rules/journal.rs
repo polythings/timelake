@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -33,6 +34,10 @@ use crate::stats::{Counters, add};
 
 const EXTENSION: &str = "parquet";
 
+/// The folder in that of a part for the rows that rules have to look at again, and how its files end.
+const ROWS: &str = "rows";
+const ROWS_EXTENSION: &str = ".arrows";
+
 /// Where the events go.
 #[async_trait]
 pub(super) trait EventLog: std::fmt::Debug + Send + Sync {
@@ -47,6 +52,14 @@ pub(super) struct Known {
     version: Version,
     /// The events stored with it, unless they are known to be in their table.
     events: Vec<RecordBatch>,
+}
+
+/// A file with rows that a rule has to look at again.
+#[derive(Debug)]
+pub(super) struct RowsFile {
+    pub part: String,
+    pub name: String,
+    pub written: DateTime<Utc>,
 }
 
 /// The states of a pipeline's rules for a table, and the way of their events into the log.
@@ -113,16 +126,31 @@ impl Journal {
 
     /// The parts that have a state, and the number of the newest one.
     pub(super) async fn parts(&self) -> Result<BTreeMap<String, u64>, AppendError> {
-        let mut parts = BTreeMap::new();
+        Ok(self.list().await?.0)
+    }
+
+    /// [The parts](Self::parts), and all files with rows ([`Self::put_rows`]).
+    pub(super) async fn list(&self) -> Result<(BTreeMap<String, u64>, Vec<RowsFile>), AppendError> {
+        let (mut parts, mut rows) = (BTreeMap::new(), vec![]);
         let mut files = self.objects.list(Some(&self.folder));
         while let Some(file) = files.try_next().await.map_err(timelake::Error::from)? {
             let path = file.location.prefix_match(&self.folder).map(Iterator::collect::<Vec<_>>);
-            let Some([part, name]) = path.as_deref() else { continue };
+            let (part, name) = match path.as_deref() {
+                Some([part, name]) => (part, name),
+                Some([part, folder, name]) if folder.as_ref() == ROWS => {
+                    if let Some(name) = name.as_ref().strip_suffix(ROWS_EXTENSION) {
+                        let (part, name) = (part.as_ref().to_string(), name.to_string());
+                        rows.push(RowsFile { part, name, written: file.last_modified });
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
             let Some(number) = number(name.as_ref(), EXTENSION) else { continue };
             let newest = parts.entry(part.as_ref().to_string()).or_default();
             *newest = number.max(*newest);
         }
-        Ok(parts)
+        Ok((parts, rows))
     }
 
     /// The number of the state of `part` that this process has read or written last, or 0.
@@ -181,7 +209,7 @@ impl Journal {
     }
 
     fn rows_file(&self, part: &str, name: &str) -> Path {
-        self.folder.clone().join(part).join("rows").join(format!("{name}.arrows"))
+        self.folder.clone().join(part).join(ROWS).join(format!("{name}{ROWS_EXTENSION}"))
     }
 
     /// Stores rows of `part` that a rule has to look at again, under a `name` that nobody else has. The table has them
@@ -202,7 +230,7 @@ impl Journal {
         Ok(Some(decode_rows(&file).map_err(timelake::Error::from)?))
     }
 
-    /// Deletes rows that no state refers to any more. If that fails, they stay until the table is dropped.
+    /// Deletes rows that no state refers to any more. If that fails, somebody does it [later](super::Rules::look_around).
     pub(super) async fn remove_rows(&self, part: &str, names: impl IntoIterator<Item = String>) {
         for name in names {
             match self.objects.delete(&self.rows_file(part, &name)).await {

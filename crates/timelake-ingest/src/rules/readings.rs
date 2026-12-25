@@ -237,7 +237,7 @@ impl Rules {
         let before: Vec<_> = flush.located.names.iter().map(|name| state.last(name).unwrap_or(i64::MIN)).collect();
         let mut found = Found::default();
         let mut left_out: Vec<bool> = flush.timely.iter().map(|timely| !timely).collect();
-        let mut behind = vec![];
+        let (mut behind, mut given_up) = (vec![], 0);
         for rule in &self.readings {
             let missed = |series: &Series| series.behind.contains_key(&rule.name);
             let looks_at = if rule.counts_late_rows { &flush.timely } else { &flush.new };
@@ -275,6 +275,9 @@ impl Rules {
                         rows: order.len(),
                         reason,
                     });
+                    if !is_kept {
+                        given_up += self.give_up(&rule.name, order.len());
+                    }
                     if rule.counts_late_rows {
                         continue;
                     }
@@ -306,7 +309,7 @@ impl Rules {
                 }
             }
         }
-        found.skipped = left_out.iter().filter(|left_out| **left_out).count();
+        found.skipped = left_out.iter().filter(|left_out| **left_out).count() + given_up;
         Ok(found)
     }
 

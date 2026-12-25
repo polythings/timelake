@@ -334,6 +334,57 @@ async fn an_incident_of_a_rule_without_its_columns_is_cleared_when_its_series_is
     assert_eq!(log.lines().len(), 1);
 }
 
+/// A process ended between storing the rows and the state that refers to them. Files that a state refers to stay,
+/// and so do new ones: somebody may be about to store that state.
+#[tokio::test]
+async fn rows_that_no_state_refers_to_are_deleted_after_a_day() {
+    let (kind, objects, _) = alone(HIGH, "{}").await;
+    give_up(&kind, "one", &[row(1, "a", 90.0)]).await;
+    let journal = &kind.rules.journal;
+    journal.put_rows(WHOLE, "left", &kind.batch(&[row(2, "a", 90.0)])).await.unwrap();
+    // Nobody has a state of this part.
+    journal.put_rows("other", "left", &kind.batch(&[row(2, "a", 90.0)])).await.unwrap();
+    let files = async || objects.list(None).filter(|f| futures::future::ready(is_of_rows(f))).count().await;
+    let in_hours = |hours: i64| Utc::now() + chrono::TimeDelta::hours(hours);
+    kind.rules.look_around_at(true, in_hours(23)).await.unwrap();
+    assert_eq!(files().await, 3);
+    kind.rules.look_around_at(true, in_hours(25)).await.unwrap();
+    assert_eq!(files().await, 1);
+    kind.rules.retry(WHOLE, Otherwise::Keep).await.unwrap();
+    assert_eq!((skipped(&kind), files().await), (0, 0), "the file with the rows was gone");
+}
+
+/// Rows that a rule never looks at are counted, whether somebody gives them up or there is no place for them.
+#[tokio::test]
+async fn rows_that_are_given_up_are_counted() {
+    let (kind, _, _) = alone(HIGH, "{}").await;
+    let counted = || kind.rules.counters.snapshot().rule_skips;
+    give_up(&kind, "one", &[row(1, "a", 90.0), row(2, "a", 90.0)]).await;
+    assert_eq!(counted(), 0);
+    fail(&kind, 0, 1);
+    kind.rules.retry(WHOLE, Otherwise::Forget).await.unwrap();
+    assert_eq!((counted(), skipped(&kind)), (2, 0));
+    fail(&kind, 0, u32::MAX);
+    for n in 0..102 {
+        kind.rules.watch(WHOLE, &kind.batch(&[row(n + 3, "a", 90.0)]), &["b".into()]).await.unwrap();
+    }
+    assert_eq!((counted(), skipped(&kind)), (4, 102));
+}
+
+/// Until it has looked at the commit, the rule is one of those that fail.
+#[tokio::test]
+async fn a_rule_that_goes_on_without_a_commit_is_a_failing_one() {
+    let (kind, _, _) = alone(HIGH, "{}").await;
+    let failing = || kind.rules.counters.snapshot().failing_rules;
+    fail(&kind, 0, 3);
+    kind.commit("one", &[row(1, "a", 90.0)]).await;
+    assert!(failing().is_empty(), "the failure can still pass");
+    give_up(&kind, "two", &[row(2, "a", 90.0)]).await;
+    assert!(failing()["high"].starts_with("it goes on without 2 commits that it failed on: "), "{:?}", failing());
+    kind.rules.retry(WHOLE, Otherwise::Keep).await.unwrap();
+    assert!(failing().is_empty());
+}
+
 /// A rule of any kind goes on without some commits, and looks at them in the end. Whatever it can't tell, it raises no
 /// event at a time at which it would have found no incident with all rows.
 async fn nothing_wrong_is_raised(seeds: std::ops::Range<u64>) {
