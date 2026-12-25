@@ -314,7 +314,6 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 
 ## Open questions and issues
 
-- [#26](https://github.com/polythings/timelake/issues/26) Tests: crash at every step of a commit
 - [#39](https://github.com/polythings/timelake/issues/39) Commit: specify how each pair of concurrent operations resolves
 - [#47](https://github.com/polythings/timelake/issues/47) Commit: carry Timelake state forward on every commit, compaction included
 - [#48](https://github.com/polythings/timelake/issues/48) Commit: batch-id idempotency ends when snapshots expire
@@ -346,3 +345,4 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 - 2026-12-25: a commit keeps trying for a time (`commit-timeout`), not ten times.
 - 2026-12-25: in the shared writer, an attempt after a lost race uses the manifests of the one before it (#443).
 - 2026-12-25: what a write that arrived twice can still cost is written down (#518).
+- 2026-12-25: tests kill a process at every request of an append, a compaction, a retention, and an expiry (#26).
