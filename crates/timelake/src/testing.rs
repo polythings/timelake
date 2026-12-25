@@ -290,8 +290,8 @@ impl FaultyStore {
         *self.latency.lock().unwrap_or_else(PoisonError::into_inner) = Latency { most: latency, random: None };
     }
 
-    /// Delays every request by a time of its own below `most`: with Tokio's clock paused, requests made at once get
-    /// through in an order that `seed` decides.
+    /// Delays every request by a time of its own below `most`, and one in ten by up to ten times as much: with Tokio's
+    /// clock paused, requests made at once get through in an order that `seed` decides.
     pub(crate) fn set_random_latency(&self, most: Duration, seed: u64) {
         let random = Some(StdRng::seed_from_u64(seed));
         *self.latency.lock().unwrap_or_else(PoisonError::into_inner) = Latency { most, random };
@@ -363,6 +363,24 @@ impl FaultyStore {
         Arc::new(Self::in_memory(self.memory.as_ref().expect("the objects are in memory").fork()))
     }
 
+    /// The same store for processes that are closer to it, or farther away: their requests have a latency of their own,
+    /// none at first.
+    pub(crate) fn elsewhere(&self) -> Arc<Self> {
+        Arc::new(Self {
+            inner: self.inner.clone(),
+            memory: self.memory.clone(),
+            requests: self.requests.clone(),
+            faults: self.faults.clone(),
+            gates: self.gates.clone(),
+            latency: Arc::default(),
+            open_uploads: self.open_uploads.clone(),
+            deleted: self.deleted.clone(),
+            read: self.read.clone(),
+            hidden: self.hidden.clone(),
+            no_e_tags: self.no_e_tags.clone(),
+        })
+    }
+
     /// Every object path in the store.
     pub(crate) async fn paths(&self) -> Vec<String> {
         let mut out: Vec<String> = self.inner.list(None).map(|m| m.unwrap().location.to_string()).collect().await;
@@ -399,7 +417,9 @@ struct Latency {
 
 impl Latency {
     fn next(&mut self) -> Duration {
-        self.random.as_mut().map_or(self.most, |random| random.random_range(Duration::ZERO..self.most))
+        let Some(random) = &mut self.random else { return self.most };
+        let most = if random.random_bool(0.1) { self.most * 10 } else { self.most };
+        random.random_range(Duration::ZERO..most)
     }
 }
 

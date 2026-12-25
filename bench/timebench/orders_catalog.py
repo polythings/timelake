@@ -54,6 +54,10 @@ class Client:
         """The ``table-uuid`` of the table staged last."""
         return str(self.table.table_metadata.table_uuid)
 
+    def files(self) -> list[str]:
+        """The manifest lists of the table staged last, which every version that has its rows refers to."""
+        return [snapshot.manifest_list for snapshot in self.table.table_metadata.snapshots]
+
     def write(self, name: str, rows: int) -> None:
         """Writes the files of the table's first snapshot: data files, and the manifests."""
         times = [START + dt.timedelta(seconds=n) for n in range(rows)]

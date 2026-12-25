@@ -76,7 +76,7 @@ impl Catalog {
         self.namespace(name.namespace()).await?;
         match self.lake().table(name.clone()).await {
             Err(timelake::Error::NotFound(_)) => {}
-            found => return created_before(&found?, &commit),
+            found => return self.created_before(&found?, &commit).await,
         }
         let has_uuid = commit.updates.iter().any(|u| matches!(u, TableUpdate::AssignUuid { .. }));
         if commit.snapshots().next().is_some() && !has_uuid {
@@ -98,9 +98,37 @@ impl Catalog {
         let next = first.apply(name, builder)?.unwrap_or_else(|| base.metadata().clone());
         guard::check(&base, &next, &files).await?.map_err(|why| Error::BadRequest(format!("{name}: {why}")))?;
         match self.lake().create_table_from_metadata(name, next).await {
-            Err(timelake::Error::AlreadyExists(_)) => created_before(&self.table(name).await?, &commit),
+            Err(timelake::Error::AlreadyExists(_)) => self.created_before(&self.table(name).await?, &commit).await,
             created => created.map_err(Error::of_commit),
         }
+    }
+
+    /// The answer to a commit that creates a table, where `table` is there: the client that created it may ask again,
+    /// without having got the first answer.
+    async fn created_before(&self, table: &Table, commit: &Commit) -> Result<Table> {
+        let (name, has_files) = (table.name(), commit.snapshots().next().is_some());
+        let asked = commit.updates.iter().rev().find_map(|u| match u {
+            TableUpdate::AssignUuid { uuid } => Some(*uuid),
+            _ => None,
+        });
+        if asked != Some(table.metadata().uuid()) {
+            if let Some(uuid) = asked.filter(|_| has_files) {
+                use timelake::Error as E;
+                match self.lake().check_reservation(name, uuid).await {
+                    Ok(()) | Err(E::AlreadyExists(_) | E::NotFound(_)) => {}
+                    // The client's own was there before this one, and its files were kept. Or that can't be told.
+                    Err(e) => return Err(Error::of_commit(e)),
+                }
+            }
+            return Err(Error::CommitFailed(format!("Table already exists: {name}")));
+        }
+        if !has_files || commit.is_done(table.metadata()) {
+            return Ok(table.clone());
+        }
+        // Nobody else has the UUID. Told that it failed, the client would delete files that the table can still have.
+        Err(Error::CommitStateUnknown(format!(
+            "{name} was created by this client, and doesn't have the commit's snapshots, or not any more"
+        )))
     }
 
     /// The error of a commit whose files can't be read, which is `error` if no drop has deleted them.
@@ -110,22 +138,6 @@ impl Catalog {
             _ => error,
         }
     }
-}
-
-/// The answer to a commit that creates `table`, which is there: the client that created it may ask again, without having
-/// got the first answer.
-fn created_before(table: &Table, commit: &Commit) -> Result<Table> {
-    let (name, uuid) = (table.name(), table.metadata().uuid());
-    if !commit.updates.iter().any(|u| matches!(u, TableUpdate::AssignUuid { uuid: asked } if *asked == uuid)) {
-        return Err(Error::CommitFailed(format!("Table already exists: {name}")));
-    }
-    if commit.snapshots().next().is_none() || commit.is_done(table.metadata()) {
-        return Ok(table.clone());
-    }
-    // Nobody else has the UUID. Told that it failed, the client would delete files that the table can still have.
-    Err(Error::CommitStateUnknown(format!(
-        "{name} was created by this client, and doesn't have the commit's snapshots, or not any more"
-    )))
 }
 
 /// Whether an update says what a table is, and not what is in it.

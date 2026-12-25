@@ -143,6 +143,20 @@ impl Lake {
         Ok(markers)
     }
 
+    /// The same for the table with `table_uuid`, which has files, and can have been there before: put by an attempt of
+    /// this call, or by one before it. If it was dropped without its files, that is the error, and not the table that is
+    /// there since.
+    async fn markers_for(&self, name: &TableName, location: &str, table_uuid: &str) -> Result<Markers> {
+        let found = self.markers_before(name, location).await;
+        if matches!(found, Err(Error::AlreadyExists(_))) {
+            let was_kept = self.was_kept(location, table_uuid).await;
+            if was_kept.map_err(|e| Error::CommitUnknown(format!("{name}: {e}")))? {
+                return Err(kept(name));
+            }
+        }
+        found
+    }
+
     /// The newest version at `location`, and its metadata file if `read` says so of the version and the size of
     /// the file. If others delete it before it is read, there is a newer one.
     async fn newest_file(
@@ -186,7 +200,7 @@ impl Lake {
 
     /// Errors if the place isn't reserved for the table with `table_uuid`, as [`put_first`](Self::put_first) does.
     pub(crate) async fn check_reserved(&self, name: &TableName, location: &str, table_uuid: &str) -> Result<()> {
-        check_files(name, table_uuid, true, &self.markers_before(name, location).await?)
+        check_files(name, table_uuid, true, &self.markers_for(name, location, table_uuid).await?)
     }
 
     /// Puts the first version of a new table with `metadata`: version 1, or the one after the newest marker. An error if
@@ -194,12 +208,17 @@ impl Lake {
     pub(super) async fn put_first(&self, name: &TableName, location: &str, metadata: TableMetadata) -> Result<Table> {
         let bytes = Bytes::from(serde_json::to_vec(&metadata)?);
         let is_empty = metadata.current_snapshot_id().is_none();
+        let (uuid, has_files) = (metadata.uuid().to_string(), metadata.snapshots().next().is_some());
         for attempt in 1..=MAX_ATTEMPTS {
             if attempt > 1 {
                 back_off(attempt).await;
             }
-            let markers = self.markers_before(name, location).await?;
-            check_files(name, &metadata.uuid().to_string(), metadata.snapshots().next().is_some(), &markers)?;
+            let markers = if has_files {
+                self.markers_for(name, location, &uuid).await?
+            } else {
+                self.markers_before(name, location).await?
+            };
+            check_files(name, &uuid, has_files, &markers)?;
             let version = version_after(&markers);
             let table = Table::new(self.clone(), name.clone(), location.to_string(), version, metadata.clone())?;
             if let Placed::Newest(e_tag) = self.place(&table, &bytes).await? {
@@ -229,9 +248,11 @@ impl Lake {
         }
         // Others may have used the table already, and dropped it without its files: then this one stays with them. In
         // other cases it is below the newest version, where nobody reads it.
-        let marker = self.marker_of(location, &table.metadata().uuid().to_string()).await;
-        if marker.is_ok_and(|marker| marker.is_none_or(|(_, marker)| !marker.files_kept)) {
+        let was_kept = self.was_kept(location, &table.metadata().uuid().to_string()).await;
+        if !was_kept.map_err(|e| unknown(e.to_string()))? {
             let _ = remove_own(self.storage(), &metadata_uri(location, version), bytes).await;
+        } else if table.metadata().snapshots().next().is_some() {
+            return Err(kept(table.name()));
         }
         Ok(Placed::Not)
     }
@@ -360,10 +381,11 @@ impl Lake {
             }
             let version = last.checked_add(1).ok_or_else(changed)?;
             // Later than the one below it, whatever the clock says: that tells them apart.
-            let after = marker.map_or(i64::MIN, |marker| marker.at_ms.saturating_add(1));
+            let after = marker.as_ref().map_or(i64::MIN, |marker| marker.at_ms.saturating_add(1));
+            let no_table = marker.is_some_and(|marker| marker.table_uuid.is_none());
             let marker = Dropped::new(table, chrono::Utc::now().timestamp_millis().max(after));
             let marker = if files == Files::Kept { marker.keeping_files() } else { marker };
-            if self.place_marker(name, location, version, marker).await? {
+            if self.place_marker(name, location, version, marker, no_table).await? {
                 return Ok(Marked::Now(version));
             }
         }
@@ -384,10 +406,33 @@ impl Lake {
         Ok(None)
     }
 
+    /// Whether the table with `table_uuid` was at `location`, and was dropped without its files, which are there. Another
+    /// table may be there by now.
+    async fn was_kept(&self, location: &str, table_uuid: &str) -> Result<bool> {
+        let mut markers = Markers::new();
+        for (version, file) in self.listed_versions(location).await? {
+            // A marker that is gone was below one that says that the files are deleted, like all others then.
+            if file.size <= Dropped::MAX_BYTES
+                && let Some(file) = self.storage().read_opt(&metadata_uri(location, version)).await?
+                && let Some(marker) = Dropped::read(&file)
+            {
+                markers.insert(version, marker);
+            }
+        }
+        Ok(is_kept(&markers, table_uuid) == Some(true))
+    }
+
     /// Puts `marker` as version `version`, and checks that no version of its table is above it. If one is, the number was
     /// free because expiry had deleted that version: the marker is removed, and the drop has to go on from the newest
-    /// one.
-    async fn place_marker(&self, name: &TableName, location: &str, version: u64, marker: Dropped) -> Result<bool> {
+    /// one. `no_table`: the marker below it names no table, as where the place was only reserved.
+    async fn place_marker(
+        &self,
+        name: &TableName,
+        location: &str,
+        version: u64,
+        marker: Dropped,
+        no_table: bool,
+    ) -> Result<bool> {
         let unknown = |e: String| {
             Error::CommitUnknown(format!("{name}: can't tell whether the table was dropped ({e}); {AGAIN}"))
         };
@@ -411,6 +456,7 @@ impl Lake {
                 Ok(false)
             }
             (Some(_), Some(_)) => Ok(true),
+            (Some(_), None) if no_table => Ok(true),
             _ => Err(unknown(format!("version {newest} is there too, and one of them can't be read"))),
         }
     }
@@ -535,19 +581,25 @@ fn is_reserved(markers: &Markers, table_uuid: &str) -> bool {
     })
 }
 
+/// Whether the files of the table with `table_uuid` were kept when it was dropped, and since. `None` if none of the
+/// `markers` is its own.
+fn is_kept(markers: &Markers, table_uuid: &str) -> Option<bool> {
+    let (version, _) = markers.iter().find(|(_, marker)| marker.table_uuid.as_deref() == Some(table_uuid))?;
+    Some(markers.range(version..).all(|(_, marker)| marker.files_kept))
+}
+
+/// The error of a create whose table was there, and was dropped without its files. After any other, whoever wrote the
+/// files deletes them.
+fn kept(name: &TableName) -> Error {
+    Error::CommitUnknown(format!("{name}: {COMMITTED_AND_KEPT}"))
+}
+
 /// Errors if the table with `table_uuid` can't be created, by the `markers` at its place: it was there already, and is
 /// dropped, as who created it asks again after an answer that got lost; or it has files, and another process may have
 /// deleted them.
 fn check_files(name: &TableName, table_uuid: &str, has_files: bool, markers: &Markers) -> Result<()> {
-    let of_it = markers.iter().find(|(_, marker)| marker.table_uuid.as_deref() == Some(table_uuid));
-    if let Some((version, _)) = of_it {
-        let is_kept = markers.range(version..).all(|(_, marker)| marker.files_kept);
-        // After any other error, whoever wrote the files deletes them.
-        return Err(if has_files && is_kept {
-            Error::CommitUnknown(format!("{name}: {COMMITTED_AND_KEPT}"))
-        } else {
-            dropped(name)
-        });
+    if let Some(is_kept) = is_kept(markers, table_uuid) {
+        return Err(if has_files && is_kept { kept(name) } else { dropped(name) });
     }
     if has_files && !is_reserved(markers, table_uuid) {
         return Err(Error::NotFound(format!(

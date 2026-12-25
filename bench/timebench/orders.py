@@ -1565,7 +1565,8 @@ class Orders:
         """Another engine is held at what it writes, and at the listings before, while others use the name."""
         places = self.places()
         steps = {place: self.steps_of_engine(places[place]) for place in places if place != "a table"}
-        uses = [("nothing", use) for use in ("drop", "keep", "create", "create, drop", "create, keep")]
+        whats = ("drop", "keep", "create", "create, drop", "create, keep", "keep, create")
+        uses = [("nothing", use) for use in whats]
         uses += [(place, "drop") for place in steps if place != "nothing"]
         for (place, use), step in [(where, step) for where in uses for step in steps[where[0]]]:
             result = Result("staged", f"{use} at {step}, after {place}")
@@ -1578,6 +1579,7 @@ class Orders:
             kept = self.kept_files()
             self.gate.open()
             answer = engine.answer()
+            self.check_told(result, engine, answer)
             self.gate.settle()
             self.compare_kept(result, kept, "when the engine has ended")
             self.compare_staged(result, engine, answer)
@@ -1613,12 +1615,14 @@ class Orders:
                 result.request = str(self.gate.met)
                 for command, args in work[before:beside]:
                     answer = engine.call(command, *args) if "ok" in answer else answer
+                self.check_told(result, engine, answer)
                 self.direct.gate.settle()
                 self.gate.open()
                 dropped = process.answer()
                 self.gate.settle()
                 for command, args in work[beside:]:
                     answer = engine.call(command, *args) if "ok" in answer else answer
+                self.check_told(result, engine, answer)
                 self.direct.gate.settle()
                 result.told("drop", dropped)
                 if not any(told in dropped.get("error", "") for told in (KEPT, MAYBE, CHANGED)):
@@ -1653,6 +1657,24 @@ class Orders:
         steps = shared((r for r in sent if r.listing or r.method not in {"GET", "HEAD"}), sent, runs)
         self.require(Step(("PUT v",), 2) in steps, f"no reservation, or no table: {steps}")
         return steps
+
+    def check_told(self, result: Result, engine: Engine, answer: dict[str, Any]) -> None:
+        """An error if the engine was told that there is no table, and somebody needs its files at that moment.
+
+        A client deletes them after such an answer. So no version of any table may refer to them, but for those that a
+        drop is about to delete.
+        """
+        error = answer.get("error", "")
+        if not error or error.startswith("CommitStateUnknown"):
+            return
+        written, objects, needed = set(engine.call("files").get("ok", ())), self.objects(), []
+        for version, key in sorted(self.versions().items()):
+            if b'"timelake-dropped-ms"' in objects[key]:
+                needed = needed if json.loads(objects[key]).get("timelake-files-kept") else []
+            elif written & {s.manifest_list for s in TableMetadataUtil.parse_raw(objects[key].decode()).snapshots}:
+                needed.append(version)
+        if needed:
+            result.add(FALSE, f"the versions {needed} have its files, and it was told: {error}")
 
     def use(self, what: str) -> None:
         """What others do with the name. There may be nothing to drop, or a table already."""

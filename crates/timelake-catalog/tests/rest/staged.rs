@@ -366,10 +366,21 @@ async fn a_commit_that_is_repeated_creates_one_table() {
         assert_eq!((got, error(&answer)), (409, "CommitFailedException"), "{fault:?}: {answer}");
 
         // Dropped since, it doesn't come back. Told that the commit failed, the client would delete the files kept.
+        // That is so with another client's table there, too.
         assert_eq!(client.delete(TABLE).await.0, 204);
-        let (got, answer) = client.post(TABLE, &commit).await;
-        assert_eq!((got, error(&answer)), (500, unknown), "{fault:?}: {answer}");
-        assert!(message(&answer).contains("its files were kept"), "{fault:?}: {answer}");
+        for next_is_there in [false, true] {
+            let case = format!("{fault:?}, another table: {next_is_there}");
+            if next_is_there {
+                let next = stage(&client, &by_device()).await;
+                assert_eq!(client.post(TABLE, &create(&next, None)).await.0, 200, "{case}");
+            }
+            let (got, answer) = client.post(TABLE, &commit).await;
+            assert_eq!((got, error(&answer)), (500, unknown), "{case}: {answer}");
+            assert!(message(&answer).contains("its files were kept"), "{case}: {answer}");
+            let (got, answer) = client.post(TABLE, &other).await;
+            let expected = if next_is_there { (409, "CommitFailedException") } else { (404, "NoSuchTableException") };
+            assert_eq!((got, error(&answer)), expected, "{case}: {answer}");
+        }
         assert_eq!(client.delete(&format!("{TABLE}?purgeRequested=true")).await.0, 204);
         let (got, answer) = client.post(TABLE, &commit).await;
         assert_eq!((got, error(&answer)), (404, "NoSuchTableException"), "{fault:?}: {answer}");
