@@ -24,6 +24,7 @@ use arrow::array::RecordBatch;
 use arrow::datatypes::DataType;
 use futures::StreamExt;
 use timelake_format::history::Commit;
+use timelake_format::maintain::{MaintainOptions, Turns};
 use timelake_format::rollup::RollupFieldIds;
 use timelake_format::{Chunk, Contract, duration_micros};
 
@@ -486,15 +487,15 @@ pub(crate) async fn lacking(raw: &Table, mode: RollupRefresh, expired: &[LiveEnt
     futures::future::join_all(lacking).await.into_iter().flatten().min()
 }
 
-/// Refreshes the rollups of `raw` (`mode` picks which), all that can be. A listed name that is no rollup of `raw` any
+/// Refreshes the rollups of `raw` (`opts` picks which), all that can be. A listed name that is no rollup of `raw` any
 /// more is skipped. With [`RollupRefresh::Due`], a rollup that lacks rows of `expired`, the files that retention is
 /// about to drop, is due as well, unless it is only refreshed on request.
-pub(crate) async fn refresh_all(raw: &Table, mode: RollupRefresh, expired: &[LiveEntry]) -> Refreshed {
+pub(crate) async fn refresh_all(raw: &Table, opts: &MaintainOptions, expired: &[LiveEntry]) -> Refreshed {
     let mut done = Refreshed::default();
-    if mode == RollupRefresh::Never {
+    if opts.rollups == RollupRefresh::Never {
         return done;
     }
-    let rollups = to_refresh(raw, mode, expired).await;
+    let rollups = to_refresh(raw, opts, expired).await;
     // Once for all, before a refresh can replace the buckets that show what an earlier release dropped.
     let looked = if rollups.iter().any(|r| r.unsure) { begin_record(raw).await } else { Ok(None) };
     let failed = looked.is_err();
@@ -528,7 +529,7 @@ struct Outdated {
 
 /// The rollups of `raw` that [`refresh_all`] refreshes, narrowest buckets first: a wider rollup is then computed from
 /// an up-to-date narrower one.
-async fn to_refresh(raw: &Table, mode: RollupRefresh, expired: &[LiveEntry]) -> Vec<Outdated> {
+async fn to_refresh(raw: &Table, opts: &MaintainOptions, expired: &[LiveEntry]) -> Vec<Outdated> {
     let rollups = names(raw).map(|name| async move {
         let (width, last_chance, unsure) = match listed(raw, raw.lake().table(&name).await) {
             Ok(rollup) => {
@@ -540,8 +541,8 @@ async fn to_refresh(raw: &Table, mode: RollupRefresh, expired: &[LiveEntry]) -> 
             // The refresh finds out what is wrong with it.
             Err(_) => (i64::MAX, !expired.is_empty(), false),
         };
-        let mode = if last_chance { RollupRefresh::Always } else { mode };
-        let now = mode != RollupRefresh::Due || due(raw, &name);
+        let mode = if last_chance { RollupRefresh::Always } else { opts.rollups };
+        let now = mode != RollupRefresh::Due || due(raw, &name, opts.turns.as_ref());
         now.then_some(Outdated { width, name, mode, unsure })
     });
     let mut rollups: Vec<_> = futures::future::join_all(rollups).await.into_iter().flatten().collect();
@@ -549,23 +550,29 @@ async fn to_refresh(raw: &Table, mode: RollupRefresh, expired: &[LiveEntry]) -> 
     rollups
 }
 
-/// Whether a rollup may need a refresh, judged from the version this process last saw (no
-/// requests); `true` when it saw none.
-fn due(raw: &Table, name: &TableName) -> bool {
+/// Whether a rollup may need a refresh, and it is the turn of this run's appends (`turns`), judged from the version this
+/// process last saw (no requests); `true` when it saw none.
+fn due(raw: &Table, name: &TableName, turns: Option<&Turns>) -> bool {
     let Some((_, rollup)) = raw.lake().known(name) else { return true };
     let current = raw.current_snapshot().map(|s| s.sequence_number());
-    if Reflects::of(&rollup).and_then(Reflects::sequence).is_some_and(|r| current.is_some_and(|c| r >= c)) {
+    let reflects = Reflects::of(&rollup).and_then(Reflects::sequence);
+    if reflects.is_some_and(|r| current.is_some_and(|c| r >= c)) || !is_due(&rollup) {
         return false;
     }
-    is_due(&rollup)
+    let since = due_at_ms(&rollup).unwrap_or(i64::MAX);
+    turns.is_none_or(|turns| turns.refresh(since, reflects))
 }
 
 /// Whether `rollup`'s last commit is older than its refresh interval.
 fn is_due(rollup: &Table) -> bool {
-    let Some(interval) = rollup.contract().rollup_refresh_interval else { return false };
+    due_at_ms(rollup).is_some_and(|due| chrono::Utc::now().timestamp_millis() >= due)
+}
+
+/// When `rollup` is due for a refresh (ms since the epoch), if maintenance after appends refreshes it.
+fn due_at_ms(rollup: &Table) -> Option<i64> {
+    let interval = i64::try_from(rollup.contract().rollup_refresh_interval?.as_millis()).unwrap_or(i64::MAX);
     let last = rollup.current_snapshot().map_or(0, |s| s.timestamp_ms());
-    let age = chrono::Utc::now().timestamp_millis().saturating_sub(last);
-    u128::try_from(age).unwrap_or(0) >= interval.as_millis()
+    Some(last.saturating_add(interval))
 }
 
 /// Brings rollup `name` up to date with its raw table (`raw`, if the caller has it, and has looked for what an earlier
