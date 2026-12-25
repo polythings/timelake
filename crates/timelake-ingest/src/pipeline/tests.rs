@@ -23,6 +23,7 @@ mod changes;
 mod http;
 mod limits;
 mod messages;
+mod order;
 
 const LONG: Duration = Duration::from_secs(60);
 /// Far longer than what is waited for takes, for tests that would otherwise wait for a bug.

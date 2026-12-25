@@ -108,27 +108,17 @@ impl Committer {
     }
 
     /// `batches` by the id they are appended under: each batch the client named under its own, and
-    /// the others together, in as few commits as possible.
+    /// neighbours without one together. They stay in the order of arrival. Where no insertion time
+    /// says which copy of a row is the last, or records brought the same one, the last commit does.
     fn groups(&self, flush: &str, batches: Vec<Ready>) -> Vec<Group> {
-        let is_named = |b: &Ready| self.commit_per_batch_id && b.origin.id.is_some();
-        let named = |b: Ready| {
-            let Origin { input, id, .. } = b.origin.as_ref();
-            let key = batch_key(&self.pipeline, input, id.as_deref().unwrap_or_default());
-            Group::new(key, vec![b])
-        };
-        if !self.steps.current().target.last_commit_wins() {
-            let (with_id, without): (Vec<_>, Vec<_>) = batches.into_iter().partition(is_named);
-            let rest = (!without.is_empty()).then(|| Group::new(flush.into(), without));
-            return with_id.into_iter().map(named).chain(rest).collect();
-        }
-        // The copy of a row that arrived last has to be committed last.
         let (mut groups, mut together) = (vec![], vec![]);
         for batch in batches {
-            if is_named(&batch) {
+            if let Some(id) = batch.origin.id.as_deref().filter(|_| self.commit_per_batch_id) {
+                let key = batch_key(&self.pipeline, &batch.origin.input, id);
                 if !together.is_empty() {
                     groups.push(Group::new(format!("{flush}/{}", groups.len()), std::mem::take(&mut together)));
                 }
-                groups.push(named(batch));
+                groups.push(Group::new(key, vec![batch]));
             } else {
                 together.push(batch);
             }

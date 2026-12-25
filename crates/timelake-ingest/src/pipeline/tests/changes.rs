@@ -1,6 +1,6 @@
 //! Tables that change or break while a pipeline runs.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -246,52 +246,62 @@ async fn a_row_without_a_time_is_rejected_alone() {
     }
 }
 
-/// Opens a pipeline whose processor joins `iot.site`, which `harm` damages afterwards.
-async fn open_with_broken_join(dir: &TempDir, harm: impl Fn(PathBuf)) -> Pipeline {
+/// Opens a pipeline whose processor joins `iot.site`, whose data files `harm` damages afterwards.
+pub(super) async fn open_with_broken_join(dir: &TempDir, harm: impl Fn(&Path)) -> Pipeline {
     let mut site = config(dir, "");
     site.outputs.table.name = "iot.site".parse().unwrap();
     commit(&Pipeline::open(site).await.unwrap(), ndjson(&[record("a", 1)])).await;
-    let more = "processors:\n  - sql: SELECT b.time, b.device, s.value FROM batch b JOIN timelake.iot.site s ON \
+    let more = "processors:\n  - sql: SELECT b.time, b.device, b.value FROM batch b JOIN timelake.iot.site s ON \
                 s.device = b.device\n";
     let pipeline = Pipeline::open(config(dir, more)).await.unwrap();
-    let mut left = vec![directory(dir, "site").join("data")];
+    files_of_the_joined_table(dir).iter().for_each(|file| harm(file));
+    pipeline
+}
+
+fn files_of_the_joined_table(dir: &TempDir) -> Vec<PathBuf> {
+    let (mut left, mut files) = (vec![directory(dir, "site").join("data")], vec![]);
     while let Some(path) = left.pop() {
         if path.is_dir() {
             left.extend(std::fs::read_dir(path).unwrap().map(|e| e.unwrap().path()));
         } else {
-            harm(path);
+            files.push(path);
         }
     }
-    pipeline
+    files
+}
+
+/// Puts a data file out of the reader's sight, until [`show_joined_table`].
+pub(super) fn hide(file: &Path) {
+    std::fs::rename(file, file.with_extension("hidden")).unwrap();
+}
+
+pub(super) fn show_joined_table(dir: &TempDir) {
+    for file in files_of_the_joined_table(dir) {
+        if file.extension().is_some_and(|e| e == "hidden") {
+            std::fs::rename(&file, file.with_extension("parquet")).unwrap();
+        }
+    }
 }
 
 /// A table that can't be read isn't the records' fault: they wait until it can be, and `stats` says
 /// why they do.
 #[tokio::test]
 async fn records_wait_for_a_table_a_processor_cant_read() {
-    let hide = |file: PathBuf| std::fs::rename(&file, file.with_extension("hidden")).unwrap();
-    let cut = |file: PathBuf| {
-        let bytes = std::fs::read(&file).unwrap();
+    let cut = |file: &Path| {
+        let bytes = std::fs::read(file).unwrap();
         std::fs::write(file.with_extension("hidden"), &bytes).unwrap();
         // The footer stays, and what it describes is garbage.
         let damaged: Vec<u8> = (0..bytes.len()).map(|i| if i + 600 < bytes.len() { 0xff } else { bytes[i] }).collect();
-        std::fs::write(&file, damaged).unwrap();
+        std::fs::write(file, damaged).unwrap();
     };
-    for harm in [&hide as &dyn Fn(PathBuf), &cut] {
+    for harm in [&hide as &dyn Fn(&Path), &cut] {
         let dir = TempDir::new().unwrap();
         let pipeline = open_with_broken_join(&dir, harm).await;
         let receipt = pipeline.push(ndjson(&[record("a", 2)])).unwrap();
         begins_to_fail(&pipeline).await;
         assert!(pipeline.stats().failures > 0);
         assert!(pipeline.stats().failing.unwrap().contains("processor"), "{:?}", pipeline.stats());
-        let mut left = vec![directory(&dir, "site").join("data")];
-        while let Some(path) = left.pop() {
-            if path.is_dir() {
-                left.extend(std::fs::read_dir(path).unwrap().map(|e| e.unwrap().path()));
-            } else if path.extension().is_some_and(|e| e == "hidden") {
-                std::fs::rename(&path, path.with_extension("parquet")).unwrap();
-            }
-        }
+        show_joined_table(&dir);
         pipeline.flush().await.unwrap();
         let done = receipt.committed_within(LONG).await.unwrap();
         assert_eq!((done.rows, done.rejected), (1, 0), "{done:?}");
