@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use super::columns::field_ids;
-use super::taken::{Column, Taken, have};
+use super::taken::{Column, Taken};
 use super::{Aggregate, Definition, RollupFunction, partition_times};
 use crate::Chunk;
 use crate::error::Result;
@@ -99,7 +99,14 @@ impl<'a> Rows<'a> {
     pub(super) fn of(raw: &'a Table, files: &'a [LiveEntry]) -> Option<Self> {
         let (chunk, kept) = (raw.contract().chunk?, kept_since(raw, files)?);
         let times = files.iter().map(|f| partition_times(raw, file_partition(&f.data_file)?));
-        Some(Self { raw, files, times: times.collect::<Option<Ranges>>()?, chunk, kept, taken: Taken::of(raw, kept) })
+        Some(Self {
+            raw,
+            files,
+            times: times.collect::<Option<Ranges>>()?,
+            chunk,
+            kept,
+            taken: Taken::of(raw, files, kept),
+        })
     }
 
     /// The newest time that `rollup`, up to date with commit `after`, counts more rows of than there are: up to where
@@ -197,11 +204,7 @@ impl<'a> Rows<'a> {
         let files: Vec<_> = files.map(|(f, _)| f.clone()).collect();
         for (&counted, values) in counts.iter().zip(std::iter::once(None).chain(values.iter().map(Some))) {
             let column = values.map(Values::column);
-            let reflected = files.iter().filter(|f| f.sequence_number <= after);
-            // Copies of readings count once in a rollup. There are none if its files had as many rows as it counts.
-            let seen: Option<u64> = reflected.map(|f| f.values(column.map(|(id, _)| id))).sum();
-            if seen != Some(counted)
-                && !have(self.raw, files.clone(), counted, column).await?
+            if !self.taken.have(files.clone(), counted, column).await?
                 && !self.taken.had(time, counted, column, after).await?
             {
                 return Ok(true);

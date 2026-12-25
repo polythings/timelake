@@ -1847,6 +1847,39 @@ mod tests {
         }
     }
 
+    /// Nothing was dropped or deleted of a table that got its readings later than they were measured, two files a day.
+    /// If these can't have copies of the same readings, the look reads none of their rows. Else it reads those of the
+    /// first day, and of the others in its week, for the rollup with buckets of one: each once.
+    #[tokio::test]
+    async fn the_look_for_a_record_reads_the_rows_of_one_bucket() {
+        for (minutes, can_have_copies) in [([[0, 1], [2, 3]], false), ([[0, 2], [1, 3]], true)] {
+            away_from_midnight().await;
+            let ages = [14, 13, 12, 11];
+            let [first, second] = minutes.map(|minutes| {
+                let rows = minutes.map(|minute| days(&ages, minute, &[1, 2]));
+                arrow::compute::concat_batches(&rows[0].schema(), &rows).unwrap()
+            });
+            let store = with_rows(&WIDTHS, "3650d", &first, &second).await;
+            let o = MaintainOptions { compact: false, ..MaintainOptions::default() };
+            maintain_with(&store, o).await.unwrap();
+            without_record(&store).await;
+            let raw = reopen(&store).table("iot.r").await.unwrap();
+            let before = store.read().len();
+            let recorded = begin_record(&raw).await.unwrap().unwrap();
+            assert_eq!(recorded.refilled, Vec::<String>::new());
+            crate::flush().await;
+            let read = store.read().split_off(before);
+            let mut read: Vec<_> = read.into_iter().filter(|path| path.contains("iot/r/data")).collect();
+            read.sort_unstable();
+            let week = |age: i64| (days_ago(age) / DAY).div_euclid(7);
+            let of_the_first_week = ages.iter().filter(|&&age| week(age) == week(ages[0])).count();
+            let files = if can_have_copies { 2 * of_the_first_week } else { 0 };
+            assert_eq!(read.len(), files, "{read:#?}");
+            read.dedup();
+            assert_eq!(read.len(), files);
+        }
+    }
+
     /// A rollup can count a column that is often null, and nothing else. Then a few late readings are as many as it
     /// counts of a dropped day. So the look compares that count with the values there, each reading's once. A day that
     /// has all its values wasn't dropped.

@@ -1,19 +1,21 @@
 //! Whether other programs took out the readings that a table lacks. 0.7.0 doesn't notice that rows are gone, so a
 //! rollup still counts them, as it does those of a partition that 0.7.0 dropped.
 //!
-//! The snapshots that are still there can tell: the table had as many readings as the rollup counts just before such a
-//! commit, and none of the commits can be a drop. It doesn't matter how many rows a commit took out. That would be hard
-//! to say: rows can have copies, a program can write files anew without them, or it writes delete files, whose rows go
-//! when the next compaction says that it changes none.
+//! The snapshots that are still there can tell: what the table had just before such a commit, with what it has now, is
+//! as many readings as the rollup counts, and none of the commits can be a drop. What came after the commit counts,
+//! too: a refresh computes the buckets of the series that are there, and leaves those of a series that is gone. It
+//! doesn't matter how many rows a commit took out. That would be hard to say: rows can have copies, a program can write
+//! files anew without them, or it writes delete files, whose rows go when the next compaction says that it changes
+//! none.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
 use iceberg::spec::{Operation, SnapshotRef};
 use timelake_format::settings::PREFIX;
 use timelake_format::summary;
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
 
 use super::partition_times;
 use crate::commit::history;
@@ -26,13 +28,21 @@ use crate::write::file_partition;
 /// A column of the raw table: its field id, and its name.
 pub(super) type Column<'a> = (i32, &'a str);
 
+/// How many readings the files of a partition have, by their paths and the field id of the column that has to have a
+/// value.
+type Readings = HashMap<(Vec<String>, Option<i32>), u64>;
+
 /// The commits that took files out of a table's old partitions, as far as its snapshots tell.
 pub(super) struct Taken<'a> {
     raw: &'a Table,
+    /// Its live files.
+    files: &'a [LiveEntry],
     /// Old partitions begin before this.
     until: i64,
     /// Read once they are needed.
     commits: OnceCell<Vec<Commit>>,
+    /// Several rollups can count the same ones.
+    readings: Mutex<Readings>,
 }
 
 struct Commit {
@@ -45,13 +55,60 @@ struct Commit {
 }
 
 impl<'a> Taken<'a> {
-    pub(super) fn of(raw: &'a Table, until: i64) -> Self {
-        Self { raw, until, commits: OnceCell::new() }
+    pub(super) fn of(raw: &'a Table, files: &'a [LiveEntry], until: i64) -> Self {
+        Self { raw, files, until, commits: OnceCell::new(), readings: Mutex::default() }
     }
 
-    /// Whether the partitions that reach into `time` had `counted` readings, or with a `column` as many with a value
-    /// there, before one of the commits: in files that a rollup up to date with commit `after` reflects. `false` if one
-    /// of the commits can be a drop.
+    /// Whether `files`, data files of the table, have `counted` readings: copies of a reading count once. With a
+    /// `column`, as many with a value there. Reads the rows of partitions in which some can be copies, each once, if
+    /// that makes the difference.
+    pub(super) async fn have(&self, files: Vec<LiveEntry>, counted: u64, column: Option<Column<'_>>) -> Result<bool> {
+        let id = column.map(|(id, _)| id);
+        let rows = |files: &[LiveEntry]| -> u64 {
+            files.iter().map(|f| f.values(id).unwrap_or(f.data_file.record_count())).sum()
+        };
+        if rows(&files) < counted {
+            return Ok(false);
+        }
+        let mut partitions = BTreeMap::<_, Vec<_>>::new();
+        for f in files {
+            partitions.entry(file_partition(&f.data_file)).or_default().push(f);
+        }
+        let (mut readings, mut unsure) = (0, vec![]);
+        for files in partitions.into_values() {
+            let sure = crate::query::sure_readings(self.raw, &files, id).await?;
+            readings += sure;
+            if sure < rows(&files) {
+                unsure.push((files, sure));
+            }
+        }
+        for (files, sure) in unsure {
+            if readings >= counted {
+                break;
+            }
+            readings += self.readings_in(files, column).await?.saturating_sub(sure);
+        }
+        Ok(readings >= counted)
+    }
+
+    /// How many readings `files` of one partition have, or with a `column` how many with a value there.
+    async fn readings_in(&self, files: Vec<LiveEntry>, column: Option<Column<'_>>) -> Result<u64> {
+        let mut paths: Vec<_> = files.iter().map(|f| f.data_file.file_path().to_owned()).collect();
+        paths.sort_unstable();
+        let of = (paths, column.map(|(id, _)| id));
+        let mut known = self.readings.lock().await;
+        if let Some(readings) = known.get(&of) {
+            return Ok(*readings);
+        }
+        let raw = self.raw.clone().with_files(Arc::new(files));
+        let readings = crate::query::readings_in(&raw, column.map(|(_, name)| name)).await?;
+        known.insert(of, readings);
+        Ok(readings)
+    }
+
+    /// Whether the partitions that reach into `time` have `counted` readings, or with a `column` as many with a value
+    /// there, together with those that they had before one of the commits: in files that a rollup up to date with
+    /// commit `after` reflects. `false` if one of the commits can be a drop.
     pub(super) async fn had(
         &self,
         time: &Range<i64>,
@@ -65,11 +122,14 @@ impl<'a> Taken<'a> {
         if commits.iter().any(|commit| commit.can_be_drop) {
             return Ok(false);
         }
+        let reflected = |f: &&LiveEntry| f.sequence_number <= after && times(self.raw, f).is_some_and(|t| reaches(&t));
+        let now: Vec<_> = self.files.iter().filter(reflected).collect();
+        let still_there: HashSet<_> = now.iter().map(|f| f.data_file.file_path()).collect();
         for commit in commits {
-            let reflected =
-                |f: &&LiveEntry| f.sequence_number <= after && times(self.raw, f).is_some_and(|t| reaches(&t));
-            let files = commit.before.iter().filter(reflected).cloned().collect();
-            match have(self.raw, files, counted, column).await {
+            let before = commit.before.iter().filter(reflected);
+            let gone = before.filter(|f| !still_there.contains(f.data_file.file_path()));
+            let files = now.iter().copied().chain(gone).cloned().collect();
+            match self.have(files, counted, column).await {
                 // Another program can have deleted files that only old snapshots have. Then this one tells nothing.
                 Err(e) if is_not_found(&e) => {}
                 had => {
@@ -163,25 +223,8 @@ fn by_timelake(snapshot: &SnapshotRef) -> bool {
     snapshot.summary().additional_properties.keys().any(|key| key.starts_with(PREFIX))
 }
 
-/// Whether `files`, data files of `raw`, have `counted` readings: copies of a reading count once. With a `column`, as
-/// many with a value there. Reads their rows if some can be copies, and that makes the difference.
-pub(super) async fn have(raw: &Table, files: Vec<LiveEntry>, counted: u64, column: Option<Column<'_>>) -> Result<bool> {
-    let id = column.map(|(id, _)| id);
-    let rows = |f: &LiveEntry| f.values(id).unwrap_or(f.data_file.record_count());
-    if files.iter().map(rows).sum::<u64>() < counted {
-        return Ok(false);
-    }
-    if crate::query::sure_readings(raw, &files, id).await? >= counted {
-        return Ok(true);
-    }
-    let raw = raw.clone().with_files(Arc::new(files));
-    Ok(crate::query::readings_in(&raw, column.map(|(_, name)| name)).await? >= counted)
-}
-
 #[cfg(test)]
 pub(super) mod tests {
-    use std::collections::HashMap;
-
     use arrow::record_batch::RecordBatch;
     use serde_json::{Value, json};
     use timelake_format::iceberg::{ManifestContent, ManifestFile, read_manifest_list, write_manifest_list};
@@ -200,13 +243,21 @@ pub(super) mod tests {
     pub(in super::super) const OLD: i64 = 12;
 
     /// Table `iot.r` with two rollups that are up to date, and a file for each of `rows`.
-    pub(in super::super) async fn refreshed_table(rows: &[RecordBatch]) -> Arc<FaultyStore> {
+    async fn refreshed_table(rows: &[RecordBatch]) -> Arc<FaultyStore> {
+        refreshed_rollups(&[("r_day", "1 day"), ("r_week", "7 days")], rows).await
+    }
+
+    /// The same with these `rollups`.
+    pub(in super::super) async fn refreshed_rollups(
+        rollups: &[(&str, &str)],
+        rows: &[RecordBatch],
+    ) -> Arc<FaultyStore> {
         away_from_midnight().await;
         let (lake, store) = faulty_lake();
         let options = TableOptions { chunk: Some("1d".parse().unwrap()), ..opts() };
         let mut t = lake.create_table("iot.r", &schema(), options).await.unwrap();
         let session = Session::new(lake);
-        for (name, width) in [("r_day", "1 day"), ("r_week", "7 days")] {
+        for (name, width) in rollups {
             answer(&session, &create_rollup(name, width)).await.unwrap();
         }
         t = t.refresh().await.unwrap();
@@ -238,18 +289,13 @@ pub(super) mod tests {
 
     /// A program that doesn't write Timelake's entries into its snapshots replaces those files of the day [`OLD`] days
     /// ago that `takes` says, by their number, with `rest`.
-    pub(in super::super) async fn replace(
-        store: &Arc<FaultyStore>,
-        operation: &str,
-        takes: impl Fn(usize) -> bool,
-        rest: &[RecordBatch],
-    ) {
-        replace_as(store, (operation, false), takes, rest).await;
+    async fn replace(store: &Arc<FaultyStore>, operation: &str, takes: impl Fn(usize) -> bool, rest: &[RecordBatch]) {
+        replace_as(store, &[OLD], (operation, false), takes, rest).await;
     }
 
     /// 0.7.0 drops the files of the oldest day that `takes` says. It keeps the last-value index if there is one.
-    pub(in super::super) async fn drop_files(store: &Arc<FaultyStore>, takes: impl Fn(usize) -> bool) {
-        replace_as(store, ("delete", true), takes, &[]).await;
+    async fn drop_files(store: &Arc<FaultyStore>, takes: impl Fn(usize) -> bool) {
+        replace_as(store, &[OLD], ("delete", true), takes, &[]).await;
     }
 
     async fn drop_day(store: &Arc<FaultyStore>) {
@@ -258,28 +304,24 @@ pub(super) mod tests {
 
     /// 0.7.0 compacts the files of the oldest day that `takes` says, or another day, into one with the readings `rest`.
     /// Its engine keeps the last-value index, its shared writer doesn't.
-    pub(in super::super) async fn compact(
-        store: &Arc<FaultyStore>,
-        keeps_index: bool,
-        takes: impl Fn(usize) -> bool,
-        rest: &[RecordBatch],
-    ) {
-        replace_as(store, ("replace", keeps_index), takes, rest).await;
+    async fn compact(store: &Arc<FaultyStore>, keeps_index: bool, takes: impl Fn(usize) -> bool, rest: &[RecordBatch]) {
+        replace_as(store, &[OLD], ("replace", keeps_index), takes, rest).await;
     }
 
-    /// A commit without an entry of Timelake, but for the last-value index if it `keeps_index`. The files of a
-    /// "replace" get the sequence number of the newest that it takes.
-    async fn replace_as(
+    /// A commit without an entry of Timelake, but for the last-value index if it `keeps_index`. It replaces files of
+    /// the days `ages`. The new ones of a "replace" get the sequence number of the newest that it takes.
+    pub(in super::super) async fn replace_as(
         store: &Arc<FaultyStore>,
+        ages: &[i64],
         (operation, keeps_index): (&str, bool),
         takes: impl Fn(usize) -> bool,
         rest: &[RecordBatch],
     ) {
         let t = reopen(store).table("iot.r").await.unwrap();
         let files = t.files().await.unwrap();
-        let mut removed: Vec<_> =
-            files.iter().filter(|f| file_partition(&f.data_file) == Some(day_number(OLD))).cloned().collect();
-        removed.sort_by_key(|f| f.sequence_number);
+        let of_days = |f: &&LiveEntry| ages.iter().any(|age| file_partition(&f.data_file) == Some(day_number(*age)));
+        let mut removed: Vec<_> = files.iter().filter(of_days).cloned().collect();
+        removed.sort_by_key(|f| (f.sequence_number, file_partition(&f.data_file)));
         let removed: Vec<_> = removed.into_iter().enumerate().filter(|(i, _)| takes(*i)).map(|(_, f)| f).collect();
         assert!(operation == "replace" || !removed.is_empty());
         let uploads = Uploads::default();
@@ -304,10 +346,22 @@ pub(super) mod tests {
     }
 
     /// Whether maintenance takes the oldest day for a dropped one. If so, the rollups' buckets stay as they were.
-    pub(in super::super) async fn is_taken_for_dropped(store: &Arc<FaultyStore>) -> bool {
-        let before = (stored(store, "r_day").await, stored(store, "r_week").await);
+    async fn is_taken_for_dropped(store: &Arc<FaultyStore>) -> bool {
+        is_taken(store, &["r_day", "r_week"]).await
+    }
+
+    /// The same with these `rollups`.
+    pub(in super::super) async fn is_taken(store: &Arc<FaultyStore>, rollups: &[&str]) -> bool {
+        let all = async || {
+            let mut all = vec![];
+            for name in rollups {
+                all.push(stored(store, name).await);
+            }
+            all
+        };
+        let before = all().await;
         let report = maintain(store).await.unwrap();
-        let after = (stored(store, "r_day").await, stored(store, "r_week").await);
+        let after = all().await;
         let taken = !report.partitions_taken_for_dropped.is_empty();
         assert_eq!(before == after, taken, "{before:?} {after:?}");
         taken
@@ -328,6 +382,40 @@ pub(super) mod tests {
         without_record(&store).await;
         append(&store, days(&[OLD], 1, &[9])).await;
         assert!(!is_taken_for_dropped(&store).await);
+    }
+
+    /// Another program deletes a device, and new readings of the others come in before 0.7.0 refreshes a rollup. It
+    /// keeps the bucket of that device, and computes those of the others again. So the table never had as many readings
+    /// at once as the rollup counts.
+    #[tokio::test]
+    async fn new_readings_after_a_delete_make_no_day_a_dropped_one() {
+        for operation in ["delete", "overwrite"] {
+            let devices: [&[i32]; 2] = if operation == "delete" { [&[1, 4, 5], &[2]] } else { [&[1, 2, 4, 5], &[]] };
+            let files = devices.iter().filter(|d| !d.is_empty()).map(|d| days(&[OLD, 0], 0, d));
+            let store = table(&files.collect::<Vec<_>>()).await;
+            let rest = if operation == "delete" { vec![] } else { vec![day(&[2])] };
+            replace(&store, operation, |i| i == 0, &rest).await;
+            append(&store, days(&[OLD], 1, &[2, 3])).await;
+            refresh(&store).await;
+            without_record(&store).await;
+            append(&store, days(&[OLD], 2, &[2])).await;
+            assert!(!is_taken_for_dropped(&store).await, "{operation}");
+        }
+    }
+
+    /// 0.7.0 dropped a day, and late readings of one device were sent three times. Then there are as many rows as the
+    /// rollup counts, with those that it has left of the other devices. The day was dropped all the same.
+    #[tokio::test]
+    async fn late_readings_sent_again_make_no_day_whole() {
+        let store = refreshed_table(&[days(&[OLD, 0], 0, &[1, 2, 3])]).await;
+        drop_day(&store).await;
+        for _ in 0..3 {
+            append(&store, days(&[OLD], 1, &[1])).await;
+        }
+        refresh(&store).await;
+        without_record(&store).await;
+        append(&store, days(&[OLD], 2, &[1])).await;
+        assert!(is_taken_for_dropped(&store).await);
     }
 
     /// A delete doesn't explain that a day is short of rows if a drop came after it, or before it.
@@ -496,9 +584,9 @@ pub(super) mod tests {
                 append(&store, days(&[0], minute, &[1])).await;
             }
             let t = reopen(&store).table("iot.r").await.unwrap();
-            t.files().await.unwrap();
+            let files = t.files().await.unwrap();
             let read = store.read().len();
-            let taken = Taken::of(&t, FAR);
+            let taken = Taken::of(&t, &files, FAR);
             for _ in 0..2 {
                 assert!(!taken.had(&(-FAR..FAR), 100, None, FAR).await.unwrap());
             }

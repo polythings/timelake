@@ -1,19 +1,16 @@
-//! A model of one old day of a table that 0.7.0 wrote, with a rollup, while another program deletes readings, and late
-//! ones come in, also during a drop. It has
-//! the rule of [`super::taken`] in a few lines. So many random histories tell how often the rule is wrong, and some of
-//! each kind tell whether the engine decides as the model does.
+//! A model of a table that 0.7.0 wrote, with a rollup: one or two old days in one bucket, and two devices. Another
+//! program deletes readings, and late ones come in, also during a drop. It has the rule of [`super::taken`] in a few
+//! lines. So many random histories tell how often the rule is wrong, and some of each kind tell whether the engine
+//! decides as the model does.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
 
 use arrow::record_batch::RecordBatch;
 use futures::StreamExt;
 
-use super::taken::tests::{
-    OLD, compact, drop_files, expire_to, is_taken_for_dropped, refresh, refreshed_table, replace,
-};
-use super::tests::{days, days_ago, without_record};
-use crate::testing::{batch, no_maintenance, reopen};
+use super::taken::tests::{OLD, expire_to, is_taken, refresh, refreshed_rollups, replace_as};
+use super::tests::{DAY, days, days_ago, without_record};
+use crate::testing::{batch, half_of_the_cores, no_maintenance, reopen};
 
 /// A linear congruential generator: the same histories in each run.
 struct Random(u64);
@@ -25,21 +22,36 @@ impl Random {
     }
 
     /// Between one and `most` of `all`.
-    fn some_of(&mut self, all: &BTreeSet<i64>, most: usize) -> BTreeSet<i64> {
+    fn some_of(&mut self, all: &Readings, most: usize) -> Readings {
         let mut left: Vec<_> = all.iter().copied().collect();
         let n = 1 + self.below(most.min(left.len()));
         (0..n).map(|_| left.swap_remove(self.below(left.len()))).collect()
     }
 }
 
-/// A data file of the day: its readings, by their minute.
+/// A reading: the first day or the second one, the device (1 or 2), and a minute that no other reading has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Reading {
+    day: usize,
+    device: i32,
+    minute: i64,
+}
+
+type Readings = BTreeSet<Reading>;
+
+fn of_device(readings: &Readings, device: i32) -> Readings {
+    readings.iter().copied().filter(|r| r.device == device).collect()
+}
+
+/// A data file, with readings of one day.
 #[derive(Clone, Debug)]
 struct File {
+    /// The one that it counts as. Then the day: a commit has a file for each.
+    sequence: usize,
+    day: usize,
     /// The commit that added it.
     commit: usize,
-    /// The one that it counts as.
-    sequence: usize,
-    readings: BTreeSet<i64>,
+    readings: Readings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,17 +73,18 @@ struct Snapshot {
 #[derive(Debug)]
 enum Step {
     /// Late readings, or copies of some that are there.
-    Append(BTreeSet<i64>),
-    /// Another program deletes a file.
-    TakeFile(usize),
-    /// Another program writes some files anew, as one with these readings.
-    Rewrite(Vec<usize>, BTreeSet<i64>),
+    Append(Readings),
+    /// Another program deletes some files.
+    Take(Vec<usize>),
+    /// Another program writes some files anew, with these readings.
+    Rewrite(Vec<usize>, Readings),
     Refresh,
-    /// 0.7.0 merges some files, which have these readings, or those of another day. Its engine keeps the last-value
-    /// index, its shared writer doesn't.
-    Compact(Range<usize>, BTreeSet<i64>, bool),
-    /// The retention of 0.7.0 drops this many files, the oldest. What came in since it began stays.
-    Drop(usize),
+    /// 0.7.0 merges some files of a day, which have these readings, or those of another time. Its engine keeps the
+    /// last-value index, its shared writer doesn't.
+    Compact(Vec<usize>, Readings, bool),
+    /// The retention of 0.7.0 drops these files, all that the first day had when it began, or both. What came in since
+    /// then stays.
+    Drop(Vec<usize>),
     /// All snapshots expire but the newest ones.
     ExpireTo(usize),
 }
@@ -81,101 +94,132 @@ enum Step {
 enum Part {
     CopiesCountOnce,
     OnlyFilesTheRollupReflects,
+    TogetherWithNow,
     NoDrop,
     DropsLeaveLaterFiles,
 }
 
-struct Day {
+const PARTS: [Part; 5] = [
+    Part::CopiesCountOnce,
+    Part::OnlyFilesTheRollupReflects,
+    Part::TogetherWithNow,
+    Part::NoDrop,
+    Part::DropsLeaveLaterFiles,
+];
+
+struct History {
+    /// One day, or two.
+    days: usize,
     snapshots: Vec<Snapshot>,
     sequence: usize,
     /// The readings that the rollup counts, and the commit that it reflects.
-    bucket: BTreeSet<i64>,
+    bucket: Readings,
     reflects: usize,
     /// What the retention took.
-    dropped: BTreeSet<i64>,
+    dropped: Readings,
     left_by_a_drop: bool,
     readings: i64,
     steps: Vec<Step>,
 }
 
-fn union<'a>(files: impl IntoIterator<Item = &'a File>) -> BTreeSet<i64> {
+fn union<'a>(files: impl IntoIterator<Item = &'a File>) -> Readings {
     files.into_iter().flat_map(|f| f.readings.iter().copied()).collect()
 }
 
-fn rows<'a>(files: impl IntoIterator<Item = &'a File>) -> usize {
-    files.into_iter().map(|f| f.readings.len()).sum()
-}
-
-impl Day {
+impl History {
     /// The history with this number: up to ten readings that the rollup has, up to seven steps, and late readings.
     fn new(seed: u64) -> Self {
         let mut random = Random(seed);
         let first = Snapshot { sequence: 0, operation: Operation::Append, files: vec![], has_index: true };
-        let mut day = Self {
+        let mut history = Self {
+            days: 1 + random.below(2),
             snapshots: vec![first],
             sequence: 0,
-            bucket: BTreeSet::new(),
+            bucket: Readings::new(),
             reflects: 0,
-            dropped: BTreeSet::new(),
+            dropped: Readings::new(),
             left_by_a_drop: false,
             readings: 0,
             steps: vec![],
         };
-        day.append_new(1 + random.below(8));
-        day.apply(Step::Refresh);
+        history.append_new(8, &mut random);
+        history.apply(Step::Refresh);
         for _ in 0..=random.below(7) {
-            if let Some(step) = day.random_step(&mut random) {
-                day.apply(step);
+            if let Some(step) = history.random_step(&mut random) {
+                history.apply(step);
             }
         }
-        day.append_new(1 + random.below(3));
-        day
+        history.append_new(3, &mut random);
+        history
     }
 
-    fn append_new(&mut self, n: usize) {
-        let first = self.readings;
-        self.readings += i64::try_from(n).unwrap();
-        self.apply(Step::Append((first..self.readings).collect()));
+    /// Up to `most` new readings, of one device or both, and of one day or both.
+    fn append_new(&mut self, most: usize, random: &mut Random) {
+        let (n, days, devices) = (1 + random.below(most), random.below(3), random.below(3));
+        let mut new = Readings::new();
+        for i in 0..n {
+            let one_of = |which: usize, i: usize| if which < 2 { which } else { i % 2 };
+            let day = one_of(days, i / 2).min(self.days - 1);
+            let device = if one_of(devices, i) == 0 { 1 } else { 2 };
+            new.insert(Reading { day, device, minute: self.readings });
+            self.readings += 1;
+        }
+        self.apply(Step::Append(new));
     }
 
+    /// Those that are there, sorted by their sequence number and day.
     fn files(&self) -> &[File] {
         &self.snapshots.last().unwrap().files
+    }
+
+    fn files_with(&self, has: impl Fn(&File) -> bool) -> Vec<usize> {
+        (0..self.files().len()).filter(|i| has(&self.files()[*i])).collect()
     }
 
     /// `None` if there is nothing to do it with.
     fn random_step(&mut self, random: &mut Random) -> Option<Step> {
         let there = union(self.files());
         let files = self.files().len();
+        let device = if random.below(2) == 0 { 1 } else { 2 };
         match random.below(10) {
             0 => {
-                self.append_new(1 + random.below(5));
+                self.append_new(5, random);
                 None
             }
             1 | 2 => Some(Step::Refresh),
             3 => Some(Step::ExpireTo(1 + random.below(self.snapshots.len()))),
             _ if files == 0 => None,
             4 => Some(Step::Append(random.some_of(&there, 5))),
-            5 => Some(Step::TakeFile(random.below(files))),
+            5 => {
+                let of_device = self.files_with(|f| f.readings.iter().all(|r| r.device == device));
+                let taken = if random.below(2) == 0 { vec![random.below(files)] } else { of_device };
+                (!taken.is_empty()).then_some(Step::Take(taken))
+            }
             6 => {
-                let gone = random.some_of(&there, there.len());
-                let touched: Vec<_> = (0..files).filter(|i| !self.files()[*i].readings.is_disjoint(&gone)).collect();
+                let some = random.below(2) == 0;
+                let gone = if some { random.some_of(&there, there.len()) } else { of_device(&there, device) };
+                let touched = self.files_with(|f| !f.readings.is_disjoint(&gone));
                 let rest = &union(touched.iter().map(|i| &self.files()[*i])) - &gone;
-                Some(Step::Rewrite(touched, rest))
+                (!touched.is_empty()).then_some(Step::Rewrite(touched, rest))
             }
             // Without the copies.
             7 => Some(Step::Rewrite((0..files).collect(), there)),
             8 => {
-                let first = random.below(files);
-                let n = 1 + random.below(files - first);
-                let merged = first..if n > 1 { first + n } else { first };
-                let readings = union(&self.files()[merged.clone()]);
+                let day = random.below(self.days);
+                let of_day = self.files_with(|f| f.day == day);
+                let first = random.below(of_day.len().max(1));
+                let n = 1 + random.below(of_day.len().saturating_sub(first).max(1));
+                let merged = if n > 1 { of_day[first..first + n].to_vec() } else { vec![] };
+                let readings = union(merged.iter().map(|i| &self.files()[*i]));
                 Some(Step::Compact(merged, readings, random.below(2) == 0))
             }
             _ => {
+                let days = 1 + random.below(self.days);
+                let planned = self.files_with(|f| f.day < days);
                 for _ in 0..random.below(3) {
-                    self.append_new(1 + random.below(5));
+                    self.append_new(5, random);
                 }
-                Some(Step::Drop(files))
+                (!planned.is_empty()).then_some(Step::Drop(planned))
             }
         }
     }
@@ -183,32 +227,45 @@ impl Day {
     fn apply(&mut self, step: Step) {
         let files = self.files().to_vec();
         let commit = self.sequence + 1;
-        let file = |readings: &BTreeSet<i64>, sequence| File { commit, sequence, readings: readings.clone() };
-        let without = |gone: &[usize]| -> Vec<_> {
-            files.iter().enumerate().filter(|(i, _)| !gone.contains(i)).map(|(_, f)| f.clone()).collect()
+        // One for each day.
+        let written = |readings: &Readings, sequence| -> Vec<File> {
+            let of = |day| readings.iter().copied().filter(|r| r.day == day).collect::<Readings>();
+            let files = (0..self.days).map(|day| File { sequence, day, commit, readings: of(day) });
+            files.filter(|f| !f.readings.is_empty()).collect()
+        };
+        let with = |gone: &[usize], new: Vec<File>| -> Vec<File> {
+            let left = files.iter().enumerate().filter(|(i, _)| !gone.contains(i)).map(|(_, f)| f.clone());
+            let mut files: Vec<_> = left.chain(new).collect();
+            files.sort_by_key(|f| (f.sequence, f.day));
+            files
         };
         let done = match &step {
-            Step::Append(readings) => Some((Operation::Append, [&files[..], &[file(readings, commit)]].concat(), true)),
-            Step::TakeFile(i) => Some((Operation::Delete, without(&[*i]), false)),
-            Step::Rewrite(gone, rest) => {
-                let rest = (!rest.is_empty()).then(|| file(rest, commit));
-                Some((Operation::Overwrite, without(gone).into_iter().chain(rest).collect(), false))
-            }
+            Step::Append(readings) => Some((Operation::Append, with(&[], written(readings, commit)), true)),
+            Step::Take(gone) => Some((Operation::Delete, with(gone, vec![]), false)),
+            Step::Rewrite(gone, rest) => Some((Operation::Overwrite, with(gone, written(rest, commit)), false)),
             Step::Compact(merged, readings, keeps_index) => {
-                let (before, after) = (&files[..merged.start], &files[merged.end..]);
-                let newest = files[merged.clone()].last().map(|f| file(readings, f.sequence));
-                let files = before.iter().cloned().chain(newest).chain(after.iter().cloned());
-                Some((Operation::Replace, files.collect(), *keeps_index))
+                let newest = merged.last().map_or(commit, |i| files[*i].sequence);
+                Some((Operation::Replace, with(merged, written(readings, newest)), *keeps_index))
             }
-            Step::Drop(n) => {
-                self.dropped.extend(union(&files[..*n]));
-                self.left_by_a_drop |= files.len() > *n;
-                Some((Operation::Delete, files[*n..].to_vec(), true))
+            Step::Drop(gone) => {
+                let gone_files = gone.iter().map(|i| &files[*i]);
+                let last = gone_files.clone().map(|f| f.day).max();
+                self.dropped.extend(union(gone_files));
+                let left = with(gone, vec![]);
+                self.left_by_a_drop |= left.iter().any(|f| Some(f.day) <= last);
+                Some((Operation::Delete, left, true))
             }
             Step::Refresh => {
-                // 0.7.0 computes a bucket again if there are new files, and doesn't notice that some are gone.
+                // 0.7.0 computes a bucket again if there are new files, and doesn't notice that some are gone. A
+                // device without a reading keeps its bucket.
                 if files.iter().any(|f| f.sequence > self.reflects) {
-                    self.bucket = union(&files);
+                    for device in [1, 2] {
+                        let now = of_device(&union(&files), device);
+                        if !now.is_empty() {
+                            self.bucket.retain(|r| r.device != device);
+                            self.bucket.extend(now);
+                        }
+                    }
                 }
                 self.reflects = self.sequence;
                 None
@@ -238,31 +295,35 @@ impl Day {
     }
 
     fn is_taken_for_dropped(&self, without: Option<Part>) -> bool {
-        let reflected = |f: &&File| f.sequence <= self.reflects;
-        let seen = rows(self.files().iter().filter(reflected)) == self.bucket.len();
-        self.is_short() && !seen && !self.was_whole(without)
+        self.is_short() && !self.was_whole(without)
     }
 
-    /// Whether the table had as many readings as the rollup counts before a commit, and none can be a drop.
+    /// Whether the table had as many readings as the rollup counts before a commit, together with those that it has
+    /// now, and no commit can be a drop.
     fn was_whole(&self, without: Option<Part>) -> bool {
         let has = |part| without != Some(part);
         let mut was_whole = false;
         for pair in self.snapshots.windows(2) {
             let (before, after) = (&pair[0], &pair[1]);
-            let left: BTreeSet<_> = after.files.iter().map(|f| f.commit).collect();
-            let newest = before.files.iter().filter(|f| !left.contains(&f.commit)).map(|f| f.sequence).max();
+            let left: BTreeSet<_> = after.files.iter().map(|f| (f.commit, f.day)).collect();
+            let gone: Vec<_> = before.files.iter().filter(|f| !left.contains(&(f.commit, f.day))).collect();
             // The entry for the index is the only one that 0.7.0 writes.
-            if newest.is_none() || after.operation == Operation::Replace && after.has_index {
+            if gone.is_empty() || after.operation == Operation::Replace && after.has_index {
                 continue;
             }
+            let (newest, last) = (gone.iter().map(|f| f.sequence).max(), gone.iter().map(|f| f.day).max());
             let was_there = |f: &File| !has(Part::DropsLeaveLaterFiles) || Some(f.sequence) <= newest;
-            let by_another = !after.has_index && (before.has_index || after.files.iter().any(was_there));
+            let is_rest = |f: &File| was_there(f) && Some(f.day) <= last;
+            let by_another = !after.has_index && (before.has_index || after.files.iter().any(is_rest));
             if has(Part::NoDrop) && after.operation == Operation::Delete && !by_another {
                 return false;
             }
             let counts = |f: &&File| !has(Part::OnlyFilesTheRollupReflects) || f.sequence <= self.reflects;
-            let files = before.files.iter().filter(counts);
-            let had = if has(Part::CopiesCountOnce) { union(files).len() } else { rows(files) };
+            let now = if has(Part::TogetherWithNow) { self.files() } else { &[] };
+            let files: BTreeMap<_, _> =
+                before.files.iter().chain(now).filter(counts).map(|f| ((f.commit, f.day), f)).collect();
+            let rows = files.values().map(|f| f.readings.len()).sum();
+            let had = if has(Part::CopiesCountOnce) { union(files.into_values()).len() } else { rows };
             was_whole |= had >= self.bucket.len();
         }
         was_whole
@@ -272,24 +333,23 @@ impl Day {
     fn kind(&self) -> Vec<bool> {
         let did = |operation| self.snapshots.iter().any(|s| s.operation == operation);
         let expired = self.snapshots[0].sequence > 0;
-        let kind = [self.has_more_to_lose(), self.is_short(), expired, self.left_by_a_drop];
-        let parts = [Part::CopiesCountOnce, Part::OnlyFilesTheRollupReflects, Part::NoDrop, Part::DropsLeaveLaterFiles];
-        let verdicts = std::iter::once(None).chain(parts.map(Some)).map(|without| self.is_taken_for_dropped(without));
+        let kind = [self.days > 1, self.has_more_to_lose(), self.is_short(), expired, self.left_by_a_drop];
+        let verdicts = std::iter::once(None).chain(PARTS.map(Some)).map(|without| self.is_taken_for_dropped(without));
         kind.into_iter().chain([Operation::Overwrite, Operation::Replace].map(did)).chain(verdicts).collect()
     }
 }
 
-/// Among the first `n` histories: those with dropped readings that only the rollup has, and how many of them the rule
-/// takes for a day with deletes. Then those without, but with deleted readings that the rollup has, and how many of
-/// them it takes for dropped.
-fn judge(n: u64) -> [usize; 4] {
+/// Among the first `n` histories, by the rule or `without` a part of it: those with dropped readings that only the
+/// rollup has, and how many of them it takes for ones with deletes. Then those without, but with deleted readings that
+/// the rollup has, and how many of them it takes for ones with drops.
+fn judge(n: u64, without: Option<Part>) -> [usize; 4] {
     let mut counts = [0; 4];
-    for day in (0..n).map(Day::new) {
-        let taken = day.is_taken_for_dropped(None);
-        if day.has_more_to_lose() {
+    for history in (0..n).map(History::new) {
+        let taken = history.is_taken_for_dropped(without);
+        if history.has_more_to_lose() {
             counts[0] += 1;
-            counts[1] += usize::from(day.is_short() && !taken);
-        } else if day.dropped.is_empty() && !day.bucket.is_subset(&union(day.files())) {
+            counts[1] += usize::from(history.is_short() && !taken);
+        } else if history.dropped.is_empty() && !history.bucket.is_subset(&union(history.files())) {
             counts[2] += 1;
             counts[3] += usize::from(taken);
         }
@@ -297,16 +357,33 @@ fn judge(n: u64) -> [usize; 4] {
     counts
 }
 
-fn at(readings: &BTreeSet<i64>) -> RecordBatch {
-    let row = |minute: &i64| (days_ago(OLD) + minute * 60_000_000, 1, 1.5_f64.powi(i32::try_from(*minute).unwrap()));
+/// How many days ago the first day was: the second one is in the same week, as rollups count them.
+fn first_day() -> i64 {
+    if (days_ago(OLD) / DAY).rem_euclid(7) == 6 { OLD + 1 } else { OLD }
+}
+
+fn at(readings: &Readings) -> RecordBatch {
+    let first = days_ago(first_day());
+    let row = |r: &Reading| {
+        let time = first + i64::try_from(r.day).unwrap() * DAY + r.minute * 60_000_000;
+        (time, r.device, 1.5_f64.powi(i32::try_from(r.minute).unwrap()))
+    };
     batch(&readings.iter().map(row).collect::<Vec<_>>())
 }
 
-/// What the engine says after the history `seed`: whether the day was dropped.
+/// What the engine says after the history `seed`: whether the days were dropped.
 async fn engine(seed: u64) -> bool {
-    let day = Day::new(seed);
-    let [Step::Append(first), Step::Refresh, steps @ ..] = &day.steps[..] else { panic!("{:?}", day.steps) };
-    let store = refreshed_table(&[days(&[0], 0, &[1]), at(first)]).await;
+    let history = History::new(seed);
+    let [Step::Append(first), Step::Refresh, steps @ ..] = &history.steps[..] else { panic!("{:?}", history.steps) };
+    // A day's bucket has one of the days, and the model has both in one.
+    let rollups = [("r_week", "7 days"), ("r_day", "1 day")];
+    let rollups = &rollups[..3 - history.days];
+    let store = refreshed_rollups(rollups, &[days(&[0], 0, &[1]), at(first)]).await;
+    let ages = [first_day(), first_day() - 1];
+    let replace = async |kind: (&str, bool), gone: &[usize], new: &Readings| {
+        let new = if new.is_empty() { vec![] } else { vec![at(new)] };
+        replace_as(&store, &ages[..history.days], kind, |i| gone.contains(&i), &new).await;
+    };
     for step in steps {
         match step {
             Step::Append(readings) => {
@@ -314,32 +391,26 @@ async fn engine(seed: u64) -> bool {
                 t.append(&[at(readings)], no_maintenance()).await.unwrap();
                 crate::flush().await;
             }
-            Step::TakeFile(gone) => replace(&store, "delete", |i| i == *gone, &[]).await,
-            Step::Rewrite(gone, rest) => {
-                let rest = if rest.is_empty() { vec![] } else { vec![at(rest)] };
-                replace(&store, "overwrite", |i| gone.contains(&i), &rest).await;
-            }
+            Step::Take(gone) => replace(("delete", false), gone, &Readings::new()).await,
+            Step::Rewrite(gone, rest) => replace(("overwrite", false), gone, rest).await,
             Step::Refresh => refresh(&store).await,
-            Step::Compact(merged, readings, keeps_index) => {
-                let merges = |i| merged.contains(&i);
-                let readings = if readings.is_empty() { vec![] } else { vec![at(readings)] };
-                compact(&store, *keeps_index, merges, &readings).await;
-            }
-            Step::Drop(n) => drop_files(&store, |i| i < *n).await,
+            Step::Compact(merged, readings, keeps_index) => replace(("replace", *keeps_index), merged, readings).await,
+            Step::Drop(gone) => replace(("delete", true), gone, &Readings::new()).await,
             Step::ExpireTo(n) => expire_to(&store, *n).await,
         }
     }
     let t = reopen(&store).table("iot.r").await.unwrap();
-    assert_eq!(t.last_value_index().is_some(), day.snapshots.last().unwrap().has_index, "{seed}: {:?}", day.steps);
+    let has_index = history.snapshots.last().unwrap().has_index;
+    assert_eq!(t.last_value_index().is_some(), has_index, "{seed}: {:?}", history.steps);
     without_record(&store).await;
-    is_taken_for_dropped(&store).await
+    is_taken(&store, &rollups.iter().map(|(name, _)| *name).collect::<Vec<_>>()).await
 }
 
 /// Runs `of_each_kind` of the first `n` histories through the engine.
 async fn compare(n: u64, of_each_kind: usize) {
     let mut kinds = BTreeMap::<_, Vec<u64>>::new();
     for seed in 0..n {
-        let kind = kinds.entry(Day::new(seed).kind()).or_default();
+        let kind = kinds.entry(History::new(seed).kind()).or_default();
         if kind.len() < of_each_kind {
             kind.push(seed);
         }
@@ -347,12 +418,12 @@ async fn compare(n: u64, of_each_kind: usize) {
     let seeds: Vec<_> = kinds.into_values().flatten().collect();
     assert!(seeds.len() > 60 * of_each_kind, "{}", seeds.len());
     let runs = seeds.into_iter().map(|seed| async move { (seed, tokio::spawn(engine(seed)).await.unwrap()) });
-    let mut runs = futures::stream::iter(runs).buffer_unordered(16);
+    let mut runs = futures::stream::iter(runs).buffer_unordered(half_of_the_cores());
     let mut wrong = vec![];
     while let Some((seed, taken)) = runs.next().await {
-        let day = Day::new(seed);
-        if taken != day.is_taken_for_dropped(None) {
-            wrong.push(format!("{seed}: {taken}, {:?}", day.steps));
+        let history = History::new(seed);
+        if taken != history.is_taken_for_dropped(None) {
+            wrong.push(format!("{seed}: {taken}, {:?}", history.steps));
         }
     }
     assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
@@ -360,7 +431,7 @@ async fn compare(n: u64, of_each_kind: usize) {
 
 #[test]
 fn few_histories_hide_a_drop() {
-    let [at_stake, lost, deleted, taken] = judge(20_000);
+    let [at_stake, lost, deleted, taken] = judge(20_000, None);
     assert!(at_stake > 4_000 && lost * 1_000 < at_stake, "{lost} of {at_stake}");
     assert!(deleted > 4_000 && taken * 4 < deleted, "{taken} of {deleted}");
 }
@@ -375,5 +446,6 @@ async fn the_engine_decides_as_the_model() {
 async fn the_engine_decides_as_the_model_in_many_histories() {
     compare(300_000, 20).await;
     // These numbers are in spec 27.
-    assert_eq!(judge(300_000), [64_390, 13, 107_220, 19_298]);
+    assert_eq!(judge(300_000, None), [66_658, 15, 94_360, 14_140]);
+    assert_eq!(judge(300_000, Some(Part::DropsLeaveLaterFiles))[1], 2_932);
 }
