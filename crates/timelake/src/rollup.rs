@@ -808,11 +808,12 @@ async fn nothing_tells(
     if buckets.is_empty() || !crate::query::has_time_in(rollup, vec![buckets]).await? {
         return Ok(None);
     }
-    let table = record_dropped(raw, end).await?;
+    let (table, is_ours) = record_dropped(raw, end).await?;
     if table.contract().dropped_before.is_none_or(|before| before < end) {
         return Err(Error::Conflict(format!("{}: another writer removed partitions of it just now", raw.name())));
     }
-    Ok(Some(FirstRecord { table, refilled: vec![chunk.label(chunk.value(end - 1)?)] }))
+    let refilled = if is_ours { vec![chunk.label(chunk.value(end - 1)?)] } else { vec![] };
+    Ok(Some(FirstRecord { table, refilled }))
 }
 
 /// What a refresh computes from.
