@@ -166,8 +166,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   ([#370](https://github.com/polythings/timelake/issues/370)). So that maintenance compares the rows with what the
   rollups count: a partition that only has rows from after its end, and fewer than they count, was dropped, and its
   buckets stay. The report names it in `partitions_taken_for_dropped`. `timelake upgrade` records what was dropped, too.
-  Run one of the two before you change the retention: with only a few late readings, or without a `count(*)` in the
-  rollups, some dropped partitions can't be told from others.
+  Run one of the two before you change the retention: a dropped partition still isn't found if 0.7.0 has refreshed a
+  rollup with the late readings, if there are as many as were dropped, or if no rollup has a `count(*)`.
 - Maintenance dropped partitions before it refreshed the rollups, so rows that no refresh had seen yet were missing from
   the rollups for good. It now refreshes first. If a rollup can't be refreshed, the partitions whose rows it lacks stay,
   and the raw table grows until a refresh works; the error says which, and what to do.
