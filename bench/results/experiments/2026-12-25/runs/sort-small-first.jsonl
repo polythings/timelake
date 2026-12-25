@@ -1,0 +1,721 @@
+{"kind": "meta", "machine": "c8gd.2xlarge", "started": "2026-12-25T13:19:29Z", "before": "43e52e43d8d4c602ece4d1ac5ea5b4e9aa95765d", "after": "aa0ff8b7922aa98243161da890b9016affde4b2d"}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 1, "us": 8.25, "p90_us": 8.38}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 10, "us": 9.57, "p90_us": 9.7}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 50, "us": 11.03, "p90_us": 11.18}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 100, "us": 13.4, "p90_us": 13.56}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 127, "us": 14.42, "p90_us": 14.67}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 128, "us": 14.44, "p90_us": 14.6}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 200, "us": 17.45, "p90_us": 17.65}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 500, "us": 27.32, "p90_us": 27.57}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 1000, "us": 43.45, "p90_us": 43.91}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 2000, "us": 98.53, "p90_us": 100.6}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 1, "us": 8.34, "p90_us": 8.5}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 10, "us": 9.65, "p90_us": 9.79}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 50, "us": 13.42, "p90_us": 13.6}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 100, "us": 18.17, "p90_us": 18.33}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 127, "us": 20.87, "p90_us": 21.05}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 128, "us": 21.13, "p90_us": 21.31}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 200, "us": 29.46, "p90_us": 29.67}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 500, "us": 63.36, "p90_us": 63.95}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 1000, "us": 129.63, "p90_us": 130.66}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 2000, "us": 305.28, "p90_us": 310.27}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 1, "us": 8.35, "p90_us": 8.5}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 10, "us": 9.54, "p90_us": 9.68}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 50, "us": 13.4, "p90_us": 13.55}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 100, "us": 18.72, "p90_us": 18.92}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 127, "us": 21.63, "p90_us": 21.82}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 128, "us": 21.49, "p90_us": 21.66}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 200, "us": 30.43, "p90_us": 30.61}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 500, "us": 68.67, "p90_us": 69.15}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 1000, "us": 136.15, "p90_us": 137.12}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 2000, "us": 314.89, "p90_us": 319.17}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 1, "us": 8.33, "p90_us": 8.46}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 10, "us": 9.59, "p90_us": 9.73}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 50, "us": 11.31, "p90_us": 11.46}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 100, "us": 13.67, "p90_us": 13.84}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 127, "us": 14.68, "p90_us": 14.83}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 128, "us": 14.64, "p90_us": 14.8}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 200, "us": 17.94, "p90_us": 18.11}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 500, "us": 28.21, "p90_us": 28.5}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 1000, "us": 45.67, "p90_us": 46.01}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 2000, "us": 101.98, "p90_us": 103.95}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 1, "us": 8.34, "p90_us": 8.47}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 10, "us": 9.73, "p90_us": 9.87}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 50, "us": 13.0, "p90_us": 13.15}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 100, "us": 18.05, "p90_us": 18.21}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 127, "us": 21.73, "p90_us": 21.91}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 128, "us": 21.22, "p90_us": 21.4}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 200, "us": 29.19, "p90_us": 29.38}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 500, "us": 74.19, "p90_us": 75.18}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 1000, "us": 179.74, "p90_us": 182.62}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 2000, "us": 416.31, "p90_us": 422.37}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "two days", "rows": 1, "us": 8.34, "p90_us": 8.48}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "two days", "rows": 10, "us": 11.81, "p90_us": 11.95}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "two days", "rows": 50, "us": 15.27, "p90_us": 15.44}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "two days", "rows": 100, "us": 21.21, "p90_us": 21.43}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "two days", "rows": 127, "us": 23.64, "p90_us": 23.84}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "two days", "rows": 128, "us": 24.02, "p90_us": 24.23}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "two days", "rows": 200, "us": 32.15, "p90_us": 32.36}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "two days", "rows": 500, "us": 66.91, "p90_us": 67.21}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "two days", "rows": 1000, "us": 138.44, "p90_us": 139.14}
+{"build": "before", "round": 1, "kind": "small", "rows_like": "two days", "rows": 2000, "us": 315.11, "p90_us": 319.0}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 1, "us": 5.12, "p90_us": 5.22}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 10, "us": 6.63, "p90_us": 6.74}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 50, "us": 7.58, "p90_us": 7.7}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 100, "us": 8.74, "p90_us": 8.85}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 127, "us": 9.5, "p90_us": 9.62}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 128, "us": 9.46, "p90_us": 9.58}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 200, "us": 11.2, "p90_us": 11.32}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 500, "us": 18.34, "p90_us": 18.46}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 1000, "us": 30.08, "p90_us": 30.25}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "a reading of each series", "rows": 2000, "us": 52.98, "p90_us": 53.23}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 1, "us": 5.13, "p90_us": 5.27}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 10, "us": 23.1, "p90_us": 23.37}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 50, "us": 26.65, "p90_us": 26.91}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 100, "us": 31.54, "p90_us": 31.87}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 127, "us": 34.44, "p90_us": 34.77}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 128, "us": 33.17, "p90_us": 33.61}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 200, "us": 38.6, "p90_us": 39.14}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 500, "us": 62.0, "p90_us": 62.79}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 1000, "us": 98.61, "p90_us": 99.97}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "each series once, random order", "rows": 2000, "us": 197.98, "p90_us": 201.01}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 1, "us": 5.06, "p90_us": 5.14}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 10, "us": 6.64, "p90_us": 6.74}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 50, "us": 26.9, "p90_us": 27.28}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 100, "us": 32.22, "p90_us": 32.74}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 127, "us": 35.25, "p90_us": 35.55}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 128, "us": 29.89, "p90_us": 30.29}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 200, "us": 33.22, "p90_us": 33.9}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 500, "us": 44.97, "p90_us": 45.79}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 1000, "us": 64.32, "p90_us": 64.85}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "10 series, in turns", "rows": 2000, "us": 125.46, "p90_us": 127.97}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 1, "us": 5.03, "p90_us": 5.11}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 10, "us": 6.56, "p90_us": 6.7}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 50, "us": 7.63, "p90_us": 7.74}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 100, "us": 9.1, "p90_us": 9.21}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 127, "us": 9.84, "p90_us": 9.97}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 128, "us": 9.7, "p90_us": 9.83}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 200, "us": 11.93, "p90_us": 12.07}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 500, "us": 19.37, "p90_us": 19.52}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 1000, "us": 31.73, "p90_us": 31.87}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "one series, in order", "rows": 2000, "us": 56.45, "p90_us": 56.74}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 1, "us": 5.06, "p90_us": 5.14}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 10, "us": 23.11, "p90_us": 23.41}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 50, "us": 26.38, "p90_us": 26.68}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 100, "us": 31.49, "p90_us": 31.96}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 127, "us": 35.23, "p90_us": 35.66}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 128, "us": 33.88, "p90_us": 34.39}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 200, "us": 39.92, "p90_us": 40.44}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 500, "us": 78.73, "p90_us": 79.91}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 1000, "us": 136.49, "p90_us": 138.95}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "random series and times", "rows": 2000, "us": 261.1, "p90_us": 267.36}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "two days", "rows": 1, "us": 5.09, "p90_us": 5.17}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "two days", "rows": 10, "us": 25.26, "p90_us": 25.57}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "two days", "rows": 50, "us": 28.71, "p90_us": 29.06}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "two days", "rows": 100, "us": 34.78, "p90_us": 35.18}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "two days", "rows": 127, "us": 37.35, "p90_us": 37.98}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "two days", "rows": 128, "us": 33.0, "p90_us": 33.77}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "two days", "rows": 200, "us": 36.8, "p90_us": 37.44}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "two days", "rows": 500, "us": 49.75, "p90_us": 50.8}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "two days", "rows": 1000, "us": 70.53, "p90_us": 71.86}
+{"build": "after", "round": 1, "kind": "small", "rows_like": "two days", "rows": 2000, "us": 133.93, "p90_us": 136.38}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 1, "us": 5.11, "p90_us": 5.2}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 10, "us": 6.65, "p90_us": 6.8}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 50, "us": 7.71, "p90_us": 7.84}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 100, "us": 8.7, "p90_us": 8.83}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 127, "us": 9.34, "p90_us": 9.49}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 128, "us": 9.41, "p90_us": 9.54}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 200, "us": 11.27, "p90_us": 11.41}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 500, "us": 18.33, "p90_us": 18.49}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 1000, "us": 29.86, "p90_us": 30.04}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 2000, "us": 53.01, "p90_us": 53.3}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 1, "us": 5.11, "p90_us": 5.24}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 10, "us": 22.79, "p90_us": 23.05}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 50, "us": 26.65, "p90_us": 26.93}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 100, "us": 31.53, "p90_us": 31.89}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 127, "us": 34.15, "p90_us": 34.49}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 128, "us": 32.73, "p90_us": 33.2}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 200, "us": 38.52, "p90_us": 38.91}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 500, "us": 61.71, "p90_us": 62.43}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 1000, "us": 98.86, "p90_us": 100.2}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 2000, "us": 196.59, "p90_us": 199.43}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 1, "us": 5.06, "p90_us": 5.14}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 10, "us": 6.48, "p90_us": 6.59}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 50, "us": 26.71, "p90_us": 26.99}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 100, "us": 32.16, "p90_us": 32.52}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 127, "us": 34.91, "p90_us": 35.27}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 128, "us": 29.7, "p90_us": 30.13}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 200, "us": 32.99, "p90_us": 33.64}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 500, "us": 45.29, "p90_us": 46.32}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 1000, "us": 64.44, "p90_us": 65.06}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 2000, "us": 125.16, "p90_us": 129.29}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 1, "us": 5.06, "p90_us": 5.16}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 10, "us": 6.57, "p90_us": 6.68}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 50, "us": 7.69, "p90_us": 7.82}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 100, "us": 9.0, "p90_us": 9.13}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 127, "us": 9.8, "p90_us": 9.92}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 128, "us": 9.76, "p90_us": 9.89}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 200, "us": 11.78, "p90_us": 11.9}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 500, "us": 19.16, "p90_us": 19.29}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 1000, "us": 31.74, "p90_us": 31.88}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 2000, "us": 56.51, "p90_us": 56.72}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 1, "us": 5.04, "p90_us": 5.12}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 10, "us": 22.98, "p90_us": 23.26}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 50, "us": 26.31, "p90_us": 26.61}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 100, "us": 31.5, "p90_us": 31.86}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 127, "us": 34.86, "p90_us": 35.3}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 128, "us": 33.6, "p90_us": 34.03}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 200, "us": 39.49, "p90_us": 39.93}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 500, "us": 78.63, "p90_us": 79.73}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 1000, "us": 136.38, "p90_us": 138.93}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 2000, "us": 261.36, "p90_us": 267.39}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "two days", "rows": 1, "us": 5.07, "p90_us": 5.19}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "two days", "rows": 10, "us": 25.23, "p90_us": 25.5}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "two days", "rows": 50, "us": 28.79, "p90_us": 29.09}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "two days", "rows": 100, "us": 34.96, "p90_us": 35.33}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "two days", "rows": 127, "us": 37.14, "p90_us": 37.52}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "two days", "rows": 128, "us": 32.7, "p90_us": 33.16}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "two days", "rows": 200, "us": 36.68, "p90_us": 37.31}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "two days", "rows": 500, "us": 49.86, "p90_us": 50.74}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "two days", "rows": 1000, "us": 70.68, "p90_us": 71.94}
+{"build": "after", "round": 2, "kind": "small", "rows_like": "two days", "rows": 2000, "us": 134.25, "p90_us": 138.16}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 1, "us": 8.32, "p90_us": 8.44}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 10, "us": 9.73, "p90_us": 9.91}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 50, "us": 11.18, "p90_us": 11.32}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 100, "us": 13.58, "p90_us": 13.74}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 127, "us": 14.53, "p90_us": 14.68}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 128, "us": 14.47, "p90_us": 14.62}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 200, "us": 17.45, "p90_us": 17.64}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 500, "us": 27.47, "p90_us": 27.73}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 1000, "us": 43.74, "p90_us": 44.15}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "a reading of each series", "rows": 2000, "us": 97.27, "p90_us": 99.02}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 1, "us": 8.39, "p90_us": 8.5}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 10, "us": 9.76, "p90_us": 9.87}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 50, "us": 13.43, "p90_us": 13.57}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 100, "us": 18.42, "p90_us": 18.6}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 127, "us": 21.35, "p90_us": 21.53}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 128, "us": 21.18, "p90_us": 21.36}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 200, "us": 29.65, "p90_us": 29.95}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 500, "us": 63.19, "p90_us": 63.65}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 1000, "us": 129.41, "p90_us": 130.63}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "each series once, random order", "rows": 2000, "us": 312.56, "p90_us": 318.22}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 1, "us": 8.44, "p90_us": 8.57}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 10, "us": 9.71, "p90_us": 9.85}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 50, "us": 13.52, "p90_us": 13.68}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 100, "us": 19.04, "p90_us": 19.21}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 127, "us": 21.76, "p90_us": 21.92}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 128, "us": 21.68, "p90_us": 21.88}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 200, "us": 30.52, "p90_us": 30.69}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 500, "us": 69.39, "p90_us": 69.85}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 1000, "us": 136.63, "p90_us": 137.56}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "10 series, in turns", "rows": 2000, "us": 318.68, "p90_us": 324.31}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 1, "us": 8.46, "p90_us": 8.58}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 10, "us": 9.76, "p90_us": 9.89}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 50, "us": 11.4, "p90_us": 11.54}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 100, "us": 13.74, "p90_us": 13.9}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 127, "us": 14.92, "p90_us": 15.08}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 128, "us": 14.88, "p90_us": 15.05}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 200, "us": 18.05, "p90_us": 18.21}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 500, "us": 28.51, "p90_us": 28.82}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 1000, "us": 45.56, "p90_us": 45.91}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "one series, in order", "rows": 2000, "us": 105.43, "p90_us": 110.42}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 1, "us": 8.38, "p90_us": 8.5}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 10, "us": 9.89, "p90_us": 10.02}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 50, "us": 13.21, "p90_us": 13.36}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 100, "us": 18.17, "p90_us": 18.38}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 127, "us": 21.83, "p90_us": 22.0}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 128, "us": 21.47, "p90_us": 21.66}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 200, "us": 29.1, "p90_us": 29.36}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 500, "us": 74.46, "p90_us": 75.23}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 1000, "us": 177.67, "p90_us": 180.44}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "random series and times", "rows": 2000, "us": 415.73, "p90_us": 422.44}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "two days", "rows": 1, "us": 8.39, "p90_us": 8.52}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "two days", "rows": 10, "us": 12.02, "p90_us": 12.19}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "two days", "rows": 50, "us": 15.5, "p90_us": 15.65}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "two days", "rows": 100, "us": 21.4, "p90_us": 21.59}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "two days", "rows": 127, "us": 23.73, "p90_us": 23.96}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "two days", "rows": 128, "us": 24.2, "p90_us": 24.42}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "two days", "rows": 200, "us": 32.45, "p90_us": 32.67}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "two days", "rows": 500, "us": 67.06, "p90_us": 67.42}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "two days", "rows": 1000, "us": 138.57, "p90_us": 139.65}
+{"build": "before", "round": 2, "kind": "small", "rows_like": "two days", "rows": 2000, "us": 320.63, "p90_us": 325.2}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 1, "us": 8.25, "p90_us": 8.39}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 10, "us": 9.65, "p90_us": 9.8}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 50, "us": 11.15, "p90_us": 11.3}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 100, "us": 13.78, "p90_us": 13.97}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 127, "us": 14.58, "p90_us": 14.76}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 128, "us": 14.52, "p90_us": 14.7}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 200, "us": 17.54, "p90_us": 17.76}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 500, "us": 27.41, "p90_us": 27.9}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 1000, "us": 43.89, "p90_us": 44.95}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 2000, "us": 98.51, "p90_us": 100.79}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 1, "us": 8.46, "p90_us": 8.64}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 10, "us": 10.02, "p90_us": 10.17}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 50, "us": 13.59, "p90_us": 13.76}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 100, "us": 18.23, "p90_us": 18.41}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 127, "us": 21.12, "p90_us": 21.32}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 128, "us": 21.17, "p90_us": 21.41}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 200, "us": 29.67, "p90_us": 29.88}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 500, "us": 63.09, "p90_us": 63.57}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 1000, "us": 128.67, "p90_us": 129.52}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 2000, "us": 305.02, "p90_us": 310.19}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 1, "us": 8.33, "p90_us": 8.46}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 10, "us": 9.62, "p90_us": 9.76}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 50, "us": 13.51, "p90_us": 13.66}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 100, "us": 18.82, "p90_us": 18.98}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 127, "us": 21.89, "p90_us": 22.06}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 128, "us": 21.72, "p90_us": 21.92}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 200, "us": 30.6, "p90_us": 30.78}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 500, "us": 68.84, "p90_us": 69.16}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 1000, "us": 136.69, "p90_us": 137.68}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 2000, "us": 315.41, "p90_us": 320.35}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 1, "us": 8.43, "p90_us": 8.6}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 10, "us": 9.83, "p90_us": 9.99}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 50, "us": 11.3, "p90_us": 11.46}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 100, "us": 13.86, "p90_us": 14.02}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 127, "us": 14.75, "p90_us": 14.91}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 128, "us": 14.84, "p90_us": 15.08}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 200, "us": 17.76, "p90_us": 17.95}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 500, "us": 28.16, "p90_us": 28.45}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 1000, "us": 45.5, "p90_us": 45.87}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 2000, "us": 101.38, "p90_us": 103.23}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 1, "us": 8.38, "p90_us": 8.52}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 10, "us": 9.82, "p90_us": 9.97}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 50, "us": 13.15, "p90_us": 13.34}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 100, "us": 18.07, "p90_us": 18.24}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 127, "us": 21.82, "p90_us": 21.99}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 128, "us": 21.27, "p90_us": 21.49}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 200, "us": 29.19, "p90_us": 29.41}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 500, "us": 73.92, "p90_us": 75.17}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 1000, "us": 178.66, "p90_us": 181.92}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 2000, "us": 418.09, "p90_us": 424.87}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "two days", "rows": 1, "us": 8.34, "p90_us": 8.48}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "two days", "rows": 10, "us": 11.99, "p90_us": 12.19}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "two days", "rows": 50, "us": 15.28, "p90_us": 15.44}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "two days", "rows": 100, "us": 21.1, "p90_us": 21.28}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "two days", "rows": 127, "us": 23.81, "p90_us": 24.04}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "two days", "rows": 128, "us": 24.13, "p90_us": 24.34}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "two days", "rows": 200, "us": 32.07, "p90_us": 32.28}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "two days", "rows": 500, "us": 66.94, "p90_us": 67.26}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "two days", "rows": 1000, "us": 138.46, "p90_us": 139.19}
+{"build": "before", "round": 3, "kind": "small", "rows_like": "two days", "rows": 2000, "us": 315.51, "p90_us": 319.88}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 1, "us": 5.05, "p90_us": 5.14}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 10, "us": 6.57, "p90_us": 6.68}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 50, "us": 7.55, "p90_us": 7.68}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 100, "us": 8.68, "p90_us": 8.8}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 127, "us": 9.27, "p90_us": 9.39}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 128, "us": 9.32, "p90_us": 9.45}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 200, "us": 11.34, "p90_us": 11.47}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 500, "us": 18.37, "p90_us": 18.51}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 1000, "us": 30.07, "p90_us": 30.23}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "a reading of each series", "rows": 2000, "us": 53.21, "p90_us": 53.49}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 1, "us": 5.01, "p90_us": 5.11}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 10, "us": 22.89, "p90_us": 23.18}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 50, "us": 26.52, "p90_us": 26.77}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 100, "us": 31.35, "p90_us": 31.88}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 127, "us": 34.3, "p90_us": 34.94}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 128, "us": 32.77, "p90_us": 33.29}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 200, "us": 38.5, "p90_us": 39.12}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 500, "us": 61.69, "p90_us": 62.68}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 1000, "us": 98.95, "p90_us": 101.03}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "each series once, random order", "rows": 2000, "us": 198.04, "p90_us": 201.25}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 1, "us": 5.01, "p90_us": 5.09}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 10, "us": 6.68, "p90_us": 6.78}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 50, "us": 26.72, "p90_us": 27.04}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 100, "us": 32.15, "p90_us": 32.63}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 127, "us": 34.94, "p90_us": 35.39}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 128, "us": 29.86, "p90_us": 30.2}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 200, "us": 32.91, "p90_us": 33.58}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 500, "us": 45.06, "p90_us": 46.15}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 1000, "us": 64.6, "p90_us": 65.35}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "10 series, in turns", "rows": 2000, "us": 126.92, "p90_us": 130.59}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 1, "us": 5.02, "p90_us": 5.11}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 10, "us": 6.56, "p90_us": 6.67}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 50, "us": 7.65, "p90_us": 7.77}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 100, "us": 9.07, "p90_us": 9.2}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 127, "us": 9.73, "p90_us": 9.85}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 128, "us": 9.77, "p90_us": 9.9}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 200, "us": 11.89, "p90_us": 12.03}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 500, "us": 19.39, "p90_us": 19.53}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 1000, "us": 31.94, "p90_us": 32.1}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "one series, in order", "rows": 2000, "us": 56.58, "p90_us": 56.8}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 1, "us": 5.1, "p90_us": 5.19}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 10, "us": 22.79, "p90_us": 23.1}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 50, "us": 26.12, "p90_us": 26.41}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 100, "us": 31.43, "p90_us": 32.18}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 127, "us": 34.89, "p90_us": 35.38}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 128, "us": 33.59, "p90_us": 34.07}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 200, "us": 39.64, "p90_us": 40.34}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 500, "us": 78.65, "p90_us": 79.94}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 1000, "us": 136.04, "p90_us": 139.08}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "random series and times", "rows": 2000, "us": 261.12, "p90_us": 267.38}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "two days", "rows": 1, "us": 5.07, "p90_us": 5.15}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "two days", "rows": 10, "us": 25.21, "p90_us": 25.53}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "two days", "rows": 50, "us": 28.66, "p90_us": 29.07}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "two days", "rows": 100, "us": 34.64, "p90_us": 35.26}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "two days", "rows": 127, "us": 36.98, "p90_us": 37.59}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "two days", "rows": 128, "us": 32.68, "p90_us": 33.58}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "two days", "rows": 200, "us": 36.64, "p90_us": 37.89}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "two days", "rows": 500, "us": 49.64, "p90_us": 50.88}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "two days", "rows": 1000, "us": 70.48, "p90_us": 71.94}
+{"build": "after", "round": 3, "kind": "small", "rows_like": "two days", "rows": 2000, "us": 131.89, "p90_us": 135.54}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 1, "us": 5.07, "p90_us": 5.15}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 10, "us": 6.57, "p90_us": 6.67}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 50, "us": 7.58, "p90_us": 7.71}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 100, "us": 8.71, "p90_us": 8.86}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 127, "us": 9.3, "p90_us": 9.44}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 128, "us": 9.36, "p90_us": 9.5}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 200, "us": 11.2, "p90_us": 11.34}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 500, "us": 18.24, "p90_us": 18.37}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 1000, "us": 29.96, "p90_us": 30.12}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 2000, "us": 53.03, "p90_us": 53.3}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 1, "us": 5.12, "p90_us": 5.25}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 10, "us": 23.18, "p90_us": 23.44}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 50, "us": 26.84, "p90_us": 27.18}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 100, "us": 31.7, "p90_us": 32.08}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 127, "us": 34.56, "p90_us": 35.0}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 128, "us": 33.04, "p90_us": 33.48}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 200, "us": 38.73, "p90_us": 39.22}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 500, "us": 61.94, "p90_us": 62.86}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 1000, "us": 98.77, "p90_us": 100.22}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 2000, "us": 197.22, "p90_us": 200.42}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 1, "us": 5.06, "p90_us": 5.19}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 10, "us": 6.56, "p90_us": 6.68}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 50, "us": 26.93, "p90_us": 27.24}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 100, "us": 32.18, "p90_us": 32.64}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 127, "us": 35.17, "p90_us": 35.52}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 128, "us": 29.65, "p90_us": 30.03}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 200, "us": 33.06, "p90_us": 33.72}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 500, "us": 45.1, "p90_us": 46.23}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 1000, "us": 64.14, "p90_us": 65.25}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 2000, "us": 125.1, "p90_us": 128.22}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 1, "us": 5.15, "p90_us": 5.25}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 10, "us": 6.64, "p90_us": 6.75}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 50, "us": 7.92, "p90_us": 8.04}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 100, "us": 9.25, "p90_us": 9.37}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 127, "us": 9.82, "p90_us": 9.95}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 128, "us": 9.78, "p90_us": 9.92}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 200, "us": 12.0, "p90_us": 12.16}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 500, "us": 19.29, "p90_us": 19.45}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 1000, "us": 31.83, "p90_us": 32.0}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 2000, "us": 56.51, "p90_us": 56.81}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 1, "us": 5.12, "p90_us": 5.25}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 10, "us": 23.02, "p90_us": 23.29}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 50, "us": 26.28, "p90_us": 26.58}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 100, "us": 31.39, "p90_us": 31.75}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 127, "us": 35.23, "p90_us": 35.65}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 128, "us": 33.68, "p90_us": 34.12}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 200, "us": 39.71, "p90_us": 40.23}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 500, "us": 78.54, "p90_us": 79.45}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 1000, "us": 135.51, "p90_us": 138.83}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 2000, "us": 257.82, "p90_us": 264.3}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "two days", "rows": 1, "us": 5.06, "p90_us": 5.19}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "two days", "rows": 10, "us": 25.14, "p90_us": 25.45}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "two days", "rows": 50, "us": 28.7, "p90_us": 29.05}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "two days", "rows": 100, "us": 34.77, "p90_us": 35.29}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "two days", "rows": 127, "us": 37.26, "p90_us": 38.43}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "two days", "rows": 128, "us": 33.24, "p90_us": 33.87}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "two days", "rows": 200, "us": 36.73, "p90_us": 38.4}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "two days", "rows": 500, "us": 49.9, "p90_us": 51.41}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "two days", "rows": 1000, "us": 70.56, "p90_us": 72.01}
+{"build": "after", "round": 4, "kind": "small", "rows_like": "two days", "rows": 2000, "us": 131.7, "p90_us": 134.79}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 1, "us": 8.21, "p90_us": 8.33}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 10, "us": 9.61, "p90_us": 9.76}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 50, "us": 11.05, "p90_us": 11.18}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 100, "us": 13.54, "p90_us": 13.72}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 127, "us": 14.42, "p90_us": 14.59}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 128, "us": 14.43, "p90_us": 14.56}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 200, "us": 17.32, "p90_us": 17.51}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 500, "us": 27.4, "p90_us": 27.68}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 1000, "us": 43.41, "p90_us": 43.87}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "a reading of each series", "rows": 2000, "us": 97.84, "p90_us": 100.08}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 1, "us": 8.27, "p90_us": 8.45}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 10, "us": 9.87, "p90_us": 9.99}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 50, "us": 13.33, "p90_us": 13.46}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 100, "us": 18.18, "p90_us": 18.33}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 127, "us": 21.13, "p90_us": 21.32}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 128, "us": 21.08, "p90_us": 21.23}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 200, "us": 29.43, "p90_us": 29.66}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 500, "us": 63.53, "p90_us": 64.07}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 1000, "us": 128.91, "p90_us": 129.61}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "each series once, random order", "rows": 2000, "us": 304.7, "p90_us": 309.24}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 1, "us": 8.29, "p90_us": 8.42}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 10, "us": 9.6, "p90_us": 9.72}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 50, "us": 13.42, "p90_us": 13.56}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 100, "us": 18.7, "p90_us": 18.89}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 127, "us": 21.61, "p90_us": 21.76}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 128, "us": 21.54, "p90_us": 21.7}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 200, "us": 30.41, "p90_us": 30.63}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 500, "us": 68.75, "p90_us": 69.11}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 1000, "us": 135.74, "p90_us": 136.56}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "10 series, in turns", "rows": 2000, "us": 318.32, "p90_us": 322.87}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 1, "us": 8.36, "p90_us": 8.52}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 10, "us": 9.63, "p90_us": 9.76}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 50, "us": 11.35, "p90_us": 11.49}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 100, "us": 13.75, "p90_us": 13.93}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 127, "us": 14.69, "p90_us": 14.85}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 128, "us": 14.82, "p90_us": 14.98}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 200, "us": 17.83, "p90_us": 18.02}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 500, "us": 27.97, "p90_us": 28.27}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 1000, "us": 45.63, "p90_us": 46.05}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "one series, in order", "rows": 2000, "us": 105.19, "p90_us": 109.75}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 1, "us": 8.36, "p90_us": 8.52}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 10, "us": 9.81, "p90_us": 9.94}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 50, "us": 13.17, "p90_us": 13.29}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 100, "us": 17.92, "p90_us": 18.07}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 127, "us": 21.78, "p90_us": 21.93}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 128, "us": 21.55, "p90_us": 21.73}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 200, "us": 29.35, "p90_us": 29.53}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 500, "us": 75.34, "p90_us": 76.13}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 1000, "us": 181.94, "p90_us": 184.08}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "random series and times", "rows": 2000, "us": 422.11, "p90_us": 427.81}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "two days", "rows": 1, "us": 8.37, "p90_us": 8.53}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "two days", "rows": 10, "us": 11.93, "p90_us": 12.1}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "two days", "rows": 50, "us": 15.32, "p90_us": 15.47}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "two days", "rows": 100, "us": 21.2, "p90_us": 21.4}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "two days", "rows": 127, "us": 23.53, "p90_us": 23.72}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "two days", "rows": 128, "us": 24.18, "p90_us": 24.39}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "two days", "rows": 200, "us": 32.14, "p90_us": 32.42}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "two days", "rows": 500, "us": 67.03, "p90_us": 67.37}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "two days", "rows": 1000, "us": 138.28, "p90_us": 138.85}
+{"build": "before", "round": 4, "kind": "small", "rows_like": "two days", "rows": 2000, "us": 314.17, "p90_us": 318.46}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 1, "us": 8.27, "p90_us": 8.46}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 10, "us": 9.66, "p90_us": 9.8}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 50, "us": 11.09, "p90_us": 11.22}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 100, "us": 13.62, "p90_us": 13.82}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 127, "us": 14.5, "p90_us": 14.65}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 128, "us": 14.46, "p90_us": 14.66}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 200, "us": 17.38, "p90_us": 17.55}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 500, "us": 27.42, "p90_us": 27.66}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 1000, "us": 43.56, "p90_us": 44.06}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 2000, "us": 97.48, "p90_us": 99.15}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 1, "us": 8.27, "p90_us": 8.39}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 10, "us": 9.72, "p90_us": 9.85}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 50, "us": 13.97, "p90_us": 14.14}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 100, "us": 18.19, "p90_us": 18.35}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 127, "us": 20.98, "p90_us": 21.16}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 128, "us": 21.14, "p90_us": 21.31}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 200, "us": 29.66, "p90_us": 29.85}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 500, "us": 62.83, "p90_us": 63.19}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 1000, "us": 129.31, "p90_us": 130.16}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 2000, "us": 306.44, "p90_us": 310.08}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 1, "us": 8.34, "p90_us": 8.45}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 10, "us": 9.58, "p90_us": 9.71}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 50, "us": 13.39, "p90_us": 13.54}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 100, "us": 18.89, "p90_us": 19.09}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 127, "us": 21.61, "p90_us": 21.8}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 128, "us": 21.51, "p90_us": 21.68}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 200, "us": 30.57, "p90_us": 30.75}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 500, "us": 69.97, "p90_us": 70.37}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 1000, "us": 137.0, "p90_us": 137.78}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 2000, "us": 315.99, "p90_us": 319.92}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 1, "us": 8.24, "p90_us": 8.36}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 10, "us": 9.59, "p90_us": 9.72}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 50, "us": 11.36, "p90_us": 11.51}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 100, "us": 13.68, "p90_us": 13.86}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 127, "us": 14.64, "p90_us": 14.78}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 128, "us": 14.83, "p90_us": 14.99}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 200, "us": 17.75, "p90_us": 17.9}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 500, "us": 28.39, "p90_us": 28.67}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 1000, "us": 45.52, "p90_us": 45.91}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 2000, "us": 102.02, "p90_us": 104.44}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 1, "us": 8.33, "p90_us": 8.44}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 10, "us": 9.75, "p90_us": 9.88}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 50, "us": 13.07, "p90_us": 13.22}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 100, "us": 18.16, "p90_us": 18.36}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 127, "us": 21.82, "p90_us": 22.03}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 128, "us": 21.2, "p90_us": 21.42}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 200, "us": 29.29, "p90_us": 29.52}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 500, "us": 75.42, "p90_us": 76.3}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 1000, "us": 181.58, "p90_us": 184.5}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 2000, "us": 420.53, "p90_us": 425.97}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "two days", "rows": 1, "us": 8.35, "p90_us": 8.46}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "two days", "rows": 10, "us": 11.95, "p90_us": 12.09}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "two days", "rows": 50, "us": 15.38, "p90_us": 15.55}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "two days", "rows": 100, "us": 21.19, "p90_us": 21.4}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "two days", "rows": 127, "us": 23.44, "p90_us": 23.63}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "two days", "rows": 128, "us": 24.09, "p90_us": 24.3}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "two days", "rows": 200, "us": 32.39, "p90_us": 32.64}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "two days", "rows": 500, "us": 67.29, "p90_us": 67.66}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "two days", "rows": 1000, "us": 139.06, "p90_us": 140.19}
+{"build": "before", "round": 5, "kind": "small", "rows_like": "two days", "rows": 2000, "us": 316.9, "p90_us": 321.39}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 1, "us": 5.18, "p90_us": 5.28}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 10, "us": 6.6, "p90_us": 6.74}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 50, "us": 7.59, "p90_us": 7.74}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 100, "us": 8.79, "p90_us": 8.93}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 127, "us": 9.47, "p90_us": 9.61}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 128, "us": 9.41, "p90_us": 9.55}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 200, "us": 11.2, "p90_us": 11.34}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 500, "us": 18.48, "p90_us": 18.62}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 1000, "us": 30.36, "p90_us": 30.54}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "a reading of each series", "rows": 2000, "us": 53.39, "p90_us": 53.75}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 1, "us": 5.04, "p90_us": 5.13}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 10, "us": 23.01, "p90_us": 23.35}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 50, "us": 26.71, "p90_us": 27.05}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 100, "us": 31.58, "p90_us": 31.96}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 127, "us": 34.32, "p90_us": 34.78}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 128, "us": 32.99, "p90_us": 33.43}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 200, "us": 38.6, "p90_us": 39.08}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 500, "us": 62.09, "p90_us": 62.9}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 1000, "us": 99.08, "p90_us": 100.49}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "each series once, random order", "rows": 2000, "us": 198.92, "p90_us": 202.96}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 1, "us": 5.14, "p90_us": 5.27}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 10, "us": 6.52, "p90_us": 6.67}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 50, "us": 26.85, "p90_us": 27.14}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 100, "us": 32.2, "p90_us": 32.55}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 127, "us": 35.14, "p90_us": 35.52}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 128, "us": 30.07, "p90_us": 30.56}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 200, "us": 33.27, "p90_us": 33.69}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 500, "us": 45.29, "p90_us": 45.83}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 1000, "us": 64.37, "p90_us": 65.66}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "10 series, in turns", "rows": 2000, "us": 126.57, "p90_us": 129.3}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 1, "us": 5.15, "p90_us": 5.25}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 10, "us": 6.57, "p90_us": 6.69}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 50, "us": 7.86, "p90_us": 7.99}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 100, "us": 9.13, "p90_us": 9.25}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 127, "us": 9.75, "p90_us": 9.89}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 128, "us": 9.58, "p90_us": 9.7}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 200, "us": 11.7, "p90_us": 11.84}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 500, "us": 19.47, "p90_us": 19.61}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 1000, "us": 31.83, "p90_us": 32.0}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "one series, in order", "rows": 2000, "us": 56.93, "p90_us": 57.25}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 1, "us": 5.1, "p90_us": 5.19}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 10, "us": 23.12, "p90_us": 23.45}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 50, "us": 26.57, "p90_us": 26.97}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 100, "us": 31.55, "p90_us": 31.93}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 127, "us": 35.29, "p90_us": 35.61}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 128, "us": 33.92, "p90_us": 34.3}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 200, "us": 39.97, "p90_us": 40.69}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 500, "us": 78.64, "p90_us": 80.58}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 1000, "us": 137.82, "p90_us": 140.65}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "random series and times", "rows": 2000, "us": 264.06, "p90_us": 269.57}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "two days", "rows": 1, "us": 5.02, "p90_us": 5.12}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "two days", "rows": 10, "us": 25.29, "p90_us": 25.75}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "two days", "rows": 50, "us": 28.81, "p90_us": 29.36}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "two days", "rows": 100, "us": 34.72, "p90_us": 35.37}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "two days", "rows": 127, "us": 37.34, "p90_us": 38.41}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "two days", "rows": 128, "us": 32.88, "p90_us": 33.72}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "two days", "rows": 200, "us": 36.93, "p90_us": 38.17}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "two days", "rows": 500, "us": 49.81, "p90_us": 50.96}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "two days", "rows": 1000, "us": 70.39, "p90_us": 72.49}
+{"build": "after", "round": 5, "kind": "small", "rows_like": "two days", "rows": 2000, "us": 136.26, "p90_us": 139.53}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 1, "us": 5.07, "p90_us": 5.16}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 10, "us": 6.75, "p90_us": 6.88}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 50, "us": 7.66, "p90_us": 7.79}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 100, "us": 8.91, "p90_us": 9.03}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 127, "us": 9.49, "p90_us": 9.61}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 128, "us": 9.43, "p90_us": 9.56}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 200, "us": 11.35, "p90_us": 11.48}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 500, "us": 18.48, "p90_us": 18.63}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 1000, "us": 29.9, "p90_us": 30.07}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 2000, "us": 53.07, "p90_us": 53.33}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 1, "us": 5.09, "p90_us": 5.18}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 10, "us": 23.0, "p90_us": 23.29}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 50, "us": 26.46, "p90_us": 26.74}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 100, "us": 31.35, "p90_us": 31.71}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 127, "us": 33.96, "p90_us": 34.34}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 128, "us": 32.69, "p90_us": 33.13}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 200, "us": 38.46, "p90_us": 38.95}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 500, "us": 61.64, "p90_us": 62.41}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 1000, "us": 98.53, "p90_us": 99.86}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 2000, "us": 197.19, "p90_us": 200.3}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 1, "us": 5.09, "p90_us": 5.18}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 10, "us": 6.64, "p90_us": 6.75}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 50, "us": 26.95, "p90_us": 27.21}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 100, "us": 32.12, "p90_us": 32.54}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 127, "us": 35.15, "p90_us": 35.58}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 128, "us": 29.73, "p90_us": 30.14}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 200, "us": 33.06, "p90_us": 33.45}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 500, "us": 44.89, "p90_us": 45.4}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 1000, "us": 64.05, "p90_us": 64.78}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 2000, "us": 126.09, "p90_us": 128.72}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 1, "us": 5.04, "p90_us": 5.12}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 10, "us": 6.64, "p90_us": 6.75}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 50, "us": 7.87, "p90_us": 7.99}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 100, "us": 9.15, "p90_us": 9.26}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 127, "us": 9.88, "p90_us": 9.99}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 128, "us": 9.91, "p90_us": 10.03}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 200, "us": 11.99, "p90_us": 12.11}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 500, "us": 19.46, "p90_us": 19.6}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 1000, "us": 31.88, "p90_us": 32.05}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 2000, "us": 56.96, "p90_us": 57.19}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 1, "us": 5.06, "p90_us": 5.17}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 10, "us": 22.8, "p90_us": 23.06}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 50, "us": 26.1, "p90_us": 26.36}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 100, "us": 31.31, "p90_us": 31.67}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 127, "us": 35.07, "p90_us": 35.47}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 128, "us": 33.7, "p90_us": 34.16}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 200, "us": 39.59, "p90_us": 39.99}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 500, "us": 78.49, "p90_us": 79.94}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 1000, "us": 138.05, "p90_us": 140.57}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 2000, "us": 258.85, "p90_us": 264.66}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "two days", "rows": 1, "us": 5.06, "p90_us": 5.15}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "two days", "rows": 10, "us": 24.95, "p90_us": 25.25}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "two days", "rows": 50, "us": 28.52, "p90_us": 28.87}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "two days", "rows": 100, "us": 34.57, "p90_us": 35.1}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "two days", "rows": 127, "us": 36.99, "p90_us": 37.4}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "two days", "rows": 128, "us": 32.85, "p90_us": 33.45}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "two days", "rows": 200, "us": 36.69, "p90_us": 37.26}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "two days", "rows": 500, "us": 49.58, "p90_us": 50.48}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "two days", "rows": 1000, "us": 70.24, "p90_us": 71.65}
+{"build": "after", "round": 6, "kind": "small", "rows_like": "two days", "rows": 2000, "us": 132.73, "p90_us": 135.23}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 1, "us": 8.29, "p90_us": 8.47}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 10, "us": 9.65, "p90_us": 9.79}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 50, "us": 11.05, "p90_us": 11.19}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 100, "us": 13.56, "p90_us": 13.75}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 127, "us": 14.66, "p90_us": 14.87}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 128, "us": 14.5, "p90_us": 14.65}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 200, "us": 17.47, "p90_us": 17.69}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 500, "us": 27.55, "p90_us": 27.78}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 1000, "us": 43.7, "p90_us": 44.15}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "a reading of each series", "rows": 2000, "us": 102.25, "p90_us": 104.41}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 1, "us": 8.3, "p90_us": 8.41}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 10, "us": 9.68, "p90_us": 9.8}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 50, "us": 13.3, "p90_us": 13.46}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 100, "us": 18.15, "p90_us": 18.36}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 127, "us": 20.99, "p90_us": 21.17}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 128, "us": 21.13, "p90_us": 21.33}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 200, "us": 29.23, "p90_us": 29.41}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 500, "us": 63.16, "p90_us": 63.58}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 1000, "us": 129.03, "p90_us": 129.57}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "each series once, random order", "rows": 2000, "us": 305.99, "p90_us": 311.06}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 1, "us": 8.3, "p90_us": 8.42}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 10, "us": 9.62, "p90_us": 9.75}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 50, "us": 13.43, "p90_us": 13.57}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 100, "us": 18.59, "p90_us": 18.76}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 127, "us": 21.64, "p90_us": 21.86}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 128, "us": 21.61, "p90_us": 21.76}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 200, "us": 30.33, "p90_us": 30.49}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 500, "us": 68.73, "p90_us": 69.04}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 1000, "us": 134.25, "p90_us": 135.06}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "10 series, in turns", "rows": 2000, "us": 315.6, "p90_us": 320.94}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 1, "us": 8.27, "p90_us": 8.39}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 10, "us": 9.63, "p90_us": 9.76}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 50, "us": 11.16, "p90_us": 11.32}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 100, "us": 13.76, "p90_us": 13.97}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 127, "us": 14.82, "p90_us": 14.99}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 128, "us": 14.92, "p90_us": 15.11}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 200, "us": 17.72, "p90_us": 17.87}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 500, "us": 28.21, "p90_us": 28.5}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 1000, "us": 45.44, "p90_us": 45.81}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "one series, in order", "rows": 2000, "us": 101.76, "p90_us": 103.96}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 1, "us": 8.23, "p90_us": 8.36}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 10, "us": 9.77, "p90_us": 9.89}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 50, "us": 13.02, "p90_us": 13.17}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 100, "us": 18.1, "p90_us": 18.27}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 127, "us": 22.0, "p90_us": 22.17}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 128, "us": 21.44, "p90_us": 21.61}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 200, "us": 29.35, "p90_us": 29.59}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 500, "us": 73.83, "p90_us": 74.55}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 1000, "us": 177.35, "p90_us": 180.07}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "random series and times", "rows": 2000, "us": 418.94, "p90_us": 426.0}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "two days", "rows": 1, "us": 8.31, "p90_us": 8.43}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "two days", "rows": 10, "us": 11.87, "p90_us": 12.02}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "two days", "rows": 50, "us": 15.32, "p90_us": 15.47}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "two days", "rows": 100, "us": 21.21, "p90_us": 21.4}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "two days", "rows": 127, "us": 23.81, "p90_us": 24.0}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "two days", "rows": 128, "us": 23.98, "p90_us": 24.31}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "two days", "rows": 200, "us": 32.31, "p90_us": 32.55}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "two days", "rows": 500, "us": 67.32, "p90_us": 67.75}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "two days", "rows": 1000, "us": 138.29, "p90_us": 138.85}
+{"build": "before", "round": 6, "kind": "small", "rows_like": "two days", "rows": 2000, "us": 314.16, "p90_us": 319.44}
