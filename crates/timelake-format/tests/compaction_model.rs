@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use timelake_format::maintain::{MaintainOptions, MergeGroup, PieceFile, PieceStep, Pieces, PlanFile, compaction_plan};
 use timelake_format::{Contract, property};
 
-const HISTORIES: u64 = 500;
+const HISTORIES: u64 = 700;
 const STEPS: u64 = 40;
 const KEYS: u64 = 40;
 const TARGET: u64 = 100 << 20;
@@ -147,7 +147,8 @@ impl Table {
         let files = group.iter().map(|f| PieceFile {
             sequence_number: f.sequence_number,
             memory: usize::try_from(f.size * (1 + self.random.below(3))).unwrap(),
-            rows: usize::try_from(f.size * (1 + self.random.below(5))).unwrap(),
+            // Of one in four, the footer doesn't tell.
+            rows: self.random.below(4).checked_sub(1).map(|n| usize::try_from(f.size * (1 + 2 * n)).unwrap()),
             size: f.size,
             // Without a sort order by the key, no footer counts, but most files are in order.
             to_sort: !f.sorted,

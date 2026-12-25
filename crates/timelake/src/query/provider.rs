@@ -1016,7 +1016,8 @@ mod tests {
                 .unwrap()
         };
         let hour = 3_600_000_000;
-        let first: Vec<_> = (0..12).map(|i| (T0 + i64::from(i) * hour / 4, i % 2, f64::from(i))).collect();
+        // A query is answered from the states of a rollup only if each stands for many rows.
+        let first: Vec<_> = (0..400).map(|i| (T0 + i64::from(i) * hour / 100, i % 2, f64::from(i % 40))).collect();
         let first = rows(&first);
         let options = TableOptions { series_key: [a, b, c].map(String::from).to_vec(), ..opts() };
         let table = faulty_lake().0.create_table("iot.r", &first.schema(), options).await.unwrap();

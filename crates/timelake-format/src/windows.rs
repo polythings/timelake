@@ -1,5 +1,5 @@
 //! Reading a row group a window of rows at a time, for compaction (spec 19). It does no I/O: the caller fetches the
-//! compressed bytes ([`RowGroup::range`]).
+//! compressed bytes ([`Windows::ranges`]).
 //!
 //! A merge reads many files at once. A Parquet reader of all their columns would hold a decompressor, a page, and the
 //! dictionary of each column of each file, for as long as it reads: far more than the rows need if there are many
@@ -17,12 +17,17 @@ use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
 };
-use parquet::basic::Type as PhysicalType;
+use parquet::basic::{Encoding, Type as PhysicalType};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
 use parquet::file::reader::{ChunkReader, Length};
 
 use crate::error::WriteResult;
+
+/// Columns with no more than this many bytes between them are fetched with one request, and those bytes too.
+const GAP_BYTES: u64 = 1 << 20;
+/// How long a text is taken to be if the footer doesn't tell.
+const TEXT_BYTES: u64 = 64;
 
 /// How large a window may be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,10 +84,14 @@ impl Windows {
         usize::try_from(self.arrow_bytes(group).div_ceil(rows)).unwrap_or(usize::MAX)
     }
 
-    /// About how much all rows take in Arrow's format.
-    pub fn all_rows(&self) -> usize {
-        let bytes = (0..self.row_groups()).map(|group| self.arrow_bytes(group)).sum::<u64>();
-        usize::try_from(bytes).unwrap_or(usize::MAX)
+    /// About how much all rows take in Arrow's format. `None` if the footer doesn't tell.
+    pub fn all_rows(&self) -> Option<usize> {
+        let told = |chunk: &ColumnChunkMetaData| {
+            chunk.column_type() != PhysicalType::BYTE_ARRAY || text_bytes(chunk).is_some()
+        };
+        let known = (0..self.row_groups()).all(|group| self.chunks(group).all(told));
+        let bytes = || (0..self.row_groups()).map(|group| self.arrow_bytes(group)).sum::<u64>();
+        known.then(|| usize::try_from(bytes()).unwrap_or(usize::MAX))
     }
 
     fn arrow_bytes(&self, group: usize) -> u64 {
@@ -95,19 +104,28 @@ impl Windows {
         self.metadata.metadata().num_row_groups()
     }
 
-    /// The part of the file to fetch for a row group: from the first to the last of the columns to read. `None` if there
-    /// is nothing to read.
-    pub fn range(&self, group: usize) -> Option<Range<u64>> {
+    /// The parts of the file to fetch for a row group, in order: the columns to read, and what is between them if that
+    /// is little.
+    pub fn ranges(&self, group: usize) -> Vec<Range<u64>> {
         let ranges = self.chunks(group).map(ColumnChunkMetaData::byte_range).map(|(start, len)| start..start + len);
-        ranges.reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+        let mut ranges: Vec<_> = ranges.collect();
+        ranges.sort_unstable_by_key(|range| range.start);
+        ranges.dedup_by(|next, range| {
+            let near = next.start <= range.end.saturating_add(GAP_BYTES);
+            if near {
+                range.end = range.end.max(next.end);
+            }
+            near
+        });
+        ranges
     }
 
-    /// The rows of a row group, given the bytes of its [`Self::range`].
-    pub fn read(&self, group: usize, bytes: Bytes) -> RowGroupReader {
-        let offset = self.range(group).map_or(0, |range| range.start);
+    /// The rows of a row group, given the bytes of each of its [`Self::ranges`].
+    pub fn read(&self, group: usize, bytes: Vec<Bytes>) -> RowGroupReader {
         let rows = usize::try_from(self.group(group).num_rows()).unwrap_or(0);
-        let part = Part { offset, bytes };
-        RowGroupReader { windows: self.clone(), group, part, next: 0, rows }
+        let offsets = self.ranges(group).into_iter().map(|range| range.start);
+        let parts = Parts(offsets.zip(bytes).collect());
+        RowGroupReader { windows: self.clone(), group, parts, next: 0, rows }
     }
 
     /// The bytes that reading takes at once: the compressed bytes of a row group, and the rows of two windows, since a
@@ -118,7 +136,7 @@ impl Windows {
 
     fn memory_of(&self, group: usize) -> usize {
         let rows = usize::try_from(self.group(group).num_rows()).unwrap_or(0).min(2 * self.rows);
-        let fetched = self.range(group).map_or(0, |range| range.end - range.start);
+        let fetched: u64 = self.ranges(group).iter().map(|range| range.end - range.start).sum();
         rows.saturating_mul(self.row_bytes).saturating_add(usize::try_from(fetched).unwrap_or(usize::MAX))
     }
 
@@ -139,15 +157,24 @@ fn arrow_bytes(chunk: &ColumnChunkMetaData, rows: u64) -> u64 {
         PhysicalType::INT32 | PhysicalType::FLOAT => 4,
         PhysicalType::INT64 | PhysicalType::INT96 | PhysicalType::DOUBLE => 8,
         PhysicalType::FIXED_LEN_BYTE_ARRAY => u64::try_from(chunk.column_descr().type_length()).unwrap_or(16).max(16),
-        // An offset, and the text or bytes. The footer says how many these are if the writer counted them. Without
-        // that, a dictionary hides them, but its values can't be longer than the whole chunk.
+        // An offset, and the text or bytes.
         PhysicalType::BYTE_ARRAY => {
-            let bytes = chunk.unencoded_byte_array_data_bytes().unwrap_or(chunk.uncompressed_size()).unsigned_abs();
-            4 + bytes.div_ceil(values.max(1))
+            let guess = || chunk.uncompressed_size().unsigned_abs().max(TEXT_BYTES * values);
+            4 + text_bytes(chunk).unwrap_or_else(guess).div_ceil(values.max(1))
         }
     };
     // Which values are null.
     width * values + rows.div_ceil(8)
+}
+
+/// How long the texts of a column chunk are together, if the footer tells: the writer has counted them, or they are
+/// stored as they are. The size of a chunk with a dictionary says nothing, since it has a repeated text once.
+fn text_bytes(chunk: &ColumnChunkMetaData) -> Option<u64> {
+    let shortened = |encoding| {
+        matches!(encoding, Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY | Encoding::DELTA_BYTE_ARRAY)
+    };
+    let stored = || (!chunk.encodings().any(shortened)).then(|| chunk.uncompressed_size());
+    chunk.unencoded_byte_array_data_bytes().or_else(stored).map(i64::unsigned_abs)
 }
 
 /// The rows of a row group in batches of a window ([`Windows::read`]).
@@ -155,7 +182,7 @@ fn arrow_bytes(chunk: &ColumnChunkMetaData, rows: u64) -> u64 {
 pub struct RowGroupReader {
     windows: Windows,
     group: usize,
-    part: Part,
+    parts: Parts,
     next: usize,
     rows: usize,
 }
@@ -182,7 +209,7 @@ impl RowGroupReader {
         let metadata = self.windows.metadata.clone();
         let columns = ProjectionMask::leaves(metadata.parquet_schema(), leaves.iter().copied());
         let selection = RowSelection::from(vec![RowSelector::skip(self.next), RowSelector::select(rows)]);
-        ParquetRecordBatchReaderBuilder::new_with_metadata(self.part.clone(), metadata)
+        ParquetRecordBatchReaderBuilder::new_with_metadata(self.parts.clone(), metadata)
             .with_projection(columns)
             .with_row_groups(vec![self.group])
             .with_row_selection(selection)
@@ -203,36 +230,35 @@ impl Iterator for RowGroupReader {
         // After an error there is nothing more to read.
         self.next = if window.is_ok() { self.next + rows } else { self.rows };
         if self.next == self.rows {
-            self.part.bytes = Bytes::new();
+            self.parts = Parts::default();
         }
         Some(window)
     }
 }
 
-/// A part of a file, as a Parquet chunk reader: reads must fall in it.
-#[derive(Clone, Debug)]
-struct Part {
-    offset: u64,
-    bytes: Bytes,
-}
+/// Parts of a file in order, each with its place, as a Parquet chunk reader: a read must fall in one of them.
+#[derive(Clone, Debug, Default)]
+struct Parts(Arc<[(u64, Bytes)]>);
 
-impl Part {
-    /// The bytes from `start` on.
+impl Parts {
+    /// The bytes from `start` on, up to the end of the part.
     fn from(&self, start: u64) -> Result<Bytes, ParquetError> {
-        let from = start.checked_sub(self.offset).and_then(|from| usize::try_from(from).ok());
-        let from = from.filter(|from| *from <= self.bytes.len());
-        let from = from.ok_or_else(|| ParquetError::General(format!("byte {start} is outside of what was fetched")))?;
-        Ok(self.bytes.slice(from..))
+        let part = self.0.iter().rfind(|(offset, _)| *offset <= start);
+        let from = part.and_then(|(offset, bytes)| Some((usize::try_from(start - offset).ok()?, bytes)));
+        match from {
+            Some((from, bytes)) if from <= bytes.len() => Ok(bytes.slice(from..)),
+            _ => Err(ParquetError::General(format!("byte {start} is outside of what was fetched"))),
+        }
     }
 }
 
-impl Length for Part {
+impl Length for Parts {
     fn len(&self) -> u64 {
-        self.offset + self.bytes.len() as u64
+        self.0.last().map_or(0, |(offset, bytes)| offset + bytes.len() as u64)
     }
 }
 
-impl ChunkReader for Part {
+impl ChunkReader for Parts {
     type T = bytes::buf::Reader<Bytes>;
 
     fn get_read(&self, start: u64) -> Result<Self::T, ParquetError> {
@@ -313,9 +339,10 @@ mod tests {
         assert_eq!(WindowSize { rows: 1, bytes: 0 }.rows_of(5), 1);
     }
 
-    fn fetch(file: &Bytes, windows: &Windows, group: usize) -> Bytes {
-        let range = windows.range(group).unwrap_or(0..0);
-        file.slice(usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap())
+    fn fetch(file: &Bytes, windows: &Windows, group: usize) -> Vec<Bytes> {
+        let part =
+            |range: &Range<u64>| file.slice(usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap());
+        windows.ranges(group).iter().map(part).collect()
     }
 
     fn read(file: &Bytes, windows: &Windows) -> Vec<RecordBatch> {
@@ -346,11 +373,76 @@ mod tests {
         assert_eq!(batches[0].schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>(), ["pair", "few"]);
         assert_eq!(batches[2].column(1).as_ref(), rows.column(2).slice(1500, 1000).as_ref());
         // From the first of them to the last: neither the numbers before nor the text and what follows.
-        let (some, all) = (some.range(0).unwrap(), windows(&file, &ALL, 1000).range(0).unwrap());
-        assert!(all.start < some.start && some.end < all.end);
+        let (some, all) = (some.ranges(0), windows(&file, &ALL, 1000).ranges(0));
+        assert_eq!((some.len(), all.len()), (1, 1));
+        assert!(all[0].start < some[0].start && some[0].end < all[0].end);
 
         let none = windows(&file, &[], 1000);
-        assert_eq!((none.range(0), read(&file, &none).iter().map(RecordBatch::num_rows).sum()), (None, 4000));
+        assert_eq!((none.ranges(0), read(&file, &none).iter().map(RecordBatch::num_rows).sum()), (vec![], 4000));
+    }
+
+    /// Columns at both ends of a wide table are fetched, and held, without what is between them.
+    #[test]
+    fn columns_far_apart_are_fetched_on_their_own() {
+        const ROWS: usize = 3000;
+        let mixed = |i: usize| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let first: ArrayRef = Arc::new(Int32Array::from_iter_values((0..ROWS).map(|i| i32::try_from(i).unwrap())));
+        let wide: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..ROWS).map(|i| (0..50).map(|j| format!("{:016x}", mixed(i * 50 + j))).collect::<String>()),
+        ));
+        let last: ArrayRef = Arc::new(Float64Array::from_iter_values((0..ROWS).map(|i| i as f64)));
+        let rows =
+            RecordBatch::try_from_iter([("first", first), ("wide", wide), ("near", last.clone()), ("last", last)]);
+        let rows = rows.unwrap();
+        let file = file(&rows);
+        let ends = windows(&file, &["first", "last"], 1000);
+        assert_eq!(ends.ranges(0).len(), 2);
+        let batches = read(&file, &ends);
+        let read = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+        assert_eq!(read.columns(), [rows.column(0).clone(), rows.column(3).clone()]);
+        assert_eq!(windows(&file, &["near", "last"], 1000).ranges(0).len(), 1);
+        let all = windows(&file, &["first", "wide", "last"], 1000);
+        assert_eq!(all.ranges(0).len(), 1);
+        assert!(ends.memory() * 20 < all.memory(), "{} of {}", ends.memory(), all.memory());
+    }
+
+    /// `file` with a footer from a writer that doesn't count how long its texts are.
+    fn without_text_bytes(file: &Bytes) -> ArrowReaderMetadata {
+        let metadata = ArrowReaderMetadata::load(file, ArrowReaderOptions::default()).unwrap();
+        let mut metadata = metadata.metadata().as_ref().clone().into_builder();
+        let groups = metadata.take_row_groups().into_iter().map(|group| {
+            let mut group = group.into_builder();
+            let columns = group.take_columns().into_iter();
+            let columns = columns.map(|c| c.into_builder().set_unencoded_byte_array_data_bytes(None).build().unwrap());
+            group.set_column_metadata(columns.collect()).build().unwrap()
+        });
+        let groups = groups.collect();
+        let metadata = metadata.set_row_groups(groups).build();
+        ArrowReaderMetadata::try_new(Arc::new(metadata), ArrowReaderOptions::default()).unwrap()
+    }
+
+    /// If a footer doesn't say how long texts are, a dictionary hides it.
+    #[test]
+    fn the_size_of_texts_can_be_unknown() {
+        let name = |i: usize| format!("{:050}", i % 100);
+        let names: ArrayRef = Arc::new(StringArray::from_iter_values((0..4000).map(name)));
+        let rows = RecordBatch::try_from_iter([("text", names)]).unwrap();
+        let written = |dictionary| {
+            let properties = WriterProperties::builder().set_dictionary_enabled(dictionary).build();
+            let mut writer = ArrowWriter::try_new(vec![], rows.schema(), Some(properties)).unwrap();
+            writer.write(&rows).unwrap();
+            Bytes::from(writer.into_inner().unwrap())
+        };
+        let size = WindowSize { rows: 1000, bytes: usize::MAX };
+        let (short, plain) = (written(true), written(false));
+        for (file, told) in [(&short, false), (&plain, true)] {
+            let counted = windows(file, &["text"], 1000);
+            assert_eq!(counted.all_rows(), Some(4000 * 54 + 500));
+            let uncounted = Windows::new(without_text_bytes(file), &ProjectionMask::all(), size);
+            assert_eq!(uncounted.all_rows().is_some(), told);
+            assert!(uncounted.row_bytes() >= counted.row_bytes(), "{}", uncounted.row_bytes());
+        }
+        assert!(short.len() * 10 < plain.len());
     }
 
     /// What the footer says beforehand is what reading takes: the compressed row group, and two windows.
@@ -365,7 +457,8 @@ mod tests {
             };
             let largest = read(&file, &windows).iter().map(taken).max().unwrap();
             // The largest row group has 1,500 rows.
-            let taken = fetch(&file, &windows, 0).len() + (2 * largest).min(largest * 1500 / size);
+            let fetched: usize = fetch(&file, &windows, 0).iter().map(Bytes::len).sum();
+            let taken = fetched + (2 * largest).min(largest * 1500 / size);
             let said = windows.memory();
             assert!(said * 10 >= taken * 9 && said <= taken * 2, "{columns:?}, {size} rows: {said}, but took {taken}");
         }
@@ -376,8 +469,8 @@ mod tests {
     fn bytes_that_were_not_fetched_are_an_error() {
         let file = file(&rows(4000));
         let windows = windows(&file, &["numbers", "text"], 100);
-        let bytes = fetch(&file, &windows, 1);
-        let mut reader = windows.read(1, bytes.slice(..bytes.len() - 5000));
+        let bytes = fetch(&file, &windows, 1).remove(0);
+        let mut reader = windows.read(1, vec![bytes.slice(..bytes.len() - 5000)]);
         assert!(reader.by_ref().any(|window| window.is_err()));
         assert!(reader.next().is_none(), "and nothing follows");
     }

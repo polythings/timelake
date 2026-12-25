@@ -444,10 +444,10 @@ async fn rewrite<H: Host>(
     let mut pieces = Vec::with_capacity(files.len());
     for (e, input) in files.iter().zip(&inputs) {
         let known_sorted = c.in_key_order(e.file.sort_order_id, input.footer());
-        let to_sort = !order.is_empty() && !known_sorted && !input.is_in_order(host, table, &order).await?;
+        let to_sort = !order.is_empty() && !known_sorted && !input.is_in_order(host, table, (&order, memory)).await?;
         let (sequence_number, size) = (e.sequence_number, e.file.file_size);
-        let (memory, rows) = (input.memory(), input.all_rows());
-        pieces.push(PieceFile { sequence_number, size, memory, rows, to_sort, known_sorted });
+        let (held, rows) = (input.memory(), input.all_rows());
+        pieces.push(PieceFile { sequence_number, size, memory: held, rows, to_sort, known_sorted });
     }
     let mut pieces = Pieces::new(c, pieces, memory);
     loop {

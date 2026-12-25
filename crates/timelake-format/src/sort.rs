@@ -49,6 +49,9 @@ const KEEP_BYTES: usize = 8 << 20;
 /// each run.
 const BATCH_ROWS: usize = 1024;
 
+/// What the footer of a run may take without its buffer growing.
+const FOOTER_BYTES: usize = 32 << 10;
+
 /// Sorts rows in runs (see the module documentation).
 #[derive(Debug)]
 pub struct RunSorter {
@@ -161,18 +164,23 @@ impl UnsortedRun {
             .build();
         let properties = Arc::new(properties);
         let parquet_schema = ArrowSchemaConverter::new().convert(&self.schema)?;
-        let mut file = SerializedFileWriter::new(vec![], parquet_schema.root_schema_ptr(), properties.clone())?;
-        let mut group = file.next_row_group()?;
         let columns = columns_at_once(self.schema.fields().len(), |i| {
             let parts: Vec<&dyn Array> = self.batches.iter().map(|batch| batch.column(i).as_ref()).collect();
             let sorted = order.chunks(BATCH_ROWS).map(|places| Ok(interleave(&parts, places)?));
             encode_column(&properties, &self.schema.fields()[i], sorted)
         })?;
-        for chunk in columns.into_iter().flatten() {
+        drop(self.batches);
+        let chunks: Vec<_> = columns.into_iter().flatten().collect();
+        // Room for all of it from the start: a buffer that grows leaves holes in WebAssembly's memory.
+        let size: u64 = chunks.iter().map(|chunk| chunk.close().bytes_written).sum();
+        let file = Vec::with_capacity(usize::try_from(size + size / 16).unwrap_or(0) + FOOTER_BYTES);
+        let mut file = SerializedFileWriter::new(file, parquet_schema.root_schema_ptr(), properties)?;
+        let mut group = file.next_row_group()?;
+        for chunk in chunks {
             chunk.append_to_row_group(&mut group)?;
         }
         group.close()?;
-        let file = Bytes::from(file.into_inner()?);
+        let file = Bytes::from(file.into_inner()?.into_boxed_slice());
         let options = ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Required);
         let metadata = ArrowReaderMetadata::load(&file, options.with_schema(self.schema))?;
         let size = WindowSize { rows: BATCH_ROWS, bytes: usize::MAX };
@@ -254,10 +262,9 @@ impl SortedRun {
         match self {
             Self::Rows(batches) => RunRows::Rows(batches.into_iter()),
             Self::File { file, windows } => {
-                let range = windows.range(0).unwrap_or(0..0);
-                let part = |at: u64| usize::try_from(at).expect("the file is in memory");
-                let rows = windows.read(0, file.slice(part(range.start)..part(range.end)));
-                RunRows::File(rows, schema.clone())
+                let at = |at: u64| usize::try_from(at).expect("the file is in memory");
+                let parts = windows.ranges(0).into_iter().map(|range| file.slice(at(range.start)..at(range.end)));
+                RunRows::File(windows.read(0, parts.collect()), schema.clone())
             }
         }
     }

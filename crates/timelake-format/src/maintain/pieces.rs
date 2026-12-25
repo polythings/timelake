@@ -31,8 +31,8 @@ pub struct PieceFile {
     pub size: u64,
     /// The bytes that a merge holds of it if it's read as it is.
     pub memory: usize,
-    /// About how many bytes all its rows take in Arrow's format.
-    pub rows: usize,
+    /// About how many bytes all its rows take in Arrow's format, if its footer tells.
+    pub rows: Option<usize>,
     /// Whether its rows have to be sorted before they are merged.
     pub to_sort: bool,
     /// Whether its footer says that the rows are in the order of the key. Then it isn't worth rewriting on its own.
@@ -89,7 +89,7 @@ pub struct Pieces<'a> {
 impl<'a> Pieces<'a> {
     /// For `files` in commit order, in a table with `contract`. A merge may hold `memory` bytes of them.
     pub fn new(contract: &'a Contract, files: Vec<PieceFile>, memory: usize) -> Self {
-        let as_rows = |file: &PieceFile| if file.to_sort { file.rows } else { file.memory };
+        let as_rows = |file: &PieceFile| if file.to_sort { file.rows.unwrap_or(usize::MAX) } else { file.memory };
         let as_rows = files.iter().map(as_rows).fold(0, usize::saturating_add);
         let hold = if as_rows <= memory { Hold::Rows } else { Hold::Compressed };
         Self {
@@ -158,9 +158,8 @@ impl<'a> Pieces<'a> {
         self.ready.extend(held);
         self.needs_more_than = match (held, self.hold) {
             (None, Hold::Compressed) => Some(self.room),
-            // Its rows take more than its footer said. Compressed, they may fit.
             (None, Hold::Rows) => {
-                self.hold = Hold::Compressed;
+                self.compress();
                 None
             }
             (Some(_), _) => None,
@@ -171,6 +170,11 @@ impl<'a> Pieces<'a> {
     /// they are asked for.
     pub fn have_room(&self) -> bool {
         self.hold == Hold::Rows
+    }
+
+    /// The rows take more than the footers said. Compressed, they may fit.
+    pub fn compress(&mut self) {
+        self.hold = Hold::Compressed;
     }
 
     /// The files that stay as they are because merging them would take too much memory.
@@ -230,12 +234,12 @@ mod tests {
 
     /// A file to sort.
     fn unsorted(sequence_number: i64, size: u64) -> PieceFile {
-        PieceFile { sequence_number, size, memory: 0, rows: usize::MAX, to_sort: true, known_sorted: false }
+        PieceFile { sequence_number, size, memory: 0, rows: None, to_sort: true, known_sorted: false }
     }
 
     /// A file in the order of the key that takes next to nothing to read.
     fn sorted(sequence_number: i64, size: u64) -> PieceFile {
-        PieceFile { sequence_number, size, memory: 0, rows: usize::MAX, to_sort: false, known_sorted: true }
+        PieceFile { sequence_number, size, memory: 0, rows: None, to_sort: false, known_sorted: true }
     }
 
     /// One that takes `memory`.
@@ -347,7 +351,8 @@ mod tests {
     #[test]
     fn rows_are_compressed_if_there_is_no_room_for_them() {
         let c = contract();
-        let files = [PieceFile { rows: 50, ..unsorted(1, 10) }, read(2, 20), PieceFile { rows: 30, ..unsorted(3, 10) }];
+        let rows = |sequence_number, bytes| PieceFile { rows: Some(bytes), ..unsorted(sequence_number, 10) };
+        let files = [rows(1, 50), read(2, 20), rows(3, 30)];
         let sort = |file, room, hold| PieceStep::Sort { file, room, hold };
         let mut fit = Pieces::new(&c, files.to_vec(), 100);
         assert!(fit.have_room());

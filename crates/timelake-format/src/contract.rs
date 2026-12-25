@@ -226,8 +226,8 @@ pub struct Contract {
     /// Inline auto-maintenance rewrites a partition whole once the table holds data newer than the
     /// partition's end by this much (`None`: never).
     pub compact_cold_after: Option<Duration>,
-    /// The bytes of sorted rows that a merge may hold in memory, if it has files that aren't in the order of the key
-    /// (`None`: three times the target file size).
+    /// How many bytes a merge may hold of the files that it reads: a row group of one in the order of the key, and all
+    /// rows of any other (`None`: three times the target file size).
     pub compact_memory: Option<u64>,
     /// The Timelake reader removes copies of a `(series…, time)` when reading.
     pub read_dedup: bool,

@@ -24,7 +24,8 @@ const RUN_BYTES: usize = 16 << 20;
 /// What is decoded of an input at once: a page of the files written from WebAssembly.
 const WINDOW: WindowSize = WindowSize { rows: crate::file::WASM_DATA_PAGE_ROWS, bytes: 2 << 20 };
 
-/// One input of a compaction. It fetches a row group at a time, with one request, and decodes it in [`Windows`].
+/// One input of a compaction. It fetches a row group at a time, with one request unless other columns are between
+/// those that it reads, and decodes it in [`Windows`].
 pub(super) struct Input {
     path: String,
     pub(super) size: u64,
@@ -53,8 +54,8 @@ impl Input {
         self.windows.memory()
     }
 
-    /// About how much all rows take in Arrow's format.
-    pub(super) fn all_rows(&self) -> usize {
+    /// About how much all rows take in Arrow's format, if the footer tells.
+    pub(super) fn all_rows(&self) -> Option<usize> {
         self.windows.all_rows()
     }
 
@@ -91,17 +92,21 @@ impl Input {
         sorter.finish()
     }
 
-    /// Whether the rows are in the order of the key: reads its columns.
+    /// Whether the rows are in the order of the key: reads its columns. If they take more than `room` bytes, it doesn't
+    /// try, and says no.
     pub(super) async fn is_in_order<H: Host>(
         &self,
         host: &H,
         table: &TableState,
-        order: &[String],
+        (order, room): (&[String], usize),
     ) -> WriteResult<bool> {
         let indices = order.iter().map(|name| table.schema.index_of(name)).collect::<Result<Vec<_>, _>>()?;
         let schema = Arc::new(table.schema.project(&indices)?);
         let columns = key_columns(&self.metadata, order);
         let mut keys = self.again(Windows::new(self.metadata.clone(), &columns, WINDOW));
+        if keys.memory() > room {
+            return Ok(false);
+        }
         let mut check = OrderCheck::new(&schema)?;
         while let Some(batch) = keys.next_in_file(host, &schema).await? {
             if !check.goes_on(batch.columns())? {
@@ -128,10 +133,10 @@ impl Input {
             if self.next_group == self.windows.row_groups() {
                 return Ok(None);
             }
-            let bytes = match self.windows.range(self.next_group) {
-                Some(range) => Bytes::from(host.get_range(&self.path, range.start, range.end - range.start).await?),
-                None => Bytes::new(),
-            };
+            let mut bytes = vec![];
+            for range in self.windows.ranges(self.next_group) {
+                bytes.push(host.get_range(&self.path, range.start, range.end - range.start).await?.into());
+            }
             self.rows = Some(self.windows.read(self.next_group, bytes));
             self.next_group += 1;
         }

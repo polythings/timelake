@@ -24,9 +24,8 @@ const TIER_BASE_SHIFT: u32 = 16;
 const TIER_GROWTH: u64 = 4;
 /// A partition whose files total at most this many target sizes is rewritten whole.
 const REWRITE_WHOLE_PARTITION_TARGETS: u64 = 2;
-/// The most files one merge reads at once. A merge holds a part of each column of each file: a row group in the engine,
-/// and a window, a page, and the dictionary in WebAssembly. So this limits its memory, but not to a certain size
-/// (#448). A larger group is merged in parts, which later runs merge again.
+/// The most files one merge reads at once, which limits how many requests and footers it takes before it starts. What it
+/// holds of their rows is up to `compact-memory`. A larger group is merged in parts, which later runs merge again.
 pub const MAX_MERGE_INPUTS: usize = 24;
 /// How often a run plans retention or compaction, if other processes replace files it works on each time. Every plan of
 /// a compaction costs a rewrite; a run after that one starts with fewer files.

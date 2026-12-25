@@ -4,12 +4,12 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
-use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
@@ -411,7 +411,7 @@ struct Memory {
     /// A permit per file that is read: as many as one merge may read.
     inputs: Semaphore,
     /// A permit per [`Self::UNIT`] of `bytes`. A merge has as many as its files take, or all if it has files to sort,
-    /// since nobody knows how much those take.
+    /// since nobody knows how much those take. Before that, each check of a file's order has some while it reads.
     rows: Semaphore,
     /// How many bytes the files of a merge may hold.
     bytes: usize,
@@ -431,9 +431,27 @@ impl Memory {
     /// Waits until there is room for a merge of `files`.
     async fn room_for(&self, files: &[PieceFile]) -> SemaphorePermit<'_> {
         let bytes = files.iter().fold(0, |sum: usize, file| sum.saturating_add(file.memory));
-        let bytes = if files.iter().any(|file| file.to_sort) { self.bytes } else { bytes.min(self.bytes) };
-        let units = u32::try_from(Self::units(bytes)).expect("there are no more than that");
+        self.room(if files.iter().any(|file| file.to_sort) { self.bytes } else { bytes }).await
+    }
+
+    /// Waits until there is room for this many `bytes`, or until nothing else has any, if they are more than there is.
+    /// Whoever has room doesn't wait for more, so one can go on.
+    async fn room(&self, bytes: usize) -> SemaphorePermit<'_> {
+        let units = u32::try_from(Self::units(bytes.min(self.bytes))).expect("there are no more than that");
         self.rows.acquire_many(units).await.expect("the semaphore is never closed")
+    }
+}
+
+/// What the rows of files that are sorted at the same time may hold together, in Arrow's format.
+struct Together {
+    room: usize,
+    held: AtomicUsize,
+}
+
+impl Together {
+    /// Counts `bytes` more. Returns whether they still fit.
+    fn add(&self, bytes: usize) -> bool {
+        self.held.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes) <= self.room
     }
 }
 
@@ -482,15 +500,16 @@ async fn rewrite_partition<'a>(
         return Ok(Rewrite::Unmatched(unmatched));
     }
     let opened: Vec<Opened> = opened.into_iter().flatten().collect();
-    let checked: Vec<_> = files.iter().zip(&opened).map(|(e, file)| check_order(table, &order, e, file)).collect();
+    let checked: Vec<_> =
+        files.iter().zip(&opened).map(|(e, file)| check_order(table, (e, file), &order, memory)).collect();
     let checked = futures::future::try_join_all(checked).await?;
     let _room = memory.room_for(&checked).await;
     let mut pieces = Pieces::new(contract, checked.clone(), memory.bytes);
-    let mut sorted: Vec<Option<SortedRows>> = if pieces.have_room() {
-        sort_at_once(table, &opened, &checked, memory.bytes).await?
-    } else {
+    let at_once = if pieces.have_room() { sort_at_once(table, &opened, &checked, memory.bytes).await? } else { None };
+    let mut sorted = at_once.unwrap_or_else(|| {
+        pieces.compress();
         files.iter().map(|_| None).collect()
-    };
+    });
     let mut merged = vec![];
     loop {
         match pieces.next_step() {
@@ -498,9 +517,16 @@ async fn rewrite_partition<'a>(
                 sorted[..pieces.done()].fill_with(|| None);
                 let rows = match sorted[file].take() {
                     Some(rows) => Some(rows).filter(|rows| rows.held <= room),
-                    None => in_task(sort(opened[file].clone(), table.schema(), order.clone(), (room, hold))).await?,
+                    None => {
+                        let sorter = RunSorter::new(table.schema(), order.clone(), hold, RUN_BYTES, room);
+                        in_task(sort(opened[file].rows(table.schema()), sorter, None)).await?
+                    }
                 };
                 pieces.sorted(rows.as_ref().map(|rows| rows.held));
+                if rows.is_none() {
+                    // Nothing counts those that were sorted at once with this one.
+                    sorted.fill_with(|| None);
+                }
                 sorted[file] = rows;
             }
             PieceStep::Merge(inputs) => {
@@ -519,44 +545,57 @@ async fn rewrite_partition<'a>(
     Ok(Rewrite::Done(Rewritten { merged, files_too_large, more_to_compact: pieces.more_to_compact() }))
 }
 
-/// The rows of those of `files` that have to be sorted, held in Arrow's format. `None` for the others, and for a file
-/// whose rows take more than `room` bytes.
+/// The rows of those of `files` that have to be sorted, held in Arrow's format, and `None` for the others. Nothing at all
+/// if they take more than `room` bytes together with what a merge holds of the others: footers can be wrong about that.
 async fn sort_at_once(
     table: &Table,
     files: &[Opened],
     checked: &[PieceFile],
     room: usize,
-) -> Result<Vec<Option<SortedRows>>> {
-    let run = |file: &PieceFile| if file.to_sort { file.rows.clamp(1, RUN_BYTES) } else { 1 };
-    let largest = checked.iter().map(run).max().unwrap_or(1);
+) -> Result<Option<Vec<Option<SortedRows>>>> {
+    let others: usize = checked.iter().filter(|file| !file.to_sort).map(|file| file.memory).sum();
+    let room = room.saturating_sub(others);
+    let together = Arc::new(Together { room, held: AtomicUsize::new(0) });
+    let to_sort = || files.iter().zip(checked).enumerate().filter(|(_, (_, checked))| checked.to_sort);
+    let run = |file: &PieceFile| file.rows.map_or(RUN_BYTES, |rows| rows.clamp(1, RUN_BYTES));
+    let largest = to_sort().map(|(_, (_, checked))| run(checked)).max().unwrap_or(1);
     let order = table.contract().write_order();
     // The futures are created up front so the returned future stays `Send`.
-    let sorted: Vec<_> = files
-        .iter()
-        .zip(checked)
-        .map(|(file, checked)| {
-            let sort = checked.to_sort.then(|| sort(file.clone(), table.schema(), order.clone(), (room, Hold::Rows)));
-            async move {
-                match sort {
-                    Some(sort) => in_task(sort).await,
-                    None => Ok(None),
-                }
-            }
+    let sorts: Vec<_> = to_sort()
+        .map(|(i, (file, _))| {
+            let sorter = RunSorter::new(table.schema(), order.clone(), Hold::Rows, RUN_BYTES, room);
+            let sort = sort(file.rows(table.schema()), sorter, Some(Arc::clone(&together)));
+            async move { Ok::<_, Error>((i, in_task(sort).await?)) }
         })
         .collect();
     let at_once = (SORTING_BYTES / largest).clamp(1, MAX_MERGE_INPUTS);
-    futures::stream::iter(sorted).buffered(at_once).try_collect().await
+    let mut sorts = futures::stream::iter(sorts).buffered(at_once);
+    let mut sorted: Vec<_> = files.iter().map(|_| None).collect();
+    while let Some((i, rows)) = sorts.try_next().await? {
+        let Some(rows) = rows else { return Ok(None) };
+        sorted[i] = Some(rows);
+    }
+    Ok(Some(sorted))
 }
 
-/// A file that is about to be merged. If its footer doesn't say that it's in the order of the columns `order`, this reads
-/// them.
-async fn check_order(table: &Table, order: &[String], e: &LiveEntry, file: &Opened) -> Result<PieceFile> {
+/// A file that is about to be merged, with its footer. If that doesn't say that it's in the order of the columns `order`,
+/// this reads them. If they alone take more `memory` than a merge may use, the file counts as one to sort.
+async fn check_order(
+    table: &Table,
+    (e, file): (&LiveEntry, &Opened),
+    order: &[String],
+    memory: &Memory,
+) -> Result<PieceFile> {
     let known_sorted = table.contract().in_key_order(e.data_file.sort_order_id(), file.metadata.metadata());
     let to_sort = if known_sorted || order.is_empty() {
         false
     } else {
-        let (file, schema, order) = (file.clone(), table.schema(), order.to_vec());
-        !in_task(async move { file.is_in_order(&schema, &order).await }).await?
+        let keys = file.keys(&table.schema(), order)?;
+        let bytes = keys.windows.memory();
+        bytes > memory.bytes || {
+            let _room = memory.room(bytes).await;
+            !in_task(is_in_order(keys)).await?
+        }
     };
     let size = e.data_file.file_size_in_bytes();
     Ok(PieceFile {
@@ -614,7 +653,7 @@ enum Rewrite {
 /// What rewriting a group of files wrote.
 struct Rewritten {
     merged: Vec<Merged>,
-    /// The files that stay because sorting one of them takes too much memory.
+    /// The files that stay because merging them takes too much memory.
     files_too_large: Vec<String>,
     /// A later run can merge the new files with each other.
     more_to_compact: bool,
@@ -710,20 +749,23 @@ impl Opened {
         FileRows { reader: self.reader.clone(), windows: self.windows.clone(), schema, rows: None, next_group: 0 }
     }
 
-    /// Whether the rows are in the order of the columns `order`, which this reads. `schema` is the table's.
-    async fn is_in_order(&self, schema: &SchemaRef, order: &[String]) -> Result<bool> {
+    /// Like [`Self::rows`], but only the columns `order`.
+    fn keys(&self, schema: &SchemaRef, order: &[String]) -> Result<FileRows> {
         let indices = order.iter().map(|name| schema.index_of(name)).collect::<Result<Vec<_>, _>>()?;
-        let keys = Arc::new(schema.project(&indices)?);
-        let mut check = OrderCheck::new(&keys)?;
         let windows = Windows::new(self.metadata.clone(), &key_columns(&self.metadata, order), WINDOW);
-        let mut rows = FileRows { windows, ..self.rows(keys) };
-        while let Some(batch) = rows.next().await? {
-            if !check.goes_on(batch.columns())? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        Ok(FileRows { windows, ..self.rows(Arc::new(schema.project(&indices)?)) })
     }
+}
+
+/// Whether the rows with these `keys` are in their order.
+async fn is_in_order(mut keys: FileRows) -> Result<bool> {
+    let mut check = OrderCheck::new(&keys.schema)?;
+    while let Some(batch) = keys.next().await? {
+        if !check.goes_on(batch.columns())? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The rows of a data file. It has a row group at a time, compressed, and decodes it in [`Windows`].
@@ -747,10 +789,7 @@ impl FileRows {
             if self.next_group == self.windows.row_groups() {
                 return Ok(None);
             }
-            let bytes = match self.windows.range(self.next_group) {
-                Some(range) => self.reader.get_bytes(range).await?,
-                None => Bytes::new(),
-            };
+            let bytes = self.reader.get_byte_ranges(self.windows.ranges(self.next_group)).await?;
             self.rows = Some(self.windows.read(self.next_group, bytes));
             self.next_group += 1;
         }
@@ -774,19 +813,19 @@ fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
     }
 }
 
-/// Sorts the rows of `file` by the columns `order`. `None` if they take more than `room` bytes, held like this. `schema`
-/// is the table's.
+/// The rows of a file in the order of the `sorter`. `None` if they hold more than there is room for, on their own or
+/// with the files that are sorted `together` with this one.
 async fn sort(
-    file: Opened,
-    schema: SchemaRef,
-    order: Vec<String>,
-    (room, hold): (usize, Hold),
+    mut rows: FileRows,
+    mut sorter: RunSorter,
+    together: Option<Arc<Together>>,
 ) -> Result<Option<SortedRows>> {
-    let mut rows = file.rows(schema.clone());
-    let mut sorter = RunSorter::new(schema, order, hold, RUN_BYTES, room);
     // The next run is read while this one is sorted.
     let mut sorting = JoinSet::new();
     while let Some(batch) = rows.next().await? {
+        if together.as_ref().is_some_and(|together| !together.add(batch.get_array_memory_size())) {
+            return Ok(None);
+        }
         if let Some(run) = sorter.push(batch) {
             if let Some(last) = sorting.join_next().await
                 && !sorter.add(last.map_err(std::io::Error::other)??)
@@ -1171,6 +1210,66 @@ mod tests {
     use crate::testing::commits::{devices, drop_without_a_marker, recreate_with};
     use crate::testing::{Cut, FaultyStore, Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, schema};
     use crate::{Lake, Session};
+
+    /// Files that aren't in the order of the key, opened and checked for a merge.
+    async fn to_sort(files: i64) -> (Table, Vec<Opened>, Vec<PieceFile>) {
+        let (lake, _) = faulty_lake();
+        let mut table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        for n in 0..files {
+            let rows: Vec<_> = (0..5000).map(|i: i32| (T0 + n, -i, f64::from(i))).collect();
+            let day = sort_and_split(&table.schema(), table.contract(), &[batch(&rows)], 0).unwrap()[0].0;
+            table = crate::testing::append_unsorted(&table, day, batch(&rows)).await;
+        }
+        let (columns, order) = (table.columns(), table.contract().write_order());
+        let (mut opened, mut checked) = (vec![], vec![]);
+        for e in table.files().await.unwrap().iter() {
+            let file = open(&table, &columns, &e.data_file).await.unwrap().unwrap();
+            checked.push(check_order(&table, (e, &file), &order, &Memory::new(1 << 30)).await.unwrap());
+            opened.push(file);
+        }
+        assert!(checked.iter().all(|file| file.to_sort && !file.known_sorted));
+        (table, opened, checked)
+    }
+
+    /// Files that are sorted at the same time have one limit together, whatever their footers say.
+    #[tokio::test]
+    async fn files_that_are_sorted_at_once_share_the_room() {
+        let (table, opened, mut checked) = to_sort(4).await;
+        let one = checked[0].rows.unwrap();
+        for said in [checked[0].rows, Some(1), None] {
+            checked.iter_mut().for_each(|file| file.rows = said);
+            let sorted =
+                async |checked: &[PieceFile], room| sort_at_once(&table, &opened, checked, room).await.unwrap();
+            let held: usize = sorted(&checked, 5 * one).await.unwrap().iter().flatten().map(|rows| rows.held).sum();
+            assert!(held > 3 * one, "{held} of {one} each");
+            assert!(sorted(&checked, 3 * one).await.is_none());
+            // One that is read as it is takes its part of the room.
+            let mut read = checked.clone();
+            read[1] = PieceFile { to_sort: false, memory: one, ..read[1] };
+            let some = sorted(&read, 5 * one).await.unwrap();
+            assert_eq!(some.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false, true, true]);
+            read[1].memory = 3 * one;
+            assert!(sorted(&read, 5 * one).await.is_none());
+        }
+    }
+
+    /// A check of a file's order takes room for the key columns while it reads them.
+    #[tokio::test]
+    async fn a_check_of_the_order_waits_for_room() {
+        let (table, opened, _) = to_sort(1).await;
+        let (files, order) = (table.files().await.unwrap(), table.contract().write_order());
+        let memory = Memory::new(1 << 20);
+        let taken = memory.room(usize::MAX).await;
+        let mut check = std::pin::pin!(check_order(&table, (&files[0], &opened[0]), &order, &memory));
+        assert!(futures::poll!(&mut check).is_pending());
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut check).await.expect_err("there is no room");
+        drop(taken);
+        assert!(check.await.unwrap().to_sort);
+        // Without enough memory for the columns, it doesn't read them.
+        let little = Memory::new(100);
+        let _taken = little.room(usize::MAX).await;
+        assert!(check_order(&table, (&files[0], &opened[0]), &order, &little).await.unwrap().to_sort);
+    }
 
     /// A compaction whose new file fails to upload leaves no multipart upload open.
     #[tokio::test]
