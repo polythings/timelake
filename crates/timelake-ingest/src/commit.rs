@@ -12,7 +12,7 @@ use crate::dead_letter::{DeadLetters, Letter, parts};
 use crate::decode::Rejected;
 use crate::destination::{AppendError, Appended, Destination, Part};
 use crate::gauge::Share;
-use crate::prepare::Steps;
+use crate::prepare::{Prepared, Steps};
 use crate::receipt::{Committed, Rejection, Reply};
 use crate::stats::{Counters, add};
 
@@ -43,8 +43,7 @@ impl Ready {
         id: Option<String>,
         input: Arc<str>,
         received_at: i64,
-        rows: Vec<RecordBatch>,
-        rejected: Vec<Rejected>,
+        Prepared { rows, rejected, ignored }: Prepared,
         share: Share,
         reply: Reply,
     ) -> Self {
@@ -53,6 +52,7 @@ impl Ready {
             rows: rows.iter().map(RecordBatch::num_rows).sum(),
             rejected: rejected.iter().map(|r| r.records).sum(),
             rejections: listed.map(|r| Rejection { record: r.record, reason: r.reason.clone() }).collect(),
+            ignored,
             duplicate: false,
         };
         Self { id, input, received_at, rows, rejected, outcome, share, reply }
@@ -97,6 +97,7 @@ impl Committer {
     pub(crate) async fn commit(&self, mut batches: Vec<Ready>) -> Result<(), String> {
         let flush = format!("{}/flush/{}", self.pipeline, uuid::Uuid::new_v4());
         self.write_dead_letters(&flush, &mut batches).await?;
+        add(&self.counters.ignored, batches.iter().map(|b| b.outcome.ignored).sum());
 
         let (with_rows, without): (Vec<_>, Vec<_>) = batches.into_iter().partition(|b| b.outcome.rows > 0);
         for batch in without {

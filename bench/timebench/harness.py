@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import heapq
 import itertools
 import json
 import math
@@ -28,6 +29,7 @@ from timebench.cost import phase_cost, query_cost, storage_month
 from timebench.live import Prober
 from timebench.results import (
     MAINTAINED,
+    CommitRecord,
     ConcurrencyRecord,
     EndRecord,
     IngestRecord,
@@ -62,6 +64,9 @@ REFERENCE = Reference.name
 
 SAMPLE_COMMITS = 10
 """How many commits lie between two looks at how many files a partition holds."""
+
+SLOWEST_COMMITS = 5
+"""How many of the slowest commits a run records."""
 
 
 @dataclass(frozen=True)
@@ -436,6 +441,7 @@ def ingest(
             checkpoint(stage)
         out.update(ingest_summary(setup, stages, writer.latencies))
         out["input_bytes"] = writer.input_bytes
+        out["slowest_commits"] = heapq.nlargest(SLOWEST_COMMITS, writer.commits, key=lambda commit: commit["ms"])
         if writer.partition_files:
             out.update(partition_files=writer.partition_files[-1], partition_files_peak=max(writer.partition_files))
         out.update(system.ingest_extras())
@@ -481,6 +487,7 @@ def ingest_summary(setup: float, stages: dict[str, StageRecord], latencies: list
         "bytes": last["bytes"],
         "data_files": last["data_files"],
         "data_bytes": last["data_bytes"],
+        "expiring_bytes": last["expiring_bytes"],
     }
     if len(stages) > 1:
         out["stages"] = stages
@@ -496,6 +503,7 @@ class Writer:
         self.requests = requests
         self.latencies: list[float] = []
         """Seconds per commit."""
+        self.commits: list[CommitRecord] = []
         self.input_bytes = 0
         """Of the rows appended, as Arrow buffers."""
         self.partition_files: list[int] = []
@@ -525,7 +533,7 @@ class Writer:
             reading += max(ready, due) - max(before, due)
             time.sleep(max(0.0, due - ready))
             arrived = time.perf_counter()
-            rows += self.commit(arrival)
+            rows += self.commit(arrival, stage.name)
             due = arrived + pace
             if i % SAMPLE_COMMITS == SAMPLE_COMMITS - 1:
                 reading += self.sample()
@@ -547,13 +555,23 @@ class Writer:
             done["settle_s"] = round(settle, 2)
         return done
 
-    def commit(self, arrival: list[Batch]) -> int:
+    def commit(self, arrival: list[Batch], stage: str) -> int:
         """Appends one arrival, a commit per table; the rows it held."""
         workload, rows = self.spec.workload, 0
         for table, data in arrival:
-            t = time.perf_counter()
-            self.system.append(table, data)
+            cpu, t = time.process_time(), time.perf_counter()
+            work = self.system.append(table, data)
             self.latencies.append(time.perf_counter() - t)
+            self.commits.append(
+                {
+                    "number": len(self.latencies),
+                    "stage": stage,
+                    "table": table,
+                    "ms": round(self.latencies[-1] * 1000, 1),
+                    "cpu_ms": round((time.process_time() - cpu) * 1000, 1),
+                    "work": work or {},
+                }
+            )
             rows += data.num_rows
             self.input_bytes += data.nbytes
             if self.prober and table == workload.live_table:
@@ -620,12 +638,15 @@ def storage(stats: StorageStats) -> IngestRecord:
         "bytes": stats["bytes"],
         "data_files": stats["data_files"],
         "data_bytes": stats["data_bytes"],
+        "expiring_bytes": stats["expiring_bytes"],
     }
 
 
 def priced(r: IngestRecord, system: System) -> IngestRecord:
     """Adds the phase's request cost and the storage's monthly cost at the target's list prices, where priced.
 
+    A month's storage leaves out what the system deletes by itself (``expiring_bytes``): a run writes days of data in
+    less than an hour, so files that wait an hour are all still there at its end.
     Storage is priced only where it is billed at the target's object-storage prices: not a database server's disk,
     S3 Tables, or the reference's local files. Reports show only what this priced.
     """
@@ -636,7 +657,7 @@ def priced(r: IngestRecord, system: System) -> IngestRecord:
         "bytes" in r
         and system.s3_storage_prices
         and system.on_s3(system.target)
-        and (month := storage_month(r["bytes"], target)) is not None
+        and (month := storage_month(r["bytes"] - r.get("expiring_bytes", 0), target)) is not None
     ):
         r["storage_usd_month"] = month
     return r
