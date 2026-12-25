@@ -1015,7 +1015,8 @@ pub(crate) async fn create(
     let interval = Contract::from_properties(&properties)?.rollup_refresh_interval;
     check_retention(name, def.width, interval, raw.name(), raw.contract())?;
     let mut definition = def.properties()?;
-    let begun = begin_record(raw).await?;
+    // Boxed, or the future of every statement has its size.
+    let begun = Box::pin(begin_record(raw)).await?;
     let raw = begun.as_ref().unwrap_or(raw);
     // The first rollup begins the record. If there are others, and it can't begin, the shared writer's retention adds no
     // drop to it. One that begins later can lack those that only this rollup shows. So nothing says then that all drops
