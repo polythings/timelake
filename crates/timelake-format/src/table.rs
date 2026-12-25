@@ -148,8 +148,8 @@ impl TableState {
             // All at once, as a commit that merges them reads them.
             let manifests = self.manifests(host).await?;
             let read = manifests.iter().map(|m| Self::manifest(host, m));
-            let entries = futures_util::future::try_join_all(read).await?.into_iter().flatten();
-            self.files = Some(entries.filter(|e| e.status != Status::Deleted).collect());
+            let entries = futures_util::future::try_join_all(read).await?;
+            self.files = Some(live(entries.iter().flatten()).cloned().collect());
         }
         Ok(self.files.as_deref().unwrap_or_default())
     }
@@ -250,6 +250,11 @@ impl TableState {
         }
         Ok(host.get(&uri).await?.is_some_and(|file| is_table(&table_uuid, &file) == Some(true)))
     }
+}
+
+/// The files among manifest `entries` that are in the table. The others only record a removal.
+pub(crate) fn live<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> impl Iterator<Item = &'a Entry> {
+    entries.into_iter().filter(|e| e.status != Status::Deleted)
 }
 
 /// The newest version of the table at `location`, by a listing.

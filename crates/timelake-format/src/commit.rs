@@ -32,7 +32,7 @@ use crate::lvi;
 use crate::metadata::{NewSnapshot, TimelakeMetadata};
 use crate::rows::merge_latest;
 use crate::store::{Host, Store, uuid_v4};
-use crate::table::TableState;
+use crate::table::{TableState, live};
 use crate::{Contract, property, summary};
 
 mod dropped;
@@ -755,10 +755,10 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
 }
 
 /// Writes a manifest of the added files, then carries the base snapshot's manifests over or
-/// rewrites them, as [`manifest_plan`] says.
+/// rewrites them, as [`manifest_plan`] says. `base` knows its files if it has to read them for that.
 async fn write_manifests<H: Host>(
     host: &H,
-    base: &TableState,
+    base: &mut TableState,
     change: &Change<DataFile, Entry>,
     snapshot_id: i64,
     uploads: &mut Vec<(String, Vec<u8>)>,
@@ -806,6 +806,7 @@ async fn write_manifests<H: Host>(
         return Ok(new);
     };
     let loaded = futures_util::future::try_join_all(current.iter().map(|m| TableState::manifest(host, m))).await?;
+    base.files.get_or_insert_with(|| live(loaded.iter().flatten()).cloned().collect());
     let rewritten = rewrite_manifests(loaded.iter().map(Vec::as_slice), &removed, merge)
         .map_err(|e| WriteError::Conflict(format!("{}: {e}", base.location)))?;
     let entry = |e: &Entry, status: Status, snapshot: i64| ManifestWrite {

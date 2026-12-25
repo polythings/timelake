@@ -30,7 +30,7 @@ use crate::metadata::{SnapshotRef, TimelakeMetadata};
 use crate::name::TableName;
 use crate::rows::{align_batch, stable_sort};
 use crate::store::{Host, uuid_v4};
-use crate::table::TableState;
+use crate::table::{TableState, live};
 use crate::{property, summary};
 
 mod expired;
@@ -740,6 +740,7 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     if !still_there(host, &table.id(), &metadata_uri(&table.location, table.version)).await {
         return Ok(Expiry::Lost);
     }
+    let files = run.manifests.files_of(host, table).await;
     let split = split_expired(&table.contract, &ids, &replaced_at(table.metadata.snapshot_log()), now_ms);
     let (expired, remaining): (Vec<_>, Vec<_>) = snapshots.into_iter().partition(|s| ids.contains(&s.id));
     // What the kept snapshots use, read in full before anything changes: a file left out would be
@@ -773,7 +774,7 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
         return Ok(Expiry::Lost);
     }
     // Expiry keeps the current snapshot: its files, index and footers stay.
-    let (files, last_values, footers) = (table.files.clone(), table.last_values.clone(), table.footers.clone());
+    let (last_values, footers) = (table.last_values.clone(), table.footers.clone());
     let table = Box::new(TableState { files, last_values, footers, ..next });
     Ok(Expiry::Published { table, snapshots: ids.len(), outside })
 }
@@ -990,9 +991,35 @@ struct Manifests {
     lists: HashMap<String, Vec<ManifestFile>>,
     /// The data files of a manifest.
     files: HashMap<String, Vec<String>>,
+    /// The entries of the data files, for the manifests of one version ([`Manifests::files_of`]).
+    entries: HashMap<String, Vec<Entry>>,
 }
 
 impl Manifests {
+    /// The files of `table`, for its head. A table that doesn't know them is read here, before [`Self::reachable`] reads
+    /// the same manifests only for the names in them. `None` if that fails: whoever needs them gets the error.
+    async fn files_of<H: Host>(&mut self, host: &H, table: &TableState) -> Option<Vec<Entry>> {
+        if table.files.is_some() {
+            return table.files.clone();
+        }
+        let list = table.metadata.manifest_list()?;
+        if !self.lists.contains_key(&list) {
+            self.lists.insert(list.clone(), table.manifests(host).await.ok()?);
+        }
+        let manifests = &self.lists[&list];
+        let unread: Vec<_> = manifests.iter().filter(|m| !self.entries.contains_key(&m.path)).collect();
+        let read = unread.iter().map(|m| TableState::manifest(host, m));
+        let read = futures_util::future::try_join_all(read).await.ok()?;
+        for (m, entries) in unread.into_iter().zip(read) {
+            let entries: Vec<Entry> = live(&entries).cloned().collect();
+            self.files.insert(m.path.clone(), entries.iter().map(|e| e.file.path.clone()).collect());
+            self.entries.insert(m.path.clone(), entries);
+        }
+        // Those of earlier versions aren't needed any more.
+        self.entries.retain(|path, _| manifests.iter().any(|m| m.path == *path));
+        Some(manifests.iter().filter_map(|m| self.entries.get(&m.path)).flatten().cloned().collect())
+    }
+
     /// Every object (manifest lists, manifests, data files, last-value indexes) `snapshots` use. A
     /// manifest list or manifest that isn't there is skipped or an error, as `missing` says.
     async fn reachable<H: Host>(
@@ -1032,8 +1059,7 @@ impl Manifests {
     }
 }
 
-/// The data files manifest `m` has. Entries marked deleted only record a removal.
+/// The data files manifest `m` has.
 fn live_files(m: &ManifestFile, bytes: &[u8]) -> WriteResult<Vec<String>> {
-    let entries = read_manifest(m, bytes)?.into_iter();
-    Ok(entries.filter(|e| e.status != crate::iceberg::Status::Deleted).map(|e| e.file.path.clone()).collect())
+    Ok(live(&read_manifest(m, bytes)?).map(|e| e.file.path.clone()).collect())
 }

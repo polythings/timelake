@@ -4106,6 +4106,30 @@ async fn shared_writer_brings_the_head_back() {
     }
 }
 
+/// A commit that merges the manifests has read them all, so the head that comes after it needs no more requests.
+#[tokio::test]
+async fn shared_writer_reads_the_manifests_it_merges_once() {
+    use timelake_format::commit::MERGE_MANIFESTS_AT;
+
+    let (dir, lake) = temp_lake();
+    let head = dir.path().join("iot/r/metadata/timelake-head");
+    let commits = i32::try_from(MERGE_MANIFESTS_AT).unwrap();
+    let t = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..commits).await;
+    timelake::flush().await;
+    std::fs::remove_file(&head).unwrap();
+
+    let host = EngineHost::new(&open(dir.path()));
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    let options = SharedAppend { maintain: Some(false), ..SharedAppend::default() };
+    let (appended, _) = append(&&host, state, &[value(commits)], &options).await.unwrap();
+    let read = host.faults.read.lock().unwrap().clone();
+    let manifests = read.iter().filter(|uri| uri.ends_with("-m.avro")).count();
+    assert_eq!(manifests, MERGE_MANIFESTS_AT, "{read:?}");
+    assert_eq!(Header::parse(&std::fs::read(&head).unwrap()).map(|h| h.version), Some(appended.version));
+    let loaded = TableState::load_version(&&host, t.location(), appended.version).await.unwrap();
+    assert_eq!(live_paths(&host, appended).await, live_paths(&host, loaded).await);
+}
+
 /// If the files can't be read for the head, an older one goes, and the append is done all the same.
 #[tokio::test]
 async fn shared_writer_without_the_files_leaves_no_old_head() {
