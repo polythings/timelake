@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-25
 versions: [0.1.0, 0.5.0, unreleased]
 related: [5, 9, 10, 12]
-issues: [130, 291, 295, 318, 528]
+issues: [130, 291, 295, 318]
 ---
 
 # 4. Time-series table contract
@@ -64,8 +64,13 @@ both writers (`Contract::check_partitioning`, #318). It means one field, the chu
 none without a time column. In any other spec, Timelake would write a file with a value that isn't its own there, such as
 a day as the number of a bucket, and readers that skip files by partition would leave out its rows. The same goes for a
 manifest of another spec, whatever the current one is: merged with others, its files would be listed in the current one.
-Reading isn't stopped, and neither are changes of settings. But the engine looks for older versions of a row only among
-files with the same partition value, so it returns both if they are in files of two partitionings (#528).
+Reading isn't stopped, and neither are changes of settings.
+
+Two versions of a row can then be in files whose partition values have nothing to do with each other: 20455 is a day,
+672 a month, and 7 a device. So for a table with such a spec in its metadata (`Contract::other_partitionings`), queries,
+rollups, and `timelake info` don't go by the values, but by the files' time bounds, which have field ids (#528, [spec
+21](0021-reader.md)). They do so also after the partitioning was set back, since the metadata keeps old specs, and a
+merged manifest doesn't tell which of its files were written with one.
 
 ### Key columns another program renamed
 
@@ -161,3 +166,4 @@ supported by the function library.
   that was set back is remembered (#342); the names inside structs, lists, and maps tell their fields in files without
   field ids there (#349).
 - 2026-12-25: a table that is partitioned in another way than its settings say isn't written to (#318).
+- 2026-12-25: queries find older versions of a row in any partitioning (#528).

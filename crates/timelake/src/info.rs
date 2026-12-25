@@ -10,7 +10,6 @@ use timelake_format::{FormatVersion, LISTED_SNAPSHOTS};
 
 use crate::error::Result;
 use crate::table::Table;
-use crate::write::file_partition;
 use crate::{Chunk, format_duration, summary};
 
 /// A table version's contract, size and layout, from [`Table::info`].
@@ -144,7 +143,7 @@ impl Table {
         let contract = self.contract();
         let mut partitions: BTreeMap<Option<i32>, PartitionInfo> = BTreeMap::new();
         for f in files.iter() {
-            let p = file_partition(&f.data_file);
+            let p = self.partition_of(f);
             let entry = partitions.entry(p).or_insert_with(|| PartitionInfo {
                 label: p.zip(contract.chunk).map_or_else(|| "-".to_string(), |(v, chunk)| chunk.label(v)),
                 files: 0,

@@ -211,6 +211,7 @@ impl Faults {
 
     /// Carries out an operation, unless it is one that fails.
     async fn run<T>(&self, name: String, operation: impl Future<Output = StoreResult<T>>) -> StoreResult<T> {
+        let operation = Box::pin(operation);
         let n = self.operations.fetch_add(1, Ordering::Relaxed) + 1;
         self.operation_names.lock().unwrap().push(name);
         let work = self.before_operation.lock().unwrap().take_if(|(at, _)| *at == n);
@@ -221,6 +222,8 @@ impl Faults {
         if fails == 0 || n < fails || (n > fails && !self.stays_down.load(Ordering::Relaxed)) {
             return operation.await;
         }
+        // Those that began at the same time are on their way by then.
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         if n == fails && self.takes_effect.load(Ordering::Relaxed) {
             operation.await?;
         }
@@ -2388,13 +2391,13 @@ async fn an_expiry_that_loaded_a_dropped_table_leaves_its_lists() {
 /// #293 for the shared writer: right before each operation of an expiry in turn, the table is dropped
 /// and created again, with fewer and with more versions than the old one. The new one keeps its rows, and all
 /// its files. Without a marker, that isn't so if the operation is the one that deletes metadata files: nothing
-/// can call that back.
+/// can call that back. The expiry reads manifests several at a time, so the others go on meanwhile.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
     use timelake_format::maintain::maintain;
 
     for (appends, marked) in [0, 3, 12].into_iter().flat_map(|n| [(n, true), (n, false)]) {
-        let mut too_late = 0;
+        let (mut too_late, mut manifests, mut while_reading) = (0, 0, 0);
         for operation in 1.. {
             let (dir, lake) = temp_lake();
             let t = append_values(lake.create_table("iot.r", &schema(), short_log()).await.unwrap(), 0..6).await;
@@ -2403,7 +2406,8 @@ async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
             host.faults.operation_names.lock().unwrap().clear();
             host.faults.operations.store(0, Ordering::Relaxed);
             let (path, there) = (dir.path().to_path_buf(), Arc::<Mutex<Vec<_>>>::default());
-            let files = there.clone();
+            let (files, recreated) = (there.clone(), Arc::new(AtomicBool::new(false)));
+            let done = recreated.clone();
             let recreate = async move {
                 if marked {
                     recreate(path.clone(), appends).await;
@@ -2411,17 +2415,31 @@ async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
                     recreate_without_a_marker(&path, opts(), appends).await;
                 }
                 timelake::flush().await;
-                files.lock().unwrap().extend(files_under(&path));
+                // Without those that the old process is writing: the local store gives a file its name once it is complete.
+                let complete = |file: &PathBuf| !file.to_string_lossy().contains('#');
+                files.lock().unwrap().extend(files_under(&path).into_iter().filter(complete));
+                done.store(true, Ordering::Relaxed);
             };
-            let recreate = recreate.boxed();
-            *host.faults.before_operation.lock().unwrap() = Some((operation, recreate));
+            let recreate = recreate.boxed().shared();
+            *host.faults.before_operation.lock().unwrap() = Some((operation, recreate.clone().boxed()));
             let result = maintain(&&host, state, &expire_only()).await;
             let names = host.faults.operation_names.lock().unwrap().clone();
             let Some(name) = names.get(operation - 1) else {
                 result.unwrap();
                 assert!(names.len() > 15 && too_late == 1, "{names:?}");
+                assert!(manifests > 5 && while_reading > 0, "{while_reading} of {manifests}");
                 break;
             };
+            if name.starts_with("get") && name.contains(".avro") {
+                manifests += 1;
+                while_reading += usize::from(recreated.load(Ordering::Relaxed));
+            }
+            // An expiry that fails drops the reads that it has started beside the one that failed. If the operation was
+            // among them, the other process is only half done here.
+            recreate.await;
+            if !names[..operation].iter().any(|name| name.starts_with("delete")) {
+                assert!(result.is_err(), "replaced before the first delete, before {name}: {result:?}");
+            }
             if name.starts_with("delete") && name.contains(".metadata.json") {
                 too_late += 1;
                 if !marked {
@@ -2435,6 +2453,48 @@ async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
             assert_eq!(gone, Vec::<PathBuf>::new(), "{case}");
         }
     }
+}
+
+/// A manifest list or manifest that can't be read ends a shared expiry before it deletes anything, though others are
+/// being read at the same time: those of its own version before it commits, and, if another writer has committed since,
+/// those of the newest version after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_expiry_that_fails_to_read_deletes_nothing() {
+    use timelake_format::maintain::maintain;
+
+    let (mut before, mut after) = (0, 0);
+    for operation in 1.. {
+        let (dir, lake) = temp_lake();
+        let t = append_values(lake.create_table("iot.r", &schema(), short_log()).await.unwrap(), 0..6).await;
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        host.faults.operation_names.lock().unwrap().clear();
+        host.faults.operations.store(0, Ordering::Relaxed);
+        host.faults.fail_operation.store(operation, Ordering::Relaxed);
+        let path = dir.path().to_path_buf();
+        // Two versions, as many as the newest one says it goes back to.
+        host.faults.after_metadata_put.set(async move {
+            append_values(open(&path).table("iot.r").await.unwrap(), 6..8).await;
+        });
+        let result = maintain(&&host, state, &expire_only()).await.map(|(_, report)| report);
+        let names = host.faults.operation_names.lock().unwrap().clone();
+        let deletes = names.iter().filter(|name| name.starts_with("delete")).count();
+        let Some(name) = names.get(operation - 1) else {
+            assert!(result.unwrap().objects_deleted > 0 && deletes > 0, "{names:?}");
+            break;
+        };
+        if !(name.starts_with("get") && name.contains(".avro")) {
+            continue;
+        }
+        assert!(result.as_ref().is_err_and(|e| e.to_string().contains("injected failure")), "{name}: {result:?}");
+        assert_eq!(deletes, 0, "{name}: {names:?}");
+        let committed =
+            names[..operation].iter().any(|name| name.starts_with("put") && name.ends_with(".metadata.json"));
+        let others = usize::from(names.len() > operation);
+        if committed { after += others } else { before += others }
+    }
+    // How many there are depends on which file is there first: at least 4 and 1 in 40 runs side by side.
+    assert!(before > 0 && after > 0, "failed while others were read: {before} before the commit, {after} after");
 }
 
 /// Writes the metadata file of version `from` of table `iot.<table>` as those of `iot.r`'s versions `to`.
@@ -4498,16 +4558,37 @@ async fn requests_in_a_row_of_an_append() {
         ([opened, committed.load(Ordering::Relaxed), began.elapsed().as_secs()], merged)
     };
     // To the version: the data file, the manifest list and the last-value index of before, the new ones with the
-    // manifest, and the version. After it: its check, the hint, the look at the stored head, and the new head.
-    assert_eq!(append_one(10, false).await, ([1, 5, 9], 0));
+    // manifest, and the version. After it: its check, the look at the stored head beside the hint, and the new head. To
+    // go on from a head that isn't the newest, or without one, it reads manifests before that look.
+    assert_eq!(append_one(10, false).await, ([1, 5, 8], 0));
     let outdated = std::fs::read(&head).unwrap();
     append_one(11, false).await;
     std::fs::write(&head, &outdated).unwrap();
     assert_eq!(append_one(12, false).await, ([2, 7, 11], 0), "a head that is one version behind");
     std::fs::remove_file(&head).unwrap();
     assert_eq!(append_one(13, false).await, ([2, 7, 11], 0), "no head");
-    assert_eq!(append_one(14, true).await, ([1, 5, 31], 8), "a merge");
-    assert_eq!(append_one(15, true).await, ([1, 5, 9], 0), "nothing to merge");
+    assert_eq!(append_one(14, true).await, ([1, 5, 29], 8), "a merge");
+    assert_eq!(append_one(15, true).await, ([1, 5, 8], 0), "nothing to merge");
+}
+
+/// The manifests of all snapshots, which are 100 by default, are read several at a time. A request takes a second, as
+/// above.
+#[tokio::test(start_paused = true)]
+async fn an_expiry_reads_manifests_at_once() {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    let (dir, lake) = temp_lake();
+    let mut o = opts();
+    o.properties.insert(property::MAX_SNAPSHOTS.into(), "40".into());
+    let t = append_values(lake.create_table("iot.r", &schema(), o).await.unwrap(), 0..64).await;
+    let host = EngineHost::new(&open(dir.path()));
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    host.faults.seconds.store(1, Ordering::Relaxed);
+    let began = tokio::time::Instant::now();
+    let expire_only = SharedMaintain { compact: false, retention: false, ..SharedMaintain::default() };
+    let report = maintain(&&host, state, &expire_only).await.unwrap().1;
+    // One after another, it took 150.
+    assert_eq!((report.snapshots_expired, began.elapsed().as_secs()), (24, 31));
 }
 
 /// With a head from before a compaction, a writer reads the manifests that the compaction and later commits have
