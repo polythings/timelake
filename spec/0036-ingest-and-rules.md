@@ -254,7 +254,9 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   `stats().failing_rules`, a metric, and the log name the rule and the reason. `/ready` stays as it is: a restart
   wouldn't help. It is the same when the pipeline opens. What tells this from a mistake in the configuration is
   whether the rule works with a schema that the table had before (`Table::earlier_schemas`): one that never worked is an
-  error. The rule goes on from its state when the column is back.
+  error. That needs the earlier schema in the table's metadata: if another program has removed it, as Iceberg's expiry
+  can once no snapshot uses it, the rule looks like one that never worked, and the pipeline stops. The rule goes on from
+  its state when the column is back.
   - A sweep for missing data makes its rules for the table's newest schema by itself, since the pipeline follows a new
     one only with the next batch, and no batch may come.
 - **A series key with a wider type** (#522): the events table has the key's columns, so they get the wider type as well

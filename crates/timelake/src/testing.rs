@@ -785,14 +785,17 @@ pub(crate) async fn change_metadata(table: &Table, change: impl FnOnce(&mut Valu
     storage.write(&uri(table.version() + 1), metadata.to_string().into()).await.unwrap();
 }
 
-/// Commits a schema made from the fields of `table`.
+/// Commits a schema made from the fields that `table` has now.
 pub(crate) async fn change_fields(table: &Table, change: impl FnOnce(&mut Vec<Value>)) {
     change_metadata(table, |metadata| {
-        let mut schema = metadata["schemas"].as_array().unwrap().last().unwrap().clone();
-        let id = schema["schema-id"].as_i64().unwrap() + 1;
+        let current = metadata["current-schema-id"].clone();
+        // They are written in any order.
+        let schemas = metadata["schemas"].as_array_mut().unwrap();
+        let mut schema = schemas.iter().find(|s| s["schema-id"] == current).unwrap().clone();
+        let id = schemas.iter().filter_map(|s| s["schema-id"].as_i64()).max().unwrap() + 1;
         schema["schema-id"] = json!(id);
         change(schema["fields"].as_array_mut().unwrap());
-        metadata["schemas"].as_array_mut().unwrap().push(schema);
+        schemas.push(schema);
         metadata["current-schema-id"] = json!(id);
         metadata["last-column-id"] = json!(100);
     })

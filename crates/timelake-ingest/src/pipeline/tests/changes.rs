@@ -22,14 +22,17 @@ async fn alter(dir: &TempDir, change: impl FnOnce(&mut Value)) {
     std::fs::write(directory(dir, "r").join("metadata/version-hint.text"), (version + 1).to_string()).unwrap();
 }
 
-/// Gives the table a new schema, made from its fields.
+/// Gives the table a new schema, made from the fields that it has now.
 async fn alter_fields(dir: &TempDir, change: impl FnOnce(&mut Vec<Value>)) {
     alter(dir, |metadata| {
-        let mut schema = metadata["schemas"].as_array().unwrap().last().unwrap().clone();
-        let id = schema["schema-id"].as_i64().unwrap() + 1;
+        let current = metadata["current-schema-id"].clone();
+        // They are written in any order.
+        let schemas = metadata["schemas"].as_array_mut().unwrap();
+        let mut schema = schemas.iter().find(|s| s["schema-id"] == current).unwrap().clone();
+        let id = schemas.iter().filter_map(|s| s["schema-id"].as_i64()).max().unwrap() + 1;
         schema["schema-id"] = json!(id);
         change(schema["fields"].as_array_mut().unwrap());
-        metadata["schemas"].as_array_mut().unwrap().push(schema);
+        schemas.push(schema);
         metadata["current-schema-id"] = json!(id);
         metadata["last-column-id"] = json!(100);
     })

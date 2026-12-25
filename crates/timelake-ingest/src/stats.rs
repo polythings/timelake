@@ -75,8 +75,8 @@ pub(crate) struct Counters {
     pub rule_unknown_times: AtomicU64,
     pub rule_errors: AtomicU64,
     failures: AtomicU64,
-    /// What is being tried again, in the order it was started.
     failing_rules: Mutex<BTreeMap<String, String>>,
+    /// What is being tried again, in the order it was started.
     failing: Mutex<BTreeMap<u64, String>>,
     retries: AtomicU64,
     stopped: OnceLock<String>,
