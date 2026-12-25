@@ -75,7 +75,7 @@ A drop deletes every file in the table’s directory, whoever wrote it. That inc
 
 #### Drops that leave the files
 
-`DROP TABLE` in DuckDB, Spark, and other engines, and `drop_table` in PyIceberg, leave a table’s files in the bucket, also when they go through Timelake’s [REST catalog](https://github.com/polythings/timelake/tree/main/crates/timelake-catalog). So do `timelake drop --keep-files`, and `drop_table(…, keep_files=True)` in Python. Such a drop puts a marker that says so (`timelake-files-kept`), and deletes nothing. The table is gone for every reader and writer, and its name can be used again. **The data still costs storage, and whoever has access to the bucket can read it.** If you have to delete data, for example because a person asks for it, that isn’t enough.
+`DROP TABLE` in DuckDB, Spark, and other engines, and `drop_table` in PyIceberg, leave a table’s files in the bucket, also when they go through Timelake’s [REST catalog](/docs/rest-catalog). So do `timelake drop --keep-files`, and `drop_table(…, keep_files=True)` in Python. Such a drop puts a marker that says so (`timelake-files-kept`), and deletes nothing. The table is gone for every reader and writer, and its name can be used again. **The data still costs storage, and whoever has access to the bucket can read it.** If you have to delete data, for example because a person asks for it, that isn’t enough.
 
 To delete the files for good, before or after such a drop, use one of these:
 
