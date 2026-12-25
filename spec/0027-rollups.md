@@ -265,7 +265,8 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
       without need.
   - **Routing** uses no rollup that a change came after, whatever time it was: until the refresh, each query reads the
     raw rows. `EXPLAIN` then has a row `unused_rollups` with the reason, and `rollup.problem` in the rollup's `info`
-    says the same. That costs no request.
+    says the same. That costs no request. So a `delete` whose summary doesn't tell who made it counts here, too, until a
+    refresh or an expiry has looked at its files.
   - **A refresh replaces the buckets of that time.** The rollup's files with such buckets go, and new files come with the
     buckets computed from the raw table, and with the other buckets of the old files. It is one commit, an `overwrite`,
     with those of added rows and the record. A reader never sees both copies of a bucket or neither, nor a rollup of

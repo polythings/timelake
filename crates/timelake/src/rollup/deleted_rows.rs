@@ -446,12 +446,19 @@ async fn late_readings_that_a_drop_leaves_are_no_deletion() {
         let (t, _) = commit(&t, change, HashMap::new(), Uploads::default()).await.unwrap();
         by_another_program(&t, |_| ()).await;
         if expired {
+            // Else the drop's snapshot is the current one, and stays.
+            append_one(&store).await;
             expired_by_timelake(&store).await;
         }
-        assert_eq!(unused(&store).await, Vec::<String>::new(), "expired: {expired}");
+        // The files tell that it is none, and queries don't read them for that. The expiry did, and wrote it down.
+        assert_eq!(unused(&store).await.is_empty(), expired);
+        check_answers(&store, &format!("before maintenance, expired: {expired}")).await;
         maintain(&store).await.unwrap();
         for ((name, _), before) in WIDTHS.iter().zip(before) {
-            assert_eq!(stored(&store, name).await, before, "{name}, expired: {expired}");
+            let now = stored(&store, name).await;
+            let is_new = |l: &&str| l.split('|').nth(2).is_some_and(|device| device.trim() == "3");
+            let now: Vec<_> = now.lines().filter(|l| !is_new(l)).collect();
+            assert_eq!(now, before.lines().collect::<Vec<_>>(), "{name}, expired: {expired}");
         }
     }
 }

@@ -279,10 +279,10 @@ async fn waits(at: Before, store: Arc<FaultyStore>, shared: bool, meanwhile: Mea
     for (name, _) in &WIDTHS[..2] {
         let before = counted_before(&refreshed, name, end).await;
         let (then, now) = (counted_before(&refreshed_then, name, end).await, counted_before(&store, name, end).await);
-        assert_eq!(before.keys().collect::<Vec<_>>(), now.keys().collect::<Vec<_>>(), "{name}, {case}");
-        for (bucket, n) in &now {
-            let right = n == &then[bucket] || without && n == &before[bucket];
-            assert!(right, "{name}, {case}: {bucket:?} has {n} readings instead of {}", then[bucket]);
+        for bucket in before.keys().chain(then.keys()).chain(now.keys()) {
+            let [before, then, now] = [&before, &then, &now].map(|counted| counted.get(bucket));
+            let right = now == then || without && now == before;
+            assert!(right, "{name}, {case}: {bucket:?} has {now:?} readings instead of {then:?}");
         }
     }
     let first_left = crate::Chunk::Day.label(i32::try_from(end / DAY).unwrap());

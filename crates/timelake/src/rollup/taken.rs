@@ -224,7 +224,7 @@ pub(super) mod tests {
     use arrow::record_batch::RecordBatch;
     use serde_json::{Value, json};
     use timelake_format::iceberg::{ManifestContent, ManifestFile, read_manifest_list, write_manifest_list};
-    use timelake_format::summary;
+    use timelake_format::{property, summary};
 
     use super::super::tests::{create_rollup, day_number, days, maintain, maintain_with, stored, without_record};
     use super::*;
@@ -274,12 +274,21 @@ pub(super) mod tests {
     }
 
     /// 0.7.0 refreshes the rollups, and doesn't notice that rows are gone. So for as long, all snapshots say that they
-    /// only append. The files of the table stay as they are.
+    /// only append, and a record says that those that have expired did. The files of the table stay as they are.
+    ///
+    /// The real 0.7.0 leaves buckets alone after an expiry, too, as long as the oldest snapshot left still names its
+    /// parent. PyIceberg takes that name away. Then 0.7.0 computes everything again, as after a rollback.
     pub(in super::super) async fn refresh(store: &Arc<FaultyStore>) {
         let mut operations: HashMap<i64, Value> = HashMap::new();
+        let mut record = Some(json!(json!({ "from": 0, "to": i64::MAX, "snapshot": 0 }).to_string()));
         for restore in [false, true] {
             let t = reopen(store).table("iot.r").await.unwrap();
             change_metadata(&t, |metadata| {
+                let records = metadata["properties"].as_object_mut().unwrap();
+                record = match record.take() {
+                    Some(record) => records.insert(property::CHANGED_ROWS.to_string(), record),
+                    None => records.remove(property::CHANGED_ROWS),
+                };
                 for snapshot in metadata["snapshots"].as_array_mut().unwrap() {
                     let id = snapshot["snapshot-id"].as_i64().unwrap();
                     let said = &mut snapshot["summary"]["operation"];
