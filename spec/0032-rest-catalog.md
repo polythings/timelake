@@ -173,11 +173,20 @@ for `CREATE TABLE … AS SELECT`, and PyIceberg for `create_table_transaction`.
   400. Properties that Timelake would have set, and that the client leaves out, are added.
 - **If there is a table by then**, the commit is 409 `CommitFailedException`. If it is the client's own, from the same
   request before (it has the UUID that the client assigned), the answer is that table. If that no longer has the snapshot,
-  it is 500 `CommitStateUnknownException`, as newer snapshots can have the files. If it was dropped since, 404.
+  it is 500 `CommitStateUnknownException`, as newer snapshots can have the files. If it was dropped with its files, 404.
 - **A client that is told that its commit failed deletes its files.** So if its own table was there and was dropped
   without its files, the answer is 500 `CommitStateUnknownException`, to the first request and to a repeated one, also
   if there is another table under the name by then. An answer of 404 or 409 is right only if no version of any table
   refers to the files, but for those that a drop is deleting.
+- **Whatever the error is**, the catalog looks for the client's table before it passes the error on, since the client may
+  have sent the commit twice at once, as a proxy does that repeats a request. The other request can create the table at
+  any moment, and somebody can drop it then, or the namespace, too. If object storage doesn't say, the answer is 500
+  `CommitStateUnknownException` and not 503.
+- **What this doesn't cover:** one of the two requests is told that there is another table, so the client deletes its
+  files. That table is dropped without its files. Then the other request, which is still under way, creates the client's
+  table without them. Reading it is an error, not wrong rows, and nobody else's files are lost. The first request can't
+  take back the reservation: a marker above the other client's table would drop that. Ending requests that take longer
+  than a client waits would make it rarer.
 
 ### Commits
 
