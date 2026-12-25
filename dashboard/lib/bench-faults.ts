@@ -27,14 +27,28 @@ export type Fault = {
   issue: number
   /** The first day of the runs that have it. */
   from: string
+  /** The clock of the runs that don't have it any more (`clock` in a run's header, timebench's `CLOCK`). */
+  fixed: number
   /** Whether it concerns every run of a query, or only the first in a process. */
   runs: "first" | "every"
   affected: Affected[]
 }
 
 /** What it needs of a run's header, and of a query. */
-type Header = { started: string; workload: string; machine: string }
-type Query = { system: string; reader: string; query: string; rows?: number | null; sums?: (number | null)[] | null }
+type Header = { started: string; workload: string; machine: string; clock?: number }
+type Query = {
+  system: string
+  reader: string
+  query: string
+  rows?: number | null
+  sums?: (number | null)[] | null
+  /** Modules that this query's process loaded while the clock ran: none since the faults were fixed. */
+  loaded_while_timed?: string[]
+}
+
+/** Whether a run can have a fault: it's from its first day or later, and from before its fix. */
+export const hasFault = (fault: Pick<Fault, "from" | "fixed">, header: Pick<Header, "started" | "clock">) =>
+  header.started >= fault.from && (header.clock ?? 1) < fault.fixed
 
 /** Stands for every workload, or every query of a workload. */
 export const EVERY = "*"
@@ -58,7 +72,7 @@ export function excess(faults: Fault[], header: Header, q: Query, phase: Phase =
   const values = q.rows != null && q.sums ? q.rows * q.sums.length : Number.POSITIVE_INFINITY
   const seconds = (runs: Fault["runs"]) =>
     faults
-      .filter((f) => f.runs === runs && header.started.slice(0, 10) >= f.from)
+      .filter((f) => f.runs === runs && hasFault(f, header))
       .flatMap((f) => f.affected)
       .filter(
         (a) =>
@@ -69,7 +83,7 @@ export function excess(faults: Fault[], header: Header, q: Query, phase: Phase =
       )
       .reduce((sum, a) => sum + atMost(a.up_to_ms[header.machine], values), 0) / 1000
   const repeat = seconds("every")
-  return { first: seconds("first") + repeat, repeat }
+  return { first: q.loaded_while_timed ? Number.POSITIVE_INFINITY : seconds("first") + repeat, repeat }
 }
 
 /**

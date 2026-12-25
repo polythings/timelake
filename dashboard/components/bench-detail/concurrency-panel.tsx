@@ -1,6 +1,6 @@
 import { NumberCell, SystemRow, SystemTable } from "@/components/bench-detail/system-table"
 import { WhyTooLong } from "@/components/too-long"
-import type { Run } from "@/lib/benchmarks"
+import { type Run, measuredTooLong } from "@/lib/benchmarks"
 import { formatNumber, formatTime, orDash } from "@/lib/format"
 
 const clients = (n: number) => `${n} ${n === 1 ? "client" : "clients"}`
@@ -17,8 +17,14 @@ export function ConcurrencyPanel({ run }: { run: Run }) {
         <>
           After maintenance, {counts.join(", ")} clients at once, each with its own reader open, running the dashboard
           queries in turn for {run.concurrency[0]?.seconds} s. Queries per second over all clients, and the 95th
-          percentile latency. Each client also checked every answer before its next query, so all of these are too low,
-          most of all TimescaleDB&apos;s and QuestDB&apos;s. <WhyTooLong />.
+          percentile latency.
+          {measuredTooLong(run) && (
+            <>
+              {" "}
+              Each client also checked every answer before its next query, so all of these are too low, most of all
+              TimescaleDB&apos;s and QuestDB&apos;s. <WhyTooLong />.
+            </>
+          )}
         </>
       }
       columns={counts.map(clients)}

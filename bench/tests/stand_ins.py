@@ -1,21 +1,19 @@
 """Stand-ins for the database servers, for ``test_clock.py``: they answer its queries, and nothing else.
 
-``python stand_ins.py`` serves PostgreSQL's protocol and InfluxDB's HTTP endpoint, and prints their ports.
+``python stand_ins.py`` serves PostgreSQL's protocol and InfluxDB's Arrow Flight, and prints their ports.
 """
 
 from __future__ import annotations
 
 import datetime as dt
-import io
 import json
 import socketserver
 import struct
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import ClassVar, cast, override
+from typing import ClassVar, override
 
 import pyarrow as pa
-import pyarrow.parquet as pq
+from pyarrow import flight
 
 TIMES = [dt.datetime(2026, 1, 1, minute=m, tzinfo=dt.timezone.utc) for m in range(3)]
 ROWS = pa.table(
@@ -120,27 +118,21 @@ class Postgres(socketserver.StreamRequestHandler):
         self.wfile.write(kind + struct.pack("!i", len(body) + 4) + body)
 
 
-class Influx(BaseHTTPRequestHandler):
-    """InfluxDB's SQL endpoint, which answers in Parquet."""
+class Influx(flight.FlightServerBase):
+    """InfluxDB's Flight service, which takes a query as a ticket."""
 
-    def do_POST(self) -> None:
-        """Answers a query."""
-        sql = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["q"]
-        sink = io.BytesIO()
-        pq.write_table(cast("pa.Table", answer_to(sql)), sink)
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(sink.getvalue())))
-        self.end_headers()
-        self.wfile.write(sink.getvalue())
+    @override
+    def do_get(self, context: flight.ServerCallContext, ticket: flight.Ticket) -> flight.RecordBatchStream:
+        return flight.RecordBatchStream(answer_to(json.loads(ticket.ticket)["sql_query"]))
 
 
 def main() -> None:
     """Serves both until the process is stopped."""
     postgres = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Postgres)
-    influx = ThreadingHTTPServer(("127.0.0.1", 0), Influx)
+    influx = Influx("grpc+tcp://127.0.0.1:0")
     threading.Thread(target=postgres.serve_forever, daemon=True).start()
-    print(json.dumps({"postgres": postgres.server_address[1], "influx": influx.server_address[1]}), flush=True)
-    influx.serve_forever()
+    print(json.dumps({"postgres": postgres.server_address[1], "influx": influx.port}), flush=True)
+    influx.serve()
 
 
 if __name__ == "__main__":

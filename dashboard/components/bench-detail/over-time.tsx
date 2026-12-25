@@ -36,17 +36,15 @@ export function OverTime({ runs, latest, workload }: { runs: Run[]; latest: Run[
           .filter((r) => !r.header.variant && tuningOf(r) === "tuned")
           .map((r) => {
             const h = history(runs, workload.id, r.header.target, "maintained")
+            const lines = h.engines.map((e) => ({ engine: e, label: engineLabel(e), color: systemColor(e) }))
             return (
               <Panel
                 key={r.header.target}
                 title={targetLabel(r.header.target)}
                 note={`${h.points.length} ${h.points.length === 1 ? "run" : "runs"}`}
               >
-                <BenchHistory
-                  lines={h.engines.map((e) => ({ engine: e, label: engineLabel(e), color: systemColor(e) }))}
-                  rows={h.points}
-                />
-                <TooLongLines names={h.marked.map((e) => engineLabel(e))} />
+                <BenchHistory lines={lines} rows={h.points} />
+                <TooLongLines lines={lines} points={h.points} />
               </Panel>
             )
           })}

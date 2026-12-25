@@ -216,7 +216,7 @@ function Details({ entry, metric }: { entry: Entry; metric: Metric }) {
   const note = `${what}; lower is better.`
   // The chart draws the readers the ranking lists, in its order: dashed where not the system's own.
   const lines: HistoryLine[] = entry.ranking.rows
-    .filter((r) => entry.points.some((p) => typeof p[r.key] === "number"))
+    .filter((r) => entry.points.some((p) => p.times[r.key] !== undefined))
     .map((r) => ({
       engine: r.key,
       label: r.label,
@@ -246,7 +246,7 @@ function Details({ entry, metric }: { entry: Entry; metric: Metric }) {
         {lines.length > 0 && entry.points.length > 1 ? (
           <>
             <BenchHistory lines={lines} rows={entry.points} />
-            <TooLongLines names={entry.ranking.rows.filter((r) => r.tooLong?.queries).map((r) => r.label)} />
+            <TooLongLines lines={lines} points={entry.points} />
           </>
         ) : (
           <p className="text-sm text-muted-foreground">One run so far: the history starts with the next.</p>

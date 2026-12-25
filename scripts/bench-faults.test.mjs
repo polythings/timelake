@@ -18,6 +18,7 @@ const FAULTS = [
     id: "first",
     issue: 1,
     from: "2026-10-16",
+    fixed: 2,
     runs: "first",
     affected: [
       affected("parquet+duckdb", "trend", { fast: 100 }),
@@ -28,6 +29,7 @@ const FAULTS = [
     id: "every",
     issue: 1,
     from: "2026-10-16",
+    fixed: 2,
     runs: "every",
     affected: [
       affected(
@@ -66,6 +68,14 @@ test("a time is too long only where the list says so", () => {
   const own = { system: "timelake", reader: "timelake", query: "latest" }
   expect(excess(FAULTS, run, own)).toEqual(right)
   expect(excess(FAULTS, run, own, "live").first).toBe(0.1)
+})
+
+test("a run with the fixed clock has no faults, unless a query's process still loaded something", () => {
+  const right = { first: 0, repeat: 0 }
+  expect(excess(FAULTS, { ...run, clock: 1 }, trend).first).toBe(0.1)
+  expect(excess(FAULTS, { ...run, clock: 2 }, trend)).toEqual(right)
+  expect(excess(FAULTS, { ...run, clock: 2 }, answer(501, 2))).toEqual(right)
+  expect(excess(FAULTS, { ...run, clock: 2 }, { ...trend, loaded_while_timed: ["pandas"] }).first).toBe(Infinity)
 })
 
 test("a check of the answer adds to every run, by the answer's size", () => {

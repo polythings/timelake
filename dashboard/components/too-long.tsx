@@ -1,7 +1,9 @@
 import { CircleAlert } from "lucide-react"
 
+import type { HistoryLine } from "@/components/bench-history"
 import { MARKED_FROM, unsureOrder } from "@/lib/bench-faults"
 import type { Rank } from "@/lib/bench-systems"
+import type { HistoryPoint } from "@/lib/benchmarks"
 import { formatTime } from "@/lib/format"
 import { TOO_LONG_HREF } from "@/lib/site"
 
@@ -71,13 +73,23 @@ export function TooLongNote({ rows }: { rows: Rank[] }) {
   )
 }
 
-/** Under a chart of first runs over time: the lines whose points are too high. */
-export function TooLongLines({ names }: { names: string[] }) {
+/** The first point with the clock of today after one with an older clock: from there on, the times cover something else. */
+export const clockChanged = (points: HistoryPoint[]) =>
+  points.find((p, i) => p.clock > (points[i - 1]?.clock ?? p.clock))
+
+/** Under a chart of first runs over time: the lines whose points are too high, and from which run on they aren't. */
+export function TooLongLines({ lines, points }: { lines: HistoryLine[]; points: HistoryPoint[] }) {
+  const names = lines.filter((l) => points.some((p) => p.tooLong.includes(l.engine))).map((l) => l.label)
+  const fixed = clockChanged(points)
   if (names.length === 0) return null
   return (
     <Caution>
-      The benchmark measured {list(names)} too long, which favours Timelake:{" "}
-      {names.length > 1 ? "these lines are" : "this line is"} too high. <WhyTooLong />.
+      {fixed ? `Before the dashed line at ${fixed.date}, the benchmark` : "The benchmark"} measured {list(names)} too
+      long, which favours Timelake.{" "}
+      {fixed
+        ? "A step down there comes from the benchmark, not from the system. "
+        : `${names.length > 1 ? "These lines are" : "This line is"} too high. `}
+      <WhyTooLong />.
     </Caution>
   )
 }
