@@ -7,9 +7,9 @@ pub mod common;
 use std::collections::HashMap;
 
 use arrow::array::RecordBatch;
-use common::{Change, T0, batch, change_fields, f64_values, no_maintenance, opts, rows, schema, temp_lake};
+use common::{Change, T0, batch, change_fields, f64_values, no_maintenance, opts, rows, schema, session, temp_lake};
 use serde_json::json;
-use timelake::{Lake, Session, Table};
+use timelake::{Lake, Table};
 
 /// The latest row of each device, which a rewritten query reads from the index.
 const LATEST: &str = "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY device ORDER BY time DESC) AS rn \
@@ -32,7 +32,7 @@ fn fitted(table: &Table, rows: &RecordBatch) -> RecordBatch {
 
 /// The latest rows have the columns of the table after the change `what`, and this value.
 async fn assert_latest(lake: &Lake, what: &str, who: &str, value: f64) {
-    let latest = rows(&Session::new(lake.clone()), LATEST).await;
+    let latest = rows(&session(lake.clone()), LATEST).await;
     let latest = arrow::compute::concat_batches(&latest[0].schema(), &latest).unwrap();
     assert_eq!(latest.num_rows(), 2, "{what}, {who}");
     let column = |name| latest.column_by_name(name);
@@ -59,7 +59,7 @@ async fn the_last_value_index_follows_the_table_schema() {
         let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
         let (table, _) = table.append(&[one(0, 1.0)], no_maintenance()).await.unwrap();
         // The index is in this process's memory now.
-        assert_eq!(rows(&Session::new(lake.clone()), LATEST).await[0].num_rows(), 2);
+        assert_eq!(rows(&session(lake.clone()), LATEST).await[0].num_rows(), 2);
         change_fields(&dir, &table, change);
         // A query planned on the version from before the change would ask to be run again.
         lake.table("iot.r").await.unwrap();

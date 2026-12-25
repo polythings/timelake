@@ -9,8 +9,8 @@ pub mod common;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use common::{T0, assert_usable, batch, opts, scalar_i64, schema};
-use timelake::{AppendOptions, Error, Lake, Session};
+use common::{T0, assert_usable, batch, opts, scalar_i64, schema, session};
+use timelake::{AppendOptions, Error, Lake};
 
 /// Writers that commit at once, and each one's appends.
 const WRITERS: i64 = 4;
@@ -99,7 +99,7 @@ async fn writers_that_race_lose_no_rows() {
     assert_eq!(distinct.len(), versions.len(), "two commits made the same version: {versions:?}");
 
     timelake::flush().await;
-    let session = Session::new(open(&url));
+    let session = session(open(&url));
     let rows = scalar_i64(&session, "SELECT count(*) FROM iot.readings").await;
     assert_eq!(rows, WRITERS * APPENDS * i64::from(DEVICES));
 }

@@ -10,10 +10,10 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, AsArray, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
 use arrow::datatypes::Int64Type;
 use common::{
-    Change, T0, change_fields, change_metadata, f64_values, no_maintenance, opts, rows, scalar_i64, temp_lake,
+    Change, T0, change_fields, change_metadata, f64_values, no_maintenance, opts, rows, scalar_i64, session, temp_lake,
 };
 use serde_json::{Value, json};
-use timelake::{Error, Lake, MaintainOptions, Session, Table, TableOptions, UpgradeOptions, property};
+use timelake::{Error, Lake, MaintainOptions, Table, TableOptions, UpgradeOptions, property};
 use timelake_format::metadata::{Metadata, TimelakeMetadata};
 
 /// The columns of [`readings`] when the table is created.
@@ -51,7 +51,7 @@ async fn reopened(dir: &tempfile::TempDir) -> (Lake, Table) {
 
 /// The error of a query that reads data files.
 async fn query_error(lake: &Lake) -> String {
-    let session = Session::new(lake.clone());
+    let session = session(lake.clone());
     match session.sql("SELECT count(value) FROM iot.r").await {
         Ok(query) => query.collect().await.unwrap_err().to_string(),
         Err(e) => e.to_string(),
@@ -89,12 +89,12 @@ async fn appends_go_on_after_a_key_column_was_renamed() {
              WHERE rn = 1 ORDER BY {0}",
             names[1], names[0]
         );
-        assert_eq!(f64_values(&rows(&Session::new(lake.clone()), &latest).await), [3.0, 3.5], "{what}");
+        assert_eq!(f64_values(&rows(&session(lake.clone()), &latest).await), [3.0, 3.5], "{what}");
 
         // Files from before the change have the names of today, in queries and in compaction.
         let readings =
             format!("SELECT count(*), count(DISTINCT {}), count(DISTINCT {}) FROM iot.r", names[1], names[0]);
-        let counts = rows(&Session::new(lake.clone()), &readings).await;
+        let counts = rows(&session(lake.clone()), &readings).await;
         let counts: Vec<_> = counts[0].columns().iter().map(|c| c.as_primitive::<Int64Type>().value(0)).collect();
         assert_eq!(counts, [8, 2, 4], "{what}");
         let (_, report) = table.maintain(MaintainOptions::default()).await.unwrap();
@@ -123,7 +123,7 @@ async fn a_dropped_insertion_time_can_be_unset() {
     let (lake, table) = reopened(&dir).await;
     let (_, appended) = table.append(&[readings(NAMES, 2)], no_maintenance()).await.unwrap();
     assert_eq!(appended.rows, 2);
-    assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 6);
+    assert_eq!(scalar_i64(&session(lake), "SELECT count(*) FROM iot.r").await, 6);
 }
 
 /// A file that was written without `timelake.dedup` can have two copies of a reading, the later one by insertion time last.
@@ -154,7 +154,7 @@ async fn the_latest_copy_in_a_file_goes_by_the_insertion_time_that_is_set_now() 
     change_metadata(&dir, &table, |m| m["properties"]["timelake.dedup"] = json!("true"));
     let values = async |what: &str, expected: &[f64]| {
         for strategy in ["merge", "keys-first"] {
-            let session = Session::new(reopened(&dir).await.0);
+            let session = session(reopened(&dir).await.0);
             session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
             let found = f64_values(&rows(&session, "SELECT value FROM iot.r ORDER BY device").await);
             assert_eq!(found, expected, "{what}, {strategy}");
@@ -262,7 +262,7 @@ async fn a_changed_key_can_be_set_right() {
             let (table, _) = table.append(&[readings(NAMES, 2)], no_maintenance()).await.unwrap();
             let (table, _) = table.maintain(MaintainOptions::default()).await.unwrap();
             assert_eq!(table.files().await.unwrap().len(), 1, "{what}");
-            assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 6, "{what}");
+            assert_eq!(scalar_i64(&session(lake), "SELECT count(*) FROM iot.r").await, 6, "{what}");
         }
     }
 }
@@ -374,7 +374,7 @@ async fn a_later_sort_order_does_not_change_the_key() {
             let (_, report) = table.maintain(MaintainOptions::default()).await.unwrap();
             assert_eq!((report.files_rewritten, report.duplicates_removed), (3, 0), "{what}");
             let devices = "SELECT count(DISTINCT slot) * 100 + count(*) FROM iot.r";
-            assert_eq!(scalar_i64(&Session::new(lake), devices).await, 206, "{what}");
+            assert_eq!(scalar_i64(&session(lake), devices).await, 206, "{what}");
         }
     }
 }
@@ -442,7 +442,7 @@ async fn snapshots_expire_although_a_rollup_cannot_be_refreshed() {
     let create = "CREATE MATERIALIZED ROLLUP iot.r_1h AS \
                   SELECT device, time_bucket(INTERVAL '1 hour', time) AS bucket, max(value) FROM iot.r \
                   GROUP BY device, bucket WITH (refresh_interval = 'off')";
-    rows(&Session::new(lake.clone()), create).await;
+    rows(&session(lake.clone()), create).await;
     change_fields(&dir, &lake.table("iot.r").await.unwrap(), |f| f[1]["name"] = json!("dev"));
 
     let (lake, mut table) = reopened(&dir).await;
@@ -474,7 +474,7 @@ async fn a_query_is_refused_while_the_key_isnt_known() {
             change_fields(&dir, &table, |f| f.retain(|f| f["name"] != "_ingest_ts"));
         }
         let (lake, _) = reopened(&dir).await;
-        let session = Session::new(lake);
+        let session = session(lake);
         for sql in QUERIES {
             let answer = async { session.sql(sql).await?.collect().await.map_err(timelake::Error::from) };
             let error = answer.await.expect_err(sql).to_string();
@@ -496,7 +496,7 @@ async fn compaction_after_a_rename_leaves_what_stays_for_a_rollup() {
     let create = "CREATE MATERIALIZED ROLLUP iot.r_1h AS \
                   SELECT device, time_bucket(INTERVAL '1 hour', time) AS bucket, max(value) FROM iot.r \
                   GROUP BY device, bucket WITH (refresh_interval = 'off')";
-    rows(&Session::new(lake.clone()), create).await;
+    rows(&session(lake.clone()), create).await;
     change_fields(&dir, &lake.table("iot.r").await.unwrap(), |f| {
         f[1]["name"] = json!("dev");
         f.retain(|f| f["name"] != "value");

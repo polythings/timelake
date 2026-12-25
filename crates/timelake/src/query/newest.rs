@@ -761,11 +761,10 @@ mod tests {
             s.sql(&format!("SET timelake.newest_first = {on}")).await.unwrap();
             s.sql(&format!("SET timelake.filter_pushdown = {pushdown}")).await.unwrap();
             s.sql(&format!("SET datafusion.execution.target_partitions = {at_once}")).await.unwrap();
-            if split {
-                // As with large files: the scan of a day has as many partitions as the query. All but one of them have
-                // nothing to read here, since each file has one row group.
-                s.sql("SET datafusion.optimizer.repartition_file_min_size = 1").await.unwrap();
-            }
+            // With large files, the scan of a day has as many partitions as the query. All but one of them have nothing to
+            // read here, since each file has one row group.
+            let min_size = if split { 1 } else { 10 << 20 };
+            s.sql(&format!("SET datafusion.optimizer.repartition_file_min_size = {min_size}")).await.unwrap();
             // Only the oldest day has it.
             let query = "SELECT time FROM iot.r WHERE value = 0 ORDER BY time DESC LIMIT 5";
             let df = s.sql(query).await.unwrap();

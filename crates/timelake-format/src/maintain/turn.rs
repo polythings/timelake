@@ -475,8 +475,8 @@ mod tests {
         for from in [0, 1, 2, 10] {
             assert_eq!(cold_since(&all[from..], ahead), known(12), "{from}");
         }
-        let unknown = Some(ColdSince { commit: i64::MIN, known: false });
-        assert_eq!(cold_since(&all[11..], ahead), unknown, "it can have been one that isn't listed");
+        let not_listed = Some(ColdSince { commit: 2, known: false });
+        assert_eq!(cold_since(&all[11..], ahead), not_listed, "the time can have come with any since number 2");
         assert_eq!(cold_since(&all[..11], ahead), None, "the time hasn't come");
         // A backfill, by a clock that is far ahead of the rows.
         for commit in &mut all {
