@@ -161,6 +161,8 @@ jobs:
           AWS_ACCESS_KEY_ID=benchkey AWS_SECRET_ACCESS_KEY=benchsecret123 AWS_DEFAULT_REGION=us-east-1 \
             aws s3api create-bucket --endpoint-url http://localhost:59000 --bucket bench
       - run: uv run --no-sync timebench run iiot --scale tiny --target s3 --systems timelake --readers timelake --runs 1
+        env: # on a slow runner, a query takes longer than the default second, and the next one looks for a new version
+          TIMEBENCH_TIMELAKE_SETTINGS: timelake.version_check_interval=1h
       - run: uv run --no-sync timebench gate latest
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
