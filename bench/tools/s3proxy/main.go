@@ -54,25 +54,32 @@ func main() {
 	ttfbMs.Store(ttfb.Milliseconds())
 	mibps.Store(*rate)
 
-	go serveAdmin(*admin)
+	// The admin port last: once it answers, the others are the proxy's (infra/ports.sh waits for it).
+	counting, probes := bind(*listen), bind(*uncounted)
+	go serveAdmin(bind(*admin))
 	if *awsBucket != "" {
-		serveAWS(*listen, *uncounted, *bucket, *awsBucket, *awsRegion)
+		serveAWS(counting, probes, *bucket, *awsBucket, *awsRegion)
 		return
 	}
 	log.Printf("proxy %s -> %s, ttfb %v, %d MiB/s per response, admin %s", *listen, *upstream, *ttfb, *rate, *admin)
-	if *uncounted != "" {
+	if probes != nil {
 		log.Printf("uncounted proxy %s -> %s", *uncounted, *upstream)
-		go serveTCP(*uncounted, *upstream, false)
+		go func() { log.Fatal(proxyTCP(probes, *upstream, false)) }()
 	}
-	serveTCP(*listen, *upstream, true)
+	log.Fatal(proxyTCP(counting, *upstream, true))
 }
 
-func serveTCP(listen, upstream string, counted bool) {
-	ln, err := net.Listen("tcp", listen)
+// bind listens on addr, or ends the proxy if it can't, for instance because something else has the port. No address,
+// no listener.
+func bind(addr string) net.Listener {
+	if addr == "" {
+		return nil
+	}
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Fatal(proxyTCP(ln, upstream, counted))
+	return ln
 }
 
 // proxyTCP proxies every connection ln accepts to upstream, until ln fails.
@@ -180,7 +187,7 @@ func handle(client net.Conn, upstream string, counted bool) {
 	<-done
 }
 
-func serveAdmin(addr string) {
+func serveAdmin(ln net.Listener) {
 	http.HandleFunc("/stats", func(w http.ResponseWriter, _ *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{
 			"requests": requests.Load(), "bytes": bytesOut.Load(), "uploaded": bytesIn.Load(),
@@ -203,5 +210,5 @@ func serveAdmin(addr string) {
 		}
 		mibps.Store(v)
 	})
-	log.Fatal(http.ListenAndServe(addr, nil))
+	log.Fatal(http.Serve(ln, nil))
 }

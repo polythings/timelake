@@ -338,6 +338,9 @@ RUSTFS_ACCESS_KEY=benchkey RUSTFS_SECRET_KEY=benchsecret123 \
 .bin/s3proxy -listen :59100 -listen-uncounted :59102 -upstream localhost:59000 -admin :59101 -ttfb 20ms &
 uv run timebench run tsbs-iot --scale small --target s3 --ttfb-ms 20 --mibps 50
 ```
+On Linux, an outgoing connection can have one of these ports by chance ("address already in use"). To keep them free
+until the next restart: `source infra/ports.sh && reserve_ports` (uses `sudo`).
+
 Create the bucket `bench` first (any S3 client against `localhost:59000`). `--ttfb-ms` is the latency the proxy adds
 before each response, `--mibps` caps each response's throughput (S3 serves one request at roughly 50–90 MiB/s;
 `0` for no cap), so request sizes and concurrency matter as they do on S3. Both default to 0, and every S3 run sets
