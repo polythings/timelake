@@ -198,8 +198,25 @@ class StageRecord(TypedDict, total=False):
     bytes: int
     data_files: int
     data_bytes: int
+    expiring_bytes: int
+    """How many of ``bytes``, at least, the system deletes by itself later (since 2026-12-25)."""
     partition_files: int
     """The most live files of one time partition: how many small files a reader of it opens."""
+
+
+class CommitRecord(TypedDict):
+    """One commit of a system's ingest."""
+
+    number: int
+    """Its place among the stream's commits, from 1."""
+    stage: str
+    table: str
+    ms: float
+    cpu_ms: float
+    """CPU time of the benchmark's process meanwhile, over all threads: a slow commit with little of it waited, for the
+    disk, the store, or the server."""
+    work: dict[str, float]
+    """What it did besides appending, for systems that say so: what isn't 0 in Timelake's maintenance report."""
 
 
 class IngestRecord(TypedDict, total=False):
@@ -220,10 +237,14 @@ class IngestRecord(TypedDict, total=False):
     commit_ms_p50: float
     commit_ms_p95: float
     commit_ms_max: float
+    slowest_commits: list[CommitRecord]
+    """The five that took longest, the slowest first (since 2026-12-25)."""
     objects: int | None
     bytes: int
     data_files: int
     data_bytes: int
+    expiring_bytes: int
+    """How many of ``bytes``, at least, the system deletes by itself later (since 2026-12-25)."""
     inline_compactions: int
     input_bytes: int
     """The rows appended, as Arrow buffers: the same for every system, so its requests and uploads compare per GB."""
@@ -253,7 +274,7 @@ class IngestRecord(TypedDict, total=False):
     usd: float
     """The phase's requests (and uploads) at the target's list prices (priced targets only)."""
     storage_usd_month: float
-    """What keeping ``bytes`` costs a month at the target's list prices."""
+    """What keeping ``bytes`` without ``expiring_bytes`` costs a month at the target's list prices."""
     probed: bool
     """Fresh readers queried the tables during ingest (a ``live`` record follows), so ingest shared the machine."""
     stages: dict[str, StageRecord]

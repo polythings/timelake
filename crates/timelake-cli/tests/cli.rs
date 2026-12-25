@@ -157,6 +157,9 @@ fn rollups_from_sql() {
     let (out, _) = timelake(&warehouse, &["sql", "--format", "csv", "SELECT peak FROM iot.daily WHERE device = 1"]);
     assert_eq!(out, "peak\n9.0\n");
 
+    let (out, _) = timelake(&warehouse, &["info", "iot.daily"]);
+    assert!(out.contains("rollup     of iot.readings, buckets of 1d\n") && !out.contains("not used"), "{out}");
+
     // A rollup that can't be refreshed keeps the rows it lacks. The line of what was done is there, and other tables
     // get their maintenance.
     timelake(&warehouse, &["append", "iot.readings", csv_path]);

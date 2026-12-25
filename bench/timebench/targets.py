@@ -12,6 +12,8 @@ from timebench.s3 import BUCKET
 if TYPE_CHECKING:
     from pathlib import Path
 
+    import pyarrow.fs as pafs
+
     from timebench.config import BenchConfig
     from timebench.s3 import S3Endpoint
 
@@ -33,6 +35,8 @@ class StorageStats(TypedDict):
     bytes: int
     data_files: int
     data_bytes: int
+    expiring_bytes: int
+    """How many of ``bytes``, at least, the system deletes by itself, with the run's settings and no further command."""
 
 
 class TableStats(TypedDict):
@@ -111,22 +115,44 @@ class Place:
         self.local_dir.mkdir(parents=True, exist_ok=True)
         (self.local_dir / "state.json").write_text(json.dumps(state, indent=2))
 
-    def storage_stats(self) -> StorageStats:
-        """Objects and bytes under the system's root: all files, and the data files among them."""
+    def filesystem(self) -> tuple[pafs.FileSystem, str]:
+        """Where the system's files are, past the counting proxy, and its root there."""
         import pyarrow.fs as pafs
 
         if self.target.s3:
-            fs, base = self.config.setup.pyarrow_fs(), f"{BUCKET}/{self.prefix}"
-        else:
-            fs, base = pafs.LocalFileSystem(), self.root
+            return self.config.setup.pyarrow_fs(), f"{BUCKET}/{self.prefix}"
+        return pafs.LocalFileSystem(), self.root
+
+    def files(self) -> dict[str, int]:
+        """The size of each file under the system's root, by its path from there."""
+        import pyarrow.fs as pafs
+
+        fs, base = self.filesystem()
         infos = fs.get_file_info(pafs.FileSelector(base, recursive=True, allow_not_found=True))
-        files = [i for i in infos if i.type == pafs.FileType.File]
-        data = [i for i in files if i.path.endswith((".parquet", ".lance")) and "/metadata/" not in i.path]
+        return {i.path.removeprefix(f"{base}/"): i.size for i in infos if i.type == pafs.FileType.File}
+
+    def read(self, path: str) -> bytes:
+        """One of the ``files``."""
+        fs, base = self.filesystem()
+        with fs.open_input_stream(f"{base}/{path}") as file:
+            return file.read()
+
+    def storage_stats(self) -> StorageStats:
+        """Objects and bytes under the system's root: all files, and the data files among them.
+
+        Files the tables no longer use count as well. They stay until a command deletes them, unless the system's own
+        ``stats`` say otherwise.
+        """
+        files = self.files()
+        data = [
+            size for path, size in files.items() if path.endswith((".parquet", ".lance")) and "/metadata/" not in path
+        ]
         return {
             "objects": len(files),
-            "bytes": sum(i.size for i in files),
+            "bytes": sum(files.values()),
             "data_files": len(data),
-            "data_bytes": sum(i.size for i in data),
+            "data_bytes": sum(data),
+            "expiring_bytes": 0,
         }
 
     def clear(self) -> None:
