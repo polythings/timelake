@@ -14,9 +14,37 @@ Times are wall time of the request in workerd on a laptop (M1 Pro), local R2 inc
 | append, fresh isolate | 10,000 | 253 ms | 12 MiB (10 MiB) | 1 file |
 | append, fresh isolate | 100,000 | 673 ms | 37 MiB (36 MiB) | 1 file |
 | 60 appends with inline maintenance, one isolate | 1,000 each | median 18 ms, max 197 ms | 16 MiB (13 MiB) | 56 files compacted inline |
-| `maintain({ maxBytes: 64 MiB })`, fresh isolate | 1,371,000 | 2,736 ms | 95 MiB (80 MiB) | 38 files (47 MiB) merged, among them a day of 24 files of 50,000 rows |
+| `maintain({ maxBytes: 64 MiB })`, fresh isolate | 1,371,000 | 2,736 ms | 95 MiB (80 MiB) | 38 files (47 MiB) merged, among them a day of 24 files of 50,000 rows (1.2 MiB each) |
 
 Afterwards the bucket is copied to disk and the engine reads 1,371,000 rows, as written.
+
+**Other tables need more for compaction, and nothing limits it** ([#448](https://github.com/polythings/timelake/issues/448)).
+The rows above have 7 doubles, and files that are merged have at most 50,000 rows. A merge holds a part of each column of
+each file, with its dictionary. Measured on 2026-12-24 with the client of 0.7.0: appends to one day, 100 devices, each
+append in a process of its own (Bun instead of workerd, a local folder instead of R2). The memory is WebAssembly's, and
+**bold** is more than a Worker has. JavaScript's heap comes on top.
+
+| Rows per append | Doubles | Digits | Append | 8th append: merges 8 files | 65th: merges 8 merged files |
+|---:|---:|---|---:|---:|---:|
+| 1,000 | 7 | all | 4 MiB | 15 MiB | 31 MiB |
+| 20,000 | 7 | rounded | 14 MiB | 32 MiB | 110 MiB |
+| 20,000 | 7 | all | 14 MiB | 45 MiB | **184 MiB** |
+| 48,000 | 7 | all | 20 MiB | 115 MiB | |
+| 5,000 | 20 | rounded | 15 MiB | 57 MiB | 102 MiB |
+| 5,000 | 20 | all | 15 MiB | 63 MiB | **224 MiB** |
+| 1,000 | 50 | all | 16 MiB | 68 MiB | **220 MiB** |
+| 5,000 | 50 | rounded | 31 MiB | **134 MiB** | **285 MiB** |
+| 5,000 | 50 | all | 31 MiB | **144 MiB** | |
+| 10,000 | 50 | all | 57 MiB | **229 MiB** | |
+| 3,000 | 100 | rounded | 41 MiB | **227 MiB** | |
+| 3,000 | 100 | all | 41 MiB | **242 MiB** | |
+
+"All" are random numbers, "rounded" are ones with 1,000 different values. With a limit of 128 MiB, at which the process
+is stopped as a Worker is, the appends with 50 or 100 doubles end at the 8th one. The rows are committed before the merge
+starts, so there is no answer for rows that are written, and each later append finds the same files and ends the same
+way, also on the next day. Of 28 batches with 10,000 rows and 50 doubles, each sent up to 4 times without a batch id, 21
+got no answer, and the files had 910,000 rows instead of 280,000. With `auto-maintain=false`, 20 appends took 57 MiB
+each, and `timelake maintain` made one file of theirs.
 
 ## How memory came down
 
