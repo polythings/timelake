@@ -13,7 +13,7 @@ use tokio::time::Instant;
 
 use super::kept::{Described, Known};
 use super::positions::{Clock, From, Held, Journal, Look, Name, Pending, Seen, Shards, State};
-use super::reading::{Gap, Pace, Reading, Taken};
+use super::reading::{Gap, Gone, Pace, Reading, Taken};
 use super::report::Reporter;
 use super::stream::Stream;
 use crate::commit;
@@ -147,6 +147,8 @@ enum Left {
     Lost,
     Gap(Gap),
     Failed(String),
+    /// It can't read any of the shards for so long that another one may do better.
+    CutOff(String),
     /// The stream is another one now.
     Replaced,
 }
@@ -178,7 +180,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
     /// reads. Errs with the reason if the input can't go on.
     pub(super) async fn run(self, stop: impl Future<Output = ()>) -> Result<(), String> {
         let mut stop = std::pin::pin!(stop.fuse());
-        let (mut seen, mut backoff) = (Seen::default(), Backoff::default());
+        let (mut seen, mut backoff, mut cut_off) = (Seen::default(), Backoff::default(), None);
         loop {
             let (stream, held) = tokio::select! {
                 biased;
@@ -187,9 +189,12 @@ impl<S: Stream, O: Output> Follower<S, O> {
             };
             let began = Instant::now();
             *self.holding.lock() = Some(held.clone());
-            self.status.lock().reads = true;
+            {
+                let mut now = self.status.lock();
+                (now.reads, now.failing) = (true, cut_off.clone());
+            }
             tracing::info!(input = %self.settings.name, stream = %stream.stream.id, "reading the stream");
-            let left = self.follow(&stream, held, stop.as_mut()).await;
+            let left = self.follow(&stream, held, cut_off.take(), stop.as_mut()).await;
             *self.holding.lock() = None;
             {
                 let mut now = self.status.lock();
@@ -198,7 +203,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
             if began.elapsed() > LONGEST_RETRY {
                 backoff = Backoff::default();
             }
-            let wait = backoff.next();
+            let mut wait = backoff.next();
             match left {
                 Left::Stopped => return Ok(()),
                 Left::Gap(gap) => return Err(format!("{gap}; `on_gap: continue` goes on after it")),
@@ -212,6 +217,16 @@ impl<S: Stream, O: Output> Follower<S, O> {
                 // Whoever reads next sends the last batch again.
                 Left::Failed(why) => {
                     tracing::error!(input = %self.settings.name, "{why}; trying again in {wait:?}");
+                    self.status.lock().failing = Some(why);
+                }
+                Left::CutOff(why) => {
+                    // The others look three times in that time, so one that waits is there first.
+                    wait = wait.max(self.holding.journal.takeover_after().unwrap_or_default() / 2);
+                    tracing::error!(
+                        input = %self.settings.name,
+                        "{why}; another process may read the stream now, or this one tries again in {wait:?}"
+                    );
+                    cut_off = Some(why.clone());
                     self.status.lock().failing = Some(why);
                 }
             }
@@ -278,12 +293,12 @@ impl<S: Stream, O: Output> Follower<S, O> {
     fn commit(
         &self,
         batch: Name,
-        taken: impl Future<Output = Option<Arc<Taken>>> + Send + 'static,
+        taken: impl Future<Output = Result<Arc<Taken>, Left>> + Send + 'static,
     ) -> BoxFuture<'static, Settled> {
         let claim = Claim { holding: self.holding.clone(), batch: batch.id.clone() };
         let (output, settings, status) = (self.output.clone(), self.settings.clone(), self.status.clone());
         async move {
-            let taken = taken.await.ok_or(Left::Replaced)?;
+            let taken = taken.await?;
             if let Some(gap) = settings.stops_at(&taken) {
                 return Err(Left::Gap(gap));
             }
@@ -304,12 +319,32 @@ impl<S: Stream, O: Output> Follower<S, O> {
         let Some(batch) = state.batch.clone() else { return future::pending().boxed() };
         let again = self.reading(stream, &state.shards, start);
         let name = Name { id: batch.id.clone(), number: batch.number };
-        self.commit(name, again.again(self.settings.name.clone(), batch).map(|taken| taken.map(Arc::new)))
+        let again = again.again(self.settings.name.clone(), batch, self.holding.journal.takeover_after());
+        let taken = again.map(|taken| match taken {
+            Ok(taken) => Ok(Arc::new(taken)),
+            Err(Gone::Replaced) => Err(Left::Replaced),
+            Err(Gone::CutOff(why)) => Err(Left::CutOff(why)),
+        });
+        self.commit(name, taken)
     }
 
-    /// Reads as long as this process is the one that does.
-    async fn follow(&self, stream: &Known, mut held: Held, mut stop: Pin<&mut impl Future<Output = ()>>) -> Left {
-        let journal = &self.holding.journal;
+    /// The number of the last batch that the table has, or `None` if the process has to stop first: the table can be
+    /// out of reach. Whoever reads next stores the batch that is on its way.
+    async fn last_number(&self, stop: Pin<&mut impl Future<Output = ()>>) -> Option<u64> {
+        tokio::select! {
+            last = self.output.last_number() => Some(last),
+            () = stop => None,
+        }
+    }
+
+    /// Reads as long as this process is the one that does. It may have been `cut_off` until now.
+    async fn follow(
+        &self,
+        stream: &Known,
+        mut held: Held,
+        cut_off: Option<String>,
+        mut stop: Pin<&mut impl Future<Output = ()>>,
+    ) -> Left {
         let mut state = held.state().clone();
         let mut ahead = state.shards.clone();
         ahead.extend(state.batch.iter().flat_map(|batch| batch.shards.clone()));
@@ -317,13 +352,11 @@ impl<S: Stream, O: Output> Follower<S, O> {
         let mut room = Room::new(&self.settings);
         let mut committing = self.commit_again(stream, &state, held.start());
         // The table has a higher number if somebody has deleted the files, or put old ones back.
-        let last = tokio::select! {
-            last = self.output.last_number() => last,
-            // The table can be out of reach. Whoever reads next stores the batch that is on its way.
-            () = &mut stop => return self.give_up(&held, state, Left::Stopped).await,
+        let Some(last) = self.last_number(stop.as_mut()).await else {
+            return self.give_up(&held, state, Left::Stopped).await;
         };
         state.batches = state.batches.max(last);
-        let mut reporter = Reporter::new(self.settings.clone(), self.clock.clone(), self.status.clone());
+        let mut reporter = Reporter::new(self.settings.clone(), self.clock.clone(), self.status.clone(), cut_off);
         let (mut since, mut stopping, mut replaced) = (None, false, false);
         loop {
             let due = since.map(|since: Instant| since + self.settings.max_age);
@@ -332,8 +365,11 @@ impl<S: Stream, O: Output> Follower<S, O> {
                 state.shards.extend(reading.positions().map(|(id, position, _)| (id.clone(), position.clone())));
                 return self.give_up(&held, state, Left::Replaced).await;
             }
-            if stopping && state.batch.is_none() {
-                return self.give_up(&held, state, Left::Stopped).await;
+            if state.batch.is_none() {
+                let cut_off = || reading.cut_off(self.holding.journal.takeover_after()).map(Left::CutOff);
+                if let Some(left) = stopping.then_some(Left::Stopped).or_else(cut_off) {
+                    return self.give_up(&held, state, left).await;
+                }
             }
             // One batch at a time, each with the next number. The table knows a batch by its number, too: one that came
             // after a later one would count as known, and its records would be missing.
@@ -356,13 +392,13 @@ impl<S: Stream, O: Output> Follower<S, O> {
                         Ok(held) => held,
                         Err(left) => return left,
                     };
-                    committing = self.commit(name, future::ready(Some(taken)));
+                    committing = self.commit(name, future::ready(Ok(taken)));
                 }
             }
             let waiting = room.later.iter().map(|taken| taken.bytes).sum();
             reading.read_ahead(self.settings.pace.ahead.saturating_sub(waiting));
             let is_new = state.shards != held.state().shards || state.kept.retention != held.state().kept.retention;
-            let renew_in = journal.renew_in(&held, state.batch.is_none() && is_new, self.settings.max_age);
+            let renew_in = self.holding.journal.renew_in(&held, state.batch.is_none() && is_new, self.settings.max_age);
             tokio::select! {
                 settled = &mut committing, if state.batch.is_some() => match settled {
                     Ok((taken, Ok(rows))) => {
@@ -379,7 +415,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
                     }
                     Ok((_, Err(Unsettled::NotOurs))) => return Left::Lost,
                     Ok((_, Err(Unsettled::Stopped))) => return self.give_up(&held, state, Left::Stopped).await,
-                    Err(Left::Gap(gap)) => return self.give_up(&held, state, Left::Gap(gap)).await,
+                    Err(left @ (Left::Gap(_) | Left::CutOff(_))) => return self.give_up(&held, state, left).await,
                     Err(left) => return left,
                 },
                 () = reading.read(), if !stopping && !replaced => {

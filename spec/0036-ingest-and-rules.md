@@ -237,8 +237,11 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   - **A reader that gets nowhere says so.** A shard of which nothing comes into the table for 10 minutes, although this
     process reads, is an error in the log with the reason, and in the metric `stream_stalled_shards`. A call that fails
     for a minute, for the list or for any shard, is in the log and in `stats().failing`, too, and `/ready` says no. A
-    shard that others read too much of isn't such a failure. The process keeps its place all the same, so one that
-    stands by doesn't take over ([#554](https://github.com/polythings/timelake/issues/554)).
+    shard that others read too much of isn't such a failure.
+  - **A process that can't read any shard for `takeover_after` gives up its place** (#554), once the batch on its way is
+    settled. The files don't show others that it has lost its way to the stream: with credentials that have expired it
+    could renew them for ever. A list that works isn't enough, since a role can allow only that. It waits for half of
+    `takeover_after` before it tries again, longer than others wait between two looks, so one that stands by is first.
   - **The model** (`model.rs`) runs these parts as they are, with a stream, a store, and a clock that are made up.
     Processes end or stand still at each step, for longer than the table remembers ids, and thousands of random
     histories have splits, merges, refused calls, lists of shards that are late, records that expire, a retention that
@@ -852,3 +855,4 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-25: a rule whose column is gone is left out, and the events table follows a wider series key (#522)
 - 2026-12-25: a stream of which no shard was found is lost from its creation on, and a batch that the rules can't look
   at is counted (second review of #544)
+- 2026-12-25: a process that can't read a stream any more lets another one take over (#554)
