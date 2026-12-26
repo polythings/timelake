@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
 use futures::FutureExt;
@@ -130,7 +130,7 @@ impl KinesisReader {
     /// Gives every record to `decoder`, instead of reading it as `format` says.
     #[must_use]
     pub fn with_decoder(mut self, decoder: impl RecordDecoder + 'static) -> Self {
-        self.output.decoder = Some(Arc::new(Mutex::new(Decoding { decoder, done: HashMap::new() })));
+        self.output.decoder = Some(Arc::new(Mutex::new(Decoding { decoder, done: HashMap::new(), ended: None })));
         self
     }
 
@@ -187,10 +187,22 @@ struct ToPipeline {
 }
 
 /// A decoder of somebody's own, and what it made of the records on their way to the table, by their sources. A batch
-/// that is too large comes again in parts, and the decoder still gets each record once.
+/// that is too large comes again in parts, and one that is in the table comes again if the files of positions can't be
+/// written then. The decoder still gets each record once.
 struct Decoding<D: ?Sized = dyn RecordDecoder> {
     done: HashMap<Arc<str>, Result<Payload, String>>,
+    /// The last batch that came to an end, and the sources of its records. Once another one comes, the files have it.
+    ended: Option<(String, Vec<Arc<str>>)>,
     decoder: D,
+}
+
+impl<D: RecordDecoder + ?Sized> Decoding<D> {
+    /// Forgets the records of the last batch, unless `batch` is the same.
+    fn begin(&mut self, batch: &str) {
+        for source in self.ended.take_if(|(ended, _)| ended != batch).into_iter().flat_map(|(_, sources)| sources) {
+            self.done.remove(&source);
+        }
+    }
 }
 
 impl ToPipeline {
@@ -267,7 +279,7 @@ impl ToPipeline {
                     arrived_at: record.arrived_at,
                     data,
                 };
-                let Decoding { decoder, done } = &mut *decoder.lock().unwrap_or_else(PoisonError::into_inner);
+                let Decoding { decoder, done, .. } = &mut *decoder.lock().unwrap_or_else(PoisonError::into_inner);
                 match done.entry(source.clone()).or_insert_with(|| decoder.decode(&record)).clone() {
                     Ok(payload) => Message::new(payload),
                     Err(why) => Message { unusable: Some(why), ..Message::new(Payload::Raw(data.clone())) },
@@ -288,14 +300,9 @@ impl ToPipeline {
         Message { inserted: Some(*inserted), ..message }.with_source(source)
     }
 
-    /// Forgets what the decoder made of the records from `sources`.
-    fn forget(&self, sources: &[Arc<str>]) {
-        if let Some(decoder) = &self.decoder {
-            let mut decoder = decoder.lock().unwrap_or_else(PoisonError::into_inner);
-            for source in sources {
-                decoder.done.remove(source);
-            }
-        }
+    /// The decoder, if there is one of somebody's own.
+    fn decoding(&self) -> Option<MutexGuard<'_, Decoding>> {
+        Some(self.decoder.as_ref()?.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -307,6 +314,9 @@ impl Output for ToPipeline {
 
     fn commit(&self, batch: Name, taken: Arc<Taken>, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>> {
         let in_parts = taken.records.len() > 1;
+        if let Some(mut decoding) = self.decoding() {
+            decoding.begin(&batch.id);
+        }
         let messages = match self.messages(&taken) {
             // Nothing was packed in them.
             Ok(messages) if messages.is_empty() => return future::ready(Ok(0)).boxed(),
@@ -327,8 +337,8 @@ impl Output for ToPipeline {
             let batch = Batch::from_iter(messages).with_id(id.clone());
             let batch = Batch { claim: Some(claim), number: Some(number), arrived, ..batch };
             let done = this.input.commit(batch, in_parts).await;
-            if !matches!(done, Ok(Err(LeftAlone::TooLarge))) {
-                this.forget(&decoded);
+            if let Some(mut decoding) = this.decoding().filter(|_| !matches!(done, Ok(Err(LeftAlone::TooLarge)))) {
+                decoding.ended = Some((id, decoded));
             }
             match done {
                 Ok(Ok(committed)) => Ok(committed.bytes),

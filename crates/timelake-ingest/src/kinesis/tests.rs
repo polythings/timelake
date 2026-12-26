@@ -2,6 +2,8 @@
 //! with the [`FakeStream`] behind it, so there is no connection.
 
 use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -405,10 +407,22 @@ struct Counts {
     sums: HashMap<String, u32>,
     /// How long the note is that it gives each record.
     note: usize,
+    /// The files of positions. While it reads the first record, another process comes and goes.
+    disturbed: Option<PathBuf>,
 }
 
 impl RecordDecoder for Counts {
     fn decode(&mut self, record: &StreamRecord<'_>) -> Result<Payload, String> {
+        if let Some(files) = self.disturbed.take() {
+            let number = |path: &PathBuf| path.file_stem()?.to_str()?.strip_prefix('v')?.parse::<u64>().ok();
+            let of_the_table = files.read_dir().unwrap().next().unwrap().unwrap().path();
+            let files = of_the_table.join("plant").read_dir().unwrap().map(|file| file.unwrap().path());
+            let newest = files.max_by_key(number).unwrap();
+            let mut file: Value = serde_json::from_slice(&fs::read(&newest).unwrap()).unwrap();
+            file["reader"] = Value::Null;
+            fs::write(newest.with_file_name(format!("v{}.json", number(&newest).unwrap() + 1)), file.to_string())
+                .unwrap();
+        }
         let text = std::str::from_utf8(record.data).map_err(|e| e.to_string())?;
         let (device, more) = text.split_once(' ').ok_or("no difference")?;
         let value = self.sums.entry(device.into()).or_default();
@@ -444,6 +458,21 @@ async fn a_decoder_sees_the_records_of_a_key_in_order() {
     assert_eq!(rows(&dir, sql).await, ["a 820", "b 40"]);
     let letter = "SELECT payload, reason FROM iot.r_dead_letter";
     assert_eq!(rows(&dir, letter).await, ["b one invalid digit found in string"]);
+}
+
+/// The table has a batch, and this process can't say so in the files. It reads the batch again, and the decoder knows
+/// its records already, or all later values would be too high.
+#[tokio::test]
+async fn a_decoder_sees_the_records_of_a_batch_that_comes_again_once() {
+    let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
+    served.stream.put("a", "a 1");
+    let counts = Counts { disturbed: Some(dir.path().join("iot/r/ingest/p/positions")), ..Counts::default() };
+    let process = Process::start(&served, config(&dir, "", ""), Some(counts)).await;
+    process.until("the batch again", |stats| (stats.rows, stats.duplicates) == (1, 1)).await;
+    served.stream.put("a", "a 1");
+    process.until("the next record", |stats| stats.rows == 2).await;
+    process.stop().await;
+    assert_eq!(rows(&dir, "SELECT CAST(value AS INT) FROM iot.r ORDER BY time").await, ["1", "2"]);
 }
 
 /// The records of one answer fit in the table, but not all at once in the memory for a batch. So they come in parts,
