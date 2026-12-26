@@ -351,6 +351,8 @@ def test_a_deleted_index_is_reported_and_built(lake: timelake.Lake, table: timel
     """Iceberg's metadata doesn't name the last-value index and the head, so programs that clean up delete them."""
     assert table.append(readings())["index_deleted"] is False
     assert table.info()["warnings"] == []
+    # The head comes after the append has returned, and would be there again otherwise.
+    timelake.flush()
     metadata = tmp_path / "warehouse" / "iot" / "readings" / "metadata"
     for file in [*metadata.glob("lvi-*"), metadata / "timelake-head"]:
         file.unlink()
@@ -560,6 +562,7 @@ def test_a_rollup_that_cannot_be_refreshed(lake: timelake.Lake, table: timelake.
     changed = text.replace(r"\"function\":\"count", r"\"function\":\"later")
     assert changed != text
     current.write_text(changed)
+    timelake.flush()
     (metadata / "timelake-head").unlink()
 
     table = timelake.Lake(str(warehouse)).table("iot.readings")
@@ -613,6 +616,7 @@ def test_a_rollup_that_cannot_be_refreshed_after_an_unknown_outcome(tmp_path: Pa
     changed = text.replace(r"\"function\":\"count", r"\"function\":\"later")
     assert changed != text
     current.write_text(changed)
+    timelake.flush()
     (rollup / "timelake-head").unlink()
     with pytest.raises(timelake.RollupError, match=r"iot\.hourly was not refreshed") as raised:
         table.maintain()
