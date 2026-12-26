@@ -73,6 +73,13 @@ impl Message {
         Self { payload, source: None, fields: vec![], inserted: None, unusable: None }
     }
 
+    /// Stands for messages that nobody will read, for the reason `why`. Whoever looks for them finds it with the dead
+    /// letters.
+    #[cfg(any(feature = "kinesis", feature = "_broker"))]
+    pub(crate) fn lost(why: String) -> Self {
+        Self { unusable: Some(why), ..Self::new(Payload::Raw(Bytes::new())) }
+    }
+
     /// Says where the message is from, such as a topic. The dead-letter table keeps it.
     #[must_use]
     pub fn with_source(mut self, source: impl Into<Arc<str>>) -> Self {

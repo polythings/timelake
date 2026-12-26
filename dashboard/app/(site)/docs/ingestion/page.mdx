@@ -7,10 +7,10 @@ export const metadata = { title: "Ingestion" }
 The library is in the repository and not on crates.io yet:
 
 ```bash
-cargo add timelake-ingest --git https://github.com/polythings/timelake --no-default-features --features http,kinesis
+cargo add timelake-ingest --git https://github.com/polythings/timelake --no-default-features --features http,kinesis,mqtt
 ```
 
-It takes batches from the program it runs in, by [HTTP](#http), and from an [Amazon Kinesis data stream](/docs/ingestion/kinesis). It can also run [as a service](#as-a-service) of its own. Inputs that read from MQTT or Kafka are [planned](/spec/0036-ingest-and-rules).
+It takes batches from the program it runs in, by [HTTP](#http), from an [Amazon Kinesis data stream](/docs/ingestion/kinesis), and from an [MQTT broker](/docs/ingestion/mqtt). It can also run [as a service](#as-a-service) of its own. An input that reads from Kafka is [planned](/spec/0036-ingest-and-rules).
 
 ## A pipeline
 
@@ -236,7 +236,7 @@ This differs from InfluxDB:
 
 ## As a service
 
-The program `timelake-ingest` runs one pipeline with its inputs, HTTP and [Kinesis](/docs/ingestion/kinesis):
+The program `timelake-ingest` runs one pipeline with its inputs, HTTP, [Kinesis](/docs/ingestion/kinesis), and [MQTT](/docs/ingestion/mqtt):
 
 ```bash
 cargo install --git https://github.com/polythings/timelake timelake-ingest
@@ -255,11 +255,11 @@ At `service.listen`, `127.0.0.1:9464` by default, it answers:
 
 - **`/health`** with 200 while the process runs
 - **`/ready`** with 200 while the pipeline can commit, and with 503 while a table or a stream can’t be read or written, or the service is stopping
-- **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, events of [rules](#rules), rules that lack a column, failures, what the pipeline holds, and [for each stream](/docs/ingestion/kinesis#metrics) how far the table is behind it
+- **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, events of [rules](#rules), rules that lack a column, failures, what the pipeline holds, whether each input is connected that reads from another service, and [for each stream](/docs/ingestion/kinesis#metrics) how far the table is behind it
 
-These paths need no token, and show no data and nothing of the configuration.
+These paths need no token, and show no data and nothing of the configuration but the names of inputs.
 
-**Stopping:** on SIGTERM or Ctrl-C the service takes no new requests, commits what it holds, and answers the requests that wait for it. That takes `shutdown_timeout` at most, and a second more for the last answers. If batches are left then, they weren’t acknowledged, and the service exits with an error. Keep the timeout below the time that the platform waits before it kills the process, 30 s by default in Kubernetes and 10 s for `docker stop`. A second signal ends the service at once, and so does a signal while it is still opening the table.
+**Stopping:** on SIGTERM or Ctrl-C the service takes no new requests or messages, commits what it holds, and answers the requests and acknowledges the messages that wait for it. That takes `shutdown_timeout` at most, and a second more for the last answers. If batches are left then, they weren’t acknowledged, and the service exits with an error. Keep the timeout below the time that the platform waits before it kills the process, 30 s by default in Kubernetes and 10 s for `docker stop`. A second signal ends the service at once, and so does a signal while it is still opening the table.
 
 The service closes its ports as soon as it is told to stop, but a load balancer can go on sending requests there for a few seconds. With several replicas in Kubernetes, give the container a `preStop` pause of about 5 s, and lower `shutdown_timeout` by as much, since the pause counts towards the 30 s.
 

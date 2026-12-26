@@ -1,0 +1,96 @@
+export const metadata = { title: "MQTT input" }
+
+# MQTT input
+
+An input of type `mqtt` reads topics of a broker, with version 3.1.1 of the protocol, into the table of a [pipeline](/docs/ingestion). A message is acknowledged once its rows are in the table. What a message holds, how it is decoded, and what becomes of records that don’t fit is the same as for other inputs ([Ingestion](/docs/ingestion#decoding)).
+
+```yaml
+name: plant-1
+warehouse: s3://my-bucket/lake
+
+inputs:
+  - type: mqtt
+    name: sensors
+    url: mqtts://broker.example.com
+    username: ingest
+    password: ${MQTT_PASSWORD}
+    topics: ["plants/{site}/{device}/telemetry"]
+
+outputs:
+  table:
+    name: iot.readings
+    create:
+      schema: "site:string, device:string, time:timestamptz, value:double"
+      time_column: time
+      series_key: [site, device]
+```
+
+Run it [as a service](/docs/ingestion#as-a-service), or in a program of your own:
+
+```rust
+use timelake_ingest::{Config, MqttReader, Pipeline, config::InputConfig};
+
+let config = Config::read("pipeline.yaml")?;
+let InputConfig::Mqtt(mqtt) = config.inputs[0].clone() else { unreachable!() };
+let pipeline = Pipeline::open(config).await?;
+MqttReader::new(&pipeline, mqtt)?.run(shutdown_signal()).await;
+```
+
+| Setting | Default | |
+|---|---|---|
+| `url` | | `mqtt://host:port`, or `mqtts://host:port` for TLS. The ports are 1883 and 8883 if none are given |
+| `topics` | | [What to read](#topics) |
+| `client_id` | `<pipeline>-<input>` | The name under which the broker keeps messages for this input. Two clients can’t use one at the same time |
+| `username`, `password` | none | How the input signs in |
+| `tls` | the system’s authorities | `ca_file` for another authority, and `cert_file` with `key_file` for a client certificate. All are PEM files |
+| `format` | `json` | What a message holds: `json`, `ndjson`, `line_protocol`, `arrow_ipc`, or `raw` for [anything else](/docs/ingestion#other-formats). The times of line protocol are in `decode.time_unit`, or nanoseconds |
+| `ack` | `committed` | When a message is acknowledged: once it is `committed`, or once it is `received` |
+| `in_flight` | 20 | [How many messages](#how-fast-it-reads) the broker sends before it waits for acknowledgements |
+| `retained` | `true` | Whether to read the last message that the broker keeps of a topic. It sends these when the input subscribes, and they can be old |
+| `keep_alive` | `30s` | How often the connection is tested when nothing is sent |
+| `decode` | | [As for other inputs](/docs/ingestion#decoding), such as `envelope` and `records` |
+
+## Topics
+
+In `plants/{site}/{device}/telemetry`, `{site}` and `{device}` stand for one level of the topic each. Every record of a message gets their text as the fields `site` and `device`, unless it has one of its own. So they need a column, or a processor that uses them. MQTT’s wildcards `+` and `#` work too.
+
+Messages that arrive together, up to 1,000 or 1 MiB, are one batch: [processors](/docs/ingestion#processors) see them together. A record that is rejected is rejected alone, whichever message it came in. The dead-letter table has the topic in its column `source`.
+
+A message without records, a message of a topic that isn’t in the configuration any more, and one that is a dead letter are acknowledged too, so that the broker doesn’t send them for ever.
+
+## What can be lost, and what comes twice
+
+The broker sends a message again if it wasn’t acknowledged when the connection ended:
+
+- **With `ack: committed`**, a crash loses nothing that was published with QoS 1 or 2. Messages that were committed just before, and whose acknowledgement didn’t arrive, are written again. They have no id that could tell, so only a table with `dedup` on returns them once ([Where the guarantee ends](/docs/ingestion#where-the-guarantee-ends)). Messages are acknowledged in the order in which they came, so a correction that came after a repeated reading is repeated too, and still counts.
+- **With `ack: received`**, a crash loses what isn’t committed yet, up to `buffer.max_age`.
+- **Messages that were published with QoS 0** are sent once and never acknowledged, whatever `ack` says. Those that are on their way when a connection ends are lost, and so is what the pipeline has of them when it crashes. While the input isn’t connected, brokers keep none of them, or only if they are told to. Publish with QoS 1 what must arrive.
+
+While the input isn’t connected, the broker keeps messages with QoS 1 and 2 for its `client_id`, in a queue with a limit of its own.
+
+### Losses that are reported
+
+A broker that has forgotten the session has lost what it kept for this input, for example since it was started again and has its messages only in memory (`persistence false` in Mosquitto), or since the input was away for too long (`persistent_client_expiration`). When the input connects again and hears that, it subscribes anew and says so: as an error in the log, as a row in the dead-letter table, and in the metric `timelake_ingest_gaps_total`. Nobody knows which messages they were. The broker says so only once, to the first connection. If that one fails before the answer arrives, the report says that the broker may have forgotten the session.
+
+### Losses that nobody reports
+
+**That no gap was reported doesn’t mean that nothing was lost.** MQTT has no numbers by which the input could notice that a message is missing, and the broker doesn’t tell it. These are lost without a word to the input:
+
+- messages with QoS 0, as above
+- messages for which there was no room in the broker’s queue: Mosquitto keeps 1,000 for each client (`max_queued_messages`) and drops those after that, which only its own log and statistics show. The queue fills while the input is away, and also while it is slower than the messages come: with Mosquitto’s defaults, only about half of 2,000 messages that are published at once get to an input that is connected. So [raise the broker’s limits](#how-fast-it-reads)
+- what the broker lost with a session before the program started: the input can’t tell that from its first start. The log has `session=false` with the connection then
+- messages that a publisher couldn’t send to the broker
+
+If you have to know, let the devices number their messages, and look for missing numbers in the table.
+
+## When the connection fails
+
+A connection that fails is tried again until it works, with waits from 0.2 to 30 seconds. `/metrics` has `timelake_ingest_connected`, which is 0 meanwhile, and also when the broker refuses one of the topics. The log says why. `/ready` doesn’t depend on it, since other inputs can still take requests.
+
+## How fast it reads
+
+A broker sends a number of messages and then waits for acknowledgements: 20 in Mosquitto. The input has to commit before the broker goes on, so it reads at most that many messages per commit. When `in_flight` messages wait and no more arrive, it commits at once instead of after `buffer.max_age`.
+
+For more than a few messages per second, raise the broker’s limit (`max_inflight_messages` in Mosquitto) and `in_flight` with it, or use `ack: received`. As a rule, both should be the number of messages that arrive within `buffer.max_age`. Also raise the number of messages that the broker keeps for a client (`max_queued_messages`), at least to what comes while the input is away or a commit is tried again.
+
+**Several instances** need a `client_id` each. With `$share/<group>/plants/{site}/{device}/telemetry` they share the messages of a topic, if the broker has shared subscriptions. The messages of one device can go to different instances then, so their order isn’t kept.

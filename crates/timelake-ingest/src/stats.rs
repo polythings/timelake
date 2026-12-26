@@ -74,6 +74,9 @@ pub struct Stats {
     pub held_bytes: usize,
     /// The inputs that read from another service, by name, and whether it answered last.
     pub connected: BTreeMap<String, bool>,
+    /// How often each of these inputs lost records, since the service had deleted or forgotten them before they were
+    /// read.
+    pub gaps: BTreeMap<String, u64>,
     /// Those of them that read a stream.
     pub streams: BTreeMap<String, StreamStats>,
 }
@@ -86,8 +89,6 @@ pub struct StreamStats {
     pub reads: bool,
     /// For each shard, how far the table is behind it. Empty while another process reads.
     pub behind: BTreeMap<String, Duration>,
-    /// How often records were lost, since the stream had deleted them before they were read.
-    pub gaps: u64,
     /// The shards of which nothing has come into the table for more than ten minutes, although this process reads
     /// them. One without new records isn't among them.
     pub stalled: usize,
@@ -119,11 +120,11 @@ impl StreamStatus {
     }
 
     fn stats(&self) -> StreamStats {
-        let StreamNow { reads, complete_until, gaps, stalled, .. } = self.lock().clone();
+        let StreamNow { reads, complete_until, stalled, .. } = self.lock().clone();
         let now = chrono::Utc::now().timestamp_millis();
         let behind = |until: i64| Duration::from_millis(u64::try_from(now.saturating_sub(until)).unwrap_or(0));
         let behind = complete_until.into_iter().map(|(shard, until)| (shard, behind(until))).collect();
-        StreamStats { reads, behind, gaps, stalled }
+        StreamStats { reads, behind, stalled }
     }
 }
 
@@ -155,8 +156,18 @@ pub(crate) struct Counters {
     failing: Mutex<BTreeMap<u64, Failure>>,
     retries: AtomicU64,
     stopped: OnceLock<String>,
+    /// The brokers of the inputs that read from one.
+    brokers: Mutex<BTreeMap<String, Source>>,
     #[cfg(feature = "kinesis")]
     streams: Mutex<BTreeMap<String, std::sync::Arc<StreamStatus>>>,
+}
+
+/// The service that an input reads from.
+#[derive(Clone, Copy, Debug, Default)]
+struct Source {
+    connected: bool,
+    /// How often it had lost what the input didn't have yet.
+    gaps: u64,
 }
 
 /// The commits that rules failed on, in one part of the source.
@@ -211,6 +222,7 @@ impl Counters {
         // By themselves: a lock that is taken in the expression below is held until its end.
         let rule_skipped_commits = self.skipped().values().map(|skipped| skipped.count).sum();
         let batch_ids_lost = self.failing().values().any(|failure| failure.ids_lost);
+        let sources = self.sources();
         Stats {
             batches: get(&self.batches),
             messages: get(&self.messages),
@@ -238,7 +250,8 @@ impl Counters {
                 .or_else(|| self.failing().values().next().map(|failure| failure.why.clone()))
                 .or_else(|| self.failing_stream()),
             batch_ids_lost,
-            connected: self.connected(),
+            connected: sources.iter().map(|(name, source)| (name.clone(), source.connected)).collect(),
+            gaps: sources.into_iter().map(|(name, source)| (name, source.gaps)).collect(),
             streams: self.streams(),
             ..Stats::default()
         }
@@ -250,16 +263,31 @@ impl Counters {
         self.streams.lock().unwrap_or_else(PoisonError::into_inner).entry(name.into()).or_default().clone()
     }
 
-    #[cfg(feature = "kinesis")]
-    fn connected(&self) -> BTreeMap<String, bool> {
-        let streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
-        streams.iter().map(|(name, status)| (name.clone(), status.lock().connected)).collect()
+    /// Whether the input `name` is connected to the broker that it reads from.
+    #[cfg(feature = "_broker")]
+    pub(crate) fn connection(&self, name: &str, connected: bool) {
+        self.brokers.lock().unwrap_or_else(PoisonError::into_inner).entry(name.into()).or_default().connected =
+            connected;
     }
 
-    #[cfg(not(feature = "kinesis"))]
-    #[expect(clippy::unused_self, reason = "as with an input that reads a stream")]
-    fn connected(&self) -> BTreeMap<String, bool> {
-        BTreeMap::new()
+    /// The broker of the input `name` has lost what the input didn't have yet.
+    #[cfg(feature = "_broker")]
+    pub(crate) fn gap(&self, name: &str) {
+        self.brokers.lock().unwrap_or_else(PoisonError::into_inner).entry(name.into()).or_default().gaps += 1;
+    }
+
+    fn sources(&self) -> BTreeMap<String, Source> {
+        let brokers = self.brokers.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        #[cfg(feature = "kinesis")]
+        let brokers = {
+            let source = |status: &StreamStatus| {
+                let StreamNow { connected, gaps, .. } = *status.lock();
+                Source { connected, gaps }
+            };
+            let streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+            brokers.into_iter().chain(streams.iter().map(|(name, status)| (name.clone(), source(status)))).collect()
+        };
+        brokers
     }
 
     /// What doesn't work with the stream of an input.

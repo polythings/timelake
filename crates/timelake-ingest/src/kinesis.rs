@@ -203,10 +203,9 @@ impl<D: RecordDecoder + ?Sized> Decoding<D> {
 }
 
 impl ToPipeline {
-    /// Whoever looks for records that are missing finds the reason with the dead letters.
     fn gaps(taken: &Taken) -> Vec<Message> {
         let gap = |gap: &Gap| {
-            let message = Message { unusable: Some(gap.to_string()), ..Message::new(Payload::Raw(Bytes::new())) };
+            let message = Message::lost(gap.to_string());
             if let Some(shard) = &gap.shard { message.with_source(shard.as_str()) } else { message }
         };
         taken.gaps.iter().map(gap).collect()

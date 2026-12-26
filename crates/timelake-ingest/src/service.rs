@@ -18,11 +18,13 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
-use crate::config::{Config, InputConfig, KinesisConfig, ServiceConfig};
+use crate::config::{Config, InputConfig, KinesisConfig, MqttConfig, ServiceConfig};
 use crate::error::{Error, Result, panic_message};
 use crate::http::HttpServer;
 #[cfg(feature = "kinesis")]
 use crate::kinesis::KinesisReader;
+#[cfg(feature = "mqtt")]
+use crate::mqtt::MqttReader;
 use crate::pipeline::Pipeline;
 use crate::stats::Stats;
 
@@ -71,6 +73,7 @@ impl Service {
                 InputConfig::Push(_) => {}
                 InputConfig::Http(http) => servers.push(HttpServer::bind(&pipeline, http).await?),
                 InputConfig::Kinesis(kinesis) => readers.push(kinesis_reader(&pipeline, kinesis)?),
+                InputConfig::Mqtt(mqtt) => readers.push(mqtt_reader(&pipeline, mqtt)?),
             }
         }
         Ok(Self { pipeline, config: service, servers, readers, status })
@@ -155,7 +158,23 @@ fn kinesis_reader(pipeline: &Pipeline, config: KinesisConfig) -> Result<Reader> 
 
 #[cfg(not(feature = "kinesis"))]
 fn kinesis_reader(_: &Pipeline, KinesisConfig { name, .. }: KinesisConfig) -> Result<Reader> {
-    Err(Error::Config(format!("input {name:?}: this build has no Kinesis (feature kinesis)")))
+    Err(not_built(&name, "Kinesis", "kinesis"))
+}
+
+#[cfg(feature = "mqtt")]
+fn mqtt_reader(pipeline: &Pipeline, config: MqttConfig) -> Result<Reader> {
+    let reader = MqttReader::new(pipeline, config)?;
+    Ok(Box::new(|stop| reader.run(stop).map(Ok).boxed()))
+}
+
+#[cfg(not(feature = "mqtt"))]
+fn mqtt_reader(_: &Pipeline, MqttConfig { name, .. }: MqttConfig) -> Result<Reader> {
+    Err(not_built(&name, "MQTT", "mqtt"))
+}
+
+#[cfg(not(all(feature = "kinesis", feature = "mqtt")))]
+fn not_built(input: &str, what: &str, feature: &str) -> Error {
+    Error::Config(format!("input {input:?}: this build has no {what} (feature {feature})"))
 }
 
 async fn until(mut stopped: watch::Receiver<bool>) {
@@ -274,7 +293,7 @@ fn of_inputs(stats: &Stats, out: &mut String) {
     let whole = |n: u64| Duration::from_secs(n).as_secs_f64();
     let connected = stats.connected.iter().map(|(input, connected)| (of(input), whole(u64::from(*connected))));
     let reading = stats.streams.iter().map(|(input, stream)| (of(input), whole(u64::from(stream.reads))));
-    let gaps = stats.streams.iter().map(|(input, stream)| (of(input), whole(stream.gaps)));
+    let gaps = stats.gaps.iter().map(|(input, gaps)| (of(input), whole(*gaps)));
     let stalled = stats.streams.iter().map(|(input, stream)| (of(input), whole(stream.stalled as u64)));
     let behind = stats.streams.iter().flat_map(|(input, stream)| {
         stream
@@ -286,9 +305,9 @@ fn of_inputs(stats: &Stats, out: &mut String) {
         ("connected", "gauge", "1 while the service that the input reads from answers.", connected.collect()),
         ("stream_reading", "gauge", "1 while this process reads the stream, and not another.", reading.collect()),
         (
-            "stream_gaps_total",
+            "gaps_total",
             "counter",
-            "Times that the stream had deleted records before they were read.",
+            "Times that the service the input reads from had lost records before they were read.",
             gaps.collect(),
         ),
         ("stream_behind_seconds", "gauge", "How far the table is behind the shard.", behind.collect()),

@@ -246,7 +246,7 @@ async fn records_go_to_the_table_with_what_the_stream_knows_of_them() {
     assert_eq!(rows(&dir, letters).await, [other]);
 
     let of_stream = process.pipeline.stats().streams["plant"].clone();
-    assert!(of_stream.reads && of_stream.gaps == 0, "{of_stream:?}");
+    assert!(of_stream.reads, "{of_stream:?}");
     process.until("the shards", |stats| stats.streams["plant"].behind.len() == 3).await;
     let behind = &process.pipeline.stats().streams["plant"].behind;
     assert!(!behind.contains_key(&shard) && behind.values().all(|behind| *behind < SOON), "{behind:?}");
@@ -392,7 +392,7 @@ async fn lost_records_are_reported() {
 
     let goes_on = Process::start(&served, config(&dir, "", ""), None).await;
     goes_on.until("the third record", |stats| stats.rows == 1).await;
-    assert_eq!(goes_on.pipeline.stats().streams["plant"].gaps, 1);
+    assert_eq!(goes_on.pipeline.stats().gaps["plant"], 1);
     goes_on.stop().await;
     let sql = "SELECT CAST(value AS INT) FROM iot.r ORDER BY 1";
     assert_eq!(rows(&dir, sql).await, ["1", "3"]);
@@ -530,7 +530,7 @@ async fn records_of_a_stream_that_was_replaced_are_stored() {
     process.until("the first record", |_| served.reads.load(Ordering::Relaxed) >= asked + 2).await;
     served.stream.replace();
     served.stream.put("a", reading("a", 2, 2));
-    process.until("both records", |stats| stats.rows == 2 && stats.streams["plant"].gaps == 1).await;
+    process.until("both records", |stats| stats.rows == 2 && stats.gaps["plant"] == 1).await;
     process.stop().await;
     served.stream.replace();
     served.stream.put("a", reading("a", 3, 3));

@@ -24,6 +24,8 @@ use crate::destination::{Destination, LakeTable};
 use crate::error::{Error, PushError, Result, WaitError, panic_message};
 use crate::gauge::{Gauge, Share};
 use crate::payload::Batch;
+#[cfg(feature = "_broker")]
+use crate::payload::Message;
 use crate::prepare::{Accepted, Steps};
 use crate::receipt::{InFlight, Key, Receipt};
 use crate::rules::{Otherwise, Rules};
@@ -461,6 +463,43 @@ impl Input {
             }
             Err(_) => Ok(Err(LeftAlone::NotOurs)),
         }
+    }
+
+    /// The pipeline's name.
+    #[cfg(feature = "_broker")]
+    pub(crate) fn pipeline_name(&self) -> &str {
+        &self.pipeline.shared.counters.pipeline
+    }
+
+    /// The most bytes that one batch may have.
+    #[cfg(feature = "_broker")]
+    pub(crate) fn max_batch_bytes(&self) -> usize {
+        self.pipeline.shared.gauge.max_batch_bytes()
+    }
+
+    /// Reports whether the input is connected to what it reads from.
+    #[cfg(feature = "_broker")]
+    pub(crate) fn connection(&self, connected: bool) {
+        let shared = &self.pipeline.shared;
+        shared.counters.connection(&shared.inputs[self.index], connected);
+    }
+
+    /// Reports that messages were lost before the input could read them. The message is for the dead letters.
+    #[cfg(feature = "_broker")]
+    pub(crate) fn gap(&self, why: String) -> Message {
+        let shared = &self.pipeline.shared;
+        let name = &shared.inputs[self.index];
+        tracing::error!(input = %name, "{why}");
+        shared.counters.gap(name);
+        Message::lost(why)
+    }
+
+    /// Asks for a commit of what was accepted so far, without waiting for it.
+    #[cfg(feature = "_broker")]
+    pub(crate) fn commit_soon(&self) {
+        let (sender, _) = oneshot::channel();
+        // The receipts say it if the pipeline has ended.
+        let _ = self.pipeline.send(|_| Command::Flush(sender));
     }
 
     /// The receipt of this input's batch `id`, if it is in the pipeline now.
