@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 from typing import TYPE_CHECKING, Any, override
 
 from timebench.s3 import S3Endpoint
@@ -31,7 +32,10 @@ class Lance(System):
 
     Default: no maintenance. Tuned: maintenance is ``compact_files()`` and ``cleanup_old_versions()``, then scalar
     indexes as Lance's docs suggest for filters: a B-tree on each series-key column and a zone map on the time column.
+    Their sort gets ``SORT_MEMORY``: with Lance's own limit it ended with an error at 105 million rows.
     """
+
+    SORT_MEMORY = 4 << 30
 
     name = "lance"
     title = "Lance"
@@ -44,6 +48,8 @@ class Lance(System):
         super().__init__(place, namespace)
         self.options = store_options(place, S3Endpoint.lance_options) or None
         self.created: set[str] = set()
+        if self.tuned:
+            os.environ.setdefault("LANCE_MEM_POOL_SIZE", str(self.SORT_MEMORY))
 
     def uri(self, table: str) -> str:
         """Where a table's dataset lives."""
