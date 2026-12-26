@@ -88,7 +88,7 @@ defaults nobody keeps:
 |---|---|---|
 | Timelake | the contract only (time column, series key), default settings | rollups for the workload's bucketed queries, settings for the workload; queries unchanged (routing) |
 | Iceberg, S3 Tables | PyIceberg appends, day partitions | a sort order on (series key, time) and sorting compaction; later the expert writer below (#138) |
-| DuckLake | tables as `CREATE TABLE` makes them, inserts of up to 10 rows kept in the catalog, `CHECKPOINT` | day partitions, a sort order on (series key, time), zstd, inserts of up to 100,000 rows kept in the catalog, old snapshots and files deleted |
+| DuckLake | tables as `CREATE TABLE` makes them, inserts of up to 10 rows kept in the catalog, `CHECKPOINT` | day partitions, a sort order on (series key, time), zstd, inserts of up to 100,000 rows kept in the catalog, `CHECKPOINT` every 100 commits ([compared](../bench/results/experiments/2026-12-26/README.md)), old snapshots and files deleted |
 | Lance | appends | compaction and scalar indexes on the series key and time |
 | Parquet files | a file per commit | one sorted file per day |
 | TimescaleDB | a hypertable, row store | columnstore (segment by the series key, order by time) and continuous aggregates, read by its tuned queries |

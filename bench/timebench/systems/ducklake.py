@@ -49,7 +49,8 @@ class DuckLake(System):
 
     Default: tables as ``CREATE TABLE`` makes them, inlining of inserts up to 10 rows, and ``CHECKPOINT`` as the
     maintenance. Tuned: partitions by day, a sort order on (series key, time), zstd, inlining of inserts up to
-    ``INLINED_ROWS`` rows, and maintenance that also deletes what older snapshots used.
+    ``INLINED_ROWS`` rows, a ``CHECKPOINT`` every ``ducklake_checkpoint_commits`` commits, and maintenance that also
+    deletes what older snapshots used.
     """
 
     name = "ducklake"
@@ -133,7 +134,7 @@ class DuckLake(System):
         self._commits += 1
         every = self.place.config.ducklake_checkpoint_commits
         if self.tuned and every and self._commits % every == 0:
-            self.con.execute("CHECKPOINT lake")
+            self.con.execute("CHECKPOINT lake")  # compared with 500 and none: bench/results/experiments/2026-12-26
 
     @override
     def maintain(self) -> None:

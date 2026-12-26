@@ -157,7 +157,7 @@ const duckLake = (catalog: string, inlining: boolean): SystemInfo => ({
   when: "A separate step after ingest.",
   maintains: "separate",
   tuned: `Partitions by day, a sort order on the series key and time, zstd,${
-    inlining ? " inserts of up to 100,000 rows kept in the catalog," : ""
+    inlining ? " inserts of up to 100,000 rows kept in the catalog, a checkpoint every 100 commits," : ""
   } and maintenance that also deletes old snapshots and files.${inlining ? " Default: up to 10 rows." : ""}`,
   readers: ["duckdb"],
 })

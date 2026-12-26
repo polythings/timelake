@@ -72,7 +72,7 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   | `timelake` | `Table.append` per commit, inline compaction | `Table.maintain()` | the workload's rollups, tuned queries | `timelake` (the CLI), `duckdb` |
   | `iceberg` | PyIceberg `append`, `day(time)` partitions | binpack rewrite (S3 Tables' default) | sort order on (series key, time), compaction sorts | `duckdb` |
   | `s3tables` | the same, through S3 Tables' REST endpoint (AWS only) | its managed compaction (waits up to 6 h) | sort order, compaction strategy `sort` | `duckdb` |
-  | `ducklake` | `INSERT` per commit through DuckDB (`MERGE INTO` where rows repeat); inserts of up to 10 rows stay in the catalog | `CHECKPOINT` | `epoch_day(time)` partitions, sorted by (series key, time), zstd, inserts of up to 100,000 rows stay in the catalog, old snapshots and files deleted at maintenance | `duckdb` |
+  | `ducklake` | `INSERT` per commit through DuckDB (`MERGE INTO` where rows repeat); inserts of up to 10 rows stay in the catalog | `CHECKPOINT` | `epoch_day(time)` partitions, sorted by (series key, time), zstd, inserts of up to 100,000 rows stay in the catalog, a `CHECKPOINT` every 100 commits, old snapshots and files deleted at maintenance | `duckdb` |
   | `lance` | `write_dataset(mode="append")` | none | `compact_files()`, `cleanup_old_versions()`, B-tree on the series key, zone map on time | `duckdb`, `datafusion` |
   | `parquet` | a Parquet file per commit under `day=…/` | none | one sorted file per day | `duckdb`, `datafusion` |
   | `timescaledb` | `COPY` per commit into hypertables (via a staging table and `ON CONFLICT DO NOTHING` where rows repeat) | `ANALYZE` | (series, time) index, columnstore at maintenance, continuous aggregates | `postgres` |
@@ -84,7 +84,8 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   DuckLake keeps its metadata in a SQL database, so it has a form per database: `ducklake` in a DuckDB file,
   `ducklake-sqlite`, and `ducklake-postgres`, whose server runs on the machine of the run (`infra/servers.sh`, port
   25433, `BENCH_DUCKLAKE_POSTGRES_DSN`). Each also comes with `-files` after its name, where no insert stays in the
-  catalog. A run has only `ducklake` unless it names the others. One process at a time can use a DuckDB file while
+  catalog. `BENCH_DUCKLAKE_CHECKPOINT_COMMITS` sets how often the tuned form runs a checkpoint while it ingests (0: only
+  the maintenance does). A run has only `ducklake` unless it names the others. One process at a time can use a DuckDB file while
   another writes, so readers that probe during ingest fail there.
 
   The database servers run in Docker at pinned versions: `infra/servers.sh up` starts them (data in

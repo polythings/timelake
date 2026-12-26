@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 import tomllib
 
-from timebench import BENCH, meta, queries
+from timebench import BENCH, cli, meta, queries
 from timebench.config import BenchConfig
 from timebench.queries import (
     CLICKBENCH_COMMIT,
@@ -198,3 +198,16 @@ def test_a_run_names_the_build_of_timelake(tmp_path: Path) -> None:
     assert meta.build(library) == builds[1], "the note is about an older build"
     assert meta.library(tmp_path) is None
     assert meta.build(None) == meta.build(tmp_path / "absent") == {}
+
+
+def test_a_part_of_a_profile_can_be_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    ran = []
+    monkeypatch.setattr(cli, "run", lambda spec: ran.append((spec.workload.name, spec.target.name, spec.tuning)))
+    monkeypatch.setattr(cli, "Run", lambda path: path)
+    monkeypatch.setattr(cli, "markdown", lambda _: "")
+    monkeypatch.setattr(
+        "sys.argv",
+        ["timebench", "profile", "lakehouse", "--target", "local", "--workload", "iiot", "--tuning", "default"],
+    )
+    cli.main()
+    assert ran == [("iiot", "local", Tuning.DEFAULT)]

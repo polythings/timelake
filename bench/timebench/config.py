@@ -67,7 +67,7 @@ class BenchConfig:
     """A TimescaleDB server used only for benchmarks; empty: none."""
     ducklake_postgres_dsn: str = ""
     """A PostgreSQL server for DuckLake's catalog, used only for benchmarks; empty: none."""
-    ducklake_checkpoint_commits: int = 0
+    ducklake_checkpoint_commits: int = 100
     """A tuned DuckLake runs ``CHECKPOINT`` after this many commits while it ingests. 0: only the maintenance does."""
     clickhouse_url: str = "http://default:bench@localhost:28123"
     questdb_http: str = "localhost:29900"

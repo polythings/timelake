@@ -138,7 +138,9 @@ def cmd_profile(args: argparse.Namespace, config: BenchConfig) -> None:
         (entry, Tuning(tuning))
         for entry in profile["run"]
         for tuning in entry.get("tunings", profile.get("tunings", [Tuning.TUNED]))
-        if not args.target or entry["target"] == args.target
+        if args.target in {None, entry["target"]}
+        and args.workload in {None, entry["workload"]}
+        and args.tuning in {None, tuning}
     ]
     for entry, tuning in entries:
         names = [s for s in entry["systems"] if tuning in systems()[s].tunings]
@@ -515,6 +517,8 @@ def main() -> None:
     pr = commands.add_parser("profile", help="run a set of runs (profiles/<name>.toml)")
     pr.add_argument("name")
     pr.add_argument("--target", help="only the entries with this target")
+    pr.add_argument("--workload", help="only the entries with this workload")
+    pr.add_argument("--tuning", type=Tuning, choices=list(Tuning), help="only the runs with this tuning")
     pr.set_defaults(func=cmd_profile)
 
     add_reads(commands)
