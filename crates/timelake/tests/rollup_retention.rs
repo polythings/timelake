@@ -11,18 +11,13 @@ use std::path::Path;
 use arrow::array::{AsArray, RecordBatch};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Float64Type, Int32Type, Int64Type, TimeUnit, TimestampMicrosecondType};
-use common::{DAY, batch, files_under, no_maintenance, opts, rows, scalar_i64, session, temp_lake};
+use common::{DAY, batch, files_under, no_maintenance, opts, rows, scalar_i64, session, temp_lake, today};
 use lakekit_core::{Rng, SeededRng};
 use serde_json::{Value, json};
 use timelake::{Lake, MaintainOptions, MaintainReport, RollupRefresh, Session, Table, property};
 
 const HOUR: i64 = DAY / 24;
 const MINUTE: i64 = HOUR / 60;
-
-/// The start of today, in microseconds.
-fn today() -> i64 {
-    chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY
-}
 
 fn open(dir: &Path) -> Lake {
     Lake::open(dir.to_str().unwrap(), std::collections::HashMap::new()).unwrap()
@@ -35,7 +30,6 @@ async fn raw(dir: &Path) -> Table {
 
 /// `iot.r` with time partitions of a `chunk`, and a rollup of its count and sum for each of `widths` (`1h`, `7d`).
 async fn lake_with_rollups(chunk: &str, widths: &[&str]) -> tempfile::TempDir {
-    common::away_from_midnight().await;
     let (dir, lake) = temp_lake();
     let mut o = opts();
     o.chunk = Some(chunk.parse().unwrap());

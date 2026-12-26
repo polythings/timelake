@@ -587,7 +587,7 @@ async fn a_shared_append_leaves_the_retention_to_the_one_whose_turn_it_is() {
         let mut o = opts();
         o.properties.insert(property::AUTO_MAINTAIN_BY.into(), by.into());
         let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
-        let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+        let today = common::today();
         let rows = |time| [batch(time, 1, 1, 1, |_, _| 1.0)];
         let (t, _) = t.append(&rows(today - 60 * DAY), no_maintenance()).await.unwrap();
         let t = t.set_properties(&[("retention", Some("30d"))]).await.unwrap();
@@ -776,7 +776,7 @@ async fn retention_keeps_recent_rows_in_an_old_partition() {
     use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
     use timelake_format::rows::{latest_of_sorted, sort_and_split};
 
-    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+    let today = common::today();
     for shared in [false, true] {
         let (dir, lake) = temp_lake();
         let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
@@ -823,7 +823,7 @@ async fn shared_compaction_leaves_partitions_past_the_retention() {
 
     let (dir, lake) = temp_lake();
     let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
-    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+    let today = common::today();
     let host = EngineHost::new(&lake);
     let mut state = TableState::load(&&host, t.location()).await.unwrap();
     for (i, age) in (0..).zip([60, 60, 2, 2]) {
@@ -2377,7 +2377,7 @@ async fn both_writers_record_what_expired_snapshots_changed() {
     use serde_json::{Value, json};
 
     const RECORD: &str = "timelake.changed-rows";
-    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY);
+    let today = common::today() / DAY;
     let day = |age: i64| (today - age) * DAY;
     let time = json!({ "start": day(9) / 1000, "end": day(9) / 1000 + 60_001 });
     let (nothing, that_time) = (Value::Null, json!([{ "commit": 4, "time": time }]));
@@ -3331,9 +3331,8 @@ async fn both_writers_record_what_was_rolled_back() {
 async fn the_shared_retention_leaves_the_first_record_to_the_engine() {
     use timelake_format::maintain::maintain;
 
-    common::away_from_midnight().await;
     let (dir, lake) = temp_lake();
-    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+    let today = common::today();
     let dropped_before = async || reopen(&dir).table("iot.r").await.unwrap().contract().dropped_before;
     let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
     let sql = "CREATE MATERIALIZED ROLLUP iot.r_hour AS SELECT device, time_bucket(INTERVAL '1 hour', time) AS bucket,
@@ -3368,9 +3367,8 @@ async fn the_shared_retention_leaves_the_first_record_to_the_engine() {
 async fn a_rewritten_rollup_keeps_what_the_shared_retention_dropped() {
     use timelake_format::maintain::maintain;
 
-    common::away_from_midnight().await;
     let (dir, lake) = temp_lake();
-    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+    let today = common::today();
     let create = |name: &str, width: &str| {
         format!(
             "CREATE MATERIALIZED ROLLUP iot.{name} AS SELECT device, time_bucket(INTERVAL '{width}', time) AS bucket,

@@ -147,7 +147,7 @@ async fn auto_maintain_retention_idempotency_concurrency() {
     assert_eq!(t.metadata().properties().get(property::RETENTION).map(String::as_str), Some("3650d"));
 
     // Auto-maintenance compacts once 4 small files accumulate in a partition.
-    let now = chrono::Utc::now().timestamp_micros() / DAY * DAY;
+    let now = common::today();
     let mut compactions = 0;
     for i in 0..9 {
         let b = batch(now + i * 60_000_000, 1, 1, 5, |_, _| i as f64);
@@ -201,8 +201,8 @@ async fn retention_leaves_the_series_that_have_rows_in_the_index() {
     let mut o = opts();
     o.retention = Some(Duration::from_hours(24));
     let t = lake.create_table("m", &schema(), o).await.unwrap();
+    let yesterday = common::today() - DAY;
     let now = chrono::Utc::now().timestamp_micros();
-    let yesterday = now.div_euclid(DAY) * DAY - DAY;
     // Device 0 was last seen when yesterday began, more than a day ago; device 1 just now; 2 to 5 three days ago.
     let of = |device: usize, time: i64| batch(time, 1, 1, 6, |d, _| f64::from(d)).slice(device, 1);
     let old: Vec<RecordBatch> = (2..6).map(|d| of(d, now - 3 * DAY)).collect();

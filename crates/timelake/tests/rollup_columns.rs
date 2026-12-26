@@ -408,7 +408,7 @@ async fn an_older_release_that_wrote_before_the_names_changed_does_no_harm() {
 async fn retention_waits_for_the_rollup_that_is_created_again() {
     let dir = lake_with_rollup().await;
     let path = dir.path();
-    let today = chrono::Utc::now().timestamp_micros() / DAY * DAY;
+    let today = common::today();
     append(path, readings(today, 60)).await;
     refresh(path).await.unwrap();
     change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;

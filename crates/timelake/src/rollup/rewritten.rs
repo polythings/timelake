@@ -12,7 +12,7 @@ use super::tests::{
     without_record,
 };
 use super::*;
-use crate::testing::{FaultyStore, answer, away_from_midnight, change_metadata, no_maintenance, opts, reopen, schema};
+use crate::testing::{FaultyStore, answer, change_metadata, no_maintenance, opts, reopen, schema};
 use crate::{MaintainOptions, Session, TableOptions};
 
 /// Another program commits to rollup `iot.<name>`, and leaves its rows as they are.
@@ -250,7 +250,6 @@ async fn a_rewritten_rollup_keeps_what_a_drop_without_a_record_took() {
 /// After such a drop, a record begins that has only an earlier one.
 #[tokio::test]
 async fn a_rewritten_rollup_keeps_what_was_dropped_before_the_record_began() {
-    away_from_midnight().await;
     let begins = (property::DROPPED_BEFORE.to_string(), (days_ago(12) / 1000).to_string());
     check_created_without_a_record(async |store| change_properties(store, "iot.r", &[begins], &[]).await).await;
 }
@@ -449,7 +448,6 @@ async fn a_rewritten_rollup_can_be_rolled_back() {
 /// a record of that. If there can't be, the rollup is out of use.
 #[tokio::test]
 async fn a_rewritten_rollup_keeps_a_week_that_retention_has_cut() {
-    away_from_midnight().await;
     // The day that a week begins with.
     let week = days_ago(0).div_euclid(DAY).rem_euclid(7) + 14;
     for recorded in [true, false] {

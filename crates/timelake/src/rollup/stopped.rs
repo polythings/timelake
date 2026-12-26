@@ -10,8 +10,8 @@ use super::rewritten::rewrite_with;
 use super::tests::{after_rollback, before_retention, check_answers, create_rollup, days, days_ago, maintain, stored};
 use super::*;
 use crate::testing::{
-    Cut, FaultyStore, Op, answer, away_from_midnight, batch, change_metadata, faulty_lake, half_of_the_cores,
-    no_maintenance, opts, reopen, schema,
+    Cut, FaultyStore, Op, answer, batch, change_metadata, faulty_lake, half_of_the_cores, no_maintenance, opts, reopen,
+    schema,
 };
 use crate::{MaintainOptions, Session, TableOptions};
 
@@ -396,7 +396,6 @@ async fn both_sides_of_a_rollback(store: Arc<FaultyStore>, back_to: i64, held: u
 /// Whatever the order of the commits, no bucket of rows that were rolled back stays (#405).
 #[tokio::test]
 async fn refreshes_from_before_and_after_a_rollback_leave_no_rolled_back_rows() {
-    away_from_midnight().await;
     // The rollup has rows that the rollback takes out, and starts over; or it has none of them, and goes on.
     for (reflected, back_to) in [(2, 0), (1, 1)] {
         let (healthy, snapshots) = three_snapshots(reflected).await;

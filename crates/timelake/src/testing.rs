@@ -970,22 +970,34 @@ pub(crate) async fn change_fields(table: &Table, change: impl FnOnce(&mut Vec<Va
     .await;
 }
 
+/// In microseconds.
+const DAY: i64 = 24 * 60 * 60 * 1_000_000;
+
+/// When today (UTC) began, in microseconds since the epoch: what tests count days back from. If the day ends soon, it
+/// waits for the next one first ([`away_from_midnight`]).
+pub(crate) fn today() -> i64 {
+    away_from_midnight();
+    chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY
+}
+
 /// Waits for the next day (UTC) if the tests of this process began less than ten minutes before it. A test that counts
 /// days back from today could see two of them otherwise, and so could the engine. All tests together take less than
-/// that. To be called before a test asks for the time.
-pub(crate) async fn away_from_midnight() {
-    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+/// that.
+///
+/// [`today`] calls it, so only a test that asks for the time in another way does as well. It blocks the thread, since a
+/// test asks for the day in many places, also where nothing is awaited.
+pub(crate) fn away_from_midnight() {
     static UNTIL: OnceLock<Option<i64>> = OnceLock::new();
-    let now = || chrono::Utc::now().timestamp_millis();
+    let now = || chrono::Utc::now().timestamp_micros();
     let until = UNTIL.get_or_init(|| {
-        let midnight = (now() / DAY_MS + 1) * DAY_MS;
-        let until = (midnight - now() < 10 * 60 * 1000).then_some(midnight)?;
+        let midnight = (now() / DAY + 1) * DAY;
+        let until = (midnight - now() < 10 * 60 * 1_000_000).then_some(midnight)?;
         // The test runner holds back what `eprintln!` prints.
         let _ = writeln!(std::io::stderr(), "tests that count days wait until 00:00 UTC, since the day ends soon");
         Some(until)
     });
     if let Some(left) = until.and_then(|until| u64::try_from(until - now()).ok()) {
-        tokio::time::sleep(Duration::from_millis(left + 1)).await;
+        std::thread::sleep(Duration::from_micros(left + 1));
     }
 }
 

@@ -255,8 +255,7 @@ pub(super) mod tests {
     use crate::ranges::FAR;
     use crate::storage::Uploads;
     use crate::testing::{
-        FaultyStore, answer, away_from_midnight, change_metadata, faulty_lake, new_files, no_maintenance, opts, reopen,
-        schema,
+        FaultyStore, answer, change_metadata, faulty_lake, new_files, no_maintenance, opts, reopen, schema,
     };
     use crate::write::file_partition;
     use crate::{MaintainOptions, Session, TableOptions};
@@ -273,7 +272,6 @@ pub(super) mod tests {
         rollups: &[(&str, &str)],
         rows: &[RecordBatch],
     ) -> Arc<FaultyStore> {
-        away_from_midnight().await;
         let (lake, store) = faulty_lake();
         let options = TableOptions { chunk: Some("1d".parse().unwrap()), ..opts() };
         let mut t = lake.create_table("iot.r", &schema(), options).await.unwrap();
