@@ -6,7 +6,7 @@ status: done
 updated: 2026-12-26
 versions: [0.5.0, 0.7.0, unreleased]
 related: [3, 7, 21, 23]
-issues: [42, 71, 85, 88, 278, 469, 671]
+issues: [42, 71, 85, 88, 278, 469, 636, 671]
 ---
 
 # 22. Block cache
@@ -66,6 +66,11 @@ for a newer table version, which P6 addresses.
   read at most that many at the same time. Before, a query over many files read all of them at once, and opened a
   connection for each. The background task that writes a head reads 16 at once: nobody waits for it, and queries need the
   connections more.
+- The first read of a footer (#636): no metadata of a table says how long the end of a file is (page indexes and footer), but
+  in Timelake's files it follows from the columns, the row groups, and the pages. So it is worked out for each file, a
+  little too long rather than too short, since a second read costs a round trip: for each column 450 bytes, 150 more for
+  each row group, and for each page 60, or 180 if the column isn't of numbers. At least 64 KiB. Measured: 3 KB with 5
+  columns and 100,000 rows, 231 KB with 102 columns and a million rows, and 685 KB with 302.
 - Request rate (`timelake_request_rate = adaptive | <requests a second> | off`): when the store answers 429 or 503, the
   rate of all requests to it halves, then grows by 5% of the throttled rate a second, and the limit is lifted at twice
   that rate. `object_store` retries each throttled request by itself, which leaves the rate of the others as it was. A
@@ -100,3 +105,4 @@ for a newer table version, which P6 addresses.
 - 2026-12-23: request rate lowered when the store throttles (#42).
 - 2026-12-25: a 429 to a write of a version hint, a head, or a new version doesn't lower the request rate (#469).
 - 2026-12-26: a limit on footers read at once (#671).
+- 2026-12-26: the first read of a footer is as long as the footer is likely to be (#636).

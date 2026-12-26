@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
+use arrow::datatypes::DataType;
 use bytes::Bytes;
 use parquet::basic::Type;
 use parquet::errors::Result as ParquetResult;
@@ -19,6 +20,7 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataR
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::statistics::Statistics;
 use timelake_format::columns::{NAME_MAPPING, TableColumns, unclear_column};
+use timelake_format::file::DATA_PAGE_ROWS;
 use timelake_format::footer::{self, PREFETCH};
 
 use crate::cache::MetadataFile;
@@ -103,8 +105,30 @@ impl DecodedFooter {
     }
 }
 
+/// About how many bytes the page indexes and the footer of `file` take, a little more rather than less: a second read costs
+/// a round trip, and too many bytes only their transfer. No metadata of a table says how long a file's footer is, but in
+/// the files that Timelake writes it follows from the columns, the row groups, and the pages (measured in spec 22).
+fn end_bytes(table: &Table, file: &LiveEntry) -> usize {
+    /// For each column: in each file, in each row group, and in each page. Bounds of text take up to 64 bytes each.
+    const COLUMN: usize = 450;
+    const CHUNK: usize = 150;
+    const PAGE: usize = 60;
+    const TEXT_PAGE: usize = 180;
+    let contract = table.contract();
+    let rows = usize::try_from(file.data_file.record_count()).unwrap_or(usize::MAX);
+    let groups = rows.div_ceil(contract.row_group_rows.max(1));
+    let pages = rows.div_ceil(contract.data_page_rows.unwrap_or(DATA_PAGE_ROWS).max(1));
+    let column = |data_type: &DataType| {
+        let page = if data_type.is_primitive() { PAGE } else { TEXT_PAGE };
+        COLUMN.saturating_add(CHUNK.saturating_mul(groups)).saturating_add(page.saturating_mul(pages))
+    };
+    let schema = table.schema();
+    let bytes = schema.flattened_fields().iter().map(|field| column(field.data_type())).fold(0, usize::saturating_add);
+    bytes.max(usize::try_from(PREFETCH).unwrap_or(usize::MAX))
+}
+
 /// The footer of `file`, a data file of `table`, as a scan may use it, from the lake's cache or the store: first the file's
-/// last `prefetch` bytes ([`PREFETCH`] unless given), then the rest of a larger footer.
+/// last `prefetch` bytes ([`end_bytes`] unless given), then the rest of a larger footer.
 pub(crate) async fn read(table: &Table, file: &LiveEntry, prefetch: Option<usize>) -> Result<DecodedFooter> {
     let (cache, columns) = (&table.lake().caches().metadata, table.file_columns());
     let (uri, size) = (file.data_file.file_path(), file.data_file.file_size_in_bytes());
@@ -115,6 +139,7 @@ pub(crate) async fn read(table: &Table, file: &LiveEntry, prefetch: Option<usize
         Some(MetadataFile::EncodedFooter(bytes)) => Some(bytes),
         _ => None,
     };
+    let prefetch = prefetch.or_else(|| Some(end_bytes(table, file)));
     // One that can't be decoded is still in the file.
     let decoded = encoded.and_then(|bytes| Some((footer::decode(&bytes, PageIndexPolicy::Optional).ok()?, bytes)));
     let footer = match decoded {
@@ -221,14 +246,14 @@ async fn fetch(lake: &Lake, uri: &str, size: u64, prefetch: Option<usize>) -> Re
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{Array, ArrayRef, Float64Array, RecordBatch, StructArray};
+    use arrow::array::{Array, ArrayRef, Float64Array, RecordBatch, StringArray, StructArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use timelake_format::head::content::Contents;
     use timelake_format::layout::head_uri;
 
     use super::*;
-    use crate::Session;
     use crate::testing::{T0, answer, batch, change_fields, faulty_lake, no_maintenance, opts, reopen};
+    use crate::{Session, property};
 
     /// Three readings from `start`, one of them NaN, and with `nested` the same values in a struct, where nothing counts NaN.
     fn readings(start: i64, nested: bool) -> RecordBatch {
@@ -244,6 +269,62 @@ mod tests {
         let mut columns = rows.columns().to_vec();
         columns.push(Arc::new(state));
         RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    }
+
+    /// One read gets the whole footer with its page indexes, and not much more, whatever makes it long: columns, pages, row
+    /// groups, or text.
+    #[tokio::test]
+    async fn the_first_read_of_a_file_has_its_whole_footer() {
+        let shapes: [(usize, usize, usize, bool); 6] = [
+            (1, 20_000, 1_000_000, false),
+            (300, 20_000, 1_000_000, false),
+            (300, 100, 1_000_000, false),
+            (50, 20, 1_000_000, false),
+            (100, 1_000, 200, false),
+            (50, 20, 1_000_000, true),
+        ];
+        for (columns, page_rows, group_rows, text) in shapes {
+            let shape = format!("{columns} columns, {page_rows} rows a page, {group_rows} a row group, text {text}");
+            let rows = 2_000;
+            let base = batch(&(0..rows).map(|i| (T0 + i64::from(i), i, 0.0)).collect::<Vec<_>>());
+            let mut fields = base.schema().fields().to_vec();
+            let mut arrays = base.columns().to_vec();
+            for c in 0..columns {
+                let value = |i: i32| (f64::from(i) + c as f64 / 7.0).sin();
+                let array: ArrayRef = if text {
+                    Arc::new((0..rows).map(|i| Some(format!("{:0100}", value(i)))).collect::<StringArray>())
+                } else {
+                    Arc::new((0..rows).map(value).collect::<Float64Array>())
+                };
+                fields.push(Arc::new(Field::new(format!("v{c}"), array.data_type().clone(), true)));
+                arrays.push(array);
+            }
+            let data = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap();
+            let (lake, store) = faulty_lake();
+            let mut o = opts();
+            for (name, value) in [
+                (property::HEAD_FORMAT, "none".to_string()),
+                (property::DATA_PAGE_ROWS, page_rows.to_string()),
+                (property::ROW_GROUP_ROWS, group_rows.to_string()),
+            ] {
+                o.properties.insert(name.into(), value);
+            }
+            let table = lake.create_table("iot.r", &data.schema(), o).await.unwrap();
+            table.append(&[data], no_maintenance()).await.unwrap();
+            crate::flush().await;
+
+            let table = reopen(&store).table("iot.r").await.unwrap();
+            let files = table.files().await.unwrap();
+            let gets = store.gets();
+            let footer = read(&table, &files[0], None).await.unwrap();
+            assert_eq!(store.gets() - gets, 1, "{shape}");
+
+            let groups = footer.metadata().row_groups().iter();
+            let end_of_data = groups.flat_map(RowGroupMetaData::columns).map(|c| c.byte_range()).map(|(at, n)| at + n);
+            let end = files[0].data_file.file_size_in_bytes() - end_of_data.max().unwrap();
+            let read = end_bytes(&table, &files[0]) as u64;
+            assert!(read <= (3 * end).max(PREFETCH), "{shape}: read {read} bytes for {end}");
+        }
     }
 
     /// Scans leave out bounds that they can't trust. A head carries each footer as its file has it, whether or not a scan

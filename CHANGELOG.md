@@ -222,6 +222,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- `SET datafusion.execution.parquet.metadata_size_hint` applies to the scans of a session that is already open. Before,
+  only the settings that a session was opened with did.
 - The TypeScript writer stored `NaN` and `Infinity` as null, without an error, since JSON has no such numbers, and an
   invalid `Date`, too. A `float` or `double` column keeps these numbers now, other columns of numbers refuse them, and an
   invalid `Date` is an error. `append` with an Arrow IPC stream was never affected.
@@ -884,6 +886,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- A query reads less from the end of each data file to get its footer: about as much as a footer takes with the table's
+  columns, row groups, and pages, and at least 64 KiB, instead of always 512 KiB (#636).
+  `datafusion.execution.parquet.metadata_size_hint` still sets the size, if it is another than DataFusion's default.
 - Queries on object storage read at most 32 footers at the same time, instead of all that a query needs, and one scan puts
   at most half of the block cache's budget into the cache. Past that, it reads what the cache has, and fetches the rest
   without keeping it. An export of one customer from 365 files on S3 took 0.64 seconds instead of 0.86 (medians of 40),
