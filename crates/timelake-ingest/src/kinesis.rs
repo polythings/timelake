@@ -64,6 +64,7 @@ pub struct StreamRecord<'a> {
 ///
 /// ```no_run
 /// # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+/// use serde_json::json;
 /// use timelake_ingest::config::InputConfig;
 /// use timelake_ingest::{Config, KinesisReader, Payload, Pipeline, RecordDecoder, StreamRecord};
 ///
@@ -76,21 +77,17 @@ pub struct StreamRecord<'a> {
 ///         let (time, value) = bytes.split_at(8);
 ///         let time = u64::from_be_bytes(time.try_into().map_err(|_| "no time")?);
 ///         let value = f32::from_be_bytes(value.try_into().map_err(|_| "no value")?);
-///         let device = record.partition_key;
-///         let row = format!(r#"{{"device_id": "{device}", "time": {time}, "value": {value}}}"#);
-///         Ok(Payload::Json(row.into()))
+///         let row = json!({ "device_id": record.partition_key, "time": time, "value": value });
+///         Ok(Payload::Json(row.to_string().into()))
 ///     }
 /// }
 ///
+/// // It has one input, with `decode: {time_unit: ms}`.
 /// let config = Config::read("pipeline.yaml")?;
-/// let inputs = config.inputs.clone();
+/// let InputConfig::Kinesis(stream) = config.inputs[0].clone() else { return Err("no stream".into()) };
 /// let pipeline = Pipeline::open(config).await?;
-/// for input in inputs {
-///     if let InputConfig::Kinesis(kinesis) = input {
-///         let reader = KinesisReader::new(&pipeline, kinesis)?.with_decoder(Sensor);
-///         reader.run(async { tokio::signal::ctrl_c().await.unwrap_or_default() }).await?;
-///     }
-/// }
+/// let reader = KinesisReader::new(&pipeline, stream)?.with_decoder(Sensor);
+/// reader.run(async { tokio::signal::ctrl_c().await.unwrap_or_default() }).await?;
 /// pipeline.close(std::time::Duration::from_secs(25)).await?;
 /// # Ok(()) }
 /// ```

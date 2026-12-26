@@ -525,8 +525,9 @@ async fn records_of_a_stream_that_was_replaced_are_stored() {
     let process = Process::start(&served, config, None).await;
     process.until("the process", |stats| stats.streams["plant"].reads).await;
     served.stream.put("a", reading("a", 1, 1));
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(process.pipeline.stats().rows, 0);
+    // Once it asks for the second time from now on, it has the record, which waits for others.
+    let asked = served.reads.load(Ordering::Relaxed);
+    process.until("the first record", |_| served.reads.load(Ordering::Relaxed) >= asked + 2).await;
     served.stream.replace();
     served.stream.put("a", reading("a", 2, 2));
     process.until("both records", |stats| stats.rows == 2 && stats.streams["plant"].gaps == 1).await;

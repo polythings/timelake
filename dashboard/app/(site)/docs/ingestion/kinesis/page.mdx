@@ -29,7 +29,7 @@ Run it [as a service](/docs/ingestion#as-a-service). To append with a Lambda fun
 |---|---|---|
 | `stream` | | The stream’s name, or its ARN if another account has it |
 | `region` | from the ARN, or `AWS_REGION` | The stream’s region |
-| `endpoint` | | Another address for the Kinesis API, such as that of a VPC endpoint |
+| `endpoint` | | Another address for the Kinesis API, such as that of a VPC endpoint. With `http://`, nothing is encrypted, neither the records nor the credentials’ session token |
 | `start` | `oldest` | [Where to begin](#where-it-begins) if this pipeline hasn’t read the stream yet: `oldest`, `newest`, or a time such as `2026-01-01T00:00:00Z` |
 | `on_gap` | `continue` | What to do when [records were lost](#records-that-were-lost): `continue`, or `stop` |
 | `format` | `json` | What a record holds: `json`, `ndjson`, `line_protocol`, `arrow_ipc`, or `raw` for [anything else](/docs/ingestion#other-formats) |
@@ -119,7 +119,7 @@ A later record for the same `(series key, time)` replaces the earlier one, in a 
 
 ## Rules on a stream
 
-[Rules](/docs/ingestion#rules) look at the records of all shards as one source, so nothing changes for them when a shard is split or merged. Give all records of a device the same partition key: a rule looks at them in their order, and a late one raises nothing.
+[Rules](/docs/ingestion#rules) look at the records of all shards as one source, so nothing changes for them when a shard is split or merged. Give all records of a device the same partition key: a rule looks at them in their order, and a late one raises nothing, unless the rule has [`late_rows: count`](/docs/ingestion#rows-that-come-too-often).
 
 A batch that is read again after a crash has the same records as the first time, and the rules look at each of its rows once, also if the pipeline had no rules the first time. A line of line protocol without a time gets the time at which the stream got it, not the time at which it is read.
 
@@ -229,8 +229,9 @@ When a call to the stream has failed for a minute, for one shard or for all, for
 A Rust program can read formats that the pipeline doesn’t know. The decoder gets each record with its shard, its partition key, and its time of arrival, and returns the rows, for example as JSON or as Arrow batches. It gets the records of a partition key one after the other in their order, so it can keep what an earlier one says about later ones. After a restart, a new decoder goes on where the table is.
 
 ```rust
-use timelake_ingest::{Config, KinesisReader, Payload, Pipeline, RecordDecoder, StreamRecord};
+use serde_json::json;
 use timelake_ingest::config::InputConfig;
+use timelake_ingest::{Config, KinesisReader, Payload, Pipeline, RecordDecoder, StreamRecord};
 
 /// Reads a device's 12 bytes: its time in ms, and a temperature.
 struct Sensor;
@@ -241,21 +242,17 @@ impl RecordDecoder for Sensor {
         let (time, value) = bytes.split_at(8);
         let time = u64::from_be_bytes(time.try_into().map_err(|_| "no time")?);
         let value = f32::from_be_bytes(value.try_into().map_err(|_| "no value")?);
-        let device = record.partition_key;
-        let row = format!(r#"{{"device_id": "{device}", "time": {time}, "value": {value}}}"#);
-        Ok(Payload::Json(row.into()))
+        let row = json!({ "device_id": record.partition_key, "time": time, "value": value });
+        Ok(Payload::Json(row.to_string().into()))
     }
 }
 
+// It has one input, with `decode: {time_unit: ms}`.
 let config = Config::read("pipeline.yaml")?;
-let inputs = config.inputs.clone();
+let InputConfig::Kinesis(stream) = config.inputs[0].clone() else { return Err("no stream".into()) };
 let pipeline = Pipeline::open(config).await?;
-for input in inputs {
-    if let InputConfig::Kinesis(kinesis) = input {
-        let reader = KinesisReader::new(&pipeline, kinesis)?.with_decoder(Sensor);
-        reader.run(async { tokio::signal::ctrl_c().await.unwrap_or_default() }).await?;
-    }
-}
+let reader = KinesisReader::new(&pipeline, stream)?.with_decoder(Sensor);
+reader.run(async { tokio::signal::ctrl_c().await.unwrap_or_default() }).await?;
 pipeline.close(std::time::Duration::from_secs(25)).await?;
 ```
 
