@@ -41,12 +41,12 @@ def slow() -> Generator[Callable[[str], list[str]]]:
 
 @contextmanager
 def failing() -> Generator[Callable[[str], list[str]]]:
-    """Starts a check that fails for ``error``, ends its process for ``exit``, and counts the groups since its start."""
+    """Starts a check that fails for ``error``, ends its process for a number, and counts the groups since its start."""
     checked: list[str] = []
 
     def check(group: str) -> list[str]:
-        if group == "exit":
-            os._exit(3)
+        if group.isdigit():
+            os._exit(int(group))
         checked.append(group)
         if group == "error":
             msg = "no answer"
@@ -65,11 +65,13 @@ def test_the_others_go_on_when_a_group_fails() -> None:
     assert results == {"a": ["a is number 1"], "b": ["b is number 1"], "c": ["c is number 2"]}
 
 
-def test_the_others_go_on_when_a_process_ends() -> None:
+@pytest.mark.parametrize("code", ["3", "0"])
+def test_the_others_go_on_when_a_process_ends(code: str) -> None:
+    """Whatever it ends with: a group that nobody has checked is never left out silently."""
     results: dict[str, list[str]] = {}
     with pytest.raises(UnfinishedError) as unfinished:
-        results.update(side_by_side(failing, ["exit", "a", "b", "c", "d"], 2))
-    assert unfinished.value.groups == {"exit": "a process of the check ended with 3"}
+        results.update(side_by_side(failing, [code, "a", "b", "c", "d"], 2))
+    assert unfinished.value.groups.keys() == {code}
     assert results.keys() == set("abcd")
 
 

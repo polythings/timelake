@@ -1,4 +1,5 @@
 import { Panel } from "@/components/ranking-card"
+import { TimeoutsInDoubt } from "@/components/too-long"
 import { CHECKPOINTS, type Failure, type Missing } from "@/lib/benchmarks"
 
 export const FAILED_TITLE = "Failed or timed out"
@@ -28,6 +29,7 @@ export function FailedPanel({ missing, failed }: { missing: Missing[]; failed: F
             </li>
           ))}
       </ul>
+      <TimeoutsInDoubt names={failed.flatMap((f) => (f.doubtful ? [f.engine] : []))} />
     </Panel>
   )
 }
