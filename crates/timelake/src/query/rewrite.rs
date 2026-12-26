@@ -380,6 +380,7 @@ fn rewrite_top1(node: &LogicalPlan) -> DfResult<Option<LogicalPlan>> {
 
 #[cfg(test)]
 mod tests {
+    use arrow::array::RecordBatch;
     use datafusion::prelude::lit;
 
     use super::*;
@@ -647,7 +648,8 @@ mod tests {
                  WHERE device < 5) WHERE rn = 1"
             );
             assert_eq!(reads_index(&s, &sql).await, from_index, "{by}");
-            let rows: usize = s.sql(&sql).await.unwrap().collect().await.unwrap().iter().map(|b| b.num_rows()).sum();
+            let rows: usize =
+                s.sql(&sql).await.unwrap().collect().await.unwrap().iter().map(RecordBatch::num_rows).sum();
             assert_eq!(rows, expected, "{by}");
         }
     }
@@ -683,7 +685,7 @@ mod tests {
     /// `rn = 1` is found among other conjuncts that compare a column with 1.
     #[tokio::test]
     async fn finds_rn_among_other_equalities() {
-        use arrow::array::{Int32Array, RecordBatch, TimestampMicrosecondArray};
+        use arrow::array::{Int32Array, TimestampMicrosecondArray};
         use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
         let (lake, _store) = faulty_lake();
