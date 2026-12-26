@@ -133,7 +133,7 @@ ATTACH '' AS lake (
 
 In Spark, it is `spark.sql.catalog.lake.header.Timelake-Rebase-Appends=true`. The catalog doesn’t hand it out with its own configuration, so no client has it unless you set it there.
 
-With 16 PyIceberg clients that append one row after the other, 19 appends a second got through with the header, and 2 without it ([how we measured it](/spec/decisions/0051-a-client-asks-for-its-appends-to-go-on-top)).
+With 16 PyIceberg clients that append one row after the other, 22 appends a second got through with the header, and 2 without it ([how we measured it](/spec/decisions/0051-a-client-asks-for-its-appends-to-go-on-top)).
 
 **Don’t set it for a client that replaces rows.** These statements send an append, like an `INSERT`, if they find nothing to replace:
 
@@ -164,6 +164,8 @@ After status 500, look for the rows, and write them again if they aren’t there
 
 **`timelake maintain` and other Timelake writers** go to the bucket without the catalog. If the catalog commits all the time, they ask it to wait, with a small file in the table’s directory, and it lets them go first. This can be turned off with the storage option [`timelake_commit_requests`](/docs/storage).
 
+**Deletes and overwrites through the catalog may get no turn** beside clients that append all the time with the header. They start again whenever another commit came first, and don’t ask the catalog to wait. In our measurements, PyIceberg’s `delete` didn’t get through within 45 seconds beside one such client and maintenance. Pause the appends for it ([#740](https://github.com/polythings/timelake/issues/740)).
+
 ## Who finds the files to read
 
 For a query, an engine reads the table’s manifests from the bucket, and leaves out the files that can’t have rows for it. It can ask the catalog for that list instead. The catalog has the manifests in memory, so the engine needs one request, and gets the list sooner ([how much](/spec/decisions/0060-the-catalog-plans-scans-if-asked)). The files it leaves out are the same: those whose lowest and highest values say that no row fits.
@@ -181,6 +183,7 @@ Rows that they add to a Timelake table are read and compacted as its own. A comm
 - other partitions, another sort order, and changes to the time column or the series key. Other columns can be added, renamed, dropped, and widened;
 - settings that `timelake alter` refuses, too;
 - rows marked as deleted (merge-on-read), and data files that aren’t Parquet;
+- a commit after which files of the table are gone, and which doesn’t say that it removes them, for instance since the engine made its list of files from an older version;
 - in a table with dedup, removing or rewriting a file while other files may have versions of its rows. Run `timelake maintain` first;
 - deleting rows of a table with [rollups](/docs/rollups), and writing to a rollup.
 
