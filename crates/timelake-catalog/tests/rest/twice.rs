@@ -16,15 +16,18 @@ use timelake_format::layout::metadata_version;
 use tokio::task::JoinHandle;
 
 use crate::creates::{TABLES, body, by_device, empty};
-use crate::foreign::Writes;
+use crate::expiry::removal;
+use crate::foreign::{self, Writes};
 use crate::staged::{create, snapshot, stage};
 use crate::store::{FaultyStore, Held};
-use crate::{Client, TABLE, error};
+use crate::{Client, TABLE, append, error};
 
 /// What becomes of a table whose commit was sent twice, before the second one is answered.
 #[derive(Clone, Copy, Debug)]
 enum Then {
     Nothing,
+    /// Others commit, and its snapshot expires.
+    Expired,
     /// It is dropped without its files.
     Dropped,
     /// And another client creates a table under the name.
@@ -35,10 +38,34 @@ enum Then {
     Purged,
 }
 
+/// Another client appends a row, if there is a table.
+async fn append_beside(store: &Arc<FaultyStore>) {
+    if let Ok(table) = store.lake().table("iot.r").await {
+        let _ = append(&table, &[(9, 9, 9.0)]).await;
+    }
+}
+
+/// Another engine expires all snapshots but the current one, if there is a table.
+async fn expire_beside(store: &Arc<FaultyStore>, client: &Client) {
+    if let Ok(table) = store.lake().table("iot.r").await {
+        let metadata = table.metadata();
+        let older =
+            metadata.snapshots().map(|s| s.snapshot_id()).filter(|id| Some(*id) != metadata.current_snapshot_id());
+        client.post(TABLE, &removal(&older.collect::<Vec<_>>())).await;
+    }
+}
+
 impl Then {
-    async fn happens(self, client: &Client, case: &str) {
+    async fn happens(self, store: &Arc<FaultyStore>, client: &Client, case: &str) {
         let drop = match self {
             Self::Nothing => return,
+            Self::Expired => {
+                append_beside(store).await;
+                expire_beside(store, client).await;
+                let snapshots = client.get(TABLE).await.1["metadata"]["snapshots"].as_array().unwrap().len();
+                assert_eq!(snapshots, 1, "{case}");
+                return;
+            }
             Self::Purged => "?purgeRequested=true",
             Self::Dropped | Self::Another | Self::NamespaceDropped => "",
         };
@@ -69,6 +96,20 @@ async fn about_to_create() -> Ready {
     let files = files_of(&store, first["manifest-list"].as_str().unwrap()).await;
     assert_eq!(files.len(), 3, "a manifest list, a manifest, and a data file: {files:?}");
     Ready { store, commit: create(&staged, Some(&first)), files }
+}
+
+/// It has loaded a table with a row, and written the files of another one.
+async fn about_to_append() -> Ready {
+    let (store, client) = empty().await;
+    assert_eq!(client.post(TABLES, &body("r", &by_device())).await.0, 200);
+    let list = |commit: &Value| commit["updates"][0]["snapshot"]["manifest-list"].as_str().unwrap().to_string();
+    let first = foreign::append(&client, &store.lake(), &[(0, 1, 1.0)]).await;
+    assert_eq!(client.post(TABLE, &first).await.0, 200);
+    let commit = foreign::append(&client, &store.lake(), &[(1, 1, 2.0)]).await;
+    timelake::flush().await;
+    let files = &files_of(&store, &list(&commit)).await - &files_of(&store, &list(&first)).await;
+    assert_eq!(files.len(), 3, "a manifest list, a manifest, and a data file: {files:?}");
+    Ready { store, commit, files }
 }
 
 /// The files that a snapshot with this manifest list needs, as far as they are there.
@@ -159,15 +200,15 @@ async fn until_held(
     }
 }
 
-/// One of the two is held at each of its requests while the other creates the table, and again at each one after that
-/// until `then`. Checks its answer, and returns how many orders there were.
-async fn sent_twice(then: Then) -> usize {
-    let Ready { store: ready, commit, files } = about_to_create().await;
+/// One of the two is held at each of its requests while the other commits, and again at each one after that until `then`.
+/// Checks its answer, and returns how many orders there were.
+async fn sent_twice(ready: Ready, then: Then) -> usize {
+    let Ready { store: ready, commit, files } = ready;
     let mut orders = 0;
     for before in 0.. {
         // At the same request, and then at each one after it.
         for after in std::iter::once(None).chain((0..).map(Some)) {
-            let case = format!("created before request {before}, then {then:?} {after:?} after it");
+            let case = format!("committed before request {before}, then {then:?} {after:?} after it");
             let store = ready.fork();
             let client = Client::new(store.lake());
             let (mut held, mut sent) = match sent_and_held(&store, &commit, before).await {
@@ -191,7 +232,7 @@ async fn sent_twice(then: Then) -> usize {
                     }
                 };
             }
-            then.happens(&client, &case).await;
+            then.happens(&store, &client, &case).await;
             held.release();
             let answer = sent.await.unwrap();
             let needed = versions_with(&store, &files).await;
@@ -207,34 +248,76 @@ async fn sent_twice(then: Then) -> usize {
     unreachable!()
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_commit_that_is_sent_twice() {
-    let orders = sent_twice(Then::Nothing).await;
-    assert!(orders > 10, "{orders}");
+macro_rules! sent_twice {
+    ($($name:ident: $ready:ident, $then:ident, at least $least:literal;)*) => {$(
+        #[tokio::test(start_paused = true)]
+        async fn $name() {
+            let orders = sent_twice($ready().await, Then::$then).await;
+            assert!(orders >= $least, "{orders}");
+        }
+    )*};
+}
+
+sent_twice! {
+    a_create: about_to_create, Nothing, at least 10;
+    a_create_and_an_expiry: about_to_create, Expired, at least 80;
+    a_create_and_a_drop: about_to_create, Dropped, at least 80;
+    a_create_and_another_table: about_to_create, Another, at least 80;
+    a_create_and_a_dropped_namespace: about_to_create, NamespaceDropped, at least 80;
+    a_create_and_a_purge: about_to_create, Purged, at least 80;
+    an_append: about_to_append, Nothing, at least 5;
+    an_append_and_an_expiry: about_to_append, Expired, at least 15;
+    an_append_and_a_drop: about_to_append, Dropped, at least 15;
+    an_append_and_another_table: about_to_append, Another, at least 15;
+    an_append_and_a_dropped_namespace: about_to_append, NamespaceDropped, at least 15;
+    an_append_and_a_purge: about_to_append, Purged, at least 15;
+}
+
+/// Storage fails at one request of the second one, whichever that is, while the first is held at any of its own. That one
+/// goes on afterwards.
+async fn sent_again_when_storage_fails(ready: Ready) {
+    let Ready { store: ready, commit, files } = ready;
+    let mut told = BTreeMap::new();
+    'orders: for held_at in 0.. {
+        for fails_at in 0.. {
+            let store = ready.fork();
+            let (held, first) = match sent_and_held(&store, &commit, held_at).await {
+                Ok(held) => held,
+                Err(true) => break,
+                Err(false) => break 'orders,
+            };
+            store.fail_after(fails_at);
+            let second = Client::new(store.lake()).post(TABLE, &commit).await;
+            timelake::flush().await;
+            let has_failed = store.has_failed();
+            held.release();
+            let first = first.await.unwrap();
+            let needed = versions_with(&store, &files).await;
+            for answer in [&first, &second] {
+                assert!(
+                    keeps_files(answer) || needed.is_empty(),
+                    "held at {held_at}, fails at {fails_at}: {needed:?} have its files: {answer:?}"
+                );
+            }
+            assert!(!needed.is_empty(), "held at {held_at}, fails at {fails_at}: the first is committed");
+            if !has_failed {
+                break;
+            }
+            *told.entry(second.0).or_default() += 1;
+        }
+    }
+    let told: BTreeMap<u16, usize> = told;
+    assert!(told[&500] >= 10 && told[&200] >= 5, "{told:?}");
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_commit_that_is_sent_twice_and_a_drop() {
-    let orders = sent_twice(Then::Dropped).await;
-    assert!(orders > 80, "{orders}");
+async fn a_create_when_storage_fails() {
+    sent_again_when_storage_fails(about_to_create().await).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_commit_that_is_sent_twice_and_another_table() {
-    let orders = sent_twice(Then::Another).await;
-    assert!(orders > 80, "{orders}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_commit_that_is_sent_twice_and_a_dropped_namespace() {
-    let orders = sent_twice(Then::NamespaceDropped).await;
-    assert!(orders > 80, "{orders}");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_commit_that_is_sent_twice_and_a_purge() {
-    let orders = sent_twice(Then::Purged).await;
-    assert!(orders > 80, "{orders}");
+async fn an_append_when_storage_fails() {
+    sent_again_when_storage_fails(about_to_append().await).await;
 }
 
 /// Another table is there when the commit arrives, and is dropped without its files before one of the requests that the
@@ -275,6 +358,34 @@ async fn a_name_that_is_free_again_is_taken() {
     }
 }
 
+/// The table goes while an append to it is checked and committed. The client is told that, and never that something is
+/// wrong with its commit: a drop deletes the files that it wrote, too.
+#[tokio::test(start_paused = true)]
+async fn an_append_to_a_table_that_goes() {
+    for (then, status) in [(Then::Dropped, 404), (Then::Purged, 404), (Then::Another, 409)] {
+        let Ready { store: ready, commit, files } = about_to_append().await;
+        let mut told = BTreeMap::<u16, usize>::new();
+        for before in 0.. {
+            let store = ready.fork();
+            let mine = store.used_by("mine");
+            let (held, sent) = match sent_and_held(&mine, &commit, before).await {
+                Ok(held) => held,
+                Err(true) => continue,
+                Err(false) => break,
+            };
+            then.happens(&store, &Client::new(store.lake()), "the table goes").await;
+            mine.note("goes on");
+            held.release();
+            let answer = sent.await.unwrap();
+            let case = format!("{then:?} before request {before}: {answer:?}, in this order:\n{}", store.order());
+            assert!(answer.0 == status || keeps_files(&answer), "{case}");
+            assert!(keeps_files(&answer) || versions_with(&store, &files).await.is_empty(), "{case}");
+            *told.entry(answer.0).or_default() += 1;
+        }
+        assert!(told[&status] > 5, "{then:?}: {told:?}");
+    }
+}
+
 /// Whether a table was there when `newest` was the newest version, and was dropped without its files before `version`
 /// came.
 async fn was_in_the_way(store: &Arc<FaultyStore>, newest: u64, version: u64) -> bool {
@@ -285,9 +396,10 @@ async fn was_in_the_way(store: &Arc<FaultyStore>, newest: u64, version: u64) -> 
 }
 
 /// A commit is sent twice, with requests that take a random time, beside others who create and drop tables under the
-/// name. Returns how often there was each answer, and what became of the files.
-async fn beside_others(seeds: Range<u64>) -> BTreeMap<String, usize> {
-    let Ready { store: ready, commit, files } = about_to_create().await;
+/// name, append, and expire snapshots. Returns how often there was each answer, and what became of the files.
+async fn beside_others(ready: Ready, seeds: Range<u64>) -> BTreeMap<String, usize> {
+    let Ready { store: ready, commit, files } = ready;
+    let creates = commit["requirements"][0]["type"] == "assert-create";
     let mut told = BTreeMap::new();
     for seed in seeds {
         let store = ready.fork();
@@ -310,15 +422,23 @@ async fn beside_others(seeds: Range<u64>) -> BTreeMap<String, usize> {
             let store = store.used_by("others");
             store.delay_each(3 * seed + 2);
             let client = Client::new(store.lake());
-            for _ in 0..5 {
-                tokio::time::sleep(up_to(80)).await;
-                // There may be a table already, or none to drop.
-                let (status, _) = match up_to(10).as_millis() {
-                    0..3 => client.post(TABLES, &body("r", &by_device())).await,
-                    3..9 => client.delete(TABLE).await,
-                    _ => client.delete(&format!("{TABLE}?purgeRequested=true")).await,
+            for _ in 0..6 {
+                tokio::time::sleep(up_to(60)).await;
+                // There may be a table already, or none.
+                let done = match up_to(12).as_millis() {
+                    0..3 => format!("create: {}", client.post(TABLES, &body("r", &by_device())).await.0),
+                    3..7 => format!("drop: {}", client.delete(TABLE).await.0),
+                    7 => format!("purge: {}", client.delete(&format!("{TABLE}?purgeRequested=true")).await.0),
+                    8..10 => {
+                        append_beside(&store).await;
+                        "appended".into()
+                    }
+                    _ => {
+                        expire_beside(&store, &client).await;
+                        "expired".into()
+                    }
                 };
-                store.note(&format!("are answered {status}"));
+                store.note(&done);
             }
         };
         let (answers, ()) = tokio::join!(futures::future::join_all(sent), others);
@@ -329,7 +449,8 @@ async fn beside_others(seeds: Range<u64>) -> BTreeMap<String, usize> {
             let since = versions_with(&store, &files).await;
             let mut kind = format!("{} {}", answer.0, error(&answer.1));
             if let (false, Some(version)) = (keeps_files(answer), since.first()) {
-                // What spec 32 says isn't covered, and nothing else.
+                // What spec 32 says isn't covered, and nothing else. An append never is.
+                assert!(creates, "version {version} came: {}", case());
                 let put = format!("{} PUT wh/iot/r/metadata/v{version}.metadata.json: done", requests[1 - i].0);
                 assert!(store.order().contains(&put), "version {version} isn't the other request's: {}", case());
                 let was_in_the_way = was_in_the_way(&store, *newest, *version).await;
@@ -344,16 +465,33 @@ async fn beside_others(seeds: Range<u64>) -> BTreeMap<String, usize> {
     told
 }
 
+/// Whether each answer came more often than that, and there was no 400, which would say that the commit is wrong.
+fn check_answers(told: &BTreeMap<String, usize>, at_least: &[(&str, usize)]) {
+    let rare: Vec<_> = at_least.iter().filter(|(answer, least)| told.get(*answer) <= Some(least)).collect();
+    let refused = told.keys().any(|answer| answer.starts_with("400"));
+    assert!(rare.is_empty() && !refused, "{told:?}, too few {rare:?}");
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_commit_that_is_sent_twice_beside_others() {
-    let told = beside_others(0..200).await;
-    for (answer, least) in [
+async fn a_create_beside_others() {
+    let told = beside_others(about_to_create().await, 0..200).await;
+    let answers = [
         ("200 , a table has them", 100),
         ("404 NoSuchTableException, no table has them", 15),
-        ("409 CommitFailedException, no table has them", 30),
-        ("500 CommitStateUnknownException, a table has them", 20),
-    ] {
-        assert!(told.get(answer) > Some(&least), "{answer}: {told:?}");
-    }
-    assert_eq!(told.keys().find(|answer| answer.starts_with("400")), None, "{told:?}");
+        ("409 CommitFailedException, no table has them", 25),
+        ("500 CommitStateUnknownException, a table has them", 10),
+    ];
+    check_answers(&told, &answers);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_append_beside_others() {
+    let told = beside_others(about_to_append().await, 0..200).await;
+    let answers = [
+        ("200 , a table has them", 100),
+        ("404 NoSuchTableException, no table has them", 40),
+        ("409 CommitFailedException, no table has them", 5),
+        ("500 CommitStateUnknownException, a table has them", 10),
+    ];
+    check_answers(&told, &answers);
 }

@@ -36,7 +36,7 @@ async fn send(table: &Table, ids: &[&str], device: i32) -> (Table, bool) {
 }
 
 /// The commit of an engine that expires `snapshots`.
-fn removal(snapshots: &[i64]) -> Value {
+pub(crate) fn removal(snapshots: &[i64]) -> Value {
     json!({"requirements": [], "updates": [{"action": "remove-snapshots", "snapshot-ids": snapshots}]})
 }
 
@@ -50,7 +50,7 @@ async fn older_snapshots(store: &Arc<FaultyStore>) -> Vec<i64> {
 }
 
 /// An engine's expiry of all snapshots but the current one.
-async fn expire_all(store: &Arc<FaultyStore>, client: &Client) {
+pub(crate) async fn expire_all(store: &Arc<FaultyStore>, client: &Client) {
     let (status, answer) = client.post(TABLE, &removal(&older_snapshots(store).await)).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(answer["metadata"]["snapshots"].as_array().unwrap().len(), 1);
@@ -142,6 +142,42 @@ async fn a_rollback_by_another_engine_takes_batches_out() {
             assert!(!send(&table, &[id], device).await.1, "at once: {at_once}, {id}");
         }
         assert_eq!(rows(&store).await.lines().count(), 6);
+    }
+}
+
+/// An engine replaces all rows. As after a rollback, the batches of the old rows aren't in the table any more, by their
+/// ids and by their numbers, whenever the snapshots before expire.
+#[tokio::test]
+async fn batches_whose_rows_were_replaced_can_be_sent_again() {
+    for expires in ["never", "before", "at once", "after"] {
+        let (table, store, client) = table_with(&[]).await;
+        let (table, _) = send(&table, &["a", "n1"], 1).await;
+        let (table, _) = send(&table, &["b", "n2"], 2).await;
+        if expires == "before" {
+            expire_all(&store, &client).await;
+        }
+        let mut replace = foreign::replace(&client, &store.lake(), &[(7, 7, 1.0)]).await;
+        if expires == "at once" {
+            let snapshots: Vec<i64> = table.metadata().snapshots().map(|s| s.snapshot_id()).collect();
+            let removal = json!({"action": "remove-snapshots", "snapshot-ids": snapshots});
+            replace["updates"].as_array_mut().unwrap().push(removal);
+        }
+        let (status, answer) = client.post(TABLE, &replace).await;
+        assert_eq!(status, 200, "{expires}: {answer}");
+        assert_eq!(rows(&store).await, "|7|7|1.0|", "{expires}");
+        if expires == "after" {
+            // The snapshot that replaced them goes, too.
+            let commit = foreign::append(&client, &store.lake(), &[(8, 8, 1.0)]).await;
+            assert_eq!(client.post(TABLE, &commit).await.0, 200);
+            expire_all(&store, &client).await;
+        }
+        assert_eq!(store.lake().table("iot.r").await.unwrap().batch_number("n"), None, "{expires}");
+        for (id, device) in [("a", 1), ("b", 2), ("n1", 3), ("n2", 4)] {
+            assert!(!send(&table, &[id], device).await.1, "{expires}: {id}");
+        }
+        assert_eq!(written_again(&store, &table, &["a", "b", "n1", "n2"]).await, [""; 0], "{expires}");
+        let there = if expires == "after" { 6 } else { 5 };
+        assert_eq!(rows(&store).await.lines().count(), there, "{expires}");
     }
 }
 
