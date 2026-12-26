@@ -423,8 +423,8 @@
     "supersededBy": null,
     "decided": "2026-12-26",
     "confidence": "high",
-    "rawData": "none",
-    "summary": "The hint is replaced only if it is unchanged, and only by a later number ([#600](https://github.com/polythings/timelake/pull/600)). It costs a single writer nothing, and no commit waits for it. Other engines can't be sent back to an old version by a late request any more.",
+    "rawData": "all",
+    "summary": "The hint is replaced only if it is unchanged, and only by a later number ([#600](https://github.com/polythings/timelake/pull/600)). It costs a single writer no requests, appends take as long as before, and no commit waits for it. Other engines can't be sent back to an old version by a late request any more.",
     "specs": [2, 3],
     "issues": [588, 589]
   },
