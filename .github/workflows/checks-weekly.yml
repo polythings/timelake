@@ -1,6 +1,9 @@
-# Every case of `timebench compat` once a week: this version and the last release on the same tables (bench/README.md,
-# "Beside the last release"). CI runs a few of them for each pull request. Needs no secrets.
-name: Beside the last release
+# Checks of main that take too long for each pull request, once a week. They need no secrets.
+#   compat  every case of `timebench compat`: this version and the last release on the same tables (bench/README.md,
+#           "Beside the last release"). CI runs a few of them for each pull request.
+#   wheel   how large the published Linux wheels would be, before publish.yml refuses one in the middle of a release.
+#   histories  made-up histories of processes that read a Kinesis stream. CI runs the first ones for each pull request.
+name: Weekly checks
 
 # Not on the full hour, when GitHub starts scheduled workflows late or skips them.
 on:
@@ -8,13 +11,13 @@ on:
     - cron: "23 4 * * 0" # Sundays 04:23 UTC
   workflow_dispatch:
   pull_request:
-    paths: [.github/workflows/compat-weekly.yml]
+    paths: [.github/workflows/checks-weekly.yml, scripts/wheel_size.py]
 
 permissions:
   contents: read
 
 concurrency:
-  group: compat-weekly-${{ github.ref }}
+  group: checks-weekly-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -23,7 +26,7 @@ env:
 
 jobs:
   compat:
-    name: All cases
+    name: Beside the last release
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -48,6 +51,33 @@ jobs:
             echo '**Not finished:**'; echo '```'; grep '^NOT FINISHED' compat.txt || echo none; echo '```'
             echo '<details><summary>Everything</summary>'; echo; echo '```'; cat compat.txt; echo '```'; echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  wheel:
+    name: Size of the wheel (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-latest }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      # As in publish.yml, but with symbol names, which say whose code it is. The script leaves them out of the size.
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.target }}
+          manylinux: "2_28"
+          args: --profile dist --locked --out dist -m crates/timelake-py/Cargo.toml
+      - name: Size when installed, and the code by crate
+        shell: bash # with pipefail
+        run: python scripts/wheel_size.py dist/*.whl | tee -a "$GITHUB_STEP_SUMMARY"
 
   histories:
     name: Histories of a Kinesis input
