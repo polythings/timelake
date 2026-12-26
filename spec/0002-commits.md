@@ -13,6 +13,7 @@ issues: [26, 39, 312, 518]
 
 **Done** · updated 2026-12-25 · versions 0.1.0, 0.2.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 3](0003-object-store-catalog.md), [spec 11](0011-appends.md)
+· decision records: [Every commit looks at the list of versions before it reports success](decisions/0008-list-after-each-commit.md), [Commits of one process wait in a queue instead of racing](decisions/0009-commit-queue.md), [Processes that write to one table don't take turns, and don't commit each other's appends](decisions/0010-no-turns-between-processes.md)
 
 ## Summary
 
@@ -423,9 +424,8 @@ And in a simulation (30 ms ± 50% per request, Tokio's paused clock, 20 s, inlin
   and those behind it wait as long. So the slowest 1% took longer with 2 processes of 4 writers in the simulation. On S3
   they didn't: 11.9 s instead of 12.5, from 9.8 to 14.0 in the four rounds instead of 11.5 to 15.3.
 
-**Tried, and dropped:** a writer that lost a race goes on from the winner's metadata file, without loading the newest
-version first. In a simulation of the same kind, nothing got better, and with one append a second for each of 8 processes, the
-requests per commit went up from 47 to 58. Why isn't known.
+Why a queue, and what was tried and dropped: [decision 9](decisions/0009-commit-queue.md). Processes don't take turns with each
+other, and don't commit each other's appends: [decision 10](decisions/0010-no-turns-between-processes.md).
 
 ### Appends that wait go into one commit (#563, 2026-12-25)
 

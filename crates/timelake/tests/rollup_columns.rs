@@ -115,7 +115,8 @@ async fn problem(dir: &Path) -> Option<String> {
 }
 
 /// Changes the newest metadata of a table, as another program can.
-fn change_metadata(dir: &Path, table: &str, change: impl Fn(&mut Value)) {
+async fn change_metadata(dir: &Path, table: &str, change: impl Fn(&mut Value)) {
+    timelake::flush().await;
     let folder = dir.join(table.replace('.', "/")).join("metadata");
     let version = |p: &Path| p.file_name()?.to_str()?.strip_prefix('v')?.strip_suffix(".metadata.json")?.parse().ok();
     let newest = files_under(&folder).into_iter().max_by_key(|p| version(p).unwrap_or(0u64)).unwrap();
@@ -138,7 +139,7 @@ async fn stored_ids(dir: &Path) -> Option<String> {
 }
 
 /// The newest snapshot of a table as 0.7.0 and older write it: all it says of a rollup is which one it reflects.
-fn by_an_older_release(dir: &Path, table: &str) {
+async fn by_an_older_release(dir: &Path, table: &str) {
     change_metadata(dir, table, |metadata| {
         let current = metadata["current-snapshot-id"].clone();
         let snapshots = metadata["snapshots"].as_array_mut().unwrap();
@@ -146,7 +147,8 @@ fn by_an_older_release(dir: &Path, table: &str) {
         let summary = snapshot["summary"].as_object_mut().unwrap();
         assert!(summary.remove("timelake.by-field-id-after").is_some());
         assert!(summary.remove("timelake.rollup-field-ids").is_none_or(|ids| ids == IDS));
-    });
+    })
+    .await;
 }
 
 /// Compacts the raw table without a refresh of its rollup.
@@ -199,7 +201,7 @@ async fn a_rollup_whose_columns_changed_is_not_used() {
             assert!(routed(path, "max(value)").await);
             assert_eq!(problem(path).await, None);
             if !stored {
-                by_an_older_release(path, "iot.r_1h");
+                by_an_older_release(path, "iot.r_1h").await;
                 assert!(routed(path, "max(value)").await, "nothing has changed");
             }
             change(&dir, table, changed).await;
@@ -238,7 +240,7 @@ async fn other_changes_of_columns_leave_a_rollup_alone() {
             let dir = lake_with_rollup().await;
             let path = dir.path();
             if !stored {
-                by_an_older_release(path, "iot.r_1h");
+                by_an_older_release(path, "iot.r_1h").await;
             }
             change(&dir, "iot.r", changed).await;
             assert!(routed(path, "max(value)").await, "stored: {stored}");
@@ -274,14 +276,14 @@ async fn an_older_rollup_gets_its_field_ids() {
     for refreshed in [true, false] {
         let dir = lake_with_rollup().await;
         let path = dir.path();
-        by_an_older_release(path, "iot.r_1h");
+        by_an_older_release(path, "iot.r_1h").await;
         assert_eq!(stored_ids(path).await, None);
         if refreshed {
             refresh(path).await.unwrap();
             assert_eq!(stored_ids(path).await.as_deref(), Some(IDS));
         }
         change(&dir, "iot.r", add_a_column).await;
-        change_metadata(path, "iot.r", drop_first_schema);
+        change_metadata(path, "iot.r", drop_first_schema).await;
         assert_eq!(routed(path, "max(value)").await, refreshed);
         let why = problem(path).await;
         assert_eq!(why.is_none(), refreshed, "{why:?}");
@@ -319,7 +321,7 @@ async fn names_that_were_changed_back_count_if_an_older_release_wrote() {
                 compact(path).await;
             }
             if let Some(table) = written {
-                by_an_older_release(path, table);
+                by_an_older_release(path, table).await;
             }
             change(&dir, "iot.r", back).await;
             assert_eq!(routed(path, "max(value)").await, why.is_none(), "{case}");
@@ -358,7 +360,7 @@ async fn names_in_the_rollup_that_were_changed_back_count_too() {
         let path = dir.path();
         change(&dir, "iot.r_1h", |f| rename(f, "top", "highest")).await;
         if older {
-            by_an_older_release(path, "iot.r_1h");
+            by_an_older_release(path, "iot.r_1h").await;
         }
         change(&dir, "iot.r_1h", |f| rename(f, "highest", "top")).await;
         assert_eq!(routed(path, "max(value)").await, !older);
@@ -379,8 +381,8 @@ async fn an_older_release_that_wrote_before_the_names_changed_does_no_harm() {
     let raw = open(path).table("iot.r").await.unwrap();
     assert_eq!(raw.maintain(MaintainOptions::default()).await.unwrap().1.files_rewritten, 2);
     timelake::flush().await;
-    by_an_older_release(path, "iot.r");
-    by_an_older_release(path, "iot.r_1h");
+    by_an_older_release(path, "iot.r").await;
+    by_an_older_release(path, "iot.r_1h").await;
     assert_eq!((stored_ids(path).await, problem(path).await), (None, None));
     assert!(routed(path, "max(value)").await);
     refresh(path).await.unwrap();
@@ -392,7 +394,7 @@ async fn an_older_release_that_wrote_before_the_names_changed_does_no_harm() {
     change(&dir, "iot.r", |f| rename(f, "note", "remark")).await;
     let raw = open(path).table("iot.r").await.unwrap();
     append(path, common_columns(&raw, &readings(T0 + 2 * DAY, 60))).await;
-    by_an_older_release(path, "iot.r");
+    by_an_older_release(path, "iot.r").await;
     assert!(routed(path, "max(value)").await);
     refresh(path).await.unwrap();
     for _ in 0..2 {
@@ -412,7 +414,7 @@ async fn retention_waits_for_the_rollup_that_is_created_again() {
     append(path, readings(today, 60)).await;
     refresh(path).await.unwrap();
     change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
-    by_an_older_release(path, "iot.r_1h");
+    by_an_older_release(path, "iot.r_1h").await;
     change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
     let raw = open(path).table("iot.r").await.unwrap();
     let raw = raw.set_properties(&[("retention", Some("30d"))]).await.unwrap();
@@ -455,7 +457,7 @@ async fn a_rollback_and_other_names_come_together() {
         }
         compact(path).await;
         if older {
-            by_an_older_release(path, "iot.r");
+            by_an_older_release(path, "iot.r").await;
         }
         assert!(!routed(path, "max(value)").await);
         let error = refresh(path).await.unwrap_err();

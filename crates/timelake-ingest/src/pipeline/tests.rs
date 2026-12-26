@@ -26,6 +26,7 @@ mod claims;
 #[cfg(feature = "http")]
 mod http;
 mod limits;
+mod maintenance;
 mod memory;
 mod messages;
 mod order;
@@ -534,8 +535,10 @@ async fn open_faulty(dir: &TempDir, more: &str, fault: Fault) -> (Pipeline, Arc<
 async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) -> (Pipeline, Arc<Faulty>) {
     let lake = lake(dir);
     let table = open_table(&lake, &config.outputs.table).await.unwrap();
+    let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
+    let when_replaced = config.outputs.table.when_replaced;
     let destination = Arc::new(Faulty {
-        table: LakeTable::new(table.clone(), config.outputs.table.when_replaced),
+        table: LakeTable::new(table.clone(), when_replaced, counters.maintenance.clone()),
         fault,
         attempts: AtomicUsize::new(0),
         reached: Semaphore::new(0),
@@ -543,7 +546,7 @@ async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) -> (Pipeline,
         rows_read: AtomicUsize::new(0),
         history: Mutex::default(),
     });
-    (Pipeline::start(&lake, config, &table, destination.clone()).await.unwrap(), destination)
+    (Pipeline::start(&lake, config, &table, destination.clone(), counters).await.unwrap(), destination)
 }
 
 /// A batch of a good record and a bad one.
@@ -1130,8 +1133,9 @@ async fn known_batches_are_left_out_of_a_flush() {
     let dir = TempDir::new().unwrap();
     let (lake, config) = (lake(&dir), config(&dir, ""));
     let table = open_table(&lake, &config.outputs.table).await.unwrap();
-    let destination = Arc::new(Remembering::default());
-    let pipeline = Pipeline::start(&lake, config, &table, destination.clone()).await.unwrap();
+    let (destination, counters) =
+        (Arc::new(Remembering::default()), Arc::new(Counters::new(&config.name, config.limits.max_commits_behind)));
+    let pipeline = Pipeline::start(&lake, config, &table, destination.clone(), counters).await.unwrap();
     let push = |id: u32| pipeline.push(ndjson(&[record("a", id)]).with_id(id.to_string())).unwrap();
     let first = [push(1), push(2)];
     pipeline.flush().await.unwrap();

@@ -1,7 +1,9 @@
-import { Check, CircleDashed, CircleDot, Telescope, X } from "lucide-react"
+import { Check, CircleDashed, CircleDot, Clock, Telescope, X } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
 import {
+  type Decision,
+  DECISION_STATUS_LABEL,
   MILESTONE_STATUS_LABEL,
   type MilestoneStatus,
   STATUS_LABEL,
@@ -19,6 +21,23 @@ export function StatusBadge({ status }: { status: SpecStatus | MilestoneStatus }
     <Badge variant={status === "done" ? "secondary" : "outline"} className={status === "dropped" ? "opacity-70" : ""}>
       <Icon data-icon="inline-start" />
       {label}
+    </Badge>
+  )
+}
+
+const DECISION_ICON = { accepted: Check, rejected: X, "put-off": Clock }
+
+/** What a decision record decided, struck through once another record replaces it. */
+export function DecisionBadge({ decision }: { decision: Decision }) {
+  const Icon = DECISION_ICON[decision.status]
+  const superseded = decision.supersededBy !== null
+  return (
+    <Badge
+      variant={decision.status === "accepted" ? "secondary" : "outline"}
+      className={superseded ? "line-through opacity-70" : ""}
+    >
+      <Icon data-icon="inline-start" />
+      {DECISION_STATUS_LABEL[decision.status]}
     </Badge>
   )
 }

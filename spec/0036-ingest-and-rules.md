@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-25
 versions: [unreleased]
 related: [2, 11, 14, 37, 42]
-issues: [48, 109, 110, 113, 270, 426, 446, 482, 483, 484, 485, 486, 488, 490, 492, 493]
+issues: [48, 109, 110, 113, 270, 426, 482, 483, 484, 485, 486, 488, 490, 492, 493]
 ---
 
 # 36. Ingestion and rules
@@ -73,6 +73,17 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   client's records, a rejected row never has to be traced back through a query.
 - **Acknowledged** means committed to the table, and rejected records to the dead-letter table. Nothing is acknowledged
   from memory. Dead letters are written before the rows, so a crash can repeat them but not lose them.
+- **Maintenance comes after the acknowledgement** (`maintenance.rs`, #446). An append leaves it for later
+  (`maintain_later`), and a task beside the commits does it ([spec 20](0020-maintenance.md)), for one table of the
+  pipeline at a time, so that no two merges take memory at once. What was committed while it waited or ran is done in
+  one run.
+  - A table whose files come faster than they can be merged would get more and more of them. So a commit waits once the
+    table has got `limits.max_commits_behind` commits since the last run for it began. It waits before the claim on its
+    batches is looked at (below), since a merge takes longer than that look is good for.
+  - A run that fails doesn't stop anything. It is tried once more after the next commit, with what that needs. After
+    that, and after a crash, the turns of the engine see to it: another append takes over what is still due.
+  - Closing a pipeline gives maintenance the rest of the time, also the one after the last flush: a program that opens a
+    pipeline for one batch would never compact its table otherwise. If the time isn't enough, that is no error.
 - **With other writers:** a process that held a table while others committed past metadata expiry could lose its next
   append and report it as committed, until the engine checked every commit after its write (#256,
   [spec 2](0002-commits.md)). The test is `a_flush_after_many_commits_by_another_writer_loses_nothing`.
@@ -237,8 +248,11 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   - **A reader that gets nowhere says so.** A shard of which nothing comes into the table for 10 minutes, although this
     process reads, is an error in the log with the reason, and in the metric `stream_stalled_shards`. A call that fails
     for a minute, for the list or for any shard, is in the log and in `stats().failing`, too, and `/ready` says no. A
-    shard that others read too much of isn't such a failure. The process keeps its place all the same, so one that
-    stands by doesn't take over ([#554](https://github.com/polythings/timelake/issues/554)).
+    shard that others read too much of isn't such a failure.
+  - **A process that can't read any shard for `takeover_after` gives up its place** (#554), once the batch on its way is
+    settled. The files don't show others that it has lost its way to the stream: with credentials that have expired it
+    could renew them for ever. A list that works isn't enough, since a role can allow only that. It waits for half of
+    `takeover_after` before it tries again, longer than others wait between two looks, so one that stands by is first.
   - **The model** (`model.rs`) runs these parts as they are, with a stream, a store, and a clock that are made up.
     Processes end or stand still at each step, for longer than the table remembers ids, and thousands of random
     histories have splits, merges, refused calls, lists of shards that are late, records that expire, a retention that
@@ -821,7 +835,6 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 
 - [#426](https://github.com/polythings/timelake/issues/426) Line protocol: fields of one point in different requests replace each other
 - [#270](https://github.com/polythings/timelake/issues/270) Question: which defaults and settings `timelake-ingest` should have
-- [#446](https://github.com/polythings/timelake/issues/446) Acknowledge after the commit, not after the compaction that follows it
 - [#492](https://github.com/polythings/timelake/issues/492) Read Sparkplug B
 - [#493](https://github.com/polythings/timelake/issues/493) Kinesis: enhanced fan-out
 - [#109](https://github.com/polythings/timelake/issues/109) Question: rule engine scope, a rules DSL or YAML presets with a SQL escape hatch (D34)
@@ -877,5 +890,7 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
   again is recorded once (review of #573)
 - 2026-12-25: a stream of which no shard was found is lost from its creation on, and a batch that the rules can't look
   at is counted (second review of #544)
+- 2026-12-25: batches are acknowledged before the maintenance after them, which is one table at a time (#446)
+- 2026-12-25: a process that can't read a stream any more lets another one take over (#554)
 - 2026-12-26: one look at a time holds a part's state. Two at once appended its events a second time, which wrote nothing,
   but failed if the events table had been created again in between (found by a test on a busy machine)

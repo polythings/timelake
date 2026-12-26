@@ -97,6 +97,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   long that takes, and a second process can take over. As long as the stream still has the records, nothing is lost, and
   rows are written twice only in [two cases](https://timelake.dev/docs/ingestion/kinesis#when-rows-are-written-twice).
   Records that the stream had deleted before they were read are reported.
+- `timelake-ingest` acknowledges a batch once it is committed, and merges small files after that. The next batches are
+  committed meanwhile, until a table is `limits.max_commits_behind` (16) commits behind
+  ([docs](https://timelake.dev/docs/ingestion#compaction-after-a-commit)).
 - `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
   told to stop, it commits what it holds and answers the requests that wait for it.
 - Rules in `timelake-ingest` ([docs](https://timelake.dev/docs/ingestion#rules)): a value over or under a limit with
@@ -211,6 +214,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- The TypeScript writer stored `NaN` and `Infinity` as null, without an error, since JSON has no such numbers, and an
+  invalid `Date`, too. A `float` or `double` column keeps these numbers now, other columns of numbers refuse them, and an
+  invalid `Date` is an error. `append` with an Arrow IPC stream was never affected.
 - Rollups: 0.7.0 could give the first or last value of the wrong series for a query over several, such as
   `last_value(temp ORDER BY time)` grouped by `time_bucket` alone, if the rollup is per series: it doesn't tell which of
   them read last within a bucket. Such queries read the raw rows now, which takes longer. A query for one series (`WHERE
