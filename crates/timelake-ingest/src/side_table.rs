@@ -1,22 +1,26 @@
 //! A table that the pipeline writes beside the output table: the dead letters, and the rules'
 //! events. One that is there already has to have its columns.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::Arc;
 
 use timelake::arrow::array::RecordBatch;
 use timelake::arrow::datatypes::{DataType, SchemaRef};
 use timelake::{AppendOptions, Lake, Table, TableName, TableOptions, widens};
+use tokio::sync::Mutex;
 
 use crate::destination::AppendError;
 use crate::error::{Error, Result};
+use crate::maintenance::{Maintenance, Newest};
 
 #[derive(Debug)]
 pub(crate) struct SideTable {
     lake: Lake,
     name: TableName,
     needs: Needs,
-    /// The newest version this process knows.
-    table: Mutex<Option<Table>>,
+    /// `None` before the first append, and after one that failed. Locked for the whole of an append: a look for missing
+    /// data writes events beside the commits, and two appends that each open the table would count its commits apart.
+    table: Mutex<Option<Arc<Newest>>>,
+    maintenance: Arc<Maintenance>,
 }
 
 /// What a side table is like.
@@ -38,8 +42,8 @@ pub(crate) struct Needs {
 }
 
 impl SideTable {
-    pub(crate) fn new(lake: Lake, name: TableName, needs: Needs) -> Self {
-        Self { lake, name, needs, table: Mutex::default() }
+    pub(crate) fn new(lake: Lake, name: TableName, needs: Needs, maintenance: Arc<Maintenance>) -> Self {
+        Self { lake, name, needs, table: Mutex::default(), maintenance }
     }
 
     /// Errs if the table exists and wouldn't keep every row: nobody looks at it before something has
@@ -71,15 +75,18 @@ impl SideTable {
     pub(crate) async fn append(&self, id: &str, rows: &[RecordBatch]) -> Result<bool, AppendError> {
         // Put back once it has worked. After a failure the table is looked up again: it may have
         // been changed or dropped.
-        let known = self.table.lock().unwrap_or_else(PoisonError::into_inner).take();
-        let table = match known {
+        let mut known = self.table.lock().await;
+        let table = match known.take() {
             Some(table) => table,
-            None => self.open().await?,
+            None => Arc::new(Newest::new(self.open().await?)),
         };
-        let options = AppendOptions { batch_id: Some(id.into()), ..AppendOptions::default() };
-        let (table, appended) = table.append(rows, options).await?;
-        *self.table.lock().unwrap_or_else(PoisonError::into_inner) = Some(table);
-        Ok(!appended.commit.duplicate)
+        self.maintenance.keeps_up(&table).await;
+        let options = AppendOptions { batch_id: Some(id.into()), maintain_later: true, ..AppendOptions::default() };
+        let (newest, result) = table.get().append(rows, options).await?;
+        table.set(newest);
+        self.maintenance.after(&table, result.appended);
+        *known = Some(table);
+        Ok(!result.commit.duplicate)
     }
 
     async fn open(&self) -> Result<Table, AppendError> {
@@ -155,5 +162,32 @@ impl Needs {
             }
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use tempfile::TempDir;
+    use timelake::arrow::array::Int64Array;
+
+    use super::*;
+
+    /// The events of a commit, and those of missing data that is found meanwhile.
+    #[tokio::test]
+    async fn two_appends_at_once_are_counted_together() {
+        let dir = TempDir::new().unwrap();
+        let (key, schema) = ("outputs.events.table", timelake::parse_schema("v:long").unwrap());
+        let rows = [RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))]).unwrap()];
+        let options = TableOptions { dedup: Some(false), ..TableOptions::default() };
+        let needs =
+            Needs { key, schema, optional: vec!["v".into()], options, follows: false, dedup: "rows are missing" };
+        let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
+        let maintenance = Arc::new(Maintenance::default());
+        let table = SideTable::new(lake, "a.events".parse().unwrap(), needs, maintenance.clone());
+        let (one, other) = tokio::join!(table.append("1", &rows), table.append("2", &rows));
+        assert!(one.unwrap() && other.unwrap());
+        assert_eq!(maintenance.commits_behind(), 2);
     }
 }

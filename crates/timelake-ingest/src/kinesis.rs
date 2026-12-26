@@ -127,7 +127,7 @@ impl KinesisReader {
     /// Gives every record to `decoder`, instead of reading it as `format` says.
     #[must_use]
     pub fn with_decoder(mut self, decoder: impl RecordDecoder + 'static) -> Self {
-        self.output.decoder = Some(Arc::new(Mutex::new(Decoding { decoder, done: HashMap::new(), ended: None })));
+        self.output.decoder = Some(Arc::new(Mutex::new(Decoding { decoder, done: HashMap::new(), last: None })));
         self
     }
 
@@ -185,18 +185,19 @@ struct ToPipeline {
 
 /// A decoder of somebody's own, and what it made of the records on their way to the table, by their sources. A batch
 /// that is too large comes again in parts, and one that is in the table comes again if the files of positions can't be
-/// written then. The decoder still gets each record once.
+/// written then. The decoder still gets each record once, unless another process has read the stream in between.
 struct Decoding<D: ?Sized = dyn RecordDecoder> {
     done: HashMap<Arc<str>, Result<Payload, String>>,
-    /// The last batch that came to an end, and the sources of its records. Once another one comes, the files have it.
-    ended: Option<(String, Vec<Arc<str>>)>,
+    /// The last batch, and the sources of its records, unless it comes again in parts. Once another one comes, it is in
+    /// the table, and the files say so.
+    last: Option<(String, Vec<Arc<str>>)>,
     decoder: D,
 }
 
 impl<D: RecordDecoder + ?Sized> Decoding<D> {
     /// Forgets the records of the last batch, unless `batch` is the same.
     fn begin(&mut self, batch: &str) {
-        for source in self.ended.take_if(|(ended, _)| ended != batch).into_iter().flat_map(|(_, sources)| sources) {
+        for source in self.last.take_if(|(last, _)| last != batch).into_iter().flat_map(|(_, sources)| sources) {
             self.done.remove(&source);
         }
     }
@@ -315,6 +316,12 @@ impl Output for ToPipeline {
         async move { input.last_number().await }.boxed()
     }
 
+    fn forget(&self) {
+        if let Some(mut decoding) = self.decoding() {
+            (decoding.done, decoding.last) = (HashMap::new(), None);
+        }
+    }
+
     fn commit(&self, batch: Name, taken: Arc<Taken>, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>> {
         let in_parts = taken.records.len() > 1;
         if let Some(mut decoding) = self.decoding() {
@@ -328,8 +335,10 @@ impl Output for ToPipeline {
             Err(_) if in_parts => vec![],
             Err(why) => Self::refused(&taken, &why),
         };
-        let decoded = self.decoder.as_ref().map(|_| messages.iter().filter_map(|message| message.source.clone()));
-        let decoded: Vec<_> = decoded.into_iter().flatten().collect();
+        if let Some(mut decoding) = self.decoding() {
+            let sources = messages.iter().filter_map(|message| message.source.clone()).collect();
+            decoding.last = Some((batch.id.clone(), sources));
+        }
         let arrived = taken.arrived();
         let this = self.clone();
         async move {
@@ -337,11 +346,11 @@ impl Output for ToPipeline {
             // others when it is split or merged.
             let claim: Arc<dyn commit::Claim> = Arc::new(claim);
             let Name { id, number } = batch;
-            let batch = Batch::from_iter(messages).with_id(id.clone());
+            let batch = Batch::from_iter(messages).with_id(id);
             let batch = Batch { claim: Some(claim), number: Some(number), arrived, ..batch };
             let done = this.input.commit(batch, in_parts).await;
-            if let Some(mut decoding) = this.decoding().filter(|_| !matches!(done, Ok(Err(LeftAlone::TooLarge)))) {
-                decoding.ended = Some((id, decoded));
+            if let Some(mut decoding) = this.decoding().filter(|_| matches!(done, Ok(Err(LeftAlone::TooLarge)))) {
+                decoding.last = None;
             }
             match done {
                 Ok(Ok(committed)) => Ok(committed.bytes),

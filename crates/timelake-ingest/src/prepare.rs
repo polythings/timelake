@@ -415,7 +415,7 @@ mod tests {
         let schema = timelake::parse_schema("device:string").unwrap();
         let table = lake.create_table("iot.r", &schema, TableOptions::default()).await.unwrap();
         let yaml = format!("name: p\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}");
-        let counters = Arc::new(Counters::new("p".into()));
+        let counters = Arc::<Counters>::default();
         let preparer = Preparer::new(&lake, &Config::from_yaml(&yaml).unwrap(), &counters, &table).await.unwrap();
 
         let messages = [Message::new(Payload::Ndjson("{}\n{}".into()))];

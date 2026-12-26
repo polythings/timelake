@@ -74,12 +74,24 @@ missing.
 | 6 | [Floats are written with a dictionary, and with byte-stream-split where it gets too large](0006-floats-in-dictionaries.md) | Accepted | 2026-10-19 | High | Partly |
 | 7 | [Tables are partitioned by day unless told otherwise](0007-day-partitions.md) | Accepted | 2026-10-19 | Low | None |
 | 8 | [Every commit looks at the list of versions before it reports success](0008-list-after-each-commit.md) | Accepted | 2026-12-23 | High | Partly |
-| 9 | [Commits of one process wait in a queue instead of racing](0009-commit-queue.md) | Accepted | 2026-12-25 | High | None |
+| 9 | [Commits of one process wait in a queue instead of racing](0009-commit-queue.md) | Accepted | 2026-12-25 | High | Partly |
 | 10 | [Processes that write to one table don't take turns, and don't commit each other's appends](0010-no-turns-between-processes.md) | Rejected | 2026-12-26 | Medium | Partly |
+| 12 | [A writer gives up after a time, not after a number of attempts](0012-commit-timeout.md) | Accepted | 2026-12-25 | Medium | None |
+| 13 | [Timelake has a commit layer of its own on iceberg-rust's types](0013-own-commit-layer.md) | Accepted | 2026-10-11 | High | None |
+| 14 | [Ids of batches are in files of their own, not in the table's metadata](0014-batch-ids-in-files.md) | Accepted | 2026-12-25 | Medium | None |
+| 15 | [A dropped table leaves a last version as its marker](0015-drop-leaves-a-version.md) | Accepted | 2026-12-24 | Medium | None |
+| 16 | [One append does the maintenance that several writers find due](0016-maintenance-in-turns.md) | Accepted | 2026-12-24 | Medium | None |
+| 17 | [Appends merge files of similar size](0017-size-tiered-compaction.md) | Accepted | 2026-10-12 | Medium | Partly |
+| 18 | [Compaction merges sorted files as a stream](0018-streaming-merge.md) | Accepted | 2026-10-17 | High | None |
+| 19 | [Loads check every value, though that takes longer](0019-exact-values.md) | Accepted | 2026-12-25 | High | In the repository |
+| 20 | [Appends sort rows by numbered series](0020-numbered-series-sort.md) | Accepted | 2026-12-25 | High | In the repository |
+| 21 | [A rollup that another program rewrote is out of use until it is created again](0021-rollup-out-of-use.md) | Accepted | 2026-12-24 | High | None |
+| 22 | [The REST catalog is a crate of its own, not an extension of another one](0022-own-rest-catalog.md) | Accepted | 2026-12-23 | High | None |
 | 33 | [Whole numbers are written with a dictionary or as differences, whichever is smaller](0033-whole-numbers-dictionary-or-delta.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 34 | [ALP for doubles waits until DuckDB can read it](0034-alp-waits.md) | Put off | 2026-12-26 | Medium | In the repository |
 | 35 | [Row groups keep 1,048,576 rows, however many series they hold](0035-row-groups-of-a-million-rows.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 36 | [Declared rounding is a decimal column that rounds what it gets, and only if the table asks for it](0036-rounding-in-decimal-columns.md) | Accepted | 2026-12-26 | Medium | In the repository |
+| 37 | [The version hint only goes up](0037-hint-only-goes-up.md) | Accepted | 2026-12-26 | High | None |
 
 <!-- decisions:end -->
 

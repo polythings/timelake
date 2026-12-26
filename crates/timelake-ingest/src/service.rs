@@ -252,6 +252,12 @@ fn render(stats: &Stats) -> String {
             "1 while batches with an id wait for `timelake maintain`: a file of the table's batch ids was deleted.",
             u64::from(stats.batch_ids_lost),
         ),
+        (
+            "commits_behind",
+            "gauge",
+            "Commits that a table has got since its maintenance began last, while there is some to do.",
+            gauge(stats.commits_behind),
+        ),
         ("held_batches", "gauge", "Batches accepted and not committed yet.", gauge(stats.held_batches)),
         ("held_bytes", "gauge", "Bytes of the batches not committed yet.", gauge(stats.held_bytes)),
     ];

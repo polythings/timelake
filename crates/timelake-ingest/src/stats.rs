@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
+
+use crate::maintenance::Maintenance;
 
 /// The wait before the first retry; it doubles up to the longest.
 const FIRST_RETRY: Duration = Duration::from_millis(200);
@@ -70,6 +72,8 @@ pub struct Stats {
     /// Batches with an id wait until `timelake maintain` has run: somebody deleted a file that says which ids a table
     /// has. `failing` names it.
     pub batch_ids_lost: bool,
+    /// The most commits that a table has got since its maintenance began last, while there is some to do.
+    pub commits_behind: usize,
     /// Batches accepted and not committed yet.
     pub held_batches: usize,
     /// Bytes of them.
@@ -133,6 +137,8 @@ impl StreamStatus {
 pub(crate) struct Counters {
     /// The pipeline's name, for its logs.
     pub pipeline: String,
+    /// What follows its commits.
+    pub maintenance: Arc<Maintenance>,
     pub batches: AtomicU64,
     pub messages: AtomicU64,
     pub refused: AtomicU64,
@@ -159,7 +165,7 @@ pub(crate) struct Counters {
     retries: AtomicU64,
     stopped: OnceLock<String>,
     #[cfg(feature = "kinesis")]
-    streams: Mutex<BTreeMap<String, std::sync::Arc<StreamStatus>>>,
+    streams: Mutex<BTreeMap<String, Arc<StreamStatus>>>,
 }
 
 /// The commits that rules failed on, in one part of the source.
@@ -176,8 +182,10 @@ pub(crate) fn add(counter: &AtomicU64, n: usize) {
 }
 
 impl Counters {
-    pub(crate) fn new(pipeline: String) -> Self {
-        Self { pipeline, ..Self::default() }
+    /// Those of the pipeline of that name. A table of it may get so many commits before its maintenance is waited for.
+    pub(crate) fn new(pipeline: &str, max_commits_behind: usize) -> Self {
+        let maintenance = Arc::new(Maintenance::new(max_commits_behind));
+        Self { pipeline: pipeline.into(), maintenance, ..Self::default() }
     }
 
     /// Something to be tried until it works; `what` completes "can't …".
@@ -242,6 +250,7 @@ impl Counters {
                 .or_else(|| self.failing().values().next().map(|failure| failure.why.clone()))
                 .or_else(|| self.failing_stream()),
             batch_ids_lost,
+            commits_behind: self.maintenance.commits_behind(),
             connected: self.connected(),
             streams: self.streams(),
             ..Stats::default()
@@ -250,7 +259,7 @@ impl Counters {
 
     /// Where the input `name` reports how far it is with its stream.
     #[cfg(feature = "kinesis")]
-    pub(crate) fn stream(&self, name: &str) -> std::sync::Arc<StreamStatus> {
+    pub(crate) fn stream(&self, name: &str) -> Arc<StreamStatus> {
         self.streams.lock().unwrap_or_else(PoisonError::into_inner).entry(name.into()).or_default().clone()
     }
 

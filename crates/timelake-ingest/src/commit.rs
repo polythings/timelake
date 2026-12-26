@@ -381,6 +381,8 @@ impl Committer {
         // Whether an attempt may have landed whose outcome isn't known. It had all of these groups, and those besides
         // that are left to another process since.
         let mut uncertain = false;
+        // Before the claims are looked at: this can take as long as a merge.
+        self.destination.keeps_up().await;
         while !groups.is_empty() {
             let parts: Arc<[Part]> = groups.iter().map(|g| g.part.clone()).collect();
             let claims: Arc<[_]> = groups.iter().enumerate().filter_map(|(i, g)| Some((i, g.claim()?))).collect();
