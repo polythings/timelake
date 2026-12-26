@@ -23,8 +23,8 @@ use crate::ingest_state::Stored;
 use crate::keys::KeyIds;
 use crate::name::TableName;
 use crate::value::{
-    AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder, SettingValue,
-    describe,
+    AutoBool, AutoMaintainBy, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder,
+    SettingValue, describe,
 };
 use crate::{Chunk, FormatError, FormatVersion, Result, parse_duration, parse_duration_or_off};
 
@@ -379,6 +379,17 @@ pub static SETTINGS: &[Setting] = &[
                       can override it (`maintain=` in Python, `--no-maintain` on the CLI).",
     },
     Setting {
+        name: "auto-maintain-by",
+        kind: Kind::one_of::<AutoMaintainBy>(),
+        default: DefaultValue::Value("one-append"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "Which append does the maintenance that is due. With `one-append`, it is the one that made it due, \
+                      or the first one after a compaction that did. If it's still due 16 appends or 10 minutes later, \
+                      another append takes over. With `every-append`, each append does what it finds due: with \
+                      several writers, all of them merge the same files, and one of the merges is committed.",
+    },
+    Setting {
         name: "compact-min-files",
         kind: Kind::Count,
         default: DefaultValue::Value("8"),
@@ -528,6 +539,18 @@ pub static SETTINGS: &[Setting] = &[
                       `time_buckets` for more. Counted from the time range the filters and the files leave, and at \
                       most one per row; the series in each bucket aren't counted. 0 is no cap, except that `time_buckets` \
                       makes at most 10 million.",
+    },
+    Setting {
+        name: "max-query-depth",
+        kind: Kind::Count,
+        default: DefaultValue::Value("500"),
+        levels: &[Level::Session],
+        since: "0.8.0",
+        description: "A query with a plan of more levels than this ends with an error before it runs. Each operator in \
+                      another one is a level, so a chain such as `a + b + c` has two. A join, a `GROUP BY`, or a filter \
+                      on the result of another one is four. Every level takes some of a thread's stack, and a thread \
+                      that has none left ends the whole process: this is what half of 2 MB is enough for (100 in a debug \
+                      build, which takes more). Lists don't count. 0 is no limit.",
     },
     Setting {
         name: "target-file-size-bytes",
@@ -861,6 +884,7 @@ mod tests {
             property::TARGET_FILE_SIZE,
             property::ROW_GROUP_ROWS,
             property::AUTO_MAINTAIN,
+            property::AUTO_MAINTAIN_BY,
             property::SNAPSHOT_RETENTION,
             property::MIN_SNAPSHOTS,
             property::MAX_SNAPSHOTS,
@@ -903,10 +927,11 @@ mod tests {
             property::SPILL_TO_DISK,
             property::QUERY_TIMEOUT,
             property::MAX_TIME_BUCKETS,
+            property::MAX_QUERY_DEPTH,
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 50, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 52, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

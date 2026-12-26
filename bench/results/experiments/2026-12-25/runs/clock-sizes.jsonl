@@ -1,0 +1,136 @@
+{"query": "invented rows", "round": -1, "values": 2000, "columns": 4, "version": "new", "times": [0.002412, 0.000618, 0.000534], "rows": 500, "setup_s": 0.0152}
+{"query": "invented rows", "round": -1, "values": 2000, "columns": 4, "version": "old", "times": [0.003169, 0.001871, 0.001821], "rows": 500, "setup_s": 0.0546}
+{"query": "invented rows", "round": -1, "values": 2002, "columns": 13, "version": "new", "times": [0.001994, 0.000748, 0.000668], "rows": 154, "setup_s": 0.0106}
+{"query": "invented rows", "round": -1, "values": 2002, "columns": 13, "version": "old", "times": [0.003284, 0.002038, 0.002001], "rows": 154, "setup_s": 0.0612}
+{"query": "invented rows", "round": -1, "values": 8000, "columns": 4, "version": "new", "times": [0.003086, 0.001792, 0.001725], "rows": 2000, "setup_s": 0.0119}
+{"query": "invented rows", "round": -1, "values": 8000, "columns": 4, "version": "old", "times": [0.008426, 0.007042, 0.007023], "rows": 2000, "setup_s": 0.0653}
+{"query": "invented rows", "round": -1, "values": 7995, "columns": 13, "version": "new", "times": [0.003671, 0.002109, 0.00205], "rows": 615, "setup_s": 0.0096}
+{"query": "invented rows", "round": -1, "values": 7995, "columns": 13, "version": "old", "times": [0.008725, 0.007391, 0.007343], "rows": 615, "setup_s": 0.063}
+{"query": "invented rows", "round": -1, "values": 12000, "columns": 4, "version": "new", "times": [0.003656, 0.002458, 0.002458], "rows": 3000, "setup_s": 0.0101}
+{"query": "invented rows", "round": -1, "values": 12000, "columns": 4, "version": "old", "times": [0.012151, 0.010544, 0.01055], "rows": 3000, "setup_s": 0.0534}
+{"query": "invented rows", "round": -1, "values": 11999, "columns": 13, "version": "new", "times": [0.004923, 0.003158, 0.003085], "rows": 923, "setup_s": 0.0108}
+{"query": "invented rows", "round": -1, "values": 11999, "columns": 13, "version": "old", "times": [0.012097, 0.010827, 0.010877], "rows": 923, "setup_s": 0.0529}
+{"query": "invented rows", "round": -1, "values": 56000, "columns": 4, "version": "new", "times": [0.012038, 0.010983, 0.010946], "rows": 14000, "setup_s": 0.0098}
+{"query": "invented rows", "round": -1, "values": 56000, "columns": 4, "version": "old", "times": [0.049896, 0.047729, 0.049755], "rows": 14000, "setup_s": 0.0592}
+{"query": "invented rows", "round": -1, "values": 56004, "columns": 13, "version": "new", "times": [0.015458, 0.013549, 0.013518], "rows": 4308, "setup_s": 0.0104}
+{"query": "invented rows", "round": -1, "values": 56004, "columns": 13, "version": "old", "times": [0.05204, 0.050505, 0.051843], "rows": 4308, "setup_s": 0.0573}
+{"query": "invented rows", "round": -1, "values": 120000, "columns": 4, "version": "new", "times": [0.024543, 0.023027, 0.023182], "rows": 30000, "setup_s": 0.0107}
+{"query": "invented rows", "round": -1, "values": 120000, "columns": 4, "version": "old", "times": [0.106941, 0.103957, 0.106711], "rows": 30000, "setup_s": 0.0566}
+{"query": "invented rows", "round": -1, "values": 120003, "columns": 13, "version": "new", "times": [0.02981, 0.028439, 0.028016], "rows": 9231, "setup_s": 0.01}
+{"query": "invented rows", "round": -1, "values": 120003, "columns": 13, "version": "old", "times": [0.112098, 0.10861, 0.110827], "rows": 9231, "setup_s": 0.0648}
+{"query": "invented rows", "round": -1, "values": 340000, "columns": 4, "version": "new", "times": [0.067168, 0.064686, 0.064477], "rows": 85000, "setup_s": 0.0123}
+{"query": "invented rows", "round": -1, "values": 340000, "columns": 4, "version": "old", "times": [0.306811, 0.2996, 0.300509], "rows": 85000, "setup_s": 0.061}
+{"query": "invented rows", "round": -1, "values": 340002, "columns": 13, "version": "new", "times": [0.081484, 0.080387, 0.080645], "rows": 26154, "setup_s": 0.0104}
+{"query": "invented rows", "round": -1, "values": 340002, "columns": 13, "version": "old", "times": [0.313273, 0.312844, 0.316361], "rows": 26154, "setup_s": 0.062}
+{"query": "invented rows", "round": -1, "values": 580000, "columns": 4, "version": "new", "times": [0.113992, 0.110153, 0.110067], "rows": 145000, "setup_s": 0.012}
+{"query": "invented rows", "round": -1, "values": 580000, "columns": 4, "version": "old", "times": [0.517119, 0.511224, 0.509942], "rows": 145000, "setup_s": 0.0573}
+{"query": "invented rows", "round": -1, "values": 579995, "columns": 13, "version": "new", "times": [0.138501, 0.13503, 0.13454], "rows": 44615, "setup_s": 0.0096}
+{"query": "invented rows", "round": -1, "values": 579995, "columns": 13, "version": "old", "times": [0.540043, 0.534268, 0.536139], "rows": 44615, "setup_s": 0.0613}
+{"query": "invented rows", "round": 0, "values": 2000, "columns": 4, "version": "old", "times": [0.003288, 0.001913, 0.001831], "rows": 500, "setup_s": 0.0558}
+{"query": "invented rows", "round": 0, "values": 2000, "columns": 4, "version": "new", "times": [0.001746, 0.000535, 0.000504], "rows": 500, "setup_s": 0.0099}
+{"query": "invented rows", "round": 0, "values": 2002, "columns": 13, "version": "old", "times": [0.003426, 0.002094, 0.002018], "rows": 154, "setup_s": 0.0672}
+{"query": "invented rows", "round": 0, "values": 2002, "columns": 13, "version": "new", "times": [0.001981, 0.000745, 0.000669], "rows": 154, "setup_s": 0.0109}
+{"query": "invented rows", "round": 0, "values": 8000, "columns": 4, "version": "old", "times": [0.008479, 0.007039, 0.006965], "rows": 2000, "setup_s": 0.0619}
+{"query": "invented rows", "round": 0, "values": 8000, "columns": 4, "version": "new", "times": [0.002924, 0.001727, 0.001695], "rows": 2000, "setup_s": 0.0103}
+{"query": "invented rows", "round": 0, "values": 7995, "columns": 13, "version": "old", "times": [0.00874, 0.007366, 0.007288], "rows": 615, "setup_s": 0.0603}
+{"query": "invented rows", "round": 0, "values": 7995, "columns": 13, "version": "new", "times": [0.004101, 0.002248, 0.002177], "rows": 615, "setup_s": 0.011}
+{"query": "invented rows", "round": 0, "values": 12000, "columns": 4, "version": "old", "times": [0.01181, 0.010658, 0.010489], "rows": 3000, "setup_s": 0.0614}
+{"query": "invented rows", "round": 0, "values": 12000, "columns": 4, "version": "new", "times": [0.00384, 0.0026, 0.002516], "rows": 3000, "setup_s": 0.011}
+{"query": "invented rows", "round": 0, "values": 11999, "columns": 13, "version": "old", "times": [0.012116, 0.010835, 0.010828], "rows": 923, "setup_s": 0.0622}
+{"query": "invented rows", "round": 0, "values": 11999, "columns": 13, "version": "new", "times": [0.004755, 0.003091, 0.00299], "rows": 923, "setup_s": 0.0105}
+{"query": "invented rows", "round": 0, "values": 56000, "columns": 4, "version": "old", "times": [0.050814, 0.049176, 0.050075], "rows": 14000, "setup_s": 0.0653}
+{"query": "invented rows", "round": 0, "values": 56000, "columns": 4, "version": "new", "times": [0.012191, 0.010808, 0.010803], "rows": 14000, "setup_s": 0.0098}
+{"query": "invented rows", "round": 0, "values": 56004, "columns": 13, "version": "old", "times": [0.053355, 0.050418, 0.052545], "rows": 4308, "setup_s": 0.0637}
+{"query": "invented rows", "round": 0, "values": 56004, "columns": 13, "version": "new", "times": [0.015205, 0.013443, 0.013232], "rows": 4308, "setup_s": 0.0094}
+{"query": "invented rows", "round": 0, "values": 120000, "columns": 4, "version": "old", "times": [0.107044, 0.10425, 0.104689], "rows": 30000, "setup_s": 0.0534}
+{"query": "invented rows", "round": 0, "values": 120000, "columns": 4, "version": "new", "times": [0.024532, 0.022954, 0.023095], "rows": 30000, "setup_s": 0.0097}
+{"query": "invented rows", "round": 0, "values": 120003, "columns": 13, "version": "old", "times": [0.110625, 0.107804, 0.112101], "rows": 9231, "setup_s": 0.0564}
+{"query": "invented rows", "round": 0, "values": 120003, "columns": 13, "version": "new", "times": [0.029851, 0.02834, 0.028191], "rows": 9231, "setup_s": 0.0094}
+{"query": "invented rows", "round": 0, "values": 340000, "columns": 4, "version": "old", "times": [0.300211, 0.293325, 0.294693], "rows": 85000, "setup_s": 0.0609}
+{"query": "invented rows", "round": 0, "values": 340000, "columns": 4, "version": "new", "times": [0.066989, 0.064247, 0.06528], "rows": 85000, "setup_s": 0.0108}
+{"query": "invented rows", "round": 0, "values": 340002, "columns": 13, "version": "old", "times": [0.313222, 0.308821, 0.313107], "rows": 26154, "setup_s": 0.0638}
+{"query": "invented rows", "round": 0, "values": 340002, "columns": 13, "version": "new", "times": [0.081891, 0.080638, 0.080433], "rows": 26154, "setup_s": 0.0096}
+{"query": "invented rows", "round": 0, "values": 580000, "columns": 4, "version": "old", "times": [0.513728, 0.50616, 0.504509], "rows": 145000, "setup_s": 0.0531}
+{"query": "invented rows", "round": 0, "values": 580000, "columns": 4, "version": "new", "times": [0.113613, 0.109591, 0.110824], "rows": 145000, "setup_s": 0.0106}
+{"query": "invented rows", "round": 0, "values": 579995, "columns": 13, "version": "old", "times": [0.535468, 0.534474, 0.538671], "rows": 44615, "setup_s": 0.0566}
+{"query": "invented rows", "round": 0, "values": 579995, "columns": 13, "version": "new", "times": [0.138933, 0.135619, 0.135412], "rows": 44615, "setup_s": 0.0105}
+{"query": "invented rows", "round": 0, "values": 21500000, "columns": 4, "version": "old", "times": [19.816477, 19.719359, 19.812968], "rows": 5375000, "setup_s": 0.0617}
+{"query": "invented rows", "round": 0, "values": 21500000, "columns": 4, "version": "new", "times": [4.992066, 4.913597, 4.970272], "rows": 5375000, "setup_s": 0.0107}
+{"query": "invented rows", "round": 0, "values": 21499998, "columns": 13, "version": "old", "times": [21.233662, 21.127254, 21.186069], "rows": 1653846, "setup_s": 0.0634}
+{"query": "invented rows", "round": 0, "values": 21499998, "columns": 13, "version": "new", "times": [5.973962, 5.924163, 5.918627], "rows": 1653846, "setup_s": 0.0108}
+{"query": "invented rows", "round": 1, "values": 2000, "columns": 4, "version": "new", "times": [0.001886, 0.000578, 0.000515], "rows": 500, "setup_s": 0.0104}
+{"query": "invented rows", "round": 1, "values": 2000, "columns": 4, "version": "old", "times": [0.003633, 0.00193, 0.001861], "rows": 500, "setup_s": 0.0646}
+{"query": "invented rows", "round": 1, "values": 2002, "columns": 13, "version": "new", "times": [0.001997, 0.000775, 0.000718], "rows": 154, "setup_s": 0.0105}
+{"query": "invented rows", "round": 1, "values": 2002, "columns": 13, "version": "old", "times": [0.003423, 0.002135, 0.00204], "rows": 154, "setup_s": 0.0585}
+{"query": "invented rows", "round": 1, "values": 8000, "columns": 4, "version": "new", "times": [0.003208, 0.001789, 0.001724], "rows": 2000, "setup_s": 0.0112}
+{"query": "invented rows", "round": 1, "values": 8000, "columns": 4, "version": "old", "times": [0.008214, 0.007032, 0.006933], "rows": 2000, "setup_s": 0.0525}
+{"query": "invented rows", "round": 1, "values": 7995, "columns": 13, "version": "new", "times": [0.003743, 0.002107, 0.002055], "rows": 615, "setup_s": 0.0094}
+{"query": "invented rows", "round": 1, "values": 7995, "columns": 13, "version": "old", "times": [0.008492, 0.007262, 0.007239], "rows": 615, "setup_s": 0.0523}
+{"query": "invented rows", "round": 1, "values": 12000, "columns": 4, "version": "new", "times": [0.003713, 0.002489, 0.00247], "rows": 3000, "setup_s": 0.0106}
+{"query": "invented rows", "round": 1, "values": 12000, "columns": 4, "version": "old", "times": [0.011995, 0.010501, 0.010401], "rows": 3000, "setup_s": 0.0594}
+{"query": "invented rows", "round": 1, "values": 11999, "columns": 13, "version": "new", "times": [0.004754, 0.003099, 0.003028], "rows": 923, "setup_s": 0.0105}
+{"query": "invented rows", "round": 1, "values": 11999, "columns": 13, "version": "old", "times": [0.012389, 0.010956, 0.010832], "rows": 923, "setup_s": 0.0668}
+{"query": "invented rows", "round": 1, "values": 56000, "columns": 4, "version": "new", "times": [0.012067, 0.010845, 0.010921], "rows": 14000, "setup_s": 0.0104}
+{"query": "invented rows", "round": 1, "values": 56000, "columns": 4, "version": "old", "times": [0.049875, 0.047914, 0.048733], "rows": 14000, "setup_s": 0.0556}
+{"query": "invented rows", "round": 1, "values": 56004, "columns": 13, "version": "new", "times": [0.015457, 0.013447, 0.013312], "rows": 4308, "setup_s": 0.0104}
+{"query": "invented rows", "round": 1, "values": 56004, "columns": 13, "version": "old", "times": [0.052022, 0.050538, 0.051243], "rows": 4308, "setup_s": 0.0616}
+{"query": "invented rows", "round": 1, "values": 120000, "columns": 4, "version": "new", "times": [0.02471, 0.02312, 0.02347], "rows": 30000, "setup_s": 0.0103}
+{"query": "invented rows", "round": 1, "values": 120000, "columns": 4, "version": "old", "times": [0.105724, 0.103837, 0.104359], "rows": 30000, "setup_s": 0.061}
+{"query": "invented rows", "round": 1, "values": 120003, "columns": 13, "version": "new", "times": [0.030028, 0.028219, 0.027807], "rows": 9231, "setup_s": 0.0107}
+{"query": "invented rows", "round": 1, "values": 120003, "columns": 13, "version": "old", "times": [0.110941, 0.108134, 0.110347], "rows": 9231, "setup_s": 0.0569}
+{"query": "invented rows", "round": 1, "values": 340000, "columns": 4, "version": "new", "times": [0.066497, 0.064849, 0.064916], "rows": 85000, "setup_s": 0.0101}
+{"query": "invented rows", "round": 1, "values": 340000, "columns": 4, "version": "old", "times": [0.301125, 0.296575, 0.295858], "rows": 85000, "setup_s": 0.0618}
+{"query": "invented rows", "round": 1, "values": 340002, "columns": 13, "version": "new", "times": [0.082169, 0.080279, 0.080657], "rows": 26154, "setup_s": 0.0105}
+{"query": "invented rows", "round": 1, "values": 340002, "columns": 13, "version": "old", "times": [0.314249, 0.312144, 0.314802], "rows": 26154, "setup_s": 0.0578}
+{"query": "invented rows", "round": 1, "values": 580000, "columns": 4, "version": "new", "times": [0.114024, 0.110444, 0.111181], "rows": 145000, "setup_s": 0.0109}
+{"query": "invented rows", "round": 1, "values": 580000, "columns": 4, "version": "old", "times": [0.50744, 0.506256, 0.509746], "rows": 145000, "setup_s": 0.0614}
+{"query": "invented rows", "round": 1, "values": 579995, "columns": 13, "version": "new", "times": [0.138343, 0.134872, 0.135695], "rows": 44615, "setup_s": 0.0096}
+{"query": "invented rows", "round": 1, "values": 579995, "columns": 13, "version": "old", "times": [0.534933, 0.531882, 0.542029], "rows": 44615, "setup_s": 0.0632}
+{"query": "invented rows", "round": 1, "values": 21500000, "columns": 4, "version": "new", "times": [4.981965, 4.913426, 4.973491], "rows": 5375000, "setup_s": 0.0106}
+{"query": "invented rows", "round": 1, "values": 21500000, "columns": 4, "version": "old", "times": [19.774379, 19.669282, 19.848969], "rows": 5375000, "setup_s": 0.0571}
+{"query": "invented rows", "round": 1, "values": 21499998, "columns": 13, "version": "new", "times": [5.966828, 5.913232, 5.902234], "rows": 1653846, "setup_s": 0.0113}
+{"query": "invented rows", "round": 1, "values": 21499998, "columns": 13, "version": "old", "times": [21.128875, 21.116245, 21.136284], "rows": 1653846, "setup_s": 0.0626}
+{"query": "invented rows", "round": 2, "values": 2000, "columns": 4, "version": "old", "times": [0.003297, 0.001899, 0.001843], "rows": 500, "setup_s": 0.0639}
+{"query": "invented rows", "round": 2, "values": 2000, "columns": 4, "version": "new", "times": [0.001846, 0.000576, 0.000524], "rows": 500, "setup_s": 0.0106}
+{"query": "invented rows", "round": 2, "values": 2002, "columns": 13, "version": "old", "times": [0.003513, 0.002094, 0.002019], "rows": 154, "setup_s": 0.0616}
+{"query": "invented rows", "round": 2, "values": 2002, "columns": 13, "version": "new", "times": [0.001989, 0.000745, 0.000685], "rows": 154, "setup_s": 0.0102}
+{"query": "invented rows", "round": 2, "values": 8000, "columns": 4, "version": "old", "times": [0.00842, 0.006954, 0.006886], "rows": 2000, "setup_s": 0.0649}
+{"query": "invented rows", "round": 2, "values": 8000, "columns": 4, "version": "new", "times": [0.003066, 0.001794, 0.001728], "rows": 2000, "setup_s": 0.0107}
+{"query": "invented rows", "round": 2, "values": 7995, "columns": 13, "version": "old", "times": [0.008653, 0.007443, 0.007292], "rows": 615, "setup_s": 0.0593}
+{"query": "invented rows", "round": 2, "values": 7995, "columns": 13, "version": "new", "times": [0.003786, 0.002267, 0.002447], "rows": 615, "setup_s": 0.0099}
+{"query": "invented rows", "round": 2, "values": 12000, "columns": 4, "version": "old", "times": [0.011931, 0.010456, 0.010343], "rows": 3000, "setup_s": 0.0632}
+{"query": "invented rows", "round": 2, "values": 12000, "columns": 4, "version": "new", "times": [0.003682, 0.002528, 0.002445], "rows": 3000, "setup_s": 0.0099}
+{"query": "invented rows", "round": 2, "values": 11999, "columns": 13, "version": "old", "times": [0.01239, 0.010932, 0.010915], "rows": 923, "setup_s": 0.0649}
+{"query": "invented rows", "round": 2, "values": 11999, "columns": 13, "version": "new", "times": [0.004809, 0.003044, 0.002993], "rows": 923, "setup_s": 0.0104}
+{"query": "invented rows", "round": 2, "values": 56000, "columns": 4, "version": "old", "times": [0.049699, 0.048695, 0.05013], "rows": 14000, "setup_s": 0.0594}
+{"query": "invented rows", "round": 2, "values": 56000, "columns": 4, "version": "new", "times": [0.012063, 0.010723, 0.010833], "rows": 14000, "setup_s": 0.0094}
+{"query": "invented rows", "round": 2, "values": 56004, "columns": 13, "version": "old", "times": [0.052036, 0.050209, 0.052254], "rows": 4308, "setup_s": 0.0585}
+{"query": "invented rows", "round": 2, "values": 56004, "columns": 13, "version": "new", "times": [0.015349, 0.013406, 0.013259], "rows": 4308, "setup_s": 0.0097}
+{"query": "invented rows", "round": 2, "values": 120000, "columns": 4, "version": "old", "times": [0.107338, 0.104556, 0.10657], "rows": 30000, "setup_s": 0.0592}
+{"query": "invented rows", "round": 2, "values": 120000, "columns": 4, "version": "new", "times": [0.024799, 0.02319, 0.02318], "rows": 30000, "setup_s": 0.0105}
+{"query": "invented rows", "round": 2, "values": 120003, "columns": 13, "version": "old", "times": [0.111603, 0.108282, 0.110178], "rows": 9231, "setup_s": 0.0614}
+{"query": "invented rows", "round": 2, "values": 120003, "columns": 13, "version": "new", "times": [0.029833, 0.028291, 0.028018], "rows": 9231, "setup_s": 0.0098}
+{"query": "invented rows", "round": 2, "values": 340000, "columns": 4, "version": "old", "times": [0.301589, 0.293427, 0.298163], "rows": 85000, "setup_s": 0.0597}
+{"query": "invented rows", "round": 2, "values": 340000, "columns": 4, "version": "new", "times": [0.067252, 0.064753, 0.065357], "rows": 85000, "setup_s": 0.0097}
+{"query": "invented rows", "round": 2, "values": 340002, "columns": 13, "version": "old", "times": [0.3139, 0.311546, 0.310552], "rows": 26154, "setup_s": 0.0554}
+{"query": "invented rows", "round": 2, "values": 340002, "columns": 13, "version": "new", "times": [0.081984, 0.080462, 0.080613], "rows": 26154, "setup_s": 0.01}
+{"query": "invented rows", "round": 2, "values": 580000, "columns": 4, "version": "old", "times": [0.510527, 0.507243, 0.510488], "rows": 145000, "setup_s": 0.0579}
+{"query": "invented rows", "round": 2, "values": 580000, "columns": 4, "version": "new", "times": [0.113333, 0.109544, 0.111149], "rows": 145000, "setup_s": 0.0094}
+{"query": "invented rows", "round": 2, "values": 579995, "columns": 13, "version": "old", "times": [0.537922, 0.528472, 0.535436], "rows": 44615, "setup_s": 0.0646}
+{"query": "invented rows", "round": 2, "values": 579995, "columns": 13, "version": "new", "times": [0.139121, 0.134935, 0.135126], "rows": 44615, "setup_s": 0.0095}
+{"query": "invented rows", "round": 2, "values": 21500000, "columns": 4, "version": "old", "times": [19.753531, 19.588655, 19.726628], "rows": 5375000, "setup_s": 0.0562}
+{"query": "invented rows", "round": 2, "values": 21500000, "columns": 4, "version": "new", "times": [4.990449, 4.918256, 4.98533], "rows": 5375000, "setup_s": 0.0093}
+{"query": "invented rows", "round": 2, "values": 21499998, "columns": 13, "version": "old", "times": [21.084303, 20.992852, 21.028978], "rows": 1653846, "setup_s": 0.0557}
+{"query": "invented rows", "round": 2, "values": 21499998, "columns": 13, "version": "new", "times": [5.964667, 5.931405, 5.911414], "rows": 1653846, "setup_s": 0.0106}
+{"query": "high-cpu-all", "round": 0, "size": "once", "values": 463294, "version": "old", "times": [0.29527, 0.288808, 0.285609], "rows": 35638, "setup_s": 0.0558}
+{"query": "high-cpu-all", "round": 0, "size": "once", "values": 463294, "version": "new", "times": [0.042389, 0.03429, 0.034257], "rows": 35638, "setup_s": 0.0099}
+{"query": "high-cpu-all", "round": 0, "size": "published", "values": 21436337, "version": "old", "times": [12.837236, 12.85586, 12.840587], "rows": 1648949, "setup_s": 0.0551}
+{"query": "high-cpu-all", "round": 0, "size": "published", "values": 21436337, "version": "new", "times": [0.914186, 0.922959, 0.901373], "rows": 1648949, "setup_s": 0.0097}
+{"query": "high-cpu-all", "round": 1, "size": "once", "values": 463294, "version": "new", "times": [0.042343, 0.034372, 0.034484], "rows": 35638, "setup_s": 0.01}
+{"query": "high-cpu-all", "round": 1, "size": "once", "values": 463294, "version": "old", "times": [0.297856, 0.286208, 0.287546], "rows": 35638, "setup_s": 0.0571}
+{"query": "high-cpu-all", "round": 1, "size": "published", "values": 21436337, "version": "new", "times": [0.909662, 0.924268, 0.904268], "rows": 1648949, "setup_s": 0.0099}
+{"query": "high-cpu-all", "round": 1, "size": "published", "values": 21436337, "version": "old", "times": [12.824647, 12.748807, 12.885939], "rows": 1648949, "setup_s": 0.0528}
+{"query": "high-cpu-all", "round": 2, "size": "once", "values": 463294, "version": "old", "times": [0.297302, 0.287148, 0.290805], "rows": 35638, "setup_s": 0.0584}
+{"query": "high-cpu-all", "round": 2, "size": "once", "values": 463294, "version": "new", "times": [0.041567, 0.035853, 0.03561], "rows": 35638, "setup_s": 0.0095}
+{"query": "high-cpu-all", "round": 2, "size": "published", "values": 21436337, "version": "old", "times": [12.851382, 12.776496, 12.809869], "rows": 1648949, "setup_s": 0.0544}
+{"query": "high-cpu-all", "round": 2, "size": "published", "values": 21436337, "version": "new", "times": [0.908074, 0.928836, 0.903874], "rows": 1648949, "setup_s": 0.0096}

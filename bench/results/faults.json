@@ -15,9 +15,10 @@
   {
     "id": "answer-checked-while-timed", "issue": 560, "from": "2026-10-16", "fixed": 2, "runs": "every",
     "affected": [
-      {"phase": "query", "workload": "*", "reader": ["timescaledb+postgres", "questdb+questdb"], "query": ["*"], "up_to_ms": {"c8gd.2xlarge": [[2000, 1.5], [8000, 4.5], [12000, 6.5], [56000, 35], [120000, 65], [340000, 170], [580000, 295], [21500000, 10800]]}},
+      {"phase": "query", "workload": "tsbs-devops", "reader": ["timescaledb+postgres"], "query": ["high-cpu-all"], "up_to_ms": {"c8gd.2xlarge": {"ms": 0.5, "per_1000_values": 0.57, "up_to_values": 21500000}}},
+      {"phase": "query", "workload": "*", "reader": ["timescaledb+postgres", "questdb+questdb"], "query": ["*"], "up_to_ms": {"c8gd.2xlarge": {"ms": 0.5, "per_1000_values": 0.72, "up_to_values": 21500000}}},
       {"phase": "query", "workload": "*", "reader": ["timelake+duckdb", "reference+duckdb", "iceberg+duckdb", "lance+duckdb", "lance+datafusion", "parquet+duckdb", "parquet+datafusion", "clickhouse+clickhouse", "influxdb3+influxdb3", "influxdb3-defaults+influxdb3"], "query": ["*"], "up_to_ms": {"c8gd.2xlarge": [[600000, 1.7], [23100000, 15]]}},
-      {"phase": "live", "workload": "*", "reader": ["timescaledb+postgres", "questdb+questdb"], "query": ["*"], "up_to_ms": {"c8gd.2xlarge": [[8000, 4.5], [120000, 65]]}},
+      {"phase": "live", "workload": "*", "reader": ["timescaledb+postgres", "questdb+questdb"], "query": ["*"], "up_to_ms": {"c8gd.2xlarge": {"ms": 0.5, "per_1000_values": 0.72, "up_to_values": 21500000}}},
       {"phase": "live", "workload": "*", "reader": ["timelake+timelake", "iceberg+duckdb", "lance+duckdb", "parquet+duckdb", "clickhouse+clickhouse", "influxdb3+influxdb3", "influxdb3-defaults+influxdb3"], "query": ["*"], "up_to_ms": {"c8gd.2xlarge": [[600000, 1.7]]}}
     ]
   },

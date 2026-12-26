@@ -107,7 +107,7 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   ([#560](https://github.com/polythings/timelake/issues/560)): the first run of some readers includes loading a Python
   library, and every reader's runs but those of Timelake's command line include the check of the answer. And InfluxDB was
   asked over HTTP for Parquet files, where a query now and then gives no answer: four `iiot` queries ran into the time
-  limit in the published runs, and answer in 1.4 to 4 s over Arrow Flight (scale `tiny`).
+  limit in the published runs, and answer in 1.4 to 4.3 s over Arrow Flight (scale `tiny`).
   [`results/faults.json`](results/faults.json) says which readers and queries, and by how much at most on the weekly
   runs' machine; the website marks their results from it. The published times stay as they were measured.
 - Right answers: when the run includes `reference` (first), every other answer is compared with its answer at the
@@ -375,6 +375,14 @@ a new series as old, and `restart` refreshes a rollup after a rollback of its ta
 the rollback. These also compare the last-value index with the rows. Every process is a real one with the Python package
 (`timebench/orders_process.py`).
 
+In `staged` and `purger`, another engine (PyIceberg) writes a table's first files and then creates the table, through a
+REST catalog on the same server (`timebench/orders_catalog.py`). The engine is held, or the process that drops the table
+with its files. If the table is there in the end, so must be every file that it refers to. If it isn't, the engine must
+have been told. An engine deletes its files unless it is told that the outcome is unknown, so when it gets any other
+error, no version of any table may refer to them. More than one answer is right here, so the output lists what the engine
+and the drop were told. If one of them failed, it tries again, and that must work. They need the catalog's program:
+`cargo build -p timelake-catalog`. Without it, the command leaves the two out and says so.
+
 With `--writer js`, the writer and a process that opens the table late are JavaScript, with `TableWriter` and `Lake` of
 the TypeScript client (`timebench/orders_process.mjs`). The others stay Python. It leaves out what that writer can't do:
 drop a table, hold a version before it has read the table's files, send a DELETE again, or refresh a rollup.
@@ -405,7 +413,8 @@ counts, filters, statistics per day, the newest rows (of all, or of a device tha
 row of each series. A rollup must give the answers of the same query of the table itself, by this version. The
 TypeScript clients of both versions read the tables too.
 After each write, PyIceberg reads the files, so a row that a version loses or changes shows at that step, and the next
-steps go on from what is in the files.
+steps go on from what is in the files. If the check itself breaks off at one kind of table, the others still run. It
+then fails, and lists the kinds that it didn't finish.
 
 Three groups of orders are about more than taking turns:
 

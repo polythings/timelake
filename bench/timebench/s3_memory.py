@@ -235,6 +235,8 @@ class Bucket:
 
 LIMIT = 5
 """Seconds to wait for a process at most."""
+CLIENT_LIMIT = 60
+"""Seconds that PyArrow waits for the server. Its own 3 are too few where more processes run than there are cores."""
 
 Rule = Callable[[Request], Fate]
 
@@ -411,6 +413,18 @@ class Server:
             "aws_secret_access_key": "test",
             "aws_region": "us-east-1",
             "aws_allow_http": "true",
+        }
+
+    def pyiceberg_properties(self) -> dict[str, str]:
+        """The same for PyIceberg, which reads and writes through PyArrow."""
+        options = self.options()
+        return {
+            "s3.endpoint": options["aws_endpoint"],
+            "s3.access-key-id": options["aws_access_key_id"],
+            "s3.secret-access-key": options["aws_secret_access_key"],
+            "s3.region": options["aws_region"],
+            "s3.connect-timeout": str(CLIENT_LIMIT),
+            "s3.request-timeout": str(CLIENT_LIMIT),
         }
 
     def close(self) -> None:

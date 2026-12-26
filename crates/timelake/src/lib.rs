@@ -60,14 +60,16 @@ pub use commit::CommitInfo;
 pub use error::{Error, Result};
 pub use info::{ColumnInfo, PartitionInfo, RollupInfo, SnapshotInfo, TableInfo};
 pub use lake::Lake;
-pub use maintain::{MaintainOptions, MaintainReport, MaintainSteps};
+pub use maintain::{Appended, MaintainOptions, MaintainReport, MaintainSteps};
 pub use query::{
-    QueryResult, QueryStats, RollupStatement, ScanStats, Session, SessionSettings, Statement, session_key,
+    QueryResult, QueryStats, RollupStatement, ScanStats, Session, SessionSettings, Statement, plan_query, session_key,
+    with_stack_for,
 };
 pub use rollup::RollupRefresh;
 pub use schema::parse_schema;
 pub use table::{LiveEntry, Table};
 pub use timelake_format::batch_ids::{BatchId, BatchNumber};
+pub use timelake_format::commit::INDEX_DELETED;
 pub use timelake_format::contract::{Chunk, Contract, TableOptions};
 pub use timelake_format::name::{DEFAULT_NAMESPACE, TableName};
 pub use timelake_format::rows::{align_batch, latest_per_series};

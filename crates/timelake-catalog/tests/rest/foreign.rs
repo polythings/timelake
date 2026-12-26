@@ -98,6 +98,19 @@ pub(crate) async fn snapshot(
     snapshot
 }
 
+/// The next snapshot of the same commit, on top of `first`: a transaction with two inserts makes two. `metadata` is the
+/// table's before both, as the catalog sent it.
+pub(crate) async fn second_snapshot(lake: &Lake, metadata: &Value, first: &Value, rows: &[(i64, i32, f64)]) -> Value {
+    let mut after = metadata.clone();
+    let mut snapshots = after["snapshots"].as_array().cloned().unwrap_or_default();
+    snapshots.push(first.clone());
+    after["snapshots"] = snapshots.into();
+    after["current-snapshot-id"] = first["snapshot-id"].clone();
+    after["last-sequence-number"] = first["sequence-number"].clone();
+    after["refs"]["main"] = json!({"snapshot-id": first["snapshot-id"], "type": "branch"});
+    snapshot(lake, &serde_json::from_value(after).unwrap(), rows, "append", Writes::Data).await
+}
+
 fn now_ms() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
     u64::try_from(now.as_millis()).unwrap()

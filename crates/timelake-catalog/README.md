@@ -48,17 +48,18 @@ Tables have a column `_ingest_ts` unless they were created with `--no-ingest-tim
 time of the insert, by which the latest version of a row is told.
 
 Another engine's commit has no last-value index, so queries for the newest row of each series read the data files after
-it, until `timelake upgrade` builds an index again ([#481](https://github.com/polythings/timelake/issues/481)).
+it, until `timelake maintain` builds an index again.
 
 ## Creating tables
 
 With Timelake's settings among its properties, a new table is a Timelake table, as `timelake create` makes one:
 
 ```sql
--- In DuckDB, attach the catalog with STAGE_CREATE_TABLES false for this.
 CREATE SCHEMA lake.iot;
 CREATE TABLE lake.iot.readings (time TIMESTAMPTZ, device BIGINT, value DOUBLE)
   WITH ('timelake.time-column' = 'time', 'timelake.series-key' = 'device');
+CREATE TABLE lake.iot.copy PARTITIONED BY (day(time)) WITH ('timelake.time-column' = 'time')
+  AS SELECT * FROM lake.iot.readings;
 ```
 
 ```python
@@ -66,6 +67,8 @@ catalog.create_table("iot.readings", schema, properties={"timelake.time-column":
 ```
 
 - The partitioning and the sort order follow from the settings. A `PARTITIONED BY` that says something else is an error.
+  In DuckDB, `CREATE TABLE … AS SELECT` needs the right one: `day(time)`, or what `timelake.chunk-interval` says. Without
+  it, DuckDB 2.0 stops with an internal error.
 - The time column becomes a required one.
 - Add a column `_ingest_ts` (a timestamp with a time zone) if every engine that writes to the table fills it: then the
   latest insertion of a row wins, and otherwise the latest commit.
@@ -73,6 +76,9 @@ catalog.create_table("iot.readings", schema, properties={"timelake.time-column":
 Without a setting it is a plain Iceberg table, partitioned and sorted as the engine says. Timelake reads it, and writes
 to it if it has no partitions. There is no last-value index, dedup, or retention, and settings can't make a Timelake
 table of it later. `timelake info` says which kind a table is.
+
+If an engine stops between writing the first files of a table and creating it, as in `CREATE TABLE … AS SELECT`, its files
+stay in the bucket. They are in nobody's way, and are deleted as after a drop that left them (below).
 
 A namespace has to be there before a table can be created in it through the catalog. Each directory of the warehouse is
 one, and `CREATE SCHEMA` makes one without tables.

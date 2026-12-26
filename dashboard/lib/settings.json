@@ -85,6 +85,18 @@
   },
   {
     "default": {
+      "value": "one-append"
+    },
+    "description": "Which append does the maintenance that is due. With `one-append`, it is the one that made it due, or the first one after a compaction that did. If it's still due 16 appends or 10 minutes later, another append takes over. With `every-append`, each append does what it finds due: with several writers, all of them merge the same files, and one of the merges is committed.",
+    "kind": "one-append or every-append",
+    "levels": ["table"],
+    "name": "auto-maintain-by",
+    "property": "timelake.auto-maintain-by",
+    "since": "0.8.0",
+    "sql": "timelake.auto_maintain_by"
+  },
+  {
+    "default": {
       "value": "8"
     },
     "description": "Inline compaction merges a size tier of a partition once it has this many files.",
@@ -250,6 +262,18 @@
     "property": "timelake.max-time-buckets",
     "since": "0.8.0",
     "sql": "timelake.max_time_buckets"
+  },
+  {
+    "default": {
+      "value": "500"
+    },
+    "description": "A query with a plan of more levels than this ends with an error before it runs. Each operator in another one is a level, so a chain such as `a + b + c` has two. A join, a `GROUP BY`, or a filter on the result of another one is four. Every level takes some of a thread's stack, and a thread that has none left ends the whole process: this is what half of 2 MB is enough for (100 in a debug build, which takes more). Lists don't count. 0 is no limit.",
+    "kind": "count",
+    "levels": ["session"],
+    "name": "max-query-depth",
+    "property": "timelake.max-query-depth",
+    "since": "0.8.0",
+    "sql": "timelake.max_query_depth"
   },
   {
     "default": {

@@ -13,6 +13,7 @@ import queue
 import subprocess
 import sys
 import threading
+import traceback
 from contextlib import suppress
 from typing import IO, TYPE_CHECKING, Any, TypeAlias, TypeVar, cast
 
@@ -90,20 +91,52 @@ def end_with_parent() -> None:
         threading.Thread(target=watch, daemon=True).start()
 
 
-def _work(started: Started[T], todo: mp.Queue[str | None], done: mp.Queue[tuple[str, list[T]]]) -> None:
+class UnfinishedError(CheckError):
+    """Groups that a check couldn't finish, each with why."""
+
+    def __init__(self, groups: dict[str, str]) -> None:
+        super().__init__("not finished: " + "; ".join(f"{group} ({why})" for group, why in groups.items()))
+        self.groups = groups
+
+
+Done: TypeAlias = "tuple[str, list[T], str]"
+"""A group with its results, and why it isn't finished if it isn't."""
+
+
+def _work(started: Started[T], todo: mp.Queue[str | None], done: mp.Queue[Done[T]]) -> None:
     """Checks groups from a queue until it ends, in a process of its own."""
     end_with_parent()
-    with started() as check:
-        for group in iter(todo.get, None):
-            done.put((group, check(group)))
+    group = todo.get()
+    while group is not None:
+        with started() as check:
+            group = _check(check, group, todo, done)
+
+
+def _check(
+    check: Callable[[str], list[T]], group: str | None, todo: mp.Queue[str | None], done: mp.Queue[Done[T]]
+) -> str | None:
+    """Checks a group and those after it until one fails; returns the next.
+
+    What the check needs is started anew for that one: a failure can leave it in any state.
+    """
+    while group is not None:
+        try:
+            done.put((group, check(group), ""))
+        except Exception as e:  # noqa: BLE001 (told with the group; the others have nothing to do with it)
+            traceback.print_exc()
+            done.put((group, [], f"{type(e).__name__}: {e}"[:400]))
+            return todo.get()
+        group = todo.get()
+    return None
 
 
 def side_by_side(started: Started[T], groups: Sequence[str], jobs: int) -> Iterator[tuple[str, list[T]]]:
     """Checks groups in ``jobs`` processes; yields the results of each as it ends.
 
-    ``started`` starts what the check needs, and gives the function that checks one group by its name.
+    ``started`` starts what the check needs, and gives the function that checks one group by its name. Where a group
+    fails, the others go on, and an ``UnfinishedError`` comes after them.
     """
-    waiting = list(groups)
+    waiting, unfinished = list(groups), dict[str, str]()
     spawn = mp.get_context("spawn")
     todo, done = spawn.Queue(), spawn.Queue()
     workers = [spawn.Process(target=_work, args=(started, todo, done)) for _ in range(min(jobs, len(waiting)))]
@@ -112,14 +145,21 @@ def side_by_side(started: Started[T], groups: Sequence[str], jobs: int) -> Itera
     for worker in workers:
         worker.start()
     while waiting:
+        working = any(worker.is_alive() for worker in workers)  # asked first: what one put before it ended is there
         try:
-            group, results = done.get(timeout=1)
+            group, results, why = done.get(timeout=1)
         except queue.Empty:
-            if any(worker.exitcode for worker in workers):
-                msg = f"a process of the check failed; not finished: {', '.join(waiting)}"
-                raise RuntimeError(msg) from None
-            continue
+            if working:
+                continue
+            break
         waiting.remove(group)
-        yield group, results
+        if why:
+            unfinished[group] = why
+        else:
+            yield group, results
     for worker in workers:
         worker.join()
+    codes = ", ".join(str(worker.exitcode) for worker in workers)
+    unfinished |= dict.fromkeys(waiting, f"not checked by the processes, which ended with {codes}")
+    if unfinished:
+        raise UnfinishedError(unfinished)

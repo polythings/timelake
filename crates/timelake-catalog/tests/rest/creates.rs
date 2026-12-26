@@ -9,10 +9,10 @@ use crate::store::{Fault, FaultyStore};
 use crate::{Client, TABLE, append, error, foreign, message, options, rows, schema, setup};
 
 const NAMESPACES: &str = "/v1/namespaces";
-const TABLES: &str = "/v1/namespaces/iot/tables";
+pub(crate) const TABLES: &str = "/v1/namespaces/iot/tables";
 
 /// A table as an engine asks for it, with field ids of its own.
-fn body(name: &str, properties: &Value) -> Value {
+pub(crate) fn body(name: &str, properties: &Value) -> Value {
     json!({
         "name": name,
         "schema": {"type": "struct", "schema-id": 0, "fields": [
@@ -28,12 +28,12 @@ fn body(name: &str, properties: &Value) -> Value {
 }
 
 /// The settings of the tests' other tables ([`options`]).
-fn by_device() -> Value {
+pub(crate) fn by_device() -> Value {
     json!({"timelake.time-column": "time", "timelake.series-key": "device", "owner": "ada"})
 }
 
 /// A bucket without tables, and a client of a catalog over it with the namespace `iot`.
-async fn empty() -> (Arc<FaultyStore>, Client) {
+pub(crate) async fn empty() -> (Arc<FaultyStore>, Client) {
     let store = Arc::new(FaultyStore::default());
     let client = Client::new(store.lake());
     assert_eq!(client.post(NAMESPACES, &json!({"namespace": ["iot"]})).await.0, 200);
@@ -262,8 +262,6 @@ async fn what_cant_be_created_is_refused() {
         assert_eq!((status, error(&answer)), (400, "BadRequestException"), "{why}: {answer}");
         assert!(message(&answer).contains(why), "{why}: {answer}");
     }
-    let (status, answer) = client.post(TABLES, &with("stage-create", json!(true))).await;
-    assert_eq!((status, error(&answer)), (406, "UnsupportedOperationException"), "{answer}");
     for namespace in ["nope", "a%1Fb"] {
         let (status, answer) = client.post(&format!("{NAMESPACES}/{namespace}/tables"), &by(by_device())).await;
         assert_eq!((status, error(&answer)), (404, "NoSuchNamespaceException"), "{answer}");

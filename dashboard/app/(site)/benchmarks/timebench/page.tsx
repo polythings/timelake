@@ -42,11 +42,11 @@ const FAULT_TEXT: Record<string, { title: string; text: string }> = {
   },
   "answer-checked-while-timed": {
     title: "The answer was checked while the clock ran",
-    text: "This concerns first runs and repeats. The harness adds up the columns of each answer, to compare it with the right one. Timelake's command line stopped the clock before that, all other readers after. How long it took depends on the size of the answer, and on its form: TimescaleDB and QuestDB returned Python rows, the others Arrow tables. The values of an answer are its rows times its columns. The largest answer, high-cpu-all of TSBS DevOps, has 21 million: the check took 10.8 s of the 13 to 14 s measured for TimescaleDB.",
+    text: "This concerns first runs and repeats. The harness adds up the columns of each answer, to compare it with the right one. Timelake's command line stopped the clock before that, all other readers after. How long it took depends on the size of the answer, and on its form: TimescaleDB and QuestDB returned Python rows, the others Arrow tables. For these two, making those rows took part of the time as well. The values of an answer are its rows times its columns. The largest answer, high-cpu-all of TSBS DevOps, has 21 million. With the old clock, TimescaleDB took 12.8 s for an answer like it, and with the new one 0.9 s.",
   },
   "influxdb-asked-over-http": {
     title: "InfluxDB may have run into the time limit because of how we asked",
-    text: "This concerns four queries of the industrial benchmark: time-above-limit, time-weighted-avg, uptime, and energy. The benchmark sent InfluxDB's queries over HTTP, and got the answers as Parquet files. Asked like that, each of these queries once gave no answer within 60 s, on the smallest scale. Over Arrow Flight, as InfluxDB's own Python client asks, and as runs with the new clock do, they answered in 1.4 to 4 s every time. We haven't measured that on the scale of the published runs yet. There, these queries ran into the limit of 600 s, and were skipped from then on. The results pages mark them. They are in no ranking, neither for InfluxDB nor, in the means over all queries, for anybody else.",
+    text: "This concerns four queries of the industrial benchmark: time-above-limit, time-weighted-avg, uptime, and energy. The benchmark sent InfluxDB's queries over HTTP, and got the answers as Parquet files. Asked like that on the smallest scale, each of these queries has given no answer within 60 s at least once. In a second test, 5 of 12 tries gave none within 20 s. Over Arrow Flight, as InfluxDB's own Python client asks, and as runs with the new clock do, they answered in 1.4 to 4.3 s every time. We haven't measured that on the scale of the published runs yet. There, these queries ran into the limit of 600 s, and were skipped from then on. The results pages mark them. They are in no ranking, neither for InfluxDB nor, in the means over all queries, for anybody else.",
   },
 }
 
@@ -59,6 +59,15 @@ const workloadName = (id: string) => (id === EVERY ? "All" : (BENCHMARKS.find((b
 function AtMost({ upTo }: { upTo: Affected["up_to_ms"][string] | undefined }) {
   if (upTo === undefined) return "Not measured yet"
   if (typeof upTo === "number") return formatTime(upTo / 1000)
+  if (!Array.isArray(upTo))
+    return (
+      <>
+        <span className="block whitespace-nowrap">{formatTime(upTo.ms / 1000)},</span>
+        <span className="block whitespace-nowrap">
+          and {formatTime(upTo.per_1000_values / 1000)} per {formatCompact(1000)} values
+        </span>
+      </>
+    )
   return upTo.map(([values, ms]) => (
     <span key={values} className="block whitespace-nowrap">
       {formatTime(ms / 1000)} up to {formatCompact(values)} values
@@ -325,7 +334,7 @@ function ClockEffect() {
       </p>
       <p className="text-muted-foreground">
         What the lists above say are upper limits. Here, loading a library took up to 141 ms where they say 142
-        together, and up to 124 ms where they say 177.
+        together, and up to 127 ms where they say 177.
       </p>
       <p className="text-muted-foreground">
         One reader isn&apos;t in the table, since the results pages don&apos;t show it: the reference, DuckDB on plain
