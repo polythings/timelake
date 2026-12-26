@@ -83,11 +83,11 @@ test("reads tables from their head, others through manifests", async () => {
 })
 
 /** Creates `iot.<table>` with one row of series 1: `velocity` at minute 0. */
-function createSmall(table: string, velocity: number) {
+function createSmall(table: string, velocity: number, ...options: string[]) {
   const csv = path.join(fx.dir, `${table}.csv`)
   writeFileSync(csv, `time,tags_id,velocity\n2026-01-01T00:00:00Z,1,${velocity}\n`)
   const schema = ["--schema", "time:timestamptz,tags_id:int,velocity:double"]
-  fx.cli("import", `iot.${table}`, csv, ...schema, "--time-column", "time", "--series-key", "tags_id")
+  fx.cli("import", `iot.${table}`, csv, ...schema, "--time-column", "time", "--series-key", "tags_id", ...options)
 }
 
 /** Appends a row of series 1 to `iot.<table>`: `velocity` at `minute`. */
@@ -384,6 +384,24 @@ test("latest scans tables without a last-value index (B12)", async () => {
   const indexed = await lake.table("iot.readings", Reading).latest({ series: [3, 7] })
   const scanned = await t.latest({ series: [3, 7] })
   expect(scanned.toSorted(byTag)).toEqual(indexed.toSorted(byTag))
+})
+
+test.each([
+  ["has the index inline", "lost-inline", [], 1],
+  ["only names the index", "lost-named", ["--set", "head-inline-bytes=0"], 2],
+])("latest of a table whose last-value index was deleted, and whose head %s", async (_, name, options, files) => {
+  createSmall(name, 1, ...options)
+  appendSmall(name, 1, 2)
+  const table = () => new Lake(fx.url).table(`iot.${name}`)
+  const before = await table().latest()
+  expect(before.map((r) => r.velocity)).toEqual([2])
+  const meta = metadataDir(name)
+  for (const file of readdirSync(meta).filter((f) => f.startsWith("lvi-"))) rmSync(path.join(meta, file))
+  const opened = table()
+  expect(await opened.latest()).toEqual(before)
+  expect(opened.lastStats.files).toBe(files)
+  appendSmall(name, 2, 3)
+  expect((await table().latest()).map((r) => r.velocity)).toEqual([3])
 })
 
 test("latest scans a table whose last-value index was deleted, until the engine has built one", async () => {
