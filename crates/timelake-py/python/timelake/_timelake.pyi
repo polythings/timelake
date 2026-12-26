@@ -19,7 +19,7 @@ from timelake._types import (
     UpgradeReport,
 )
 
-__all__ = ["BatchesKnownError", "ConflictError", "Lake", "RollupError", "Table"]
+__all__ = ["BatchesKnownError", "ConflictError", "Lake", "RollupError", "Table", "flush_background_writes"]
 
 class BatchesKnownError(RuntimeError):
     """The table has some of an append's batches already, and others not. Nothing was written: append the others."""
@@ -318,3 +318,9 @@ class Table:
 
     def info(self) -> TableInfo:
         """Contract, size and layout of the current version: the fields of ``timelake info --json``."""
+
+def flush_background_writes() -> None:
+    """Waits for the version hints and heads that this process's commits still write in the background.
+
+    Not part of the package's API: it runs at exit by itself. The benchmarks call it to count every request.
+    """

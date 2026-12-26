@@ -612,7 +612,7 @@ struct UpgradeSummary {
     keep_snapshots_until_ms: Option<i64>,
 }
 
-/// Waits for background writes (version hints) to land; registered with `atexit`.
+/// Waits for the version hints and heads that this process's commits still write in the background. Also runs at exit.
 #[pyfunction]
 fn flush_background_writes(py: Python<'_>) {
     py.detach(|| runtime().block_on(timelake::flush()));
@@ -627,7 +627,8 @@ fn timelake_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ConflictError", m.py().get_type::<ConflictError>())?;
     m.add("RollupError", m.py().get_type::<RollupError>())?;
     let flush = wrap_pyfunction!(flush_background_writes, m)?;
-    m.py().import("atexit")?.call_method1("register", (flush,))?;
+    m.py().import("atexit")?.call_method1("register", (&flush,))?;
+    m.add_function(flush)?;
     Ok(())
 }
 

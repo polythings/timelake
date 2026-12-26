@@ -159,7 +159,7 @@ def side_by_side(started: Started[T], groups: Sequence[str], jobs: int) -> Itera
             yield group, results
     for worker in workers:
         worker.join()
-    if codes := [str(worker.exitcode) for worker in workers if worker.exitcode]:
-        unfinished |= dict.fromkeys(waiting, f"a process of the check ended with {', '.join(codes)}")
+    codes = ", ".join(str(worker.exitcode) for worker in workers)
+    unfinished |= dict.fromkeys(waiting, f"not checked by the processes, which ended with {codes}")
     if unfinished:
         raise UnfinishedError(unfinished)

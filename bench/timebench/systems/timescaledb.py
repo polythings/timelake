@@ -99,6 +99,7 @@ class TimescaleDB(System):
     name = "timescaledb"
     title = "TimescaleDB"
     readers = ("postgres",)
+    libraries = ("psycopg",)
     server = True
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
 

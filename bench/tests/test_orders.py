@@ -13,9 +13,9 @@ from typing import TYPE_CHECKING, override
 
 import pytest
 from pyarrow import fs
-from pyiceberg.io.pyarrow import PyArrowFileIO
 
 from timebench import orders
+from timebench.compat_changes import Folder
 from timebench.s3_memory import BUCKET, CLIENT_LIMIT, Answer, Bucket, Fate, Gate, Request, Server
 
 if TYPE_CHECKING:
@@ -121,7 +121,17 @@ def test_pyiceberg_waits_for_a_slow_server() -> None:
     bucket.restore({"a": b"four"})
     server = Server(bucket)
     try:
-        assert len(PyArrowFileIO(server.pyiceberg_properties()).new_input(f"s3://{BUCKET}/a")) == 4
+        assert len(server.file_io.new_input(f"s3://{BUCKET}/a")) == 4
+    finally:
+        server.close()
+
+
+def test_pyiceberg_reads_a_server_with_the_same_connections() -> None:
+    """With an S3 client for every read, thousands of connections stayed open, each with a thread of the server."""
+    bucket = Bucket()
+    server = Server(bucket)
+    try:
+        assert Folder(server, bucket, "a").io is Folder(server, bucket, "b").io
     finally:
         server.close()
 

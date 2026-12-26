@@ -623,6 +623,32 @@ mod tests {
         assert!(cold.caches().metadata.peek(&file).is_some());
     }
 
+    /// When commits of one process follow each other faster than heads are written, those that a newer commit exists for
+    /// make no request. The last one writes its head, in whatever order the writes run.
+    #[tokio::test]
+    async fn the_last_commit_of_a_process_writes_its_head() {
+        let (lake, store) = faulty_lake();
+        let mut table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let mut commits = vec![];
+        for i in 0..4 {
+            table = table.append(&[batch(&[(T0 + i, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+            commits.push(table.clone());
+        }
+        crate::flush().await;
+        for last_at in 0..commits.len() {
+            let mut order = commits.clone();
+            let last = order.pop().unwrap();
+            order.insert(last_at, last);
+            lake.storage().delete(&head_uri(table.location())).await.unwrap();
+            for commit in &order {
+                let before = store.requests();
+                write(commit).await.unwrap();
+                assert_eq!(store.requests() > before, commit.version() == table.version(), "v{}", commit.version());
+            }
+            assert_eq!(stored_version(&table).await.unwrap(), Some(table.version()), "written at {last_at}");
+        }
+    }
+
     /// The first `n` versions of a table, each as a process has it that knows of no newer one.
     async fn versions(open: impl Fn() -> Lake, n: usize) -> Vec<Table> {
         let mut table = open().create_table("iot.r", &schema(), opts()).await.unwrap();
