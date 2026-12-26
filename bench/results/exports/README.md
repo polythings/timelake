@@ -60,7 +60,7 @@ The requests per day and the price are calculated from the 24 measured appends. 
 
 **The other systems** (one table for all customers; the same machine, medians of three, every file right)
 
-| System | Tables | Small: Parquet / CSV | Middle: Parquet / CSV | Largest: Parquet / CSV | Peak memory, largest | Table on storage |
+| System | Tables | Small: Parquet / CSV | Middle: Parquet / CSV | Largest: Parquet / CSV | Peak memory, largest | Current data after loading and maintenance |
 |---|---|--:|--:|--:|--:|--:|
 | ClickHouse | its own, local disk | 0.21 / 0.29 s | 0.24 / 0.31 s | 0.83 / 2.13 s | 193 / 873 MB, without the server | 1,474 MB |
 | QuestDB | its own, local disk | 0.29 / 0.44 s | 0.36 / 0.49 s | 6.85 / 12.69 s | 169 / 190 MB, without the server | 7,871 MB |
@@ -77,7 +77,9 @@ The requests per day and the price are calculated from the 24 measured appends. 
 - Lance's table takes about eight times the space of Timelake's.
 - TimescaleDB's table took 15,817 MB before its maintenance compressed it, and 3,193 MB afterwards.
 - InfluxDB 3 Core ran out of memory with its defaults on this machine of 16 GB; with `--wal-files-per-snapshot 100` it loaded the data.
-- Its row is from the run that also had `--exec-mem-pool-size 50%`. Without it, the export of the small customer to Parquet ended with an error, as did the queries beside the exports.
+- **The last column has the same rows for every system:** 105,120,000, before any reading arrived during an export. InfluxDB's 1,154 MB are from its load at 18:58.
+  The run at 19:15, which its times are from, began after the 72 arrivals of the run before, with 105,264,000 rows (0.14% more) in 1,505 MB. The other systems' runs in this table began with no arrivals.
+- InfluxDB's times are from the run that also had `--exec-mem-pool-size 50%`. Without it, the export of the small customer to Parquet ended with an error, as did the queries beside the exports.
   The other five exports were quicker then: 5.4 to 5.6 s for the small and the middle customer, 6.8 / 20.1 s for the largest. Whether that's the setting, or that the failed queries took no time from them, isn't known.
 - The time that loading and maintenance took is in the raw files. Plain Iceberg's maintenance by PyIceberg took 757 s.
 
