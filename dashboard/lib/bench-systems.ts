@@ -16,6 +16,7 @@ export const ENGINES: Record<string, string> = {
   "timelake+duckdb": "Timelake tables + DuckDB",
   "iceberg+duckdb": "Iceberg (PyIceberg) + DuckDB",
   "s3tables+duckdb": "S3 Tables + DuckDB",
+  "delta+duckdb": "Delta Lake",
   "ducklake+duckdb": "DuckLake (DuckDB file)",
   "ducklake-sqlite+duckdb": "DuckLake (SQLite)",
   "ducklake-postgres+duckdb": "DuckLake (PostgreSQL)",
@@ -37,6 +38,7 @@ export const SYSTEMS: Record<string, string> = {
   timelake: "Timelake",
   iceberg: "Iceberg (PyIceberg)",
   s3tables: "S3 Tables (PyIceberg)",
+  delta: "Delta Lake",
   ducklake: "DuckLake (DuckDB file)",
   "ducklake-sqlite": "DuckLake (SQLite)",
   "ducklake-postgres": "DuckLake (PostgreSQL)",
@@ -63,6 +65,7 @@ const SYSTEM_COLORS: Record<string, string> = {
   clickhouse: "var(--chart-7)",
   questdb: "var(--chart-8)",
   influxdb3: "var(--chart-9)",
+  delta: "var(--chart-11)",
   // One color for all forms of DuckLake: their names tell them apart.
   ducklake: "var(--chart-10)",
   "ducklake-sqlite": "var(--chart-10)",
@@ -190,6 +193,16 @@ export const SYSTEM_INFO: Record<string, SystemInfo> = {
     tuned: "The tables' sort order on the series key and time, and its compaction set to sort by it.",
     readers: ["duckdb"],
   },
+  delta: {
+    summary: "Delta Lake tables, written by delta-rs without Spark and read by DuckDB.",
+    writes: "An append per commit, or a merge where rows arrive twice.",
+    maintenance: "Z-order, which also merges small files, a checkpoint of the log, and vacuum.",
+    when: "A separate step after ingest.",
+    maintains: "separate",
+    tuned:
+      "Partitions by day, zstd, Z-order by series key and time, and old files deleted. Default: no partitions and no maintenance.",
+    readers: ["duckdb"],
+  },
   ducklake: duckLake("a DuckDB file", true),
   "ducklake-sqlite": duckLake("a SQLite file", true),
   "ducklake-postgres": duckLake("a PostgreSQL server on the same machine", true),
@@ -279,7 +292,7 @@ export const READERS: Record<string, string> = {
 export const READER_INFO: Record<string, string> = {
   timelake: "Timelake's own reader (the CLI, on DataFusion), with dedup on read, its indexes and its cache.",
   duckdb:
-    "DuckDB reading the files directly with its Iceberg, DuckLake, Lance, or Parquet support: no Timelake software.",
+    "DuckDB reading the files directly with its Iceberg, Delta, DuckLake, Lance, or Parquet support: no Timelake software.",
   datafusion: "Apache DataFusion reading the files directly, from Python.",
   postgres: "SQL over PostgreSQL's protocol.",
   clickhouse: "ClickHouse's own SQL over HTTP.",
