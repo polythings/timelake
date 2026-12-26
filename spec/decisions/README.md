@@ -103,6 +103,8 @@ missing.
 | 43 | [Customers share a table, with the customer first in the series key](0043-customer-first-in-the-key.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 47 | [The queries of a lake read 32 footers at a time](0047-footers-in-turns.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 48 | [The newest row of some series comes from the last-value index](0048-newest-row-from-the-index.md) | Accepted | 2026-12-26 | High | In the repository |
+| 50 | [A writer that comes too late asks the catalog to wait](0050-a-writer-asks-a-catalog-to-wait.md) | Accepted | 2026-12-26 | Medium | Partly |
+| 51 | [The catalog puts an append on top of others only if its client asks for it](0051-a-client-asks-for-its-appends-to-go-on-top.md) | Accepted | 2026-12-26 | High | Partly |
 | 52 | [A batch that doesn't fit a changed table is read again](0052-batches-read-again.md) | Accepted | 2026-12-26 | Medium | None |
 
 <!-- decisions:end -->

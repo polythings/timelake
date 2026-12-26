@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use iceberg::TableUpdate;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, Manifest, ManifestContentType,
-    ManifestEntryRef, ManifestList, ManifestStatus, NestedFieldRef, Operation, PrimitiveLiteral, PrimitiveType,
-    Snapshot, TableMetadata, Type,
+    ManifestEntryRef, ManifestFile, ManifestList, ManifestStatus, NestedFieldRef, Operation, PrimitiveLiteral,
+    PrimitiveType, Snapshot, TableMetadata, Type,
 };
 use timelake::{LiveEntry, Table, file_partition, property, settings};
 
@@ -27,9 +27,14 @@ pub(crate) fn is_timelake(properties: &HashMap<String, String>) -> bool {
     properties.keys().any(|key| key.trim().to_ascii_lowercase().starts_with(settings::PREFIX))
 }
 
-/// What the manifests that a commit's snapshots wrote say: the files they add, remove, and keep.
+/// What a commit's snapshots wrote for a Timelake table.
 #[derive(Debug, Default)]
-pub(crate) struct NewFiles(Vec<ManifestEntryRef>);
+pub(crate) struct NewFiles {
+    /// The manifests of each snapshot that it wrote itself, in the order of the snapshots.
+    pub(crate) manifests: Vec<Vec<ManifestFile>>,
+    /// What they say: the files that are added, removed, and kept.
+    pub(crate) entries: Vec<ManifestEntryRef>,
+}
 
 /// Reads the new files of the snapshots that `commit` adds to a Timelake table. Errors if one is a file that Timelake
 /// can't read (row-level deletes, another format than Parquet), or wouldn't find: outside the table's directory, or in
@@ -38,8 +43,9 @@ pub(crate) async fn new_files(base: &Table, commit: &Commit) -> Result<NewFiles>
     if !is_timelake(base.metadata().properties()) {
         return Ok(NewFiles::default());
     }
-    let read = futures::future::try_join_all(commit.snapshots().map(|snapshot| entries(base, snapshot))).await?;
-    let entries: Vec<_> = read.into_iter().flatten().collect();
+    let read = futures::future::try_join_all(commit.snapshots().map(|snapshot| written_by(base, snapshot))).await?;
+    let (manifests, entries): (Vec<_>, Vec<_>) = read.into_iter().unzip();
+    let entries: Vec<_> = entries.into_iter().flatten().collect();
     for (entry, file) in entries.iter().filter(|e| e.is_alive()).map(|e| (e, e.data_file())) {
         if file.content_type() != DataContentType::Data || file.file_format() != DataFileFormat::Parquet {
             let why = "isn't a Parquet data file, the only kind that Timelake reads";
@@ -51,11 +57,11 @@ pub(crate) async fn new_files(base: &Table, commit: &Commit) -> Result<NewFiles>
             check_rows(base, file).map_err(refused)?;
         }
     }
-    Ok(NewFiles(entries))
+    Ok(NewFiles { manifests, entries })
 }
 
-/// The entries of the manifests that `snapshot` wrote.
-async fn entries(base: &Table, snapshot: &Snapshot) -> Result<Vec<ManifestEntryRef>> {
+/// The manifests that `snapshot` wrote, and their entries.
+async fn written_by(base: &Table, snapshot: &Snapshot) -> Result<(Vec<ManifestFile>, Vec<ManifestEntryRef>)> {
     let bad = |what: &str, e: &iceberg::Error| Error::BadRequest(format!("{}: {what}: {}", base.name(), e.message()));
     let uri = snapshot.manifest_list();
     let list = ManifestList::parse_with_version(&read(base, uri).await?, base.metadata().format_version())
@@ -84,7 +90,7 @@ async fn entries(base: &Table, snapshot: &Snapshot) -> Result<Vec<ManifestEntryR
         let why = "says that it only appends, and removes";
         return Err(Error::BadRequest(format!("{}: the commit {why} {}", base.name(), removed.file_path())));
     }
-    Ok(entries)
+    Ok((new, entries))
 }
 
 /// Whether a new file's rows are ones that readers find and can read, as far as its manifest entry says: every required
@@ -175,7 +181,7 @@ pub(crate) async fn check(base: &Table, next: &TableMetadata, files: &NewFiles) 
         check_fields(now.as_struct().fields(), next.as_struct().fields(), None)
     });
     match checked {
-        Ok(()) => check_versions(base, &files.0).await,
+        Ok(()) => check_versions(base, &files.entries).await,
         refused => Ok(refused),
     }
 }

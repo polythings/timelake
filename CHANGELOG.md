@@ -42,6 +42,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   retention drops. PyIceberg reads the files after each write.
 - Benchmarks: results say which build of Timelake they measured, by the SHA-256 of the library and the command line, and
   by its commit if they ran on the machine of the weekly runs. Until a release, all builds have one version.
+- Benchmarks: Delta Lake as a system, written by delta-rs and read by DuckDB. The lakehouse profile runs it.
 - Benchmarks: DuckLake as a system, with its catalog in a DuckDB file, in SQLite, or in PostgreSQL, and with or without
   small inserts kept in the catalog. Results have the size of the catalog and the CPU time of the whole machine, and the
   cost counts the catalog's disk. `bench/profiles/lakehouse.toml` runs it beside Timelake and Iceberg.
@@ -135,26 +136,29 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
   Engines list, load, create, and drop namespaces and tables through it, and commit to tables, while Timelake's own
   writers commit to the same bucket. A client that has a table's newest version isn't sent it again (`If-None-Match`,
-  which DuckDB uses), and `--max-age` saves the look for a newer version. A commit after which Timelake couldn't read or
-  write the table is refused with the reason, such as one with row-level deletes. An engine is told that its commit
-  failed only if no table needs the files that it wrote, also when a proxy sends the commit twice. If an engine expires
-  snapshots, the table still knows their batches, so one that is sent again isn't written twice. The program listens on
-  this machine only unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or
-  `--allow-anonymous` where other machines reach it. In the repository, not on crates.io yet ([spec
+  which DuckDB uses), and `--max-age` saves the look for a newer version. Clients that only add rows can say so with the
+  header `Timelake-Rebase-Appends: true`. Their appends go on top of what others committed first, several in one version,
+  where they would try again and give up (`--rebase-appends`). Timelake's own writers and `timelake maintain` ask it to let
+  them go first (`timelake_commit_requests`). A commit after which
+  Timelake couldn't read or write the table is refused with the reason, such as one with row-level deletes. An engine is
+  told that its commit failed only if no table needs the files that it wrote, also when a proxy sends the commit twice.
+  If an engine expires snapshots, the table still knows their batches, so one that is sent again isn't written twice.
+  The program listens on this machine only unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or
+  `--token-file`) or `--allow-anonymous` where other machines reach it. In the repository, not on crates.io yet ([spec
   32](https://timelake.dev/spec/0032-rest-catalog)).
 - A table can be dropped without its files, as `DROP TABLE` in most engines does, and they ask the REST catalog for it:
   `timelake drop --keep-files`, `drop_table(…, keep_files=True)` in Python, and `Lake::drop_table_keeping_files` in Rust.
   A new table under the name has nothing to do with the files, and `timelake drop` deletes them, before or after
   ([Dropping a table](https://timelake.dev/docs/architecture#dropping-a-table)).
-- For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a table's
-  newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
+- For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a
+  table's newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
   `Lake::time_series_metadata` makes the first metadata of a table out of an Iceberg schema and properties, and
-  `Lake::create_table_from_metadata` creates a table with it, also with a first snapshot. `Lake::reserve_table`
-  reserves its place before its files are written, so that a drop beside it is noticed, and `Lake::check_reservation`
-  says whether a missing file is one that such a drop has deleted. `Table::gave_number_before` says whether a snapshot
-  can't have been in the table, also if the one with its number has expired, and `Lake::kept_tables` returns the tables
-  that were dropped under a name without their files.
-  `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.
+  `Lake::create_table_from_metadata` creates a table with it, also with a first snapshot. `Lake::reserve_table` reserves
+  its place before its files are written, so that a drop beside it is noticed, and `Lake::check_reservation` says
+  whether a missing file is one that such a drop has deleted. `Table::last_number_before` returns the last sequence
+  number that the table had given before a snapshot's files were written, and `Lake::kept_tables` returns the tables
+  that were dropped under a name without their files. `Lake::on_store` opens a warehouse on an `ObjectStore` that the
+  program made.
 - `timelake import` and `append` say how many rows the table's `retention` dropped after their commits, and how to keep
   them ([#477](https://github.com/polythings/timelake/issues/477)). A load of old data into a table with a retention
   looked like any other, and the table was empty after it. The report of `maintain` has the number as `rows_dropped`

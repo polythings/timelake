@@ -13,6 +13,7 @@ dependencies = [
     "pyiceberg[sql-sqlite,pyarrow,pyiceberg-core]>=0.10",
     "pytz",                                    # DuckDB needs it to return timestamptz values to Python
     "pylance>=15.0.0",
+    "deltalake>=1.7.0",
     "psycopg[binary]>=3.3.10",
     "boto3>=1.43.112",
     "clickhouse-connect>=1.10.1",
