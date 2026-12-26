@@ -28,7 +28,7 @@ Rows are split into partitions by the chunk interval of the time column (Iceberg
 
 ## Commits and snapshots
 
-Every append, compaction, retention run, and expiry is one atomic Iceberg commit producing a new table version. A commit writes the next `vN.metadata.json` only if it does not exist yet, so exactly one of several concurrent writers wins and the others retry on top of it. A writer or reader that has been idle, for however long, goes on from the newest version. One whose table was dropped and created again since gets an error when it writes, and can write to the new table once it has loaded it (`refresh()`, or opening it again). An append can carry a **batch id**; appending the same batch id again is a no-op for as long as the table knows the id, 7 days by default, which makes retries safe.
+Every append, compaction, retention run, and expiry is an atomic Iceberg commit that makes a new table version. Appends that wait for each other in one process can [share one](/docs/architecture#several-writers-in-one-process). A commit writes the next `vN.metadata.json` only if it does not exist yet, so exactly one of several concurrent writers wins and the others retry on top of it. A writer or reader that has been idle, for however long, goes on from the newest version. One whose table was dropped and created again since gets an error when it writes, and can write to the new table once it has loaded it (`refresh()`, or opening it again). An append can carry a **batch id**; appending the same batch id again is a no-op for as long as the table knows the id, 7 days by default, which makes retries safe.
 
 ## Last-value index
 

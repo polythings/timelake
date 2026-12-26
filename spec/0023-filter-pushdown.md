@@ -13,6 +13,7 @@ issues: [75]
 
 **Done** · updated 2026-12-24 · versions 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 21](0021-reader.md), [spec 22](0022-block-cache.md)
+· decision records: [Filters are applied while decoding on local disk, and not on object storage](decisions/0023-filter-pushdown-by-store.md)
 
 ## Summary
 
