@@ -60,7 +60,7 @@ zstd.workspace = true
 [dev-dependencies]
 peak_alloc.workspace = true
 # The version object_store uses.
-reqwest = { version = "0.12", default-features = false }
+reqwest = { version = "0.13", default-features = false }
 tempfile.workspace = true
 # A clock that tests can move.
 tokio = { workspace = true, features = ["test-util"] }
