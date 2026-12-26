@@ -25,7 +25,7 @@ jobs:
   rust:
     name: Rust (engine, CLI, Python bindings)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     services:
       rustfs: # an S3-compatible server on localhost, for the tests of commits on S3
         image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
@@ -58,7 +58,8 @@ jobs:
           for features in "" http kinesis; do
             cargo clippy -p timelake-ingest --all-targets --no-default-features --features "$features" -- -D warnings
           done
-      - run: cargo test --workspace
+      # The dependencies compute for longer than the compiler takes to optimize them, and they come from the cache.
+      - run: cargo test --workspace --config 'profile.test.package."*".opt-level=1'
       - name: Commits on an S3-compatible server
         env:
           AWS_ACCESS_KEY_ID: testkey
@@ -68,7 +69,7 @@ jobs:
           TIMELAKE_TEST_S3_BUCKET: timelake-test
         run: |
           aws s3api create-bucket --endpoint-url "$TIMELAKE_TEST_S3_ENDPOINT" --bucket "$TIMELAKE_TEST_S3_BUCKET"
-          cargo test --workspace --test s3_compatible -- --ignored   # --workspace: what the step before built
+          cargo test --workspace --config 'profile.test.package."*".opt-level=1' --test s3_compatible -- --ignored   # --workspace: what the step before built
 
   wasm:
     name: WASM reader
