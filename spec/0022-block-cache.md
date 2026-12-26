@@ -66,6 +66,9 @@ for a newer table version, which P6 addresses.
   read at most that many at the same time. Before, a query over many files read all of them at once, and opened a
   connection for each. The background task that writes a head reads 16 at once: nobody waits for it, and queries need the
   connections more.
+- Reads open at once (`timelake_open_reads`, default 128): the limit is where requests are sent, below the block cache,
+  and counts a read until its last byte has arrived. A task of its own reads the body, so a stream that nobody polls for
+  a while doesn't keep its place. Reads of metadata and writes don't wait. The default isn't measured yet (#713).
 - Request rate (`timelake_request_rate = adaptive | <requests a second> | off`): when the store answers 429 or 503, the
   rate of all requests to it halves, then grows by 5% of the throttled rate a second, and the limit is lifted at twice
   that rate. `object_store` retries each throttled request by itself, which leaves the rate of the others as it was. A
