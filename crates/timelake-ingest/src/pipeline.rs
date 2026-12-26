@@ -249,7 +249,10 @@ impl Pipeline {
         // Whoever waits for room learns that there won't be any.
         self.shared.gauge.wake();
         // Once the worker has ended, the commits are done, and the flush is for readers' shortcuts.
-        match within(limit, self.shared.ended.clone(), timelake::flush()).await {
+        let flush = async {
+            timelake::flush().await;
+        };
+        match within(limit, self.shared.ended.clone(), flush).await {
             Some(Ok(())) => {}
             Some(Err(Failed::Stopped(why))) => return Err(Error::Stopped(why.to_string())),
             Some(Err(Failed::Panicked(message))) => std::panic::resume_unwind(Box::new(message.to_string())),
