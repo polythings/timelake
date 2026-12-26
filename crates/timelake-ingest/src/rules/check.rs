@@ -338,6 +338,9 @@ mod tests {
         // No span ends before it begins.
         assert_eq!(next(check(0), &[(100, 90.0), (50, 90.0)]), [(true, 50, 50, 101)]);
         assert_eq!(next(check(0), &[(50, 90.0), (100, 90.0), (40, 20.0)])[1..], [(false, 40, 50, 51)]);
+        // Nothing remembers the newest one of the rows before.
+        let three = Check::Range { min: f64::NEG_INFINITY, max: 80.0, hysteresis: 0.0, held_for: 0, count: 3 };
+        assert_eq!(next(three, &[(100, 90.0), (50, 90.0), (70, 90.0)]), [(true, 70, 50, 71)]);
         // The row between the two could have ended it, so nothing says that it held for that long.
         assert_eq!(next(check(5), &[(100, 90.0), (50, 90.0), (104, 90.0)]), []);
         assert_eq!(next(check(5), &[(100, 90.0), (50, 90.0), (105, 90.0)]), [(true, 105, 100, 106)]);

@@ -37,6 +37,8 @@ Next.js website (`dashboard/`) and benchmarks (`bench/`).
   and its milestone's status when that changes; a change to the plan changes the milestones. Then
   `uv run python scripts/spec_index.py` updates the indexes, the roadmap and the website's lists.
   Open questions and tasks are GitHub issues, linked from the spec, not paragraphs in it.
+- **Conventional Commits.** Commit messages and pull request titles are `type(scope): description`, with the types and
+  scopes in CONTRIBUTING.md, "Commits". The title becomes the commit on `main`, so a breaking change needs its `!` there.
 - **Ideas, not code.** Never copy or translate another project's code. Credit ideas from open-source projects
   where they're used and in `PRIOR_ART.md`; never name open-core, dual-licensed or commercial products as a source
   (CONTRIBUTING.md, "Credit").

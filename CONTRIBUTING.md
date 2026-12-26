@@ -158,7 +158,8 @@ ideas we took and the projects we're studying.
 ## Checks
 
 Install once: `uv sync && bun install && uv tool install prek && prek install`. Then hooks run on commit (formatters,
-fast lints) and on push (clippy, ty, tsc). Before you push, or before calling work done:
+fast lints, the commit message) and on push (clippy, ty, tsc). `prek install` again adds the check of the message to a
+clone from before 26 December 2026. Before you push, or before calling work done:
 
 ```bash
 prek run --all-files --hook-stage pre-push                                  # every formatter, linter and type checker
@@ -202,9 +203,61 @@ pulled within days. Merge its pull requests once CI passes, fixing the code on t
 
 ## Commits
 
-- **Subject:** a short imperative sentence with the area first, for example `Engine: …`, `CLI: …`, `Python: …`,
-  `Client: …`, `Site: …`, `Docs: …`, `bench: …` or `Spec: …`. Add a body when the why isn't obvious.
-- **Scope:** one logical change per commit. Formatting-only commits go in `.git-blame-ignore-revs`.
+Commits follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/):
+`type(scope): description`. A pull request is squashed into one commit on `main`: its subject is the **pull request's
+title**, and its body is empty. So the title is what counts. A hook checks the messages of commits, and CI checks the
+title, again whenever it is edited (`scripts/commit-message.mjs`). The history of `main` before 26 December 2026 has
+another form (`Engine: …`) and stays as it is.
+
+| Type | For |
+|---|---|
+| `feat` | something new that a user can do |
+| `fix` | a bug fix |
+| `perf` | the same results with less time, memory, or requests |
+| `refactor` | other code, the same behaviour |
+| `docs` | the docs, the specs, comments |
+| `test` | tests only |
+| `build` | dependencies, the toolchain, packaging |
+| `ci` | the workflows and hooks; it needs no scope |
+| `chore` | the rest: releases, collected benchmark runs |
+| `revert` | takes back an earlier commit; the body of the pull request names it |
+
+The scope is the part that changes. Leave it out if there are several, or none fits:
+
+| Scope | Part |
+|---|---|
+| `engine` | `crates/timelake` |
+| `format` | `crates/timelake-format`, the files that a table consists of |
+| `cli` | `crates/timelake-cli` |
+| `python` | `crates/timelake-py` |
+| `wasm` | `crates/timelake-wasm` |
+| `client` | `packages/timelake-client` |
+| `ingest` | `crates/timelake-ingest`, the rules included |
+| `catalog` | `crates/timelake-catalog`, the REST catalog |
+| `service` | `crates/timelake-service` |
+| `site` | `dashboard/`, also the look of the docs |
+| `bench` | `bench/`: `feat(bench)` for a new benchmark, `chore(bench)` for new results |
+| `spec` | `spec/` |
+| `deps` | dependencies: `build(deps)` |
+| `release` | releases: `chore(release)` |
+
+```text
+fix(engine): a late version hint doesn't replace a newer one
+feat(ingest): read Amazon Kinesis data streams
+perf(client): one request fewer for the newest rows
+feat(cli)!: a flag has another name
+docs(spec): why rollups refresh in one commit
+```
+
+- **Description:** a short sentence, in lower case unless it starts with a name, without a full stop.
+- **Breaking changes** have a `!` before the colon, **in the title of the pull request**. The specification also allows a
+  `BREAKING CHANGE: …` footer. In a commit on a branch it is optional, and it never reaches `main`, where the body is
+  empty. Before 1.0, too, everything that makes a user change something gets the `!`: an API, a flag, a setting, a
+  result, or tables that older versions can't use. It then needs a minor release, and its changelog entry says what to
+  do.
+- **What git writes by itself** (merges, `Revert "…"`, `fixup!`) passes the hook, but not as a title: `revert: …` is the
+  title of a pull request that GitHub's button opened.
+- **Size:** one logical change per commit. Formatting-only commits go in `.git-blame-ignore-revs`.
 - **Secrets:** never commit credentials or `.env*` files (`.env.example` is the exception).
 
 ## Changelog
@@ -217,7 +270,10 @@ pulled within days. Merge its pull requests once CI passes, fixing the code on t
 - **Where:** under `## Unreleased`, in `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` or `Security`, in the same
   commit as the change.
 - **How:** one line, written for someone using Timelake. Say what changed for them and, for a breaking change, what to
-  do. For example, "Commits make one round trip fewer and take about half as long", not "Engine: parallel uploads".
+  do. For example, "Commits make one round trip fewer and take about half as long", not "perf(engine): parallel uploads".
+- **Written by hand,** not generated from commits: a title is for those who work on the code. Mostly, `feat`, `fix`,
+  `perf`, and everything with a `!` need a line, unless users can't notice them (`feat(bench)`, a fix of something
+  unreleased), and the other types don't.
 
 ## Versions and releases
 
