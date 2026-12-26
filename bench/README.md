@@ -77,6 +77,7 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   | `delta` | `write_deltalake` append per commit with delta-rs (a merge where rows repeat) | none: nothing runs any by itself | day partitions, zstd, `optimize.z_order()` by (series key, time), a checkpoint of the log, and `vacuum()` | `duckdb` |
   | `ducklake` | `INSERT` per commit through DuckDB (`MERGE INTO` where rows repeat); inserts of up to 10 rows stay in the catalog | `CHECKPOINT` | `epoch_day(time)` partitions, sorted by (series key, time), zstd, inserts of up to 100,000 rows stay in the catalog, a `CHECKPOINT` every 100 commits, old snapshots and files deleted at maintenance | `duckdb` |
   | `paimon` | a commit per batch through the Java API, as its Flink sink does, with one JVM; a primary key where rows repeat | compaction of small files | `_day` partitions of one bucket, whose files the writer keeps clustered by (series key, time) while it ingests; deletion vectors where rows repeat; a full compaction, and old snapshots deleted | `duckdb` (the community extension `paimon`) |
+  | `hudi` | copy-on-write tables, and an insert per commit with the Java client (an upsert where rows repeat), which fills up small files | none: nothing else is on | `_day` partitions; bulk inserts, and clustering by (series key, time) after every 100 commits; where rows repeat, merge-on-read tables, compacted after every 100 commits; old files deleted | `duckdb` (the community extension `hudi`) |
   | `lance` | `write_dataset(mode="append")` | none | `compact_files()`, `cleanup_old_versions()`, B-tree on the series key, zone map on time | `duckdb`, `datafusion` |
   | `parquet` | a Parquet file per commit under `day=…/` | none | one sorted file per day | `duckdb`, `datafusion` |
   | `timescaledb` | `COPY` per commit into hypertables (via a staging table and `ON CONFLICT DO NOTHING` where rows repeat) | `ANALYZE` | (series, time) index, columnstore at maintenance, continuous aggregates | `postgres` |
@@ -85,9 +86,9 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   | `influxdb3` | line protocol over HTTP, 4 concurrent requests | none (Core has no compaction) | query file limit raised, last value cache | `influxdb3` (SQL over Arrow Flight) |
   | `reference` | a local Parquet file per commit | none | the same | `duckdb`, rows that arrived twice removed |
 
-  Paimon needs a JVM to write. `infra/jvm.sh` puts a JDK, Maven, and the writer (`tools/jvmwriter`) into `.bin/jvm`; it
+  Paimon and Hudi need a JVM to write. `infra/jvm.sh` puts a JDK, Maven, and the writer (`tools/jvmwriter`) into `.bin/jvm`; it
   works only on Linux and isn't needed for the tests. The time that the JVM takes to start is `jvm_start_s` of the
-  ingest record and in no other number. A run has `paimon` only if it names it.
+  ingest record and in no other number. A run has `paimon` or `hudi` only if it names it.
 
   DuckLake keeps its metadata in a SQL database, so it has a form per database: `ducklake` in a DuckDB file,
   `ducklake-sqlite`, and `ducklake-postgres`, whose server runs on the machine of the run (`infra/servers.sh`, port
@@ -194,6 +195,7 @@ should be none. `tests/test_clock.py` checks both for every reader and every kin
 | DuckDB on Iceberg tables (`iceberg`, `s3tables`, `timelake`) | Python, in a new process per query | the answer as an Arrow table | the current metadata file of every table is looked up and read | no data, at most the metadata that was read before |
 | DuckDB on Delta tables | the same | the same | the tables are attached, and a view of each leaves out the partition column | no data |
 | DuckDB on Paimon tables | the same | the same | the extension is loaded, and each table gets a view. The tables' metadata is read while the clock runs | no data |
+| DuckDB on Hudi tables | the same | the same | the extension is loaded, and each table gets a view, for which its metadata is read | no data |
 | DuckDB on DuckLake tables | the same | the same | the catalog is attached: a file or a database on the same machine. The tables' metadata is read while the clock runs | no data |
 | DuckDB or DataFusion on Lance tables | the same | the same | every table is opened: its newest manifest is read | Lance's caches with those manifests |
 | DuckDB or DataFusion on Parquet files (`parquet`, `reference`) | the same | the same | the files are listed, and their columns are read from one file of each table (DuckDB) or from all of them (DataFusion) | no data; DataFusion keeps the listing, DuckDB lists the files again in every run |
