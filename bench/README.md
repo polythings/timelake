@@ -453,8 +453,8 @@ with `release=` that version, and the line in `SHOWN` then shows the problem wit
 in CI, fails while an entry about this version no longer shows. An entry is called lasting if it's about damage that the
 last release does to a table, which this version can't repair: that's not an open bug.
 
-All cases run every Sunday in the workflow "Beside the last release", which can also be started by hand. Its summary
-names what was wrong without an issue.
+All cases run every Sunday in the workflow "Weekly checks", which can also be started by hand. Its summary names what was
+wrong without an issue.
 
 ## Local S3 (RustFS + 20 ms per request)
 On macOS, run RustFS natively (the `rustfs-macos-aarch64` build from its GitHub releases): behind Docker Desktop's
