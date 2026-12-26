@@ -3,17 +3,17 @@ number: 5
 title: File layout and encodings
 area: Tables and storage
 status: in-progress
-updated: 2026-12-24
+updated: 2026-12-26
 versions: [0.1.0, 0.6.0, 0.7.0, unreleased]
 related: [4, 12, 19, 21, 23]
-issues: [33, 44, 55, 74, 76, 131]
+issues: [33, 44, 74, 76, 131, 608]
 ---
 
 # 5. File layout and encodings
 
-**In progress** · updated 2026-12-24 · versions 0.1.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md)
+**In progress** · updated 2026-12-26 · versions 0.1.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 4](0004-table-contract.md), [spec 12](0012-late-data-and-dedup.md), [spec 19](0019-compaction.md), [spec 21](0021-reader.md), [spec 23](0023-filter-pushdown.md)
-· decision records: [Data files stay Parquet, and Vortex waits until Iceberg has it](decisions/0001-vortex-waits-for-iceberg.md), [ZSTD at level 3 is the default codec](decisions/0005-zstd-level-3.md), [Floats are written with a dictionary, and with byte-stream-split where it gets too large](decisions/0006-floats-in-dictionaries.md), [Tables are partitioned by day unless told otherwise](decisions/0007-day-partitions.md)
+· decision records: [Data files stay Parquet, and Vortex waits until Iceberg has it](decisions/0001-vortex-waits-for-iceberg.md), [ZSTD at level 3 is the default codec](decisions/0005-zstd-level-3.md), [Floats are written with a dictionary, and with byte-stream-split where it gets too large](decisions/0006-floats-in-dictionaries.md), [Tables are partitioned by day unless told otherwise](decisions/0007-day-partitions.md), [Whole numbers are written with a dictionary or as differences, whichever is smaller](decisions/0033-whole-numbers-dictionary-or-delta.md), [ALP for doubles waits until DuckDB can read it](decisions/0034-alp-waits.md), [Row groups keep 1,048,576 rows, however many series they hold](decisions/0035-row-groups-of-a-million-rows.md)
 
 ## Summary
 
@@ -48,6 +48,12 @@ path.
   days) at equal or better speed, TSBS DevOps 38% larger but scans up to twice as fast (`high-cpu-all` 274 →
   136 ms), random doubles +5% size and +6% scan time. The dictionary size limit stays Parquet's 1 MiB: 128 KiB was a
   few percent faster on TSBS IoT and made IIoT data three times larger.
+- **Whole numbers:** int, long, decimal columns of up to 18 digits, and times other than the time column are encoded
+  twice, with a dictionary and as `DELTA_BINARY_PACKED`, in appends and in merges. Each column chunk keeps the smaller
+  one, the dictionary if they are equal (setting `integer-encoding`; `dictionary` and `delta` skip the choice). The series
+  key always has a dictionary ([why](decisions/0033-whole-numbers-dictionary-or-delta.md)).
+- **Not done:** smaller row groups with fewer series ([why](decisions/0035-row-groups-of-a-million-rows.md)), and ALP for
+  doubles, which waits for DuckDB ([why](decisions/0034-alp-waits.md)).
 
 ### What a file says about its order
 
@@ -107,7 +113,6 @@ D16.
 
 - [#33](https://github.com/polythings/timelake/issues/33) Write: bloom filters on high-cardinality tag columns
 - [#44](https://github.com/polythings/timelake/issues/44) Write: check whether time-ordered file names concentrate S3 load
-- [#55](https://github.com/polythings/timelake/issues/55) Write: delta encoding for monotonic integer counters
 - [#74](https://github.com/polythings/timelake/issues/74) Write: ALP encoding for float columns once Parquet and arrow-rs support it
 - [#76](https://github.com/polythings/timelake/issues/76) Spike: a time-series file format of our own (research)
 - [#131](https://github.com/polythings/timelake/issues/131) Tiered partition granularity: hour for recent data, day or month after compaction
@@ -124,3 +129,4 @@ D16.
 - 2026-12-24: files record the field ids of the columns that they are sorted by (`timelake.sorted-by`, #305), and whether
   they have one row per key (`timelake.one-row-per-key`, #360). The insertion time is among them, because the setting can
   name another column later.
+- 2026-12-26: whole numbers with a dictionary or as differences, whichever is smaller (`integer-encoding`, #55, #608)

@@ -57,11 +57,11 @@
     "title": "File layout and encodings",
     "area": "Tables and storage",
     "status": "in-progress",
-    "updated": "2026-12-24",
+    "updated": "2026-12-26",
     "versions": ["0.1.0", "0.6.0", "0.7.0", "unreleased"],
     "summary": "How a Timelake table's data sits in Parquet: time partitions from the contract, files sorted by (series…, time), 1M-row row groups with page indexes, delta-encoded times, dictionary-encoded values (floats falling back to byte-stream-split) and ZSTD. Parquet stays the format; Vortex was measured and kept for places Timelake owns the read path.",
     "related": [4, 12, 19, 21, 23],
-    "issues": [33, 44, 55, 74, 76, 131],
+    "issues": [33, 44, 74, 76, 131, 608],
     "milestones": ["v0", "fast-first-queries"]
   },
   {

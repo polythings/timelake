@@ -204,6 +204,18 @@ choice! {
 }
 
 choice! {
+    /// How data files encode integer and decimal columns (`integer-encoding`).
+    pub enum IntegerEncoding {
+        /// Both ways, keeping the smaller one of each column chunk.
+        DictionaryOrDelta = "dictionary-or-delta",
+        /// A dictionary of each column chunk's values, falling back to plain numbers once it outgrows its page.
+        Dictionary = "dictionary",
+        /// The difference of each value to the one before.
+        Delta = "delta",
+    }
+}
+
+choice! {
     /// Iceberg's Parquet codec, `write.parquet.compression-codec`.
     pub enum CompressionCodec {
         /// ZSTD (the default).

@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import quote, urlparse
@@ -497,6 +498,50 @@ def test_duckdb_reads_the_table(tmp_path: Path, name: str) -> None:
     con = duckdb.connect()
     con.execute("INSTALL iceberg; LOAD iceberg")
     assert con.execute(f"SELECT count(*) FROM iceberg_scan('{table.location}')").fetchone() == (300,)  # noqa: S608 (the test's own table location)
+
+
+def test_other_readers_read_whole_numbers_as_differences(lake: timelake.Lake, tmp_path: Path) -> None:
+    """Counters of each type that is stored as whole numbers, beside a column of few values, which gets a dictionary."""
+    n = 30_000
+    schema = pa.schema(
+        [
+            ("time", pa.timestamp("us", tz="UTC")),
+            ("small", pa.int32()),
+            ("counter", pa.int64()),
+            ("received", pa.timestamp("us", tz="UTC")),
+            ("meter", pa.decimal128(9, 1)),
+            ("amount", pa.decimal128(18, 3)),
+            ("state", pa.int64()),
+        ]
+    )
+    rows = [
+        {
+            "time": START + dt.timedelta(seconds=i),
+            "small": None if i % 100 == 0 else i * 3,
+            "counter": 2**40 - i * i,
+            "received": START + dt.timedelta(seconds=i, microseconds=i * i % 1000),
+            "meter": Decimal(i) / 10,
+            "amount": Decimal(-i * 1001) / 1000,
+            "state": [0, 2**40, 7][i * i % 3],
+        }
+        for i in range(n)
+    ]
+    table = lake.create_table("iot.meters", schema, time_column="time", ingest_time=False)
+    table.append(pa.Table.from_pylist(rows, schema=schema))
+    files = (tmp_path / "warehouse" / "iot" / "meters").rglob("*.parquet")
+    [file] = [f for f in files if "metadata" not in f.parts]
+    group = pq.ParquetFile(file).metadata.row_group(0)
+    columns = [group.column(i) for i in range(group.num_columns)]
+    differences = {c.path_in_schema for c in columns if "DELTA_BINARY_PACKED" in c.encodings}
+    assert differences == set(schema.names) - {"state"}
+    by_pyarrow = pq.read_table(file).to_pylist()
+    with duckdb.connect() as con:
+        con.execute("SET TimeZone = 'UTC'")
+        by_duckdb = con.read_parquet(str(file)).to_arrow_table().to_pylist()
+    by_timelake = lake.sql("SELECT * FROM iot.meters ORDER BY time").to_pylist()
+    assert by_pyarrow == rows
+    assert by_duckdb == rows
+    assert by_timelake == rows
 
 
 def test_rows_sent_twice_count_once_unless_a_session_turns_dedup_off(

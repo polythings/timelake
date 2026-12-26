@@ -80,7 +80,8 @@ pub use contract::{
 };
 pub use types::IcebergType;
 pub use value::{
-    AutoBool, AutoMaintainBy, Compression, CompressionCodec, FloatEncoding, ReadDedupStrategy, SeriesOrder,
+    AutoBool, AutoMaintainBy, Compression, CompressionCodec, FloatEncoding, IntegerEncoding, ReadDedupStrategy,
+    SeriesOrder,
 };
 pub use version::FormatVersion;
 
@@ -135,6 +136,9 @@ pub mod property {
     pub const SERIES_ORDER: &str = "timelake.series-order";
     /// How data files encode float columns: `dictionary` (default) or `byte-stream-split`.
     pub const FLOAT_ENCODING: &str = "timelake.float-encoding";
+    /// How data files encode integer, decimal, and timestamp columns: `dictionary-or-delta` (default), `dictionary`, or
+    /// `delta`.
+    pub const INTEGER_ENCODING: &str = "timelake.integer-encoding";
     /// Windows over each series in time order read the series merged in order: `auto` (default), `true` or `false`.
     pub const WINDOW_SERIES_ORDER: &str = "timelake.window-series-order";
     /// Signal aggregates of the same readings in one query compute one state (default true).
