@@ -24,8 +24,8 @@ use super::*;
 use crate::commit::{Change, commit};
 use crate::storage::Uploads;
 use crate::testing::{
-    FaultyStore, Op, answer, append_without_index, batch, change_metadata, faulty_lake, no_maintenance, opts, reopen,
-    schema,
+    FaultyStore, Op, answer, append_without_index, batch, change_metadata, faulty_lake, made_once, no_maintenance,
+    opts, reopen, schema,
 };
 use crate::{AppendOptions, MaintainOptions, MaintainReport, Session, TableOptions};
 
@@ -37,6 +37,10 @@ type Reading = (i64, i32, f64);
 /// Table `iot.r` with a reading an hour of the devices 1 and 2 for each of the days `ages`, and each of [`WIDTHS`],
 /// which have them all. A file has the readings of one day and one device.
 pub(super) async fn refreshed(ages: &[i64]) -> Arc<FaultyStore> {
+    made_once(format!("refreshed {ages:?}"), Box::pin(make_refreshed(ages))).await
+}
+
+async fn make_refreshed(ages: &[i64]) -> Arc<FaultyStore> {
     let (lake, store) = faulty_lake();
     let o = TableOptions { chunk: Some("1d".parse().unwrap()), ..opts() };
     let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
@@ -157,20 +161,21 @@ pub(super) async fn append_one(store: &Arc<FaultyStore>) {
     crate::flush().await;
 }
 
-/// What rollup `iot.<name>` has if it is created now.
+/// What rollup `iot.<name>` has if it is created now: the buckets of the rows of `iot.r`.
 pub(super) async fn created_now(store: &Arc<FaultyStore>, name: &str) -> String {
     let (_, width) = WIDTHS.iter().find(|(n, _)| *n == name).unwrap();
-    created_as(store, name, width).await
+    buckets_now(store, width).await
 }
 
 /// The same if its buckets are of `width`.
-async fn created_as(store: &Arc<FaultyStore>, name: &str, width: &str) -> String {
-    let store = store.fork();
-    let s = Session::new(reopen(&store));
-    answer(&s, &format!("DROP MATERIALIZED ROLLUP iot.{name}")).await.unwrap();
-    answer(&s, &create_rollup(name, width)).await.unwrap();
-    crate::flush().await;
-    stored(&store, name).await
+async fn buckets_now(store: &Arc<FaultyStore>, width: &str) -> String {
+    let s = Session::new(reopen(store));
+    s.sql("SET timelake.rollup_routing = false").await.unwrap();
+    let sql = format!(
+        "SELECT time_bucket(INTERVAL '{width}', time) AS bucket, device, sum(value) AS total, count(*) AS n FROM iot.r
+         GROUP BY 1, 2 ORDER BY 1, 2"
+    );
+    answer(&s, &sql).await.unwrap()
 }
 
 /// Each of [`WIDTHS`] has what it would have if it was created now.
@@ -456,7 +461,7 @@ async fn counts_tell_of_deleted_rows_in_buckets_that_end_inside_a_day() {
         append_one(&store).await;
         expired_by_others(&store, Parent::Named).await;
         assert_eq!(refresh_only(&store).await.partitions_taken_for_dropped, Vec::<String>::new(), "{width}");
-        assert_eq!(stored(&store, "r_wide").await, created_as(&store, "r_wide", width).await, "{width}");
+        assert_eq!(stored(&store, "r_wide").await, buckets_now(&store, width).await, "{width}");
     }
 }
 

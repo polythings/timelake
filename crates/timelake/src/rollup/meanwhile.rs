@@ -265,8 +265,6 @@ impl Before {
 async fn waits(at: Before, store: Arc<FaultyStore>, shared: bool, meanwhile: Meanwhile) -> bool {
     let case = format!("{meanwhile:?} before {at:?}, shared: {shared}, {:?}", raw(&store).await.last_value_index());
     let planned = past_retention(&raw(&store).await).await;
-    let refreshed = store.fork();
-    refresh_only(&refreshed).await;
     let not_refreshed = store.fork();
     let first = match at {
         Before::Commit(_) => store.hold(Op::Put, ".metadata.json"),
@@ -282,6 +280,8 @@ async fn waits(at: Before, store: Arc<FaultyStore>, shared: bool, meanwhile: Mea
         process.run(crate::flush()).await;
     };
     let Some(held) = at.wait(&store, ended, first).await else { return false };
+    let refreshed = not_refreshed.fork();
+    refresh_only(&refreshed).await;
     if held.is_in_background() {
         // Unless it needs the same footer, and waits, too.
         let _ = tokio::time::timeout(Duration::from_secs(10), running.clone()).await;
@@ -354,20 +354,32 @@ async fn much_to_do(indexed: bool) -> Arc<FaultyStore> {
 }
 
 /// The last of `moments` that a run gets to, by the engine or the shared writer, on a table with a last-value index or
-/// without one.
-async fn last(moments: impl Iterator<Item = Before>, shared: bool, indexed: bool) -> usize {
+/// without one. The others do their work before those moments that `picked` says.
+async fn last(
+    moments: impl Iterator<Item = Before>,
+    (shared, indexed): (bool, bool),
+    picked: impl Fn(usize, usize) -> bool,
+) -> usize {
     /// Only one that waits for something that never comes takes so long.
     const LIMIT: Duration = Duration::from_mins(5);
     let store = much_to_do(indexed).await;
-    let runs = moments.enumerate().flat_map(|(i, at)| ALL.map(|meanwhile| (i + 1, at, meanwhile)));
-    let runs = futures::stream::iter(runs).map(|(i, at, meanwhile)| {
-        let run = tokio::time::timeout(LIMIT, waits(at, store.fork(), shared, meanwhile));
-        async move {
-            let ended = tokio::spawn(run).await.unwrap();
-            if ended.unwrap_or_else(|_| panic!("{meanwhile:?} before {at:?} doesn't end")) { i } else { 0 }
-        }
+    let runs = futures::stream::iter(moments.enumerate()).map(|(i, at)| {
+        let others: Vec<_> = (0..ALL.len()).filter(|other| picked(i, *other)).map(|other| ALL[other]).collect();
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            for meanwhile in others {
+                let run = waits(at, store.fork(), shared, meanwhile).boxed();
+                let ended = tokio::time::timeout(LIMIT, run).await;
+                if !ended.unwrap_or_else(|_| panic!("{meanwhile:?} before {at:?} doesn't end")) {
+                    // Whatever the others do then, no run gets there.
+                    return 0;
+                }
+            }
+            i + 1
+        })
     });
-    runs.buffer_unordered(half_of_the_cores()).fold(0, |most, i| std::future::ready(most.max(i))).await
+    let last = |most: usize, run: std::result::Result<usize, _>| std::future::ready(most.max(run.unwrap()));
+    runs.buffer_unordered(half_of_the_cores()).fold(0, last).await
 }
 
 /// Maintenance drops two days, compacts the others, gives rollups new rows and takes deleted ones out, and expires the
@@ -379,7 +391,9 @@ async fn a_commit_during_maintenance_is_not_missed() {
     // The drop, the compaction, and the expiry. The engine also has one for each rollup.
     for (shared, commits) in [(false, 3 + WIDTHS.len()), (true, 3)] {
         for indexed in [false, true] {
-            let most = last((1..=commits + 3).map(Before::Commit), shared, indexed).await;
+            // Each of them before each commit, once: the tests below have all of it.
+            let picked = |commit, other| (commit + other) % 2 == usize::from(indexed);
+            let most = last((1..=commits + 3).map(Before::Commit), (shared, indexed), picked).await;
             assert!((commits..commits + 3).contains(&most), "{most} commits, shared: {shared}");
         }
     }
@@ -394,7 +408,7 @@ async fn is_not_missed_at_any_time(shared: bool, indexed: bool) {
     let mut requests = (first..).step_by(parts);
     let mut tried = 0;
     loop {
-        let reached = last(requests.by_ref().take(AT_ONCE).map(Before::Request), shared, indexed).await;
+        let reached = last(requests.by_ref().take(AT_ONCE).map(Before::Request), (shared, indexed), |_, _| true).await;
         tried += reached;
         println!("{tried} moments");
         if reached < AT_ONCE {

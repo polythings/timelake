@@ -1369,11 +1369,12 @@ pub(crate) async fn drop(lake: &Lake, name: &TableName) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
-    use arrow::array::AsArray;
-    use arrow::datatypes::{Int32Type, Int64Type, Schema};
+    use arrow::array::{Array, AsArray};
+    use arrow::compute::cast;
+    use arrow::datatypes::{DataType, Float64Type, Int32Type, Int64Type, Schema};
     use futures::StreamExt;
 
     use super::*;
@@ -1382,7 +1383,7 @@ mod tests {
     use crate::storage::Uploads;
     use crate::testing::{
         Cut, FaultyStore, Op, T0, answer, append_by_sort_order, append_unsorted, append_without_index, batch,
-        change_metadata, faulty_lake, no_maintenance, opts, reopen, schema, today,
+        change_metadata, each_way, faulty_lake, made_once, no_maintenance, opts, reopen, schema, today,
     };
     use crate::{MaintainOptions, MaintainReport, Session, TableOptions, UpgradeOptions, UpgradeStep};
 
@@ -1433,7 +1434,9 @@ mod tests {
         reflected: &[i64],
         lacking: &[i64],
     ) -> Arc<FaultyStore> {
-        with_rows(rollups, retention, &days(reflected, 0, &[1, 2]), &days(lacking, 1, &[1, 2])).await
+        let key = format!("before_retention {rollups:?} {retention} {reflected:?} {lacking:?}");
+        let (reflected, lacking) = (days(reflected, 0, &[1, 2]), days(lacking, 1, &[1, 2]));
+        made_once(key, Box::pin(with_rows(rollups, retention, &reflected, &lacking))).await
     }
 
     /// Like [`before_retention`], with the rows given.
@@ -1604,21 +1607,59 @@ mod tests {
         assert_eq!(devices(latest), devices(stored));
     }
 
+    /// What queries on `iot.r` without its rollups are to give for buckets of `width`: the sum and the number of its
+    /// values, for each bucket and device.
+    fn buckets_of(rows: &[RecordBatch], width: i64) -> Vec<(i64, i64, f64, i64)> {
+        let mut buckets = BTreeMap::new();
+        for rows in rows {
+            let [times, devices] = [0, 1].map(|i| integers(rows, i));
+            let values = cast(rows.column(2), &DataType::Float64).unwrap();
+            assert_eq!(values.null_count(), 0);
+            for ((time, device), value) in times.iter().zip(&devices).zip(values.as_primitive::<Float64Type>().values())
+            {
+                let (sum, count) = buckets.entry((floor(*time, width), *device)).or_insert((0.0, 0));
+                (*sum, *count) = (*sum + value, *count + 1);
+            }
+        }
+        buckets.into_iter().map(|((bucket, device), (sum, count))| (bucket, device, sum, count)).collect()
+    }
+
+    /// Column `i` of `rows`, with times in microseconds.
+    fn integers(rows: &RecordBatch, i: usize) -> Vec<i64> {
+        let column = cast(rows.column(i), &DataType::Int64).unwrap();
+        assert_eq!(column.null_count(), 0);
+        column.as_primitive::<Int64Type>().values().to_vec()
+    }
+
     /// Queries on `iot.r` give what its rows give.
     pub(super) async fn check_answers(store: &Arc<FaultyStore>, case: &str) {
         let (routed, unrouted) = (Session::new(reopen(store)), Session::new(reopen(store)));
         unrouted.sql("SET timelake.rollup_routing = false").await.unwrap();
-        for width in ["1 hour", "1 day", "2 days"] {
+        let rows = unrouted.sql("SELECT time, device, value FROM iot.r").await.unwrap().collect().await.unwrap();
+        for (width, micros) in [("1 hour", DAY / 24), ("1 day", DAY), ("2 days", 2 * DAY)] {
             let sql = format!(
                 "SELECT time_bucket(INTERVAL '{width}', time) AS b, device, sum(value), count(*) FROM iot.r
                  GROUP BY b, device ORDER BY b, device"
             );
-            assert_eq!(answer(&routed, &sql).await.unwrap(), answer(&unrouted, &sql).await.unwrap(), "{width}, {case}");
+            let mut answer = vec![];
+            for rows in routed.sql(&sql).await.unwrap().collect().await.unwrap() {
+                let [buckets, devices, counts] = [0, 1, 3].map(|i| integers(&rows, i));
+                let sums = cast(rows.column(2), &DataType::Float64).unwrap();
+                let sums = sums.as_primitive::<Float64Type>().values();
+                answer.extend((0..rows.num_rows()).map(|i| (buckets[i], devices[i], sums[i], counts[i])));
+            }
+            assert_eq!(answer, buckets_of(&rows, micros), "{width}, {case}");
         }
         // The last-value index has the newest row of each device, no more and no less.
         let latest = "SELECT device, last_value(time ORDER BY time) AS t FROM iot.r GROUP BY device ORDER BY device";
-        let scanned = "SELECT device, max(time + INTERVAL '0 seconds') AS t FROM iot.r GROUP BY device ORDER BY device";
-        assert_eq!(answer(&routed, latest).await.unwrap(), answer(&unrouted, scanned).await.unwrap(), "latest, {case}");
+        let latest = routed.sql(latest).await.unwrap().collect().await.unwrap();
+        let latest: Vec<_> =
+            latest.iter().flat_map(|rows| integers(rows, 0).into_iter().zip(integers(rows, 1))).collect();
+        let mut newest = BTreeMap::new();
+        for (device, time) in rows.iter().flat_map(|rows| integers(rows, 1).into_iter().zip(integers(rows, 0))) {
+            newest.entry(device).and_modify(|t: &mut i64| *t = time.max(*t)).or_insert(time);
+        }
+        assert_eq!(latest, newest.into_iter().collect::<Vec<_>>(), "latest, {case}");
     }
 
     /// Maintenance of `store` that goes wrong as `cut` says costs a rollup no row that retention drops: the next run
@@ -1637,17 +1678,16 @@ mod tests {
         }
     }
 
-    /// Any of the requests of the next maintenance of `healthy` can fail, whether that one takes effect or not, and
-    /// whether the run stops there or goes on. Returns the report of a run in which none does.
+    /// Any of the requests of the next maintenance of `healthy` can fail, in [`each_way`]. Returns the report of a run in which none does.
     pub(super) async fn completes_after_any(healthy: &Arc<FaultyStore>, want: Vec<String>) -> MaintainReport {
         let (whole, want) = (healthy.fork(), Arc::new(want));
         whole.cut(None);
         let report = maintain(&whole).await.unwrap();
-        let ways = [(false, true), (true, true), (false, false), (true, false)];
-        let cuts = (1..=whole.requests()).flat_map(|request| ways.map(|way| (request, way)));
-        let runs = futures::stream::iter(cuts).map(|(request, (takes_effect, stays_down))| {
-            let cut = Cut { request, takes_effect, stays_down };
-            tokio::spawn(completes_after(healthy.fork(), cut, Arc::clone(&want)))
+        let runs = futures::stream::iter(1..=whole.requests()).map(|request| {
+            let (healthy, want) = (Arc::clone(healthy), Arc::clone(&want));
+            tokio::spawn(async move {
+                each_way(&healthy, request, |store, cut| completes_after(store, cut, Arc::clone(&want))).await;
+            })
         });
         runs.buffer_unordered(8).for_each(|run| async { run.unwrap() }).await;
         report

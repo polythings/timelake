@@ -242,6 +242,7 @@ fn by_timelake(snapshot: &SnapshotRef) -> bool {
 #[cfg(test)]
 pub(super) mod tests {
     use arrow::record_batch::RecordBatch;
+    use arrow::util::pretty::pretty_format_batches;
     use serde_json::{Value, json};
     use timelake_format::iceberg::{ManifestContent, ManifestFile, read_manifest_list, write_manifest_list};
     use timelake_format::{property, summary};
@@ -255,7 +256,7 @@ pub(super) mod tests {
     use crate::ranges::FAR;
     use crate::storage::Uploads;
     use crate::testing::{
-        FaultyStore, answer, change_metadata, faulty_lake, new_files, no_maintenance, opts, reopen, schema,
+        FaultyStore, answer, change_metadata, faulty_lake, made_once, new_files, no_maintenance, opts, reopen, schema,
     };
     use crate::write::file_partition;
     use crate::{MaintainOptions, Session, TableOptions};
@@ -272,6 +273,12 @@ pub(super) mod tests {
         rollups: &[(&str, &str)],
         rows: &[RecordBatch],
     ) -> Arc<FaultyStore> {
+        let key = rows.iter().map(|rows| pretty_format_batches(std::slice::from_ref(rows)).unwrap().to_string());
+        let key = format!("refreshed_rollups {rollups:?} {}", key.collect::<Vec<_>>().join("\n"));
+        made_once(key, Box::pin(make_refreshed_rollups(rollups, rows))).await
+    }
+
+    async fn make_refreshed_rollups(rollups: &[(&str, &str)], rows: &[RecordBatch]) -> Arc<FaultyStore> {
         let (lake, store) = faulty_lake();
         let options = TableOptions { chunk: Some("1d".parse().unwrap()), ..opts() };
         let mut t = lake.create_table("iot.r", &schema(), options).await.unwrap();

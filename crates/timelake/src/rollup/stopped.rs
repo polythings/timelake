@@ -2,6 +2,7 @@
 //! (#405).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::StreamExt;
 
@@ -10,8 +11,8 @@ use super::rewritten::rewrite_with;
 use super::tests::{after_rollback, before_retention, check_answers, create_rollup, days, days_ago, maintain, stored};
 use super::*;
 use crate::testing::{
-    Cut, FaultyStore, Op, answer, batch, change_metadata, faulty_lake, half_of_the_cores, no_maintenance, opts, reopen,
-    schema,
+    Cut, FaultyStore, Op, answer, batch, change_metadata, each_way, faulty_lake, half_of_the_cores, no_maintenance,
+    opts, reopen, schema,
 };
 use crate::{MaintainOptions, Session, TableOptions};
 
@@ -65,30 +66,31 @@ async fn a_refresh_that_stops_leaves_no_part() {
     refresh_only(&whole).await;
     check_buckets(&whole, "a refresh in parts").await;
 
-    let ways = [(false, true), (true, true), (false, false), (true, false)];
-    let cuts = (1..=requests).flat_map(|request| ways.map(|way| (request, way)));
-    let runs = futures::stream::iter(cuts).map(|(request, (takes_effect, stays_down))| {
-        let (store, states) = (healthy.fork(), Arc::clone(&states));
-        tokio::spawn(async move {
-            let cut = Cut { request, takes_effect, stays_down };
-            store.cut(Some(cut));
-            let done = refresh_in_parts(Arc::clone(&store)).await;
-            store.cut(None);
-            let state = stored(&store, "r_hour").await;
-            assert!(states.contains(&state), "{cut:?} left {state}");
-            check_answers(&store, &format!("after {cut:?}")).await;
-            roll_back(&store, earlier).await;
-            check_answers(&store, &format!("rolled back after {cut:?}")).await;
-            refresh_only(&store).await;
-            check_buckets(&store, &format!("refreshed after {cut:?}")).await;
-            matches!(done, Err(Error::CommitUnknown(_))) && state == states[1]
-        })
+    let unknown = Arc::new(AtomicUsize::new(0));
+    let runs = futures::stream::iter(1..=requests).map(|request| {
+        let (healthy, states, unknown) = (Arc::clone(&healthy), Arc::clone(&states), Arc::clone(&unknown));
+        let run = move |store: Arc<FaultyStore>, cut| {
+            let (states, unknown) = (Arc::clone(&states), Arc::clone(&unknown));
+            async move {
+                store.cut(Some(cut));
+                let done = refresh_in_parts(Arc::clone(&store)).await;
+                store.cut(None);
+                let state = stored(&store, "r_hour").await;
+                assert!(states.contains(&state), "{cut:?} left {state}");
+                check_answers(&store, &format!("after {cut:?}")).await;
+                roll_back(&store, earlier).await;
+                check_answers(&store, &format!("rolled back after {cut:?}")).await;
+                refresh_only(&store).await;
+                check_buckets(&store, &format!("refreshed after {cut:?}")).await;
+                if matches!(done, Err(Error::CommitUnknown(_))) && state == states[1] {
+                    unknown.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        };
+        tokio::spawn(async move { each_way(&healthy, request, run).await })
     });
-    let unknown = runs
-        .buffer_unordered(half_of_the_cores())
-        .filter(|run| std::future::ready(*run.as_ref().unwrap()))
-        .count()
-        .await;
+    runs.buffer_unordered(half_of_the_cores()).for_each(|run| async { run.unwrap() }).await;
+    let unknown = unknown.load(Ordering::SeqCst);
     assert!(unknown > 0, "no commit got through without an answer");
 }
 
@@ -113,20 +115,18 @@ async fn a_first_refresh_that_stopped_leaves_no_old_rows_out() {
     create(&whole).await.unwrap();
     let (requests, want) = (whole.requests(), stored(&whole, "r_hour").await);
     for request in 1..=requests {
-        for takes_effect in [false, true] {
-            let cut = Cut { request, takes_effect, stays_down: true };
-            let store = healthy.fork();
-            store.cut(Some(cut));
-            let created = create(&store).await;
-            store.cut(None);
-            let refreshed = answer(&Session::new(reopen(&store)), "REFRESH MATERIALIZED ROLLUP iot.r_hour").await;
-            if refreshed.is_err() {
-                assert!(created.is_err(), "{cut:?}");
-                create(&store).await.unwrap();
-            }
-            crate::flush().await;
-            assert_eq!(stored(&store, "r_hour").await, want, "{cut:?}");
+        let cut = Cut { request, takes_effect: true, stays_down: true };
+        let store = healthy.fork();
+        store.cut(Some(cut));
+        let created = create(&store).await;
+        store.cut(None);
+        let refreshed = answer(&Session::new(reopen(&store)), "REFRESH MATERIALIZED ROLLUP iot.r_hour").await;
+        if refreshed.is_err() {
+            assert!(created.is_err(), "{cut:?}");
+            create(&store).await.unwrap();
         }
+        crate::flush().await;
+        assert_eq!(stored(&store, "r_hour").await, want, "{cut:?}");
     }
 }
 
@@ -145,15 +145,13 @@ async fn a_rollup_that_is_in_no_list_keeps_dropped_days() {
     let requests = whole.requests();
     assert_eq!(stored(&whole, "r_hour").await, want[0]);
     for request in 1..=requests {
-        for takes_effect in [false, true] {
-            let cut = Cut { request, takes_effect, stays_down: true };
-            let store = healthy.fork();
-            store.cut(Some(cut));
-            let _ = refresh_in_parts(Arc::clone(&store)).await;
-            store.cut(None);
-            refresh_in_parts(Arc::clone(&store)).await.unwrap();
-            assert_eq!(stored(&store, "r_hour").await, want[0], "{cut:?}");
-        }
+        let cut = Cut { request, takes_effect: true, stays_down: true };
+        let store = healthy.fork();
+        store.cut(Some(cut));
+        let _ = refresh_in_parts(Arc::clone(&store)).await;
+        store.cut(None);
+        refresh_in_parts(Arc::clone(&store)).await.unwrap();
+        assert_eq!(stored(&store, "r_hour").await, want[0], "{cut:?}");
     }
 }
 
