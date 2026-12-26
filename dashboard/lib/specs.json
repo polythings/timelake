@@ -174,11 +174,11 @@
     "title": "Hot tier and seconds-fresh reads",
     "area": "Writing",
     "status": "planned",
-    "updated": "2026-10-12",
+    "updated": "2026-12-26",
     "versions": [],
     "summary": "Data visible to the Timelake reader within about a second of being written, before it is committed to the lake. Freshness comes in three modes: lake only (built), an object-store WAL (about 1 s, no extra infrastructure), and a managed hot store (sub-second); the reader merges the hot tier after each commit's WAL high-water mark.",
     "related": [11, 21, 36],
-    "issues": [40, 53, 86, 107],
+    "issues": [40, 53, 86, 107, 611],
     "milestones": ["fresh-data", "technical-preview"]
   },
   {

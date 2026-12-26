@@ -13,7 +13,7 @@ issues: [42, 71, 85, 88, 278, 469, 671, 713]
 
 **Done** · updated 2026-12-26 · versions 0.5.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 3](0003-object-store-catalog.md), [spec 7](0007-table-head.md), [spec 21](0021-reader.md), [spec 23](0023-filter-pushdown.md)
-· decision records: [The block cache is in memory, with blocks and requests of 1 MiB](decisions/0024-block-cache-one-mebibyte.md), [Queries don't read ahead](decisions/0027-no-read-ahead.md), [A lake has at most 64 reads of data open at the same time](decisions/0047-open-reads.md)
+· decision records: [The block cache is in memory, with blocks and requests of 1 MiB](decisions/0024-block-cache-one-mebibyte.md), [Queries don't read ahead](decisions/0027-no-read-ahead.md), [No cache service for several machines yet, the disk cache first](decisions/0042-no-shared-cache-service.md), [A lake has at most 64 reads of data open at the same time](decisions/0047-open-reads.md)
 
 ## Summary
 
