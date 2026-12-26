@@ -95,7 +95,7 @@ uv run timebench history --workload tsbs-iot                  # one line per run
 - **Reusing tables** (`--reuse`): query the tables an earlier run left on the target, at the given checkpoints, and run
   the concurrent dashboards if asked, without ingesting (servers start as in a full run). `TIMEBENCH_TIMELAKE_OPTIONS=key=value,...` adds storage
   options to Timelake's readers, to compare settings on the same tables (`timelake_cache=off`), and
-  `TIMEBENCH_TIMELAKE_SETTINGS=key=value,...` session settings of the CLI reader
+  `TIMEBENCH_TIMELAKE_SETTINGS=key=value,...` session settings of them
   (`timelake.filter_pushdown=true`). The run file records both (`reader_settings`, `reader_options`). Such A/B runs go
   in `results/experiments/<date>/` with an index of what each arm changed, not in `results/runs`.
 - **Adding a workload or system:** subclass `Workload` or `System` and register it in its package's `__init__.py`.
@@ -339,6 +339,10 @@ minute before the first export, so the results say how much slower they get.
 
 Every file is read afterwards. It must have all rows of the customer's history and none of another customer, with the
 sums that the generator noted. "Needed" is the customer's share, by rows, of the bytes of the table's data files.
+
+`uv run python -m timebench.ranges customer` counts the requests and bytes of such a read with several settings of the block cache, against a
+store in memory: no bucket, and no times. `INFLUXDB_OPTIONS` adds options to InfluxDB's server for one run
+(`INFLUXDB_OPTIONS="--wal-files-per-snapshot 100" infra/servers.sh up influxdb3`).
 
 **What a layout costs besides:** `--appends N` first appends the next N readings of all devices one after another and counts
 their requests, with the maintenance that comes with a commit. With a table per customer, that is 100 commits for each
