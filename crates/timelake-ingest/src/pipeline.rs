@@ -109,12 +109,12 @@ pub async fn retry_rules(config: Config, forget: bool) -> Result<usize> {
     let lake = config.lake()?;
     let table = open_table(&lake, &config.outputs.table).await?;
     let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
-    // Boxed, or everything that calls this would have the large future in its own.
-    let Some(rules) = Box::pin(Rules::new(&lake, &config, &counters, &table, Opening::Beside)).await? else {
+    let Some(rules) = Rules::new(&lake, &config, &counters, &table, Opening::Beside).await? else {
         return Ok(0);
     };
     let otherwise = if forget { Otherwise::Forget } else { Otherwise::Keep };
-    counters.maintenance.beside(rules.retry_all(otherwise)).await.map_err(Error::from)
+    // Boxed, or everything that calls this would have the large future in its own.
+    Box::pin(counters.maintenance.beside(rules.retry_all(otherwise))).await.map_err(Error::from)
 }
 
 /// What `worker` comes to, or `None` if that takes longer than `limit`. `after` gets the rest of the time.
