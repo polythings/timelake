@@ -1,0 +1,52 @@
+# The other lakehouse formats (spec 44), by hand: they aren't in the weekly run. DuckLake, with each of its catalogs and
+# with data inlining on and off, beside Timelake and Iceberg, on the machine's disk and on S3. The PostgreSQL catalog
+# runs on the machine of the run (infra/servers.sh).
+tunings = ["tuned", "default"]
+label = "lakehouse"
+runs = 2
+timeout = 120
+live_interval = 5           # fresh readers during ingest, which isn't paced
+concurrency = [16]
+concurrency_seconds = 10
+
+[[run]]
+workload = "tsbs-iot"
+scale = "small"
+target = "local"
+variant = "lakehouse"
+systems = [
+  "reference",
+  "timelake",
+  "iceberg",
+  "ducklake",
+  "ducklake-files",
+  "ducklake-sqlite",
+  "ducklake-sqlite-files",
+  "ducklake-postgres",
+  "ducklake-postgres-files",
+]
+
+[[run]]
+workload = "tsbs-iot"
+scale = "small"
+target = "aws-s3"
+params = { window_minutes = 15 }   # 576 commits of 4,000 rows, not 1,728: PyIceberg needs a second for each
+variant = "lakehouse"
+systems = ["reference", "timelake", "iceberg", "ducklake", "ducklake-files", "ducklake-postgres", "ducklake-postgres-files"]
+
+# Rows that arrive twice, and are kept once.
+[[run]]
+workload = "iiot"
+scale = "tiny"
+target = "local"
+variant = "lakehouse"
+systems = ["reference", "timelake", "iceberg", "ducklake", "ducklake-postgres"]
+concurrency = []
+
+[[run]]
+workload = "iiot"
+scale = "tiny"
+target = "aws-s3"
+variant = "lakehouse"
+systems = ["reference", "timelake", "iceberg", "ducklake", "ducklake-postgres"]
+concurrency = []
