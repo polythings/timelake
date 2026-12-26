@@ -13,7 +13,7 @@ use crate::config::WhenReplaced;
 use crate::error::Error;
 use crate::maintenance::Newest;
 use crate::stats::{Counters, add};
-use crate::target::{Inserted, Target};
+use crate::target::{Target, without_dropped};
 
 /// The rows of one client batch, or of all the batches without an id in a flush.
 #[derive(Clone, Debug)]
@@ -31,6 +31,8 @@ pub(crate) enum Appended {
     AllKnown(u64),
     /// These parts were in the table already, and nothing was written: append the others again.
     SomeKnown(Vec<String>),
+    /// Some rows don't fit the schema that the table has by now, and nothing was written.
+    Unfit,
 }
 
 /// Why an append failed.
@@ -108,7 +110,7 @@ impl LakeTable {
         let known = self.table.get();
         let newest = match known.refresh().await {
             Ok(newest) => newest,
-            Err(e) => return Err(self.judge(e, &[]).await),
+            Err(e) => return Err(self.judge(e).await),
         };
         if newest.metadata().uuid() != known.metadata().uuid() {
             return Ok(None);
@@ -117,10 +119,9 @@ impl LakeTable {
         Ok(Some(newest))
     }
 
-    /// What an append of `parts` that failed with `error` means. The engine doesn't say whether the
-    /// table was changed meanwhile, so this looks. The next append goes on from what it finds: from
-    /// a version far behind, it could end the same way.
-    async fn judge(&self, error: timelake::Error, parts: &[Part]) -> AppendError {
+    /// What `error` means. The engine doesn't say whether the table was changed meanwhile, so this looks. The next
+    /// append goes on from what it finds: from a version far behind, it could end the same way.
+    async fn judge(&self, error: timelake::Error) -> AppendError {
         let known = self.table.get();
         let name = known.name();
         let found = match known.refresh().await {
@@ -135,15 +136,8 @@ impl LakeTable {
                 WhenReplaced::Continue => tracing::warn!(table = %name, "going on with the table created again"),
             }
         }
-        let target = Target::new(&found);
         self.table.set(found);
-        // The time they arrived doesn't matter for whether they fit.
-        match parts.iter().flat_map(|p| &p.rows).try_for_each(|rows| target.fit(rows, Inserted::At(0)).map(drop)) {
-            Ok(()) => AppendError::Retry(error),
-            Err(why) => {
-                AppendError::Never(format!("the schema of {name} changed, and buffered rows don't fit it: {why}"))
-            }
-        }
+        AppendError::Retry(error)
     }
 }
 
@@ -163,7 +157,9 @@ impl Destination for LakeTable {
         let table = self.table.get();
         let batch_ids = parts.iter().map(|part| part.id.clone()).collect();
         let options = AppendOptions { batch_ids, maintain_later: true, ..AppendOptions::default() };
-        let rows: Vec<RecordBatch> = parts.iter().flat_map(|part| part.rows.iter().cloned()).collect();
+        let schema = table.schema();
+        let rows = parts.iter().flat_map(|part| &part.rows).map(|rows| without_dropped(rows, &schema));
+        let rows = rows.collect::<Result<Vec<_>, _>>().map_err(|e| AppendError::Never(e.to_string()))?;
         let began = Instant::now();
         let (table, result) = match table.append(&rows, options).await {
             Ok(done) => done,
@@ -172,7 +168,20 @@ impl Destination for LakeTable {
                 self.counters.writing.add(began.elapsed());
                 return Ok(Appended::SomeKnown(ids));
             }
-            Err(e) => return Err(self.judge(e, parts).await),
+            Err(e) => {
+                let error = self.judge(e).await;
+                // One that may have landed is reported as that. The next attempt finds that the rows don't fit, too.
+                let is_unwritten =
+                    matches!(&error, AppendError::Retry(e) if !matches!(e, timelake::Error::CommitUnknown(_)));
+                let target = Target::new(&self.table.get());
+                let mut rows = parts.iter().flat_map(|part| &part.rows);
+                let is_unfit = is_unwritten && rows.any(|rows| target.takes(rows).is_err());
+                if !is_unfit {
+                    return Err(error);
+                }
+                self.counters.writing.add(began.elapsed());
+                return Ok(Appended::Unfit);
+            }
         };
         if result.commit.index_deleted {
             tracing::warn!(table = %table.name(), "{INDEX_DELETED}");
@@ -199,7 +208,7 @@ impl Destination for LakeTable {
         let names: Vec<_> = ids.iter().filter(|id| by_number(id).is_none()).map(|id| id.id.clone()).collect();
         match newest.find_batches(&names).await {
             Ok(found) => Ok(ids.iter().map(|id| by_number(id).unwrap_or_else(|| found.contains_key(&id.id))).collect()),
-            Err(e) => Err(self.judge(e, &[]).await),
+            Err(e) => Err(self.judge(e).await),
         }
     }
 
@@ -212,7 +221,7 @@ impl Destination for LakeTable {
         match self.table.get().rows_of_batch(id).await {
             Ok(rows) => Ok(rows),
             // The snapshot may have expired since, with its files.
-            Err(e) => Err(self.judge(e, &[]).await),
+            Err(e) => Err(self.judge(e).await),
         }
     }
 
@@ -245,8 +254,7 @@ mod tests {
             let schema = timelake::parse_schema("device:string, value:double").unwrap();
             let table = lake.create_table("iot.r", &schema, TableOptions::default()).await.unwrap();
             let table = LakeTable::new(table, when, Arc::default());
-            let parts = [Part { id: "one".into(), rows: vec![RecordBatch::new_empty(schema.clone())] }];
-            let judge = async || match table.judge(timelake::Error::Conflict("lost".into()), &parts).await {
+            let judge = async || match table.judge(timelake::Error::Conflict("lost".into())).await {
                 AppendError::Retry(e) => format!("retry: {e}"),
                 AppendError::Never(why) => format!("never: {why}"),
             };
@@ -298,8 +306,7 @@ mod tests {
             let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec![device]))]).unwrap();
             newest = newest.append(&[rows], AppendOptions::default()).await.unwrap().0;
         }
-        let parts = [Part { id: "one".into(), rows: vec![RecordBatch::new_empty(schema)] }];
-        let error = known.judge(timelake::Error::CommitUnknown("the connection broke".into()), &parts).await;
+        let error = known.judge(timelake::Error::CommitUnknown("the connection broke".into())).await;
         assert!(matches!(error, AppendError::Retry(timelake::Error::CommitUnknown(_))), "{error:?}");
         assert_eq!(known.table().unwrap().version(), newest.version());
     }

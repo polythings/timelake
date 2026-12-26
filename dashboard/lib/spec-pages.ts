@@ -120,4 +120,5 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0043-customer-first-in-the-key": () => import("@spec/decisions/0043-customer-first-in-the-key.md"),
   "0047-footers-in-turns": () => import("@spec/decisions/0047-footers-in-turns.md"),
   "0048-newest-row-from-the-index": () => import("@spec/decisions/0048-newest-row-from-the-index.md"),
+  "0052-batches-read-again": () => import("@spec/decisions/0052-batches-read-again.md"),
 }
