@@ -272,6 +272,7 @@ To see what limits a pipeline, compare how fast `timelake_ingest_seconds_total` 
 - **`commit`**: committing them, with all tries. `timelake_ingest_commit_attempts_total` minus `timelake_ingest_commits_total` is how often another writer committed first
 - **`wait`**: waiting before a commit because [maintenance is behind](#compaction-after-a-commit)
 - **`maintain`**: maintenance of all tables, which runs beside the other steps
+- **`failed`**: reads and writes of tables that failed, and the waits before they were tried again. An append that failed is only here, and not in `write` or `commit`, so look at this step before you compare two runs
 
 A step that takes close to a second per second is the limit, unless several batches go through it at once, as can happen with `decode`. A library has the same numbers in `stats().spent` and `stats().attempts`.
 

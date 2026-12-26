@@ -277,13 +277,14 @@ type Values = Vec<(String, f64)>;
 
 /// The time spent in each step.
 fn of_steps(stats: &Stats, out: &mut String) {
-    let Spent { decoding, writing, committing, waiting, maintaining } = stats.spent;
+    let Spent { decoding, writing, committing, waiting, maintaining, failing } = stats.spent;
     let steps = [
         ("decode", decoding),
         ("write", writing),
         ("commit", committing),
         ("wait", waiting),
         ("maintain", maintaining),
+        ("failed", failing),
     ];
     let values = steps.iter().map(|(step, time)| (format!("step=\"{step}\""), time.as_secs_f64())).collect();
     labelled([("seconds_total", "counter", "Time that the batches took in each step.", values)], out);

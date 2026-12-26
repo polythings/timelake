@@ -167,7 +167,11 @@ impl Destination for LakeTable {
         let began = Instant::now();
         let (table, result) = match table.append(&rows, options).await {
             Ok(done) => done,
-            Err(timelake::Error::BatchesKnown(ids)) => return Ok(Appended::SomeKnown(ids)),
+            Err(timelake::Error::BatchesKnown(ids)) => {
+                // Its files were written, and the rest of the batches is written anew.
+                self.counters.writing.add(began.elapsed());
+                return Ok(Appended::SomeKnown(ids));
+            }
             Err(e) => return Err(self.judge(e, parts).await),
         };
         if result.commit.index_deleted {

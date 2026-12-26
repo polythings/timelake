@@ -5,10 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use crate::maintenance::Maintenance;
 
 /// The wait before the first retry; it doubles up to the longest.
-const FIRST_RETRY: Duration = Duration::from_millis(200);
+pub(crate) const FIRST_RETRY: Duration = Duration::from_millis(200);
 pub(crate) const LONGEST_RETRY: Duration = Duration::from_secs(30);
 
 /// Counts since the pipeline was opened, and what it holds now.
@@ -101,6 +103,9 @@ pub struct Spent {
     pub waiting: Duration,
     /// Maintenance of all tables after their commits, beside the other steps.
     pub maintaining: Duration,
+    /// Attempts that count as [`Stats::failures`], and the waits after them. An append that failed is here, and not in
+    /// `writing` or `committing`. A processor's reads of a table are in `decoding` as well.
+    pub failing: Duration,
 }
 
 /// How far an input is with its stream.
@@ -171,6 +176,7 @@ pub(crate) struct Counters {
     pub writing: Timer,
     pub committing: Timer,
     pub waiting: Timer,
+    pub failing_for: Timer,
     pub panics: AtomicU64,
     pub events: AtomicU64,
     pub rule_skips: AtomicU64,
@@ -227,7 +233,8 @@ impl Counters {
 
     /// Something to be tried until it works; `what` completes "can't …".
     pub(crate) fn retry<'c>(&'c self, what: &'c str) -> Retry<'c> {
-        Retry { counters: self, what, id: self.retries.fetch_add(1, Ordering::Relaxed), backoff: Backoff::default() }
+        let id = self.retries.fetch_add(1, Ordering::Relaxed);
+        Retry { counters: self, what, id, backoff: Backoff::default(), began: Instant::now() }
     }
 
     /// An attempt failed.
@@ -275,6 +282,7 @@ impl Counters {
                 committing: self.committing.total(),
                 waiting: self.waiting.total(),
                 maintaining: self.maintenance.spent.total(),
+                failing: self.failing_for.total(),
             },
             failures: get(&self.failures),
             panics: get(&self.panics),
@@ -424,6 +432,8 @@ pub(crate) struct Retry<'c> {
     what: &'c str,
     id: u64,
     backoff: Backoff,
+    /// When the present attempt began.
+    began: Instant,
 }
 
 impl Retry<'_> {
@@ -435,6 +445,8 @@ impl Retry<'_> {
         self.counters.failed();
         self.counters.failing().insert(self.id, failure);
         tokio::time::sleep(wait).await;
+        self.counters.failing_for.add(self.began.elapsed());
+        self.began = Instant::now();
     }
 }
 

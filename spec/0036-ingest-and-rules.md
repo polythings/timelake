@@ -892,5 +892,5 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-25: a process that can't read a stream any more lets another one take over (#554)
 - 2026-12-26: one look at a time holds a part's state. Two at once appended its events a second time, which wrote nothing,
   but failed if the events table had been created again in between (found by a test on a busy machine)
-- 2026-12-26: metrics of the time that a batch takes in each step, and of the attempts that its commit needed
-  ([#615](https://github.com/polythings/timelake/issues/615))
+- 2026-12-26: metrics of the time that a batch takes in each step, that failed attempts cost, and of the attempts that
+  its commit needed ([#615](https://github.com/polythings/timelake/issues/615))

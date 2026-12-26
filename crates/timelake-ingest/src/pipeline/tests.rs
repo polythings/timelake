@@ -19,6 +19,7 @@ use crate::config::EpochUnit;
 use crate::destination::{AppendError, Appended, Part};
 use crate::payload::{Message, Payload};
 use crate::receipt::Committed;
+use crate::stats::FIRST_RETRY;
 
 mod changes;
 #[cfg(feature = "kinesis")]
@@ -644,6 +645,8 @@ async fn failed_commits_are_tried_again() {
     assert_eq!(receipt.committed().await.unwrap().rows, 1);
     let stats = pipeline.stats();
     assert_eq!((stats.failures, stats.failing, stats.commits, stats.rejected), (2, None, 1, 0));
+    // At least the shortest waits after both of them.
+    assert!((FIRST_RETRY * 3 / 2..SOON).contains(&stats.spent.failing), "{:?}", stats.spent);
     assert_eq!((table.attempts.load(Ordering::SeqCst), stored(&dir).await), (3, 1));
 }
 
