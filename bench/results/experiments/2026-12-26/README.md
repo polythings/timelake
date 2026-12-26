@@ -167,3 +167,8 @@ The setup and the conclusions are in [record 68](../../../../spec/decisions/0068
 - [`lengths.txt`](runs/footer-reads/lengths.txt): how long the end of a file is. "f" are random numbers, and "s" random texts of 64 characters.
 - [`sizes.txt`](runs/footer-reads/sizes.txt): three queries with three sizes, 15 runs. The last line has the time of each run.
 - [`too-short.txt`](runs/footer-reads/too-short.txt): files whose footer is longer than the estimate, 15 runs.
+
+## Refreshes of rollups by the series that changed (#638)
+
+The refresh as it was built, and before that a prototype with several ways to find what changed, against a refresh by
+time: [refresh-by-series](refresh-by-series/README.md).

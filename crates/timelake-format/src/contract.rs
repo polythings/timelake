@@ -16,7 +16,8 @@ use crate::changed_rows::ChangedRows;
 use crate::history::RolledBack;
 use crate::keys::{ColumnHistory, KeyIds};
 use crate::value::{
-    AutoBool, AutoMaintainBy, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder,
+    AutoBool, AutoMaintainBy, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, RefreshBy,
+    SeriesOrder,
 };
 use crate::{FORMAT_VERSION, FormatError, FormatVersion, Result, property};
 
@@ -276,6 +277,10 @@ pub struct Contract {
     /// For a rollup: inline maintenance of its raw table refreshes it once its last refresh is this
     /// old (`None`: never).
     pub rollup_refresh_interval: Option<Duration>,
+    /// For a rollup: whether a refresh computes the series that changed or all of them.
+    pub rollup_refresh_by: RefreshBy,
+    /// For a rollup: a refresh compares what it computes with what is stored, and writes only the rows that differ.
+    pub rollup_skip_equal_rows: bool,
     /// The Timelake reader uses a table version it loaded or checked for this long before
     /// checking for a newer one.
     pub version_check_interval: Duration,
@@ -364,6 +369,8 @@ impl Contract {
             rollup_routing: p.flag(property::ROLLUP_ROUTING, true)?,
             rollup_refresh_interval: p
                 .duration_or_off(property::ROLLUP_REFRESH_INTERVAL, Self::DEFAULT_ROLLUP_REFRESH_INTERVAL)?,
+            rollup_refresh_by: p.choice(property::ROLLUP_REFRESH_BY, RefreshBy::Auto)?,
+            rollup_skip_equal_rows: p.flag(property::ROLLUP_SKIP_EQUAL_ROWS, false)?,
             version_check_interval: p
                 .duration(property::VERSION_CHECK_INTERVAL)?
                 .unwrap_or(Self::DEFAULT_VERSION_CHECK_INTERVAL),

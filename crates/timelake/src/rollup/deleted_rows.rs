@@ -24,8 +24,8 @@ use super::*;
 use crate::commit::{Change, commit};
 use crate::storage::Uploads;
 use crate::testing::{
-    FaultyStore, Op, answer, append_without_index, batch, change_metadata, faulty_lake, made_once, no_maintenance,
-    opts, reopen, schema,
+    FaultyStore, Op, SameWeekday, answer, append_without_index, batch, change_metadata, faulty_lake, made_once,
+    no_maintenance, opts, reopen, schema,
 };
 use crate::{AppendOptions, MaintainOptions, MaintainReport, Session, TableOptions};
 
@@ -243,37 +243,69 @@ const EDITS: [Edit; 7] = [
 /// refresh takes them out of the buckets, whether the snapshot is still there or Timelake has expired it.
 #[tokio::test]
 async fn buckets_lose_the_rows_that_another_program_deletes() {
-    for edit in &EDITS {
-        let mut computed = vec![];
-        for expired in [false, true] {
-            let case = format!("{}, expired: {expired}", edit.what);
-            let store = refreshed(&[12, 11, 10, 0]).await;
-            assert!(!reads_raw_rows(&store).await && unused(&store).await.is_empty(), "{case}");
-            edit.make(&store).await;
-            append_one(&store).await;
-            if expired {
-                expired_by_timelake(&store).await;
-            }
-            check_answers(&store, &case).await;
-            let why = unused(&store).await;
-            assert_eq!(why.len(), 3, "{case}: {why:?}");
-            assert!(why.iter().all(|w| w.contains("rows of iot.r were deleted or overwritten")), "{case}: {why:?}");
-            let day = reopen(&store).table("iot.r_day").await.unwrap().info().await.unwrap().rollup.unwrap();
-            assert!(day.problem.is_some_and(|p| p.contains("Its next refresh")), "{case}");
-
-            let report = refresh_only(&store).await;
-            assert_eq!((report.rollups_refreshed, report.partitions_taken_for_dropped.len()), (3, 0), "{case}");
-            computed.push(report.rollup_rows);
-            check_buckets(&store, &case).await;
-            assert_eq!(unused(&store).await, Vec::<String>::new(), "{case}");
-            assert!(!reads_raw_rows(&store).await, "{case}");
-            check_answers(&store, &case).await;
-            let day = reopen(&store).table("iot.r_day").await.unwrap();
-            assert!(day.last_value_index().is_some(), "{case}");
-            assert_eq!(refresh_only(&store).await.rollups_refreshed, 0, "{case}");
+    // How many rows are computed depends on whether the days are in one week or two. Here a week ends between the days 11
+    // and 10.
+    let _today = SameWeekday::new(3);
+    assert_eq!(days_ago(10).rem_euclid(7 * DAY), 0);
+    for (i, edit) in EDITS.iter().enumerate() {
+        let by_time = rows_computed_after(edit, RefreshBy::Time, false).await;
+        let what = edit.what;
+        assert_eq!(
+            rows_computed_after(edit, RefreshBy::Time, true).await,
+            by_time,
+            "{what}: expiry writes down the time"
+        );
+        // It writes down no series, so all of them are computed for the time that changed.
+        assert_eq!(rows_computed_after(edit, RefreshBy::Auto, true).await, by_time, "{what}: expired, by series");
+        // The first three delete readings from files that have a day of them. `auto` computes the whole time then.
+        let deletes = i == 2;
+        if deletes {
+            assert_eq!(rows_computed_after(edit, RefreshBy::Auto, false).await, by_time, "{what}: a delete");
         }
-        assert_eq!(computed[0], computed[1], "{}: expiry writes down which time it was", edit.what);
+        let by = if deletes { RefreshBy::Series } else { RefreshBy::Auto };
+        let by_series = rows_computed_after(edit, by, false).await;
+        // The others change a quarter of the readings of their time or more, or leave none.
+        if (2..5).contains(&i) {
+            assert!(by_series * 3 < by_time, "{what}: {by_series} and {by_time}");
+        } else {
+            assert_eq!(by_series, by_time, "{what}: by series");
+        }
     }
+}
+
+/// Checks the rollups before and after the refresh that follows `edit`. Gives how many rows it computed.
+async fn rows_computed_after(edit: &Edit, by: RefreshBy, expired: bool) -> u64 {
+    let case = format!("{}, expired: {expired}, by {by}", edit.what);
+    let store = refreshed(&[12, 11, 10, 0]).await;
+    let by = by.to_string();
+    for (name, _) in WIDTHS {
+        let rollup = reopen(&store).table(&format!("iot.{name}")).await.unwrap();
+        rollup.set_properties(&[("rollup-refresh-by", Some(by.as_str()))]).await.unwrap();
+    }
+    crate::flush().await;
+    assert!(!reads_raw_rows(&store).await && unused(&store).await.is_empty(), "{case}");
+    edit.make(&store).await;
+    append_one(&store).await;
+    if expired {
+        expired_by_timelake(&store).await;
+    }
+    check_answers(&store, &case).await;
+    let why = unused(&store).await;
+    assert_eq!(why.len(), 3, "{case}: {why:?}");
+    assert!(why.iter().all(|w| w.contains("rows of iot.r were deleted or overwritten")), "{case}: {why:?}");
+    let day = reopen(&store).table("iot.r_day").await.unwrap().info().await.unwrap().rollup.unwrap();
+    assert!(day.problem.is_some_and(|p| p.contains("Its next refresh")), "{case}");
+
+    let report = refresh_only(&store).await;
+    assert_eq!((report.rollups_refreshed, report.partitions_taken_for_dropped.len()), (3, 0), "{case}");
+    check_buckets(&store, &case).await;
+    assert_eq!(unused(&store).await, Vec::<String>::new(), "{case}");
+    assert!(!reads_raw_rows(&store).await, "{case}");
+    check_answers(&store, &case).await;
+    let day = reopen(&store).table("iot.r_day").await.unwrap();
+    assert!(day.last_value_index().is_some(), "{case}");
+    assert_eq!(refresh_only(&store).await.rollups_refreshed, 0, "{case}");
+    report.rollup_rows
 }
 
 /// Another program expired snapshots, so nothing tells what they changed: all buckets are computed again. A table that
@@ -798,7 +830,7 @@ async fn a_rollup_takes_no_deleted_rows_from_another() {
     let hours = stored(&store, "r_hour").await;
 
     let refreshed = store.fork();
-    refresh(&reopen(&refreshed), &"iot.r_day".parse().unwrap(), None, RollupRefresh::Always).await.unwrap();
+    refresh(&reopen(&refreshed), &"iot.r_day".parse().unwrap(), None, RollupRefresh::Always, None).await.unwrap();
     crate::flush().await;
     let created = store.fork();
     let (name, width) = WIDTHS.iter().find(|(name, _)| *name == "r_day").unwrap();
@@ -826,7 +858,9 @@ async fn an_append_before_the_record_of_a_drop_can_be_rolled_back() {
     let mut record = store.hold(Op::Put, &format!("iot/r/metadata/v{}.metadata.json", t.version() + 1));
     let lake = reopen(&store);
     let refreshing =
-        tokio::spawn(async move { refresh(&lake, &"iot.r_hour".parse().unwrap(), None, RollupRefresh::Always).await });
+        tokio::spawn(
+            async move { refresh(&lake, &"iot.r_hour".parse().unwrap(), None, RollupRefresh::Always, None).await },
+        );
     record.arrived().await;
     append_without_index(&t, &[batch(&[(days_ago(11) + HOUR / 2, 1, 1.0)])]).await;
     record.release();
@@ -1025,36 +1059,44 @@ async fn compaction_by_another_program_is_no_change() {
     check_answers(&store, "compacted by another program").await;
 }
 
+/// Another program deletes the readings of a file from 11 days ago by a file with deletes, and then compacts both.
+pub(super) async fn compacted_with_deletes(store: &Arc<FaultyStore>, partitioned: bool) {
+    let t = reopen(store).table("iot.r").await.unwrap();
+    let files = t.files().await.unwrap();
+    let file = files.iter().find(|f| file_partition(&f.data_file) == Some(day(11))).unwrap().clone();
+    let deleted = snapshot_with_deletes(&t, &file, partitioned).await;
+    let compaction = Change::Replace { removed: vec![file], added: vec![], sequence_numbers: vec![] };
+    let (t, _) = commit(&t, compaction, HashMap::new(), Uploads::default()).await.unwrap();
+    by_another_program(&t, |metadata| {
+        let current = metadata["current-snapshot-id"].clone();
+        let next = json!(deleted["sequence-number"].as_i64().unwrap() + 1);
+        let snapshots = metadata["snapshots"].as_array_mut().unwrap();
+        let compaction = snapshots.iter_mut().find(|s| s["snapshot-id"] == current).unwrap();
+        compaction["parent-snapshot-id"] = deleted["snapshot-id"].clone();
+        compaction["sequence-number"] = next.clone();
+        snapshots.push(deleted);
+        metadata["last-sequence-number"] = next;
+    })
+    .await;
+}
+
 /// A file with deletes takes rows out of other files, and the program that wrote it later compacts both. The time of
 /// the rows is that of the file's partition, or any if it is in none.
 #[tokio::test]
 async fn rows_of_a_file_with_deletes_leave_their_buckets() {
     for partitioned in [true, false] {
         let store = refreshed(&[12, 11, 10, 0]).await;
-        let t = reopen(&store).table("iot.r").await.unwrap();
-        let files = t.files().await.unwrap();
-        let file = files.iter().find(|f| file_partition(&f.data_file) == Some(day(11))).unwrap().clone();
-        let deleted = snapshot_with_deletes(&t, &file, partitioned).await;
-        let compaction = Change::Replace { removed: vec![file], added: vec![], sequence_numbers: vec![] };
-        let (t, _) = commit(&t, compaction, HashMap::new(), Uploads::default()).await.unwrap();
-        by_another_program(&t, |metadata| {
-            let current = metadata["current-snapshot-id"].clone();
-            let next = json!(deleted["sequence-number"].as_i64().unwrap() + 1);
-            let snapshots = metadata["snapshots"].as_array_mut().unwrap();
-            let compaction = snapshots.iter_mut().find(|s| s["snapshot-id"] == current).unwrap();
-            compaction["parent-snapshot-id"] = deleted["snapshot-id"].clone();
-            compaction["sequence-number"] = next.clone();
-            snapshots.push(deleted);
-            metadata["last-sequence-number"] = next;
-        })
-        .await;
+        compacted_with_deletes(&store, partitioned).await;
         let case = format!("partitioned: {partitioned}");
         check_answers(&store, &case).await;
         assert_eq!(unused(&store).await.len(), 3, "{case}");
         let raw = reopen(&store).table("iot.r").await.unwrap();
         let rollup = reopen(&store).table("iot.r_hour").await.unwrap();
         let def = Definition::of(&rollup).unwrap();
-        let outdated = outdated(&raw, &raw.files().await.unwrap(), (&rollup, &def)).await.unwrap().buckets;
+        let search = search_for(&raw, [&def]);
+        let mut by_time = Found::new(&raw, (&rollup, &def), &search, None).unwrap();
+        let files = raw.files().await.unwrap();
+        let outdated = outdated(&raw, &files, (&rollup, &def), &mut by_time).await.unwrap().buckets;
         let day = days_ago(11)..days_ago(10);
         assert_eq!(outdated.as_deref(), partitioned.then_some(std::slice::from_ref(&day)), "{case}");
         refresh_only(&store).await;

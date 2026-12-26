@@ -30,6 +30,7 @@ use datafusion::prelude::{cast, coalesce, ident, lit};
 use timelake_format::rollup::FunctionFamily;
 
 use super::PLANNING_REUSE;
+use super::among::changes_of;
 use super::gaps;
 use super::outside::outside;
 use super::provider::{Kind, TimelakeProvider, scan_under};
@@ -629,7 +630,7 @@ fn read_query(a: &Aggregate) -> Option<Query<'_>> {
     if !joins.iter().all(|(_, on)| on.iter().all(|(l, _)| on_key(l))) {
         return None;
     }
-    let (from, to, key_filters) = split_filters(filters, &keys, &time)?;
+    let (from, to, key_filters) = split_filters(filters, &keys, &time, width)?;
     Some(Query { table, time, width, keys, aggregates, from, to, key_filters, key_joins: joins })
 }
 
@@ -670,12 +671,20 @@ fn grouping<'a>(group_expr: &'a [Expr], time: &str) -> Option<(Option<i64>, Hash
 
 /// A query's filters as inclusive bounds (µs) on the time column, and the filters on grouping
 /// columns `keys`; `None` if one is neither.
-fn split_filters<'a>(filters: Vec<&'a Expr>, keys: &HashSet<&str>, time: &str) -> Option<(i64, i64, Vec<&'a Expr>)> {
+fn split_filters<'a>(
+    filters: Vec<&'a Expr>,
+    keys: &HashSet<&str>,
+    time: &str,
+    width: Option<i64>,
+) -> Option<(i64, i64, Vec<&'a Expr>)> {
     let (mut from, mut to) = (i64::MIN, i64::MAX);
     let mut key_filters = vec![];
     for f in filters {
         let columns = f.column_refs();
-        if !columns.is_empty() && columns.iter().all(|c| keys.contains(c.name.as_str())) {
+        let of_key = |name: &str| keys.contains(name);
+        // What changed in whole buckets of the query is in whole rows of a rollup, too.
+        let of_changes = changes_of(f).is_some_and(|c| width == Some(c.width()) && c.keys().all(of_key));
+        if of_changes || !columns.is_empty() && columns.iter().all(|c| of_key(&c.name)) {
             if !key_filters.contains(&f) {
                 key_filters.push(f);
             }
@@ -881,7 +890,11 @@ fn rollup_rows(
         builder = builder.filter(outside(bucket, gone))?;
     }
     for f in &q.key_filters {
-        builder = builder.filter(unqualified((*f).clone())?)?;
+        let f = unqualified((*f).clone())?.transform(|e| match e {
+            Expr::Column(c) if c.name == q.time => Ok(Transformed::yes(ident(&candidate.def.bucket))),
+            other => Ok(Transformed::no(other)),
+        })?;
+        builder = builder.filter(f.data)?;
     }
     for (right, on) in &q.key_joins {
         // The left expressions over the rollup's columns, qualified so they can't be the right side's.

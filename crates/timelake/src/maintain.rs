@@ -106,6 +106,7 @@ async fn maintain_rows(
     let (mut newest, expired) = if opts.retention { expiring(table, opts).await? } else { (table.clone(), vec![]) };
     let refreshed = refresh_all(&newest, opts, &expired).await;
     (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
+    report.rollup_rows_by_series = refreshed.by_series;
     report.rollup_rows_skipped += refreshed.skipped;
     behind.failed = refreshed.failed;
     if let Some(FirstRecord { table: recorded, refilled }) = refreshed.recorded {

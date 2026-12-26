@@ -81,7 +81,7 @@ pub use contract::{
 };
 pub use types::IcebergType;
 pub use value::{
-    AutoBool, AutoMaintainBy, Compression, CompressionCodec, FloatEncoding, ReadDedupStrategy, SeriesOrder,
+    AutoBool, AutoMaintainBy, Compression, CompressionCodec, FloatEncoding, ReadDedupStrategy, RefreshBy, SeriesOrder,
 };
 pub use version::FormatVersion;
 
@@ -201,6 +201,10 @@ pub mod property {
     /// On a rollup: inline maintenance of the raw table refreshes the rollup once its last refresh
     /// is this old, or `off`.
     pub const ROLLUP_REFRESH_INTERVAL: &str = "timelake.rollup-refresh-interval";
+    /// Rollups: whether a refresh computes the series that changed or all of them.
+    pub const ROLLUP_REFRESH_BY: &str = "timelake.rollup-refresh-by";
+    /// Rollups: a refresh doesn't write the rows that are stored already.
+    pub const ROLLUP_SKIP_EQUAL_ROWS: &str = "timelake.rollup-skip-equal-rows";
     /// How long the Timelake reader uses a table version without checking for a newer one.
     pub const VERSION_CHECK_INTERVAL: &str = "timelake.version-check-interval";
     /// How long a commit keeps trying while other writers commit first.

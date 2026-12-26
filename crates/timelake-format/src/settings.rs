@@ -24,8 +24,8 @@ use crate::ingest_state::Stored;
 use crate::keys::KeyIds;
 use crate::name::TableName;
 use crate::value::{
-    AutoBool, AutoMaintainBy, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder,
-    SettingValue, describe,
+    AutoBool, AutoMaintainBy, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, RefreshBy,
+    SeriesOrder, SettingValue, describe,
 };
 use crate::{Chunk, FormatError, FormatVersion, Result, parse_duration, parse_duration_or_off};
 
@@ -693,6 +693,27 @@ pub static SETTINGS: &[Setting] = &[
                       refresh is this old. `off` leaves it to `timelake maintain` and `REFRESH MATERIALIZED ROLLUP`.",
     },
     Setting {
+        name: "rollup-refresh-by",
+        kind: Kind::one_of::<RefreshBy>(),
+        default: DefaultValue::Value("auto"),
+        levels: &[Level::Table],
+        since: "unreleased",
+        description: "On a rollup: what a refresh computes again. `series`: the series that got, lost, or changed rows, \
+                      in the buckets in which they did. `time`: all series, in all buckets from the oldest to the \
+                      newest row of each new file. `auto`: like `series`, but all series of a bucket in which at least \
+                      a quarter of them changed. The rollup is the same either way.",
+    },
+    Setting {
+        name: "rollup-skip-equal-rows",
+        kind: Kind::Boolean,
+        default: DefaultValue::Value("false"),
+        levels: &[Level::Table],
+        since: "unreleased",
+        description: "On a rollup: a refresh reads the stored rows of what it computes, and writes only those that \
+                      differ. Worth it if many readings arrive more than once, since a refresh then often gives what \
+                      is there already.",
+    },
+    Setting {
         name: "float-encoding",
         kind: Kind::one_of::<FloatEncoding>(),
         default: DefaultValue::Value("dictionary"),
@@ -949,6 +970,8 @@ mod tests {
             property::ROLLUP_CREATED_AFTER,
             property::ROLLUP_SOURCE_UUID,
             property::ROLLUP_REFRESH_INTERVAL,
+            property::ROLLUP_REFRESH_BY,
+            property::ROLLUP_SKIP_EQUAL_ROWS,
             property::VERSION_CHECK_INTERVAL,
             property::COMMIT_TIMEOUT,
             property::DATA_PAGE_ROWS,
@@ -961,7 +984,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 54, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 56, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

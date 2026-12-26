@@ -6,14 +6,14 @@ status: done
 updated: 2026-12-26
 versions: [0.5.0, 0.7.0, unreleased]
 related: [12, 28, 30, 31]
-issues: [15, 136, 616]
+issues: [15, 136, 616, 638]
 ---
 
 # 27. Materialized rollups
 
 **Done** · updated 2026-12-26 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 12](0012-late-data-and-dedup.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md)
-· decision records: [A rollup that another program rewrote is out of use until it is created again](decisions/0021-rollup-out-of-use.md), [New rows can land in objects before they are committed, off by default](decisions/0041-landing-objects.md)
+· decision records: [A rollup that another program rewrote is out of use until it is created again](decisions/0021-rollup-out-of-use.md), [New rows can land in objects before they are committed, off by default](decisions/0041-landing-objects.md), [A refresh computes only the series that changed](decisions/0049-refresh-by-series.md)
 
 ## Summary
 
@@ -79,7 +79,37 @@ its summary the raw table snapshot it reflects: `timelake.rollup-source-snapshot
 (that snapshot's sequence number), carried forward by the rollup's own compaction. No format change: older Timelake
 versions read a rollup as a plain table and don't refresh it.
 
-**Refresh.** The changed buckets are those covered by the time bounds of the raw table's live data files with a data
+**Refresh.** A refresh computes the series that changed, in the buckets in which they did (#638,
+[why](decisions/0049-refresh-by-series.md)). `crates/timelake/src/changes.rs` holds such changes, and `changes/find.rs`
+finds them, for rollups and for anything else that is derived from a table.
+- **New rows:** the keys and times of the rows in files that came after the recorded sequence number. If a compaction wrote
+  a file, its snapshot says which files it took, and the new ones among those are read instead, back to the appends.
+- **Rows that another program changed:** for each commit that replaced files, the rows that it took out and those that it
+  added are summed up by series and bucket, as hashes of the values that matter to the rollups. Where the sums differ, the
+  bucket changed. So does one in which another copy of a reading can win now, although all rows are still there. A row
+  that was written again counts as later than a copy in a file that stayed. And copies from different commits that were
+  written again in one count as equally late.
+- **All series** of a time count as changed if nothing tells which: files with deletes, expired snapshots, or the counts of
+  a rollup that don't fit. "Unknown" never means "nothing". Both kinds are joined before anything is computed, so a bucket
+  is written once.
+- **Once a quarter of the rows in a file's buckets are new,** by the number of rows and the times of files, these buckets
+  are computed for all series, and the file isn't read. That covers readings in order, an hour that is sent twice, and
+  merged files whose snapshots have expired.
+- **Once a quarter of the series changed in a bucket,** all of it is computed, and so are the buckets beside it in which
+  an eighth did. How many series there are is in the last-value index of the rollup.
+- **Deletes by another program** from files with a quarter of the rows in their buckets or more go by time: the files with
+  the old buckets have to be written again in any case. Corrections, which leave as many rows, go by series.
+- What changed is held in at most 64 MB. Beyond that, whole buckets are computed.
+- **After expiry,** a merged file with new rows counts whole: all of its series, in all buckets that it has rows of.
+- **The maintenance report** says how many of the computed rows are from series that changed alone
+  (`rollup_rows_by_series`). The others are from whole buckets.
+- `rollup-refresh-by` is `auto` (this), `series` (never whole buckets), or `time`: the way until 0.7.0, which the rest of
+  this section describes. The first refresh, and one after a rollback, go by time as well.
+- `rollup-skip-equal-rows` compares what was computed with the stored rows, and writes only those that differ. Off by
+  default.
+- Rollups that are refreshed in one run share what was found.
+
+**By time,** the changed buckets are those covered by the time bounds of the raw table's live data files with a data
 sequence number above the recorded one. Compaction keeps the newest data sequence number of the files it merges
 ([spec 19](0019-compaction.md)), so rewritten files whose rows the rollup already reflects don't count as changed; retention's deletes don't
 either, so a rollup keeps history the raw table has dropped. The changed buckets are recomputed from the raw table
@@ -548,3 +578,5 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 - 2026-12-25: a refresh gives a rollup's columns the wider types that the raw table's got (#522).
 - 2026-12-26: `first_value` and `last_value` are only answered with all of the rollup's keys. In 0.7.0, over several
   series, they could come from the wrong one.
+- 2026-12-26: a refresh computes only the series that changed, in the buckets in which they did (#638); settings
+  `rollup-refresh-by` and `rollup-skip-equal-rows`.

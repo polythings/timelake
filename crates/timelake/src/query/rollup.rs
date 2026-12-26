@@ -16,6 +16,7 @@ use datafusion::logical_expr::{Aggregate as AggregateNode, Expr, LogicalPlan};
 use datafusion::prelude::{DataFrame, SessionContext, ident, lit};
 use futures::StreamExt;
 
+use super::among::among;
 use super::dedup::overlapping_groups;
 use super::outside::outside;
 use super::provider::{Kind, TimelakeProvider, scan_under};
@@ -26,10 +27,13 @@ use crate::error::{Error, Result};
 use crate::footer;
 use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, complement};
-use crate::rollup::{Aggregate, Definition, RollupFunction};
+use crate::rollup::{Aggregate, Definition, Part, RollupFunction};
 use crate::table::{LiveEntry, Table};
 use timelake_format::rollup::{FunctionFamily, GapFunction};
 use timelake_format::rows::align_batch;
+
+/// How many values of a key column a refresh looks for in the bounds of files and row groups, at most.
+const MAX_VALUES: usize = 1000;
 
 /// The width of `date_bin(width, <time>)` (`time_bucket` is its alias) in microseconds: a fixed
 /// width and the default origin. `None` for any other expression.
@@ -170,12 +174,7 @@ pub(crate) async fn refresh_session(
 
 /// The buckets of rollup `def` computed from `raw`, for the rows in `ranges` (all rows for `None`):
 /// the bucket, the keys, then the aggregates.
-pub(crate) fn rollup_frame(
-    ctx: &SessionContext,
-    raw: &Table,
-    def: &Definition,
-    ranges: Option<&[Range<i64>]>,
-) -> Result<DataFrame> {
+pub(crate) fn rollup_frame(ctx: &SessionContext, raw: &Table, def: &Definition, part: &Part) -> Result<DataFrame> {
     let time = raw
         .contract()
         .time_column
@@ -186,14 +185,8 @@ pub(crate) fn rollup_frame(
         return Err(Error::invalid(format!("{}.{time} must be a microsecond timestamp", raw.name())));
     };
     let mut df = ctx.read_table(Arc::new(TimelakeProvider::data(raw.clone())))?;
-    if let Some(ranges) = ranges {
-        let at = |t: i64| time::timestamp_literal(t, tz.clone());
-        let predicate = ranges
-            .iter()
-            .map(|r| ident(&time).gt_eq(at(r.start)).and(ident(&time).lt(at(r.end))))
-            .reduce(Expr::or)
-            .unwrap_or_else(|| lit(false));
-        df = df.filter(predicate)?;
+    if let Some(filter) = in_part(part, &time, tz.as_ref())? {
+        df = df.filter(filter)?;
     }
     let bucket = datafusion::functions::datetime::date_bin()
         .call(vec![lit(time::micros_interval(def.width)), ident(&time)])
@@ -202,6 +195,41 @@ pub(crate) fn rollup_frame(
     let aggregates =
         def.aggregates.iter().map(|a| Ok(aggregate_expr(a, &time)?.alias(&a.name))).collect::<Result<Vec<_>>>()?;
     Ok(df.aggregate(group, aggregates)?)
+}
+
+/// What tells the rows of `part` apart, in a table with the time in column `time`. `None` if it is all of them.
+fn in_part(part: &Part, time: &str, tz: Option<&Arc<str>>) -> Result<Option<Expr>> {
+    let mut filter = part.range.as_ref().map(|range| is_in(range, time, tz.cloned()));
+    let mut and = |more: Expr| filter = Some(filter.take().map_or(more.clone(), |filter| filter.and(more)));
+    if let Some(changes) = &part.among {
+        // Only these can skip files, row groups, and pages.
+        for (key, values) in changes.few_values(MAX_VALUES)? {
+            and(ident(key).in_list(values.into_iter().map(|v| Expr::Literal(v, None)).collect(), false));
+        }
+        and(among(changes, time));
+    }
+    Ok(filter)
+}
+
+/// The `columns` of the rows of `rollup` that a refresh compares with those it computes for `part`.
+pub(crate) async fn stored_rows(rollup: &Table, part: &Part, columns: &[&str]) -> Result<Vec<RecordBatch>> {
+    let (time, tz) = time_of(rollup)?;
+    let mut rows = data(rollup, true)?;
+    if let Some(filter) = in_part(part, &time, tz.as_ref())? {
+        rows = rows.filter(filter)?;
+    }
+    let columns: Vec<_> = columns.iter().map(|c| ident(*c)).collect();
+    Ok(rows.select(columns)?.collect().await?)
+}
+
+/// The columns `keys`, the time, and the columns `values` of the rows in the data files of `table` that have a time,
+/// copies too.
+pub(crate) async fn keys_times_and(table: &Table, keys: &[&str], values: &[&str]) -> Result<SendableRecordBatchStream> {
+    let (time, _) = time_of(table)?;
+    let columns = keys.iter().copied().chain([time.as_str()]).chain(values.iter().copied());
+    let columns: Vec<_> = columns.enumerate().map(|(i, c)| ident(c).alias(format!("c{i}"))).collect();
+    let rows = data(table, false)?.filter(ident(&time).is_not_null())?;
+    Ok(rows.select(columns)?.execute_stream().await?)
 }
 
 /// How many rows of `table` are older than `until` (µs since the epoch).
