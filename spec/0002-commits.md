@@ -373,6 +373,10 @@ each starts from the newest version that the lake object has seen.
   steps waits for a turn only when it commits.
 - **The time a commit waits** counts for its `commit-timeout`. When that is up, it makes one attempt without a turn, so
   no commit fails that wouldn't have failed without the queue. The error of one that loses then says how long it waited.
+- **The refresh of a rollup** is one commit, so it takes one turn, and it waits for none while it has one. It says which
+  files go and what the rollup reflects then, which is only right on the rows that it was made from. So it compares those
+  with the newest version after its wait, before the first attempt. If another refresh has finished meanwhile, it gives
+  the turn back and starts again.
 - **A commit that ends** in any way (an error, a panic, or cancelled by its caller) gives its turn back.
 - **A queue that doesn't move for 5 seconds** is left by those behind, which form a new one. The commit that held them up
   races with them then. It may be slow, keep losing to other processes, or belong to a runtime that nobody drives any

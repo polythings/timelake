@@ -118,9 +118,7 @@ A refresh recomputes the buckets that the raw table's new data files cover since
 - **Maintain.** `timelake maintain` and `Table.maintain()` refresh every rollup of the table, before retention drops partitions (`--no-rollups`, `rollups=False` to skip).
 - **Now.** `REFRESH MATERIALIZED ROLLUP iot.readings_1h` brings one rollup up to date and returns the rows it took.
 
-Late data is handled the same way: a reading for last week makes its bucket count as changed until the next refresh recomputes it. A bucket that the raw table has dropped rows of is not recomputed: it stays as it was computed from all of them. The reading is not added to it either, because nothing tells whether the bucket has it already. The same goes for rows you write again for that time, such as a backfill after the retention was removed: queries on the raw table see them, and a rollup only has them if you create it again. `REFRESH` returns the number of such rows as `rows_skipped`, and the maintenance report as `rollup_rows_skipped`, which also counts rows that retention dropped before any refresh saw them. Both go by the files: if compaction has merged such rows with rows the rollup has, those count too, and the number is too high. A refresh that stops halfway leaves the rollup's record of what it reflects where it was, so the next one recomputes the same buckets. If the raw table is rolled back to an earlier snapshot, its rollups aren't used until the next refresh, which computes them again. Buckets of partitions that the raw table has dropped stay as they are, also if the rollback brings those partitions back: later readings for that time are in queries on the raw table, but not in the rollup, and count in `rows_skipped`. That also works when the snapshots in between have expired, except if other programs, or Timelake 0.7.0 and older, did both the rollback and the expiry: then create the rollups again.
-
-Timelake 0.7.0 and older drop partitions without a record of it. The first maintenance with a later version finds out [how far they did](/docs/upgrading#tables-with-a-retention-and-rollups).
+Late data is handled the same way: a reading for last week makes its bucket count as changed until the next refresh recomputes it. A bucket that the raw table has dropped rows of is not recomputed: it stays as it was computed from all of them. The reading is not added to it either, because nothing tells whether the bucket has it already. The same goes for rows you write again for that time, such as a backfill after the retention was removed: queries on the raw table see them, and a rollup only has them if you [create it again](#after-rows-were-deleted). `REFRESH` returns the number of such rows as `rows_skipped`, and the maintenance report as `rollup_rows_skipped`, which also counts rows that retention dropped before any refresh saw them. Both go by the files: if compaction has merged such rows with rows the rollup has, those count too, and the number is too high. A refresh that stops halfway leaves the rollup's record of what it reflects where it was, so the next one recomputes the same buckets. If the raw table is rolled back to an earlier snapshot, its rollups aren't used until the next refresh, which [replaces their buckets](#after-rows-were-deleted). Buckets of partitions that the raw table has dropped stay as they are, also if the rollback brings those partitions back: later readings for that time are in queries on the raw table, but not in the rollup, and count in `rows_skipped`. That also works when the snapshots in between have expired, except if other programs, or Timelake 0.7.0 and older, did both the rollback and the expiry: then create the rollups again.
 
 ### A rollup that can't be refreshed
 
@@ -133,9 +131,26 @@ If no refresh will work, as for a rollup with `time_weighted_mean` from 0.7.0, t
 
 A rollup that has all rows of a partition doesn't keep it, and neither does one that is only refreshed on request (`refresh_interval = 'off'`) in the maintenance after an append. If a listed name is another table by now, not a rollup of this one, maintenance leaves it alone.
 
+### After rows were deleted
+
+Another program can delete or overwrite rows of the raw table. A rollup still has them in its buckets, so queries on the raw table stop using it. The next refresh computes the buckets of that time again and replaces them. A bucket without any row left goes.
+
+- **Until the refresh,** queries on the raw table read its rows, which takes longer. `EXPLAIN` has a row `unused_rollups` that names the rollup and the reason, and so does `timelake info` on the rollup.
+- **What counts as a change:** snapshots with the operation `overwrite`, and those with `delete` that aren't from Timelake's retention. Compaction (`replace`) by another program changes no rows.
+- **Which buckets:** those of the time that the changed files cover. If a file has neither time bounds nor a partition, all buckets are computed again.
+- **Buckets of dropped partitions stay** as they are, also if some of their rows had been deleted. The same goes for a bucket that is wider than a partition and has lost only its first days: a query on the raw table reads the rows that are left, and the rollup keeps the whole bucket.
+- **After the snapshots have expired,** the table remembers which time was changed (`changed-rows` in the [settings](/docs/settings)). So does another engine's expiry through Timelake's REST catalog. One that writes to the bucket itself doesn't write that down. Then all buckets are computed again, but for those whose rows the raw table can have dropped.
+- **If nothing tells whether rows were dropped or deleted, their buckets stay.** That is so if another program expired the snapshots without Timelake's REST catalog, and the raw table's oldest days are missing by then or have fewer rows than the rollup counts. It is also so if it deleted whole files of the oldest days, such as all files of a device, in a table without a [last-value index](/docs/concepts#last-value-index): Timelake 0.7.0's retention can look the same. The maintenance report names the last such partition in `partitions_taken_for_dropped`, once, and earlier ones that are there or that rows are known to have been deleted from. From then on, `timelake info` on the rollup says from before which time no refresh changes buckets (`kept_before_ms` in Python).
+
+**To compute buckets again that stay,** for example to get a deleted device out of them, drop the rollup and create it again. That is right if their rows were deleted, or if the raw table has all rows of that time again, as after a backfill. The new rollup has no bucket of a time that the raw table has no rows of. If you need those of the other devices, copy the old rollup's rows to another table first ([#575](https://github.com/polythings/timelake/issues/575) is about a way without that).
+
+A refresh is one commit, whatever it adds or replaces. Someone who reads the rollup table itself sees it as it was before the refresh or as it is after it.
+
+Timelake 0.7.0 and older don't notice deleted rows, neither in queries nor in a refresh: see [Upgrading](/docs/upgrading#rollups-and-other-programs).
+
 ### Rollups from Timelake 0.7.0 and older
 
-A table with rollups from 0.7.0 or older has no record of what its retention dropped. Before this version first drops partitions of such a table, it looks for that in the rollups, also with `--no-rollups`. If one of them can't be read, the partitions stay until the next run, and the error says so.
+Timelake 0.7.0 and older drop partitions without a record of it. The first maintenance with a later version finds out [how far they did](/docs/upgrading#tables-with-a-retention-and-rollups), also with `--no-rollups`. If a rollup can't be read, retention drops nothing until the next run, and the error says so.
 
 In four cases, a rollback of the raw table still costs rollups the buckets of dropped partitions, and nothing says so:
 
@@ -233,7 +248,7 @@ narrowest rollups are refreshed first. On the industrial benchmark (30 days, 1,0
 DROP MATERIALIZED ROLLUP [IF EXISTS] iot.readings_1h;
 ```
 
-This removes the rollup from the raw table's `rollups` setting and deletes the table. Dropping the raw table leaves its rollups in place.
+This removes the rollup from the raw table's `rollups` setting and deletes the table. Dropping the raw table leaves its rollups in place, with the rows they have. If you then create a table with the same name, the old rollups don't take its rows, and `REFRESH` on them fails. Drop them and create them again, or keep them as tables. For a rollup from Timelake 0.7.0 or older, that goes once a later version has refreshed it. Until then, a refresh deletes the old rows.
 
 ## From Python
 

@@ -41,6 +41,7 @@ def cases() -> Iterator[compat.Cases]:
         *((kind, ["changed-maintained"]) for kind in ("corrected", "deleted-expired", "rolled-back")),
         ("deleted-all", ["changed-again"]),
         *((kind, ["kept-changed"]) for kind in ("deleted-history-week", "rewritten-history-half")),
+        ("deleted-history-day", ["kept-changed-dropped"]),
         ("renamed", ["changed-held"]),
         ("wider", ["changed-both"]),
         ("wider-value", ["changed-both"]),
@@ -295,6 +296,16 @@ def test_a_bucket_goes_on_if_a_release_replaced_it_or_no_row_of_it_was_dropped()
     assert history.replaced.keys() == {first, second}
 
 
+def test_a_late_reading_makes_no_bucket_of_a_day_that_was_dropped_before_a_refresh() -> None:
+    history = compat_retention.History(compat_retention.DAY)
+    kept = history.maintain(compat_retention.readings(0), "medium")
+    seen = {key: row for key, row in history.buckets.items() if key[0] >= history.dropped}
+    assert len(seen) < len(history.buckets)
+    history.go_on(seen, kept, damaged=True)
+    history.maintain([*kept, *compat_retention.late(1)], "none")
+    assert history.buckets == seen
+
+
 def test_late_readings_are_behind_the_bucket_of_36_hours_that_a_cut_drops() -> None:
     history = compat_retention.History(compat_retention.ACROSS)
     history.maintain(compat_retention.readings(0), "medium")
@@ -423,9 +434,9 @@ def test_a_known_issue_explains_only_what_follows_from_it(
 @pytest.mark.parametrize(
     ("where", "got", "want", "issue"),
     [
-        ("main: deleted-day, arrow: changed, check days", [ONE_DAY, OTHER_DAY], [ONE_DAY], 374),
-        ("main: deleted-day, arrow: changed, check days", [ONE_DAY], [ONE_DAY, OTHER_DAY], 0),
-        ("main: deleted-day, arrow: changed, check days", [OTHER_DAY], [ONE_DAY], 0),
+        ("release: deleted-day, arrow: changed, check days", [ONE_DAY, OTHER_DAY], [ONE_DAY], 374),
+        ("release: deleted-day, arrow: changed, check days", [ONE_DAY], [ONE_DAY, OTHER_DAY], 0),
+        ("release: deleted-day, arrow: changed, check days", [OTHER_DAY], [ONE_DAY], 0),
         ("main: rekeyed, arrow, changed-back-merged: changed back, check count", [{"n": 3}], [{"n": 2}], 407),
         ("main: rekeyed, arrow, changed-back-merged: changed back, check count", [{"n": 1}], [{"n": 2}], 0),
         ("main: rekeyed, arrow, changed-back: changed back, check count", [{"n": 3}], [{"n": 2}], 0),
@@ -540,7 +551,13 @@ SHOWN = {
     407: ("rekeyed", "arrow", "changed-back-merged", shown("main", "changed back, check count", OTHER, ONE)),
     290: ("no-total", "arrow", "changed-refreshed", shown("main", "changed, check latest", None, ONE)),
     366: ("no-total", "arrow", "changed", shown("release", "changed, check latest", None, ONE)),
-    374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
+    374: ("deleted-day", "arrow", "changed-maintained", shown("release", "changed, check days", OTHER, None)),
+    "days without a reading count as dropped": (
+        "deleted-all",
+        "arrow",
+        "changed-maintained",
+        shown("main", "changed, check rollup table", OTHER, None),
+    ),
     372: ("numbers", "arrow", "cached", compat.Problem("release's client", "check rows", NO_KEYS)),
     370: ("history-day", "arrow", "kept-late", shown("main", "unrecorded, check days", OTHER, ONE)),
     "a drop by the last release after the record": (

@@ -41,8 +41,10 @@ class MaintainReport(TypedDict):
 
     ``more_to_compact`` says compaction left files a later run merges: a group of more files than one merge reads
     was merged in parts. ``files_unmatched`` has the files compaction left alone because it can't match their columns
-    with the table's for certain. ``partitions_taken_for_dropped`` names partitions that count as dropped although they
-    are there: Timelake 0.7.0 or older dropped them, by what the rollups count, and rows arrived for them later.
+    with the table's for certain. ``partitions_taken_for_dropped`` names partitions that count as dropped although
+    nothing says so. Either Timelake 0.7.0 or older dropped them, by what the rollups count, and rows arrived for them
+    later. Or the snapshots that show who removed rows have expired: then these are the last one that can have been
+    dropped, and the earlier ones that are there or that rows are known to have been deleted from.
     ``rows_dropped`` counts the rows of the files that retention dropped, also those that a later row for the same
     series and time had replaced. ``rollup_rows_skipped`` counts rows that rollups will never have, since retention
     dropped them or the rest of their bucket before a refresh saw them. It goes by the files, so rows that they do have
@@ -208,13 +210,16 @@ class SnapshotInfo(TypedDict):
 class RollupInfo(TypedDict):
     """What a table is a rollup of: the raw table, and the bucket width such as ``"1h"``.
 
-    ``problem`` says why no query uses the rollup and no refresh extends it. Another program renamed or replaced a
-    column it is made from, or one of its own, or wrote to the rollup so that nothing tells which buckets it has to
-    keep. Or the raw table can't be read.
+    Buckets that begin before ``kept_before_ms`` stay as they were computed, since the raw table has dropped rows of
+    them, or can have. ``problem`` says why no query uses the rollup. The next refresh mends it if another program
+    deleted or overwrote rows of the raw table, or that was rolled back. It can't if another program renamed or replaced
+    a column that the rollup is made from, or one of its own, or wrote to the rollup so that nothing tells which buckets
+    it has to keep, or if the raw table can't be read.
     """
 
     source: str
     bucket: str
+    kept_before_ms: int | None
     problem: str | None
 
 

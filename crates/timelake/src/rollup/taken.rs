@@ -13,8 +13,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use iceberg::spec::{Operation, SnapshotRef};
+use timelake_format::changed_rows::{OldRows, oldest_left};
 use timelake_format::settings::PREFIX;
-use timelake_format::summary;
 use tokio::sync::{Mutex, OnceCell};
 
 use super::partition_times;
@@ -209,27 +209,23 @@ impl<'a> Taken<'a> {
     }
 
     /// Whether another program than Timelake made `snapshot`, with its `files`, from `parent`, by a delete that took
-    /// out `gone`. A release after 0.7.0 leaves an entry of its own in each snapshot. A drop by 0.7.0 or older shows by
-    /// what it can't do:
-    /// - It keeps the last-value index if the snapshot before has one. No other program does. So a delete that loses it
-    ///   is another program's. There is often none to lose: a commit of another program loses it, as does a compaction
-    ///   by the shared writer of 0.7.0, and later appends don't make a new one.
-    /// - It takes all files that the partitions past the retention have when it begins. If another commit comes first,
-    ///   it tries again with the same ones. So it can leave files behind that are newer than all it takes, but none
-    ///   that is as old as one of them. Compaction doesn't change that: it gives a file the sequence number of the
-    ///   newest that it replaces, and if it replaces one that the drop is to take, the drop fails.
+    /// out `gone`: its summary says so, or it left a file that a retention would have taken as well ([`oldest_left`]).
     fn is_by_another(
         &self,
         parent: &SnapshotRef,
         gone: &[(&LiveEntry, Range<i64>)],
         (snapshot, files): (&SnapshotRef, &[LiveEntry]),
     ) -> bool {
-        let has_index = |s: &SnapshotRef| s.summary().additional_properties.contains_key(summary::LAST_VALUE_INDEX);
-        let last = gone.iter().map(|(_, times)| times.start).max();
-        let newest = gone.iter().map(|(f, _)| f.sequence_number).max();
-        let was_there = |f: &LiveEntry| Some(f.sequence_number) <= newest;
-        let is_rest = |f: &LiveEntry| was_there(f) && times(self.raw, f).is_some_and(|t| Some(t.start) <= last);
-        !by_timelake(snapshot) && (has_index(parent) || files.iter().any(is_rest))
+        let (said, before) = (snapshot.summary(), &parent.summary().additional_properties);
+        match OldRows::after(said.operation.as_str(), &said.additional_properties, Some(before)) {
+            OldRows::Kept | OldRows::Dropped => false,
+            OldRows::Changed => true,
+            OldRows::Removed => {
+                let last = gone.iter().map(|(_, times)| times.start).max();
+                let left = files.iter().filter_map(|f| Some((times(self.raw, f)?.start, f.sequence_number)));
+                oldest_left(gone.iter().map(|(f, _)| f.sequence_number), left).is_some_and(|first| Some(first) <= last)
+            }
+        }
     }
 }
 
@@ -246,9 +242,12 @@ fn by_timelake(snapshot: &SnapshotRef) -> bool {
 #[cfg(test)]
 pub(super) mod tests {
     use arrow::record_batch::RecordBatch;
+    use arrow::util::pretty::pretty_format_batches;
     use serde_json::{Value, json};
     use timelake_format::iceberg::{ManifestContent, ManifestFile, read_manifest_list, write_manifest_list};
+    use timelake_format::{property, summary};
 
+    use super::super::Reflects;
     use super::super::tests::{
         DAY, create_rollup, day_number, days, days_ago, maintain, maintain_with, stored, without_record,
     };
@@ -257,8 +256,7 @@ pub(super) mod tests {
     use crate::ranges::FAR;
     use crate::storage::Uploads;
     use crate::testing::{
-        FaultyStore, answer, away_from_midnight, change_metadata, faulty_lake, new_files, no_maintenance, opts, reopen,
-        schema,
+        FaultyStore, answer, change_metadata, faulty_lake, made_once, new_files, no_maintenance, opts, reopen, schema,
     };
     use crate::write::file_partition;
     use crate::{MaintainOptions, Session, TableOptions};
@@ -275,7 +273,12 @@ pub(super) mod tests {
         rollups: &[(&str, &str)],
         rows: &[RecordBatch],
     ) -> Arc<FaultyStore> {
-        away_from_midnight().await;
+        let key = rows.iter().map(|rows| pretty_format_batches(std::slice::from_ref(rows)).unwrap().to_string());
+        let key = format!("refreshed_rollups {rollups:?} {}", key.collect::<Vec<_>>().join("\n"));
+        made_once(key, Box::pin(make_refreshed_rollups(rollups, rows))).await
+    }
+
+    async fn make_refreshed_rollups(rollups: &[(&str, &str)], rows: &[RecordBatch]) -> Arc<FaultyStore> {
         let (lake, store) = faulty_lake();
         let options = TableOptions { chunk: Some("1d".parse().unwrap()), ..opts() };
         let mut t = lake.create_table("iot.r", &schema(), options).await.unwrap();
@@ -299,9 +302,72 @@ pub(super) mod tests {
         store
     }
 
-    /// Refreshes the rollups, and leaves the files of the table as they are.
+    /// 0.7.0 refreshes the rollups, and doesn't notice that rows are gone. So for as long, all snapshots say that they
+    /// only append, and records say that those that have expired did, and that nothing was dropped. The files of the
+    /// table stay as they are.
+    ///
+    /// The real 0.7.0 leaves buckets alone after an expiry, too, as long as the oldest snapshot left still names its
+    /// parent. PyIceberg takes that name away. Then 0.7.0 computes everything again, as after a rollback.
+    ///
+    /// Without new files it commits nothing, so a rollup still reflects what it did.
     pub(in super::super) async fn refresh(store: &Arc<FaultyStore>) {
-        maintain_with(store, MaintainOptions { compact: false, index: false, ..Default::default() }).await.unwrap();
+        let raw = reopen(store).table("iot.r").await.unwrap();
+        let (files, mut has_new) = (raw.files().await.unwrap(), false);
+        for name in &raw.contract().rollups {
+            let rollup = raw.lake().table(name).await.unwrap();
+            let after = Reflects::of(&rollup).and_then(Reflects::sequence);
+            has_new |= files.iter().any(|f| Some(f.sequence_number) > after);
+        }
+        if !has_new {
+            return;
+        }
+        let mut operations: HashMap<i64, Value> = HashMap::new();
+        let mut records = [(property::CHANGED_ROWS, None), (property::DROPPED_BEFORE, None)];
+        for restore in [false, true] {
+            let t = reopen(store).table("iot.r").await.unwrap();
+            change_metadata(&t, |metadata| {
+                if !restore {
+                    let changed = json!({ "from": 0, "to": i64::MAX, "snapshot": last_expired(metadata) });
+                    let dropped = (-FAR).div_euclid(1000);
+                    (records[0].1, records[1].1) = (Some(json!(changed.to_string())), Some(json!(dropped.to_string())));
+                }
+                let properties = metadata["properties"].as_object_mut().unwrap();
+                for (name, record) in &mut records {
+                    *record = match record.take() {
+                        Some(record) => properties.insert(name.to_string(), record),
+                        None => properties.remove(*name),
+                    };
+                }
+                for snapshot in metadata["snapshots"].as_array_mut().into_iter().flatten() {
+                    let id = snapshot["snapshot-id"].as_i64().unwrap();
+                    let said = &mut snapshot["summary"]["operation"];
+                    if let (true, Some(operation)) = (restore, operations.remove(&id)) {
+                        *said = operation;
+                    } else {
+                        operations.insert(id, std::mem::replace(said, json!("append")));
+                    }
+                }
+            })
+            .await;
+            crate::flush().await;
+            if !restore {
+                maintain_with(store, MaintainOptions { compact: false, index: false, ..Default::default() })
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    /// The snapshot that the oldest one left of the current one's history came from, or -1 if it names none.
+    fn last_expired(metadata: &Value) -> i64 {
+        let id = |snapshot: &Value, name: &str| snapshot[name].as_i64();
+        let snapshots = metadata["snapshots"].as_array().into_iter().flatten();
+        let parents: HashMap<_, _> = snapshots.map(|s| (id(s, "snapshot-id"), id(s, "parent-snapshot-id"))).collect();
+        let mut last = id(metadata, "current-snapshot-id");
+        while let Some(parent) = parents.get(&last) {
+            last = *parent;
+        }
+        last.unwrap_or(-1)
     }
 
     pub(in super::super) async fn append(store: &Arc<FaultyStore>, rows: RecordBatch) {

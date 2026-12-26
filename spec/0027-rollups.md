@@ -64,26 +64,34 @@ DROP MATERIALIZED ROLLUP [IF EXISTS] iot.readings_1m;
 - Aggregates: `count(*)`, `count(x)`, `sum`, `min`, `max`, `avg`, and `first_value` / `last_value` ordered by the
   time column. Unaliased outputs get names like `avg_value` and `bucket`.
 - Grouping only by series-key columns keeps a row in the same group when a newer write of it replaces it ([spec 12](0012-late-data-and-dedup.md)), so
-  appending recomputed buckets is enough: nothing ever has to be taken out of a rollup.
+  for rows that are added, appending recomputed buckets is enough. Only rows that are taken out of the raw table can leave
+  a group empty, and its bucket has to go then.
 - `WITH` takes the rollup table's `retention`, `chunk_interval` (default: day for buckets under an hour, else month)
   and `refresh_interval`, and any other table setting.
 
-**Storage.** A rollup is an ordinary Timelake table: time column `bucket`, series key the grouping columns, dedup on,
-no insertion-time column. Its properties hold the definition, which Timelake manages:
-`timelake.rollup-source` (the raw table), `timelake.rollup-bucket` (the width) and `timelake.rollup-aggregates`
-(JSON: output name, function, column). `timelake.rollup-created-after` says since when (below). The raw table lists its rollups in `timelake.rollups`. Every snapshot of the
-rollup records in its summary the raw table snapshot it reflects: `timelake.rollup-source-snapshot` and
-`timelake.rollup-source-sequence` (that snapshot's sequence number), carried forward by the rollup's own compaction.
-No format change: older Timelake versions read a rollup as a plain table and don't refresh it.
+**Storage.** A rollup is an ordinary Timelake table: time column `bucket`, series key the grouping columns, dedup on, no
+insertion-time column. Its properties hold the definition, which Timelake manages: `timelake.rollup-source` (the raw
+table), `timelake.rollup-bucket` (the width) and `timelake.rollup-aggregates` (JSON: output name, function, column).
+`timelake.rollup-source-uuid` says which table with the raw table's name it is, and `timelake.rollup-created-after`
+since when (both below). The raw table lists its rollups in `timelake.rollups`. Every snapshot of the rollup records in
+its summary the raw table snapshot it reflects: `timelake.rollup-source-snapshot` and `timelake.rollup-source-sequence`
+(that snapshot's sequence number), carried forward by the rollup's own compaction. No format change: older Timelake
+versions read a rollup as a plain table and don't refresh it.
 
 **Refresh.** The changed buckets are those covered by the time bounds of the raw table's live data files with a data
 sequence number above the recorded one. Compaction keeps the newest data sequence number of the files it merges
 ([spec 19](0019-compaction.md)), so rewritten files whose rows the rollup already reflects don't count as changed; retention's deletes don't
 either, so a rollup keeps history the raw table has dropped. The changed buckets are recomputed from the raw table
-(read with dedup on), a window of at least a day at a time, and appended to the rollup, about a million rows per
-commit, the last commit recording the new raw snapshot. Dedup on read keeps the newest copy of each bucket, and the
-rollup's own compaction removes the rest. A refresh that fails halfway leaves the old record in place, so the next
-one recomputes the same buckets.
+(read with dedup on), a window of at least a day at a time, and written to the rollup in parts of about a million rows.
+Dedup on read keeps the newest copy of each bucket, and the rollup's own compaction removes the rest.
+- **A refresh is one commit** (#405), the first build of a rollup too. It brings the files of all parts and records the
+  new raw snapshot, so readers see the rollup from before the refresh or from after it. Until 0.7.0, each part was a
+  commit, and the last one had the record. If the refresh stopped in between and the raw table was rolled back then,
+  buckets of rows that were gone stayed in the rollup: the record fitted, and nothing said which ones they were.
+  - It holds the rows of one part in memory, and the end of each of its files. The ends of earlier parts are sent first.
+  - If it fails, it deletes the files it wrote, unless it can't tell whether its commit got through. If its process ends,
+    they stay in the store until orphan files are deleted (#50). The grace period there has to be longer than the longest
+    refresh.
 - `timelake maintain` and `REFRESH MATERIALIZED ROLLUP` refresh every time. Inline maintenance after an append
   refreshes a rollup once its last refresh is older than `timelake.rollup-refresh-interval` (default 1 minute, `off`
   for never), so a busy table doesn't commit to its rollups on every append.
@@ -130,6 +138,9 @@ one recomputes the same buckets.
     come. A drop ended after the start of each rollup's newest such bucket, and not after the end of one that had all rows,
     so of the ends the record is the earliest one after the latest start. A bucket that the next partition cuts has rows
     from after the gap too. It counts if the bucket before it was dropped as well: retention goes from the oldest on.
+  - It ends later if a commit in the table's history shows that a retention dropped partitions no refresh had seen. The
+    rollups have no buckets of them, and a late reading makes none: its value alone would be wrong for the day. Once that
+    commit has expired, nothing shows it, and such a reading makes a bucket.
   - A refresh that meets a late reading before there is a record looks for partitions dropped after it, in all rollups of
     the table and before the first of them is refreshed, and records them. If the reading is older than the retention, it
     takes the reading's own partition for dropped as well when it has no older file.
@@ -165,11 +176,12 @@ one recomputes the same buckets.
       loses 15. It needs the counts of each device from the rollup and from the files, so it isn't built.
     - A commit from before the rollup's last refresh counts, too, since 0.7.0 doesn't notice that rows are gone. Only
       files from up to that refresh count as those of the partition, since the rollup has no others.
-    - A commit can be a drop by 0.7.0 if it says that it only deletes, unless one of two things shows another program.
-      It lost the last-value index, which 0.7.0 keeps. Or it left a file that is as old as one it took, by their
-      sequence numbers, in the same partition or an older one. A drop takes all files that are there when it begins, but
-      if another commit comes first, it leaves that one's. Many tables have no index to lose: compaction by the shared
-      writer of 0.7.0 loses it, and later appends make no new one.
+    - A commit can be a drop by 0.7.0 if it says that it only deletes, unless one of three things shows another program.
+      It has an entry that Iceberg's libraries write and Timelake doesn't. It lost the last-value index, which 0.7.0
+      keeps. Or it left a file that is as old as one it took, by their sequence numbers, in the same partition or an
+      older one. A drop takes all files that are there when it begins, but if another commit comes first, it leaves that
+      one's. Many tables have no index to lose: compaction by the shared writer of 0.7.0 loses it, and later appends make
+      no new one.
     - A snapshot whose list of manifests is gone, or a data file that only it has, tells nothing.
     - The look reads the manifest list of each snapshot back to the oldest such commit, and each manifest once. Without
       a commit of another program that can have taken rows out, it reads nothing.
@@ -208,9 +220,9 @@ one recomputes the same buckets.
   - The rule for deletes has a model of its own, `crates/timelake/src/rollup/histories.rs`: random histories of one or
     two old days in one bucket, with two devices, late readings, copies, deletes, files written anew, expiry, and
     refreshes, compactions, and drops by 0.7.0, some of them with late readings committed meanwhile. Of 300,000, 66,658
-    had readings that 0.7.0 had dropped and that only the rollup had left. The rule took 15 of them for ones with
-    deletes, all by the third case above. It would be 2,932 if any file left behind showed another program. In 94,360,
-    nothing was dropped, but the rollup had deleted readings. It took 14,140 of them for ones with drops. The tests run
+    had readings that 0.7.0 had dropped and that only the rollup had left. The rule took 3 of them for ones with
+    deletes, all by the third case above. It would be 492 if any file left behind showed another program. In 94,360,
+    nothing was dropped, but the rollup had deleted readings. It took 19,668 of them for ones with drops. The tests run
     histories of each kind through the engine, which has to decide as the model does.
   - A table gets its record with its first rollup: nothing was dropped that a rollup has. Only until a table with rollups
     from 0.7.0 or older has one are late readings that compaction merged with older rows left out of buckets past the
@@ -230,15 +242,97 @@ one recomputes the same buckets.
   for buckets longer than one. If neither divides the other, as with 7-hour buckets and day partitions, it has to cover
   the whole bucket and the refresh interval. It is checked when the rollup is created, and when the retention or the
   interval changes.
-- Of two refreshes at once, the later commit wins each bucket, and its record names the raw snapshot those rows
-  reflect, so any bucket changed after that snapshot counts as changed again. Some orders still go wrong, as with a
-  rollback between the two, or commits in parts: #405.
+- Two refreshes at once are safe: one commits only while the record is the one it started from. The one that is too late
+  begins again at the new record, with the raw table as it is then, which may have been rolled back in between. The
+  other one has done the work up to its own version of the raw table, so usually little is left.
+- **Rows that are gone** (#374). Added rows show by their files. Rows that another program deleted or overwrote don't:
+  the files that are left can all be older than the last refresh, so the rollup looked up to date, and queries on the raw
+  table counted those rows. Row-level deletes and erasure ([spec 17](0017-deletes.md), [spec 18](0018-gdpr-erasure.md))
+  need the same three things: to notice it, to leave the rollup alone until a refresh, and to replace buckets.
+  - **The snapshots tell.** An `append` or a `replace` takes no row away. An `overwrite` does, and so does a `delete`, but
+    for the one that Timelake's retention commits. That one is told by its summary: every release since 0.8 writes an entry
+    of its own into each, and older ones carry over the last-value index. If there is neither, and the snapshot before
+    had no index, nothing tells. Then it counts from the first partition that was left: one with a file as old as those
+    that went, since late ones can come in while 0.7.0 drops partitions. An operation that isn't known counts as a
+    change. Row counts say nothing: an overwritten value doesn't change them.
+  - **Which time:** that of the files the snapshot added and removed, by their time bounds, else by their partition, and
+    for files with deletes that of the partition. If one of them has neither, any time can have changed. The same goes
+    for an expired `delete` that can have been a drop by 0.7.0: what it dropped isn't recorded.
+  - **After expiry, the table's `timelake.changed-rows` tells.** Expiry writes it in the commit that removes the
+    snapshots, in both writers and by the same function: for each such commit its sequence number and the times of its
+    files (one for files whose times meet), up to which commit this goes, and that one's snapshot. It reads the
+    manifests of expired snapshots anyway, to find their files. Of more than 16 times, the oldest become one, with what
+    is between them.
+    - The record begins with the first rollup of a table, or with the first maintenance after an upgrade, before anything
+      has expired. Otherwise the first gap wouldn't show.
+    - It is a property and no entry in the snapshot summary, which each commit would have to carry over: other programs
+      and older releases keep properties they don't know, and appends cost nothing.
+    - An engine's expiry through the REST catalog ([spec 32](0032-rest-catalog.md)) gets the same record from the
+      catalog.
+    - If the oldest snapshot doesn't follow the record's end, another program expired some without the catalog, and what
+      they did isn't known. That counts as a change of any time. The ids tell: the snapshot names the last recorded one
+      as its parent. One that names none can be the table's first, which its sequence number (1) says. PyIceberg's
+      expiry takes the parent's name out of the oldest snapshot that it leaves. Then there is a gap, unless the record
+      began with that snapshot. What was recorded before a gap stays in the record.
+    - The numbers of commits to branches, and of ones that were rolled back, are missing in the history. A rollup can
+      reflect one of them, and the record then says that any time can have changed for it (`after`), but for no other.
+    - After a rollback the record can name a commit that is no longer in the history. Its time is then computed again
+      without need.
+  - **Routing** uses no rollup that a change came after, whatever time it was: until the refresh, each query reads the
+    raw rows. `EXPLAIN` then has a row `unused_rollups` with the reason, and `rollup.problem` in the rollup's `info`
+    says the same. That costs no request. So a `delete` whose summary doesn't tell who made it counts here, too, until a
+    refresh has looked at its files.
+  - **A refresh replaces the buckets of that time.** The rollup's files with such buckets go, and new files come with the
+    buckets computed from the raw table, and with the other buckets of the old files. It is one commit, an `overwrite`,
+    with those of added rows and the record. A reader never sees both copies of a bucket or neither, nor a rollup of
+    which one part is corrected and another isn't.
+    - The commit brings the last-value index of the files that are there afterwards, since a series can have lost its
+      newest bucket.
+    - If another process compacts the rollup meanwhile, other files have to go. The refresh looks them up again and
+      writes the buckets it keeps from them once more. What it computed stays right.
+    - Retention of the raw table waits for it, as it does for rows that a rollup lacks.
+  - **Buckets from before `timelake.dropped-before` stay,** also if some of the rows they are made from were deleted by
+    another program: computed again, they would lose the rows that retention has dropped. A bucket that this time cuts
+    stays as a whole, and queries on the raw table read its rows. Erasure will need more: see
+    [spec 18](0018-gdpr-erasure.md).
+  - **A refresh only takes out a bucket that it can't compute again if a record says that its rows were deleted.** If it
+    isn't known what changed, everything is computed again, but for the times whose rows retention can have dropped
+    without a record. Those are the oldest ones: partitions that are missing, and partitions that late readings have
+    begun again, which have fewer rows than the rollup counts. Their time is recorded as dropped, and their buckets stay.
+    Queries on the raw table are right in both cases, since they read its rows for that time.
+    - Rows can be missing for another reason, and then the buckets are computed: compaction took out copies, a reading
+      was written again, or a recorded commit deleted rows of that time. The count goes by distinct readings, and not by
+      values, since a reading can be written again without one.
+    - A retention takes all files of a partition, and the oldest partitions first. So a missing day in the middle was
+      deleted if an older partition has a file from before all files of later times. If that file is also from before the
+      rollup's last refresh, nothing was dropped since then from its partition on, and rows that are missing there were
+      deleted. It has to be a file that a retention takes: it has bounds of its rows' times, and they are in the
+      partition. Otherwise it shows nothing.
+    - A record of a deletion doesn't explain why a whole partition is gone: rows of it can have been deleted, and the
+      rest dropped later. So its buckets go only if all commits since the last refresh are known, and none of them can
+      be such a retention.
+    - If another program deleted the rows of the oldest partitions, and expired the snapshots that say so without the
+      REST catalog, the buckets stay with the deleted rows. The report names the last such partition
+      (`partitions_taken_for_dropped`), once, with the earlier ones that are there or that a record says rows were
+      deleted from, and `info` on the rollup has the time up to which buckets stay (`kept_before_ms`). To compute them
+      again, create the rollup again ([#575](https://github.com/polythings/timelake/issues/575): a way that keeps the
+      buckets of other series). The same goes for a dropped day whose rows are all written again.
+    - The same if it deleted whole files of the oldest partitions in a table without a last-value index, and newer files
+      of them stay, also if the snapshots or the record tell of it: a retention of 0.7.0 can have done that.
+  - **From an earlier release.** 0.7.0 and older refresh a rollup as if no row had been deleted. A rollup without field
+    ids (see below) was written by one of them last, so the first refresh looks at all changes that the snapshots and
+    the record tell of, not only at those after the last refresh. For commits from before the record it compares counts:
+    where the rollup's `count(*)` isn't the number of rows in the raw table's files, that time is computed again. It is a
+    partition, or a bucket if that is wider. If neither divides the other, it is the shortest time that both divide, such
+    as three days for buckets of 36 hours in partitions of a day. With partitions of a month and buckets that don't
+    divide a day, there is none, and all buckets are computed again. That finds deleted rows, but not overwritten ones,
+    and nothing if the rollup has no `count(*)`. Such a rollup keeps the rows, and one that is created from it gets them,
+    so all of them have to be dropped before the first is created again, as the upgrade guide says. Rows that were written twice and not merged yet cost a computation
+    without need. As long as 0.7.0 goes on writing to the rollup, each refresh looks again.
 - If the recorded raw snapshot is no longer in the history of the raw table's current snapshot (a rollback past it),
-  the rollup may hold rows the raw table no longer has. Routing skips it, and the next refresh starts it over: it
-  removes the buckets, records that the rollup reflects nothing, and computes them again.
-  - Buckets from before `timelake.dropped-before` stay (#307): the raw table can't give them again. Where one file has
-    buckets of both kinds, those that stay are appended again before the file goes, so a refresh that stops in between
-    has lost nothing.
+  the rollup may hold rows the raw table no longer has. Routing skips it, and the next refresh replaces its buckets, in the
+  same way as those of deleted rows, but of all time.
+  - Buckets from before `timelake.dropped-before` stay (#307): the raw table can't give them again.
   - Without that record, all partitions past the retention count as dropped, since late readings can have begun them
     again. The age of their files doesn't tell: a table can have been empty when the late readings came, and compaction
     or another program can have written the files of all other partitions anew. So the buckets there keep rows that the
@@ -283,11 +377,13 @@ one recomputes the same buckets.
     same reading, can make up for those that were dropped. In a model of random orders of commits by all kinds of
     programs, each of these rules lost buckets. The one above lost none in 30,000, nor in 12,000 with rollbacks to
     snapshots of any branch.
-  - The number, and the record of a refresh, are those of one raw table. If that is dropped and created again under its
-    name, they say nothing about the new one: #427.
-  - The first commit of a new rollup says that it reflects nothing, if there are more. So one whose first refresh stopped
-    isn't taken for such a rollup. The next refresh computes all its buckets, also those of late readings for dropped
-    partitions. One that starts over says the same, but that one is in the raw table's list.
+- **A raw table that is dropped and created again under its name** (#427) isn't the one that the rollup has rows of. Its
+  snapshots and sequence numbers say nothing about the rollup, and a refresh took the old rows for rolled back and deleted
+  them. Dropping the raw table leaves its rollups in place, for the history they have. So a rollup has the raw table's
+  UUID (`timelake.rollup-source-uuid`), as a property, since other programs keep those. If the table has another UUID, a
+  refresh fails, and the rollup is out of use until it is created again.
+  - A rollup from 0.7.0 or older gets the property with its first refresh, in a commit of its own. Until then, the raw
+    table's list of its rollups tells: a new table doesn't have this one on it.
 - **Columns that are others now** (#292). A definition names columns, and Iceberg tells them apart by field id: another
   program can rename a column, or swap two names. So a refresh records the ids behind the names in the snapshot summary,
   next to `timelake.rollup-source-snapshot`, in the form of `timelake.key-field-ids` ([spec 4](0004-table-contract.md)):
@@ -326,7 +422,7 @@ one recomputes the same buckets.
 - **A column with a wider type.** Iceberg lets a program make `long` of an `int`, `double` of a `float`, and give a
   decimal more digits, without touching the files. If that was done to a column of the raw table, the rollup's columns
   of it can't take every value any more. So the next refresh compares the types it computes with those of the rollup, and
-  gives the rollup's columns the wider ones in a commit of its own, before it appends.
+  gives the rollup's columns the wider ones in a commit of its own, before it writes.
 - **Rollbacks are written down** (#334). The walk back from the current snapshot ends where expiry has removed one, and
   then nothing tells whether the recorded snapshot was before that or was rolled back. So `timelake.rolled-back` has the
   sequence numbers that rollbacks took out of the history, as ranges, such as `9-10`.
@@ -385,7 +481,8 @@ series, too. A rollup that stored the time of its first and last reading could a
 (a `GROUP BY time_bucket` over the changed buckets) is routed like any query to the table's other rollups, leaving out
 the one being refreshed. Refreshes go from the narrowest bucket to the widest, so a daily rollup is computed from an
 up-to-date hourly or minute one. IIoT small: creating a daily rollup 5.2 s from the raw table, 1.8 s with a 1-minute
-rollup.
+rollup. A rollup isn't computed from one that can have rows from before the record of changed rows (above), as after an
+upgrade from 0.7.0: it would keep them, since only the other one's next refresh looks for them.
 
 #### Time ranges without a bucket, and which rollup (built 2026-10-19)
 
@@ -416,7 +513,6 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 
 ## Open questions and issues
 
-- [#15](https://github.com/polythings/timelake/issues/15) Rollups: refresh rules (overwrite buckets, ignore compaction and retention, check lag vs retention)
 - [#136](https://github.com/polythings/timelake/issues/136) Rollups: what the first versions leave out
 - [#616](https://github.com/polythings/timelake/issues/616) Rollups: store the time of a bucket's first and last value, to answer them over several series
 
@@ -442,6 +538,9 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 - 2026-12-24: rollbacks are recorded, so that rollups notice them after expiry (#334).
 - 2026-12-24: the first record sees partitions that were dropped and have late rows again, by what rollups count, and
   `timelake upgrade` writes it (#370).
+- 2026-12-24: rows that another program deleted or overwrote leave the rollups: routing doesn't use one until its next
+  refresh, which replaces the buckets. Expiry records what the snapshots tell (#374). A refresh is one commit, so that one
+  that stops leaves nothing (#405). With that, all three rules of #15 hold.
 - 2026-12-25: a refresh gives a rollup's columns the wider types that the raw table's got (#522).
 - 2026-12-26: `first_value` and `last_value` are only answered with all of the rollup's keys. In 0.7.0, over several
   series, they could come from the wrong one.

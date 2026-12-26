@@ -587,7 +587,7 @@ async fn a_shared_append_leaves_the_retention_to_the_one_whose_turn_it_is() {
         let mut o = opts();
         o.properties.insert(property::AUTO_MAINTAIN_BY.into(), by.into());
         let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
-        let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+        let today = common::today();
         let rows = |time| [batch(time, 1, 1, 1, |_, _| 1.0)];
         let (t, _) = t.append(&rows(today - 60 * DAY), no_maintenance()).await.unwrap();
         let t = t.set_properties(&[("retention", Some("30d"))]).await.unwrap();
@@ -776,7 +776,7 @@ async fn retention_keeps_recent_rows_in_an_old_partition() {
     use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
     use timelake_format::rows::{latest_of_sorted, sort_and_split};
 
-    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+    let today = common::today();
     for shared in [false, true] {
         let (dir, lake) = temp_lake();
         let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
@@ -823,7 +823,7 @@ async fn shared_compaction_leaves_partitions_past_the_retention() {
 
     let (dir, lake) = temp_lake();
     let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
-    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+    let today = common::today();
     let host = EngineHost::new(&lake);
     let mut state = TableState::load(&&host, t.location()).await.unwrap();
     for (i, age) in (0..).zip([60, 60, 2, 2]) {
@@ -2369,6 +2369,68 @@ async fn files_outside_the_store_expire_with_their_snapshot() {
     }
 }
 
+/// Expiry takes the snapshots away that show what another program did to rows. Both writers write down the time of those
+/// rows, in the commit that removes the snapshots. What Timelake's retention dropped isn't a change. A `delete` that
+/// nothing tells from a drop by 0.7.0 is one of any time, since nobody can look at its files any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_writers_record_what_expired_snapshots_changed() {
+    use serde_json::{Value, json};
+
+    const RECORD: &str = "timelake.changed-rows";
+    let today = common::today() / DAY;
+    let day = |age: i64| (today - age) * DAY;
+    let time = json!({ "start": day(9) / 1000, "end": day(9) / 1000 + 60_001 });
+    let (nothing, that_time) = (Value::Null, json!([{ "commit": 4, "time": time }]));
+    // Whether the snapshot and the one before it keep what Timelake writes in summaries, its operation, and what is
+    // recorded.
+    for (own, parent, operation, want) in [
+        (true, true, "delete", &nothing),
+        (false, true, "delete", &that_time),
+        (false, false, "delete", &json!([{ "commit": 4 }])),
+        (false, true, "overwrite", &that_time),
+        (true, true, "overwrite", &that_time),
+        (false, true, "replace", &nothing),
+    ] {
+        let case = format!("{operation}, own: {own}, parent: {parent}");
+        let mut records = vec![];
+        for shared in [false, true] {
+            let (dir, lake) = temp_lake();
+            let mut options = expiring(1, "off");
+            options.chunk = Some("1d".parse().unwrap());
+            let mut t = lake.create_table("iot.r", &schema(), options).await.unwrap();
+            for age in [9, 5, 1] {
+                t = t.append(&[batch(day(age), 2, 60_000_000, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+            }
+            let t = t.set_properties(&[("retention", Some("7d"))]).await.unwrap();
+            let o = MaintainOptions { compact: false, expire: false, ..MaintainOptions::default() };
+            assert_eq!(t.maintain(o).await.unwrap().1.partitions_dropped, 1);
+            timelake::flush().await;
+            edit_metadata(&dir, |metadata| {
+                let snapshots = metadata["snapshots"].as_array_mut().unwrap();
+                snapshots.sort_by_key(|s| std::cmp::Reverse(s["sequence-number"].as_i64()));
+                snapshots[0]["summary"]["operation"] = json!(operation);
+                for (snapshot, _) in snapshots.iter_mut().zip([own, parent]).filter(|(_, keep)| !keep) {
+                    snapshot["summary"].as_object_mut().unwrap().retain(|key, _| !key.starts_with("timelake."));
+                }
+            });
+            let t = reopen(&dir).table("iot.r").await.unwrap();
+            t.append(&[batch(day(1), 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap();
+            timelake::flush().await;
+            let report = expire(&dir, shared).await.unwrap();
+            assert_eq!(report.snapshots_expired, 4, "{case}, shared: {shared}");
+            let t = reopen(&dir).table("iot.r").await.unwrap();
+            // The version before has the snapshots, and no record yet.
+            assert_eq!(t.metadata().snapshots().count(), 1);
+            let mut record: Value = serde_json::from_str(&t.metadata().properties()[RECORD]).unwrap();
+            assert!(record.as_object_mut().unwrap().remove("snapshot").is_some());
+            assert_eq!(record["changes"], *want, "{case}, shared: {shared}");
+            assert_eq!((&record["from"], &record["to"]), (&json!(0), &json!(4)), "{case}, shared: {shared}");
+            records.push(record);
+        }
+        assert_eq!(records[0], records[1], "{case}");
+    }
+}
+
 /// A rollback leaves snapshots behind that were current until then. Their files wait from that
 /// moment, and what the snapshot rolled back to uses stays.
 #[tokio::test(flavor = "multi_thread")]
@@ -3269,9 +3331,8 @@ async fn both_writers_record_what_was_rolled_back() {
 async fn the_shared_retention_leaves_the_first_record_to_the_engine() {
     use timelake_format::maintain::maintain;
 
-    common::away_from_midnight().await;
     let (dir, lake) = temp_lake();
-    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+    let today = common::today();
     let dropped_before = async || reopen(&dir).table("iot.r").await.unwrap().contract().dropped_before;
     let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
     let sql = "CREATE MATERIALIZED ROLLUP iot.r_hour AS SELECT device, time_bucket(INTERVAL '1 hour', time) AS bucket,
@@ -3306,9 +3367,8 @@ async fn the_shared_retention_leaves_the_first_record_to_the_engine() {
 async fn a_rewritten_rollup_keeps_what_the_shared_retention_dropped() {
     use timelake_format::maintain::maintain;
 
-    common::away_from_midnight().await;
     let (dir, lake) = temp_lake();
-    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+    let today = common::today();
     let create = |name: &str, width: &str| {
         format!(
             "CREATE MATERIALIZED ROLLUP iot.{name} AS SELECT device, time_bucket(INTERVAL '{width}', time) AS bucket,

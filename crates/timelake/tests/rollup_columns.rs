@@ -408,7 +408,7 @@ async fn an_older_release_that_wrote_before_the_names_changed_does_no_harm() {
 async fn retention_waits_for_the_rollup_that_is_created_again() {
     let dir = lake_with_rollup().await;
     let path = dir.path();
-    let today = chrono::Utc::now().timestamp_micros() / DAY * DAY;
+    let today = common::today();
     append(path, readings(today, 60)).await;
     refresh(path).await.unwrap();
     change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
@@ -463,7 +463,7 @@ async fn a_rollback_and_other_names_come_together() {
         assert_eq!(scalar_i64(&session(open(path)), count).await, 360);
 
         change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
-        assert_eq!(problem(path).await, None);
+        assert!(problem(path).await.unwrap().ends_with("Its next refresh computes it again"));
         assert!(!routed(path, "max(value)").await);
         refresh(path).await.unwrap();
         assert!(routed(path, "max(value)").await);

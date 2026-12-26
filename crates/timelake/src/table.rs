@@ -49,6 +49,7 @@ pub(crate) struct TableVersion {
     location: String,
     number: u64,
     metadata: Arc<TableMetadata>,
+    /// Not in the table itself: it is large, and so would be every future that has a table.
     contract: Arc<Contract>,
     schema: SchemaRef,
     /// The live files, when known without reading manifests (from the head, or derived by a commit).
@@ -487,8 +488,7 @@ impl Table {
     /// it was again. And Timelake 0.7.0 and older chose a row's partition by the time column's name, which can have gone
     /// to another column.
     pub(crate) fn partitions_tell_times(&self) -> bool {
-        let contract = self.contract();
-        contract.other_partitionings.is_empty() && !contract.key_names_moved
+        self.contract().partitions_tell_times()
     }
 
     /// The partition of `file`, as the number of a time chunk. `None` if the table has no partitions. If they

@@ -307,7 +307,9 @@ written. An engine doesn't know the properties that say so, so the catalog adds 
 
 - which snapshots are out of the history (`timelake.rolled-back`), if snapshots go or `main` goes back;
 - the state of the ingestions that the version had to which `main` goes back (`timelake.ingest-state`);
-- the record of batch IDs (`timelake.batch-id-record`), with the IDs of the snapshots that go.
+- the record of batch IDs (`timelake.batch-id-record`), with the IDs of the snapshots that go;
+- which rows those snapshots deleted or replaced (`timelake.changed-rows`, [spec 27](0027-rollups.md)), so that the
+  rollups replace the buckets of that time.
 
 Files of batch IDs and last-value indexes that only those snapshots had are put on the list of a later expiry by
 Timelake, since the engine doesn't know them. Data files and manifests are the engine's to delete. Spark does it in the

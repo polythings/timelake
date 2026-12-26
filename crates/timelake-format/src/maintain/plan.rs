@@ -217,9 +217,11 @@ pub struct MaintainReport {
     pub files_dropped: usize,
     /// Rows in them, with those of a series and time that a later row had replaced.
     pub rows_dropped: u64,
-    /// The partitions that count as dropped although they are there: Timelake 0.7.0 or older dropped them without a
-    /// record, by what the rollups count, and rows arrived for them later. Their buckets in the rollups stay as they
-    /// are, and queries on the raw table read its rows. Only the run that begins the record names them.
+    /// The partitions that count as dropped by retention although nothing says so. Their buckets in the rollups stay as
+    /// they are, and queries on the raw table read its rows. Either rows arrived for them after Timelake 0.7.0 or older
+    /// dropped them, by what the rollups count. Or the snapshots that show who removed rows have expired: then these are
+    /// the last one that can have been dropped, and the earlier ones that are there or that rows are known to have been
+    /// deleted from. Only the run that records them names them.
     pub partitions_taken_for_dropped: Vec<String>,
     /// Rollups that took new rows.
     pub rollups_refreshed: usize,

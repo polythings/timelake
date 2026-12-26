@@ -766,6 +766,13 @@ ORDERS = {
         "release: open check append maintain check",
         "main: check maintain check",
     ),
+    "kept-changed-dropped": (
+        "main: create append maintain check",
+        "other: change",
+        "release: open cut:medium append maintain check",
+        "main: open check maintain check append maintain check",
+        "release: open check",
+    ),
     "kept-changed-first": (
         "main: create append maintain check",
         "other: change",
@@ -829,7 +836,9 @@ CI = (
     "changed-again",
     "kept",
     "kept-removed",
+    "kept-unseen",
     "kept-changed",
+    "kept-changed-dropped",
 )
 """The orders that CI runs with every kind of table: enough for each entry of ``KNOWN`` about this version to show."""
 
@@ -1222,10 +1231,11 @@ KNOWN = (
     Known(
         374,
         "a rollup keeps what was deleted",
-        "(main|release)$",
+        "release$",
         "deleted|corrected-device",
         "changed, (check (days|lowest|rollup)|rollup files)",
         counted_twice,
+        release=(0, 7, 0),
     ),
     Known(
         342,
@@ -1338,6 +1348,17 @@ KNOWN = (
         never,
         says=f".*{NO_KEYS}",
         release=(0, 7, 0),
+    ),
+    Known(
+        374,
+        "days without a reading count as dropped",
+        "main$",
+        "deleted-all$",
+        "changed, check rollup table$",  # not queries on the raw table
+        counted_twice,
+        orders="changed-(maintained|refreshed)$",
+        release=(0, 7, 0),
+        lasting=True,
     ),
     Known(
         370,

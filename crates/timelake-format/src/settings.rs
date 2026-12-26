@@ -18,6 +18,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::changed_rows::ChangedRows;
 use crate::history::RolledBack;
 use crate::ingest_state::Stored;
 use crate::keys::KeyIds;
@@ -127,6 +128,10 @@ pub enum Kind {
     KeyIds,
     /// Ranges of sequence numbers ([`RolledBack`]).
     SequenceRanges,
+    /// What expired commits did to rows, as JSON ([`ChangedRows`]).
+    ChangedRows,
+    /// The UUID of a table.
+    Uuid,
     /// The state of an ingestion, as JSON ([`crate::ingest_state`]).
     IngestState,
 }
@@ -141,7 +146,7 @@ impl Kind {
     pub fn check(self, value: &str) -> Result<()> {
         let s = value.trim();
         match self {
-            Self::Column | Self::HeadFormat | Self::Location => non_empty(s),
+            Self::Column | Self::HeadFormat | Self::Location | Self::Uuid => non_empty(s),
             Self::RollupAggregates => crate::rollup::parse_aggregates(s).map(drop),
             Self::Columns => list(s, non_empty, "must name a column"),
             Self::TableName => parses::<TableName>(s),
@@ -158,6 +163,7 @@ impl Kind {
             Self::Version => parses::<FormatVersion>(s),
             Self::KeyIds => parses::<KeyIds>(s),
             Self::SequenceRanges => parses::<RolledBack>(s),
+            Self::ChangedRows => parses::<ChangedRows>(s),
             Self::IngestState => parses::<Stored>(s),
         }
     }
@@ -180,8 +186,9 @@ impl fmt::Display for Kind {
             Self::HeadFormat => "codec name or none",
             Self::Version => "semantic version",
             Self::Location => "file location",
-            Self::RollupAggregates | Self::KeyIds | Self::IngestState => "JSON",
+            Self::RollupAggregates | Self::KeyIds | Self::ChangedRows | Self::IngestState => "JSON",
             Self::SequenceRanges => "ranges",
+            Self::Uuid => "UUID",
         })
     }
 }
@@ -760,6 +767,17 @@ pub static SETTINGS: &[Setting] = &[
                       and is computed again by its next refresh.",
     },
     Setting {
+        name: "changed-rows",
+        kind: Kind::ChangedRows,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "Which commits deleted or overwrote rows, and the time of those rows. The first rollup or the \
+                      first maintenance begins it, and snapshot expiry adds the snapshots it removes. A rollup last \
+                      refreshed before such a commit isn't used, and its next refresh computes its buckets of that \
+                      time again.",
+    },
+    Setting {
         name: "rollup-source",
         kind: Kind::TableName,
         default: DefaultValue::Unset("none"),
@@ -792,6 +810,15 @@ pub static SETTINGS: &[Setting] = &[
         description: "On a rollup: the sequence number of the raw table's snapshot when the rollup was created. After \
                       another program wrote to the rollup, it tells whether the raw table has a record of all \
                       partitions that were dropped since.",
+    },
+    Setting {
+        name: "rollup-source-uuid",
+        kind: Kind::Uuid,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "On a rollup: the UUID of the raw table it was made from. If that is dropped, a new table with \
+                      its name isn't taken for it.",
     },
     Setting {
         name: "key-field-ids",
@@ -913,11 +940,13 @@ mod tests {
             property::ROLLUPS,
             property::DROPPED_BEFORE,
             property::ROLLED_BACK,
+            property::CHANGED_ROWS,
             property::ROLLUP_ROUTING,
             property::ROLLUP_SOURCE,
             property::ROLLUP_BUCKET,
             property::ROLLUP_AGGREGATES,
             property::ROLLUP_CREATED_AFTER,
+            property::ROLLUP_SOURCE_UUID,
             property::ROLLUP_REFRESH_INTERVAL,
             property::VERSION_CHECK_INTERVAL,
             property::COMMIT_TIMEOUT,
@@ -931,7 +960,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 52, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 54, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

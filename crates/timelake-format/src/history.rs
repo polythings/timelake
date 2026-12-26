@@ -24,6 +24,14 @@ pub struct Commit {
     pub sequence: i64,
 }
 
+impl Commit {
+    /// Whether it is the first commit of its table. That it has no parent doesn't say so: PyIceberg takes the name of
+    /// the parent away once that has expired.
+    pub fn is_first(&self) -> bool {
+        self.parent.is_none() && self.sequence == 1
+    }
+}
+
 /// The sequence numbers that rollbacks took out of a table's history, as ranges: `9-10,15-20`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RolledBack(Vec<RangeInclusive<i64>>);
@@ -75,11 +83,10 @@ impl RolledBack {
             history.push(commit.sequence);
             (next, above) = (commit.parent, commit.sequence);
         }
-        // The first snapshot, or a table without one now: nothing older is in the history. Below one whose parent has
-        // expired, this can't be told.
-        let before = 0..=above - 1;
-        if next.is_none() && were_current.iter().any(|s| before.contains(s)) {
-            ranges.push(before);
+        // Below a snapshot whose parent has expired, this can't be told, also if it names none ([`Commit::is_first`]).
+        // A table without a snapshot has no history.
+        if current.is_none() && !were_current.is_empty() {
+            ranges.push(0..=last);
         }
         Self(without(merged(ranges), &history))
     }
@@ -178,8 +185,8 @@ mod tests {
         // To a snapshot that a tag kept, while 4 to 8 had expired: they are out too.
         let tagged = [(3, 2), (9, 8), (10, 9), (11, 3)];
         assert_eq!(updated("", &tagged, 11, &[9, 10, 3, 11]), "4-10");
-        // All snapshots replaced by a new first one.
-        assert_eq!(updated("", &[(1, 0), (2, 1), (3, 0), (4, 3)], 4, &[1, 2, 3, 4]), "0-2");
+        // Another program made a new first one, or its expiry took away the name of the parent of 3.
+        assert_eq!(updated("", &[(1, 0), (2, 1), (3, 0), (4, 3)], 4, &[1, 2, 3, 4]), "");
     }
 
     #[test]

@@ -128,7 +128,9 @@ class History:
     """Seconds of a bucket."""
     buckets: dict[Bucket, Row] = field(default_factory=dict)
     dropped: float = -math.inf
-    """Up to when partitions were dropped: a bucket that begins before that stays as it is."""
+    """Up to when partitions were dropped: a bucket that begins before that stays as it is. If no refresh had seen its
+    readings, there is none, and a late reading makes none: its value alone would be wrong for the bucket. The commit
+    that dropped the partition tells."""
     replaced: dict[Bucket, Row | None] = field(default_factory=dict)
     """Buckets of that time in which nothing is left to keep: the last release has replaced them, or none of their rows
     was dropped. What the rows in the table make of them is right as well: that is here."""
@@ -152,9 +154,6 @@ class History:
             now = buckets(rows, self.width)
             left = (key for key, row in found.items() if row == now.get(key) or row != self.buckets.get(key))
             self.replaced |= {key: None for key in left if key[0] < self.dropped}
-            # What no refresh saw before it was dropped is in neither table: nothing says that there was something.
-            ends = [start + self.width for start, _ in found if start < self.dropped]
-            self.dropped = min(self.dropped, max(ends, default=-math.inf))
         self.buckets = found
 
 

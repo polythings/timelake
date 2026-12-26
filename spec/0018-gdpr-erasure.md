@@ -3,14 +3,14 @@ number: 18
 title: GDPR erasure
 area: Writing
 status: planned
-updated: 2026-10-11
+updated: 2026-12-24
 versions: []
 related: [17, 35]
 ---
 
 # 18. GDPR erasure
 
-**Planned** · updated 2026-10-11 · milestones: [Data lifecycle](milestones/data-lifecycle.md), [Technical preview](milestones/technical-preview.md)
+**Planned** · updated 2026-12-24 · milestones: [Data lifecycle](milestones/data-lifecycle.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 17](0017-deletes.md), [spec 35](0035-multitenancy.md)
 
 ## Summary
@@ -42,7 +42,7 @@ A logical delete hides data but is not erasure: the bytes still exist in the ori
 | Location | Action |
 |----------|--------|
 | Raw tables, events table | Rewrite files; expire snapshots; delete orphans |
-| Rollups | Recompute affected buckets; delete per-subject rollup rows (aggregates across many subjects are generally not personal data) |
+| Rollups | Recompute affected buckets; delete per-subject rollup rows (aggregates across many subjects are generally not personal data). Open: buckets older than the raw table's data aren't computed again ([spec 27](0027-rollups.md)), so they keep the values of the erased subject. Erasure has to take those out by key ([#575](https://github.com/polythings/timelake/issues/575)) |
 | Hot tier | Delete/rewrite WAL segments; evict Valkey/DB keys |
 | Puffin indexes, bloom filters, sketches | Rebuild for rewritten files |
 | Catalog and reader caches | Invalidate; local caches have a bounded TTL |
@@ -69,10 +69,11 @@ A logical delete hides data but is not erasure: the bytes still exist in the ori
 
 ## Open questions and issues
 
-None open.
+- [#575](https://github.com/polythings/timelake/issues/575) Rollups: take a deleted series out of buckets that can't be computed again
 
 ## History
 
 - 2026-10-11: D8 accepted (SPEC.md §9.3); Q11 and Q13 resolved
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 14; specs regrouped one per feature, with milestones on the roadmap.
+- 2026-12-24: open: buckets older than the raw data keep an erased subject's values (from #374).

@@ -521,7 +521,7 @@ def test_rollups_from_sql(lake: timelake.Lake, table: timelake.Table) -> None:
     expected = [(0, 30.5, 60), (0, 90.5, 60), (1, 30.5, 60), (1, 90.5, 60)]
     assert [(r["device"], r["mean"], r["n"]) for r in hourly] == expected
     rollup = lake.table("iot.hourly").info()["rollup"]
-    assert rollup == {"source": "iot.readings", "bucket": "1h", "problem": None}
+    assert rollup == {"source": "iot.readings", "bucket": "1h", "kept_before_ms": None, "problem": None}
     assert table.info()["rollup"] is None
 
     # The same query on the raw table is answered from the rollup, with the same rows.

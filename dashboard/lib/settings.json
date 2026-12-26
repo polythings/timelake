@@ -531,6 +531,18 @@
     "default": {
       "unset": "none"
     },
+    "description": "Which commits deleted or overwrote rows, and the time of those rows. The first rollup or the first maintenance begins it, and snapshot expiry adds the snapshots it removes. A rollup last refreshed before such a commit isn't used, and its next refresh computes its buckets of that time again.",
+    "kind": "JSON",
+    "levels": [],
+    "name": "changed-rows",
+    "property": "timelake.changed-rows",
+    "since": "0.8.0",
+    "sql": "timelake.changed_rows"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
     "description": "On a rollup: the raw table it summarises.",
     "kind": "table name",
     "levels": [],
@@ -574,6 +586,18 @@
     "property": "timelake.rollup-created-after",
     "since": "0.8.0",
     "sql": "timelake.rollup_created_after"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "On a rollup: the UUID of the raw table it was made from. If that is dropped, a new table with its name isn't taken for it.",
+    "kind": "UUID",
+    "levels": [],
+    "name": "rollup-source-uuid",
+    "property": "timelake.rollup-source-uuid",
+    "since": "0.8.0",
+    "sql": "timelake.rollup_source_uuid"
   },
   {
     "default": {

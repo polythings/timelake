@@ -12,6 +12,7 @@ use timelake_format::commit::MAX_ATTEMPTS;
 use tokio::time::{Instant, Sleep};
 
 use super::*;
+use crate::background::OtherProcess;
 use crate::{Lake, TableName};
 
 /// An engine with the table that it is about to create: the metadata, with a snapshot for each row, and the files that it
@@ -583,6 +584,18 @@ async fn a_reservation_that_comes_too_late() {
 /// How often each thing happened in the random orders.
 type Seen = BTreeMap<&'static str, usize>;
 
+/// Runs `work` as a process of its own, and waits for its background writes. A drop first waits for those of its
+/// process, and in a test they can be the ones of other tests. The paused clock doesn't stand still for these, so the
+/// drop would come after everybody else, whatever the seed is.
+async fn in_own_process<T>(work: impl Future<Output = T>) -> T {
+    let work = async {
+        let done = work.await;
+        crate::flush().await;
+        done
+    };
+    OtherProcess::new().run(work).await
+}
+
 /// An engine that waits before each step.
 async fn slowly(engine: &Engine, store: &Arc<FaultyStore>, pauses: [Sleep; 3], case: &str) -> Result<Table, Error> {
     let (lake, mut table) = (reopen(store), None);
@@ -717,7 +730,7 @@ async fn writers_beside_a_drop_that_keeps_the_files_in_any_order() {
         let mut writers = vec![];
         for first in [1000, 2000, 3000, 4000] {
             let table = reopen(&store).table("iot.r").await.unwrap();
-            writers.push(append_slowly(Some(table), first, [(); 8].map(|()| pause(50))));
+            writers.push(in_own_process(append_slowly(Some(table), first, [(); 8].map(|()| pause(50)))));
         }
         store.set_random_latency(Duration::from_millis(100), seed);
         let (keep_at, purge_at) = (pause(1500), pause(6000));
@@ -741,15 +754,15 @@ async fn writers_beside_a_drop_that_keeps_the_files_in_any_order() {
         };
         let (appended, dropped, purged, next) = tokio::join!(
             futures::future::join_all(writers),
-            async {
+            in_own_process(async {
                 keep_at.await;
                 reopen(&fast).drop_table_keeping_files("iot.r").await
-            },
-            async {
+            }),
+            in_own_process(async {
                 purge_at.await;
                 if is_purged { reopen(&store).drop_table("iot.r").await } else { Ok(false) }
-            },
-            next,
+            }),
+            in_own_process(next),
         );
         for store in [&store, &fast] {
             store.set_latency(Duration::ZERO);
@@ -810,13 +823,13 @@ async fn everybody_at_once_in_any_order() {
         };
         let (first, second) = (steps(), steps());
         let (first, second, appended, purged, purged_again, dropped, own) = tokio::join!(
-            slowly(&engines[0], &store, first, &case),
-            slowly(&engines[1], &store, second, &case),
-            append_slowly(old.clone(), 100, pauses),
-            purge(purges[0], pause(1500)),
-            purge(purges[1], pause(1500)),
-            keep(pause(keeps_within)),
-            created_by_timelake(&store, pause(1500)),
+            in_own_process(slowly(&engines[0], &store, first, &case)),
+            in_own_process(slowly(&engines[1], &store, second, &case)),
+            in_own_process(append_slowly(old.clone(), 100, pauses)),
+            in_own_process(purge(purges[0], pause(1500))),
+            in_own_process(purge(purges[1], pause(1500))),
+            in_own_process(keep(pause(keeps_within))),
+            in_own_process(created_by_timelake(&store, pause(1500))),
         );
         store.set_latency(Duration::ZERO);
         crate::flush().await;

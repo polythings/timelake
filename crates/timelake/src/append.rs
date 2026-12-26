@@ -115,8 +115,8 @@ impl Table {
             paths.push(uri);
         }
         let maintains = opts.maintain.unwrap_or(self.contract().auto_maintain);
-        if maintains && self.contract().auto_maintain_by == AutoMaintainBy::OneAppend {
-            props.extend(Maintains::All.summary(newest));
+        if maintains {
+            props.extend(self.says_it_maintains(newest));
         }
         let committed = commit(self, Change::Append { files, latest, batch_ids }, props, uploads).await;
         if !matches!(&committed, Ok((_, info)) if !info.duplicate) && !matches!(committed, Err(Error::CommitUnknown(_)))
@@ -159,13 +159,32 @@ impl Table {
         rebase(self, None).await?.maintain_what_is_due(appended.clone()).await
     }
 
+    /// What the snapshot of a commit with rows up to `newest_time` says for the other writers, if the maintenance that is
+    /// due follows it.
+    pub(crate) fn says_it_maintains(&self, newest_time: Option<i64>) -> impl Iterator<Item = (String, String)> + use<> {
+        let one_append = self.contract().auto_maintain_by == AutoMaintainBy::OneAppend;
+        one_append.then(|| Maintains::All.summary(newest_time)).into_iter().flatten()
+    }
+
     /// [`Table::maintain_after`], on this version.
-    async fn maintain_what_is_due(&self, appended: Appended) -> Result<(Table, MaintainReport)> {
+    pub(crate) async fn maintain_what_is_due(&self, appended: Appended) -> Result<(Table, MaintainReport)> {
         let snapshots = self.metadata().snapshots();
         let commits = snapshots
             .map(|s| PastCommit::new(s.sequence_number(), s.timestamp_ms(), &s.summary().additional_properties));
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.maintain_this(MaintainOptions::inline(self.contract(), commits, appended, now_ms)).await
+    }
+
+    /// Writes `rows` to new data files as an append does, without a commit. Returns the newest row per series too.
+    pub(crate) async fn write_files(
+        &self,
+        rows: &[RecordBatch],
+        uploads: &Uploads,
+    ) -> Result<(Vec<DataFile>, Option<RecordBatch>)> {
+        let (schema, now) = (self.schema(), chrono::Utc::now().timestamp_micros());
+        let partitions = sort_and_split(&schema, self.contract(), rows, now)?;
+        let latest = timelake_format::rows::latest_of_sorted(&schema, self.contract(), &partitions)?;
+        Ok((self.write_partitions(partitions, uploads).await?, latest))
     }
 
     /// Which of the batches `ids` ([`AppendOptions::batch_ids`]) this version of the table has, as an append looks for
