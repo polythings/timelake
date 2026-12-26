@@ -25,7 +25,11 @@ jobs:
   rust:
     name: Rust (engine, CLI, Python bindings)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      # Most of the tests' time is spent in the dependencies, which come from the cache. Timelake's own crates would take
+      # longer to optimize at each change than their tests gain. Debug assertions and overflow checks stay on in both.
+      OPTIMIZE_DEPENDENCIES: profile.test.package."*".opt-level=1
     services:
       rustfs: # an S3-compatible server on localhost, for the tests of commits on S3
         image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
@@ -46,6 +50,8 @@ jobs:
           python-version-file: .python-version
       - run: rustup toolchain install   # from rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: optimized-dependencies   # the cache's name doesn't have the profile of the tests in it
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: timelake-format by itself, with the features that others turn on
@@ -58,7 +64,7 @@ jobs:
           for features in "" http kinesis; do
             cargo clippy -p timelake-ingest --all-targets --no-default-features --features "$features" -- -D warnings
           done
-      - run: cargo test --workspace
+      - run: cargo test --workspace --config "$OPTIMIZE_DEPENDENCIES"
       - name: Commits on an S3-compatible server
         env:
           AWS_ACCESS_KEY_ID: testkey
@@ -68,7 +74,8 @@ jobs:
           TIMELAKE_TEST_S3_BUCKET: timelake-test
         run: |
           aws s3api create-bucket --endpoint-url "$TIMELAKE_TEST_S3_ENDPOINT" --bucket "$TIMELAKE_TEST_S3_BUCKET"
-          cargo test --workspace --test s3_compatible -- --ignored   # --workspace: what the step before built
+          # The same options as in the step before, so that nothing is built again.
+          cargo test --workspace --config "$OPTIMIZE_DEPENDENCIES" --test s3_compatible -- --ignored
 
   wasm:
     name: WASM reader
@@ -105,6 +112,8 @@ jobs:
       - run: uv run --no-sync ruff format --check .
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ty check
+      - name: Specs and decision records match their indexes, and no number is used twice
+        run: uv run --no-sync python scripts/spec_index.py --check
       - run: uv run --no-sync pytest crates/timelake-py/tests
       # PyIceberg and DuckDB on the REST catalog, compared with the CLI's reads. DuckDB's package has no extensions.
       # They are for one version of it: a download is kept until that changes, and tried a few times.
