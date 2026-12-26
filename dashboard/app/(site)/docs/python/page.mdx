@@ -173,7 +173,7 @@ while batches:
 
 A table knows a batch id for 7 days after its commit, or for a shorter time if there are more than 100,000 (the `batch-id-retention` and `max-batch-ids` [settings](/docs/settings)). A batch repeated after that is written again.
 
-A sender that numbers its batches, and appends them in that order, can pass the number too. The table keeps the last number of each input without a time limit. That number and every lower one are duplicates ([details](/docs/architecture#batch-numbers)):
+A sender that numbers its batches, and appends them in that order, can pass the number too. The table keeps the last number of each input without a time limit. That number and every lower one are duplicates, so **send the next number only after the append of the one before has succeeded**: if that one fails while the next one is committed, its rows are left out when it is sent again ([details](/docs/architecture#batch-numbers)):
 
 ```python
 t.refresh()                                    # another process may have gone on with this input

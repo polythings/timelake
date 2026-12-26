@@ -93,7 +93,7 @@ pub(crate) async fn commit(
     let mut attempts = Attempts::new(table);
     let result = async {
         let bytes = change.added().iter().map(DataFile::file_size_in_bytes).sum();
-        let (_turn, base) = queue::take(table, bytes, &data, &mut attempts, None).await?;
+        let (_turn, base) = queue::take(table, bytes, &data, &mut attempts, queue::Wait::Turn).await?;
         commit_with(base, attempts, &change, &props, &data).await
     }
     .await;
@@ -189,7 +189,7 @@ async fn commit_with(
             let info = CommitInfo {
                 snapshot_id,
                 version: base.version(),
-                attempts: attempts.made,
+                attempts: attempts.before + attempts.made,
                 duration: attempts.started.elapsed(),
                 duplicate: true,
                 index_deleted: false,
@@ -203,7 +203,7 @@ async fn commit_with(
                 let info = CommitInfo {
                     snapshot_id: writer.snapshot_id,
                     version: table.version(),
-                    attempts: attempts.made,
+                    attempts: attempts.before + attempts.made,
                     duration: attempts.started.elapsed(),
                     duplicate: false,
                     index_deleted: change
@@ -249,13 +249,21 @@ struct Attempts {
     started: Instant,
     limit: Duration,
     made: usize,
+    /// Those that a commit with others made, before this one had to go on alone.
+    before: usize,
     /// How long the commit waited for its turn.
     queued: Duration,
 }
 
 impl Attempts {
     fn new(table: &Table) -> Self {
-        Self { started: Instant::now(), limit: table.contract().commit_timeout, made: 1, queued: Duration::ZERO }
+        Self {
+            started: Instant::now(),
+            limit: table.contract().commit_timeout,
+            made: 1,
+            before: 0,
+            queued: Duration::ZERO,
+        }
     }
 
     /// Another writer committed the version after `base` first: the newest version (`newest`, if a check found one, or a

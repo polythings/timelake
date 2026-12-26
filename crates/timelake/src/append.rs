@@ -39,7 +39,9 @@ pub struct AppendOptions {
     /// nothing is written either.
     ///
     /// Batches can have numbers beside their ids ([`BatchId::number`]). The table knows those without a time limit, and
-    /// an input has to append its batches in the order of their numbers.
+    /// an input has to append its batches in the order of their numbers: the next one only when the append of the one
+    /// before has succeeded. If that one failed while the next one is committed, it counts as a duplicate when it is sent
+    /// again, and its rows are left out.
     pub batch_ids: Vec<BatchId>,
     /// Override the table's `timelake.auto-maintain`.
     pub maintain: Option<bool>,

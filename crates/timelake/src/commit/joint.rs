@@ -3,16 +3,19 @@
 //! However fast the appends come, a table gets only so many commits a second, as each has to see the one before it. So an
 //! append whose turn it is commits those that wait right behind it, too, up to the first one that doesn't fit
 //! ([`Group::takes`]). Each keeps its own data files and gets an answer of its own. If the commit fails for a reason that
-//! isn't about all of them, each goes on alone.
+//! isn't about all of them, each goes on alone, at the place that it had in the queue: before those that came after it.
 //!
 //! The commit runs in a task of its own, as it has to go on if the caller of the append that began it gives up. That task is
 //! on that append's runtime, and stops without notice if the runtime ends, or if nobody drives it any more. So the others
 //! watch whether it moves ([`Seat::answer`]). If it doesn't, they leave and go on without it. They can as long as the
 //! metadata of the new version isn't on its way: right before it sends that, the task looks who has left, and begins
 //! again without them ([`Joint::send`]). After that, nobody can tell whether they are committed.
+//!
+//! All of them keep their places in the queue until they are committed, so those that go on alone still do that in their
+//! order, and before the appends that came after them.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -23,9 +26,9 @@ use timelake_format::batch_ids::{BatchId, Named};
 use timelake_format::maintain::Maintains;
 use timelake_format::rows::merge_latest;
 use tokio::sync::oneshot;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep};
 
-use super::queue::{Call, STUCK_AFTER, Turn, take};
+use super::queue::{Call, Place, STUCK_AFTER, Taken, Turn, Wait, take};
 use super::{
     Attempt, Attempts, Change, CommitInfo, Outcome, Ready, SnapshotWriter, batch_ids, before_attempt, commit_with,
 };
@@ -87,19 +90,24 @@ pub(crate) struct Appended {
 /// Commits `append`, whose data files `data` uploads, alone or together with others that wait for their turn.
 pub(crate) async fn append(table: &Table, append: Append, data: &Uploads) -> Result<Appended> {
     let mut attempts = Attempts::new(table);
-    let offer = Arc::new(Offer::new(table, append, attempts.started + attempts.limit));
+    let offer = Arc::new(Offer::new(table, append, attempts.started.checked_add(attempts.limit)));
     let bytes = offer.append.files.iter().map(DataFile::file_size_in_bytes).sum();
     let mut together = table.lake().storage().commit_queue() == CommitQueue::On;
+    let mut kept = None;
     loop {
-        let offered = together.then_some(&offer);
-        let (call, base) = take(table, bytes, data, &mut attempts, offered).await?;
+        let wait = match kept.take() {
+            Some(place) => Wait::At(place),
+            None if together => Wait::TurnOr(&offer),
+            None => Wait::Turn,
+        };
+        let (call, base) = take(table, bytes, data, &mut attempts, wait).await?;
         let seat = match call {
             Some(Call::Joined(seat)) => Ok(seat),
             Some(Call::Turn(turn)) if together => Joint::start(&base, turn, &offer).map_err(Some),
             Some(Call::Turn(turn)) => Err(Some(turn)),
             None => Err(None),
         };
-        let seat = match seat {
+        let mut seat = match seat {
             Ok(seat) => seat,
             Err(turn) => return Box::pin(alone(base, turn, attempts, &offer.append, data)).await,
         };
@@ -113,7 +121,10 @@ pub(crate) async fn append(table: &Table, append: Append, data: &Uploads) -> Res
             }
             Answer::Unknown(why) => return Err(Error::CommitUnknown(why)),
             Answer::Late => return Err(attempts.gave_up(table.name())),
-            Answer::Alone => together = false,
+            Answer::Alone => {
+                attempts.before += seat.joint.attempts.load(Ordering::Relaxed);
+                (together, kept) = (false, seat.place.take());
+            }
         }
     }
 }
@@ -179,14 +190,14 @@ pub(super) struct Offer {
     append: Append,
     /// The table's schema when the files were written.
     schema: i32,
-    /// When its time for attempts is up.
-    until: Instant,
+    /// When its time for attempts is up. `None` if that is further away than the clock goes.
+    until: Option<Instant>,
     /// Whether its data files are uploaded.
     uploaded: AtomicBool,
 }
 
 impl Offer {
-    fn new(table: &Table, append: Append, until: Instant) -> Self {
+    fn new(table: &Table, append: Append, until: Option<Instant>) -> Self {
         Self { append, schema: table.metadata().current_schema_id(), until, uploaded: AtomicBool::new(false) }
     }
 
@@ -321,20 +332,36 @@ pub(super) struct Seat {
     joint: Arc<Joint>,
     number: usize,
     answer: oneshot::Receiver<Answer>,
+    /// Its place in the queue, for when it has to go on alone. `None` if it has lost that.
+    place: Option<Place>,
 }
 
 impl Seat {
     /// Waits for the answer. If the task that commits the append ends without one, or doesn't move, the append leaves: it
     /// goes on alone, or can't know its outcome any more.
-    async fn answer(mut self) -> Answer {
+    async fn answer(&mut self) -> Answer {
         let (mut beats, mut quiet) = (self.joint.beats(), 0);
         loop {
-            match timeout(STUCK_AFTER, &mut self.answer).await {
-                Ok(Ok(answer)) => return answer,
-                // The task panicked, or its runtime has ended.
-                Ok(Err(_)) if self.joint.leave(self.number) => return Answer::Alone,
-                Ok(Err(_)) => break,
-                Err(_) => {}
+            tokio::select! {
+                biased;
+                answer = &mut self.answer => match answer {
+                    Ok(answer) => return answer,
+                    // The task panicked, or its runtime has ended.
+                    Err(_) if self.joint.leave(self.number) => return Answer::Alone,
+                    Err(_) => break,
+                },
+                stands_still = has_lost_its_turn(&mut self.place, &self.joint) => {
+                    if stands_still && self.joint.leave(self.number) {
+                        return Answer::Alone;
+                    }
+                    // The turn, if it is here, goes to those behind.
+                    self.place = None;
+                    continue;
+                }
+                () = sleep(STUCK_AFTER) => {}
+            }
+            if let Some(place) = &self.place {
+                place.is_kept();
             }
             if std::mem::replace(&mut beats, self.joint.beats()) != beats {
                 quiet = 0;
@@ -355,6 +382,18 @@ impl Seat {
     }
 }
 
+/// Ends when the turn comes to the `place` of an append in the commit `joint`, or if the place is gone. Those behind have
+/// taken the turn from that commit then. Returns whether it stands still. Otherwise it is only slow.
+async fn has_lost_its_turn(place: &mut Option<Place>, joint: &Joint) -> bool {
+    let Some(place) = place else { return std::future::pending().await };
+    if !place.has_turn().await {
+        return false;
+    }
+    let beats = joint.beats();
+    sleep(2 * BEAT).await;
+    beats == joint.beats()
+}
+
 impl Drop for Seat {
     /// An append whose caller doesn't wait for it any more isn't committed, if that can still be stopped. If the metadata
     /// is on its way, it isn't part of the attempts after this one: [`Joint::begin`] finds that nobody waits. So the end of
@@ -372,6 +411,8 @@ struct Joint {
     table: String,
     /// Goes up as long as the task runs.
     beats: AtomicU64,
+    /// How many attempts it has made.
+    attempts: AtomicUsize,
     state: Mutex<State>,
 }
 
@@ -387,6 +428,8 @@ struct State {
 struct Member {
     offer: Arc<Offer>,
     answer: Option<oneshot::Sender<Answer>>,
+    /// The number of its place in the queue.
+    place: u64,
 }
 
 impl Member {
@@ -423,18 +466,19 @@ impl Joint {
             return Err(turn);
         }
         let (table, state) = (base.name().to_string(), Mutex::default());
-        let joint = Arc::new(Self { table, beats: AtomicU64::new(0), state });
-        let seat = |number| {
+        let joint = Arc::new(Self { table, beats: AtomicU64::new(0), attempts: AtomicUsize::new(0), state });
+        let member = |number, offer, place: Place| {
             let (answer, answered) = oneshot::channel();
-            (Seat { joint: joint.clone(), number, answer: answered }, Some(answer))
+            let member = Member { offer, answer: Some(answer), place: place.number() };
+            (Seat { joint: joint.clone(), number, answer: answered, place: Some(place) }, member)
         };
-        let (own, answer) = seat(0);
-        let mut members = vec![Member { offer: first.clone(), answer }];
-        for (offer, call) in behind {
-            let (seat, answer) = seat(members.len());
+        let (own, first) = member(0, first.clone(), turn.next_place());
+        let mut members = vec![first];
+        for Taken { offer, call, place } in behind {
+            let (seat, member) = member(members.len(), offer, place);
             // If its caller has left just now, the seat is dropped, and the append isn't part of the commit.
             let _ = call.send(Call::Joined(seat));
-            members.push(Member { offer, answer });
+            members.push(member);
         }
         tokio::spawn(joint.clone().run(base.clone(), turn, members));
         Ok(own)
@@ -476,7 +520,7 @@ impl Joint {
     async fn run(self: Arc<Self>, base: Table, turn: Turn, mut members: Vec<Member>) {
         let beat = async {
             loop {
-                tokio::time::sleep(BEAT).await;
+                sleep(BEAT).await;
                 self.beats.fetch_add(1, Ordering::Relaxed);
             }
         };
@@ -488,6 +532,8 @@ impl Joint {
         };
         let unused = match done {
             Ok(Some(done)) => {
+                // They don't go on alone, so nobody has to wait for them at their places.
+                turn.give_up(&done.members.iter().map(|&number| members[number].place).collect::<Vec<_>>());
                 done.tell(&mut members);
                 None
             }
@@ -542,6 +588,7 @@ impl Joint {
                 prepared = Some((there, new, data));
             }
             let Some((there, new, data)) = &prepared else { continue };
+            self.attempts.store(attempts.made, Ordering::Relaxed);
             let writer = SnapshotWriter::new(&base, &new.change);
             let attempt = match writer.ready(&new.properties, data).await {
                 Ok(Ready::Lost(newest)) => Ok(Attempt::Lost(newest)),
@@ -562,7 +609,8 @@ impl Joint {
                 Ok(Attempt::Lost(newest)) => {
                     let there = self.begin(members);
                     writer.discard().await;
-                    let late = |&number: &usize| members[number].offer.until <= Instant::now();
+                    let late =
+                        |&number: &usize| members[number].offer.until.is_some_and(|until| until <= Instant::now());
                     let late: Vec<_> = there.into_iter().filter(late).collect();
                     self.dismiss(members, &late, || Answer::Late);
                     base = attempts.lost(&base, newest).await?;

@@ -12,6 +12,7 @@ use timelake_format::rows::with_ingest_time;
 use timelake_format::{property, summary};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 
 use super::*;
 use crate::testing::commits::{devices, table_with};
@@ -20,6 +21,8 @@ use crate::testing::{
     no_maintenance, opts, reopen, reopen_with_queue, schema,
 };
 use crate::{AppendOptions, AppendResult, MaintainOptions, Session, TableOptions, lvi};
+
+mod random;
 
 type Appending = JoinHandle<Result<(Table, AppendResult)>>;
 
@@ -189,6 +192,36 @@ async fn an_append_that_does_not_fit_has_the_next_turn() {
     assert_eq!(versions(&line.go().await.1), [2, 2]);
 }
 
+/// A table can say that its commits have more time than the clock can count.
+#[tokio::test]
+async fn an_append_has_time_without_end() {
+    let mut options = opts();
+    options.properties.insert(property::COMMIT_TIMEOUT.into(), "300000000000y".into());
+    let mut line = Line::new(options).await;
+    line.row(1, no_maintenance()).await;
+    line.row(2, no_maintenance()).await;
+    assert_eq!(versions(&line.go().await.1), [2, 2]);
+}
+
+/// An append that goes on alone counts the attempts of the commit with the others, too.
+#[tokio::test]
+async fn attempts_with_others_count() {
+    let mut alone = 0;
+    for request in 1..15 {
+        let mut line = Line::new(opts()).await;
+        line.row(1, no_maintenance()).await;
+        line.row(2, no_maintenance()).await;
+        line.store.cut(Some(Cut { request, takes_effect: false, stays_down: false }));
+        let (_store, done) = line.go().await;
+        let commits: Vec<_> = done.iter().flatten().map(|(_, result)| &result.commit).collect();
+        if commits.len() == 2 && commits[0].version < commits[1].version {
+            alone += 1;
+            assert!(commits.iter().all(|commit| commit.attempts == 2), "request {request}: {commits:?}");
+        }
+    }
+    assert!(alone > 0);
+}
+
 /// The same batch sent twice at once is written once, whether or not others wait with it.
 #[tokio::test]
 async fn a_batch_that_waits_twice_is_written_once() {
@@ -318,6 +351,56 @@ async fn whichever_request_fails_each_append_knows_its_outcome() {
     }
 }
 
+/// An append that has to go on alone is still before those that came after it, whichever request fails: of batches with
+/// numbers, the later one would make it a duplicate, and of two rows with the same key, the wrong one would count.
+#[tokio::test(start_paused = true)]
+async fn an_append_that_is_sent_back_keeps_its_place() {
+    let same_row = |value| [(T0, 1, value)];
+    let mut sent_back = 0;
+    for numbers in [true, false] {
+        for request in 1.. {
+            let mut line = Line::new(TableOptions { ingest_time: Some(false), ..opts() }).await;
+            line.row(8, no_maintenance()).await;
+            line.row(9, no_maintenance()).await;
+            // The commit takes the first of these. The second doesn't fit, and waits.
+            for number in 1..3 {
+                if numbers {
+                    line.row(number, numbered("input", u64::try_from(number).unwrap())).await;
+                } else {
+                    line.append(&same_row(f64::from(number)), no_maintenance()).await;
+                }
+            }
+            line.row(10, no_maintenance()).await;
+            let store = line.store.clone();
+            store.cut(Some(Cut { request, takes_effect: false, stays_down: false }));
+            let made = store.requests();
+            let (_, done) = line.go().await;
+            crate::flush().await;
+            let all = store.requests() - made;
+            store.cut(None);
+
+            let of = |i: usize| done[i].as_ref().ok().map(|(_, result)| result.commit.clone());
+            let committed: Vec<_> = (0..5).filter_map(of).collect();
+            assert!(committed.iter().all(|c| !c.duplicate), "request {request}: {done:?}");
+            assert!(committed.is_sorted_by_key(|c| c.version), "request {request}: {committed:?}");
+            sent_back += usize::from(of(0).zip(of(1)).is_some_and(|(first, second)| first.version != second.version));
+            if numbers {
+                let there = devices(&store).await;
+                for (i, device) in [(2, 1), (3, 2)] {
+                    let unknown = matches!(done[i], Err(Error::CommitUnknown(_)));
+                    assert!(unknown || there.contains(&device) == done[i].is_ok(), "request {request}");
+                }
+            } else if done[3].is_ok() {
+                assert_eq!(value(&store, T0).await, [2.0; 2], "request {request}");
+            }
+            if request > all {
+                break;
+            }
+        }
+    }
+    assert!(sent_back > 0, "no failure made them go on alone");
+}
+
 fn versions_differ(done: &[Result<(Table, AppendResult)>]) -> bool {
     let mut versions: Vec<_> = done.iter().flatten().map(|(_, result)| result.commit.version).collect();
     versions.dedup();
@@ -382,6 +465,11 @@ struct Stopped {
 impl Stopped {
     /// Stops where the commit writes `at`.
     async fn new(at: &str) -> Self {
+        Self::after(at, &[], Duration::ZERO).await
+    }
+
+    /// The same, with these batches behind the commit, one in each append, which have waited for some time then.
+    async fn after(at: &str, behind: &[&str], waited: Duration) -> Self {
         let mut line = Line::new(opts()).await;
         let table = line.table.clone();
         let first = thread::spawn(move || {
@@ -398,6 +486,10 @@ impl Stopped {
             line.appends.push(tokio::spawn(async move { table.append(&rows, options).await }));
             line.ready(line.appends.len() + 1).await;
         }
+        for (id, device) in behind.iter().zip(4..) {
+            line.row(device, batch_id(id)).await;
+        }
+        tokio::time::sleep(waited).await;
         let mut held = line.store.hold(Op::Put, at);
         line.turn = None;
         let (runtime, held) = thread::spawn(move || {
@@ -429,6 +521,30 @@ async fn the_others_leave_a_commit_that_stands_still() {
     let (_, late) = Stopped::goes_on(runtime, first).unwrap();
     assert_eq!((late.commit.version, late.commit.attempts), (4, 2));
     assert_eq!(devices(&store).await, [1, 2, 3]);
+}
+
+/// Those that leave are still before an append that came after them, however long each has waited. It has a batch of
+/// theirs, so it doesn't go with them, and finds that the table has it.
+#[tokio::test(start_paused = true)]
+async fn those_that_leave_keep_their_places() {
+    for ended in [false, true] {
+        for waited in [0, 1_000, 2_500, 4_000, 4_900].map(Duration::from_millis) {
+            for id in ["2", "3"] {
+                let Stopped { line, runtime, first, held } = Stopped::after("/snap-", &[id, "x"], waited).await;
+                let mut stands_still = Some(runtime);
+                if ended {
+                    stands_still.take().unwrap().shutdown_background();
+                }
+                let (store, done) = line.go().await;
+                let duplicates: Vec<_> = done.iter().map(|d| d.as_ref().unwrap().1.commit.duplicate).collect();
+                assert_eq!(duplicates, [false, false, true, false], "{ended} {waited:?} {id}");
+                assert!(versions(&done).is_sorted(), "{ended} {waited:?} {id}: {:?}", versions(&done));
+                assert_eq!(devices(&store).await, [2, 3, 5]);
+                drop((held, first));
+                stands_still.into_iter().for_each(Runtime::shutdown_background);
+            }
+        }
+    }
 }
 
 /// If it stands still while the metadata is on its way, the others can't know what becomes of it, and hear that. When it
@@ -904,7 +1020,7 @@ async fn a_commit_does_not_get_too_large() {
         let files = (0..files).map(|n| named(i * 10_000 + n)).collect();
         let batch_ids = (0..batches).map(|n| format!("{i}-{n}").into()).collect();
         let append = Append { files, batch_ids, ..Append::default() };
-        let offer = Offer::new(&table, append, Instant::now());
+        let offer = Offer::new(&table, append, Some(Instant::now()));
         offer.set_uploaded();
         offer
     };
@@ -989,9 +1105,10 @@ async fn every_batch_is_there_once() {
 #[test]
 fn a_caller_that_gives_up_ends_its_waiting_first() {
     let state = Mutex::new(State { sent: true, ..State::default() });
-    let joint = Arc::new(Joint { table: "iot.r".to_string(), beats: AtomicU64::new(0), state });
+    let joint =
+        Arc::new(Joint { table: "iot.r".to_string(), beats: AtomicU64::new(0), attempts: AtomicUsize::new(0), state });
     let (answers, answer) = oneshot::channel();
-    let seat = Seat { joint: Arc::clone(&joint), number: 0, answer };
+    let seat = Seat { joint: Arc::clone(&joint), number: 0, answer, place: None };
     let held = joint.state();
     let gives_up = thread::spawn(move || drop(seat));
     let started = std::time::Instant::now();

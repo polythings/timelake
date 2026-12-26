@@ -259,7 +259,10 @@ and has no option for them yet). The last number of each input is part of the st
 (`timelake.ingest.batch-number.<input>`), and each attempt looks at it where it looks for the IDs: that number and every
 lower one are known, whatever the ID, without a limit.
 
-- **Order.** An input has to append its batches in the order of their numbers, so it has one append on its way at a time.
+- **Order.** An input has to append its batches in the order of their numbers, so it has one append on its way at a time,
+  and sends the next one when the one before has succeeded. If it doesn't wait, and the first one fails for good while the
+  second one is committed, the first one is a duplicate when it is sent again
+  ([#621](https://github.com/polythings/timelake/issues/621)).
   A late one with a lower number would be taken for a duplicate, and its rows left out. The table can't tell the two
   apart. It does say the last number after a duplicate (`Table::batch_number`), so a caller can notice.
 - **Together with IDs.** A batch counts as known if its ID or its number is. The error for an append of which some
@@ -361,9 +364,10 @@ each starts from the newest version that the lake object has seen.
 - **The time a commit waits** counts for its `commit-timeout`. When that is up, it makes one attempt without a turn, so
   no commit fails that wouldn't have failed without the queue. The error of one that loses then says how long it waited.
 - **A commit that ends** in any way (an error, a panic, or cancelled by its caller) gives its turn back.
-- **A queue that doesn't move for 5 seconds** is left by those behind, which form a new one. The commit that held them up
-  races with them then. It may be slow, keep losing to other processes, or belong to a runtime that nobody drives any
-  more, as with several runtimes in one process.
+- **A queue that doesn't move for 5 seconds:** the next one gets the turn, and the others keep their places. The commit
+  that held them up races with them then. A commit loses its place if its runtime hasn't run for 6 seconds, or each of
+  those would hold up the queue once more. The commit with the turn may be slow, keep losing to other processes, or
+  belong to a runtime that nobody drives any more, as with several runtimes in one process.
 - **Not in the queue:** expiry and changes of settings and columns, which build a new version from the newest metadata
   within one round trip, and the last-value index that maintenance builds again, which is of no use once other rows are
   in the table.
@@ -451,7 +455,9 @@ bytes, and the version, snapshot, and attempts of the commit.
   the table has is taken out, and finds out alone whether it's a duplicate or an error (a part of its batches). The others go
   on. That happens with several processes, or after a lost race.
 - **If the commit fails** for a reason that isn't a lost race, nothing of it is in the table, and each append goes on
-  alone, so that each gets the error that is its own. If the outcome isn't known, it isn't known for each, and nothing
+  alone, so that each gets the error that is its own. They keep their places in the queue: they go on in their old
+  order, and before the appends that came after them. Otherwise the older of two rows with the same key could be
+  committed last, and count, or a numbered batch come after the next one of its input, and be left out. If the outcome isn't known, it isn't known for each, and nothing
   is deleted.
 - **After a lost race** the appends try again together, but for those whose `commit-timeout` is up: they get their error.
 - **The summary** has the ids of all batches (in one file, if they are several) and the properties of all, so
@@ -477,8 +483,8 @@ that append's call: a caller that gives up would then end the commit of the othe
 the caller's object store and its connections on another runtime than the one they belong to. But a runtime can end, or
 stand still if nobody drives it, such as one that a thread only runs for the length of a call. So the others watch it:
 
-- The task counts up once a second. An append that sees no change for 5 seconds leaves the commit, and goes on alone. It
-  waits in the queue again, or in a new one.
+- The task counts up once a second. An append that sees no change for 5 seconds leaves the commit, and goes on alone, at
+  its place in the queue.
 - Right before the task sends the new version's metadata, it looks whether anybody has left, under the same lock. If so, it
   begins again without them. So an append that has left is never committed by the task, also if the runtime goes on much later.
 - Once the metadata is on its way, nobody can leave: it may land at any time. An append that sees no change for 30 seconds
