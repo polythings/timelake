@@ -88,11 +88,21 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   append and report it as committed, until the engine checked every commit after its write (#256,
   [spec 2](0002-commits.md)). The test is `a_flush_after_many_commits_by_another_writer_loses_nothing`.
 - **When the table changes** under the pipeline, it reads later batches into the new schema: all of those that are sent
-  after the first commit to the changed table was acknowledged. If the rows it holds don't fit it, or the table was
-  dropped or replaced, it stops with the reason. A replaced table can be for other data and doesn't know the earlier
-  ids, and the senders still have what wasn't acknowledged, so stopping loses nothing.
-  `outputs.table.when_replaced: continue` goes on with it, if the rows fit and the configuration works with the new
-  table (#296).
+  after the first commit to the changed table was acknowledged. A batch that it holds, and whose rows don't fit the new
+  schema, is read again (#701): the reader of a stream has the records until they are in the table, and every other
+  sender gets `WaitError::SchemaChanged`, or 503 over HTTP. So a value for a dropped column is what `unknown_fields`
+  says, whenever the column was dropped. A dropped column without a value is only left out. The pipeline looks in the
+  table for such a batch before it gives it back, since an attempt with an unknown outcome can have landed. It stops with
+  the reason if its configuration doesn't work with the new schema, or if the table was dropped or replaced. A replaced
+  table can be for other data and doesn't know the earlier ids, and the senders still have what wasn't acknowledged, so
+  stopping loses nothing. `outputs.table.when_replaced: continue` goes on with it, if the configuration works with the
+  new table (#296).
+  What else could be done with rows that don't fit, and why it isn't:
+  - Stop the pipeline, as until 2026-12-26: dropping a column is an ordinary change, and a pipeline that stands still is
+    an outage.
+  - Keep the records of each batch until its commit, so that nobody has to send them again: MEASURED
+  - Make the dead letter from the row: it wouldn't have what was sent, but what the decoder and the processors made of
+    it, and couldn't be corrected and sent again.
 - **Redelivery:** a client's batch id, with the names of the pipeline and the input, is committed with the batch's rows
   ([spec 2](0002-commits.md)), looked up on every commit attempt, and known for `batch-id-retention` after that (#48).
   The batches of a flush are one append with all their ids, 1,000 at most. Those without one share a new id, which makes
@@ -894,5 +904,5 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-25: a process that can't read a stream any more lets another one take over (#554)
 - 2026-12-26: one look at a time holds a part's state. Two at once appended its events a second time, which wrote nothing,
   but failed if the events table had been created again in between (found by a test on a busy machine)
-- 2026-12-26: rows that were read before a column was dropped stop the pipeline only if they have a value for it
-  ([#701](https://github.com/polythings/timelake/issues/701))
+- 2026-12-26: rows that were read before a column was dropped, or changed its type, don't stop the pipeline any more:
+  their batch is read again ([#701](https://github.com/polythings/timelake/issues/701))

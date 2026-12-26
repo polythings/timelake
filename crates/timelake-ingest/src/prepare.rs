@@ -110,7 +110,7 @@ struct Source {
 pub(crate) struct Preparer {
     sources: Vec<Source>,
     transform: Option<Transform>,
-    pub target: Target,
+    pub target: Arc<Target>,
     pub rules: Option<Arc<Rules>>,
     max_bad_records: usize,
     counters: Arc<Counters>,
@@ -159,7 +159,7 @@ impl Preparer {
         Ok(Self {
             sources,
             transform,
-            target,
+            target: Arc::new(target),
             rules: Rules::new(lake, config, counters, table).await?.map(Arc::new),
             max_bad_records: config.limits.max_bad_records,
             counters: counters.clone(),
@@ -194,7 +194,7 @@ impl Preparer {
         };
         let letters: Vec<_> = rejected.into_iter().map(letter).collect();
         share.resize(held(&rows) + letters.iter().map(Letter::size).sum::<usize>());
-        let mut ready = Ready::new(origin, rows, letters, ignored, share, reply);
+        let mut ready = Ready::new(origin, rows, letters, ignored, share, reply, self.target.clone());
         ready.unread = unread;
         ready
     }

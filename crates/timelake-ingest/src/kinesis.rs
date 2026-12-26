@@ -356,6 +356,7 @@ impl Output for ToPipeline {
                 Ok(Ok(committed)) => Ok(committed.bytes),
                 Ok(Err(LeftAlone::NotOurs)) => Err(Unsettled::NotOurs),
                 Ok(Err(LeftAlone::TooLarge)) => Err(Unsettled::TooLarge),
+                Ok(Err(LeftAlone::SchemaChanged)) => Err(Unsettled::SchemaChanged),
                 Err(_) => Err(Unsettled::Stopped),
             }
         }
