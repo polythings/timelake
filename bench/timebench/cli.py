@@ -89,13 +89,14 @@ def cmd_list(_args: argparse.Namespace, _config: BenchConfig) -> None:
             print(f"    {scale:9} {about}{' (default)' if scale == w.default_scale else ''}")
     print("Systems (readers):")
     for s in systems().values():
-        print(f"  {s.name:12} {s.title} ({', '.join(s.readers)}){'; a database server' if s.server else ''}")
+        server = "; a database server" if s.server else "; needs a server for its catalog" if s.catalog_server else ""
+        print(f"  {s.name:23} {s.title} ({', '.join(s.readers)}){server}")
 
 
 def cmd_run(args: argparse.Namespace, config: BenchConfig) -> None:
     """Runs one workload on some systems."""
     workload = make_workload(args.workload, args.scale, parse_params(args.param))
-    lakes = [n for n, s in systems().items() if not (s.server or s.local or s.aws_only)]
+    lakes = [n for n, s in systems().items() if not (s.server or s.local or s.aws_only or s.on_request)]
     names = split(args.systems) or lakes
     unknown = set(names) - set(systems())
     if unknown:
@@ -444,7 +445,7 @@ def main() -> None:
     r = commands.add_parser("run", help="run one workload")
     r.add_argument("workload")
     r.add_argument("--scale", help="default: the workload's default scale")
-    r.add_argument("--systems", help="comma-separated (default: every lake system)")
+    r.add_argument("--systems", help="comma-separated (default: every lake system, in one form)")
     r.add_argument("--readers", help="comma-separated (default: every reader of each system)")
     r.add_argument("--target", default="local", help="local, s3 (RustFS via the proxy), or an AWS target name")
     r.add_argument(

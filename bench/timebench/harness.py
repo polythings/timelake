@@ -24,7 +24,7 @@ import numpy as np
 
 from timebench import RUNS, meta, waits
 from timebench.concurrency import dashboards
-from timebench.cost import phase_cost, query_cost, storage_month
+from timebench.cost import disk_month, phase_cost, query_cost, storage_month
 from timebench.live import Prober
 from timebench.results import (
     CLOCK,
@@ -150,7 +150,7 @@ class RunSpec:
 
     def managed(self, system: System) -> bool:
         """Whether the run starts and stops the system's server (``BenchConfig.servers``)."""
-        return self.config.servers is not None and system.server
+        return self.config.servers is not None and (system.server or bool(system.catalog_server))
 
 
 def run(spec: RunSpec) -> Path:
@@ -241,7 +241,9 @@ def run_dashboards(spec: RunSpec, path: Path, name: str, now: int | None) -> Non
 
 @contextlib.contextmanager
 def server(spec: RunSpec, system: System, path: Path) -> Generator[bool]:
-    """Starts a database system's server before it runs and stops it after; yields whether the system can run.
+    """Starts a system's server (a database, or its catalog's) before it runs and stops it after.
+
+    Yields whether the system can run.
 
     Only when the run manages servers (``BENCH_SERVERS``). The server's versions are recorded once it's up.
     """
@@ -309,6 +311,8 @@ def run_header(spec: RunSpec, started: dt.datetime) -> RunRecord:
     # What an A/B arm changed: the reader's session settings and storage options, if set.
     if config.timelake_settings:
         header["reader_settings"] = dict(config.timelake_settings)
+    if any(name.startswith("ducklake") for name in spec.systems):
+        header["ducklake_checkpoint_commits"] = config.ducklake_checkpoint_commits
     if config.timelake_options:
         header["reader_options"] = dict(config.timelake_options)
     if spec.concurrency:
@@ -497,6 +501,8 @@ def ingest_summary(setup: float, stages: dict[str, StageRecord], latencies: list
         "data_bytes": last["data_bytes"],
         "expiring_bytes": last["expiring_bytes"],
     }
+    if "catalog_bytes" in last:
+        out["catalog_bytes"] = last["catalog_bytes"]
     if len(stages) > 1:
         out["stages"] = stages
     return out
@@ -649,13 +655,16 @@ def maintain(system: System) -> IngestRecord:
 
 def storage(stats: StorageStats) -> IngestRecord:
     """The objects and bytes a system's tables take, as an ingest or maintenance record holds them."""
-    return {
+    out: IngestRecord = {
         "objects": stats["objects"],
         "bytes": stats["bytes"],
         "data_files": stats["data_files"],
         "data_bytes": stats["data_bytes"],
         "expiring_bytes": stats["expiring_bytes"],
     }
+    if "catalog_bytes" in stats:
+        out["catalog_bytes"] = stats["catalog_bytes"]
+    return out
 
 
 def priced(r: IngestRecord, system: System) -> IngestRecord:
@@ -664,26 +673,30 @@ def priced(r: IngestRecord, system: System) -> IngestRecord:
     A month's storage leaves out what the system deletes by itself (``expiring_bytes``): a run writes days of data in
     less than an hour, so files that wait an hour are all still there at its end.
     Storage is priced only where it is billed at the target's object-storage prices: not a database server's disk,
-    S3 Tables, or the reference's local files. Reports show only what this priced.
+    S3 Tables, or the reference's local files. A catalog's database (``catalog_bytes``) is priced as the disk it's on.
+    Reports show only what this priced.
     """
     target = system.target.name
+    catalog = r.get("catalog_bytes", 0)
     if (usd := phase_cost(r, target)) is not None:
         r["usd"] = usd
     if (
         "bytes" in r
         and system.s3_storage_prices
         and system.on_s3(system.target)
-        and (month := storage_month(r["bytes"] - r.get("expiring_bytes", 0), target)) is not None
+        and (month := storage_month(r["bytes"] - r.get("expiring_bytes", 0) - catalog, target)) is not None
     ):
-        r["storage_usd_month"] = month
+        r["storage_usd_month"] = month + disk_month(catalog)
     return r
 
 
 class Requests:
-    """The S3 requests of one phase through the counting proxy, where the system's traffic is counted.
+    """The S3 requests of one phase through the counting proxy, where the system's traffic is counted, and its CPU time.
 
     Whenever counting stops, it waits for the requests that commits have left to the background, which count too. How
     many of them had been made by then would depend on the machine.
+
+    The CPU time is the whole machine's (on Linux), so that a catalog's server or a writer in another process counts.
     """
 
     def __init__(self, system: System) -> None:
@@ -692,6 +705,10 @@ class Requests:
         self.spent: list[IngestRecord] = []
         self._since: ProxyStats | None = None
         """The counters when the open stretch of counting started (None when not counting)."""
+        self.cpu: float | None = None
+        """CPU seconds in the stretches so far (None where the machine doesn't say)."""
+        self._cpu_since: float | None = None
+        self._open_now = False
 
     @contextlib.contextmanager
     def counting(self) -> Generator[None]:
@@ -705,7 +722,7 @@ class Requests:
     @contextlib.contextmanager
     def paused(self) -> Generator[None]:
         """Leaves the requests made inside the block out, within ``counting``."""
-        was_counting = self._since is not None
+        was_counting = self._open_now
         self._close()
         try:
             yield
@@ -714,13 +731,12 @@ class Requests:
                 self._open()
 
     def total(self) -> IngestRecord:
-        """The requests counted so far, with their kinds (nothing if the traffic isn't counted)."""
+        """What was counted so far: the CPU time, and the requests with their kinds if the traffic is counted."""
+        out: IngestRecord = {} if self.cpu is None else {"machine_cpu_s": round(self.cpu, 2)}
         if not self.spent:
-            return {}
-        out: IngestRecord = {
-            "requests": sum(r.get("requests", 0) for r in self.spent),
-            "uploaded_bytes": sum(r.get("uploaded_bytes", 0) for r in self.spent),
-        }
+            return out
+        out["requests"] = sum(r.get("requests", 0) for r in self.spent)
+        out["uploaded_bytes"] = sum(r.get("uploaded_bytes", 0) for r in self.spent)
         kinds: dict[str, int] = {}
         for r in self.spent:
             for k, n in r.get("kinds", {}).items():
@@ -730,7 +746,9 @@ class Requests:
         return out
 
     def _open(self) -> None:
+        self._open_now = True
         self._since = self.proxy.stats() if self.proxy else None
+        self._cpu_since = waits.cpu_seconds()
 
     def _close(self) -> None:
         if self.proxy and self._since is not None:
@@ -743,7 +761,10 @@ class Requests:
             if kinds := request_kinds(self._since, after):
                 spent["kinds"] = kinds
             self.spent.append(spent)
-        self._since = None
+        if self._cpu_since is not None and (cpu := waits.cpu_seconds()) is not None:
+            self.cpu = (self.cpu or 0) + cpu - self._cpu_since
+        self._since = self._cpu_since = None
+        self._open_now = False
 
 
 def query_record(system: str, reader: str, query: Query, at: At) -> QueryRecord:

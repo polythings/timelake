@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from timebench.s3 import BUCKET
 
@@ -37,6 +37,8 @@ class StorageStats(TypedDict):
     data_bytes: int
     expiring_bytes: int
     """How many of ``bytes``, at least, the system deletes by itself, with the run's settings and no further command."""
+    catalog_bytes: NotRequired[int]
+    """How many of ``bytes`` are in the database of the system's catalog, on that database's own disk."""
 
 
 class TableStats(TypedDict):
@@ -94,7 +96,7 @@ class Place:
     @property
     def prefix(self) -> str:
         """The key prefix of the system's tables in the bucket (S3 targets)."""
-        return f"lakes/{self.dataset}/{self.folder}"
+        return f"{self.config.s3_folder}/{self.dataset}/{self.folder}"
 
     @property
     def root(self) -> str:

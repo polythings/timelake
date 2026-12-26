@@ -114,11 +114,11 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.duckdb/extensions
-          key: duckdb-extensions-${{ steps.duckdb.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+          key: duckdb-extensions-2-${{ steps.duckdb.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
       - if: steps.extensions.outputs.cache-hit != 'true'
         run: |
           for wait in 5 15 45 0; do
-            uv run --no-sync python -c "import duckdb; duckdb.execute('INSTALL httpfs; INSTALL avro; INSTALL iceberg')" && exit 0
+            uv run --no-sync python -c "import duckdb; duckdb.execute('INSTALL httpfs; INSTALL avro; INSTALL iceberg; INSTALL ducklake; INSTALL sqlite')" && exit 0
             sleep "$wait"
           done
           exit 1

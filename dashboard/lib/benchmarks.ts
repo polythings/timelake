@@ -88,6 +88,10 @@ const PhaseSchema = z.object({
   data_bytes: z.number().optional(),
   /** How many of `bytes`, at least, the system deletes by itself later (runs since 2026-12-25). */
   expiring_bytes: z.number().optional(),
+  /** How many of `bytes` are in the database of the system's catalog (DuckLake). */
+  catalog_bytes: z.number().optional(),
+  /** CPU time of the whole machine during the phase, on Linux (runs since 2026-12-26). */
+  machine_cpu_s: z.number().optional(),
   requests: z.number().optional(),
   compaction_after_ingest_s: z.record(z.string(), z.number()).optional(),
   /** The phase's requests at the store's list prices. */
@@ -571,7 +575,7 @@ export function missing(run: Run): Missing[] {
 }
 
 /** How the site names run variants. */
-const VARIANTS: Record<string, string> = { bulk: "bulk load", late: "late data" }
+const VARIANTS: Record<string, string> = { bulk: "bulk load", late: "late data", lakehouse: "lakehouse formats" }
 
 /** A run's tuning (D23): every system as installed (`default`) or as its docs recommend (`tuned`). */
 export const tuningOf = (run: Run) => run.header.tuning ?? "tuned"

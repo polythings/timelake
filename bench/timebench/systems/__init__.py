@@ -174,6 +174,10 @@ class System(ABC):
     """The tunings it has built (D23); a run of another tuning leaves it out."""
     server: ClassVar[bool] = False
     """A database server (``infra/servers.sh`` runs it) that keeps its data on its own disk."""
+    catalog_server: ClassVar[str] = ""
+    """The server (``infra/servers.sh``) that keeps the catalog of a system whose data files are on the target."""
+    on_request: ClassVar[bool] = False
+    """A form of another system that a run takes only by its name."""
     local: ClassVar[bool] = False
     """Keeps its files on the local disk whatever the run's target."""
     aws_only: ClassVar[bool] = False
@@ -203,8 +207,8 @@ class System(ABC):
         return target.s3 and not (cls.server or cls.local)
 
     def server_name(self) -> str:
-        """The server ``infra/servers.sh`` starts for this system and tuning (database servers)."""
-        return self.name
+        """The server ``infra/servers.sh`` starts for this system and tuning (database servers, and catalogs)."""
+        return self.catalog_server or self.name
 
     def versions(self) -> dict[str, str]:
         """The versions of the software this system and tuning runs."""
@@ -403,6 +407,14 @@ def pg_runner(conn: psycopg.Connection) -> Runner:
 def systems() -> dict[str, type[System]]:
     """All systems by name."""
     from timebench.systems.clickhouse import ClickHouse
+    from timebench.systems.ducklake import (
+        DuckLake,
+        DuckLakeFiles,
+        DuckLakePostgres,
+        DuckLakePostgresFiles,
+        DuckLakeSqlite,
+        DuckLakeSqliteFiles,
+    )
     from timebench.systems.iceberg import Iceberg, S3Tables
     from timebench.systems.influxdb3 import InfluxDB3
     from timebench.systems.lance import Lance
@@ -419,6 +431,12 @@ def systems() -> dict[str, type[System]]:
             Timelake,
             Iceberg,
             S3Tables,
+            DuckLake,
+            DuckLakeFiles,
+            DuckLakeSqlite,
+            DuckLakeSqliteFiles,
+            DuckLakePostgres,
+            DuckLakePostgresFiles,
             Lance,
             ParquetFiles,
             TimescaleDB,

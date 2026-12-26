@@ -16,6 +16,12 @@ export const ENGINES: Record<string, string> = {
   "timelake+duckdb": "Timelake tables + DuckDB",
   "iceberg+duckdb": "Iceberg (PyIceberg) + DuckDB",
   "s3tables+duckdb": "S3 Tables + DuckDB",
+  "ducklake+duckdb": "DuckLake (DuckDB file)",
+  "ducklake-sqlite+duckdb": "DuckLake (SQLite)",
+  "ducklake-postgres+duckdb": "DuckLake (PostgreSQL)",
+  "ducklake-files+duckdb": "DuckLake (DuckDB file), no inlining",
+  "ducklake-sqlite-files+duckdb": "DuckLake (SQLite), no inlining",
+  "ducklake-postgres-files+duckdb": "DuckLake (PostgreSQL), no inlining",
   "lance+duckdb": "Lance + DuckDB",
   "lance+datafusion": "Lance + DataFusion",
   "parquet+duckdb": "Parquet files + DuckDB",
@@ -31,6 +37,12 @@ export const SYSTEMS: Record<string, string> = {
   timelake: "Timelake",
   iceberg: "Iceberg (PyIceberg)",
   s3tables: "S3 Tables (PyIceberg)",
+  ducklake: "DuckLake (DuckDB file)",
+  "ducklake-sqlite": "DuckLake (SQLite)",
+  "ducklake-postgres": "DuckLake (PostgreSQL)",
+  "ducklake-files": "DuckLake (DuckDB file), no inlining",
+  "ducklake-sqlite-files": "DuckLake (SQLite), no inlining",
+  "ducklake-postgres-files": "DuckLake (PostgreSQL), no inlining",
   lance: "Lance",
   parquet: "Parquet files",
   timescaledb: "TimescaleDB",
@@ -51,6 +63,13 @@ const SYSTEM_COLORS: Record<string, string> = {
   clickhouse: "var(--chart-7)",
   questdb: "var(--chart-8)",
   influxdb3: "var(--chart-9)",
+  // One color for all forms of DuckLake: their names tell them apart.
+  ducklake: "var(--chart-10)",
+  "ducklake-sqlite": "var(--chart-10)",
+  "ducklake-postgres": "var(--chart-10)",
+  "ducklake-files": "var(--chart-10)",
+  "ducklake-sqlite-files": "var(--chart-10)",
+  "ducklake-postgres-files": "var(--chart-10)",
   // Runs before the default/tuned split had InfluxDB as shipped as a system of its own.
   "influxdb3-defaults": "var(--chart-9)",
 }
@@ -128,6 +147,21 @@ export type SystemInfo = {
   readers: string[]
 }
 
+/** A form of DuckLake: where its catalog is, and whether small inserts stay there. */
+const duckLake = (catalog: string, inlining: boolean): SystemInfo => ({
+  summary: `DuckLake: Parquet files with their metadata in ${catalog}, written and read by DuckDB.`,
+  writes: `An INSERT per commit, or a MERGE where rows arrive twice. ${
+    inlining ? "Small ones stay in the catalog until maintenance." : "Each writes Parquet files."
+  }`,
+  maintenance: "CHECKPOINT: rows from the catalog go to files, and small files are merged.",
+  when: "A separate step after ingest.",
+  maintains: "separate",
+  tuned: `Partitions by day, a sort order on the series key and time, zstd,${
+    inlining ? " inserts of up to 100,000 rows kept in the catalog," : ""
+  } and maintenance that also deletes old snapshots and files.${inlining ? " Default: up to 10 rows." : ""}`,
+  readers: ["duckdb"],
+})
+
 export const SYSTEM_INFO: Record<string, SystemInfo> = {
   timelake: {
     summary: "Timelake's own writer: Iceberg tables of sorted Parquet, compacted as it appends.",
@@ -156,6 +190,12 @@ export const SYSTEM_INFO: Record<string, SystemInfo> = {
     tuned: "The tables' sort order on the series key and time, and its compaction set to sort by it.",
     readers: ["duckdb"],
   },
+  ducklake: duckLake("a DuckDB file", true),
+  "ducklake-sqlite": duckLake("a SQLite file", true),
+  "ducklake-postgres": duckLake("a PostgreSQL server on the same machine", true),
+  "ducklake-files": duckLake("a DuckDB file", false),
+  "ducklake-sqlite-files": duckLake("a SQLite file", false),
+  "ducklake-postgres-files": duckLake("a PostgreSQL server on the same machine", false),
   lance: {
     summary: "Lance datasets, appended commit by commit.",
     writes: "write_dataset in append mode per commit.",
@@ -238,7 +278,8 @@ export const READERS: Record<string, string> = {
 /** What reads a system's tables, by reader. */
 export const READER_INFO: Record<string, string> = {
   timelake: "Timelake's own reader (the CLI, on DataFusion), with dedup on read, its indexes and its cache.",
-  duckdb: "DuckDB reading the files directly with its Iceberg, Lance or Parquet support: no Timelake software.",
+  duckdb:
+    "DuckDB reading the files directly with its Iceberg, DuckLake, Lance, or Parquet support: no Timelake software.",
   datafusion: "Apache DataFusion reading the files directly, from Python.",
   postgres: "SQL over PostgreSQL's protocol.",
   clickhouse: "ClickHouse's own SQL over HTTP.",

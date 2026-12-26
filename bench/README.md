@@ -72,6 +72,7 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   | `timelake` | `Table.append` per commit, inline compaction | `Table.maintain()` | the workload's rollups, tuned queries | `timelake` (the CLI), `duckdb` |
   | `iceberg` | PyIceberg `append`, `day(time)` partitions | binpack rewrite (S3 Tables' default) | sort order on (series key, time), compaction sorts | `duckdb` |
   | `s3tables` | the same, through S3 Tables' REST endpoint (AWS only) | its managed compaction (waits up to 6 h) | sort order, compaction strategy `sort` | `duckdb` |
+  | `ducklake` | `INSERT` per commit through DuckDB (`MERGE INTO` where rows repeat); inserts of up to 10 rows stay in the catalog | `CHECKPOINT` | `epoch_day(time)` partitions, sorted by (series key, time), zstd, inserts of up to 100,000 rows stay in the catalog, old snapshots and files deleted at maintenance | `duckdb` |
   | `lance` | `write_dataset(mode="append")` | none | `compact_files()`, `cleanup_old_versions()`, B-tree on the series key, zone map on time | `duckdb`, `datafusion` |
   | `parquet` | a Parquet file per commit under `day=…/` | none | one sorted file per day | `duckdb`, `datafusion` |
   | `timescaledb` | `COPY` per commit into hypertables (via a staging table and `ON CONFLICT DO NOTHING` where rows repeat) | `ANALYZE` | (series, time) index, columnstore at maintenance, continuous aggregates | `postgres` |
@@ -79,6 +80,12 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   | `questdb` | QWP (`questdb.connect().dataframe`) into WAL tables, `DEDUP UPSERT KEYS` where rows repeat | none (waits for the WAL) | indexed series symbol, materialized views | `questdb` (PGWire) |
   | `influxdb3` | line protocol over HTTP, 4 concurrent requests | none (Core has no compaction) | query file limit raised, last value cache | `influxdb3` (SQL over Arrow Flight) |
   | `reference` | a local Parquet file per commit | none | the same | `duckdb`, rows that arrived twice removed |
+
+  DuckLake keeps its metadata in a SQL database, so it has a form per database: `ducklake` in a DuckDB file,
+  `ducklake-sqlite`, and `ducklake-postgres`, whose server runs on the machine of the run (`infra/servers.sh`, port
+  25433, `BENCH_DUCKLAKE_POSTGRES_DSN`). Each also comes with `-files` after its name, where no insert stays in the
+  catalog. A run has only `ducklake` unless it names the others. One process at a time can use a DuckDB file while
+  another writes, so readers that probe during ingest fail there.
 
   The database servers run in Docker at pinned versions: `infra/servers.sh up` starts them (data in
   `data/servers/`, ports 25432, 28123, 29900/28812, 28181, 28182), and `eval "$(infra/servers.sh env)"` sets the
@@ -90,7 +97,8 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   `BENCH_SERVERS` set to `infra/servers.sh`, a run starts each system's server just before that system's turn and
   stops it after, so one server uses the machine at a time; the run file records each server's version.
 - **Targets** (`--target`): `local` (tables under `data/lakes/`), or S3 through `tools/s3proxy` on `localhost:29100`:
-  `s3` for a local RustFS, `aws-s3` / `aws-s3x` for real buckets (`infra/`). TimescaleDB ignores the target.
+  `s3` for a local RustFS, `aws-s3` / `aws-s3x` for real buckets (`infra/`). `BENCH_S3_FOLDER` names the bucket's
+  folder for the tables (`lakes`), so that two runs can share a bucket. TimescaleDB ignores the target.
 - **Reusing tables** (`--reuse`): query the tables an earlier run left on the target, at the given checkpoints, and run
   the concurrent dashboards if asked, without ingesting (servers start as in a full run). `TIMEBENCH_TIMELAKE_OPTIONS=key=value,...` adds storage
   options to Timelake's readers, to compare settings on the same tables (`timelake_cache=off`), and
@@ -149,6 +157,10 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   before 2026-12-25 leave them out of `bytes`. It is 0 for a system whose old files stay until someone cleans up. The
   monthly cost leaves this part out, for every system: a run writes days of data in less than an hour, so all the files
   that wait are still there.
+  `catalog_bytes` is how much of `bytes` is in the database of the system's catalog (DuckLake). It isn't on S3, so the
+  monthly cost has it at the price of an EBS gp3 disk.
+- CPU time: `machine_cpu_s` is what all processors of the machine worked during ingest and maintenance (on Linux), so
+  that a catalog's server counts. With `--live-interval` it includes the readers that probe.
 - Slowest commits: `slowest_commits` has the five that took longest, with their number, stage, and table, the CPU time
   they used (a slow commit with little of it waited), and what the commit did besides appending, for systems that say so
   (Timelake's maintenance report). On Linux, `waited` says for what: how long something on the machine waited for the
@@ -169,6 +181,7 @@ should be none. `tests/test_clock.py` checks both for every reader and every kin
 | Timelake: queries at the checkpoints | Timelake's command line, a new process per query | reading the tables' metadata and data; the answer as Arrow batches in the process's memory | nothing is read from the tables | empty caches |
 | Timelake: probes, dashboards, `reads` | Python, in the process | the same, and handing the answer to Python as an Arrow table | nothing is read from the tables | empty caches (dashboards and `reads`: what their own earlier queries left) |
 | DuckDB on Iceberg tables (`iceberg`, `s3tables`, `timelake`) | Python, in a new process per query | the answer as an Arrow table | the current metadata file of every table is looked up and read | no data, at most the metadata that was read before |
+| DuckDB on DuckLake tables | the same | the same | the catalog is attached: a file or a database on the same machine. The tables' metadata is read while the clock runs | no data |
 | DuckDB or DataFusion on Lance tables | the same | the same | every table is opened: its newest manifest is read | Lance's caches with those manifests |
 | DuckDB or DataFusion on Parquet files (`parquet`, `reference`) | the same | the same | the files are listed, and their columns are read from one file of each table (DuckDB) or from all of them (DataFusion) | no data; DataFusion keeps the listing, DuckDB lists the files again in every run |
 | TimescaleDB, QuestDB | the server, asked by a new Python process | the whole answer in the client's memory, in PostgreSQL's binary format; turning it into Python values isn't in it | the connection is open | the server's memory, warm from ingest and earlier queries |
