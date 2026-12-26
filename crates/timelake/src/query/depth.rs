@@ -43,8 +43,12 @@ const DEFAULT_MAX_QUERY_DEPTH: u64 = if cfg!(debug_assertions) { 100 } else { 50
 const STACK: usize = 256 << 10;
 /// The stack that the parser and what it makes of a statement need for each operator or keyword.
 const STACK_PER_OPERATOR: usize = 4 << 10;
-/// The stack that planning needs for each step of a statement or a plan. In a debug build, `UNION` takes about half of this.
-const STACK_PER_STEP: usize = 64 << 10;
+/// The most operators and keywords in each other that are parsed, with 256 MB of stack. The system may refuse to give much
+/// more.
+const MOST_OPERATORS: usize = 64 << 10;
+/// The stack that planning gets for each step of a statement or a plan. `UNION` takes the most: about half of this in a
+/// debug build, and 4 KiB in a release build. More would take ordinary queries to a new stack, which costs them time.
+const STACK_PER_STEP: usize = if cfg!(debug_assertions) { 64 << 10 } else { 16 << 10 };
 /// A chain of more `OR`s than this is balanced. Shorter ones stay as they are.
 const LONG_CHAIN: usize = 32;
 
@@ -60,20 +64,76 @@ fn with_stack<T>(bytes: usize, work: impl FnOnce() -> T) -> T {
     stacker::maybe_grow(bytes, bytes, work)
 }
 
-/// How many of `tokens` can make a tree deeper. Not the names, values, and commas, of which a statement can have millions
-/// side by side.
-pub(super) fn operators(tokens: &[TokenWithSpan]) -> usize {
-    use Token::{Comma, LParen, Number, Period, RParen, SingleQuotedString, Whitespace, Word};
-    let deepens = |t: &&TokenWithSpan| match &t.token {
-        Word(word) => word.keyword != Keyword::NoKeyword,
-        other => {
-            !matches!(other, Whitespace(_) | Number(..) | SingleQuotedString(_) | Comma | Period | LParen | RParen)
-        }
-    };
-    tokens.iter().filter(deepens).count()
+/// What the parser has seen since a parenthesis was opened: a list of items with commas between them.
+#[derive(Default)]
+struct Items {
+    /// What goes on after a comma: `UNION` in `SELECT a, b UNION SELECT a, b`, and types in types.
+    across: usize,
+    /// The operators in each other in the deepest item before this one.
+    deepest: usize,
+    /// The operators of this item, and those in the deepest of its parentheses.
+    operators: usize,
+    inside: usize,
 }
 
-/// Runs `work`, which parses a statement with so many [`operators`], with as much stack as it can need.
+impl Items {
+    fn next(&mut self) {
+        self.deepest = self.deepest.max(self.operators + self.inside);
+        (self.operators, self.inside) = (0, 0);
+    }
+
+    fn close(mut self) -> usize {
+        self.next();
+        self.across + self.deepest
+    }
+}
+
+/// How many operators and keywords can be in each other in what the parser makes of `tokens`, at most. The items of a list
+/// are side by side: there can be millions of them, each with a minus sign.
+fn operators(tokens: &[TokenWithSpan]) -> usize {
+    use Token::{Comma, LBrace, LBracket, LParen, Lt, Number, Period, RBrace, RBracket, RParen, SingleQuotedString};
+    let (mut around, mut items) = (vec![], Items::default());
+    let mut before = None;
+    for token in tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))) {
+        match &token.token {
+            Comma => items.next(),
+            LParen | LBracket | LBrace => around.push(std::mem::take(&mut items)),
+            RParen | RBracket | RBrace => {
+                if let Some(outer) = around.pop() {
+                    let inside = std::mem::replace(&mut items, outer).close();
+                    // What follows can be about it, and is above it then: `(a)[1]`.
+                    items.inside = items.inside.max(inside);
+                    items.operators += 1;
+                }
+            }
+            Number(..) | SingleQuotedString(_) | Period => {}
+            Token::Word(word) => match word.keyword {
+                Keyword::NoKeyword => {}
+                Keyword::UNION | Keyword::EXCEPT | Keyword::INTERSECT | Keyword::MINUS => {
+                    items.next();
+                    items.across += 1;
+                }
+                _ => items.operators += 1,
+            },
+            Lt if opens_type(before) => items.across += 1,
+            _ => items.operators += 1,
+        }
+        before = Some(token);
+    }
+    while let Some(outer) = around.pop() {
+        let inside = std::mem::replace(&mut items, outer).close();
+        items.inside = items.inside.max(inside);
+    }
+    items.close()
+}
+
+/// Whether `<` after the token `before` is part of a type, such as `ARRAY<INT>`.
+fn opens_type(before: Option<&TokenWithSpan>) -> bool {
+    before.is_some_and(|t| ["ARRAY", "MAP", "STRUCT"].iter().any(|word| is_word(t, word)))
+}
+
+/// Runs `work`, which parses a statement with so many operators in each other, as [`MaxDepth::check_tokens`] counts them, with as
+/// much stack as it can need.
 pub(super) fn parsing<T>(operators: usize, work: impl FnOnce() -> T) -> T {
     with_stack(operators.saturating_mul(STACK_PER_OPERATOR).saturating_add(STACK), work)
 }
@@ -168,9 +228,18 @@ impl MaxDepth {
         )))
     }
 
-    /// An error if the parser would go deeper into `tokens` without counting it.
-    pub(super) fn check_tokens(self, tokens: &[TokenWithSpan]) -> Result<()> {
-        self.check(nesting(tokens), "the query")
+    /// The operators in each other in `tokens`, or an error if there are too many to parse, or if the parser would go deeper
+    /// than the limit without counting it.
+    pub(super) fn check_tokens(self, tokens: &[TokenWithSpan]) -> Result<usize> {
+        self.check(nesting(tokens), "the query")?;
+        let operators = operators(tokens);
+        if operators > MOST_OPERATORS {
+            return Err(Error::LimitExceeded(format!(
+                "the query has {operators} operators and keywords that can be in each other. At most {MOST_OPERATORS} are \
+                 parsed. A list, as in a IN (1, 2, 3), can have any number of items"
+            )));
+        }
+        Ok(operators)
     }
 
     /// The steps of `statement`, or an error if its plan would have too many levels, as far as the text shows it. So what is much
@@ -205,9 +274,7 @@ fn nesting(tokens: &[TokenWithSpan]) -> usize {
         match &token.token {
             Token::LBracket if after(&Token::RBracket) => (open, suffixes) = (open + 1, suffixes + 1),
             Token::LParen | Token::LBracket | Token::LBrace => (open, suffixes) = (open + 1, 0),
-            Token::Lt if before.is_some_and(|t| ["ARRAY", "MAP", "STRUCT"].iter().any(|word| is_word(t, word))) => {
-                open += 1;
-            }
+            Token::Lt if opens_type(before) => open += 1,
             Token::RParen | Token::RBracket | Token::RBrace => open = open.saturating_sub(1),
             Token::Word(_) if is_word(token, "EXPLAIN") => explains += 1,
             _ => {}
@@ -405,32 +472,33 @@ fn set_operations(body: &SetExpr) -> usize {
 fn plan_depth(plan: &LogicalPlan) -> DfResult<Depth> {
     let mut path = PlanPath::default();
     plan.visit_with_subqueries(&mut path)?;
-    Ok(path.0.deepest)
+    Ok(path.nodes.deepest)
 }
 
 /// The nodes of a plan, each with the deepest of its expressions. The optimizer puts those of one node into another.
 #[derive(Default)]
-struct PlanPath(Path);
+struct PlanPath {
+    nodes: Path,
+    expressions: ExprPath,
+}
 
 impl<'n> TreeNodeVisitor<'n> for PlanPath {
     type Node = LogicalPlan;
 
     fn f_down(&mut self, node: &'n LogicalPlan) -> DfResult<TreeNodeRecursion> {
-        let mut expression = Depth::default();
+        let mut deepest = Depth::default();
         node.apply_expressions(|e| {
-            let mut path = ExprPath::default();
-            e.visit(&mut path)?;
-            expression.steps = expression.steps.max(path.0.deepest.steps);
-            // A column by itself is no operator.
-            expression.parts = expression.parts.max(path.0.deepest.parts.saturating_sub(PARTS));
+            let depth = self.expressions.depth(e)?;
+            deepest = Depth { steps: deepest.steps.max(depth.steps), parts: deepest.parts.max(depth.parts) };
             Ok(TreeNodeRecursion::Continue)
         })?;
-        self.0.down(Depth { steps: 1 + expression.steps, parts: parts(node) + expression.parts });
+        // A column by itself is no operator.
+        self.nodes.down(Depth { steps: 1 + deepest.steps, parts: parts(node) + deepest.parts.saturating_sub(PARTS) });
         Ok(TreeNodeRecursion::Continue)
     }
 
     fn f_up(&mut self, _: &'n LogicalPlan) -> DfResult<TreeNodeRecursion> {
-        self.0.up();
+        self.nodes.up();
         Ok(TreeNodeRecursion::Continue)
     }
 }
@@ -446,6 +514,18 @@ fn parts(node: &LogicalPlan) -> usize {
 
 #[derive(Default)]
 struct ExprPath(Path);
+
+impl ExprPath {
+    /// How deep `e` is. An expression after the other: the rules of the optimizer ask for each one of a plan again.
+    fn depth(&mut self, e: &Expr) -> DfResult<Depth> {
+        if matches!(e, Expr::Column(_) | Expr::Literal(..)) {
+            return Ok(Depth { steps: 1, parts: PARTS });
+        }
+        self.0.deepest = Depth::default();
+        e.visit(self)?;
+        Ok(self.0.deepest)
+    }
+}
 
 impl<'n> TreeNodeVisitor<'n> for ExprPath {
     type Node = Expr;
@@ -551,9 +631,42 @@ fn balance_chain(e: &mut ast::Expr) {
 
 #[cfg(test)]
 mod tests {
+    use datafusion::sql::sqlparser::dialect::GenericDialect;
+
     use super::*;
     use crate::query::{Session, Statement};
     use crate::testing::faulty_lake;
+
+    /// What gets the stack for parsing it.
+    #[test]
+    fn only_what_is_in_each_other_counts_for_the_parser() {
+        let tokens = |sql: &str| crate::query::statement::tokens(sql, &GenericDialect {}).unwrap();
+        let operators = |sql: &str| operators(&tokens(sql));
+        let list = |n: usize, by: &str, item: &str| vec![item; n].join(by);
+        // Side by side.
+        for item in ["-1", "(TIMESTAMP '2026-01-01', NULL, -1)", "a < 1 AND NOT b"] {
+            let sql = format!("SELECT count(*) FROM t WHERE a IN ({})", list(100_000, ", ", item));
+            assert!(operators(&sql) < 20, "{item}: {}", operators(&sql));
+        }
+        // In each other.
+        for sql in [
+            list(5_000, " UNION ALL ", "SELECT a, -b, c FROM t, u"),
+            list(5_000, " EXCEPT ", "VALUES (1, 2), (3, 4)"),
+            list(5_000, " UNION ", "(SELECT a, b FROM t)"),
+            format!("SELECT a, {}, b FROM t", list(5_000, " + ", "c")),
+            format!("SELECT a, c{}, b FROM t", "[1]".repeat(5_000)),
+            format!("SELECT a, (f({}, 1)), b FROM t", list(5_000, " + ", "c")),
+            format!("SELECT a::{}INT", "STRUCT<a INT, b ".repeat(5_000)),
+            // The chain after a parenthesis is above what is in it.
+            (0..10).fold("a".to_owned(), |inside, _| format!("SELECT ({inside}, 1){}", " + 1".repeat(500))),
+            // Without an end.
+            (0..10).fold("a".to_owned(), |inside, _| format!("1{} + ({inside}", " + 1".repeat(499))),
+        ] {
+            assert!((4_999..=5_200).contains(&operators(&sql)), "{sql:.80}: {}", operators(&sql));
+        }
+        let error = MaxDepth(500).check_tokens(&tokens(&list(70_000, " + ", "a"))).unwrap_err().to_string();
+        assert!(error.contains("At most 65536 are parsed"), "{error}");
+    }
 
     /// What is refused by its text alone would be refused by its plan, too, and common table expressions that read each other
     /// are in each other for both.

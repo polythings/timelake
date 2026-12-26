@@ -117,8 +117,7 @@ pub(super) fn parse(
         let text = &sql[offsets.at(first.span.start)..offsets.at(last.span.end)];
         let tokens = self::tokens(text, dialect)?;
         let tokens = asof::with_match_conditions(tokens).map_err(Error::invalid)?;
-        max_depth.check_tokens(&tokens)?;
-        let statement = depth::parsing(depth::operators(&tokens), || {
+        let statement = depth::parsing(max_depth.check_tokens(&tokens)?, || {
             let mut parser =
                 DFParserBuilder::new(tokens).with_dialect(dialect).with_recursion_limit(recursion_limit).build()?;
             let Some(mut statement) = only(parser.parse_statements()?) else {

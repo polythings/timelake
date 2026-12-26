@@ -140,6 +140,10 @@ setting turns this off: it changes no answer, and leaves out only requests that 
   - The parser reads a chain of operators in a loop, and makes a tree as deep as the chain is long. It's parsed and planned
     on a stack of the size it needs (`stacker`), and so are DataFusion's optimizer rules that go down a plan by themselves.
     DataFusion's own `recursive_protection` is on, and covers the other rules and all visitors.
+    A step of planning gets 64 KB in a debug build, and 16 KB in a release build, about four times what it takes. So an
+    ordinary query stays on the stack of its thread, since a new one costs time.
+  - For the parser, only the operators and keywords in each other count, not those of the items of a list, of which there
+    can be millions. More than 65,536 in each other (256 MB of stack) aren't parsed.
   - Everything else works with the stack of the thread that asks for the result: copying, printing, and dropping the plan,
     and running it. So the limit is half of what runs with 2 MB, and a test runs the deepest queries that it lets through
     with 1 MB, each in a process of its own.
