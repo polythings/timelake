@@ -320,18 +320,14 @@ async fn an_incident_of_a_rule_without_its_columns_is_cleared_when_its_series_is
     let reading = kind.rules.readings.pop().unwrap();
     let (name, telling) = (reading.name, reading.telling);
     kind.rules.unusable.push(Unusable { index: 0, name, is_about_groups: false, misses_rows: true, telling });
+    // Those with an incident are the last to go, so there is no place for any.
+    kind.rules.most_series = 0;
     let journal = &kind.rules.journal;
-    for (time, device) in [(2, "b"), (3, "c"), (4, "d")] {
-        kind.look(journal, &[row(time, device, 20.0)], time).await;
-    }
-    let mut known = journal.read(WHOLE).await.unwrap();
-    // Those with an incident are the last to go.
-    known.state.series.retain(|_, series| !series.rules.is_empty());
-    assert_eq!(known.state.series.len(), 1);
-    let forgotten = known.state.shrink(0);
-    assert_eq!(forgotten.len(), 1);
-    assert!(kind.rules.telling("high", false).is_some() && kind.rules.telling("high", true).is_none());
-    assert_eq!(log.lines().len(), 1);
+    kind.look(journal, &[row(2, "b", 20.0)], 2).await;
+    journal.publish(WHOLE).await.unwrap();
+    let lines = log.lines();
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert!(lines[1].contains(" cleared x/a ") && lines[1].ends_with(" forgotten"), "{lines:#?}");
 }
 
 /// A process ended between storing the rows and the state that refers to them. Files that a state refers to stay,
@@ -421,4 +417,79 @@ async fn nothing_is_raised_that_a_missed_commit_would_deny() {
 #[ignore = "takes minutes"]
 async fn nothing_is_raised_that_a_missed_commit_would_deny_with_many_seeds() {
     nothing_wrong_is_raised(0..400).await;
+}
+
+/// What another process left can wait for a row that this one gets first, or with one of the next commits.
+#[tokio::test]
+async fn the_first_commit_after_a_start_ends_no_wait_of_before() {
+    let rule = "{name: r, expected: {start: value > 1, expect: value < 1, within: 5s}}";
+    let (kind, _, log) = alone(rule, "{}").await;
+    kind.look(&kind.rules.journal, &[row(1, "a", 5.0)], 1).await;
+    assert_eq!(kind.rules.from(), i64::MIN, "nobody has looked with this clock");
+    kind.commit("first", &[row(2, "b", 1.0)]).await;
+    assert_eq!(log.lines(), [""; 0]);
+    kind.commit("second", &[row(3, "a", 0.0)]).await;
+    kind.look(&kind.rules.journal, &[], 1_000_000_000).await;
+    kind.rules.publish(WHOLE).await.unwrap();
+    assert_eq!(log.lines(), [""; 0]);
+}
+
+/// The state stays small, however many commits are lost, and what is far from them isn't hidden.
+#[test]
+fn the_times_of_lost_commits_are_kept_apart_up_to_a_limit() {
+    let rule: Arc<str> = "r".into();
+    let mut whole = state::Whole::default();
+    let mut lose = |first: i64, last: i64| {
+        whole.lose(&state::Skipped {
+            rule: Some(rule.clone()),
+            file: String::new(),
+            at: 0,
+            tries: 0,
+            went_on: false,
+            batches: vec![],
+            times: Some((first, last)),
+            rows: 1,
+            reason: String::new(),
+            key: None,
+        });
+        let hides = |time: i64| whole.has_lost_for(&rule, (time, time));
+        (0..25_000).step_by(5).filter(|time| hides(*time)).collect::<Vec<_>>()
+    };
+    let mut expected = vec![];
+    for n in (0..20).rev() {
+        expected.splice(0..0, [n * 1_000, n * 1_000 + 5, n * 1_000 + 10]);
+        assert_eq!(lose(n * 1_000, n * 1_000 + 10), expected);
+    }
+    // One that touches another adds no span.
+    let place = expected.iter().position(|time| *time == 7_010).unwrap() + 1;
+    expected.splice(place..place, [7_015, 7_020]);
+    assert_eq!(lose(7_005, 7_020), expected);
+    // One span too many: the two that are the nearest to each other become one, with what is between them.
+    let place = expected.iter().position(|time| *time == 5_010).unwrap() + 1;
+    expected.splice(place..place, (5_015..=5_050).step_by(5));
+    assert_eq!(lose(5_040, 5_050), expected);
+}
+
+/// A row with the time of the newest one that was lost can have come before it. If nobody knows the times of the rows,
+/// they can be as far ahead of the commit as a row may be that rules look at.
+#[test]
+fn a_lost_commit_counts_up_to_its_newest_row() {
+    let rule: Arc<str> = "r".into();
+    for times in [Some((10, 20)), None] {
+        let mut whole = state::Whole::default();
+        whole.lose(&state::Skipped {
+            rule: Some(rule.clone()),
+            file: String::new(),
+            at: if times.is_some() { 0 } else { 20 - 3_600_000_000 },
+            tries: 0,
+            went_on: false,
+            batches: vec![],
+            times,
+            rows: 1,
+            reason: String::new(),
+            key: None,
+        });
+        assert_eq!([19, 20, 21].map(|last| whole.has_lost_after(&rule, last)), [true, true, false]);
+        assert_eq!([19, 20, 21].map(|began| whole.has_lost_for(&rule, (began, 90))), [true, true, false]);
+    }
 }

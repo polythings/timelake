@@ -158,14 +158,19 @@ impl MissingData {
             }
         }
         let border = state.whole.border;
-        let known = state.of(self.per.is_some());
+        let is_group = self.per.is_some();
+        let State { series, groups, whole } = state;
+        let known = if is_group { groups } else { series };
         let mut told = vec![];
         for (name, newest) in names.iter().zip(newest) {
             let before = known.get(name).map(|series| series.last);
             let heard = newest.counting.or(newest.any);
             let Some(last) = heard.or(before) else { continue };
-            let mut memory =
-                known.get(name).and_then(|series| series.rules.get(&self.name)).cloned().unwrap_or_default();
+            let memory = known.get(name).and_then(|series| series.rules.get(&self.name)).cloned();
+            let mut memory = memory.unwrap_or_else(|| Memory {
+                newest_event: whole.told(is_group, &self.name, name),
+                ..Memory::default()
+            });
             let old = memory.clone();
             memory.set_right(now);
             // Only a row says so. What the state knows of a group can be from another rule, which is about other rows.
@@ -212,10 +217,14 @@ impl MissingData {
         let there: HashSet<&Arc<str>> = names.iter().collect();
         for (name, series) in known.iter_mut().filter(|(name, _)| !there.contains(name)) {
             if let Some(mut memory) = series.rules.remove(&self.name) {
-                self.telling.forget(&mut memory, series.last, &mut told);
+                // The time in the state can be the one of rows that another rule is about.
+                let last = memory.since.unwrap_or(series.last);
+                self.telling.forget(&mut memory, last, &mut told);
+                whole.remember_told(is_group, &self.name, name, &memory);
                 silent.events.extend(told.drain(..).map(|told| self.event(name, told)));
             }
         }
+        whole.limit_told();
         Ok(())
     }
 
@@ -295,6 +304,78 @@ mod tests {
         assert_eq!(look(104, 101), [""; 0]);
         assert_eq!(look(106, 101), [""; 0]);
         assert_eq!(look(107, 101), ["a raised silent 107 101"]);
+    }
+
+    /// The event that `min_interval` held goes out when the series leaves the table, with a time that is later than all of
+    /// its rows. The next incident can have the same time.
+    #[test]
+    fn a_series_that_comes_back_to_the_table_has_no_event_at_the_time_of_an_earlier_one() {
+        for per in [None, Some(vec![1])] {
+            let (mut missing, mut state) = (missing(), State::default());
+            missing.rules.truncate(1);
+            (missing.rules[0].telling, missing.rules[0].per) = (Telling { interval: 10 * HOUR }, per);
+            let mut look = |now, newest: &[(&str, i64)]| {
+                let silent = look_at(&missing, &mut state, now, newest);
+                let events: Vec<_> = silent.events.iter().map(|event| event.told.change).collect();
+                (events.iter().map(|change| (change.raised, change.time)).collect::<Vec<_>>(), state.clone())
+            };
+            assert_eq!(look(100, &[("a", 95)]).0, [(true, 97 * HOUR)]);
+            assert_eq!(look(102, &[("a", 101)]).0, [(false, 101 * HOUR)]);
+            assert_eq!(look(104, &[("a", 101)]).0, []);
+            assert_eq!(look(104, &[]).0, [(true, 107 * HOUR), (false, 107 * HOUR + 1)]);
+            // Nothing of it is stored as long as there is no event.
+            let (events, state) = look(106, &[("a", 105)]);
+            assert_eq!((events.len(), state.series.len(), state.groups.len()), (0, 0, 0));
+            assert_eq!(look(110, &[("a", 105)]).0, [(true, 107 * HOUR + 2)]);
+        }
+    }
+
+    /// The rows that the incident is about are deleted, then the others.
+    #[test]
+    fn an_incident_does_not_end_before_it_began_when_its_rows_are_gone() {
+        let (mut missing, mut state) = (missing(), State::default());
+        missing.rules.truncate(1);
+        let mut look = |now, newest: &[(&str, i64)]| {
+            let events = look_at(&missing, &mut state, now, newest).events;
+            events.iter().map(|event| event.told.change).map(|it| (it.raised, it.since, it.until)).collect::<Vec<_>>()
+        };
+        assert_eq!(look(100, &[("a", 95)]), [(true, 95 * HOUR, 97 * HOUR)]);
+        assert_eq!(look(101, &[("a", 90)]), []);
+        assert_eq!(look(102, &[]), [(false, 95 * HOUR, 95 * HOUR + 1)]);
+    }
+
+    /// As for everything else that is forgotten, there is a limit for what is remembered of it.
+    #[test]
+    fn the_last_events_of_only_so_many_series_are_remembered_that_left_the_table() {
+        let (mut missing, mut state) = (missing(), State::default());
+        missing.rules.truncate(1);
+        missing.most = 2_000;
+        let names: Vec<_> = (0..1_001).map(|n| format!("{n:04}")).collect();
+        let newest: Vec<_> = names.iter().map(|name| (&**name, 95)).collect();
+        assert_eq!(look(&missing, &mut state, 100, &newest).0.len(), 1_001);
+        assert_eq!(state.whole.told(false, &"silent".into(), &"another".into()), None);
+        assert_eq!(look(&missing, &mut state, 100, &[]).0.len(), 1_001);
+        // There is no place for one of them, so its time counts for all others.
+        assert_eq!(state.whole.told(false, &"silent".into(), &"another".into()), Some(97 * HOUR + 1));
+    }
+
+    /// Rules share the time of a group's newest row, and it can be the one of a row that only the other is about.
+    #[test]
+    fn an_incident_whose_rows_are_gone_ends_as_if_no_other_rule_was_there() {
+        let columns = DFSchema::try_from(missing().schema).unwrap();
+        let events = |rules: usize| {
+            let (mut missing, mut state) = (missing(), State::default());
+            missing.rules.truncate(rules);
+            missing.rules.iter_mut().for_each(|rule| rule.per = Some(vec![]));
+            missing.rules[0].filter = Some(Condition::alone(&columns, "device = 'a'").unwrap());
+            let mut look = |now, newest: &[(&str, i64)]| look_at(&missing, &mut state, now, newest).events;
+            let mut events = look(100, &[("a", 95), ("b", 95)]);
+            events.extend(look(130, &[("a", 95), ("b", 101)]));
+            events.extend(look(131, &[]));
+            assert_eq!(events.len(), 2 * rules);
+            events.into_iter().filter(|event| event.rule == 0).map(|event| event.told.change).collect::<Vec<_>>()
+        };
+        assert_eq!(events(2), events(1));
     }
 
     /// Another machine's clock was ahead when it found the event, and nobody waits until that time has come.
@@ -393,6 +474,6 @@ mod tests {
         // Its row is older than the event that it was silent.
         assert_eq!((told.change.raised, told.change.reason), (false, Reason::Forgotten));
         assert_eq!((told.change.time, told.change.since), (99 * HOUR + 1, 97 * HOUR));
-        assert_eq!(state, State::default());
+        assert!(state.series.is_empty() && state.groups.is_empty(), "{state:?}");
     }
 }

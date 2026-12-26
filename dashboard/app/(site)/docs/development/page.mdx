@@ -20,7 +20,7 @@ How to build, test, and run each part of the repository. For what each part is, 
 ```bash
 uv sync                          # Python environment in ./.venv (builds the Python package)
 bun install                      # JavaScript dependencies
-prek install                     # Git hooks: formatters and fast lints on commit, clippy and type checks on push
+prek install                     # Git hooks: formatters, fast lints, and the message on commit, clippy and type checks on push
 ```
 
 Check everything the way CI does:
@@ -120,11 +120,12 @@ The code guide for people and AI agents is [CONTRIBUTING.md](https://github.com/
 
 - **Errors:** `thiserror` in Rust libraries, `anyhow` in the CLI; specific exception types in Python.
 - **Comments:** explain why, not what. Public items get a short doc comment.
-- **Commits:** short imperative subject with the area first, such as `bench: …`, `Site: …`, or `Spec: …`.
+- **Commits and pull request titles:** [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/), such as
+  `fix(engine): …`, `docs(spec): …`, or `feat(cli)!: …` for a breaking change. The title becomes the commit on `main`.
 
 ## Continuous integration
 
-GitHub Actions (`.github/workflows/ci.yml`) runs on every push to `main` and every pull request, with no secrets:
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push to `main` and every pull request, with no secrets. (`pr-title.yml` checks the pull request's title.) Its jobs:
 
 | Job | Checks |
 | --- | --- |

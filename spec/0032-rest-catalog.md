@@ -5,22 +5,22 @@ area: Integrations
 status: in-progress
 updated: 2026-12-25
 versions: [unreleased]
-related: [2, 3, 27, 34, 35]
+related: [2, 3, 7, 27, 34, 35]
 issues: [129]
 ---
 
 # 32. REST catalog
 
 **In progress** · updated 2026-12-25 · versions unreleased · milestones: [Any engine can attach](milestones/any-engine.md), [Technical preview](milestones/technical-preview.md)
-· related: [spec 2](0002-commits.md), [spec 3](0003-object-store-catalog.md), [spec 27](0027-rollups.md), [spec 34](0034-snowflake.md), [spec 35](0035-multitenancy.md)
+· related: [spec 2](0002-commits.md), [spec 3](0003-object-store-catalog.md), [spec 7](0007-table-head.md), [spec 27](0027-rollups.md), [spec 34](0034-snowflake.md), [spec 35](0035-multitenancy.md)
 
 ## Summary
 
 `timelake-catalog`, an Iceberg REST catalog that is optional and can scale to zero, so Snowflake, Trino, Athena and
 Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans
 with Timelake's indexes. Built: the part of the API for reading and changing tables, as a library and a program over the
-object-store catalog ([spec 3](0003-object-store-catalog.md)). To come: a metadata cache, commit queueing, scan
-planning, and commit events.
+object-store catalog ([spec 3](0003-object-store-catalog.md)), with the metadata of tables cached. To come: commit
+queueing, scan planning, and commit events.
 
 ## Design
 
@@ -91,15 +91,15 @@ Timelake's tables can be registered there, with the reduced capabilities in the 
 ### The REST API
 
 The crate `timelake-catalog` has `Catalog`, a method per operation over a `Lake`, `router`, the API as an `axum` router to
-call in-process or to put into another server, and `serve`, which serves it (below). It keeps no state, so any number of
-them can serve one warehouse, next to writers that commit to the bucket directly: every request looks at the bucket, as
-any other Timelake process does.
+call in-process or to put into another server, and `serve`, which serves it (below). It keeps no state but copies in
+memory, so any number of them can serve one warehouse, next to writers that commit to the bucket directly: every request
+looks at the bucket, as any other Timelake process does, unless it is told not to (below).
 
 | Served | Not served, and what a client is told |
 |---|---|
 | The configuration, with the list of endpoints and no settings. A `warehouse` other than the catalog's is 400 | |
 | Namespaces: list, load, exists, create with properties, drop | A namespace inside one: 404, and 400 when it is created. Changing the properties: 406 |
-| Tables: list, load, exists. `snapshots=refs` leaves out snapshots that no branch or tag names | `If-None-Match`: ignored, the whole table is sent |
+| Tables: list, load, exists. `snapshots=refs` leaves out snapshots that no branch or tag names. A client that has the newest version is told so (`If-None-Match`) | |
 | | Paging of lists: `pageToken` is ignored, and the answer is always complete, as the API allows |
 | Commits to a table, also as a transaction over one | A transaction over several tables: 406. It would take one place that has every table's version |
 | | Idempotency keys: not offered. A repeated commit is recognized by its snapshots |
@@ -116,6 +116,24 @@ any other Timelake process does.
   key and the signature. Only its error code is kept.
 - **Names from a path are checked** against what a table's name can be before they become a path in the bucket. A name
   that no table can have is 404.
+
+### Loading a table again
+
+A table's metadata is loaded more often than anything else, by some engines for every query, and it grows with the
+number of snapshots. There are three copies of it that a load can use:
+
+- **The engine's, in the catalog's memory.** A load asks the bucket whether there is a newer version, and reads metadata
+  only if there is, from the head if it can ([spec 7](0007-table-head.md)).
+- **The client's.** The answers that have a table (load, create, commit) name it in the `ETag` header, by its UUID,
+  version, and time, and by whether it has all snapshots. A client that sends the name back (`If-None-Match`) gets 304
+  without a body as long as it is the newest version. The name is the same from every catalog of a warehouse. DuckDB does
+  so; PyIceberg 0.12 doesn't.
+- **The catalog's, without a look at the bucket,** for as long as `--max-age` says (`Catalog::with_max_age`). It is 0 by
+  default, so what is committed or dropped is there at the next request. With `10s`, a load or an existence check within
+  10 seconds of the last look costs no request to the bucket, and others' commits and drops are seen up to 10 seconds
+  later. With more than one catalog behind an address, that holds for what a client did through another one, too.
+  Commits, creates, and drops always start from the newest version, and what this catalog saw or did is there at once: a
+  client whose commit was refused finds the version that it has to build on.
 
 ### Namespaces
 
@@ -375,3 +393,5 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
   the files, a 409 would make the engine add them again, so that the rows are there twice. Also considered: a record of
   the expired snapshots and their numbers, beside that of batch IDs. Every expiry would write one, and every writer would
   have to know of it. The times of the files are there anyway.
+- 2026-12-25: `ETag` and `If-None-Match`, and `--max-age`. Considered: a cache of the catalog's own. The engine has one,
+  which its commits keep up to date.
