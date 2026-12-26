@@ -7,18 +7,26 @@
 //! ([`crate::storage::OVERWRITE_INTERVAL_OPTION`]).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use timelake_format::layout::{head_uri, hint_uri};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
 use crate::error::Result;
 use crate::lake::Lake;
 use crate::table::{Table, TableVersion};
 use crate::{background, head};
+
+/// How often a task that writes a pointer shows that its runtime runs, and how often a commit that waits for it looks.
+const BEAT: Duration = Duration::from_secs(1);
+
+/// A task that hasn't shown it for this long is replaced: a program can have several runtimes, and stop driving one
+/// without dropping it. The queue of commits gives up on such a runtime as soon.
+const GONE_AFTER: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Pointer {
@@ -44,8 +52,21 @@ struct Slot {
     waiting: Vec<oneshot::Sender<Written>>,
     /// When the last write was done.
     written: Option<Instant>,
-    /// Whether a task writes what is in `next`.
-    has_writer: bool,
+    /// The task that writes what is in `next`.
+    writer: Option<OnDuty>,
+}
+
+#[derive(Debug)]
+struct OnDuty {
+    number: u64,
+    /// When it last showed that its runtime runs.
+    seen: Instant,
+}
+
+impl Slot {
+    fn has_running_writer(&self) -> bool {
+        self.writer.as_ref().is_some_and(|writer| writer.seen.elapsed() < GONE_AFTER)
+    }
 }
 
 impl Pointers {
@@ -53,19 +74,29 @@ impl Pointers {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes `version` as the next to be written, unless a newer one of the same table is. Returns whether that needs a
-    /// new task, and what tells how the write ended. Slots that nothing depends on any more are removed.
-    fn put(&self, key: &Key, table: &Table, interval: Duration) -> (bool, oneshot::Receiver<Written>) {
+    /// Takes `table`'s version as the next to be written, unless a newer one is. Returns the number of the task that has
+    /// to be started for it, if none runs, and what tells how the write ended. Slots that nothing depends on any more are
+    /// removed.
+    fn put(&self, key: &Key, table: &Table, interval: Duration) -> (Option<u64>, oneshot::Receiver<Written>) {
+        static STARTED: AtomicU64 = AtomicU64::new(0);
         let mut slots = self.slots();
         let recent = |slot: &Slot| slot.written.is_some_and(|at| at.elapsed() < interval);
-        slots.retain(|_, slot| slot.has_writer || recent(slot));
+        slots.retain(|_, slot| slot.writer.is_some() || recent(slot));
         let slot = slots.entry(key.clone()).or_default();
         if slot.next.as_ref().is_none_or(|next| !next.is_newer(table)) {
             slot.next = Some(table.without_lake());
         }
         let (waits, written) = oneshot::channel();
         slot.waiting.push(waits);
-        (!std::mem::replace(&mut slot.has_writer, true), written)
+        let number = (!slot.has_running_writer()).then(|| STARTED.fetch_add(1, Ordering::Relaxed));
+        if let Some(number) = number {
+            slot.writer = Some(OnDuty { number, seen: Instant::now() });
+        }
+        (number, written)
+    }
+
+    fn has_running_writer(&self, key: &Key) -> bool {
+        self.slots().get(key).is_some_and(Slot::has_running_writer)
     }
 }
 
@@ -84,54 +115,96 @@ pub(crate) fn update_head(table: &Table) -> JoinHandle<()> {
 /// Each commit has a background write of its own, which ends with the write that has its version or a newer one. So a
 /// flush waits for the commits before it, and not for those that come later.
 fn update_one(table: &Table, pointer: Pointer) -> JoinHandle<()> {
-    let lake = table.lake();
     let key = (table.location().to_string(), pointer);
-    let (needs_writer, written) = lake.pointers().put(&key, table, lake.storage().overwrite_interval());
-    if needs_writer {
-        let mut writer = Writer { lake: lake.clone(), key, done: false };
-        tokio::spawn(background::part_of_writes(async move {
-            while let Some((table, waiting)) = writer.next().await {
-                let written = writer.write(&table).await;
-                for commit in waiting {
-                    let _ = commit.send(written.clone());
-                }
-            }
-        }));
-    }
     let uri = match pointer {
         Pointer::Hint => hint_uri(table.location()),
         Pointer::Head => head_uri(table.location()),
     };
-    background::spawn(uri, async move {
-        written.await.unwrap_or_else(|_| Err("the runtime that was writing it has ended".to_string()))
-    })
+    let written = hand_over(table, &key);
+    let table = table.clone();
+    background::spawn(uri, async move { outcome(&table, &key, written).await })
 }
 
-/// The task that writes a pointer until nothing newer is there.
+/// Leaves `table`'s version to the task that writes the pointer, and starts one if none runs. Returns what tells how the
+/// write ended.
+fn hand_over(table: &Table, key: &Key) -> oneshot::Receiver<Written> {
+    let lake = table.lake();
+    let (number, written) = lake.pointers().put(key, table, lake.storage().overwrite_interval());
+    if let Some(number) = number {
+        let writer = Writer { lake: lake.clone(), key: key.clone(), number };
+        tokio::spawn(background::part_of_writes(writer.run()));
+    }
+    written
+}
+
+/// How the write of `table`'s version ended. If the task that had it is gone, or its runtime stands still, another one
+/// gets it.
+async fn outcome(table: &Table, key: &Key, mut written: oneshot::Receiver<Written>) -> Written {
+    let mut ended = false;
+    loop {
+        match timeout(BEAT, &mut written).await {
+            Ok(Ok(written)) => return written,
+            Ok(Err(_)) if ended => return Err("the tasks that were writing it have ended".to_string()),
+            Ok(Err(_)) => ended = true,
+            Err(_) if table.lake().pointers().has_running_writer(key) => continue,
+            Err(_) => {}
+        }
+        written = hand_over(table, key);
+    }
+}
+
+/// The task that writes a pointer until nothing newer is there, or another task has replaced it.
 struct Writer {
     lake: Lake,
     key: Key,
-    done: bool,
+    number: u64,
 }
 
 impl Writer {
+    async fn run(self) {
+        while let Some((table, waiting)) = self.next().await {
+            let written = self.seen_during(self.write(&table)).await;
+            for commit in waiting {
+                let _ = commit.send(written.clone());
+            }
+        }
+    }
+
+    /// Its slot, unless another task has it by now.
+    fn own<'s>(&self, slots: &'s mut HashMap<Key, Slot>) -> Option<&'s mut Slot> {
+        slots.get_mut(&self.key).filter(|slot| slot.writer.as_ref().is_some_and(|writer| writer.number == self.number))
+    }
+
+    /// Does `work`, and shows meanwhile that this runtime runs.
+    async fn seen_during<T>(&self, work: impl Future<Output = T>) -> T {
+        let mut work = std::pin::pin!(work);
+        loop {
+            if let Some(writer) = self.own(&mut self.lake.pointers().slots()).and_then(|slot| slot.writer.as_mut()) {
+                writer.seen = Instant::now();
+            }
+            if let Ok(done) = timeout(BEAT, &mut work).await {
+                return done;
+            }
+        }
+    }
+
     /// The newest version to write, when it is time to, and those who wait for it.
-    async fn next(&mut self) -> Option<(Table, Vec<oneshot::Sender<Written>>)> {
+    async fn next(&self) -> Option<(Table, Vec<oneshot::Sender<Written>>)> {
         let written = {
             let mut slots = self.lake.pointers().slots();
-            let slot = slots.get_mut(&self.key)?;
+            let slot = self.own(&mut slots)?;
             if slot.next.is_none() {
-                slot.has_writer = false;
-                self.done = true;
+                slot.writer = None;
                 return None;
             }
             slot.written
         };
         if let Some(written) = written {
-            tokio::time::sleep_until(written + self.lake.storage().overwrite_interval()).await;
+            let time = written + self.lake.storage().overwrite_interval();
+            self.seen_during(tokio::time::sleep_until(time)).await;
         }
         let mut slots = self.lake.pointers().slots();
-        let slot = slots.get_mut(&self.key)?;
+        let slot = self.own(&mut slots)?;
         let version = slot.next.take()?;
         Some((Table::cached(self.lake.clone(), version), std::mem::take(&mut slot.waiting)))
     }
@@ -151,8 +224,9 @@ impl Writer {
 /// A task that ends early, with its runtime, leaves the slot to the next commit.
 impl Drop for Writer {
     fn drop(&mut self) {
-        if !self.done {
-            self.lake.pointers().slots().remove(&self.key);
+        let mut slots = self.lake.pointers().slots();
+        if self.own(&mut slots).is_some() {
+            slots.remove(&self.key);
         }
     }
 }
@@ -169,8 +243,11 @@ async fn write_hint(table: &Table) -> Result<()> {
 mod tests {
     use std::sync::Arc;
 
+    use tokio::runtime::Runtime;
+
     use super::*;
     use crate::AppendOptions;
+    use crate::background::OtherProcess;
     use crate::storage::Storage;
     use crate::testing::{FaultyStore, T0, batch, opts, reopen, schema};
 
@@ -285,7 +362,7 @@ mod tests {
             assert_eq!(named(&table).await, (table.version(), table.version()));
         }
         assert_eq!(started.elapsed(), Duration::ZERO);
-        assert!(table.lake().pointers().slots().values().all(|slot| !slot.has_writer));
+        assert!(table.lake().pointers().slots().values().all(|slot| slot.writer.is_none()));
     }
 
     /// A store without `ETag`s takes the write that comes last. That of an older commit of this process isn't sent beside
@@ -353,5 +430,117 @@ mod tests {
             crate::flush().await;
             assert_eq!(named(&table).await, (5, 5));
         });
+    }
+
+    /// A runtime that nobody drives any more. An append of version 2 on it is done, and its task has begun to write the
+    /// head. Its writes stay open, which a flush of another test isn't to wait for.
+    fn idle_writer(store: &FaultyStore, table: &Table) -> Runtime {
+        let mut held = store.hold(crate::testing::Op::Put, "timelake-head");
+        let table = table.clone();
+        let appends = move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.spawn(OtherProcess::new().run(append(table, 0)));
+            runtime.block_on(held.arrived());
+            held.release();
+            runtime
+        };
+        std::thread::spawn(appends).join().unwrap()
+    }
+
+    /// Drives `runtime` for long enough to do all it can.
+    fn go_on(runtime: Runtime) {
+        let wait = async { tokio::time::sleep(Duration::from_millis(50)).await };
+        std::thread::spawn(move || runtime.block_on(wait)).join().unwrap();
+    }
+
+    /// A program can have two runtimes, one of which nobody drives any more. If the task that writes the hint or the head
+    /// is on that one, commits on the other don't leave their states to it for good.
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_whose_runtime_does_not_run_is_replaced() {
+        for waits in [false, true] {
+            let store = Arc::new(FaultyStore::default());
+            let storage = Storage::from_store(store.clone(), "memory://test");
+            let storage = if waits { storage.without_background_writes() } else { storage };
+            let lake = Lake::with_storage(storage, "memory://test/wh");
+            let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+            crate::flush().await;
+            let idle = idle_writer(&store, &table);
+            // A flush would also wait for the writes of the runtime that stands still.
+            let commits = async {
+                let mut table = lake.table("iot.r").await.unwrap();
+                assert_eq!(table.version(), 2);
+                for i in 1..4 {
+                    let started = Instant::now();
+                    table = append(table, i).await;
+                    crate::flush().await;
+                    assert_eq!(named(&table).await, (table.version(), table.version()));
+                    let limit = if i == 1 { GONE_AFTER + 2 * BEAT } else { SECOND };
+                    assert!(started.elapsed() <= limit, "commit {i}: {:?}", started.elapsed());
+                }
+            };
+            OtherProcess::new().run(commits).await;
+            go_on(idle);
+            assert_eq!(named(&table).await, (5, 5), "waits: {waits}");
+        }
+    }
+
+    /// A task that was replaced while its runtime stood still takes nothing that the new one is to write.
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_that_was_replaced_ends() {
+        let store = Arc::new(FaultyStore::default());
+        let table = reopen(&store).create_table("iot.r", &schema(), opts()).await.unwrap();
+        crate::flush().await;
+        let idle = idle_writer(&store, &table);
+        let commits = async {
+            let table = append(table.lake().table("iot.r").await.unwrap(), 1).await;
+            crate::flush().await;
+            let mut held = store.hold(crate::testing::Op::Put, "timelake-head");
+            let table = append(table, 2).await;
+            held.arrived().await;
+            let table = append(table, 3).await;
+            go_on(idle);
+            assert_eq!(named(&table).await.1, 3, "the new task still writes version 4");
+            held.release();
+            crate::flush().await;
+            assert_eq!(named(&table).await, (5, 5));
+        };
+        OtherProcess::new().run(commits).await;
+    }
+
+    /// If the runtime of the task ends, commits on another one that wait for it start a new one at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_whose_runtime_ends_is_replaced_for_those_who_wait() {
+        let store = Arc::new(FaultyStore::default());
+        let table = reopen(&store).create_table("iot.r", &schema(), opts()).await.unwrap();
+        crate::flush().await;
+        let idle = idle_writer(&store, &table);
+        let commits = async {
+            let table = append(table.lake().table("iot.r").await.unwrap(), 1).await;
+            let started = Instant::now();
+            idle.shutdown_background();
+            assert_eq!(crate::flush().await, crate::Flushed::default());
+            assert!(started.elapsed() < GONE_AFTER, "{:?}", started.elapsed());
+            assert_eq!(named(&table).await, (3, 3));
+        };
+        OtherProcess::new().run(commits).await;
+    }
+
+    /// A write that takes long isn't a runtime that stands still: nobody writes the same beside it.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_write_is_not_replaced() {
+        let store = Arc::new(FaultyStore::default());
+        let table = reopen(&store).create_table("iot.r", &schema(), opts()).await.unwrap();
+        crate::flush().await;
+        let before = ["version-hint.text", "timelake-head"].map(|name| store.written_at(name).len());
+        let held = ["version-hint.text", "timelake-head"].map(|name| store.hold(crate::testing::Op::Put, name));
+        let table = append(table, 0).await;
+        tokio::time::sleep(5 * GONE_AFTER).await;
+        for held in held {
+            held.release();
+        }
+        crate::flush().await;
+        assert_eq!(named(&table).await, (2, 2));
+        let after = ["version-hint.text", "timelake-head"].map(|name| store.written_at(name).len());
+        assert_eq!(after, before.map(|n| n + 1));
     }
 }
