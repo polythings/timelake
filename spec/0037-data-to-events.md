@@ -42,8 +42,8 @@ rules without an end. The columns besides the first ones:
 |---|---|
 | `setting` | The `key` of the setting that applied, if a rule has several for a series |
 | `reason` | Why now: `rows`, `overdue`, `delay`, `aborted`, `window`, `schedule`, `repeat`, `change`, or `forgotten` |
-| `until` | With `since`, the span that the event covers: rows with `since <= time < until`. A window or tick ends where the next one begins. A span that ends with a row ends a microsecond after it |
-| `rows` | How many rows the rule counted in the span |
+| `until` | With `since`, the span that the event covers: rows with `since <= time < until`. A window or tick ends where the next one begins. A span that ends with a row ends a microsecond after it. In a group whose rows come out of order, a row that counts can be outside: the state has no times for that alone, two for each group and rule |
+| `rows` | How many rows the rule counted |
 | `periods` | How many windows, ticks, or incidents the event stands for, mostly 1 |
 | `target`, `params` | From the rule or the setting: a name, and JSON as text. Never read by the engine |
 | `part`, `seq` | The part of the source, and a number that grows with each of its events |

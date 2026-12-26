@@ -80,3 +80,21 @@ export const MILESTONE_PAGES: Record<string, () => Promise<{ default: MDXContent
   "server-mode": () => import("@spec/milestones/server-mode.md"),
   formats: () => import("@spec/milestones/formats.md"),
 }
+
+/** Decision records, at /spec/decisions/<slug>. */
+export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent }>> = {
+  "0001-vortex-waits-for-iceberg": () => import("@spec/decisions/0001-vortex-waits-for-iceberg.md"),
+  "0002-datafusion-inside": () => import("@spec/decisions/0002-datafusion-inside.md"),
+  "0003-last-value-index-per-append": () => import("@spec/decisions/0003-last-value-index-per-append.md"),
+  "0004-no-hidden-series-id": () => import("@spec/decisions/0004-no-hidden-series-id.md"),
+  "0005-zstd-level-3": () => import("@spec/decisions/0005-zstd-level-3.md"),
+  "0006-floats-in-dictionaries": () => import("@spec/decisions/0006-floats-in-dictionaries.md"),
+  "0007-day-partitions": () => import("@spec/decisions/0007-day-partitions.md"),
+  "0008-list-after-each-commit": () => import("@spec/decisions/0008-list-after-each-commit.md"),
+  "0009-commit-queue": () => import("@spec/decisions/0009-commit-queue.md"),
+  "0010-no-turns-between-processes": () => import("@spec/decisions/0010-no-turns-between-processes.md"),
+  "0033-whole-numbers-dictionary-or-delta": () => import("@spec/decisions/0033-whole-numbers-dictionary-or-delta.md"),
+  "0034-alp-waits": () => import("@spec/decisions/0034-alp-waits.md"),
+  "0035-row-groups-of-a-million-rows": () => import("@spec/decisions/0035-row-groups-of-a-million-rows.md"),
+  "0036-rounding-in-decimal-columns": () => import("@spec/decisions/0036-rounding-in-decimal-columns.md"),
+}

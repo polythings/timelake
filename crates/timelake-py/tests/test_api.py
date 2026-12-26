@@ -15,6 +15,7 @@ import pytest
 from conftest import SCHEMA, START, readings
 
 import timelake
+from timelake._timelake import flush_background_writes
 
 
 def test_lake_location_is_a_url(lake: timelake.Lake) -> None:
@@ -361,6 +362,7 @@ def test_a_deleted_index_is_reported_and_built(lake: timelake.Lake, table: timel
     assert table.append(readings())["index_deleted"] is False
     assert table.info()["warnings"] == []
     metadata = tmp_path / "warehouse" / "iot" / "readings" / "metadata"
+    flush_background_writes()  # Or the head comes back.
     for file in [*metadata.glob("lvi-*"), metadata / "timelake-head"]:
         file.unlink()
 
@@ -636,6 +638,7 @@ def test_a_rollup_that_cannot_be_refreshed(lake: timelake.Lake, table: timelake.
     changed = text.replace(r"\"function\":\"count", r"\"function\":\"later")
     assert changed != text
     current.write_text(changed)
+    flush_background_writes()
     (metadata / "timelake-head").unlink()
 
     table = timelake.Lake(str(warehouse)).table("iot.readings")
@@ -689,6 +692,7 @@ def test_a_rollup_that_cannot_be_refreshed_after_an_unknown_outcome(tmp_path: Pa
     changed = text.replace(r"\"function\":\"count", r"\"function\":\"later")
     assert changed != text
     current.write_text(changed)
+    flush_background_writes()
     (rollup / "timelake-head").unlink()
     with pytest.raises(timelake.RollupError, match=r"iot\.hourly was not refreshed") as raised:
         table.maintain()

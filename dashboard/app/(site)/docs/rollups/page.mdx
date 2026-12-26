@@ -61,11 +61,14 @@ Or query the raw table. The reader answers from the rollup when:
   the rollup's series-key columns or some of them,
 - every aggregate it asks for is one the rollup stores, or, for wider buckets or fewer columns, one it can be merged
   from: `count`, `sum`, `min`, `max`, `first_value` and `last_value` from themselves, and `avg` from `sum` or `avg`
-  together with the matching `count`, and
-- its filters compare the time column with constants (`now()` included) or filter the grouping columns, including by another table: `tag IN (SELECT tag FROM tags WHERE line = 'L0002')` keeps the rollup's rows of those tags as it keeps the readings.
+  together with the matching `count`. `first_value` and `last_value` also need one series in each group: the
+  query groups by all of the rollup's series-key columns, or a filter holds the others to one value
+  (`WHERE device_id = 'pump-7'`). The rollup doesn't tell whose reading came first within a bucket, and
+- its filters compare the time column with constants (`now()` included), hold a series-key column to one value, or filter the grouping columns, including by another table: `tag IN (SELECT tag FROM tags WHERE line = 'L0002')` keeps the rollup's rows of those tags as it keeps the readings.
 
 For a wider bucket or fewer columns, the rollup's rows are aggregated again: counts and sums are added, minimums and
-maximums taken, first and last values taken from the first and last bucket, and averages weighted by their counts.
+maximums taken, first and last values taken from the first and last bucket (for a wider bucket), and averages weighted by
+their counts.
 On the industrial benchmark's 30 days of readings with a 1-minute rollup, daily statistics per tag took 0.25 s
 instead of 2.1 s, and 6-hourly totals over all tags 0.11 s instead of 1.1 s.
 

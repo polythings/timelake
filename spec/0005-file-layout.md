@@ -13,6 +13,7 @@ issues: [33, 44, 74, 76, 131, 608]
 
 **In progress** · updated 2026-12-26 · versions 0.1.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 4](0004-table-contract.md), [spec 12](0012-late-data-and-dedup.md), [spec 19](0019-compaction.md), [spec 21](0021-reader.md), [spec 23](0023-filter-pushdown.md)
+· decision records: [Data files stay Parquet, and Vortex waits until Iceberg has it](decisions/0001-vortex-waits-for-iceberg.md), [ZSTD at level 3 is the default codec](decisions/0005-zstd-level-3.md), [Floats are written with a dictionary, and with byte-stream-split where it gets too large](decisions/0006-floats-in-dictionaries.md), [Tables are partitioned by day unless told otherwise](decisions/0007-day-partitions.md), [Whole numbers are written with a dictionary or as differences, whichever is smaller](decisions/0033-whole-numbers-dictionary-or-delta.md), [ALP for doubles waits until DuckDB can read it](decisions/0034-alp-waits.md), [Row groups keep 1,048,576 rows, however many series they hold](decisions/0035-row-groups-of-a-million-rows.md)
 
 ## Summary
 
@@ -48,12 +49,11 @@ path.
   136 ms), random doubles +5% size and +6% scan time. The dictionary size limit stays Parquet's 1 MiB: 128 KiB was a
   few percent faster on TSBS IoT and made IIoT data three times larger.
 - **Whole numbers:** int, long, decimal columns of up to 18 digits, and times other than the time column are encoded
-  twice, with a dictionary and as `DELTA_BINARY_PACKED`. Each column chunk keeps the smaller one, the dictionary if they
-  are equal (setting `integer-encoding`; `dictionary` and `delta` skip the choice). The series key always has a
-  dictionary. Neither is good for all columns: a number that counts up takes 1.9 bytes with a dictionary and 0.004 as
-  differences, and 200 different ids of 64 bits take 1.0 and 8.1. IIoT values as decimals take 1.31 bytes instead of
-  1.81, and 1.88 as doubles. Encoding takes 36 instead of 25 ns for each value. Measured 2026-12-26
-  ([results](../bench/results/experiments/2026-12-26/README.md)).
+  twice, with a dictionary and as `DELTA_BINARY_PACKED`, in appends and in merges. Each column chunk keeps the smaller
+  one, the dictionary if they are equal (setting `integer-encoding`; `dictionary` and `delta` skip the choice). The series
+  key always has a dictionary ([why](decisions/0033-whole-numbers-dictionary-or-delta.md)).
+- **Not done:** smaller row groups with fewer series ([why](decisions/0035-row-groups-of-a-million-rows.md)), and ALP for
+  doubles, which waits for DuckDB ([why](decisions/0034-alp-waits.md)).
 
 ### What a file says about its order
 
@@ -107,7 +107,7 @@ D16.
 
 | ID | Decision | Status |
 |---|---|---|
-| D16 | Parquet stays the lake's source of truth (Iceberg-compatible). Vortex is used where Timelake owns the read path and data is local: reader SSD cache, hot tier, edge. Re-evaluate when Iceberg supports Vortex files or Vortex object-store I/O matures (`bench/results/VORTEX.md`). | Proposed |
+| D16 | Parquet stays the lake's source of truth (Iceberg-compatible). Vortex is used where Timelake owns the read path and data is local: reader SSD cache, hot tier, edge. Re-evaluate when Iceberg supports Vortex files or Vortex object-store I/O matures (`bench/results/VORTEX.md`). | Proposed ([why](decisions/0001-vortex-waits-for-iceberg.md)) |
 
 ## Open questions and issues
 

@@ -4,7 +4,7 @@
 
 `TableWriter` of `@timelake/client`, 0.7.0 against main at [a467aa747](https://github.com/polythings/timelake/commit/a467aa747)
 (#568). `timebench writers` ([`../../../README.md`](../../../README.md)) measures the Python package instead, so the two
-don't compare.
+don't compare. The Python package, several writers in one process, and a stopped process: [writers.md](writers.md).
 
 **Method:** 1 to 16 writers, each a process of its own (Bun) with a device of its own, append 100 rows at a time to one
 table on S3 for 60 s. They begin the next append right after the last one ("none"), or 2 to 6 s after its start ("4 s").
@@ -177,6 +177,123 @@ around a slow wave. Bytes for each value. Runs: `runs/calibrated.jsonl` (its tim
 These are sizes of the whole file. A dictionary for fewer series is smaller, so its numbers take fewer bits: 15% to 26%
 less with one series in each row group. It costs more row groups to plan and read, which isn't measured yet.
 
+### Appends and merges: both ways, everywhere
+
+Files of small appends are merged soon. Is it worth it to encode their whole numbers twice, too, or is a dictionary enough
+until the merge?
+
+**Method:** the same machine, release build at `e1937f061`, local disk, no store. Made-up tables of up to 1,000 series with
+1 or 8 `decimal(18,2)` columns that walk by up to 0.40. Ten appends, then a merge of their files, four rounds with the
+settings in turns. Median milliseconds for an append and for the merge, and the size of the ten files. Runs:
+`runs/appends.jsonl`.
+
+| Columns, rows in an append | dictionary | delta | both, as chosen |
+|---|---:|---:|---:|
+| 1, 1,000 | 1.3, 3.6, 47 kB | 1.2, 3.6, 35 kB | 1.3, 3.9, 35 kB |
+| 1, 10,000 | 2.2, 11, 277 kB | 2.1, 11, 189 kB | 2.4, 12, 189 kB |
+| 1, 100,000 | 5.7, 43, 1.8 MB | 5.1, 41, 1.2 MB | 7.9, 56, 1.2 MB |
+| 1, 1,000,000 | 40, 362, 16.7 MB | 35, 308, 9.7 MB | 51, 486, 9.7 MB |
+| 8, 1,000 | 1.8, 5.4, 244 kB | 1.8, 4.8, 148 kB | 2.0, 5.3, 148 kB |
+| 8, 10,000 | 3.3, 18, 1.9 MB | 3.1, 14, 1.2 MB | 3.8, 20, 1.2 MB |
+| 8, 100,000 | 9.1, 82, 13.7 MB | 7.4, 68, 8.7 MB | 10.6, 100, 8.7 MB |
+| 8, 1,000,000 | 58, 711, 132.2 MB | 49, 633, 75.8 MB | 73, 947, 75.8 MB |
+
+**Decision:** both ways in appends as well as in merges. Next to a dictionary alone, that takes up to 0.5 ms more for an
+append of 10,000 rows, and 11 to 15 ms more for a million. The files are 26% to 43% smaller, 0.7 to 5.6 MB for each append
+of a million rows, which has to be uploaded and read until the merge. Merges take up to 34% longer.
+
+**Rejected:** a dictionary only, until the merge: it saves less time than the larger files are likely to cost on object
+storage. Delta only in appends: the fastest and as small here, but 200 different ids of 64 bits take eight times the bytes.
+`integer-encoding` chooses either for a table that wants it. **How sure:** this data suits delta, and columns with few
+different values gain nothing for the same time. The upload wasn't measured. **What would change it:** an append on object
+storage that is faster with the larger files.
+
+### ALP in Parquet (#74): put off
+
+ALP stores doubles that are short decimals as whole numbers, and keeps the exact bits. arrow-rs 60 can write and read it.
+Timelake is on an older version.
+
+**Method:** a program on arrow and parquet 60.3, same machine and columns as above, one file for each column: ZSTD 3 (or
+none), pages of 20,000 rows, row groups of 1,048,576. Every file was read back and compared bit by bit. Times are the
+best of seven reads with one thread. Decimals are read as `Decimal128`, not converted to a `double`. The filter keeps the
+largest 1% of the values. Numbers are the mean of a set's columns: bytes for each value, nanoseconds to decode, and
+nanoseconds to read with the filter. Runs: `runs/alp.jsonl`, with byte-stream-split, too.
+
+| Data | `double`, as now | ALP, ZSTD | ALP alone | decimal, delta |
+|---|---:|---:|---:|---:|
+| TSBS DevOps | 0.80, 1.8, 3.3 | 0.69, 1.5, 2.8 | 0.76, 0.6, 1.2 | 0.36, 2.1, 4.1 |
+| TSBS IoT, readings | 2.36, 3.9, 4.7 | 1.30, 2.9, 3.4 | 1.32, 2.5, 2.8 | 0.92, 3.7, 4.7 |
+| TSBS IoT, diagnostics | 0.68, 3.1, 4.4 | 0.69, 3.2, 4.4 | 0.90, 2.7, 3.6 | 0.75, 4.0, 6.3 |
+| IIoT | 1.90, 3.5, 5.3 | 1.98, 2.9, 4.4 | 2.47, 0.9, 1.4 | 1.31, 1.7, 2.9 |
+| meters | 1.30, 6.6, 7.9 | 1.92, 2.9, 3.3 | 2.55, 0.9, 1.1 | 0.36, 2.0, 2.8 |
+| repeats, both | 0.93, 2.4, 3.3 | 0.81, 1.8, 2.6 | 1.26, 0.7, 1.2 | 0.93, 2.3, 3.7 |
+| calibrated, walk | 0.40, 3.4 | 0.75, 5.5 | 8.55, 1.5 | |
+| calibrated, noise | 1.07, 2.5 | 1.73, 8.8 | 7.40, 1.3 | |
+
+- For values that are decimals, a `decimal` column is smaller than ALP, in all sets but the diagnostics and `repeats`.
+- ALP helps where a column has short decimals that nobody declared: 45% smaller for the TSBS IoT readings. For IIoT, the
+  diagnostics, and `meters` it is larger than the dictionary of today.
+- Values with a calibration get larger, 62% to 86% with ZSTD. So it could only ever be a choice for each column chunk.
+- ALP without ZSTD decodes up to four times as fast as today's encoding.
+
+**Decision:** not now. The version of arrow-rs that Timelake is on can't write it, and DuckDB can't read it, so a table
+with it would be closed to a tool that Timelake promises to work with. **What would change that:** Timelake on arrow-rs 60
+and a DuckDB release that reads ALP. Then measure a third way in the choice for each chunk of a `double` column, on
+decoding time as well as size. **How sure:** the sizes are exact. The times are of one machine and one thread, without
+object storage.
+
+### Row groups with fewer series (#635): rejected
+
+A dictionary for fewer series is smaller, so smaller row groups make full doubles smaller. What do they cost?
+
+**Method:** made-up tables like `calibrated`: a time, a device, `walk` and `noise` as doubles, a counter, and a state, in one
+file for a day. Release build at `e1937f061`. Queries read without a cache.
+
+**On S3** (us-east-2, from a c8gd.2xlarge in the region): 24 rounds with the sizes in turns, a new `Lake` for each query.
+Median milliseconds, requests, and MB read of `noise`. Runs: `runs/row-groups-s3.jsonl`, with p90, all columns of one
+series, and one hour of all.
+
+| Table | Rows in a row group | File | 1 series | 10 series | 100 series | all series |
+|---|---:|---:|---:|---:|---:|---:|
+| 200 series of 21,000 | 1M, as now | 10.4 MB | 67, 3, 1.1 | 157, 6, 5.1 | 189, 7, 6.9 | 197, 7, 5.1 |
+| | 512k | 10.1 MB | 67, 3, 0.5 | 213, 8, 4.0 | 303, 11, 6.6 | 303, 11, 4.7 |
+| | 256k | 10.0 MB | 68, 3, 0.3 | 254, 10, 2.4 | 489, 19, 6.4 | 497, 19, 4.7 |
+| | 128k | 9.8 MB | 62, 3, 0.2 | 304, 12, 1.5 | 871, 35, 6.0 | 896, 35, 4.5 |
+| 2,000 of 10,500 | 1M, as now | 55.4 MB | 69, 3, 1.2 | 90, 11, 10.0 | 108, 22, 33.2 | 104, 23, 27.3 |
+| | 512k | 54.4 MB | 64, 3, 0.8 | 88, 11, 5.7 | 119, 39, 27.8 | 122, 43, 26.8 |
+| | 256k | 53.1 MB | 64, 3, 0.5 | 100, 11, 3.2 | 143, 62, 20.7 | 152, 83, 25.0 |
+| | 128k | 52.6 MB | 65, 3, 0.3 | 111, 12, 1.8 | 182, 83, 13.7 | 215, 163, 25.0 |
+| 100,000 of 210 | 1M, as now | 139.8 MB | 109, 5, 4.0 | 126, 23, 14.2 | 148, 52, 53.0 | 156, 24, 84.2 |
+| | 512k | 124.9 MB | 109, 4, 4.4 | 132, 12, 18.8 | 177, 40, 76.3 | 170, 44, 65.5 |
+| | 256k | 120.9 MB | 106, 4, 3.5 | 136, 12, 10.6 | 187, 61, 56.6 | 194, 84, 63.6 |
+| | 128k | 123.1 MB | 104, 4, 3.0 | 139, 13, 6.9 | 223, 79, 37.8 | 259, 164, 65.8 |
+
+- With 256k rows, one series reads 12% to 71% less, but takes from 7% less to 1% more time, at most 5 ms: the requests
+  decide, and there are about as many.
+- All series take 9% to 17% longer with 512k rows, and 24% to 46% with 256k, in the two larger tables.
+- The table of 200 series loses more, since its file is under 10 MiB. Such a file isn't split over partitions, so its
+  row groups are read one after another. That is a fault of its own
+  ([#675](https://github.com/polythings/timelake/issues/675)).
+
+**One, 4, and 16 series in a row group,** on an S3 emulator, for the sizes only. Runs: `runs/row-groups.jsonl`, with footers,
+requests, and merges for 200, 2,000, 20,000, and 100,000 series. The file of 200 series shrinks by 15% with one series in
+each group, and by 10% with 4. A query for all of them then sends 202 or 52 requests instead of 7. With 2,000 series, one
+in each group makes the footer 1.7 MB, the file larger than with 4, and the merge 18 instead of 0.9 seconds.
+
+**Neighbouring chunks of a column side by side,** in 256k groups, four at a time: arrow-rs writes a row group's columns one
+after another, so this was computed from the chunk sizes of real files, with gaps of up to 1 MiB read along. Runs:
+`runs/row-groups-layout.jsonl`. A query for all series would need 5 requests instead of 17, as with 1M rows now. One series
+with all columns would need 3 or 4 instead of 1. It takes a Parquet writer of our own, and a reader that joins ranges of
+several row groups.
+
+**Decision:** row groups stay at 1,048,576 rows, and no automatic choice. **Rejected:** fewer series in a row group, since
+files get only 4% to 14% smaller with 256k rows, a query for one series gains 5 ms at most, and scans of all series get
+slower. Chunks side
+by side, since they only repair what smaller groups cost, and those bring nothing measurable. `row-group-rows` remains for a
+table that is only ever read by single series. **How sure:** the order of the sizes was the same in all tables. One file a
+day, one machine, and queries one at a time: many at once, where bytes count for more, weren't measured. **What would change
+it:** a workload that is limited by the bytes that it reads, not by its requests.
+
 ### Decisions
 
 1. Whole numbers, decimals of up to 18 digits, and times other than the time column are encoded both ways, and each column
@@ -185,5 +302,4 @@ less with one series in each row group. It costs more row groups to plan and rea
    general.
 3. Declared rounding (#609) is a `decimal` column that rounds what it gets, not a `double` that is rounded before it is
    stored. It is off unless declared. There is no precision for each series: 3% isn't worth it.
-4. Row groups with fewer series are the best way found to make full doubles smaller. What they cost in queries is to be
-   measured next.
+4. Row groups stay at 1,048,576 rows. Fewer series in each make files smaller, but cost scans more than they save.

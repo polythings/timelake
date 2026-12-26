@@ -3,6 +3,29 @@
 Measurements for the steps of the performance plan ([the milestone "Fast first queries on object storage"](../../spec/milestones/fast-first-queries.md)), newest first. Each step is
 measured from a laptop (M1 Pro) over the internet, against the numbers before it.
 
+## The newest row of some series from the index (2026-12-26, #618)
+
+Decision: in. A query for the newest rows of some series reads the last-value index if every condition keeps a series'
+newest row or drops the whole series ([spec 6](../../spec/0006-last-value-index.md) has the rule).
+
+17.28 million rows (1,000 devices, two days, a reading every 10 s) in local files, on a c8gd.2xlarge; main at `4518afadc`
+against the branch at `2b6c30fae`. `SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY device ORDER BY time DESC) AS
+rn FROM iot.r WHERE device IN (…)) WHERE rn = 1`, once with `time >=` the start of the second day. `timelake sql
+--bench-runs 10` in four rounds, the two builds in turns, each run a new process. Medians in ms, main → branch; both gave
+the same number of rows ([all cases](experiments/2026-12-26/runs/newest-of-some-series.txt)):
+
+| Series | First | Repeated | First, with a lower bound | Repeated, with a lower bound |
+|--:|--:|--:|--:|--:|
+| 1 | 12.3 → 2.8 | 9.2 → 1.0 | 10.3 → 3.0 | 7.9 → 1.2 |
+| 10 | 26.5 → 3.0 | 21.2 → 1.2 | 19.8 → 3.1 | 15.5 → 1.2 |
+| 100 | 107.6 → 3.5 | 99.9 → 1.8 | 72.6 → 3.7 | 64.5 → 2.0 |
+| 750 | 660.4 → 7.9 | 622.7 → 6.0 | 441.4 → 8.0 | 414.8 → 6.2 |
+
+Forms that didn't change are as fast as before: all series without a filter 0.8 ms, and with `value > 0`, which still
+scans, 100 → 98 ms. Not measured: S3, where a scan also needs requests that the index doesn't, and joins with a list. What
+would change the decision: a query that gets another row than a scan gives. Conditions on other columns, an upper bound
+for the time, `last_value`, and `LATERAL … LIMIT 1` (which DataFusion can't run yet) aren't in it (#618).
+
 ## A stream of small reads on S3, and what each cache does for it (2026-12-26, #81)
 
 `timebench reads iiot --scale small --target aws-s3`: 1,000 reads one after another (84% the latest value of a series, 9%

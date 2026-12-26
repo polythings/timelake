@@ -13,6 +13,7 @@ issues: [54, 67, 464, 515, 609]
 
 **Done** · updated 2026-12-26 · versions 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Writes from JavaScript](milestones/javascript-writes.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 5](0005-file-layout.md), [spec 12](0012-late-data-and-dedup.md), [spec 14](0014-hot-tier.md), [spec 15](0015-backfill.md), [spec 19](0019-compaction.md)
+· decision records: [Declared rounding is a decimal column that rounds what it gets, and only if the table asks for it](decisions/0036-rounding-in-decimal-columns.md)
 
 ## Summary
 
@@ -54,7 +55,7 @@ rows and commit every few seconds or megabytes; batch IDs make retries safe.
 ### Rounding to declared decimals
 A decimal column declares its decimals, and values as decimals take less space than as `double`s
 ([spec 5](0005-file-layout.md)). Few `double`s are exact decimals, so without rounding an append refuses them.
-`round-decimals` accepts that loss for a table (#609):
+`round-decimals` accepts that loss for a table ([why like this](decisions/0036-rounding-in-decimal-columns.md)):
 
 - **One rule:** half away from zero, on the decimal text of the number. For a `double` or `float` that is the shortest
   text that reads back as the same number, so 2.675 becomes 2.68 whether it comes as a `double`, as text, or as JSON.

@@ -70,11 +70,11 @@
     "title": "Last-value index",
     "area": "Tables and storage",
     "status": "in-progress",
-    "updated": "2026-12-25",
+    "updated": "2026-12-26",
     "versions": ["0.1.0", "0.5.0", "unreleased"],
     "summary": "The latest row of every series, kept in a small Parquet file per snapshot, so \"the current state of every device\" is answered in a few requests instead of a scan. Latest-row queries are rewritten onto it automatically. It works at hundreds of thousands of series; making its cost per commit independent of the series count is open.",
     "related": [4, 7, 12, 19, 21],
-    "issues": [19, 57, 119, 120, 288, 290, 361, 366, 481, 555],
+    "issues": [19, 57, 119, 120, 288, 290, 361, 366, 481, 555, 618],
     "milestones": ["v0", "millions-of-series"]
   },
   {
@@ -343,11 +343,11 @@
     "title": "Materialized rollups",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-12-25",
+    "updated": "2026-12-26",
     "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A rollup is a Timelake table of aggregates per time bucket, defined in SQL, refreshed incrementally from the raw table's changed buckets, and used automatically by the reader with exact answers. Coarser queries and fewer keys are answered by re-aggregating a rollup, and wider rollups are computed from narrower ones.",
     "related": [12, 28, 30, 31],
-    "issues": [15, 136],
+    "issues": [15, 136, 616],
     "milestones": ["time-series-sql", "millions-of-series"]
   },
   {
@@ -410,8 +410,8 @@
     "status": "in-progress",
     "updated": "2026-12-25",
     "versions": ["unreleased"],
-    "summary": "`timelake-catalog`, an Iceberg REST catalog that is optional and can scale to zero, so Snowflake, Trino, Athena and Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans with Timelake's indexes. Built: the part of the API for reading and changing tables, as a library and a program over the object-store catalog ([spec 3](0003-object-store-catalog.md)). To come: a metadata cache, commit queueing, scan planning, and commit events.",
-    "related": [2, 3, 27, 34, 35],
+    "summary": "`timelake-catalog`, an Iceberg REST catalog that is optional and can scale to zero, so Snowflake, Trino, Athena and Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans with Timelake's indexes. Built: the part of the API for reading and changing tables, as a library and a program over the object-store catalog ([spec 3](0003-object-store-catalog.md)), with the metadata of tables cached. To come: commit queueing, scan planning, and commit events.",
+    "related": [2, 3, 7, 27, 34, 35],
     "issues": [129],
     "milestones": ["any-engine", "technical-preview"]
   },
