@@ -38,6 +38,7 @@ use super::Lake;
 use crate::TableName;
 use crate::commit::{PutResult, back_off, dropped, gave_up, put_version, remove_own};
 use crate::error::{Error, Result};
+use crate::head;
 use crate::storage::{ETag, ListedObject, VersionedWrite};
 use crate::table::Table;
 
@@ -538,11 +539,30 @@ impl Lake {
 
     /// Points the version hint at `version`, unless it names a later one.
     pub(super) async fn raise_hint(&self, location: &str, version: u64) -> Result<()> {
+        self.raise_hint_of(location, version, None).await
+    }
+
+    /// Points the version hint at `table`'s version, unless it names a later one of the same table.
+    pub(crate) async fn raise_hint_to(&self, table: &Table) -> Result<()> {
+        self.raise_hint_of(table.location(), table.version(), Some(table)).await
+    }
+
+    /// Points the version hint at `version`, unless it names a later one. With the `table` of that version, a later one
+    /// that a dropped table left doesn't count. If the hint changes after it was read, it is read again.
+    async fn raise_hint_of(&self, location: &str, version: u64, table: Option<&Table>) -> Result<()> {
         let uri = hint_uri(location);
         for _ in 0..HINT_ATTEMPTS {
             let stored = self.storage().read_prefix_versioned(&uri, MAX_HINT_BYTES).await?;
-            if stored.as_ref().and_then(|(hint, _)| super::parse_hint(hint)) >= Some(version) {
-                return Ok(());
+            if let Some(named) = stored.as_ref().and_then(|(hint, _)| super::parse_hint(hint))
+                && named >= version
+            {
+                let left_over = match table {
+                    Some(table) if named > version => head::is_left_over(table, named).await?,
+                    _ => false,
+                };
+                if !left_over {
+                    return Ok(());
+                }
             }
             let hint = Bytes::from(version.to_string());
             let written = self.storage().write_versioned(&uri, hint, stored.map(|(_, version)| version)).await?;
