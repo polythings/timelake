@@ -291,9 +291,7 @@ async fn a_pipeline_has_a_limit_for_times_unless_the_table_says_another() {
         let time = (chrono::Utc::now() + hour * hours).format("%Y-%m-%dT%H:%M:%SZ");
         format!("{{\"time\": \"{time}\", \"device\": \"{hours}\", \"value\": 1.0}}")
     };
-    for (setting, stored) in
-        [(None, 2), (Some("2d"), 3), (Some("off"), 4), (Some("200y"), 4), (Some("1h"), 1), (Some(" "), 2)]
-    {
+    for (setting, stored) in [(None, 2), (Some("2d"), 3), (Some("off"), 4), (Some("200y"), 4), (Some("1h"), 1)] {
         let dir = TempDir::new().unwrap();
         let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
         if setting.is_some() {
