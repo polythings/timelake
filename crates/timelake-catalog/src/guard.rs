@@ -7,7 +7,9 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use futures::future::try_join_all;
 use iceberg::TableUpdate;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, Manifest, ManifestContentType,
@@ -34,6 +36,8 @@ pub(crate) struct NewFiles {
     pub(crate) manifests: Vec<Vec<ManifestFile>>,
     /// What they say: the files that are added, removed, and kept.
     pub(crate) entries: Vec<ManifestEntryRef>,
+    /// What is wrong with what the snapshots say of the files that were there before, if something is.
+    pub(crate) wrong: Option<String>,
 }
 
 /// Reads the new files of the snapshots that `commit` adds to a Timelake table. Errors if one is a file that Timelake
@@ -43,10 +47,14 @@ pub(crate) async fn new_files(base: &Table, commit: &Commit) -> Result<NewFiles>
     if !is_timelake(base.metadata().properties()) {
         return Ok(NewFiles::default());
     }
-    let read = futures::future::try_join_all(commit.snapshots().map(|snapshot| written_by(base, snapshot))).await?;
-    let (manifests, entries): (Vec<_>, Vec<_>) = read.into_iter().unzip();
-    let entries: Vec<_> = entries.into_iter().flatten().collect();
-    for (entry, file) in entries.iter().filter(|e| e.is_alive()).map(|e| (e, e.data_file())) {
+    let lists = Lists::read(base, commit).await?;
+    let mut files = NewFiles::default();
+    for written in try_join_all(commit.snapshots().map(|snapshot| written_by(base, snapshot, &lists))).await? {
+        files.manifests.push(written.manifests);
+        files.entries.extend(written.entries);
+        files.wrong = files.wrong.or(written.older.err());
+    }
+    for (entry, file) in files.entries.iter().filter(|e| e.is_alive()).map(|e| (e, e.data_file())) {
         if file.content_type() != DataContentType::Data || file.file_format() != DataFileFormat::Parquet {
             let why = "isn't a Parquet data file, the only kind that Timelake reads";
             return Err(Error::BadRequest(format!("{}: {} {why}", base.name(), file.file_path())));
@@ -57,40 +65,138 @@ pub(crate) async fn new_files(base: &Table, commit: &Commit) -> Result<NewFiles>
             check_rows(base, file).map_err(refused)?;
         }
     }
-    Ok(NewFiles { manifests, entries })
+    Ok(files)
 }
 
-/// The manifests that `snapshot` wrote, and their entries.
-async fn written_by(base: &Table, snapshot: &Snapshot) -> Result<(Vec<ManifestFile>, Vec<ManifestEntryRef>)> {
-    let bad = |what: &str, e: &iceberg::Error| Error::BadRequest(format!("{}: {what}: {}", base.name(), e.message()));
-    let uri = snapshot.manifest_list();
-    let list = ManifestList::parse_with_version(&read(base, uri).await?, base.metadata().format_version())
-        .map_err(|e| bad(uri, &e))?;
-    let manifests: Vec<_> = list.consume_entries().into_iter().collect();
+/// The manifests of the snapshots that a commit adds, and of those that it adds them on top of, by the snapshots' ids.
+struct Lists(HashMap<i64, Arc<Vec<ManifestFile>>>);
+
+impl Lists {
+    async fn read(base: &Table, commit: &Commit) -> Result<Self> {
+        let below = commit.snapshots().filter_map(|s| base.metadata().snapshot_by_id(s.parent_snapshot_id()?));
+        let below =
+            below.map(|s| async move { Ok((s.snapshot_id(), base.all_manifests_at(s).await.map_err(gone_since)?)) });
+        let own = commit.snapshots().map(|s| async move {
+            let uri = s.manifest_list();
+            let list = ManifestList::parse_with_version(&read(base, uri).await?, base.metadata().format_version());
+            let list = list.map_err(|e| unreadable(base, uri, &e))?;
+            Ok::<_, Error>((s.snapshot_id(), Arc::new(list.consume_entries().into_iter().collect())))
+        });
+        let (below, own) = futures::try_join!(try_join_all(below), try_join_all(own))?;
+        Ok(Self(below.into_iter().chain(own).collect()))
+    }
+
+    fn of(&self, snapshot: i64) -> Option<&[ManifestFile]> {
+        self.0.get(&snapshot).map(|list| list.as_slice())
+    }
+}
+
+fn unreadable(base: &Table, uri: &str, e: &iceberg::Error) -> Error {
+    Error::BadRequest(format!("{}: {uri}: {}", base.name(), e.message()))
+}
+
+/// What one snapshot wrote.
+struct Written {
+    manifests: Vec<ManifestFile>,
+    entries: Vec<ManifestEntryRef>,
+    /// Whether it says what became of every file that was there before it.
+    older: Verdict,
+}
+
+/// Reads what `snapshot` wrote.
+async fn written_by(base: &Table, snapshot: &Snapshot, lists: &Lists) -> Result<Written> {
+    let refused = |why: String| Error::BadRequest(format!("{}: {why}", base.name()));
+    let manifests = lists.of(snapshot.snapshot_id()).unwrap_or_default();
     if manifests.iter().any(|m| m.content != ManifestContentType::Data) {
-        return Err(Error::BadRequest(format!(
-            "{}: the commit marks rows as deleted (merge-on-read), which Timelake doesn't read. Delete by rewriting the \
-             data files (copy-on-write)",
-            base.name()
-        )));
+        let why = "the commit marks rows as deleted (merge-on-read), which Timelake doesn't read. Delete by rewriting \
+                   the data files (copy-on-write)";
+        return Err(refused(why.into()));
     }
-    let new: Vec<_> = manifests.into_iter().filter(|m| m.added_snapshot_id == snapshot.snapshot_id()).collect();
+    let (new, older): (Vec<_>, Vec<_>) =
+        manifests.iter().cloned().partition(|m| m.added_snapshot_id == snapshot.snapshot_id());
     if new.iter().any(|m| m.partition_spec_id != base.metadata().default_partition_spec_id()) {
-        return Err(Error::BadRequest(format!("{}: the commit has files in another partitioning", base.name())));
+        return Err(refused("the commit has files in another partitioning".into()));
     }
-    let bytes = futures::future::try_join_all(new.iter().map(|m| read(base, &m.manifest_path))).await?;
+    let bytes = try_join_all(new.iter().map(|m| read(base, &m.manifest_path))).await?;
     let mut entries = vec![];
     for (m, bytes) in new.iter().zip(bytes) {
-        entries.extend(Manifest::parse_avro(&bytes).map_err(|e| bad(&m.manifest_path, &e))?.into_parts().0);
+        entries
+            .extend(Manifest::parse_avro(&bytes).map_err(|e| unreadable(base, &m.manifest_path, &e))?.into_parts().0);
     }
     // Who follows the table by its appends, such as a rollup, would miss that rows are gone.
     if snapshot.summary().operation == Operation::Append
         && let Some(removed) = entries.iter().find(|e| !e.is_alive())
     {
-        let why = "says that it only appends, and removes";
-        return Err(Error::BadRequest(format!("{}: the commit {why} {}", base.name(), removed.file_path())));
+        return Err(refused(format!("the commit says that it only appends, and removes {}", removed.file_path())));
     }
-    Ok((new, entries))
+    let below = snapshot.parent_snapshot_id().map_or(Ok(&[][..]), |parent| {
+        lists
+            .of(parent)
+            .ok_or_else(|| format!("the commit is on top of snapshot {parent}, which the table doesn't have"))
+    });
+    let older = match below.and_then(|below| left_out(&older, below)) {
+        Ok(left_out) => check_older(&entries, &base.live_in(&left_out).await.map_err(gone_since)?),
+        Err(why) => Err(why),
+    };
+    Ok(Written { manifests: new, entries, older })
+}
+
+/// A manifest or a list of the table that isn't there any more is of a snapshot that has expired since it was loaded.
+fn gone_since(e: timelake::Error) -> Error {
+    match e {
+        timelake::Error::NotFound(what) => Error::Unavailable(format!("{what}: gone since the commit began")),
+        e => e.into(),
+    }
+}
+
+/// The manifests with files that are in the list `below` a snapshot, and not among the `older` ones that it keeps.
+fn left_out(older: &[ManifestFile], below: &[ManifestFile]) -> Result<Vec<ManifestFile>, String> {
+    let mut left: HashMap<&str, &ManifestFile> = below.iter().map(|m| (m.manifest_path.as_str(), m)).collect();
+    for kept in older {
+        // Its files are as old as the list says.
+        let is_same = |m: &ManifestFile| {
+            (m.sequence_number, m.partition_spec_id) == (kept.sequence_number, kept.partition_spec_id)
+        };
+        if !left.remove(kept.manifest_path.as_str()).is_some_and(is_same) {
+            return Err(format!(
+                "the commit lists {}, which it didn't write, and the snapshot that it is on top of doesn't have it like \
+                 that",
+                kept.manifest_path
+            ));
+        }
+    }
+    let has_files =
+        |m: &&ManifestFile| m.content == ManifestContentType::Data && (m.has_added_files() || m.has_existing_files());
+    Ok(left.into_values().filter(has_files).cloned().collect())
+}
+
+/// Whether a snapshot's own `entries` say of each file in the manifests that it `left_out` whether it is kept or removed,
+/// and of no other. A file that no manifest has is out of the table without anybody being told, and one that two have is
+/// there twice.
+fn check_older(entries: &[ManifestEntryRef], left_out: &[LiveEntry]) -> Verdict {
+    let mut files: HashMap<&str, Vec<i64>> = HashMap::new();
+    for file in left_out {
+        files.entry(file.data_file.file_path()).or_default().push(file.sequence_number);
+    }
+    for entry in entries.iter().filter(|e| e.status() != ManifestStatus::Added) {
+        // With another number, its rows are older or newer than other versions of them.
+        let is_it = |number: &i64| !entry.is_alive() || Some(*number) == entry.sequence_number();
+        let found = files.get_mut(entry.file_path()).and_then(|numbers| {
+            let at = numbers.iter().position(is_it)?;
+            Some(numbers.swap_remove(at))
+        });
+        if found.is_none() {
+            let does = if entry.is_alive() { "keeps" } else { "removes" };
+            return Err(format!(
+                "the commit {does} {}, which isn't in a manifest that it replaces, or not with that sequence number",
+                entry.file_path()
+            ));
+        }
+    }
+    match files.iter().find(|(_, numbers)| !numbers.is_empty()) {
+        Some((file, _)) => Err(format!("the commit leaves out {file}, and doesn't say that it removes it")),
+        None => Ok(()),
+    }
 }
 
 /// Whether a new file's rows are ones that readers find and can read, as far as its manifest entry says: every required
@@ -172,6 +278,9 @@ fn check_key(base: &Table, commit: &Commit) -> Verdict {
 /// Whether `next`, which a commit made of `base`, keeps what Timelake and this catalog rely on, or why not. `files` are
 /// the commit's.
 pub(crate) async fn check(base: &Table, next: &TableMetadata, files: &NewFiles) -> timelake::Result<Verdict> {
+    if let Some(why) = &files.wrong {
+        return Ok(Err(why.clone()));
+    }
     let checked = check_table(base, next).and_then(|()| {
         if !is_timelake(base.metadata().properties()) {
             return Ok(());
