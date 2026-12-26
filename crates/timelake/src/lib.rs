@@ -36,6 +36,7 @@ mod footer;
 pub mod head;
 mod info;
 mod lake;
+mod load;
 mod lvi;
 mod maintain;
 mod pointers;
@@ -58,9 +59,11 @@ pub use append::{AppendOptions, AppendResult};
 pub use background::{Flushed, flush, flush_within};
 pub use cache::MetadataCacheStats;
 pub use commit::CommitInfo;
+pub use commit::wanted::REBASED_MANIFEST_LIST;
 pub use error::{Error, Result};
 pub use info::{ColumnInfo, PartitionInfo, RollupInfo, SnapshotInfo, TableInfo};
 pub use lake::Lake;
+pub use load::{Added, Load, LoadInfo, OnConflict, Published};
 pub use maintain::{Appended, MaintainOptions, MaintainReport, MaintainSteps};
 pub use query::{
     QueryResult, QueryStats, RollupStatement, ScanStats, Session, SessionSettings, Statement, plan_query, session_key,

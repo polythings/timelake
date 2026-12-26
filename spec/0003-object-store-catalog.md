@@ -25,7 +25,8 @@ concurrent writers need nothing but the bucket.
 
 - **Layout:** `<table>/metadata/vN.metadata.json`, committed with a conditional write that fails if the version
   exists (S3 `If-None-Match`; GCS and Azure preconditions) and confirmed by a listing ([spec 2](0002-commits.md)), and `<table>/metadata/version-hint.text`, updated after
-  each commit, in the background since the two-step commit ([spec 2](0002-commits.md)).
+  each commit, in the background since the two-step commit ([spec 2](0002-commits.md)). For a short time there can also be
+  `<table>/metadata/version-wanted-<uuid>`, with which a writer asks a REST catalog to wait ([spec 2](0002-commits.md)).
 - **Readers:** plain DuckDB `iceberg_scan('<table dir>')` and Spark's HadoopCatalog read the newest version through
   the hint. The Timelake reader finds it with a listing or the head ([spec 7](0007-table-head.md)).
 - **Lake:** a lake is a prefix in a bucket; `timelake-tables.json` lists its tables.

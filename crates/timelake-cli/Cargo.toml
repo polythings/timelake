@@ -15,6 +15,7 @@ name = "timelake"
 path = "src/main.rs"
 
 [dependencies]
+blake3.workspace = true
 chrono.workspace = true
 timelake.workspace = true
 clap.workspace = true

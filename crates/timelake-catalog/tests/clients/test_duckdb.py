@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     from conftest import Warehouse
 
 COUNTS = "SELECT device, count(*) AS n, sum(value) AS total FROM iot.readings GROUP BY device ORDER BY device"
+# For a connection that does nothing but add rows.
+REBASE = ", EXTRA_HTTP_HEADERS MAP {'Timelake-Rebase-Appends': 'true'}"
 
 
 @pytest.fixture
@@ -93,6 +95,81 @@ def test_inserts(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Wareh
     assert warehouse.rows(COUNTS) == [("1", "3", "9.0"), ("2", "2", "21.0")]
     warehouse.timelake("maintain", "iot.readings")
     assert text(duck.execute(COUNTS.replace("iot.", "lake.iot.")).fetchall()) == warehouse.rows(COUNTS)
+
+
+@pytest.mark.parametrize("asks", [False, True])
+def test_inserts_after_another_commit(
+    duck: duckdb.DuckDBPyConnection, rebasing: str, warehouse: Warehouse, asks: bool
+) -> None:
+    """It makes its snapshot of the version that it saw first. After a 409 it makes another one, unless it has asked the
+    catalog to put it on top.
+    """
+    attach(duck, rebasing, REBASE if asks else "")
+    duck.execute("CALL enable_logging('HTTP')")
+    duck.execute("BEGIN")
+    assert duck.execute("SELECT count(*) FROM lake.iot.readings").fetchone() == (4,)
+    warehouse.append("iot.readings", "time,device,value\n2026-01-01T00:00:00Z,4,1.0\n")
+    duck.execute("INSERT INTO lake.iot.readings VALUES (TIMESTAMPTZ '2026-01-01 00:00:00+00', 5, 4.0)")
+    duck.execute("COMMIT")
+    assert warehouse.rows("SELECT device FROM iot.readings WHERE device > 2 ORDER BY device") == [("4",), ("5",)]
+    assert duck.execute("SELECT count(*) FROM lake.iot.readings").fetchone() == (6,)
+    duck.execute("CALL disable_logging()")
+    commits = "SELECT response.status::VARCHAR FROM duckdb_logs_parsed('HTTP') WHERE request.type = 'POST'"
+    told = [status for (status,) in duck.execute(commits).fetchall()]
+    assert told[:1] == (["NoContent_204"] if asks else ["Conflict_409"])
+
+
+MERGE = """MERGE INTO lake.{table} AS old USING (VALUES ({at}, 5, 4.0)) AS new (time, device, value)
+ON old.device = new.device WHEN NOT MATCHED THEN INSERT VALUES (new.time, new.device, new.value)"""
+
+
+def test_doesnt_merge_again_itself(duck: duckdb.DuckDBPyConnection, rebasing: str, warehouse: Warehouse) -> None:
+    """A `MERGE` that finds its row missing only inserts it, and commits the same as an `INSERT`. If somebody else
+    inserts it first, that has to be an error, whatever the setting: of both, DuckDB says what columns it saw.
+    """
+    attach(duck, rebasing)
+    merge = MERGE.format(table="iot.readings", at="TIMESTAMPTZ '2026-01-01 00:07:00+00'")
+    duck.execute("BEGIN")
+    duck.execute(merge)
+    warehouse.append("iot.readings", "time,device,value\n2026-01-01T00:00:00Z,5,1.0\n")
+    with pytest.raises(duckdb.TransactionException, match="Conflict_409"):
+        duck.execute("COMMIT")
+    assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 5") == [("1.0",)]
+    duck.execute(merge)
+    assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 5") == [("1.0",)]
+
+
+def test_a_merge_is_put_on_top_if_it_asks(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Warehouse) -> None:
+    """Nobody looks whether the row is there by now. So a connection that merges doesn't have the header."""
+    attach(duck, catalog, REBASE)
+    duck.execute("BEGIN")
+    duck.execute(MERGE.format(table="iot.readings", at="TIMESTAMPTZ '2026-01-01 00:07:00+00'"))
+    warehouse.append("iot.readings", "time,device,value\n2026-01-01T00:00:00Z,5,1.0\n")
+    duck.execute("COMMIT")
+    assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 5 ORDER BY time") == [("1.0",), ("4.0",)]
+
+
+@pytest.mark.parametrize(("setting", "expected"), [("catalog", ["1.0"]), ("rebasing_all", ["1.0", "4.0"])])
+def test_merges_into_an_empty_table(
+    duck: duckdb.DuckDBPyConnection,
+    warehouse: Warehouse,
+    request: pytest.FixtureRequest,
+    setting: str,
+    expected: list[str],
+) -> None:
+    """Of an empty table it doesn't say what columns it saw. With `--rebase-appends all` the row is there twice."""
+    layout = ["--time-column", "time", "--series-key", "device", "--no-ingest-time"]
+    warehouse.timelake("create", "iot.empty", "--schema", "time:timestamptz,device:long,value:double", *layout)
+    attach(duck, request.getfixturevalue(setting))
+    duck.execute("BEGIN")
+    duck.execute(MERGE.format(table="iot.empty", at="TIMESTAMPTZ '2026-01-01 00:07:00+00'"))
+    warehouse.append("iot.empty", "time,device,value\n2026-01-01T00:00:00Z,5,1.0\n")
+    if setting == "catalog":
+        with pytest.raises(duckdb.TransactionException, match="Conflict_409"):
+            duck.execute("COMMIT")
+    else:
+        duck.execute("COMMIT")
+    assert [value for (value,) in warehouse.rows("SELECT value FROM iot.empty ORDER BY time")] == expected
 
 
 @pytest.mark.parametrize("options", ["", ", STAGE_CREATE_TABLES false"], ids=["staged", "at once"])

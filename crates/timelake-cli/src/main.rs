@@ -17,7 +17,7 @@ use timelake::arrow::array::RecordBatch;
 use timelake::arrow::datatypes::SchemaRef;
 use timelake::{Error, Lake, MaintainOptions, MaintainReport, MaintainSteps, Session, TableName, UpgradeOptions};
 
-use crate::load::{Destination, LoadArgs, TableDef};
+use crate::load::{Destination, HistoryArgs, LoadArgs, TableDef};
 
 #[derive(Parser)]
 #[expect(clippy::doc_markdown, reason = "doc comments are clap help text, shown verbatim")]
@@ -56,6 +56,27 @@ enum Cmd {
         def: TableDef,
         #[command(flatten)]
         load: LoadArgs,
+    },
+    /// Load history from Parquet or CSV files into a table, also while it is written to. Readers see all of it at once, when
+    /// everything is there. A load that was cut short goes on when it is run again, and nothing is loaded twice.
+    Load {
+        table: String,
+        files: Vec<String>,
+        #[command(flatten)]
+        history: HistoryArgs,
+    },
+    /// List the loads into a table that aren't published, or discard some. Their files stay until then.
+    Loads {
+        table: String,
+        /// Discard the load with this id.
+        #[arg(long)]
+        discard: Vec<String>,
+        /// Discard the loads that got no rows for this long, e.g. 7d.
+        #[arg(long, value_parser = timelake::parse_duration)]
+        discard_idle: Option<std::time::Duration>,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
     },
     /// Run SQL (argument or stdin). Tables are `namespace.table`.
     Sql(SqlArgs),
@@ -185,7 +206,7 @@ fn parse_kv(s: &str) -> Result<(String, String), String> {
 
 #[tokio::main]
 async fn main() {
-    let result = run(Cli::parse()).await;
+    let result = Box::pin(run(Cli::parse())).await;
     // Version hints are updated in the background: let them land before exiting.
     timelake::flush().await;
     if let Err(e) = result {
@@ -225,6 +246,12 @@ async fn run(cli: Cli) -> Result<()> {
             Box::pin(load::load_files(table, &files, &load)).await
         }
         Cmd::Import { table, files, def, load } => import(&lake, &table, &files, &def, &load).await,
+        Cmd::Load { table, files, history } => {
+            Box::pin(load::load_history(lake.table(&table).await?, &files, &history)).await
+        }
+        Cmd::Loads { table, discard, discard_idle, json } => {
+            load::loads(&lake.table(&table).await?, &discard, discard_idle, json).await
+        }
         Cmd::Sql(args) => sql(lake, args, started).await,
         Cmd::Latest { table, format } => {
             let result = Session::new(lake).latest_with_stats(&table).await?;
@@ -384,8 +411,13 @@ async fn upgrade(lake: &Lake, tables: Vec<String>, opts: &UpgradeOptions) -> Res
 fn list(r: &MaintainReport) {
     for partition in &r.partitions_taken_for_dropped {
         println!(
-            "  took partition {partition} for dropped: rollups count more rows there than the table has. Their buckets \
+            "  took partition {partition} for dropped: rollups can have rows of it that the table hasn't. Their buckets \
              stay as they are"
+        );
+    }
+    if !r.partitions_taken_for_dropped.is_empty() {
+        println!(
+            "  if the table has all rows of that time again, or if they were deleted: drop the rollup, and create it again"
         );
     }
     for file in r.files_unmatched.iter().take(LISTED_FILES) {

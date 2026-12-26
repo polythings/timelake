@@ -1,0 +1,397 @@
+TSBS IoT small (1,728 commits) and IIoT tiny on local disk, 2026-12-26, printed by scripts/stored_bytes.py at 7470c1b76
+with the changes of the commit that has this file.
+
+######## TSBS IoT small, tuned
+
+diagnostics: 100 snapshots
+diagnostics_10m: 3 snapshots
+readings: 100 snapshots
+readings_10m: 3 snapshots
+tags: 1 snapshots
+178.2 MB in 8542 files
+    93.75 MB   3737  lake/tsbs/readings       waits for deletion
+    32.95 MB   3737  lake/tsbs/diagnostics    waits for deletion
+    19.72 MB      3  lake/tsbs/readings       data, current snapshot
+    14.75 MB    112  lake/tsbs/readings       data, older snapshots only
+     2.65 MB    104  lake/tsbs/diagnostics    data, older snapshots only
+     2.54 MB      3  lake/tsbs/diagnostics    data, current snapshot
+     2.39 MB     21  lake/tsbs/diagnostics    metadata.json, older
+     2.39 MB     21  lake/tsbs/readings       metadata.json, older
+     1.76 MB     85  lake/tsbs/readings       last-value index, older snapshots only
+     0.78 MB    138  lake/tsbs/readings       manifest, older snapshots only
+     0.74 MB     86  lake/tsbs/diagnostics    last-value index, older snapshots only
+     0.67 MB    140  lake/tsbs/diagnostics    manifest, older snapshots only
+     0.66 MB     44  lake/tsbs/diagnostics    in no snapshot: metadata/timelake-expir#.json
+     0.65 MB     44  lake/tsbs/readings       in no snapshot: metadata/timelake-expir#.json
+     0.28 MB      3  lake/tsbs/readings_10m   data, current snapshot
+     0.25 MB      3  lake/tsbs/diagnostics_10m data, current snapshot
+     0.25 MB     99  lake/tsbs/diagnostics    manifest list, older snapshots only
+     0.24 MB     99  lake/tsbs/readings       manifest list, older snapshots only
+     0.10 MB      1  lake/tsbs/diagnostics    metadata.json, newest
+     0.10 MB      1  lake/tsbs/readings       metadata.json, newest
+     0.10 MB      2  lake/tsbs/readings_10m   data, older snapshots only
+     0.09 MB      2  lake/tsbs/diagnostics_10m data, older snapshots only
+     0.05 MB      1  lake/tsbs/readings       in no snapshot: metadata/timelake-head
+     0.03 MB      1  lake/tsbs/diagnostics    in no snapshot: metadata/timelake-head
+     0.03 MB      4  lake/tsbs/readings       manifest, current snapshot
+     0.02 MB      4  lake/tsbs/diagnostics    manifest, current snapshot
+     0.02 MB      1  lake/tsbs/readings       last-value index, current snapshot
+     0.02 MB      1  lake/tsbs/readings_10m   in no snapshot: metadata/timelake-head
+     0.02 MB      1  lake/tsbs/diagnostics_10m in no snapshot: metadata/timelake-head
+     0.01 MB      3  lake/tsbs/diagnostics_10m manifest, current snapshot
+     0.01 MB      3  lake/tsbs/readings_10m   manifest, current snapshot
+     0.01 MB      3  lake/tsbs/readings_10m   metadata.json, older
+     0.01 MB      3  lake/tsbs/diagnostics_10m metadata.json, older
+
+lake/tsbs/diagnostics: 1166918 rows in 3 row groups
+     1.55 MB  current_load                     PLAIN RLE RLE_DICTIONARY ZSTD
+     0.42 MB  status                           PLAIN RLE RLE_DICTIONARY ZSTD
+     0.36 MB  time                             DELTA_BINARY_PACKED RLE ZSTD
+     0.09 MB  _ingest_ts                       PLAIN RLE RLE_DICTIONARY ZSTD
+     0.09 MB  fuel_state                       PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  tags_id                          PLAIN RLE RLE_DICTIONARY ZSTD
+
+lake/tsbs/diagnostics_10m: 31682 rows in 3 row groups
+     0.13 MB  load_sum                         PLAIN RLE RLE_DICTIONARY ZSTD
+     0.03 MB  status_sum                       PLAIN RLE RLE_DICTIONARY ZSTD
+     0.03 MB  bucket                           DELTA_BINARY_PACKED RLE ZSTD
+     0.01 MB  load_n                           PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  status_n                         PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  n                                PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  tags_id                          PLAIN RLE RLE_DICTIONARY ZSTD
+
+lake/tsbs/readings: 1167288 rows in 3 row groups
+     6.43 MB  latitude                         BYTE_STREAM_SPLIT PLAIN RLE RLE_DICTIONARY ZSTD
+     6.30 MB  longitude                        BYTE_STREAM_SPLIT PLAIN RLE RLE_DICTIONARY ZSTD
+     1.66 MB  elevation                        PLAIN RLE RLE_DICTIONARY ZSTD
+     1.36 MB  fuel_consumption                 PLAIN RLE RLE_DICTIONARY ZSTD
+     1.36 MB  heading                          PLAIN RLE RLE_DICTIONARY ZSTD
+     1.06 MB  velocity                         PLAIN RLE RLE_DICTIONARY ZSTD
+     1.05 MB  grade                            PLAIN RLE RLE_DICTIONARY ZSTD
+     0.36 MB  time                             DELTA_BINARY_PACKED RLE ZSTD
+     0.09 MB  _ingest_ts                       PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  tags_id                          PLAIN RLE RLE_DICTIONARY ZSTD
+
+lake/tsbs/readings_10m: 31789 rows in 3 row groups
+     0.13 MB  fuel_sum                         PLAIN RLE RLE_DICTIONARY ZSTD
+     0.07 MB  velocity_sum                     PLAIN RLE RLE_DICTIONARY ZSTD
+     0.03 MB  bucket                           DELTA_BINARY_PACKED RLE ZSTD
+     0.01 MB  velocity_n                       PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  fuel_n                           PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  n                                PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  tags_id                          PLAIN RLE RLE_DICTIONARY ZSTD
+
+lake/tsbs/tags: 445 rows in 1 row groups
+     0.00 MB  id                               PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  name                             PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  driver                           PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  fleet                            PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  device_version                   PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  model                            PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  load_capacity                    PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  fuel_capacity                    PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  nominal_fuel_consumption         PLAIN RLE RLE_DICTIONARY ZSTD
+
+ducklake-sqlite: diagnostics: 1166918 rows in 12 row groups
+     2.09 MB  _ducklake_internal_row_id        PLAIN ZSTD
+     1.36 MB  time                             PLAIN PLAIN_DICTIONARY ZSTD
+     0.96 MB  current_load                     PLAIN_DICTIONARY ZSTD
+     0.41 MB  status                           PLAIN_DICTIONARY ZSTD
+     0.08 MB  fuel_state                       PLAIN_DICTIONARY ZSTD
+     0.07 MB  _ducklake_internal_snapshot_id   PLAIN_DICTIONARY ZSTD
+     0.01 MB  tags_id                          PLAIN_DICTIONARY ZSTD
+
+ducklake-sqlite: readings: 1167288 rows in 12 row groups
+     4.72 MB  latitude                         PLAIN ZSTD
+     4.65 MB  longitude                        PLAIN ZSTD
+     2.06 MB  _ducklake_internal_row_id        PLAIN ZSTD
+     1.65 MB  elevation                        PLAIN_DICTIONARY ZSTD
+     1.37 MB  time                             PLAIN PLAIN_DICTIONARY ZSTD
+     1.34 MB  fuel_consumption                 PLAIN_DICTIONARY ZSTD
+     1.33 MB  heading                          PLAIN_DICTIONARY ZSTD
+     1.04 MB  velocity                         PLAIN_DICTIONARY ZSTD
+     1.04 MB  grade                            PLAIN_DICTIONARY ZSTD
+     0.07 MB  _ducklake_internal_snapshot_id   PLAIN_DICTIONARY ZSTD
+     0.01 MB  tags_id                          PLAIN_DICTIONARY ZSTD
+
+ducklake-sqlite: tags: 445 rows in 1 row groups
+     0.00 MB  id                               PLAIN ZSTD
+     0.00 MB  _ducklake_internal_row_id        PLAIN ZSTD
+     0.00 MB  name                             PLAIN_DICTIONARY ZSTD
+     0.00 MB  driver                           PLAIN_DICTIONARY ZSTD
+     0.00 MB  fleet                            PLAIN_DICTIONARY ZSTD
+     0.00 MB  model                            PLAIN_DICTIONARY ZSTD
+     0.00 MB  device_version                   PLAIN_DICTIONARY ZSTD
+     0.00 MB  load_capacity                    PLAIN_DICTIONARY ZSTD
+     0.00 MB  fuel_capacity                    PLAIN_DICTIONARY ZSTD
+     0.00 MB  nominal_fuel_consumption         PLAIN_DICTIONARY ZSTD
+     0.00 MB  _ducklake_internal_snapshot_id   PLAIN_DICTIONARY ZSTD
+
+######## TSBS IoT small, default
+
+diagnostics: 100 snapshots
+readings: 100 snapshots
+tags: 1 snapshots
+177.6 MB in 8500 files
+    93.81 MB   3737  lake/tsbs/readings       waits for deletion
+    33.00 MB   3737  lake/tsbs/diagnostics    waits for deletion
+    19.72 MB      3  lake/tsbs/readings       data, current snapshot
+    14.75 MB    112  lake/tsbs/readings       data, older snapshots only
+     2.65 MB    104  lake/tsbs/diagnostics    data, older snapshots only
+     2.54 MB      3  lake/tsbs/diagnostics    data, current snapshot
+     2.43 MB     21  lake/tsbs/diagnostics    metadata.json, older
+     2.43 MB     21  lake/tsbs/readings       metadata.json, older
+     1.76 MB     85  lake/tsbs/readings       last-value index, older snapshots only
+     0.79 MB    138  lake/tsbs/readings       manifest, older snapshots only
+     0.74 MB     86  lake/tsbs/diagnostics    last-value index, older snapshots only
+     0.69 MB     44  lake/tsbs/diagnostics    in no snapshot: metadata/timelake-expir#.json
+     0.68 MB     44  lake/tsbs/readings       in no snapshot: metadata/timelake-expir#.json
+     0.68 MB    140  lake/tsbs/diagnostics    manifest, older snapshots only
+     0.25 MB     99  lake/tsbs/diagnostics    manifest list, older snapshots only
+     0.25 MB     99  lake/tsbs/readings       manifest list, older snapshots only
+     0.11 MB      1  lake/tsbs/diagnostics    metadata.json, newest
+     0.11 MB      1  lake/tsbs/readings       metadata.json, newest
+     0.05 MB      1  lake/tsbs/readings       in no snapshot: metadata/timelake-head
+     0.03 MB      1  lake/tsbs/diagnostics    in no snapshot: metadata/timelake-head
+     0.03 MB      4  lake/tsbs/readings       manifest, current snapshot
+     0.02 MB      4  lake/tsbs/diagnostics    manifest, current snapshot
+     0.02 MB      1  lake/tsbs/readings       last-value index, current snapshot
+
+lake/tsbs/diagnostics: 1166918 rows in 3 row groups
+     1.55 MB  current_load                     PLAIN RLE RLE_DICTIONARY ZSTD
+     0.42 MB  status                           PLAIN RLE RLE_DICTIONARY ZSTD
+     0.36 MB  time                             DELTA_BINARY_PACKED RLE ZSTD
+     0.09 MB  _ingest_ts                       PLAIN RLE RLE_DICTIONARY ZSTD
+     0.09 MB  fuel_state                       PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  tags_id                          PLAIN RLE RLE_DICTIONARY ZSTD
+
+lake/tsbs/readings: 1167288 rows in 3 row groups
+     6.43 MB  latitude                         BYTE_STREAM_SPLIT PLAIN RLE RLE_DICTIONARY ZSTD
+     6.30 MB  longitude                        BYTE_STREAM_SPLIT PLAIN RLE RLE_DICTIONARY ZSTD
+     1.66 MB  elevation                        PLAIN RLE RLE_DICTIONARY ZSTD
+     1.36 MB  fuel_consumption                 PLAIN RLE RLE_DICTIONARY ZSTD
+     1.36 MB  heading                          PLAIN RLE RLE_DICTIONARY ZSTD
+     1.06 MB  velocity                         PLAIN RLE RLE_DICTIONARY ZSTD
+     1.05 MB  grade                            PLAIN RLE RLE_DICTIONARY ZSTD
+     0.36 MB  time                             DELTA_BINARY_PACKED RLE ZSTD
+     0.09 MB  _ingest_ts                       PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  tags_id                          PLAIN RLE RLE_DICTIONARY ZSTD
+
+lake/tsbs/tags: 445 rows in 1 row groups
+     0.00 MB  id                               PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  name                             PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  driver                           PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  fleet                            PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  device_version                   PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  model                            PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  load_capacity                    PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  fuel_capacity                    PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  nominal_fuel_consumption         PLAIN RLE RLE_DICTIONARY ZSTD
+
+ducklake-sqlite-default: diagnostics: 2333836 rows in 874 row groups
+     4.67 MB  _ducklake_internal_row_id        PLAIN SNAPPY
+     2.24 MB  tags_id                          PLAIN_DICTIONARY SNAPPY
+     1.15 MB  status                           PLAIN_DICTIONARY SNAPPY
+     0.78 MB  fuel_state                       PLAIN_DICTIONARY SNAPPY
+     0.57 MB  current_load                     PLAIN_DICTIONARY SNAPPY
+     0.55 MB  time                             PLAIN_DICTIONARY SNAPPY
+     0.01 MB  _ducklake_internal_snapshot_id   PLAIN_DICTIONARY SNAPPY
+
+ducklake-sqlite-default: readings: 2334576 rows in 874 row groups
+    18.36 MB  longitude                        PLAIN SNAPPY
+    18.35 MB  latitude                         PLAIN SNAPPY
+     5.72 MB  elevation                        PLAIN PLAIN_DICTIONARY SNAPPY
+     5.48 MB  fuel_consumption                 PLAIN PLAIN_DICTIONARY SNAPPY
+     4.67 MB  _ducklake_internal_row_id        PLAIN SNAPPY
+     4.57 MB  heading                          PLAIN PLAIN_DICTIONARY SNAPPY
+     2.69 MB  velocity                         PLAIN_DICTIONARY SNAPPY
+     2.69 MB  grade                            PLAIN_DICTIONARY SNAPPY
+     2.24 MB  tags_id                          PLAIN_DICTIONARY SNAPPY
+     0.55 MB  time                             PLAIN_DICTIONARY SNAPPY
+     0.01 MB  _ducklake_internal_snapshot_id   PLAIN_DICTIONARY SNAPPY
+
+ducklake-sqlite-default: tags: 445 rows in 1 row groups
+     0.00 MB  id                               PLAIN SNAPPY
+     0.00 MB  name                             PLAIN_DICTIONARY SNAPPY
+     0.00 MB  driver                           PLAIN_DICTIONARY SNAPPY
+     0.00 MB  fleet                            PLAIN_DICTIONARY SNAPPY
+     0.00 MB  model                            PLAIN_DICTIONARY SNAPPY
+     0.00 MB  device_version                   PLAIN_DICTIONARY SNAPPY
+     0.00 MB  fuel_capacity                    PLAIN_DICTIONARY SNAPPY
+     0.00 MB  nominal_fuel_consumption         PLAIN_DICTIONARY SNAPPY
+     0.00 MB  load_capacity                    PLAIN_DICTIONARY SNAPPY
+
+######## TSBS IoT small, tuned, one snapshot
+
+diagnostics: 1 snapshots
+diagnostics_10m: 3 snapshots
+readings: 1 snapshots
+readings_10m: 3 snapshots
+tags: 1 snapshots
+174.0 MB in 8552 files
+   111.29 MB   4171  lake/tsbs/readings       waits for deletion
+    37.25 MB   4166  lake/tsbs/diagnostics    waits for deletion
+    19.72 MB      3  lake/tsbs/readings       data, current snapshot
+     2.54 MB      3  lake/tsbs/diagnostics    data, current snapshot
+     0.74 MB     49  lake/tsbs/diagnostics    in no snapshot: metadata/timelake-expir#.json
+     0.72 MB     49  lake/tsbs/readings       in no snapshot: metadata/timelake-expir#.json
+     0.35 MB     21  lake/tsbs/readings       metadata.json, older
+     0.34 MB     21  lake/tsbs/diagnostics    metadata.json, older
+     0.28 MB      3  lake/tsbs/readings_10m   data, current snapshot
+     0.25 MB      3  lake/tsbs/diagnostics_10m data, current snapshot
+     0.10 MB      2  lake/tsbs/readings_10m   data, older snapshots only
+     0.09 MB      2  lake/tsbs/diagnostics_10m data, older snapshots only
+     0.04 MB      1  lake/tsbs/readings       in no snapshot: metadata/timelake-head
+     0.03 MB      4  lake/tsbs/readings       manifest, current snapshot
+     0.02 MB      4  lake/tsbs/diagnostics    manifest, current snapshot
+     0.02 MB      1  lake/tsbs/readings       last-value index, current snapshot
+     0.02 MB      1  lake/tsbs/diagnostics    in no snapshot: metadata/timelake-head
+     0.02 MB      1  lake/tsbs/readings_10m   in no snapshot: metadata/timelake-head
+     0.02 MB      1  lake/tsbs/diagnostics_10m in no snapshot: metadata/timelake-head
+     0.01 MB      3  lake/tsbs/diagnostics_10m manifest, current snapshot
+     0.01 MB      3  lake/tsbs/readings_10m   manifest, current snapshot
+     0.01 MB      3  lake/tsbs/readings_10m   metadata.json, older
+     0.01 MB      3  lake/tsbs/diagnostics_10m metadata.json, older
+
+lake/tsbs/diagnostics: 1166918 rows in 3 row groups
+     1.55 MB  current_load                     PLAIN RLE RLE_DICTIONARY ZSTD
+     0.42 MB  status                           PLAIN RLE RLE_DICTIONARY ZSTD
+     0.36 MB  time                             DELTA_BINARY_PACKED RLE ZSTD
+     0.09 MB  _ingest_ts                       PLAIN RLE RLE_DICTIONARY ZSTD
+     0.09 MB  fuel_state                       PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  tags_id                          PLAIN RLE RLE_DICTIONARY ZSTD
+
+lake/tsbs/diagnostics_10m: 31682 rows in 3 row groups
+     0.13 MB  load_sum                         PLAIN RLE RLE_DICTIONARY ZSTD
+     0.03 MB  status_sum                       PLAIN RLE RLE_DICTIONARY ZSTD
+     0.03 MB  bucket                           DELTA_BINARY_PACKED RLE ZSTD
+     0.01 MB  load_n                           PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  status_n                         PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  n                                PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  tags_id                          PLAIN RLE RLE_DICTIONARY ZSTD
+
+lake/tsbs/readings: 1167288 rows in 3 row groups
+     6.43 MB  latitude                         BYTE_STREAM_SPLIT PLAIN RLE RLE_DICTIONARY ZSTD
+     6.30 MB  longitude                        BYTE_STREAM_SPLIT PLAIN RLE RLE_DICTIONARY ZSTD
+     1.66 MB  elevation                        PLAIN RLE RLE_DICTIONARY ZSTD
+     1.36 MB  fuel_consumption                 PLAIN RLE RLE_DICTIONARY ZSTD
+     1.36 MB  heading                          PLAIN RLE RLE_DICTIONARY ZSTD
+     1.06 MB  velocity                         PLAIN RLE RLE_DICTIONARY ZSTD
+     1.05 MB  grade                            PLAIN RLE RLE_DICTIONARY ZSTD
+     0.36 MB  time                             DELTA_BINARY_PACKED RLE ZSTD
+     0.09 MB  _ingest_ts                       PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  tags_id                          PLAIN RLE RLE_DICTIONARY ZSTD
+
+lake/tsbs/readings_10m: 31789 rows in 3 row groups
+     0.13 MB  fuel_sum                         PLAIN RLE RLE_DICTIONARY ZSTD
+     0.07 MB  velocity_sum                     PLAIN RLE RLE_DICTIONARY ZSTD
+     0.03 MB  bucket                           DELTA_BINARY_PACKED RLE ZSTD
+     0.01 MB  velocity_n                       PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  fuel_n                           PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  n                                PLAIN RLE RLE_DICTIONARY ZSTD
+     0.01 MB  tags_id                          PLAIN RLE RLE_DICTIONARY ZSTD
+
+lake/tsbs/tags: 445 rows in 1 row groups
+     0.00 MB  id                               PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  name                             PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  driver                           PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  fleet                            PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  device_version                   PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  model                            PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  load_capacity                    PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  fuel_capacity                    PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  nominal_fuel_consumption         PLAIN RLE RLE_DICTIONARY ZSTD
+
+######## IIoT tiny, tuned
+
+readings: 100 snapshots
+readings_1h: 3 snapshots
+tags: 1 snapshots
+104.5 MB in 1569 files
+    50.13 MB   1064  lake/iiot/readings       waits for deletion
+    24.12 MB      2  lake/iiot/readings       data, current snapshot
+    23.86 MB    111  lake/iiot/readings       data, older snapshots only
+     2.36 MB     21  lake/iiot/readings       metadata.json, older
+     0.98 MB      2  lake/iiot/readings_1h    data, older snapshots only
+     0.95 MB      1  lake/iiot/readings_1h    data, current snapshot
+     0.73 MB    137  lake/iiot/readings       manifest, older snapshots only
+     0.56 MB     86  lake/iiot/readings       last-value index, older snapshots only
+     0.24 MB     99  lake/iiot/readings       manifest list, older snapshots only
+     0.18 MB     13  lake/iiot/readings       in no snapshot: metadata/timelake-expir#.json
+     0.10 MB      1  lake/iiot/readings       metadata.json, newest
+     0.07 MB      1  lake/iiot/readings       in no snapshot: metadata/timelake-head
+     0.04 MB      1  lake/iiot/readings_1h    in no snapshot: metadata/timelake-head
+     0.04 MB      1  lake/iiot/readings_1h    last-value index, current snapshot
+     0.04 MB      1  lake/iiot/readings_1h    last-value index, older snapshots only
+     0.02 MB      4  lake/iiot/readings       manifest, current snapshot
+     0.01 MB      3  lake/iiot/readings_1h    metadata.json, older
+     0.01 MB      2  lake/iiot/readings_1h    manifest, current snapshot
+     0.01 MB      2  lake/iiot/readings_1h    manifest, older snapshots only
+
+lake/iiot/readings: 12360591 rows in 12 row groups
+    22.95 MB  value                            PLAIN RLE RLE_DICTIONARY ZSTD
+     0.80 MB  _ingest_ts                       PLAIN RLE RLE_DICTIONARY ZSTD
+     0.12 MB  time                             DELTA_BINARY_PACKED RLE ZSTD
+     0.11 MB  quality                          PLAIN RLE RLE_DICTIONARY ZSTD
+     0.03 MB  tag                              PLAIN RLE RLE_DICTIONARY ZSTD
+
+lake/iiot/readings_1h: 23984 rows in 1 row groups
+     0.13 MB  total                            PLAIN RLE RLE_DICTIONARY ZSTD
+     0.12 MB  twa.list.element.growth          PLAIN RLE RLE_DICTIONARY ZSTD
+     0.12 MB  twa.list.element.area            PLAIN RLE RLE_DICTIONARY ZSTD
+     0.08 MB  twa.list.element.penultimate_value PLAIN RLE RLE_DICTIONARY ZSTD
+     0.08 MB  twa.list.element.second_value    PLAIN RLE RLE_DICTIONARY ZSTD
+     0.08 MB  twa.list.element.first_value     PLAIN RLE RLE_DICTIONARY ZSTD
+     0.08 MB  twa.list.element.last_value      PLAIN RLE RLE_DICTIONARY ZSTD
+     0.08 MB  hi                               PLAIN RLE RLE_DICTIONARY ZSTD
+     0.07 MB  lo                               PLAIN RLE RLE_DICTIONARY ZSTD
+     0.02 MB  twa.list.element.last_time       PLAIN RLE RLE_DICTIONARY ZSTD
+     0.02 MB  gaps.list.element.last_time      PLAIN RLE RLE_DICTIONARY ZSTD
+     0.02 MB  twa.list.element.first_time      PLAIN RLE RLE_DICTIONARY ZSTD
+     0.02 MB  gaps.list.element.first_time     PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  twa.list.element.first_span      PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  twa.list.element.last_span       PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  gaps.list.element.gap_micros     PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  valued                           PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  samples                          PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  tag                              PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  bucket                           DELTA_BINARY_PACKED RLE ZSTD
+     0.00 MB  gaps.list.element.gaps           PLAIN RLE RLE_DICTIONARY ZSTD
+
+lake/iiot/tags: 500 rows in 1 row groups
+     0.00 MB  tag                              PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  machine                          PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  signal                           PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  unit                             PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  hi_limit                         PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  kind                             PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  line                             PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  gateway                          PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  rate_s                           PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  lo_limit                         PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  area                             PLAIN RLE RLE_DICTIONARY ZSTD
+     0.00 MB  site                             PLAIN RLE RLE_DICTIONARY ZSTD
+
+ducklake-sqlite: readings: 12360591 rows in 102 row groups
+    41.90 MB  time                             PLAIN ZSTD
+    29.56 MB  value                            PLAIN PLAIN_DICTIONARY ZSTD
+    14.11 MB  _ducklake_internal_row_id        PLAIN ZSTD
+     0.17 MB  _ducklake_internal_snapshot_id   PLAIN_DICTIONARY ZSTD
+     0.08 MB  quality                          PLAIN_DICTIONARY ZSTD
+     0.02 MB  tag                              PLAIN_DICTIONARY ZSTD
+
+ducklake-sqlite: tags: 500 rows in 1 row groups
+     0.00 MB  _ducklake_internal_row_id        PLAIN ZSTD
+     0.00 MB  tag                              PLAIN ZSTD
+     0.00 MB  machine                          PLAIN_DICTIONARY ZSTD
+     0.00 MB  signal                           PLAIN_DICTIONARY ZSTD
+     0.00 MB  unit                             PLAIN_DICTIONARY ZSTD
+     0.00 MB  hi_limit                         PLAIN_DICTIONARY ZSTD
+     0.00 MB  kind                             PLAIN_DICTIONARY ZSTD
+     0.00 MB  line                             PLAIN_DICTIONARY ZSTD
+     0.00 MB  rate_s                           PLAIN_DICTIONARY ZSTD
+     0.00 MB  gateway                          PLAIN_DICTIONARY ZSTD
+     0.00 MB  lo_limit                         PLAIN_DICTIONARY ZSTD
+     0.00 MB  area                             PLAIN_DICTIONARY ZSTD
+     0.00 MB  _ducklake_internal_snapshot_id   PLAIN_DICTIONARY ZSTD
+     0.00 MB  site                             PLAIN_DICTIONARY ZSTD

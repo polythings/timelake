@@ -16,6 +16,7 @@ timebench lives here for now and may move to its own repository: only its Timela
 | **A stream of small reads** on the tables of a run | `uv run timebench reads …` | `results/reads/` |
 | **All rows of one customer** to files, out of a table with 100 | `uv run timebench export …` | `results/exports/` |
 | **Many writers** on one table, every row checked | `uv run timebench writers …` | `results/writers/` |
+| **History loaded into a live table** with rollups | `uv run timebench backfill …` | `results/backfill/` |
 | **Phase 0 engine comparison**: DuckDB, DataFusion, Polars, Iceberg and Vortex over static files | `run.py` | [`results/BASELINE.md`](results/BASELINE.md), [`OBJECT_STORAGE.md`](results/OBJECT_STORAGE.md), [`VORTEX.md`](results/VORTEX.md) |
 | **Beside the last release**, on the same tables: a check, not a benchmark | `uv run timebench compat` | printed; [below](#beside-the-last-release) |
 | **Orders of events around a commit**: a check, not a benchmark | `uv run timebench orders` | printed; [below](#orders-of-events-around-a-commit) |
@@ -73,6 +74,10 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   | `timelake` | `Table.append` per commit, inline compaction | `Table.maintain()` | the workload's rollups, tuned queries | `timelake` (the CLI), `duckdb` |
   | `iceberg` | PyIceberg `append`, `day(time)` partitions | binpack rewrite (S3 Tables' default) | sort order on (series key, time), compaction sorts | `duckdb` |
   | `s3tables` | the same, through S3 Tables' REST endpoint (AWS only) | its managed compaction (waits up to 6 h) | sort order, compaction strategy `sort` | `duckdb` |
+  | `delta` | `write_deltalake` append per commit with delta-rs (a merge where rows repeat) | none: nothing runs any by itself | day partitions, zstd, `optimize.z_order()` by (series key, time), a checkpoint of the log, and `vacuum()` | `duckdb` |
+  | `ducklake` | `INSERT` per commit through DuckDB (`MERGE INTO` where rows repeat); inserts of up to 10 rows stay in the catalog | `CHECKPOINT` | `epoch_day(time)` partitions, sorted by (series key, time), zstd, inserts of up to 100,000 rows stay in the catalog, a `CHECKPOINT` every 100 commits, old snapshots and files deleted at maintenance | `duckdb` |
+  | `paimon` | a commit per batch through the Java API, as its Flink sink does, with one JVM; a primary key where rows repeat | compaction of small files | `_day` partitions of one bucket, whose files the writer keeps clustered by (series key, time) while it ingests; deletion vectors where rows repeat; a full compaction, and old snapshots deleted | `duckdb` (the community extension `paimon`) |
+  | `hudi` | copy-on-write tables, and an insert per commit with the Java client (an upsert where rows repeat), which fills up small files | none: nothing else is on | `_day` partitions; bulk inserts, and clustering by (series key, time) after every 100 commits; where rows repeat, merge-on-read tables, compacted after every 100 commits; old files deleted | `duckdb` (the community extension `hudi`) |
   | `lance` | `write_dataset(mode="append")` | none | `compact_files()`, `cleanup_old_versions()`, B-tree on the series key, zone map on time | `duckdb`, `datafusion` |
   | `parquet` | a Parquet file per commit under `day=…/` | none | one sorted file per day | `duckdb`, `datafusion` |
   | `timescaledb` | `COPY` per commit into hypertables (via a staging table and `ON CONFLICT DO NOTHING` where rows repeat) | `ANALYZE` | (series, time) index, columnstore at maintenance, continuous aggregates | `postgres` |
@@ -80,6 +85,17 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   | `questdb` | QWP (`questdb.connect().dataframe`) into WAL tables, `DEDUP UPSERT KEYS` where rows repeat | none (waits for the WAL) | indexed series symbol, materialized views | `questdb` (PGWire) |
   | `influxdb3` | line protocol over HTTP, 4 concurrent requests | none (Core has no compaction) | query file limit raised, last value cache | `influxdb3` (SQL over Arrow Flight) |
   | `reference` | a local Parquet file per commit | none | the same | `duckdb`, rows that arrived twice removed |
+
+  Paimon and Hudi need a JVM to write. `infra/jvm.sh` puts a JDK, Maven, and the writer (`tools/jvmwriter`) into `.bin/jvm`; it
+  works only on Linux and isn't needed for the tests. The time that the JVM takes to start is `jvm_start_s` of the
+  ingest record and in no other number. A run has `paimon` or `hudi` only if it names it.
+
+  DuckLake keeps its metadata in a SQL database, so it has a form per database: `ducklake` in a DuckDB file,
+  `ducklake-sqlite`, and `ducklake-postgres`, whose server runs on the machine of the run (`infra/servers.sh`, port
+  25433, `BENCH_DUCKLAKE_POSTGRES_DSN`). Each also comes with `-files` after its name, where no insert stays in the
+  catalog. `BENCH_DUCKLAKE_CHECKPOINT_COMMITS` sets how often the tuned form runs a checkpoint while it ingests (0: only
+  the maintenance does). A run has only `ducklake` unless it names the others. One process at a time can use a DuckDB file while
+  another writes, so readers that probe during ingest fail there.
 
   The database servers run in Docker at pinned versions: `infra/servers.sh up` starts them (data in
   `data/servers/`, ports 25432, 28123, 29900/28812, 28181, 28182), and `eval "$(infra/servers.sh env)"` sets the
@@ -91,12 +107,15 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   `BENCH_SERVERS` set to `infra/servers.sh`, a run starts each system's server just before that system's turn and
   stops it after, so one server uses the machine at a time; the run file records each server's version.
 - **Targets** (`--target`): `local` (tables under `data/lakes/`), or S3 through `tools/s3proxy` on `localhost:29100`:
-  `s3` for a local RustFS, `aws-s3` / `aws-s3x` for real buckets (`infra/`). TimescaleDB ignores the target.
+  `s3` for a local RustFS, `aws-s3` / `aws-s3x` for real buckets (`infra/`). `BENCH_S3_FOLDER` names the bucket's
+  folder for the tables (`lakes`), so that two runs can share a bucket. TimescaleDB ignores the target.
 - **Reusing tables** (`--reuse`): query the tables an earlier run left on the target, at the given checkpoints, and run
   the concurrent dashboards if asked, without ingesting (servers start as in a full run). `TIMEBENCH_TIMELAKE_OPTIONS=key=value,...` adds storage
   options to Timelake's readers, to compare settings on the same tables (`timelake_cache=off`), and
-  `TIMEBENCH_TIMELAKE_SETTINGS=key=value,...` session settings of the CLI reader
-  (`timelake.filter_pushdown=true`). The run file records both (`reader_settings`, `reader_options`). Such A/B runs go
+  `TIMEBENCH_TIMELAKE_SETTINGS=key=value,...` session settings of them
+  (`timelake.filter_pushdown=true`). `TIMEBENCH_TIMELAKE_TABLE_SETTINGS=max-snapshots=1,...` creates the tables with
+  other settings, so it needs an ingest. The run file records all three (`reader_settings`, `reader_options`,
+  `table_settings`). Such A/B runs go
   in `results/experiments/<date>/` with an index of what each arm changed, not in `results/runs`.
 - **Adding a workload or system:** subclass `Workload` or `System` and register it in its package's `__init__.py`.
   Queries go in `queries/<suite>/queries.sql` with the dialect placeholders of `timebench/queries.py`.
@@ -150,6 +169,10 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   before 2026-12-25 leave them out of `bytes`. It is 0 for a system whose old files stay until someone cleans up. The
   monthly cost leaves this part out, for every system: a run writes days of data in less than an hour, so all the files
   that wait are still there.
+  `catalog_bytes` is how much of `bytes` is in the database of the system's catalog (DuckLake). It isn't on S3, so the
+  monthly cost has it at the price of an EBS gp3 disk.
+- CPU time: `machine_cpu_s` is what all processors of the machine worked during ingest and maintenance (on Linux), so
+  that a catalog's server counts. With `--live-interval` it includes the readers that probe.
 - Slowest commits: `slowest_commits` has the five that took longest, with their number, stage, and table, the CPU time
   they used (a slow commit with little of it waited), and what the commit did besides appending, for systems that say so
   (Timelake's maintenance report). On Linux, `waited` says for what: how long something on the machine waited for the
@@ -170,6 +193,10 @@ should be none. `tests/test_clock.py` checks both for every reader and every kin
 | Timelake: queries at the checkpoints | Timelake's command line, a new process per query | reading the tables' metadata and data; the answer as Arrow batches in the process's memory | nothing is read from the tables | empty caches |
 | Timelake: probes, dashboards, `reads` | Python, in the process | the same, and handing the answer to Python as an Arrow table | nothing is read from the tables | empty caches (dashboards and `reads`: what their own earlier queries left) |
 | DuckDB on Iceberg tables (`iceberg`, `s3tables`, `timelake`) | Python, in a new process per query | the answer as an Arrow table | the current metadata file of every table is looked up and read | no data, at most the metadata that was read before |
+| DuckDB on Delta tables | the same | the same | the tables are attached, and a view of each leaves out the partition column | no data |
+| DuckDB on Paimon tables | the same | the same | the extension is loaded, and each table gets a view. The tables' metadata is read while the clock runs | no data |
+| DuckDB on Hudi tables | the same | the same | the extension is loaded, and each table gets a view, for which its metadata is read | no data |
+| DuckDB on DuckLake tables | the same | the same | the catalog is attached: a file or a database on the same machine. The tables' metadata is read while the clock runs | no data |
 | DuckDB or DataFusion on Lance tables | the same | the same | every table is opened: its newest manifest is read | Lance's caches with those manifests |
 | DuckDB or DataFusion on Parquet files (`parquet`, `reference`) | the same | the same | the files are listed, and their columns are read from one file of each table (DuckDB) or from all of them (DataFusion) | no data; DataFusion keeps the listing, DuckDB lists the files again in every run |
 | TimescaleDB, QuestDB | the server, asked by a new Python process | the whole answer in the client's memory, in PostgreSQL's binary format; turning it into Python values isn't in it | the connection is open | the server's memory, warm from ingest and earlier queries |
@@ -308,6 +335,42 @@ the tables, their state, and each table's live files and rows.
 The answers of the systems are compared read by read: on IIoT, Iceberg's differ where a gateway sent rows twice, since
 PyIceberg's appends keep both. Results go in `results/reads/`.
 
+## History loaded into a live table
+```bash
+uv run timebench backfill --cases machine,one-sensor --machines 2 --days 30   # small, on the local disk
+uv run timebench backfill --root s3://bucket/prefix                           # every case on a year of 2,000 series
+uv run timebench backfill --way deferred --cases machine                      # the load is compacted at its end
+```
+`timebench backfill` ([spec 15](../spec/0015-backfill.md)) measures what it costs to load the history of new equipment
+and to bring the rollups up to date. The table has 40 machines of 50 sensors, a reading every 10 minutes for a year (105
+million rows), and an hourly and a daily rollup. The data is made up. Each case runs in a process of its own and loads
+new series, or a machine of its own that the table has, while another process appends a reading of every series each
+second.
+
+| Case | What it loads |
+|---|---|
+| `machine` | a machine of 50 sensors, a year |
+| `machine-by-month` | the same, a month per append |
+| `one-sensor` | one series, a year |
+| `between-readings` | a year of a machine that the table has, each reading between two of its own |
+| `same-readings` | a year of a machine that the table has, at the times that it has |
+| `all-for-a-month` | every series, a month before the table's first day |
+| `many-batches` | 1,000 appends (`--batches`) in a random order, each a week of 5 sensors |
+| `level-from-rows` | nothing: it creates a rollup of 30 minutes, from the table's rows |
+| `level-from-rollup` | nothing: it creates a rollup of 6 hours, from the hourly one |
+
+`--way` says who compacts: each append (`inline`), only the maintenance at the end (`deferred`), or that with all rows
+in one append (`once`). With `staged`, the slices are the parts of one load (`Table.load`), which is published at the
+end; `--on-conflict` says which row counts there. `--set NAME=VALUE` changes a setting of the table, `--rollup-refresh`
+the interval at which appends refresh the rollups, and `--live-no-maintain` takes the maintenance from the live appends.
+
+A result has a line per case with the time, rows, requests, bytes, their price, and the peak memory of each phase (load,
+refresh, maintain), the times of three queries before, between, and after them, and whether table and rollups agree on
+the number of readings. A line of kind `values` counts the buckets that differ from those computed anew from the rows,
+over all series and rollups. A line of kind `causes` divides the rows that were rewritten and rolled up into those that
+were loaded, those of other series beside them, and those that were done more than once. A line of kind `live` has the
+live appends during each case, with the slowest one's own times.
+
 ## All data of one customer
 ```bash
 uv run timebench run tenants --param layout=customer --systems timelake --checkpoints maintained   # the tables
@@ -339,6 +402,10 @@ minute before the first export, so the results say how much slower they get.
 
 Every file is read afterwards. It must have all rows of the customer's history and none of another customer, with the
 sums that the generator noted. "Needed" is the customer's share, by rows, of the bytes of the table's data files.
+
+`uv run python -m timebench.ranges customer` counts the requests and bytes of such a read with several settings of the block cache, against a
+store in memory: no bucket, and no times. `INFLUXDB_OPTIONS` adds options to InfluxDB's server for one run
+(`INFLUXDB_OPTIONS="--wal-files-per-snapshot 100" infra/servers.sh up influxdb3`).
 
 **What a layout costs besides:** `--appends N` first appends the next N readings of all devices one after another and counts
 their requests, with the maintenance that comes with a commit. With a table per customer, that is 100 commits for each
@@ -479,6 +546,42 @@ The output lists each order with its outcome. A batch sent again after its snaps
 limit ([#48](https://github.com/polythings/timelake/issues/48)): it is named, and doesn't count as wrong. The same goes for
 the open bugs in `BUGS` (`timebench/orders.py`), each with its issue. A change that fixes one takes its entry out: the
 test of the quick set fails when an entry no longer shows.
+
+## A landing place for new rows
+```bash
+L="uv run python -m timebench.landing"
+$L sim --stream few-late --rate 1000 --hours 24 --probe 878 --copy-to BUCKET --out sims.jsonl    # on RustFS; copies to S3
+$L live --stream few-late --rate 1000 --probe 878 --s3-bucket BUCKET --out live.jsonl            # on S3, on a quiet machine
+$L delete --s3-bucket BUCKET                                                                 # the copies
+$L kills --out kills.jsonl                                                                   # offline
+$L report sims.jsonl live.jsonl                                                              # Markdown
+```
+An experiment for [#611](https://github.com/polythings/timelake/issues/611) and
+[#88](https://github.com/polythings/timelake/issues/88). It compares ways to store a stream whose rows come late:
+
+- `direct`: appends to the long-term table every 1 to 900 seconds,
+- `landing`: appends to a second table, whose rows move to the long-term table after 1 minute to 1 day,
+- `objects`: one Parquet object per batch and no commit, with the same move,
+- `rolling`: the same, and each object also holds the batches of its minute so far, and the newest row of each device.
+
+Nothing of it is in the engine: the script uses the Python package, ordinary tables, and a job that moves rows. The results
+are in [landing.md](results/experiments/2026-12-26/landing.md). `timebench/landing_postgres.py` lands the rows in a PostgreSQL
+database instead. It needs a server in a Docker container, and a table that `sim --copy-to` left.
+
+`sim` replays made-up readings of 10,000 devices from 18:00 to 18:00, after 18 hours that are loaded at once. Rows have
+a median delay of 30 seconds, 90% within 5 minutes. In `few-late`, another 2% of them come up to 6 hours late, and in
+`many-late`, 20%. These numbers are chosen, not measured on any real stream. The replay counts requests, rows written,
+files, and CPU time. They don't depend on how fast the rows are sent, except where the engine looks at the clock: files
+that a merge has replaced would stay for an hour, so here they are deleted at once. Where each append rewrites the day before
+([#66](https://github.com/polythings/timelake/issues/66)), it replays the first 2 minutes of the hour and counts them 30
+times. At the end, every option must have the same rows.
+
+`live` continues the copied tables on S3 at their real speed, and queries them at the same time: with empty caches, from
+the disk cache, through a cache that several machines share (`tools/s3proxy` with `-cache-mib`), and from a process that
+stays open. It reads the long-term table alone, and both places together.
+
+`kills` stops the writer and the move at each of their requests and at random, and starts them again, while another
+process reads. Every row must be there exactly once, in the end and in each read.
 
 ## Beside the last release
 ```bash

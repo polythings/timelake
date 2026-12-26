@@ -1,0 +1,30 @@
+1 clients, 1 catalogs --rebase-appends none, beside them: maintain, delete
+  appends: 74, p50 508 ms, p90 1005 ms, max 2546 ms, 1.6 a second, each row once
+  answers: {'409': 12, '200': 74}, version 96
+  maintain: 8, p50 423 ms, p90 742 ms, max 742 ms, {'done': 8}
+  delete: 2, p50 412 ms, p90 414 ms, max 414 ms, {'200': 5, '409': 21, 'found a conflict': 8, 'not deleted': 1}
+1 clients, 1 catalogs , beside them: maintain, delete
+  appends: 81, p50 546 ms, p90 660 ms, max 922 ms, 1.8 a second, each row once
+  answers: {'200': 81}, version 99
+  maintain: 8, p50 496 ms, p90 930 ms, max 930 ms, {'done': 8}
+  delete: none, {'200': 1, '409': 21, 'gave up': 1, 'found a conflict': 7, 'not deleted': 1}
+4 clients, 1 catalogs --rebase-appends none, beside them: maintain, delete
+  appends: 67, p50 1937 ms, p90 5836 ms, max 9036 ms, 1.4 a second, each row once
+  answers: {'409': 177, 'gave up': 11, '200': 67}, version 93
+  maintain: 8, p50 422 ms, p90 798 ms, max 798 ms, {'done': 8}
+  delete: 4, p50 514 ms, p90 555 ms, max 555 ms, {'200': 9, '409': 26, 'gave up': 2, 'found a conflict': 5, 'not deleted': 1}
+4 clients, 1 catalogs , beside them: maintain, delete
+  appends: 335, p50 504 ms, p90 634 ms, max 1130 ms, 7.4 a second, each row once
+  answers: {'200': 335}, version 291
+  maintain: 6, p50 2299 ms, p90 2918 ms, max 2918 ms, {'done': 6}
+  delete: none, {'200': 1, '409': 8, 'found a conflict': 3, '400': 1, 'BadRequestError: BadRequestException: iot.readings: the commit removes or rewrites s3://timelake-test/catalog-writers/1798312793979162064/iot/readings/data/time_day=2026-01-01/01a2b3cc-34c7-773f-aa2e-a8c4355007f5.parq': 1, 'not deleted': 1}
+16 clients, 1 catalogs --rebase-appends none, beside them: maintain, delete
+  appends: 114, p50 3882 ms, p90 14769 ms, max 47324 ms, 2.1 a second, each row once
+  answers: {'409': 895, 'gave up': 130, '200': 114}, version 131
+  maintain: 7, p50 732 ms, p90 1598 ms, max 1598 ms, {'done': 7}
+  delete: none, {'409': 27, 'gave up': 2, '200': 1, 'found a conflict': 4, '400': 1, 'BadRequestError: BadRequestException: iot.readings: the commit removes or rewrites s3://timelake-test/catalog-writers/1798312851177078098/iot/readings/data/time_day=2026-01-01/01a2b3cd-14f1-73fc-b32b-70b698da912f.parq': 1, 'not deleted': 1}
+16 clients, 1 catalogs , beside them: maintain, delete
+  appends: 962, p50 709 ms, p90 1082 ms, max 1544 ms, 20.8 a second, each row once
+  answers: {'200': 962}, version 256
+  maintain: 5, p50 4492 ms, p90 4669 ms, max 4669 ms, {'done': 5}
+  delete: none, {'200': 1, '409': 3, 'found a conflict': 2, '500': 1, "CommitStateUnknownException: CommitStateUnknownException: Commit outcome unknown: iot.readings: it may be in the table, whose snapshots no longer say. Load the table again and look for the rows. Write them again if they aren't th": 1, 'not deleted': 1}

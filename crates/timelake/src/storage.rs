@@ -84,6 +84,8 @@ pub struct Storage {
     commit_queue: CommitQueue,
     /// Whether a commit returns before its version hint and head are written.
     background_writes: bool,
+    /// Whether writers ask a catalog to wait, and a catalog does.
+    commit_requests: bool,
     /// Whether conditional writes need no test: one passed, the option is `off`, or the files are on the local disk.
     /// Clones share it.
     conditional_writes_trusted: Arc<AtomicBool>,
@@ -193,6 +195,10 @@ pub(crate) enum CommitQueue {
 /// `on` (the default) or `off`. With `off`, it returns after they are written, for hosts that stop a process as soon as
 /// it has answered, as AWS Lambda does.
 pub const BACKGROUND_WRITES_OPTION: &str = "timelake_background_writes";
+
+/// Storage option choosing whether a writer that lost a version of a table to a REST catalog asks it to wait (spec 2),
+/// and whether a catalog does so: `on` (the default) or `off`.
+pub const COMMIT_REQUESTS_OPTION: &str = "timelake_commit_requests";
 
 /// Storage option mapping a warehouse URL onto a local directory (see [`Storage::open`]).
 pub const LOCAL_ROOT_OPTION: &str = "timelake_local_root";
@@ -575,12 +581,9 @@ impl Storage {
         let metadata_cache_bytes = take_bytes(&mut options, METADATA_CACHE_BYTES_OPTION, DEFAULT_METADATA_CACHE_BYTES)?;
         let commit_queue = take_commit_queue(&mut options)?;
         let background_writes = take_switch(&mut options, BACKGROUND_WRITES_OPTION)?.unwrap_or(true);
-        Ok(Self {
-            metadata_cache_bytes,
-            commit_queue,
-            background_writes,
-            ..Self::open_store(url, options, ReqwestConnector::default())?
-        })
+        let commit_requests = take_switch(&mut options, COMMIT_REQUESTS_OPTION)?.unwrap_or(true);
+        let store = Self::open_store(url, options, ReqwestConnector::default())?;
+        Ok(Self { metadata_cache_bytes, commit_queue, background_writes, commit_requests, ..store })
     }
 
     pub(crate) fn open_store(
@@ -645,6 +648,7 @@ impl Storage {
             metadata_cache_bytes: DEFAULT_METADATA_CACHE_BYTES,
             commit_queue: CommitQueue::default(),
             background_writes: true,
+            commit_requests: true,
             conditional_writes_trusted: Arc::default(),
             upload_buffer: UPLOAD_BUFFER,
         })
@@ -673,6 +677,11 @@ impl Storage {
     /// Whether a commit returns before its version hint and head are written (see [`BACKGROUND_WRITES_OPTION`]).
     pub(crate) fn background_writes(&self) -> bool {
         self.background_writes
+    }
+
+    /// Whether a writer asks a catalog to wait, and a catalog waits (see [`COMMIT_REQUESTS_OPTION`]).
+    pub(crate) fn commit_requests(&self) -> bool {
+        self.commit_requests
     }
 
     /// The requests sent to the store since it was opened, by any query, append or maintenance: retries included, and
@@ -712,6 +721,13 @@ impl Storage {
     #[cfg(test)]
     pub(crate) fn without_background_writes(mut self) -> Self {
         self.background_writes = false;
+        self
+    }
+
+    /// This store as `timelake_commit_requests=off` would open it.
+    #[cfg(test)]
+    pub(crate) fn without_commit_requests(mut self) -> Self {
+        self.commit_requests = false;
         self
     }
 
@@ -1945,6 +1961,20 @@ mod tests {
         assert_eq!(queue(Some(" Off ")), Ok(CommitQueue::Off));
         let error = "timelake_commit_queue must be on, one-by-one, or off, got \"1\"";
         assert_eq!(queue(Some("1")), Err(error.to_string()));
+    }
+
+    #[test]
+    fn catalogs_are_asked_to_wait_unless_told() {
+        let requests = |value: Option<&str>| {
+            let options =
+                value.map(|value| (COMMIT_REQUESTS_OPTION.to_string(), value.to_string())).into_iter().collect();
+            Storage::open(&Url::parse("memory://").unwrap(), options)
+                .map(|s| s.commit_requests())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!([requests(None), requests(Some("on")), requests(Some("off"))], [Ok(true), Ok(true), Ok(false)]);
+        let error = "timelake_commit_requests must be on or off, got \"1\"";
+        assert_eq!(requests(Some("1")), Err(error.to_string()));
     }
 
     /// The options of an S3, a GCS, and an Azure store whose URL names another bucket than they do.

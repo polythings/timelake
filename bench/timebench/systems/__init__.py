@@ -18,7 +18,18 @@ import importlib
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, LiteralString, Protocol, TypeAlias, TypedDict, cast, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    LiteralString,
+    NotRequired,
+    Protocol,
+    TypeAlias,
+    TypedDict,
+    cast,
+    runtime_checkable,
+)
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -159,6 +170,7 @@ class SpecState(TypedDict):
 
     time_column: str | None
     series_key: list[str]
+    dedup: NotRequired[bool]
 
 
 class System(ABC):
@@ -179,6 +191,10 @@ class System(ABC):
     """The tunings it has built (D23); a run of another tuning leaves it out."""
     server: ClassVar[bool] = False
     """A database server (``infra/servers.sh`` runs it) that keeps its data on its own disk."""
+    catalog_server: ClassVar[str] = ""
+    """The server (``infra/servers.sh``) that keeps the catalog of a system whose data files are on the target."""
+    on_request: ClassVar[bool] = False
+    """A form of another system that a run takes only by its name."""
     local: ClassVar[bool] = False
     """Keeps its files on the local disk whatever the run's target."""
     aws_only: ClassVar[bool] = False
@@ -208,8 +224,8 @@ class System(ABC):
         return target.s3 and not (cls.server or cls.local)
 
     def server_name(self) -> str:
-        """The server ``infra/servers.sh`` starts for this system and tuning (database servers)."""
-        return self.name
+        """The server ``infra/servers.sh`` starts for this system and tuning (database servers, and catalogs)."""
+        return self.catalog_server or self.name
 
     def versions(self) -> dict[str, str]:
         """The versions of the software this system and tuning runs."""
@@ -260,7 +276,10 @@ class System(ABC):
     def saved_specs(self) -> dict[str, SpecState]:
         """The tables' specs for ``state``: this process's, or as an earlier process saved them."""
         if self.specs:
-            return {n: {"time_column": s.time_column, "series_key": list(s.series_key)} for n, s in self.specs.items()}
+            return {
+                n: {"time_column": s.time_column, "series_key": list(s.series_key), "dedup": s.dedup}
+                for n, s in self.specs.items()
+            }
         return self.place.load_state().get("specs", {})
 
     def stats(self) -> StorageStats:
@@ -443,9 +462,20 @@ def pg_runner(conn: psycopg.Connection) -> Runner:
 def systems() -> dict[str, type[System]]:
     """All systems by name."""
     from timebench.systems.clickhouse import ClickHouse
+    from timebench.systems.delta import Delta
+    from timebench.systems.ducklake import (
+        DuckLake,
+        DuckLakeFiles,
+        DuckLakePostgres,
+        DuckLakePostgresFiles,
+        DuckLakeSqlite,
+        DuckLakeSqliteFiles,
+    )
+    from timebench.systems.hudi import Hudi
     from timebench.systems.iceberg import Iceberg, S3Tables
     from timebench.systems.influxdb3 import InfluxDB3
     from timebench.systems.lance import Lance
+    from timebench.systems.paimon import Paimon
     from timebench.systems.parquet import ParquetFiles
     from timebench.systems.questdb import QuestDB
     from timebench.systems.reference import Reference
@@ -459,6 +489,15 @@ def systems() -> dict[str, type[System]]:
             Timelake,
             Iceberg,
             S3Tables,
+            Delta,
+            DuckLake,
+            DuckLakeFiles,
+            DuckLakeSqlite,
+            DuckLakeSqliteFiles,
+            DuckLakePostgres,
+            Hudi,
+            Paimon,
+            DuckLakePostgresFiles,
             Lance,
             ParquetFiles,
             TimescaleDB,

@@ -32,7 +32,8 @@ use crate::TableName;
 use crate::commit::{BaseFile, Change, Next, batch_ids, commit, find, look, publish_retrying, rebase, rows_writable};
 use crate::error::{Error, Result};
 use crate::rollup::{
-    FirstRecord, RollupRefresh, begin_record, lacking, refresh_all, rolled_back, rolled_back_with, rows_rollups_lack,
+    FirstRecord, RollupRefresh, begin_record, lacking, record_of_changes, refresh_all, rolled_back, rolled_back_with,
+    rows_rollups_lack,
 };
 use crate::storage::{ParquetFile, Uploads};
 use crate::summary;
@@ -47,9 +48,9 @@ const READ_BATCH_ROWS: usize = 4 * 1024;
 /// Batches each input of a compaction reads ahead of the merge (decoding overlaps merging).
 const READ_AHEAD: usize = 1;
 /// Rows per batch the merge hands the writer.
-const MERGED_BATCH_ROWS: usize = 64 * 1024;
+pub(crate) const MERGED_BATCH_ROWS: usize = 64 * 1024;
 /// Groups compaction rewrites at once, at most: each holds the row group it is writing.
-const CONCURRENT_REWRITES: usize = 4;
+pub(crate) const CONCURRENT_REWRITES: usize = 4;
 /// How many manifest lists or manifests expiry reads at once.
 const CONCURRENT_METADATA_READS: usize = 16;
 
@@ -568,7 +569,7 @@ pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions, read_
 
 /// Reads a data file's footer, to read its rows with the table's `columns`: `None` if they can't be
 /// matched with the file's for certain.
-async fn open(
+pub(crate) async fn open(
     table: &Table,
     columns: &TableColumns,
     file: &DataFile,
@@ -601,7 +602,7 @@ fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
 
 /// Reads a data file in a task of its own, a few batches ahead of the merge, aligned to the table
 /// `schema`. A file that isn't in the order of the key is read whole and sorted by `sort` first.
-fn read_ahead(
+pub(crate) fn read_ahead(
     schema: SchemaRef,
     file: ParquetRecordBatchStreamBuilder<ParquetFile>,
     sort: Option<Vec<String>>,
@@ -703,6 +704,7 @@ async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option
     let due = &(&reachable(base, &due, Missing::Skip).await? - &kept) - &waiting;
     let (due, waiting) = (in_store(due), in_store(waiting));
     let record = batch_ids::after_expiry(base, &ids, now_ms).await?;
+    let changes = record_of_changes(base, base.metadata().current_snapshot(), &ids).await?;
     kept.extend(if record.replaces() {
         record.uri().map(str::to_string)
     } else {
@@ -710,9 +712,10 @@ async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option
     });
     let replaced = Replaced { due, waiting, delete_after_ms: split.delete_after_ms, written: None };
     write_down(base, lists, replaced, &record).await?;
-    // The snapshots to expire may be all that shows a rollback.
-    let rolled_back = rolled_back(base, base.metadata().current_snapshot_id());
-    let next = base.next_metadata().remove_snapshots(&ids).set_properties(rolled_back)?;
+    // The snapshots to expire may be all that shows a rollback, or that another program changed rows.
+    let mut properties = rolled_back(base, base.metadata().current_snapshot_id());
+    properties.extend(changes);
+    let next = base.next_metadata().remove_snapshots(&ids).set_properties(properties)?;
     let metadata = batch_ids::point_to(&record, next)?.build()?.metadata;
     // Expiry keeps the current snapshot, so its files stay the same.
     Ok(Some((metadata, base.known_files().cloned(), Expired { snapshots: ids.len(), outside, kept })))
@@ -734,7 +737,7 @@ async fn write_down(base: &Table, lists: &Mutex<RunLists>, mut replaced: Replace
 
 /// `next`, a version that another program made of `base`, with what Timelake's own expiry and rollback leave in the
 /// table, if the program removed snapshots or went back to an earlier one: the ids of the batches, the state of the
-/// ingestions, and which snapshots are out of the history.
+/// ingestions, which snapshots are out of the history, and which rows the expired ones changed.
 ///
 /// Of the files that are out of use, only those are listed for a later expiry that the program doesn't know. The others
 /// are for the program to delete, or to keep.
@@ -769,7 +772,7 @@ pub(crate) async fn with_own_records(base: &Table, next: TableMetadata) -> Resul
         let lists = Mutex::new(RunLists::new(base.location(), &base.id().table_uuid));
         let replaced = Replaced { waiting, delete_after_ms, ..Replaced::default() };
         write_down(base, &lists, replaced, &record).await?;
-        builder = batch_ids::point_to(&record, builder)?;
+        builder = batch_ids::point_to(&record, builder)?.set_properties(record_of_changes(base, from, &ids).await?)?;
     }
     Ok(builder.build()?.metadata)
 }

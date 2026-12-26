@@ -72,6 +72,8 @@ type awsProxy struct {
 	mu      sync.Mutex
 	session aws.Credentials // S3 Express session credentials
 	conns   sync.Map        // net.Conn -> *http.Transport
+
+	cache *answerCache // nil: every request goes to the store
 }
 
 type connKey struct{}
@@ -80,13 +82,13 @@ type connKey struct{}
 type countedKey struct{}
 
 // serveAWS proxies both listeners to the bucket; probes, whose requests aren't counted, may be nil.
-func serveAWS(counting, probes net.Listener, clientBucket, bucket, region string) {
+func serveAWS(counting, probes net.Listener, clientBucket, bucket, region string, cache *answerCache) {
 	cfg, err := config.LoadDefaultConfig(context.Background(), config.WithRegion(region))
 	if err != nil {
 		log.Fatal(err)
 	}
 	p := &awsProxy{
-		clientBucket: clientBucket, bucket: bucket, region: region, cfg: cfg, service: "s3",
+		clientBucket: clientBucket, bucket: bucket, region: region, cfg: cfg, service: "s3", cache: cache,
 		host:   fmt.Sprintf("%s.s3.%s.amazonaws.com", bucket, region),
 		signer: v4.NewSigner(func(o *v4.SignerOptions) { o.DisableURIPathEscaping = true }),
 	}
@@ -146,6 +148,19 @@ func (p *awsProxy) rewrite(pr *httputil.ProxyRequest) {
 	u.RawQuery = query
 	pr.Out.URL = u
 	pr.Out.Host = host
+	if from := pr.Out.Header.Get("X-Amz-Copy-Source"); from != "" {
+		pr.Out.Header.Set("X-Amz-Copy-Source", p.copySource(from))
+	}
+}
+
+// copySource maps the client bucket to the real one in the header that names the object to copy.
+func (p *awsProxy) copySource(from string) string {
+	if key, ok := strings.CutPrefix(strings.TrimPrefix(from, "/"), p.clientBucket); ok {
+		if strings.HasPrefix(key, "/") || strings.HasPrefix(key, "%2F") {
+			return p.bucket + key
+		}
+	}
+	return from
 }
 
 func classify(r *http.Request) string {
@@ -165,6 +180,25 @@ func classify(r *http.Request) string {
 }
 
 func (p *awsProxy) RoundTrip(r *http.Request) (*http.Response, error) {
+	if p.cache == nil {
+		return p.fromStore(r)
+	}
+	key := cacheKey(r)
+	if key == "" {
+		return p.fromStore(r)
+	}
+	if resp := p.cache.get(key); resp != nil {
+		return resp, nil
+	}
+	resp, err := p.fromStore(r)
+	if err != nil {
+		return nil, err
+	}
+	return p.cache.keep(key, resp)
+}
+
+// fromStore sends a request to S3, signed again, and counts it.
+func (p *awsProxy) fromStore(r *http.Request) (*http.Response, error) {
 	counted, _ := r.Context().Value(countedKey{}).(bool)
 	count := func(kind string) {
 		if counted {
@@ -209,6 +243,10 @@ func (p *awsProxy) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
 		r.TransferEncoding = nil
+	}
+	if r.ContentLength == 0 {
+		// An object of 0 bytes: Go sends a body that it can't tell to be empty in chunks, which S3 refuses.
+		r.Body = http.NoBody
 	}
 	for _, h := range []string{"Authorization", "X-Amz-Date", "X-Amz-Security-Token", "X-Amz-S3session-Token"} {
 		r.Header.Del(h)

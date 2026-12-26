@@ -1,0 +1,49 @@
+
+== 16 writers, maintain, off
+  84 appends, 1.5/s, p50 6279 ms, p90 21364 ms, max 51050 ms; EACH ROW ONCE
+  told: {'200': 84, '409': 737, 'gave up': 107}
+  version 101, snapshots 1 to 100, 100 of them
+  maintenance: 8 times, p50 697 ms, p90 1598 ms, max 1598 ms, {}
+
+== 16 writers, maintain, none
+  490 appends, 10.2/s, p50 1423 ms, p90 2251 ms, max 2765 ms; EACH ROW ONCE
+  told: {'200': 490}
+  version 177, snapshots 140 to 494, 347 of them
+  maintenance: 2 times, p50 19118 ms, p90 32750 ms, max 32750 ms, {}
+  the catalog: 170 versions of 2.9 appends; the commit: p50 206 ms, p90 359 ms, max 1500 ms; the wait before it, 0 times: -
+
+== 16 writers, maintain, 250
+  493 appends, 10.2/s, p50 1474 ms, p90 1922 ms, max 2172 ms; EACH ROW ONCE
+  told: {'200': 493}
+  version 99, snapshots 60 to 497, 434 of them
+  maintenance: 2 times, p50 19053 ms, p90 35925 ms, max 35925 ms, {}
+  the catalog: 93 versions of 5.3 appends; the commit: p50 225 ms, p90 300 ms, max 770 ms; the wait before it, 90 times: p50 251 ms, p90 257 ms, max 283 ms
+
+== 16 writers, maintain, 500
+  451 appends, 9.5/s, p50 1470 ms, p90 2196 ms, max 3134 ms; EACH ROW ONCE
+  told: {'200': 451}
+  version 74, snapshots 303 to 461, 155 of them
+  maintenance: 5 times, p50 4387 ms, p90 8787 ms, max 8787 ms, {}
+  the catalog: 59 versions of 7.6 appends; the commit: p50 218 ms, p90 527 ms, max 1084 ms; the wait before it, 55 times: p50 501 ms, p90 505 ms, max 512 ms
+
+== 16 writers, maintain, last
+  422 appends, 8.2/s, p50 1606 ms, p90 2377 ms, max 3598 ms; EACH ROW ONCE
+  told: {'200': 422}
+  version 89, snapshots 332 to 432, 100 of them
+  maintenance: 5 times, p50 5718 ms, p90 8743 ms, max 8743 ms, {}
+  the catalog: 74 versions of 5.7 appends; the commit: p50 246 ms, p90 424 ms, max 1212 ms; the wait before it, 64 times: p50 249 ms, p90 433 ms, max 1213 ms
+
+== 16 writers, maintain, turns
+  456 appends, 9.3/s, p50 1541 ms, p90 2171 ms, max 3029 ms; EACH ROW ONCE
+  told: {'200': 456}
+  version 145, snapshots 365 to 466, 100 of them
+  maintenance: 5 times, p50 6120 ms, p90 6803 ms, max 6803 ms, {}
+  the catalog: 130 versions of 3.5 appends; the commit: p50 216 ms, p90 311 ms, max 668 ms; the wait before it, 7 times: p50 774 ms, p90 1046 ms, max 1046 ms
+
+== 16 writers, maintain, inside
+  499 appends, 10.7/s, p50 1441 ms, p90 1909 ms, max 2955 ms; EACH ROW ONCE
+  told: {'200': 499}
+  version 171, snapshots 250 to 508, 257 of them
+  the catalog: 157 versions of 3.2 appends; the commit: p50 221 ms, p90 339 ms, max 1149 ms; the wait before it, 0 times: -
+  maintenance inside: 6 times, p50 1227 ms, p90 16439 ms, max 16439 ms; failed: ['MAINTAINED Err(Conflict("iot.readings: gave up after 10 attempts")) in 16439 ms']
+ 14:42:30 up 45 min,  0 users,  load average: 102.88, 110.99, 99.36
