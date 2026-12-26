@@ -34,6 +34,8 @@ Open a lake once, and keep it for the life of the process. It holds the connecti
 | `request_stats()` | dict: requests sent to the object store since the lake was opened, by kind (`get`, `head`, `list`, `put`, `delete`, retries included), `throttled`, `bytes_read`, `bytes_written`. All zero for local files. |
 | `cache_stats()` | dict: `memory_hits`, `disk_hits`, `misses` (blocks), `bytes_fetched`, counted since the lake was opened; `None` with the [block cache](/docs/storage#block-cache) off. |
 
+`timelake.flush(timeout=None)` waits for the version hints and heads that this process’s commits still write in the background, for at most `timeout` seconds if you set one. It returns a dict: `complete` (all are written), `unfinished` (the URIs of those the time didn’t suffice for), and `failed` (the error of each object whose last write failed, by its URI). It doesn’t raise for them, because the commits are safe. It also runs when the process exits. Call it before the process is stopped for a while, or open the lake with [`timelake_background_writes=off`](/docs/storage#aws-lambda-and-hosts-like-it), as in AWS Lambda.
+
 ## Table
 
 Properties: `name`, `location`, `version`, `schema` (pyarrow). Methods that commit advance the handle to the new version.

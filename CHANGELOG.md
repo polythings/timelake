@@ -10,6 +10,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- For AWS Lambda and other hosts that stop a process between calls: with the storage option
+  `timelake_background_writes=off`, a commit returns after its version hint and head are written. `timelake.flush()` in
+  Python waits for those of earlier commits, with an optional `timeout`, and says what isn't written. Before, they could
+  be missing until the next call, and engines that go by the version hint didn't see the newest rows. In Rust, `flush`
+  returns the same, and `flush_within` takes a limit.
 - An append can carry the ids of several batches: `append(…, batch_ids=[…])` in Python, `batchIds` in JavaScript,
   `AppendOptions::batch_ids` in Rust. They are committed with the rows, all or none, in one commit. If the table has them
   all, the append is a duplicate. If it has some, nothing is written, and the error names those (`BatchesKnownError`,

@@ -286,6 +286,11 @@ read first, and replaced only if it is unchanged (`If-Match`), as the head is, w
 later version stays, unless a table that was dropped without a marker left it. That is 1 GET more for each commit, in
 the background.
 
+A host that stops a process between calls, as AWS Lambda does, stops these writes too. With the storage option
+`timelake_background_writes=off`, a commit waits for them, at most for `commit-timeout`, and succeeds in any case:
+`Table::unwritten` names what isn't written, and Python warns. `flush` waits for all that a process still writes, and
+returns the same. `on` stays the default, since `off` costs time in each commit and gives readers of Timelake nothing.
+
 - Considered: remembering the `ETag` of this process's last hint, and trying with it first. That saves a single writer
   the GET, about 0.6% of what an append costs on S3, for more code.
 - The shared writer has no such write (#589).
@@ -475,3 +480,4 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   without a time limit (#48).
 - 2026-12-25: commits of one lake object to the same table wait in a queue instead of racing (`timelake_commit_queue`).
 - 2026-12-26: the version hint is written only if it is unchanged, so it never goes back to an older version (#588).
+- 2026-12-26: a commit can wait for its version hint and head (`timelake_background_writes=off`), for AWS Lambda.
