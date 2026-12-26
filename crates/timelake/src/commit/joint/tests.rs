@@ -355,50 +355,40 @@ async fn whichever_request_fails_each_append_knows_its_outcome() {
 /// numbers, the later one would make it a duplicate, and of two rows with the same key, the wrong one would count.
 #[tokio::test(start_paused = true)]
 async fn an_append_that_is_sent_back_keeps_its_place() {
-    let same_row = |value| [(T0, 1, value)];
-    let mut sent_back = 0;
+    let on_day = |day: i64, device, value| [(T0 + day * 86_400_000_000, device, value)];
     for numbers in [true, false] {
+        let mut sent_back = 0;
         for request in 1.. {
             let mut line = Line::new(TableOptions { ingest_time: Some(false), ..opts() }).await;
-            line.row(8, no_maintenance()).await;
-            line.row(9, no_maintenance()).await;
-            // The commit takes the first of these. The second doesn't fit, and waits.
-            for number in 1..3 {
-                if numbers {
-                    line.row(number, numbered("input", u64::try_from(number).unwrap())).await;
-                } else {
-                    line.append(&same_row(f64::from(number)), no_maintenance()).await;
-                }
+            line.append(&on_day(1, 8, 0.0), no_maintenance()).await;
+            line.append(&on_day(2, 9, 0.0), no_maintenance()).await;
+            // The commit takes the first of these, too. The second doesn't fit, and waits.
+            for number in [1, 2] {
+                let options = if numbers { numbered("input", number) } else { no_maintenance() };
+                line.append(&on_day(0, 1, if number == 1 { 1.0 } else { 2.0 }), options).await;
             }
-            line.row(10, no_maintenance()).await;
+            line.append(&on_day(3, 10, 0.0), no_maintenance()).await;
             let store = line.store.clone();
             store.cut(Some(Cut { request, takes_effect: false, stays_down: false }));
-            let made = store.requests();
             let (_, done) = line.go().await;
             crate::flush().await;
-            let all = store.requests() - made;
+            let all = store.requests();
             store.cut(None);
 
-            let of = |i: usize| done[i].as_ref().ok().map(|(_, result)| result.commit.clone());
-            let committed: Vec<_> = (0..5).filter_map(of).collect();
-            assert!(committed.iter().all(|c| !c.duplicate), "request {request}: {done:?}");
-            assert!(committed.is_sorted_by_key(|c| c.version), "request {request}: {committed:?}");
-            sent_back += usize::from(of(0).zip(of(1)).is_some_and(|(first, second)| first.version != second.version));
-            if numbers {
-                let there = devices(&store).await;
-                for (i, device) in [(2, 1), (3, 2)] {
-                    let unknown = matches!(done[i], Err(Error::CommitUnknown(_)));
-                    assert!(unknown || there.contains(&device) == done[i].is_ok(), "request {request}");
-                }
-            } else if done[3].is_ok() {
+            let committed: Vec<_> = done.iter().flatten().map(|(_, result)| &result.commit).collect();
+            assert!(committed.iter().all(|commit| !commit.duplicate), "request {request}: {done:?}");
+            assert!(committed.is_sorted_by_key(|commit| commit.version), "request {request}: {committed:?}");
+            if done[3].is_ok() {
                 assert_eq!(value(&store, T0).await, [2.0; 2], "request {request}");
             }
             if request > all {
+                assert_eq!(versions(&done), [2, 2, 2, 3, 3], "without a failure");
                 break;
             }
+            sent_back += usize::from(done[..3].iter().all(Result::is_ok) && versions(&done[..3]) != [2; 3]);
         }
+        assert!(sent_back > 0, "no failure made them go on alone");
     }
-    assert!(sent_back > 0, "no failure made them go on alone");
 }
 
 fn versions_differ(done: &[Result<(Table, AppendResult)>]) -> bool {
@@ -605,21 +595,30 @@ async fn the_runtime_with_the_commit_ends() {
 #[tokio::test(start_paused = true)]
 async fn the_others_stay_with_a_commit_that_is_slow() {
     for at in ["/snap-", "v2.metadata.json"] {
-        let mut line = Line::new(opts()).await;
-        for device in 1..4 {
-            line.row(device, no_maintenance()).await;
+        // Whether another append comes after them, which takes the turn from the slow commit.
+        for overtaken in [false, true] {
+            let mut line = Line::new(opts()).await;
+            for device in 1..4 {
+                line.row(device, no_maintenance()).await;
+            }
+            let mut held = line.store.hold(Op::Put, at);
+            line.turn = None;
+            held.arrived().await;
+            if overtaken {
+                let table = line.table.clone();
+                line.appends
+                    .push(tokio::spawn(async move { table.append(&[batch(&[row(4)])], no_maintenance()).await }));
+            }
+            let release = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(50)).await;
+                held.release();
+            });
+            let (store, done) = line.go().await;
+            release.await.unwrap();
+            assert_eq!(versions(&done), if overtaken { vec![3, 3, 3, 2] } else { vec![2; 3] }, "{at}");
+            let rows = if overtaken { 1..5 } else { 1..4 };
+            assert_eq!(devices(&store).await, rows.collect::<Vec<_>>());
         }
-        let mut held = line.store.hold(Op::Put, at);
-        line.turn = None;
-        held.arrived().await;
-        let release = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(50)).await;
-            held.release();
-        });
-        let (store, done) = line.go().await;
-        release.await.unwrap();
-        assert_eq!(versions(&done), [2; 3]);
-        assert_eq!(devices(&store).await, [1, 2, 3]);
     }
 }
 

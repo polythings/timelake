@@ -481,6 +481,33 @@ mod tests {
         assert!(queues.free(&key("a")).is_some());
     }
 
+    /// Several commits that don't end, one after another. Those behind keep their order, however long they wait.
+    #[tokio::test(start_paused = true)]
+    async fn stuck_commits_do_not_change_the_order_of_the_others() {
+        let (queues, (said, had)) = (Arc::new(Queues::default()), mpsc::channel());
+        let mut stuck = vec![queues.free(&key("a")).unwrap()];
+        let two = tokio::spawn({
+            let queues = queues.clone();
+            async move { queues.next(&key("a"), LONG, Wait::Turn).await }
+        });
+        settle().await;
+        let mut tasks = vec![];
+        for i in 0..3 {
+            let (queues, said) = (queues.clone(), said.clone());
+            tasks.push(tokio::spawn(async move {
+                let _turn = queues.next(&key("a"), LONG, Wait::Turn).await;
+                said.send(i).unwrap();
+            }));
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+        }
+        let Some(Call::Turn(second)) = two.await.unwrap() else { panic!("no turn") };
+        stuck.push(second);
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(had.try_iter().collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
     /// A runtime that nobody drives keeps its place in the queue, and one that has ended leaves it.
     #[tokio::test(start_paused = true)]
     async fn a_turn_passes_a_runtime_that_does_not_run() {
