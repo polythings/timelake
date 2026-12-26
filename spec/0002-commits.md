@@ -329,6 +329,12 @@ gave up had only been unlucky ten times, and its caller had to send the rows aga
   and one that shrinks again after four attempts. None was better by more than two rounds of the same shape differ, and
   each sent more requests in at least three of four cases
   ([#557](https://github.com/polythings/timelake/issues/557) has the numbers). So the wait stays as it is.
+- Also considered for many processes on one table, in the simulation with 8 of them
+  ([#592](https://github.com/polythings/timelake/issues/592) has the numbers). The goal was a longest append below 10
+  seconds, and no fewer appends in all. A pause of the winner, and tickets for those that lost, cost a quarter to two
+  fifths of the appends. Taking in the finished files of those that lost gives about a third more, but the longest append
+  still takes 15 seconds, the median is five times higher, and somebody has to remove what is left lying. So nothing is
+  built, and the docs advise few processes with several writers in each, whose appends share a commit.
 
 ### What a lost attempt leaves to the next one (2026-12-25)
 
@@ -490,3 +496,4 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 - 2026-12-25: both also hold after another engine's expiry or rollback, if it goes through the REST catalog (#558).
 - 2026-12-26: the version hint is written only if it is unchanged, so it never goes back to an older version (#588).
 - 2026-12-26: a commit can wait for its version hint and head (`timelake_background_writes=off`), for AWS Lambda.
+- 2026-12-26: nothing is added for many processes that append to one table (#592).
