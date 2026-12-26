@@ -535,7 +535,7 @@ impl Contract {
         };
         let (time, max, now) = (utc(time), format_duration(max), utc(now));
         Err(FormatError::new(format!(
-            "a row's time is {time}, more than {max} ahead of {now}: too far for the table's max-time-ahead"
+            "a row's time is {time}, more than {max} ahead of {now}: too far for max-time-ahead, a setting of the table"
         )))
     }
 
@@ -784,8 +784,8 @@ mod tests {
         }
         assert_eq!(
             hour.check_ahead(2 * HOUR_MICROS, 7).unwrap_err().to_string(),
-            "a row's time is 1970-01-01T02:00:00Z, more than 1h ahead of 1970-01-01T00:00:00.000007Z: too far for the \
-             table's max-time-ahead"
+            "a row's time is 1970-01-01T02:00:00Z, more than 1h ahead of 1970-01-01T00:00:00.000007Z: too far for \
+             max-time-ahead, a setting of the table"
         );
         // A time that no calendar has, and a limit that no clock can add.
         assert!(hour.check_ahead(i64::MAX, 7).unwrap_err().to_string().contains(&format!("{}µs", i64::MAX)));

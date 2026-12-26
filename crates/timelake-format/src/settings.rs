@@ -615,8 +615,9 @@ pub static SETTINGS: &[Setting] = &[
         since: "0.8.0",
         description: "How far ahead of the writer's clock the time of an appended row may be. An append with a later \
                       row writes nothing and ends with an error that names the row's time; an ingest pipeline puts such \
-                      a record into its dead-letter table and stores the others. `off` takes every time, as tables of \
-                      forecasts need it. Rows that are in the table stay.",
+                      a record into its dead-letter table and stores the others. `off` takes every time. If it isn't \
+                      set, appends take every time, and ingest pipelines take times up to one day ahead: tables of \
+                      forecasts need a longer time or `off`. Rows that are in the table stay.",
     },
     Setting {
         name: "batch-id-retention",

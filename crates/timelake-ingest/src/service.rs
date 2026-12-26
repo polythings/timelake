@@ -190,6 +190,12 @@ fn render(stats: &Stats) -> String {
         ("refused_batches_total", "counter", "Batches refused because the pipeline was full.", stats.refused),
         ("rows_total", "counter", "Rows committed to the output table.", stats.rows),
         ("rejected_records_total", "counter", "Records written to the dead-letter table.", stats.rejected),
+        (
+            "rejected_ahead_records_total",
+            "counter",
+            "Rejected records whose time is too far ahead of the clock (max-time-ahead).",
+            stats.rejected_ahead,
+        ),
         ("ignored_records_total", "counter", "Records left out because no field has a column.", stats.ignored),
         ("duplicate_batches_total", "counter", "Batches that were in the table already.", stats.duplicates),
         ("commits_total", "counter", "Commits of rows to the output table.", stats.commits),

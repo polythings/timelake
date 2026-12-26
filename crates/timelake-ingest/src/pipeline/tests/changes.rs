@@ -282,11 +282,55 @@ async fn a_record_too_far_ahead_of_the_clock_is_rejected_alone() {
     }
 }
 
+/// A pipeline takes no record that is more than a day ahead, and counts those it puts aside. What the table says wins,
+/// whether that is more or no limit at all.
+#[tokio::test]
+async fn a_pipeline_has_a_limit_for_times_unless_the_table_says_another() {
+    let (hour, bad) = (chrono::Duration::hours(1), "{\"time\": \"?\"}".to_owned());
+    let ahead = |hours: i32| {
+        let time = (chrono::Utc::now() + hour * hours).format("%Y-%m-%dT%H:%M:%SZ");
+        format!("{{\"time\": \"{time}\", \"device\": \"{hours}\", \"value\": 1.0}}")
+    };
+    for (setting, stored) in [(None, 2), (Some("2d"), 3), (Some("off"), 4), (Some("200y"), 4), (Some("1h"), 1)] {
+        let dir = TempDir::new().unwrap();
+        let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
+        if setting.is_some() {
+            set_max_time_ahead(&dir, setting).await;
+            commit(&pipeline, ndjson(&[bad.clone()])).await;
+        }
+        let before = pipeline.stats();
+        let records = [record("a", 1), ahead(23), ahead(25), from_the_future("b"), bad.clone()];
+        let done = commit(&pipeline, ndjson(&records)).await;
+        assert_eq!((done.rows, done.rejected), (stored, 5 - stored), "{setting:?}: {done:?}");
+        let after = pipeline.stats();
+        // The record that can't be read is rejected, too, and isn't counted as one from the future.
+        let counted = (after.rejected - before.rejected, after.rejected_ahead - before.rejected_ahead);
+        let all = u64::try_from(5 - stored).unwrap();
+        assert_eq!(counted, (all, all - 1), "{setting:?}");
+        pipeline.close(LONG).await.unwrap();
+    }
+}
+
+/// If the processors need every record of a batch, one that is too far ahead takes the others with it, as any other bad
+/// record does. All of them are counted.
+#[tokio::test]
+async fn a_batch_that_is_read_as_a_whole_is_rejected_for_a_time_too() {
+    let query =
+        "processors: [{sql: 'SELECT max(time) AS time, device, max(value) AS value FROM batch GROUP BY device'}]";
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, query)).await.unwrap();
+    let done = commit(&pipeline, ndjson(&[record("a", 1), from_the_future("b")])).await;
+    assert_eq!((done.rows, done.rejected, pipeline.stats().rejected_ahead), (0, 2, 2), "{done:?}");
+    pipeline.close(LONG).await.unwrap();
+}
+
 /// The setting counts for records that are read after the pipeline has seen it. A row that is buffered by then is
 /// stored: an append that refused it would fail each time, and with it all other rows.
 #[tokio::test]
 async fn a_new_limit_for_times_refuses_no_row_that_was_read_before() {
     let dir = TempDir::new().unwrap();
+    drop(Pipeline::open(config(&dir, "")).await.unwrap());
+    set_max_time_ahead(&dir, Some("off")).await;
     let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
     commit(&pipeline, ndjson(&[from_the_future("a")])).await;
     let buffered = pipeline.push(ndjson(&[from_the_future("b")])).unwrap();
@@ -296,7 +340,7 @@ async fn a_new_limit_for_times_refuses_no_row_that_was_read_before() {
 
     let done = commit(&pipeline, ndjson(&[from_the_future("c"), record("d", 1)])).await;
     assert_eq!((done.rows, done.rejected), (1, 1), "{done:?}");
-    set_max_time_ahead(&dir, None).await;
+    set_max_time_ahead(&dir, Some("off")).await;
     commit(&pipeline, ndjson(&[record("d", 2)])).await;
     let done = commit(&pipeline, ndjson(&[from_the_future("c")])).await;
     assert_eq!((done.rows, done.rejected), (1, 0), "{done:?}");

@@ -53,14 +53,19 @@ Late data is normal: it lands in its time partition and each commit records the 
 **Times ahead of the clock (#532).** A row from the future is an ordinary row: a forecast has them. One from a device with
 a wrong clock isn't, and it does harm: it is the newest row of its series in the last-value index until its time has come,
 and no retention drops it before.
-- **Setting `max-time-ahead`** of the table, off by default: a duration that the time of an appended row may be ahead of
+- **Setting `max-time-ahead`** of the table, off by default for appends: a duration that the time of an appended row may be ahead of
   the writer's clock. Off, since a limit would break tables of forecasts and appends that work today.
 - **Both writers** refuse an append with a later row as a whole, with the row's time and the setting in the error. Leaving
   the row out and storing the others would lose data without a word. The rows are checked before the batch ids, as with
   all other errors about them: a batch that the table has, sent again after the limit was lowered, can end with this
   error instead of as a duplicate.
 - **The ingest pipeline** ([spec 36](0036-ingest-and-rules.md)) has a place for such a record, the dead-letter table, and
-  stores the others. It checks when it reads a batch, against the time of its arrival, and tells the append that it has
+  stores the others. Without the setting it has a limit of one day, since nothing is refused or lost by it: a wrong clock is
+  the more common case, and the record can be sent again. The setting of the table wins, whether it is less, more, or
+  `off`. The records have a counter of their own (`rejected_ahead_records_total`), so that a table of forecasts whose
+  owner doesn't know of the limit is noticed.
+- **The clock** is the one of the machine that ingests, or the stream's, if that says when it got a record. The pipeline
+  checks when it reads a batch, against the time of its arrival, and tells the append that it has
   (`AppendOptions::times_checked`). An append that checked again could refuse a row that passed, after a change of the
   setting or of the clock, and it would do so each time it's tried.
 - **Rollups** take the buckets of all rows that their raw table has.

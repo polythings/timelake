@@ -2,6 +2,7 @@
 //! refused by the table later.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use timelake::arrow::array::{Array, ArrayRef, RecordBatch, TimestampMicrosecondArray};
 use timelake::arrow::compute::kernels::zip::zip;
@@ -9,6 +10,7 @@ use timelake::arrow::compute::{is_not_null, max, min};
 use timelake::arrow::datatypes::{Field, FieldRef, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
 use timelake::{Contract, Table, align_batch};
+use timelake_format::property;
 use timelake_format::rows::{convert, newest_time, with_ingest_time};
 
 /// When rows were inserted (µs). Of two copies of a row, the one that was inserted later counts.
@@ -45,6 +47,34 @@ impl Inserted<'_> {
     }
 }
 
+/// How far ahead of the clock the time of a row may be if the output table doesn't say it (`max-time-ahead`). Another
+/// writer of the table has no such limit, but a pipeline can put the record aside, where nobody loses it.
+const MAX_TIME_AHEAD: Duration = Duration::from_hours(24);
+
+/// Why rows can't be stored.
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    pub reason: String,
+    /// Whether it is a time that is too far ahead of the clock.
+    pub ahead: bool,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self { reason, ahead: false }
+    }
+}
+
+/// The contract of `table`, with the limit for times that a pipeline has by default. The table's own one counts instead,
+/// also `off`.
+fn contract_of(table: &Table) -> Contract {
+    let mut contract = table.contract().clone();
+    if !table.metadata().properties().contains_key(property::MAX_TIME_AHEAD) {
+        contract.max_time_ahead = Some(MAX_TIME_AHEAD);
+    }
+    contract
+}
+
 /// What the output table takes.
 #[derive(Clone, Debug)]
 pub(crate) struct Target {
@@ -54,14 +84,14 @@ pub(crate) struct Target {
 
 impl Target {
     pub(crate) fn new(table: &Table) -> Self {
-        Self { schema: table.schema(), contract: table.contract().clone() }
+        Self { schema: table.schema(), contract: contract_of(table) }
     }
 
     /// Whether this is still what `table` takes.
     pub(crate) fn is_for(&self, table: &Table) -> bool {
         let rules =
             |c: &Contract| (c.time_column.clone(), c.chunk, c.ingest_time_column.clone(), c.dedup, c.max_time_ahead);
-        self.schema == table.schema() && rules(&self.contract) == rules(table.contract())
+        self.schema == table.schema() && rules(&self.contract) == rules(&contract_of(table))
     }
 
     /// The table's columns as records have to fill them: without an insertion time, which the
@@ -83,11 +113,12 @@ impl Target {
 
     /// [`fit`](Self::fit) for rows that were just read, which refuses those that are too far ahead of the time they were
     /// inserted (`max-time-ahead`). Nothing checks that again: the answer is the same whenever they are read or committed.
-    pub(crate) fn take(&self, batch: &RecordBatch, inserted: Inserted<'_>) -> Result<RecordBatch, String> {
+    pub(crate) fn take(&self, batch: &RecordBatch, inserted: Inserted<'_>) -> Result<RecordBatch, Refusal> {
         let rows = self.fit(batch, inserted)?;
         let check = |rows: &RecordBatch, at: i64| {
             let newest = newest_time(&self.contract, Some(rows)).map_err(|e| e.to_string())?;
-            newest.map_or(Ok(()), |time| self.contract.check_ahead(time, at).map_err(|e| e.to_string()))
+            let ahead = |e: timelake_format::FormatError| Refusal { reason: e.to_string(), ahead: true };
+            newest.map_or(Ok(()), |time| self.contract.check_ahead(time, at).map_err(ahead))
         };
         match inserted {
             Inserted::At(time) => check(&rows, time)?,
@@ -170,11 +201,11 @@ mod tests {
             let times: ArrayRef = Arc::new(TimestampMicrosecondArray::from(times.to_vec()).with_timezone("UTC"));
             target.take(&RecordBatch::try_from_iter([("time", times)]).unwrap(), inserted).map(|rows| rows.num_rows())
         };
-        assert_eq!(take([HOUR, 5 * HOUR], Inserted::Each(&[0, 4 * HOUR])), Ok(2));
-        assert_eq!(take([0, HOUR], Inserted::At(0)), Ok(2));
+        assert_eq!(take([HOUR, 5 * HOUR], Inserted::Each(&[0, 4 * HOUR])).unwrap(), 2);
+        assert_eq!(take([0, HOUR], Inserted::At(0)).unwrap(), 2);
         for inserted in [Inserted::Each(&[4 * HOUR, 0]), Inserted::Each(&[0, 0]), Inserted::At(0)] {
             let refused = take([HOUR, HOUR + 1], inserted).unwrap_err();
-            assert!(refused.contains("max-time-ahead"), "{refused}");
+            assert!(refused.ahead && refused.reason.contains("max-time-ahead"), "{refused:?}");
         }
     }
 }

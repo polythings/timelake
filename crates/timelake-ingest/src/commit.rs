@@ -475,6 +475,8 @@ impl Committer {
             })
             .await?;
             add(&self.counters.rejected, letters.iter().map(|l| l.rejected.records).sum());
+            let ahead = letters.iter().filter(|l| l.rejected.ahead);
+            add(&self.counters.rejected_ahead, ahead.map(|l| l.rejected.records).sum());
         }
         Ok(())
     }

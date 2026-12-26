@@ -33,7 +33,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   input without a time limit (`Table.batch_number(input)`). A batch with that number or a lower one is a duplicate.
 - The table setting `max-time-ahead` says how far ahead of the clock the time of a row may be, such as `1h`, against
   devices with a wrong clock. An append with a later row writes nothing, and its error names the time. An ingest
-  pipeline puts only that record into the dead-letter table. Off by default, so forecasts can be written as before
+  pipeline puts only that record into the dead-letter table, and counts it in `rejected_ahead_records_total`. **Without
+  the setting, a pipeline takes no record that is more than one day ahead:** set `max-time-ahead` to more, or to `off`,
+  for tables of forecasts. Other writers have no limit by default
   ([#532](https://github.com/polythings/timelake/issues/532)).
 - Snapshot summary properties that start with `timelake.ingest.` go on to every later snapshot, through compaction,
   retention, and other writers' appends: for programs that keep their position in a stream in the table. They outlast

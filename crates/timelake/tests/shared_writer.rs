@@ -3770,7 +3770,7 @@ async fn both_writers_refuse_rows_too_far_ahead_of_the_clock() {
         for ahead in [70 * minute, 100 * year] {
             let refused = append_at(ahead).await.unwrap_err();
             assert!(refused.contains("more than 1h ahead of"), "shared: {shared}: {refused}");
-            assert!(refused.contains("the table's max-time-ahead"), "shared: {shared}: {refused}");
+            assert!(refused.contains("max-time-ahead, a setting of the table"), "shared: {shared}: {refused}");
         }
         timelake::flush().await;
         assert_eq!(files_under(dir.path()), before, "shared: {shared}");

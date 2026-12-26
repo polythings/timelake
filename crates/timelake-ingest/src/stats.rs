@@ -27,6 +27,9 @@ pub struct Stats {
     pub rows: u64,
     /// Records written to the dead-letter table.
     pub rejected: u64,
+    /// Those of them whose time is further ahead of the clock than `max-time-ahead` allows, a setting of the output
+    /// table, or one day without it. If more appear, a device's clock is wrong, or the table needs another limit.
+    pub rejected_ahead: u64,
     /// Lines of line protocol left out, since `unknown_fields: ignore` leaves out all of their fields.
     pub ignored: u64,
     /// Batches that were in the table already.
@@ -170,6 +173,7 @@ pub(crate) struct Counters {
     pub refused: AtomicU64,
     pub rows: AtomicU64,
     pub rejected: AtomicU64,
+    pub rejected_ahead: AtomicU64,
     pub ignored: AtomicU64,
     pub duplicates: AtomicU64,
     pub commits: AtomicU64,
@@ -274,6 +278,7 @@ impl Counters {
             refused: get(&self.refused),
             rows: get(&self.rows),
             rejected: get(&self.rejected),
+            rejected_ahead: get(&self.rejected_ahead),
             ignored: get(&self.ignored),
             duplicates: get(&self.duplicates),
             commits: get(&self.commits),
