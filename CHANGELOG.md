@@ -10,6 +10,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- Whole numbers are stored with a dictionary or as the differences between neighbours, whichever is smaller for each column
+  chunk: int, long, decimal columns of up to 18 digits, and times other than the time column. A number that counts up
+  takes almost no space (1.9 → 0.004 bytes a row), and the IIoT readings as decimals take 28% less. `double` columns stay
+  as they are, and so do existing files. The setting `integer-encoding` chooses one of the two (#55, #608).
 - For AWS Lambda and other hosts that stop a process between calls: with the storage option
   `timelake_background_writes=off`, a commit returns after its version hint and head are written. `timelake.flush()` in
   Python waits for those of earlier commits, with an optional `timeout`, and says what isn't written. Before, they could

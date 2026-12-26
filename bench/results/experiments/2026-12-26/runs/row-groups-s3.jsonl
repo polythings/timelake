@@ -1,0 +1,84 @@
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 1048576, "merge_s": 0.6, "info": {"version": 12, "format_version": 2, "dedup": true, "rows": 4200000, "files": 1, "bytes": 10415973, "manifests": 2, "snapshot_count": 11, "last_commit_ms": 1798277415161}}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 524288, "merge_s": 0.68, "info": {"version": 12, "format_version": 2, "dedup": true, "rows": 4200000, "files": 1, "bytes": 10104020, "manifests": 2, "snapshot_count": 11, "last_commit_ms": 1798277417645}}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 262144, "merge_s": 0.74, "info": {"version": 12, "format_version": 2, "dedup": true, "rows": 4200000, "files": 1, "bytes": 9977912, "manifests": 2, "snapshot_count": 11, "last_commit_ms": 1798277420213}}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 131072, "merge_s": 0.89, "info": {"version": 12, "format_version": 2, "dedup": true, "rows": 4200000, "files": 1, "bytes": 9788138, "manifests": 2, "snapshot_count": 11, "last_commit_ms": 1798277422870}}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 131072, "query": "1", "p50_ms": 62.2, "p90_ms": 75.3, "requests": 3.0, "kb": 204, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 524288, "query": "1", "p50_ms": 67.1, "p90_ms": 84.4, "requests": 3.0, "kb": 521, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 262144, "query": "1", "p50_ms": 68.0, "p90_ms": 90.8, "requests": 3.0, "kb": 326, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 1048576, "query": "1", "p50_ms": 67.3, "p90_ms": 84.9, "requests": 3.0, "kb": 1106, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 262144, "query": "1, all columns", "p50_ms": 65.4, "p90_ms": 82.9, "requests": 3.0, "kb": 662, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 131072, "query": "1, all columns", "p50_ms": 66.4, "p90_ms": 80.4, "requests": 3.0, "kb": 356, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 524288, "query": "1, all columns", "p50_ms": 71.9, "p90_ms": 95.5, "requests": 3.0, "kb": 1277, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 1048576, "query": "1, all columns", "p50_ms": 73.1, "p90_ms": 92.5, "requests": 3.0, "kb": 2571, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 1048576, "query": "10", "p50_ms": 157.4, "p90_ms": 180.1, "requests": 6.0, "kb": 5115, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 262144, "query": "10", "p50_ms": 254.2, "p90_ms": 296.5, "requests": 10.0, "kb": 2372, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 524288, "query": "10", "p50_ms": 213.4, "p90_ms": 252.8, "requests": 8.0, "kb": 4012, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 131072, "query": "10", "p50_ms": 303.6, "p90_ms": 352.8, "requests": 12.0, "kb": 1493, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 262144, "query": "100", "p50_ms": 488.5, "p90_ms": 523.2, "requests": 19.0, "kb": 6378, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 1048576, "query": "100", "p50_ms": 189.3, "p90_ms": 221.3, "requests": 7.0, "kb": 6948, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 131072, "query": "100", "p50_ms": 870.8, "p90_ms": 928.1, "requests": 34.5, "kb": 5989, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 524288, "query": "100", "p50_ms": 303.0, "p90_ms": 329.3, "requests": 11.0, "kb": 6575, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 262144, "query": "all", "p50_ms": 496.7, "p90_ms": 528.8, "requests": 19.0, "kb": 4662, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 131072, "query": "all", "p50_ms": 895.6, "p90_ms": 947.9, "requests": 35.0, "kb": 4530, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 1048576, "query": "all", "p50_ms": 196.8, "p90_ms": 220.1, "requests": 7.0, "kb": 5127, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 524288, "query": "all", "p50_ms": 302.9, "p90_ms": 324.0, "requests": 11.0, "kb": 4709, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 524288, "query": "all, one hour", "p50_ms": 278.1, "p90_ms": 295.9, "requests": 10.0, "kb": 6701, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 1048576, "query": "all, one hour", "p50_ms": 193.5, "p90_ms": 208.0, "requests": 6.0, "kb": 7019, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 262144, "query": "all, one hour", "p50_ms": 488.3, "p90_ms": 506.5, "requests": 18.0, "kb": 6565, "runs": 24}
+{"series": 200, "rows_per_series": 21000, "row_group_rows": 131072, "query": "all, one hour", "p50_ms": 870.2, "p90_ms": 926.1, "requests": 34.0, "kb": 6327, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 1048576, "merge_s": 1.89, "info": {"version": 12, "format_version": 2, "dedup": true, "rows": 21000000, "files": 1, "bytes": 55405503, "manifests": 2, "snapshot_count": 11, "last_commit_ms": 1798277614482}}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 524288, "merge_s": 2.11, "info": {"version": 12, "format_version": 2, "dedup": true, "rows": 21000000, "files": 1, "bytes": 54375548, "manifests": 2, "snapshot_count": 11, "last_commit_ms": 1798277620174}}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 262144, "merge_s": 2.55, "info": {"version": 12, "format_version": 2, "dedup": true, "rows": 21000000, "files": 1, "bytes": 53108722, "manifests": 2, "snapshot_count": 11, "last_commit_ms": 1798277626216}}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 131072, "merge_s": 2.95, "info": {"version": 12, "format_version": 2, "dedup": true, "rows": 21000000, "files": 1, "bytes": 52560468, "manifests": 2, "snapshot_count": 11, "last_commit_ms": 1798277632774}}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 131072, "query": "1", "p50_ms": 64.9, "p90_ms": 97.2, "requests": 3.0, "kb": 348, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 524288, "query": "1", "p50_ms": 63.6, "p90_ms": 73.9, "requests": 3.0, "kb": 827, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 262144, "query": "1", "p50_ms": 64.1, "p90_ms": 102.2, "requests": 3.0, "kb": 483, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 1048576, "query": "1", "p50_ms": 69.1, "p90_ms": 90.9, "requests": 3.0, "kb": 1228, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 262144, "query": "1, all columns", "p50_ms": 67.4, "p90_ms": 81.7, "requests": 3.0, "kb": 808, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 131072, "query": "1, all columns", "p50_ms": 68.8, "p90_ms": 99.0, "requests": 3.0, "kb": 508, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 524288, "query": "1, all columns", "p50_ms": 69.9, "p90_ms": 88.5, "requests": 3.0, "kb": 1492, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 1048576, "query": "1, all columns", "p50_ms": 75.1, "p90_ms": 93.0, "requests": 4.0, "kb": 1810, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 1048576, "query": "10", "p50_ms": 89.9, "p90_ms": 98.2, "requests": 11.0, "kb": 10019, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 262144, "query": "10", "p50_ms": 100.2, "p90_ms": 133.1, "requests": 11.0, "kb": 3192, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 524288, "query": "10", "p50_ms": 88.3, "p90_ms": 124.9, "requests": 11.0, "kb": 5734, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 131072, "query": "10", "p50_ms": 111.0, "p90_ms": 141.5, "requests": 12.0, "kb": 1831, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 262144, "query": "100", "p50_ms": 142.6, "p90_ms": 169.0, "requests": 61.5, "kb": 20727, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 1048576, "query": "100", "p50_ms": 107.6, "p90_ms": 131.4, "requests": 22.0, "kb": 33216, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 131072, "query": "100", "p50_ms": 181.8, "p90_ms": 200.7, "requests": 83.0, "kb": 13733, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 524288, "query": "100", "p50_ms": 118.6, "p90_ms": 137.0, "requests": 39.0, "kb": 27799, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 262144, "query": "all", "p50_ms": 151.9, "p90_ms": 195.5, "requests": 83.0, "kb": 24981, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 131072, "query": "all", "p50_ms": 215.3, "p90_ms": 249.5, "requests": 163.0, "kb": 25014, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 1048576, "query": "all", "p50_ms": 103.9, "p90_ms": 127.4, "requests": 23.0, "kb": 27274, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 524288, "query": "all", "p50_ms": 121.5, "p90_ms": 137.6, "requests": 43.0, "kb": 26752, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 524288, "query": "all, one hour", "p50_ms": 123.9, "p90_ms": 145.9, "requests": 43.0, "kb": 37016, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 1048576, "query": "all, one hour", "p50_ms": 106.8, "p90_ms": 134.4, "requests": 23.0, "kb": 38071, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 262144, "query": "all, one hour", "p50_ms": 161.8, "p90_ms": 177.9, "requests": 83.0, "kb": 35701, "runs": 24}
+{"series": 2000, "rows_per_series": 10500, "row_group_rows": 131072, "query": "all, one hour", "p50_ms": 224.0, "p90_ms": 244.1, "requests": 163.0, "kb": 35056, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 1048576, "merge_s": 2.38, "info": {"version": 12, "format_version": 2, "dedup": true, "rows": 21000000, "files": 1, "bytes": 139790265, "manifests": 2, "snapshot_count": 11, "last_commit_ms": 1798277720252}}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 524288, "merge_s": 2.19, "info": {"version": 12, "format_version": 2, "dedup": true, "rows": 21000000, "files": 1, "bytes": 124860136, "manifests": 2, "snapshot_count": 11, "last_commit_ms": 1798277728302}}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 262144, "merge_s": 2.21, "info": {"version": 12, "format_version": 2, "dedup": true, "rows": 21000000, "files": 1, "bytes": 120908137, "manifests": 2, "snapshot_count": 11, "last_commit_ms": 1798277736369}}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 131072, "merge_s": 2.48, "info": {"version": 12, "format_version": 2, "dedup": true, "rows": 21000000, "files": 1, "bytes": 123120056, "manifests": 2, "snapshot_count": 11, "last_commit_ms": 1798277744632}}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 131072, "query": "1", "p50_ms": 104.4, "p90_ms": 123.4, "requests": 4.0, "kb": 3019, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 524288, "query": "1", "p50_ms": 108.5, "p90_ms": 127.3, "requests": 4.0, "kb": 4374, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 262144, "query": "1", "p50_ms": 106.4, "p90_ms": 117.7, "requests": 4.0, "kb": 3464, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 1048576, "query": "1", "p50_ms": 109.2, "p90_ms": 126.0, "requests": 5.0, "kb": 3953, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 262144, "query": "1, all columns", "p50_ms": 108.1, "p90_ms": 123.6, "requests": 4.0, "kb": 4032, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 131072, "query": "1, all columns", "p50_ms": 103.3, "p90_ms": 113.5, "requests": 4.0, "kb": 3317, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 524288, "query": "1, all columns", "p50_ms": 116.5, "p90_ms": 132.9, "requests": 4.0, "kb": 5634, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 1048576, "query": "1, all columns", "p50_ms": 115.6, "p90_ms": 139.0, "requests": 6.0, "kb": 5232, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 1048576, "query": "10", "p50_ms": 126.4, "p90_ms": 149.6, "requests": 23.0, "kb": 14209, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 262144, "query": "10", "p50_ms": 135.7, "p90_ms": 155.6, "requests": 12.0, "kb": 10647, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 524288, "query": "10", "p50_ms": 131.9, "p90_ms": 161.9, "requests": 12.0, "kb": 18792, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 131072, "query": "10", "p50_ms": 138.6, "p90_ms": 167.8, "requests": 13.0, "kb": 6924, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 262144, "query": "100", "p50_ms": 187.0, "p90_ms": 215.3, "requests": 60.5, "kb": 56562, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 1048576, "query": "100", "p50_ms": 148.1, "p90_ms": 159.5, "requests": 52.0, "kb": 53040, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 131072, "query": "100", "p50_ms": 222.8, "p90_ms": 261.8, "requests": 78.5, "kb": 37783, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 524288, "query": "100", "p50_ms": 176.8, "p90_ms": 200.7, "requests": 40.0, "kb": 76342, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 262144, "query": "all", "p50_ms": 193.8, "p90_ms": 210.0, "requests": 84.0, "kb": 63619, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 131072, "query": "all", "p50_ms": 259.0, "p90_ms": 273.0, "requests": 164.0, "kb": 65823, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 1048576, "query": "all", "p50_ms": 156.0, "p90_ms": 173.0, "requests": 24.0, "kb": 84214, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 524288, "query": "all", "p50_ms": 170.3, "p90_ms": 193.7, "requests": 44.0, "kb": 65528, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 524288, "query": "all, one hour", "p50_ms": 192.8, "p90_ms": 204.2, "requests": 44.0, "kb": 92547, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 1048576, "query": "all, one hour", "p50_ms": 166.3, "p90_ms": 180.2, "requests": 44.0, "kb": 84892, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 262144, "query": "all, one hour", "p50_ms": 198.6, "p90_ms": 223.9, "requests": 84.0, "kb": 88548, "runs": 24}
+{"series": 100000, "rows_per_series": 210, "row_group_rows": 131072, "query": "all, one hour", "p50_ms": 269.1, "p90_ms": 281.4, "requests": 164.0, "kb": 90656, "runs": 24}

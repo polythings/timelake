@@ -23,8 +23,8 @@ use crate::ingest_state::Stored;
 use crate::keys::KeyIds;
 use crate::name::TableName;
 use crate::value::{
-    AutoBool, AutoMaintainBy, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder,
-    SettingValue, describe,
+    AutoBool, AutoMaintainBy, Choice, Compression, CompressionError, FloatEncoding, IntegerEncoding, ReadDedupStrategy,
+    SeriesOrder, SettingValue, describe,
 };
 use crate::{Chunk, FormatError, FormatVersion, Result, parse_duration, parse_duration_or_off};
 
@@ -697,6 +697,18 @@ pub static SETTINGS: &[Setting] = &[
                       only. Applies to files written from then on.",
     },
     Setting {
+        name: "integer-encoding",
+        kind: Kind::one_of::<IntegerEncoding>(),
+        default: DefaultValue::Value("dictionary-or-delta"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "How data files encode integer, decimal (up to 18 digits), and timestamp columns other than the \
+                      series key and the time column. `dictionary-or-delta`: each column chunk is encoded with a \
+                      dictionary and as the differences between neighbours, and keeps the smaller one, which takes \
+                      about 40% longer to encode than `dictionary`. Counters are far smaller as differences, ids and \
+                      states with a dictionary. Applies to files written from then on.",
+    },
+    Setting {
         name: "data-page-rows",
         kind: Kind::PositiveCount,
         default: DefaultValue::Derived("20,000; 8,192 when written from WebAssembly"),
@@ -923,6 +935,7 @@ mod tests {
             property::COMMIT_TIMEOUT,
             property::DATA_PAGE_ROWS,
             property::FLOAT_ENCODING,
+            property::INTEGER_ENCODING,
             property::MEMORY_LIMIT,
             property::SPILL_TO_DISK,
             property::QUERY_TIMEOUT,
@@ -931,7 +944,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 52, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 53, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.
@@ -962,6 +975,7 @@ mod tests {
         assert!(check("series-order", "Segments").is_ok() && check("series-order", "sorted").is_err());
         assert!(check("filter-pushdown", "AUTO").is_ok() && check("filter-pushdown", "yes").is_err());
         assert!(check("float-encoding", "byte-stream-split").is_ok() && check("float-encoding", "plain").is_err());
+        assert!(check("integer-encoding", "delta").is_ok() && check("integer-encoding", "plain").is_err());
         assert!(check("rollups", "iot.r_1m, iot.r_1h").is_ok() && check("rollups", "iot/r").is_err());
         assert!(check("rollup-source", "iot.r").is_ok() && check("rollup-source", "a.b.c").is_err());
         let aggregates = r#"[{"name": "n", "function": "gap_count:300s"}]"#;

@@ -15,7 +15,8 @@ use parquet::file::metadata::ParquetMetaData;
 use crate::history::RolledBack;
 use crate::keys::{ColumnHistory, KeyIds};
 use crate::value::{
-    AutoBool, AutoMaintainBy, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder,
+    AutoBool, AutoMaintainBy, Choice, Compression, CompressionError, FloatEncoding, IntegerEncoding, ReadDedupStrategy,
+    SeriesOrder,
 };
 use crate::{FORMAT_VERSION, FormatError, FormatVersion, Result, property};
 
@@ -282,6 +283,8 @@ pub struct Contract {
     pub data_page_rows: Option<usize>,
     /// How data files encode float columns.
     pub float_encoding: FloatEncoding,
+    /// How data files encode integer, decimal, and timestamp columns.
+    pub integer_encoding: IntegerEncoding,
     /// Iceberg's `write.parquet.compression-codec` and `-level` (ZSTD 3 when unset). Iceberg's own
     /// properties, which other engines set too: an invalid one fails writes, never reads.
     pub compression: std::result::Result<Compression, CompressionError>,
@@ -369,6 +372,7 @@ impl Contract {
                 .map(|_| p.positive(property::DATA_PAGE_ROWS, 1))
                 .transpose()?,
             float_encoding: p.choice(property::FLOAT_ENCODING, FloatEncoding::Dictionary)?,
+            integer_encoding: p.choice(property::INTEGER_ENCODING, IntegerEncoding::DictionaryOrDelta)?,
             compression: Compression::parse(p.get(property::COMPRESSION_CODEC), p.get(property::COMPRESSION_LEVEL)),
         })
     }
@@ -825,6 +829,7 @@ mod tests {
             (SERIES_ORDER, "sorted"),
             (WINDOW_SERIES_ORDER, "yes"),
             (FLOAT_ENCODING, "plain"),
+            (INTEGER_ENCODING, "plain"),
             (COMPACT_COLD_AFTER, "never"),
         ] {
             assert!(Contract::from_properties(&props(&[kv])).is_err(), "{kv:?}");
@@ -841,6 +846,7 @@ mod tests {
             (SERIES_ORDER, " segments "),
             (WINDOW_SERIES_ORDER, "false"),
             (FLOAT_ENCODING, "Byte-Stream-Split"),
+            (INTEGER_ENCODING, "Dictionary-Or-Delta"),
             (HEAD_FORMAT, "None"),
             (ROLLUP_REFRESH_INTERVAL, "OFF"),
         ]))
@@ -848,6 +854,7 @@ mod tests {
         assert_eq!(c.read_dedup_strategy, ReadDedupStrategy::KeysFirst);
         assert_eq!((c.filter_pushdown, c.window_series_order), (AutoBool::True, AutoBool::False));
         assert_eq!((c.series_order, c.float_encoding), (SeriesOrder::Segments, FloatEncoding::ByteStreamSplit));
+        assert_eq!(c.integer_encoding, IntegerEncoding::DictionaryOrDelta);
         assert_eq!((c.head_format, c.rollup_refresh_interval), (None, None));
     }
 
