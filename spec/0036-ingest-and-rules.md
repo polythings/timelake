@@ -13,6 +13,7 @@ issues: [48, 109, 110, 113, 270, 426, 482, 483, 484, 485, 486, 488, 490, 492, 49
 
 **In progress** · updated 2026-12-26 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 11](0011-appends.md), [spec 14](0014-hot-tier.md), [spec 37](0037-data-to-events.md), [spec 42](0042-edge-gateway.md)
+· decision records: [A batch that doesn't fit a changed table is read again](decisions/0052-batches-read-again.md)
 
 ## Summary
 
@@ -98,13 +99,7 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   with the reason if its configuration doesn't work with the new schema, or if the table was dropped or replaced. A
   replaced table can be for other data and doesn't know the earlier ids, and the senders still have what wasn't
   acknowledged, so stopping loses nothing. `outputs.table.when_replaced: continue` goes on with it, if the configuration
-  works with the new table (#296).
-  What else could be done with rows that don't fit, and why it isn't:
-  - Stop the pipeline, as until 2026-12-26: dropping a column is an ordinary change, and a pipeline that stands still is
-    an outage.
-  - Keep the records of each batch until its commit, so that nobody has to send them again: MEASURED
-  - Make the dead letter from the row: it wouldn't have what was sent, but what the decoder and the processors made of
-    it, and couldn't be corrected and sent again.
+  works with the new table (#296). [Why the pipeline doesn't stop or keep the records](decisions/0052-batches-read-again.md)
 - **Redelivery:** a client's batch id, with the names of the pipeline and the input, is committed with the batch's rows
   ([spec 2](0002-commits.md)), looked up on every commit attempt, and known for `batch-id-retention` after that (#48).
   The batches of a flush are one append with all their ids, 1,000 at most. Those without one share a new id, which makes

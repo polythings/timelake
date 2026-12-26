@@ -453,5 +453,18 @@
     "summary": "Customers share a table, and the customer comes first in the series key. Appends then cost the same for one customer as for a hundred, while a table for each multiplies commits, and with them requests, by the number of customers. The customer as an ordinary column gains little when loading, and reading one device's latest value takes far longer. A table per customer is right where customers are exported or deleted often, or have to be apart: with their own retention, access, or region. Its names then mustn't tell who the customer is, since they stay in the bucket after a drop ([spec 18](../0018-gdpr-erasure.md)).",
     "specs": [5, 18, 35],
     "issues": [612]
+  },
+  {
+    "number": 52,
+    "slug": "0052-batches-read-again",
+    "title": "A batch that doesn't fit a changed table is read again",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "none",
+    "summary": "The batch is read again. Dropping a column is an ordinary change, and a pipeline that stands still is an outage, so it can't stop. Keeping the records would take three times the memory for every batch that waits, so a pipeline with the same limit would hold a third of the records, for something that happens a few times in a table's life. A dead letter that is made from a row has what the decoder and the processors made of the record, and not what was sent, so nobody could correct it and send it again.",
+    "specs": [36],
+    "issues": [701]
   }
 ]
