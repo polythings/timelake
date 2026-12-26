@@ -55,6 +55,10 @@ path.
   1.81, and 1.88 as doubles. Encoding takes 36 instead of 25 ns for each value. Appends do it, too, not only merges: up
   to 0.5 ms more for 10,000 rows, for files that are 26% to 43% smaller. Measured 2026-12-26
   ([results](../bench/results/experiments/2026-12-26/README.md)).
+- **Row groups with fewer series: rejected** (#635). With 256k instead of 1M rows, files of made-up sensors with a
+  calibration are 4% to 14% smaller, but on S3 a query for one series takes about as long, and one for all 24% to 46%
+  longer. Chunks of one column side by side would only save the additional requests
+  ([results](../bench/results/experiments/2026-12-26/README.md#row-groups-with-fewer-series-635-rejected)).
 - **ALP for doubles: put off** (#74). In Parquet since arrow-rs 60, it makes undeclared short decimals smaller (TSBS IoT
   readings 45%), and values with a calibration 62% to 86% larger. A declared `decimal` is smaller in most columns. DuckDB
   can't read ALP yet. To be measured again as a third way for each column chunk once it can

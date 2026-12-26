@@ -242,6 +242,58 @@ and a DuckDB release that reads ALP. Then measure a third way in the choice for 
 decoding time as well as size. **How sure:** the sizes are exact. The times are of one machine and one thread, without
 object storage.
 
+### Row groups with fewer series (#635): rejected
+
+A dictionary for fewer series is smaller, so smaller row groups make full doubles smaller. What do they cost?
+
+**Method:** made-up tables like `calibrated`: a time, a device, `walk` and `noise` as doubles, a counter, and a state, in one
+file for a day. Release build at `e1937f061`. Queries read without a cache.
+
+**On S3** (us-east-2, from a c8gd.2xlarge in the region): 24 rounds with the sizes in turns, a new `Lake` for each query.
+Median milliseconds, requests, and MB read of `noise`. Runs: `runs/row-groups-s3.jsonl`, with p90, all columns of one
+series, and one hour of all.
+
+| Table | Rows in a row group | File | 1 series | 10 series | 100 series | all series |
+|---|---:|---:|---:|---:|---:|---:|
+| 200 series of 21,000 | 1M, as now | 10.4 MB | 67, 3, 1.1 | 157, 6, 5.1 | 189, 7, 6.9 | 197, 7, 5.1 |
+| | 512k | 10.1 MB | 67, 3, 0.5 | 213, 8, 4.0 | 303, 11, 6.6 | 303, 11, 4.7 |
+| | 256k | 10.0 MB | 68, 3, 0.3 | 254, 10, 2.4 | 489, 19, 6.4 | 497, 19, 4.7 |
+| | 128k | 9.8 MB | 62, 3, 0.2 | 304, 12, 1.5 | 871, 35, 6.0 | 896, 35, 4.5 |
+| 2,000 of 10,500 | 1M, as now | 55.4 MB | 69, 3, 1.2 | 90, 11, 10.0 | 108, 22, 33.2 | 104, 23, 27.3 |
+| | 512k | 54.4 MB | 64, 3, 0.8 | 88, 11, 5.7 | 119, 39, 27.8 | 122, 43, 26.8 |
+| | 256k | 53.1 MB | 64, 3, 0.5 | 100, 11, 3.2 | 143, 62, 20.7 | 152, 83, 25.0 |
+| | 128k | 52.6 MB | 65, 3, 0.3 | 111, 12, 1.8 | 182, 83, 13.7 | 215, 163, 25.0 |
+| 100,000 of 210 | 1M, as now | 139.8 MB | 109, 5, 4.0 | 126, 23, 14.2 | 148, 52, 53.0 | 156, 24, 84.2 |
+| | 512k | 124.9 MB | 109, 4, 4.4 | 132, 12, 18.8 | 177, 40, 76.3 | 170, 44, 65.5 |
+| | 256k | 120.9 MB | 106, 4, 3.5 | 136, 12, 10.6 | 187, 61, 56.6 | 194, 84, 63.6 |
+| | 128k | 123.1 MB | 104, 4, 3.0 | 139, 13, 6.9 | 223, 79, 37.8 | 259, 164, 65.8 |
+
+- With 256k rows, one series reads 12% to 71% less, but takes from 7% less to 1% more time, at most 5 ms: the requests
+  decide, and there are about as many.
+- All series take 9% to 17% longer with 512k rows, and 24% to 46% with 256k, in the two larger tables.
+- The table of 200 series loses more, since its file is under 10 MiB. Such a file isn't split over partitions, so its
+  row groups are read one after another. That is a fault of its own
+  ([#675](https://github.com/polythings/timelake/issues/675)).
+
+**One, 4, and 16 series in a row group,** on an S3 emulator, for the sizes only. Runs: `runs/row-groups.jsonl`, with footers,
+requests, and merges for 200, 2,000, 20,000, and 100,000 series. The file of 200 series shrinks by 15% with one series in
+each group, and by 10% with 4. A query for all of them then sends 202 or 52 requests instead of 7. With 2,000 series, one
+in each group makes the footer 1.7 MB, the file larger than with 4, and the merge 18 instead of 0.9 seconds.
+
+**Neighbouring chunks of a column side by side,** in 256k groups, four at a time: arrow-rs writes a row group's columns one
+after another, so this was computed from the chunk sizes of real files, with gaps of up to 1 MiB read along. Runs:
+`runs/row-groups-layout.jsonl`. A query for all series would need 5 requests instead of 17, as with 1M rows now. One series
+with all columns would need 3 or 4 instead of 1. It takes a Parquet writer of our own, and a reader that joins ranges of
+several row groups.
+
+**Decision:** row groups stay at 1,048,576 rows, and no automatic choice. **Rejected:** fewer series in a row group, since
+files get only 4% to 14% smaller with 256k rows, a query for one series gains 5 ms at most, and scans of all series get
+slower. Chunks side
+by side, since they only repair what smaller groups cost, and those bring nothing measurable. `row-group-rows` remains for a
+table that is only ever read by single series. **How sure:** the order of the sizes was the same in all tables. One file a
+day, one machine, and queries one at a time: many at once, where bytes count for more, weren't measured. **What would change
+it:** a workload that is limited by the bytes that it reads, not by its requests.
+
 ### Decisions
 
 1. Whole numbers, decimals of up to 18 digits, and times other than the time column are encoded both ways, and each column
@@ -250,5 +302,4 @@ object storage.
    general.
 3. Declared rounding (#609) is a `decimal` column that rounds what it gets, not a `double` that is rounded before it is
    stored. It is off unless declared. There is no precision for each series: 3% isn't worth it.
-4. Row groups with fewer series are the best way found to make full doubles smaller. What they cost in queries is to be
-   measured next.
+4. Row groups stay at 1,048,576 rows. Fewer series in each make files smaller, but cost scans more than they save.
