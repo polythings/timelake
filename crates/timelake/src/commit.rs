@@ -27,6 +27,7 @@ use iceberg::spec::{
 
 use futures::future::BoxFuture;
 
+use timelake_format::batch_ids::{BatchId, Known};
 pub use timelake_format::commit::CommitInfo;
 use timelake_format::commit::{
     BaseSnapshot, FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, VersionId, backoff_millis,
@@ -167,8 +168,7 @@ async fn commit_with(
 ) -> Result<Outcome> {
     let (mut base, mut looked) = (table.clone(), false);
     loop {
-        rows_writable(&base)?;
-        let known = match batch_ids::known(&base, change.batch_ids()).await {
+        let known = match before_attempt(&base, change.batch_ids()).await {
             Ok(known) => known,
             // A file that says it went with a version that expired.
             Err(e) => {
@@ -227,6 +227,14 @@ async fn commit_with(
             }
         }
     }
+}
+
+/// What has to be known of `base` before each attempt to commit rows on it, alone or with those of others: that this
+/// version of Timelake may write to it, as another process can have upgraded or changed it since the last attempt, and which
+/// of the `batches` it has.
+async fn before_attempt(base: &Table, batches: &[BatchId]) -> Result<Known> {
+    rows_writable(base)?;
+    batch_ids::known(base, batches).await
 }
 
 /// The newest version, if there is a newer one than `base`. What a handle knows can be from long ago: another process may

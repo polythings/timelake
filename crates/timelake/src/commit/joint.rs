@@ -26,7 +26,9 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout};
 
 use super::queue::{Call, STUCK_AFTER, Turn, take};
-use super::{Attempt, Attempts, Change, CommitInfo, Outcome, Ready, SnapshotWriter, batch_ids, commit_with};
+use super::{
+    Attempt, Attempts, Change, CommitInfo, Outcome, Ready, SnapshotWriter, batch_ids, before_attempt, commit_with,
+};
 use crate::error::{Error, Result};
 use crate::storage::{CommitQueue, Uploads};
 use crate::table::Table;
@@ -261,7 +263,10 @@ impl Group {
     }
 
     fn push(&mut self, append: &Append) {
-        self.inserted = self.inserted.take().zip(append.inserted.as_ref()).map(|(all, own)| &all | own);
+        match (&mut self.inserted, &append.inserted) {
+            (Some(all), Some(own)) => all.extend(own),
+            (all, _) => *all = None,
+        }
         self.partitions.extend(&append.partitions);
         self.files += append.files.len();
         self.batches.extend(append.batch_ids.iter().map(|batch| batch.id.clone()));
@@ -351,8 +356,11 @@ impl Seat {
 }
 
 impl Drop for Seat {
-    /// An append whose caller doesn't wait for it any more isn't committed, if that can still be stopped.
+    /// An append whose caller doesn't wait for it any more isn't committed, if that can still be stopped. If the metadata
+    /// is on its way, it isn't part of the attempts after this one: [`Joint::begin`] finds that nobody waits. So the end of
+    /// the waiting comes first.
     fn drop(&mut self) {
+        self.answer.close();
         self.joint.leave(self.number);
     }
 }
@@ -382,6 +390,11 @@ struct Member {
 }
 
 impl Member {
+    /// Whether somebody waits for the answer.
+    fn waits(&self) -> bool {
+        self.answer.as_ref().is_some_and(|answer| !answer.is_closed())
+    }
+
     /// Gives the append its answer. Returns it if nobody waits for it any more.
     fn tell(&mut self, answer: Answer) -> Option<Answer> {
         self.answer.take()?.send(answer).err()
@@ -444,11 +457,12 @@ impl Joint {
         !state.sent
     }
 
-    /// The appends that are part of the next attempt. Whatever was sent before isn't in the table.
+    /// The appends that are part of the next attempt: those that haven't left, and whose caller still waits. One that gave
+    /// up while the metadata was on its way couldn't leave. Whatever was sent before isn't in the table.
     fn begin(&self, members: &[Member]) -> Vec<usize> {
         let mut state = self.state();
         state.sent = false;
-        (0..members.len()).filter(|number| !state.left.contains(number)).collect()
+        (0..members.len()).filter(|number| !state.left.contains(number) && members[*number].waits()).collect()
     }
 
     /// Whether the metadata with these `members` can be sent: none of them has left. From then on, none can.
@@ -572,12 +586,13 @@ impl Joint {
     }
 }
 
-/// Which of the `members` that are `there` have batches that the table has, all of them or some.
+/// Which of the `members` that are `there` have batches that the table has, all of them or some. An error if the table
+/// can't be written.
 async fn known(table: &Table, members: &[Member], there: &[usize]) -> Result<Vec<usize>> {
     let batches = |number: usize| &members[number].offer.append.batch_ids;
     let all: Vec<BatchId> = there.iter().flat_map(|&number| batches(number)).cloned().collect();
     let mut known = vec![];
-    if batch_ids::known(table, &all).await?.any() {
+    if before_attempt(table, &all).await?.any() {
         for &number in there {
             if batch_ids::known(table, batches(number)).await?.any() {
                 known.push(number);

@@ -466,7 +466,11 @@ bytes, and the version, snapshot, and attempts of the commit.
   ([spec 20](0020-maintenance.md)).
 
 **A caller that gives up** (a cancelled future) leaves the commit, until its metadata is on its way: the append isn't
-committed then, as if it had a commit of its own.
+committed then, as if it had a commit of its own. If it gives up later, and that attempt loses the race, the next one is
+without it, too.
+
+**Before each attempt** the commit looks at the same things as that of one append: whether this version of Timelake may still
+write to the table, which another process can have upgraded or partitioned in another way, and which batches the table has.
 
 **Where the commit runs.** In a task of its own on the runtime of the append whose turn it was. It can't be a part of
 that append's call: a caller that gives up would then end the commit of the others. A runtime of the engine's own would run

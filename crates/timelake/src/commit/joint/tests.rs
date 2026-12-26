@@ -5,6 +5,7 @@ use std::thread;
 use arrow::array::AsArray;
 use arrow::compute::concat_batches;
 use arrow::datatypes::Float64Type;
+use serde_json::{Value, json};
 use timelake_format::batch_ids::BatchNumber;
 use timelake_format::layout::head_uri;
 use timelake_format::rows::with_ingest_time;
@@ -15,7 +16,7 @@ use tokio::task::JoinHandle;
 use super::*;
 use crate::testing::commits::{devices, table_with};
 use crate::testing::{
-    Cut, FaultyStore, Op, T0, batch, builder_of, faulty_lake, new_files, no_maintenance, opts, reopen,
+    Cut, FaultyStore, Op, T0, batch, builder_of, change_metadata, faulty_lake, new_files, no_maintenance, opts, reopen,
     reopen_with_queue, schema,
 };
 use crate::{AppendOptions, AppendResult, MaintainOptions, Session, TableOptions, lvi};
@@ -449,6 +450,20 @@ async fn the_others_hear_that_their_outcome_is_unknown() {
     assert_eq!(devices(&store).await, [1, 2, 3]);
 }
 
+/// Those who heard that don't wait any more. If the attempt loses in the end, it wasn't in the table, and the next one is
+/// without them: they may have been sent again since.
+#[tokio::test(start_paused = true)]
+async fn who_heard_that_the_outcome_is_unknown_is_not_part_of_the_next_attempt() {
+    let Stopped { line, runtime, first, held } = Stopped::new("v2.metadata.json").await;
+    let (store, done) = line.go().await;
+    assert!(done.iter().all(|done| matches!(done, Err(Error::CommitUnknown(_)))), "{done:?}");
+    let other = reopen(&store).table("iot.r").await.unwrap();
+    assert_eq!(other.append(&[batch(&[row(4)])], no_maintenance()).await.unwrap().0.version(), 2);
+    held.release();
+    assert_eq!(Stopped::goes_on(runtime, first).unwrap().1.commit.version, 3);
+    assert_eq!(devices(&store).await, [1, 4]);
+}
+
 /// The same if the runtime ends, which the others notice at once.
 #[tokio::test(start_paused = true)]
 async fn the_runtime_with_the_commit_ends() {
@@ -518,6 +533,50 @@ async fn a_commit_that_lost_a_race_goes_on_without_a_known_batch() {
     assert_eq!(left, [1, 2], "{files:?}");
 }
 
+/// Another program changes the table to one that this version of Timelake must not write to: while the appends wait, or
+/// so that their commit loses the race. Each gets that error, as if it were alone, and nothing is written.
+#[tokio::test]
+async fn a_table_that_cannot_be_written_any_more() {
+    let newer_format = |metadata: &mut Value| metadata["properties"][property::FORMAT_VERSION] = json!("99");
+    let other_partitions = |metadata: &mut Value| {
+        let field = json!({"source-id": 2, "field-id": 1001, "name": "device", "transform": "identity"});
+        metadata["partition-specs"].as_array_mut().unwrap().push(json!({"spec-id": 1, "fields": [field]}));
+        metadata["default-spec-id"] = json!(1);
+        metadata["last-partition-id"] = json!(1001);
+    };
+    let changes: [(&str, fn(&mut Value)); 2] =
+        [("upgrade Timelake", newer_format), ("it is partitioned by", other_partitions)];
+    for (says, change) in changes {
+        for race in [false, true] {
+            let mut line = Line::new(opts()).await;
+            for device in 1..4 {
+                line.row(device, batch_ids(&[&format!("{device} a"), &format!("{device} b")])).await;
+            }
+            let mut held = line.store.hold(Op::Put, "v2.metadata.json");
+            if race {
+                line.turn = None;
+                held.arrived().await;
+                change_metadata(&line.table, change).await;
+                held.release();
+            } else {
+                drop(held);
+                change_metadata(&line.table, change).await;
+                // This process sees it, so the commit begins there. Before 1.0, a newer format can't be read either.
+                let seen = line.table.lake().table("iot.r").await.map(|table| table.version());
+                assert_eq!(seen.is_ok(), says != "upgrade Timelake", "{seen:?}");
+            }
+            let (store, done) = line.go().await;
+            for done in &done {
+                assert!(matches!(done, Err(Error::Invalid(why)) if why.contains(says)), "{says}, {race}: {done:?}");
+            }
+            let written = |path: &String| [".parquet", ".avro", "batch-ids"].iter().any(|part| path.contains(part));
+            crate::flush().await;
+            let files = store.paths().await;
+            assert!(!files.iter().any(|path| written(path) || path.contains("v3.")), "{says}, {race}: {files:?}");
+        }
+    }
+}
+
 /// After a lost race nothing of the commit is in the table. So a caller can give up until the next metadata is on its way.
 #[tokio::test]
 async fn a_caller_can_give_up_after_a_lost_race() {
@@ -539,6 +598,31 @@ async fn a_caller_can_give_up_after_a_lost_race() {
     let (store, done) = line.go().await;
     assert_eq!(versions(&done), [3, 3]);
     assert_eq!(devices(&store).await, [1, 3, 4]);
+}
+
+/// A caller that gives up while the metadata is on its way may have its rows in the table. But if that attempt loses, they
+/// aren't there, and the next one is without them.
+#[tokio::test]
+async fn a_caller_that_gives_up_is_not_part_of_the_next_attempt() {
+    for who in 0..3 {
+        let mut line = Line::new(opts()).await;
+        for device in 1..4 {
+            line.row(device, no_maintenance()).await;
+        }
+        let mut held = line.store.hold(Op::Put, "v2.metadata.json");
+        line.turn = None;
+        held.arrived().await;
+        let other = reopen(&line.store).table("iot.r").await.unwrap();
+        assert_eq!(other.append(&[batch(&[row(4)])], no_maintenance()).await.unwrap().0.version(), 2);
+        give_up(line.appends.remove(who)).await;
+        held.release();
+        let (store, done) = line.go().await;
+        assert_eq!(versions(&done), [3, 3]);
+        let mut there = vec![1, 2, 3, 4];
+        there.remove(who);
+        assert_eq!(devices(&store).await, there);
+        assert_eq!(newest(&store).await.version(), 3);
+    }
 }
 
 /// Each append has its own time for attempts. One whose time is up gets its error, and the others try on.
