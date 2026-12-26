@@ -1607,21 +1607,24 @@ mod tests {
         assert_eq!(devices(latest), devices(stored));
     }
 
-    /// What queries on `iot.r` without its rollups are to give for buckets of `width`: the sum and the number of its
-    /// values, for each bucket and device.
-    fn buckets_of(rows: &[RecordBatch], width: i64) -> Vec<(i64, i64, f64, i64)> {
+    /// What queries on `iot.r` without its rollups are to give for buckets of `width`: the sum of the values, if there is
+    /// one, and the number of rows, for each bucket and device.
+    fn buckets_of(rows: &[RecordBatch], width: i64) -> Vec<(i64, i64, Option<f64>, i64)> {
         let mut buckets = BTreeMap::new();
         for rows in rows {
             let [times, devices] = [0, 1].map(|i| integers(rows, i));
-            let values = cast(rows.column(2), &DataType::Float64).unwrap();
-            assert_eq!(values.null_count(), 0);
-            for ((time, device), value) in times.iter().zip(&devices).zip(values.as_primitive::<Float64Type>().values())
-            {
-                let (sum, count) = buckets.entry((floor(*time, width), *device)).or_insert((0.0, 0));
-                (*sum, *count) = (*sum + value, *count + 1);
+            for ((time, device), value) in times.iter().zip(&devices).zip(floats(rows, 2)) {
+                let (sum, count) = buckets.entry((floor(*time, width), *device)).or_insert((None, 0));
+                *sum = value.map(|value| sum.unwrap_or(0.0) + value).or(*sum);
+                *count += 1;
             }
         }
         buckets.into_iter().map(|((bucket, device), (sum, count))| (bucket, device, sum, count)).collect()
+    }
+
+    /// Column `i` of `rows`.
+    fn floats(rows: &RecordBatch, i: usize) -> Vec<Option<f64>> {
+        cast(rows.column(i), &DataType::Float64).unwrap().as_primitive::<Float64Type>().iter().collect()
     }
 
     /// Column `i` of `rows`, with times in microseconds.
@@ -1648,8 +1651,7 @@ mod tests {
             let mut answer = vec![];
             for rows in routed.sql(&sql).await.unwrap().collect().await.unwrap() {
                 let [buckets, devices, counts] = [0, 1, 3].map(|i| integers(&rows, i));
-                let sums = cast(rows.column(2), &DataType::Float64).unwrap();
-                let sums = sums.as_primitive::<Float64Type>().values();
+                let sums = floats(&rows, 2);
                 answer.extend((0..rows.num_rows()).map(|i| (buckets[i], devices[i], sums[i], counts[i])));
             }
             assert_eq!(answer, buckets_of(&rows, micros), "{width}, {case}");
