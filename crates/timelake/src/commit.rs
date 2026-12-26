@@ -34,8 +34,9 @@ use timelake_format::commit::{
     manifest_plan, others_first, rewrite_manifests, snapshot_summary,
 };
 use timelake_format::ingest_state::IngestState;
-use timelake_format::layout::{manifest_list_uri, manifest_uri, metadata_uri};
-use tokio::time::Instant;
+use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout};
 
 use crate::TableName;
 use crate::cache::MetadataFile;
@@ -429,23 +430,32 @@ async fn publish(
     base.lake().remember(&table, asked);
     // Where newer versions exist, their writers update both, and this one may have expired.
     if newest == version {
-        update_hint(&table);
-        head::update(&table);
+        written(&table, [update_hint(&table), head::update(&table)]).await;
     }
     Ok(Published::Committed(Box::new(table)))
 }
 
 /// Points the version hint at `table`'s version, in the background. The commit is done: readers
-/// probe past a stale hint, so a failed update is ignored rather than turning a committed snapshot
-/// into an error (the caller would delete files the snapshot uses).
-fn update_hint(table: &Table) {
+/// probe past a stale hint, so a failed update doesn't turn a committed snapshot into an error (the
+/// caller would delete files the snapshot uses).
+fn update_hint(table: &Table) -> JoinHandle<()> {
     let table = table.clone();
-    background::spawn(async move {
+    background::spawn(hint_uri(table.location()), async move {
         // A newer commit from this process writes its own hint. One of another process may have done so already.
-        if !table.lake().has_newer(table.name(), table.version()) {
-            let _ = table.lake().raise_hint_to(&table).await;
+        if table.lake().has_newer(table.name(), table.version()) {
+            return Ok(());
         }
-    });
+        table.lake().raise_hint_to(&table).await
+    })
+}
+
+/// Waits for `writes` after a commit that made `table`, if its lake leaves nothing to the background
+/// ([`crate::storage::BACKGROUND_WRITES_OPTION`]). A store that doesn't answer holds the commit up no longer than
+/// another writer may; the writes then go on.
+pub(crate) async fn written<const N: usize>(table: &Table, writes: [JoinHandle<()>; N]) {
+    if !table.lake().storage().background_writes() {
+        let _ = timeout(table.contract().commit_timeout, futures::future::join_all(writes)).await;
+    }
 }
 
 enum Attempt {
@@ -759,8 +769,10 @@ mod tests {
 
     use timelake_format::layout::{hint_uri, metadata_uri, metadata_version};
 
+    use super::*;
+    use crate::storage::Storage;
     use crate::testing::{Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, reopen_hint_lookup, schema};
-    use crate::{AppendOptions, Error};
+    use crate::{AppendOptions, Error, Lake};
 
     /// Manifests and the last-value index are written concurrently; if one fails, the files the
     /// other wrote are removed too.
@@ -837,6 +849,96 @@ mod tests {
         let reloaded = lake.table("iot.r").await.unwrap();
         assert_eq!(reloaded.version(), 2);
         assert_eq!(reloaded.files().await.unwrap().len(), 1);
+    }
+
+    /// Creates a table, appends to it, and changes a setting, each with the hint held up. Returns what was written when
+    /// each call came back, and whether that was before the hint was let go.
+    async fn returns(background: bool) -> Vec<(bool, String, Option<u64>)> {
+        let (_, store) = faulty_lake();
+        let mut storage = Storage::from_store(store.clone(), "memory://test");
+        if !background {
+            storage = storage.without_background_writes();
+        }
+        let lake = Lake::with_storage(storage, "memory://test/wh");
+        let mut table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let mut seen = Vec::new();
+        for change in 0..2 {
+            crate::flush().await;
+            let mut held = store.hold(Op::Put, "version-hint");
+            let t = table.clone();
+            let mut call = tokio::spawn(async move {
+                if change == 0 {
+                    return t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+                }
+                t.set_properties(&[("read_dedup", Some("false"))]).await.unwrap()
+            });
+            held.arrived().await;
+            let early = tokio::time::timeout(Duration::from_millis(200), &mut call).await;
+            let before = early.is_ok();
+            held.release();
+            table = match early {
+                Ok(done) => done.unwrap(),
+                Err(_) => call.await.unwrap(),
+            };
+            let hint = lake.storage().read(&hint_uri(table.location())).await.unwrap();
+            let head = crate::head::stored_version(&table).await.unwrap();
+            if background {
+                seen.push((before, String::new(), None));
+            } else {
+                seen.push((before, String::from_utf8(hint.to_vec()).unwrap(), head));
+            }
+        }
+        seen
+    }
+
+    /// With `timelake_background_writes=off`, every kind of commit returns after its hint and head are written.
+    #[tokio::test]
+    async fn a_commit_can_wait_for_its_hint_and_head() {
+        assert_eq!(returns(true).await, [(true, String::new(), None), (true, String::new(), None)]);
+        assert_eq!(returns(false).await, [(false, "2".to_string(), Some(2)), (false, "3".to_string(), Some(3))]);
+    }
+
+    /// The commit is done whatever becomes of the two. A flush says which object is behind, until it is written again.
+    #[tokio::test]
+    async fn a_flush_reports_what_could_not_be_written() {
+        let (_, store) = faulty_lake();
+        let storage = Storage::from_store(store.clone(), "memory://test").without_background_writes();
+        let lake = Lake::with_storage(storage, "memory://test/flushed");
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let behind = async || {
+            let uris = crate::flush().await.failed.into_keys();
+            uris.filter(|uri| uri.starts_with(t.location())).collect::<Vec<_>>()
+        };
+        assert_eq!(behind().await, [""; 0]);
+        store.fail(Op::Put, "version-hint");
+        let (t2, _) = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+        assert_eq!((t2.version(), behind().await), (2, vec![hint_uri(t.location())]));
+        assert_eq!(t2.unwritten().into_keys().collect::<Vec<_>>(), [hint_uri(t.location())]);
+        store.heal();
+        t2.append(&[batch(&[(T0, 2, 1.0)])], no_maintenance()).await.unwrap();
+        assert_eq!(behind().await, [""; 0]);
+    }
+
+    /// A store that doesn't answer holds a commit up for `commit-timeout` at most, and the write goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_commit_does_not_wait_forever_for_its_hint() {
+        let (_, store) = faulty_lake();
+        let storage = Storage::from_store(store.clone(), "memory://test").without_background_writes();
+        // Writes are known by their URI in the whole process, and other tests have tables in `wh`.
+        let lake = Lake::with_storage(storage, "memory://test/unanswered");
+        let mut o = opts();
+        o.properties.insert(crate::property::COMMIT_TIMEOUT.into(), "20s".into());
+        let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        let mut held = store.hold(Op::Put, "version-hint");
+        let started = Instant::now();
+        let (t, _) = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+        assert_eq!((t.version(), started.elapsed().as_secs()), (2, 20));
+        assert_eq!(t.unwritten(), [(hint_uri(t.location()), "not finished yet".to_string())].into());
+        held.arrived().await;
+        held.release();
+        crate::flush().await;
+        assert_eq!(lake.storage().read(&hint_uri(t.location())).await.unwrap().as_ref(), b"2");
+        assert!(t.unwritten().is_empty());
     }
 
     /// A writer reads the hint only if it isn't as it wrote it.
