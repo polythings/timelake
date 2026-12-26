@@ -49,7 +49,8 @@ impl fmt::Display for Text<'_> {
             let when = chrono::DateTime::from_timestamp_millis(s.timestamp_ms).map(|t| t.format("%Y-%m-%dT%H:%M:%SZ"));
             let current = if Some(s.id) == info.current_snapshot { "  ← current" } else { "" };
             let when = when.map_or_default(|w| w.to_string());
-            writeln!(f, "  {:<20} {when} {:<8} {:>12} rows{current}", s.id, s.operation, s.total_records)?;
+            let shared = if s.appends > 1 { format!("  ({} appends)", s.appends) } else { String::new() };
+            writeln!(f, "  {:<20} {when} {:<8} {:>12} rows{shared}{current}", s.id, s.operation, s.total_records)?;
         }
         writeln!(f, "last-value {}", info.last_value_index.as_deref().unwrap_or("-"))?;
         if info.chunk.is_some() {

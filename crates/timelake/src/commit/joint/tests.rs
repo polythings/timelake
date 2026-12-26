@@ -135,6 +135,7 @@ async fn appends_that_wait_go_into_one_commit() {
     let summary = &table.metadata().current_snapshot().unwrap().summary().additional_properties;
     assert_eq!((summary[APPENDS].as_str(), summary["source"].as_str()), ("4", "one"));
     assert_eq!((summary["added-data-files"].as_str(), summary["added-records"].as_str()), ("5", "6"));
+    assert_eq!(table.info().await.unwrap().snapshots[0].appends, 4);
     let ids = ["a", "b", "c", "input-7"].map(String::from);
     let found = table.find_batches(&ids).await.unwrap();
     assert!(ids.iter().all(|id| found[id] == Some(snapshot)));

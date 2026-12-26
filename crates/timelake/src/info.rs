@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde::{Serialize, Serializer};
 use timelake_format::{FormatVersion, LISTED_SNAPSHOTS};
 
+use crate::commit::APPENDS;
 use crate::error::Result;
 use crate::table::Table;
 use crate::{Chunk, format_duration, summary};
@@ -123,6 +124,9 @@ pub struct SnapshotInfo {
     pub timestamp_ms: i64,
     /// `append`, `replace`, `overwrite` or `delete`.
     pub operation: String,
+    /// How many appends it has the rows of: several if they waited for each other in one process and shared the commit. A
+    /// rollback to the snapshot before it takes out all of them. 0 for other operations.
+    pub appends: i64,
     /// Rows it added.
     pub added_records: i64,
     /// Rows it removed.
@@ -198,10 +202,12 @@ impl From<&iceberg::spec::Snapshot> for SnapshotInfo {
     fn from(s: &iceberg::spec::Snapshot) -> Self {
         let p = &s.summary().additional_properties;
         let count = |k: &str| p.get(k).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let is_append = s.summary().operation == iceberg::spec::Operation::Append;
         Self {
             id: s.snapshot_id(),
             timestamp_ms: s.timestamp_ms(),
             operation: s.summary().operation.as_str().to_string(),
+            appends: if is_append { count(APPENDS).max(1) } else { 0 },
             added_records: count(summary::ADDED_RECORDS),
             deleted_records: count(summary::DELETED_RECORDS),
             added_files: count(summary::ADDED_DATA_FILES),
