@@ -11,6 +11,7 @@ use tokio::time::Instant;
 
 use crate::config::WhenReplaced;
 use crate::error::Error;
+use crate::functions::Commits;
 use crate::maintenance::Newest;
 use crate::stats::{Counters, add};
 use crate::target::{Inserted, Target};
@@ -95,11 +96,18 @@ pub(crate) struct LakeTable {
     table: Arc<Newest>,
     when_replaced: WhenReplaced,
     counters: Arc<Counters>,
+    /// Where the pipeline's functions find the rows, if it has any.
+    commits: Option<Arc<Commits>>,
 }
 
 impl LakeTable {
     pub(crate) fn new(table: Table, when_replaced: WhenReplaced, counters: Arc<Counters>) -> Self {
-        Self { table: Arc::new(Newest::new(table)), when_replaced, counters }
+        Self { table: Arc::new(Newest::new(table)), when_replaced, counters, commits: None }
+    }
+
+    /// Keeps the rows of the last commits in `commits`.
+    pub(crate) fn with_commits(self, commits: Option<Arc<Commits>>) -> Self {
+        Self { commits, ..self }
     }
 
     /// The newest version of the table. `None` if it is another one with the name: the next append says what to do
@@ -184,6 +192,9 @@ impl Destination for LakeTable {
             add(&self.counters.attempts, result.commit.attempts);
         }
         let version = table.version();
+        if let Some(commits) = self.commits.as_ref().filter(|_| !result.commit.duplicate) {
+            commits.add(result.commit.snapshot_id, rows, table.clone());
+        }
         self.table.set(table);
         self.counters.maintenance.after(&self.table, result.appended);
         Ok(if result.commit.duplicate { Appended::AllKnown(version) } else { Appended::Written(version) })

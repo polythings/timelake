@@ -43,7 +43,8 @@ use uuid::Uuid;
 
 use self::check::Check;
 use self::condition::Condition;
-use self::events::{Event, Events};
+use self::events::Event;
+pub(crate) use self::events::{Events, NAMESPACE};
 use self::journal::{Journal, RowsFile};
 use self::missing::{Missing, MissingData, Silent};
 use self::readings::{AGAIN, Commit, Found, ReadingRule};

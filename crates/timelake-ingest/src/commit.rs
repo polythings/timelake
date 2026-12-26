@@ -200,8 +200,13 @@ impl Committer {
         add(&self.counters.ignored, batches.iter().map(|b| b.outcome.ignored).sum());
 
         let (with_rows, without): (Vec<_>, Vec<_>) = batches.into_iter().partition(|b| b.outcome.rows > 0);
+        let newest = with_rows.iter().map(|batch| batch.origin.received_at).max();
         let mut committed = self.with_rows_before(without).await?;
         let appended = self.append_all(self.groups(&flush, with_rows), &mut committed).await;
+        if let Some(newest) = newest.filter(|_| appended.is_ok()) {
+            // Batches are committed in the order in which they arrived.
+            self.counters.committed_until.fetch_max(newest, Ordering::Release);
+        }
         // What is in the table is looked at and acknowledged, also if nothing can follow it.
         self.watch(committed).await?;
         appended

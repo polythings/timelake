@@ -41,7 +41,7 @@ const ROWS_EXTENSION: &str = ".arrows";
 
 /// Where the events go.
 #[async_trait]
-pub(super) trait EventLog: std::fmt::Debug + Send + Sync {
+pub(crate) trait EventLog: std::fmt::Debug + Send + Sync {
     /// Appends `rows` as one commit. The same `id` again writes nothing, and returns `false`.
     async fn append(&self, id: &str, rows: &[RecordBatch]) -> Result<bool, AppendError>;
 }

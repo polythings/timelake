@@ -47,6 +47,7 @@ mod dead_letter;
 mod decode;
 mod destination;
 mod error;
+mod functions;
 mod gauge;
 mod halves;
 #[cfg(feature = "http")]
@@ -74,6 +75,7 @@ mod worker;
 
 pub use config::Config;
 pub use error::{Error, PushError, Result, WaitError};
+pub use functions::{FunctionStats, Order, Replay, Replayed};
 #[cfg(feature = "http")]
 pub use http::HttpServer;
 #[cfg(feature = "kinesis")]

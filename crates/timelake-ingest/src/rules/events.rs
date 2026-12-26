@@ -36,7 +36,7 @@ const LAST: &str = "since:timestamptz, until:timestamptz, rows:long, periods:lon
 const OPTIONAL: [&str; 6] = ["rows", "value", "severity", "target", "params", "setting"];
 
 /// What the ids of events are made in: a UUID of version 5 needs a namespace.
-pub(super) const NAMESPACE: Uuid = Uuid::from_u128(0x5f0c_8f0e_3b0d_5c39_9a55_6d2b_71c4_e8a1);
+pub(crate) const NAMESPACE: Uuid = Uuid::from_u128(0x5f0c_8f0e_3b0d_5c39_9a55_6d2b_71c4_e8a1);
 
 /// What a rule says about a series or group.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,7 +49,7 @@ pub(super) struct Event {
 }
 
 #[derive(Debug)]
-pub(super) struct Events {
+pub(crate) struct Events {
     table: Arc<SideTable>,
     schema: SchemaRef,
     /// The columns of the series key with the names they have in the source, and the types they have here.
@@ -60,9 +60,22 @@ pub(super) struct Events {
 }
 
 impl Events {
+    /// The place of the first column of the series key.
+    pub(crate) const FIRST_KEY: usize = 3;
+
+    /// The columns of the table.
+    pub(crate) fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    /// The names that the columns of the series key have in the source.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
+        self.keys.fields().iter().map(|key| key.name())
+    }
+
     /// The events of `rules` about `source`, whose series key has the columns `keys`, in the table
     /// `name`.
-    pub(super) fn new(
+    pub(crate) fn new(
         lake: Lake,
         name: TableName,
         counters: &Counters,
@@ -121,12 +134,12 @@ impl Events {
 
     /// Creates the table if it isn't there, and errs if it can't take the events. Not only when there is one:
     /// then every batch would have to wait for it.
-    pub(super) async fn create_table(&self) -> Result<()> {
+    pub(crate) async fn create_table(&self) -> Result<()> {
         self.table.create_now().await
     }
 
     /// The table, to write rows to.
-    pub(super) fn log(&self) -> Arc<dyn EventLog> {
+    pub(crate) fn log(&self) -> Arc<dyn EventLog> {
         self.table.clone()
     }
 

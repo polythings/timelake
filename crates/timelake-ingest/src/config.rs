@@ -1,6 +1,7 @@
 //! A pipeline's configuration: one YAML (or JSON) file with its inputs, processors, rules, and
 //! outputs (spec 36).
 
+mod functions;
 mod rules;
 
 use std::collections::{BTreeMap, HashMap};
@@ -20,6 +21,7 @@ use crate::error::{Error, Result};
 #[cfg(feature = "kinesis")]
 use crate::payload::Payload;
 
+pub use functions::FunctionConfig;
 pub use rules::{
     ExpectedRule, FlatlineRule, LateRows, MissingRule, RangeRule, RateRule, RuleConfig, RuleKind, SqlRule, TooOftenRule,
 };
@@ -59,6 +61,9 @@ pub struct Config {
     /// What to look for in the rows once they are committed.
     #[serde(default)]
     pub rules: Vec<RuleConfig>,
+    /// What to compute from the rows once they are committed.
+    #[serde(default)]
+    pub functions: Vec<FunctionConfig>,
     /// Where records go.
     pub outputs: OutputsConfig,
     /// When buffered rows are committed.
@@ -855,6 +860,7 @@ impl Config {
             return Err(Error::config("outputs.events.table: must not be the output table or the dead-letter table"));
         }
         rules::validate(&self.rules, self.buffer.max_age, &self.limits)?;
+        functions::validate(&self.functions)?;
         for (key, zero) in [
             ("buffer.max_age", self.buffer.max_age.is_zero()),
             ("buffer.max_bytes", self.buffer.max_bytes == 0),

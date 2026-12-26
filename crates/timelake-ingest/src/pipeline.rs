@@ -1,15 +1,16 @@
 //! [`Pipeline`]: opened from a [`Config`], fed through its inputs.
 
 #[cfg(feature = "kinesis")]
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use futures::future::{self, BoxFuture, FutureExt};
 use timelake::{Lake, Table};
 #[cfg(feature = "kinesis")]
 use timelake_format::layout::ingest_dir;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 
@@ -22,6 +23,7 @@ use crate::dead_letter::DeadLetters;
 use crate::destination::AppendError;
 use crate::destination::{Destination, LakeTable};
 use crate::error::{Error, PushError, Result, WaitError, panic_message};
+use crate::functions::{Commits, Follower, Tables, follow};
 use crate::gauge::{Gauge, Share};
 use crate::payload::Batch;
 use crate::prepare::{Accepted, Steps};
@@ -80,6 +82,8 @@ struct Shared {
     gauge: Arc<Gauge>,
     in_flight: Arc<InFlight>,
     counters: Arc<Counters>,
+    /// Resolve once the functions have seen everything.
+    functions: Mutex<Vec<JoinHandle<()>>>,
     #[cfg(feature = "kinesis")]
     place: Place,
 }
@@ -168,6 +172,77 @@ fn ended(worker: JoinHandle<Result<(), String>>) -> Ended {
     ended.boxed().shared()
 }
 
+impl Shared {
+    fn functions(&self) -> MutexGuard<'_, Vec<JoinHandle<()>>> {
+        self.functions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts the functions of `config` beside the commits to `table`.
+    fn start_functions(
+        self: &Arc<Self>,
+        lake: &Lake,
+        config: &Config,
+        table: &Table,
+        commits: &Arc<Commits>,
+    ) -> Result<()> {
+        let (ended, is_ended) = watch::channel(false);
+        let worker = self.ended.clone();
+        tokio::spawn(async move {
+            // The reason is for `close`.
+            let _ = worker.await;
+            ended.send_replace(true);
+            // Whoever subscribes later sees it, too.
+            ended.closed().await;
+        });
+        for function in &config.functions {
+            let shared = Arc::downgrade(self);
+            let follower = Follower {
+                lake: lake.clone(),
+                tables: Tables::of(config, function)?,
+                function: function.clone(),
+                counters: self.counters.clone(),
+                commits: commits.clone(),
+                status: self.counters.function(&function.name),
+                table: table.clone(),
+                complete_until: Arc::new(move || Weak::upgrade(&shared).map(|shared| shared.complete_until())),
+                ended: is_ended.clone(),
+            };
+            self.functions().push(tokio::spawn(follow(follower)));
+        }
+        Ok(())
+    }
+
+    async fn functions_end(&self) {
+        let running = std::mem::take(&mut *self.functions());
+        let stop: Vec<_> = running.iter().map(JoinHandle::abort_handle).collect();
+        // Whoever stops waiting stops them.
+        let _stop = AbortOnDrop(stop);
+        future::join_all(running).await;
+    }
+
+    /// Everything that arrived until this time (µs) is committed, and what arrives from now on gets a later one.
+    fn complete_until(&self) -> i64 {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        // A batch is held before it gets its time, which needs the lock.
+        if self.gauge.held().batches > 0 {
+            return self.counters.committed_until.load(Ordering::Acquire);
+        }
+        let now = chrono::Utc::now().timestamp_micros();
+        let Some(queue) = queue.as_mut() else { return now };
+        queue.last_received = next_time(queue.last_received, now);
+        queue.last_received
+    }
+}
+
+/// Stops tasks when it is dropped. That does nothing to those that have ended.
+struct AbortOnDrop(Vec<AbortHandle>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.iter().for_each(AbortHandle::abort);
+    }
+}
+
 impl Pipeline {
     /// Opens the lake at `config.warehouse` and starts the pipeline.
     pub async fn open(config: Config) -> Result<Self> {
@@ -180,8 +255,14 @@ impl Pipeline {
         let table = open_table(lake, &config.outputs.table).await?;
         let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
         let when_replaced = config.outputs.table.when_replaced;
+        let commits = (!config.functions.is_empty()).then(Arc::<Commits>::default);
         let destination = LakeTable::new(table.clone(), when_replaced, counters.clone());
-        Self::start(lake, config, &table, Arc::new(destination), counters).await
+        let destination = Arc::new(destination.with_commits(commits.clone()));
+        let pipeline = Self::start(lake, config.clone(), &table, destination, counters).await?;
+        if let Some(commits) = commits {
+            pipeline.shared.start_functions(lake, &config, &table, &commits)?;
+        }
+        Ok(pipeline)
     }
 
     /// Starts the pipeline for `table`, with its rows appended to `destination`.
@@ -255,6 +336,7 @@ impl Pipeline {
             gauge,
             in_flight: Arc::default(),
             counters,
+            functions: Mutex::default(),
             #[cfg(feature = "kinesis")]
             place,
         };
@@ -307,12 +389,14 @@ impl Pipeline {
         // Once the worker has ended, the commits are done. The flushes are for readers' shortcuts, and maintenance
         // makes new ones.
         let rest = async {
+            self.shared.functions_end().await;
             timelake::flush().await;
             self.shared.maintained.clone().await;
             timelake::flush().await;
         };
         let ended = within(limit, self.shared.ended.clone(), rest).await;
         self.shared.maintenance.abort();
+        self.shared.functions().iter().for_each(JoinHandle::abort);
         match ended {
             Some(Ok(())) => {}
             Some(Err(Failed::Stopped(why))) => return Err(Error::Stopped(why.to_string())),
