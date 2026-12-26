@@ -1673,9 +1673,9 @@ fn batches_of_a_commit_that_pipelines_shared_come_again() {
                     )];
                     let lake = Lake::open(&dir.path().display().to_string(), options.into()).unwrap();
                     let goes_on = queue != "on" && queue != "one-by-one";
-                    let fault = if goes_on { Fault::None } else { Fault::HangAfter };
                     let mut all = vec![];
                     for _ in 0..6 {
+                        let fault = if goes_on { Fault::None } else { Fault::HangAfter };
                         all.push(start_faulty_in(&lake, config(&dir), fault).await);
                     }
                     let one = async |n: u32, (pipeline, table): &(Pipeline, Arc<Faulty>)| {
