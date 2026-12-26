@@ -111,7 +111,7 @@
     "default": {
       "value": "1h"
     },
-    "description": "Inline maintenance rewrites a partition whole (sorted, duplicates removed) once the table holds data newer than the partition's end by this much and the partition has two small files, whether the append touched it or not. `off` leaves it to the size tiers.",
+    "description": "Inline maintenance rewrites a partition whole (sorted, duplicates removed) once the table holds data newer than the partition's end by this much and the partition has two small files, whether the append touched it or not. Rows from the future count as rows of now. `off` leaves it to the size tiers.",
     "kind": "duration or off",
     "levels": ["table", "call"],
     "name": "compact-cold-after",
@@ -346,6 +346,18 @@
     "property": "timelake.expired-file-retention",
     "since": "0.8.0",
     "sql": "timelake.expired_file_retention"
+  },
+  {
+    "default": {
+      "value": "off"
+    },
+    "description": "How far ahead of the writer's clock the time of an appended row may be. An append with a later row writes nothing and ends with an error that names the row's time; an ingest pipeline puts such a record into its dead-letter table and stores the others. `off` takes every time. If it isn't set, appends take every time, and ingest pipelines that can reject a record alone take times up to one day ahead: tables of forecasts need a longer time or `off`. Rows that are in the table stay.",
+    "kind": "duration or off",
+    "levels": ["table"],
+    "name": "max-time-ahead",
+    "property": "timelake.max-time-ahead",
+    "since": "0.8.0",
+    "sql": "timelake.max_time_ahead"
   },
   {
     "default": {
