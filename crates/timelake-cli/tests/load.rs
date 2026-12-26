@@ -368,3 +368,60 @@ fn a_file_that_says_too_little_is_an_error() {
     assert!(out.contains("appended 0 rows"), "{out}");
     assert_eq!(place.rows("SELECT count(*) FROM a.b"), ["0"]);
 }
+
+/// The rows of `device`, a reading a minute, with `value`.
+fn history(device: &str, minutes: usize, value: &str) -> String {
+    let row = |i: usize| format!("2026-01-05T{:02}:{:02}:00Z,{device},{value}\n", i / 60, i % 60);
+    "time,device,value\n".to_owned() + &(0..minutes).map(row).collect::<String>()
+}
+
+/// `load` shows its rows at once at the end, goes on where it stopped, and doesn't load the same files twice. The table's
+/// rows count, unless it is told otherwise.
+#[test]
+fn history_is_loaded_once_and_at_once() {
+    let place = Place::new();
+    let live = place.file("live.csv", &history("pump-1", 10, "1.5"));
+    place.run(&[&["import", "iot.r", &live, "--series-key", "device"], &TIME]);
+    let files =
+        [place.file("a.csv", &history("pump-1", 60, "2.5")), place.file("b.csv", &history("pump-2", 60, "3.5"))];
+    let load = ["load", "iot.r", &files[0], &files[1], "--rows-per-part", "50"];
+    let count = "SELECT device, count(*), sum(value) FROM iot.r GROUP BY device ORDER BY device";
+
+    let (out, _) = place.run(&[&load, &["--id", "x", "--no-publish"]]);
+    assert!(out.contains("120 rows are ready: publish them with timelake load iot.r --id x"), "{out}");
+    assert_eq!(place.rows(count), ["pump-1,10,15.0"]);
+    let (out, _) = place.run(&[&["loads", "iot.r"]]);
+    assert!(out.contains("x: 3 parts, 120 rows"), "{out}");
+    let (out, err) = place.run(&[&load, &["--id", "x"]]);
+    assert_eq!(err.matches("(there already)").count(), 3, "{err}");
+    assert!(out.contains("loaded 110 rows in 1 files") && out.contains("left out 10 rows"), "{out}");
+    assert_eq!(place.rows(count), ["pump-1,60,140.0", "pump-2,60,210.0"]);
+
+    // The same files under the id that is made of them: a load of its own, and all of its rows are there already.
+    let (out, _) = place.run(&[&load]);
+    assert!(out.contains("loaded 0 rows"), "{out}");
+    let (out, _) = place.run(&[&load]);
+    assert!(out.contains("is in the table already"), "{out}");
+    let (out, _) = place.run(&[&load, &["--on-conflict", "loaded"]]);
+    assert!(out.contains("loaded 120 rows"), "{out}");
+    assert_eq!(place.rows(count), ["pump-1,60,150.0", "pump-2,60,210.0"]);
+}
+
+/// Parts of files that have changed since aren't published along with those of the files as they are now.
+#[test]
+fn a_load_of_changed_files_is_not_published() {
+    let place = Place::new();
+    let live = place.file("live.csv", &history("pump-1", 10, "1.5"));
+    place.run(&[&["import", "iot.r", &live, "--series-key", "device"], &TIME]);
+    let file = place.file("a.csv", &history("pump-2", 60, "2.5"));
+    place.run(&[&["load", "iot.r", &file, "--id", "x", "--no-publish"]]);
+    place.file("a.csv", &history("pump-2", 50, "2.5"));
+    let error = place.error(&[&["load", "iot.r", &file, "--id", "x"]]);
+    assert!(error.contains("also has parts of other files (1)"), "{error}");
+    let (out, err) = place.run(&[&["loads", "iot.r", "--discard", "x"]]);
+    assert!(err.contains("discarded x") && out.contains("no open loads"), "{out}{err}");
+    let (out, _) = place.run(&[&["load", "iot.r", &file, "--id", "x"]]);
+    assert!(out.contains("loaded 50 rows"), "{out}");
+    let error = place.error(&[&["load", "iot.r", "--id", "y"]]);
+    assert!(error.contains("there is no load \"y\""), "{error}");
+}
