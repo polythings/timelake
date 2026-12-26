@@ -202,7 +202,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Rollups: 0.7.0 could give the first or last value of the wrong series for a query over several, such as
   `last_value(temp ORDER BY time)` grouped by `time_bucket` alone, if the rollup is per series: it doesn't tell which of
   them read last within a bucket. Such queries read the raw rows now, which takes longer. A rollup of first or last values
-  that groups by fewer columns than another rollup of the same table can have wrong values stored: create it again.
+  that groups by fewer columns than another rollup of the same table can have wrong values stored. Drop all such rollups of
+  the table first, then create them again: a rollup is computed from a narrower one if it can be.
 - A `decimal` column compared with a number such as `1234567.89` missed equal rows without an error, with `=`, `IN`, and
   `BETWEEN`, and `>` found a row that is equal ([#541](https://github.com/polythings/timelake/issues/541)). Such a number
   is a `double` for DataFusion, whose cast to a decimal has other last digits. It's now compared as it's written, up to
