@@ -26,7 +26,7 @@ def connect(place: Place) -> duckdb.DuckDBPyConnection:
     if place.s3:
         con.execute(
             f"CREATE SECRET (TYPE paimon, PROVIDER config, KEY_ID '{place.s3.key}', SECRET '{place.s3.secret}', "
-            f"ENDPOINT '{place.s3.url}', REGION '{place.s3.region}')"
+            f"ENDPOINT '{place.s3.url}', REGION '{place.s3.region}', PATH_STYLE_ACCESS true, SCOPE '{place.root}')"
         )
     return con
 
