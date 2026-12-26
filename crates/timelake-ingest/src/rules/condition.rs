@@ -7,9 +7,9 @@ use timelake::arrow::datatypes::DataType;
 use timelake::datafusion::common::DFSchema;
 use timelake::datafusion::common::tree_node::TreeNode;
 use timelake::datafusion::error::DataFusionError;
-use timelake::datafusion::execution::session_state::SessionState;
 use timelake::datafusion::logical_expr::{Expr, ExprSchemable, Volatility};
 use timelake::datafusion::physical_expr::PhysicalExpr;
+use timelake::{Error, Session};
 
 /// A condition on the columns of a row.
 #[derive(Debug)]
@@ -20,19 +20,30 @@ pub(super) struct Condition {
 
 impl Condition {
     /// The condition `sql` on rows of `schema`.
-    pub(super) fn new(state: &SessionState, schema: &DFSchema, sql: &str) -> Result<Self, String> {
+    pub(super) fn new(session: &Session, schema: &DFSchema, sql: &str) -> Result<Self, String> {
         let failed = |e: DataFusionError| format!("{sql:?}: {}", e.strip_backtrace());
-        let expr = state.create_logical_expr(sql, schema).map_err(failed)?;
+        let expr = session.expression(sql, schema).map_err(|e| match e {
+            Error::DataFusion(e) => failed(e),
+            e => format!("{sql:?}: {e}"),
+        })?;
         if let Some(function) = changing_function(&expr) {
             return Err(format!(
                 "{sql:?}: {function} gives another result each time, and a rule is about the times and values of rows"
             ));
         }
-        let physical = state.create_physical_expr(expr.clone(), schema).map_err(failed)?;
+        let physical = session.context().state().create_physical_expr(expr.clone(), schema).map_err(failed)?;
         match expr.get_type(schema).map_err(failed)? {
             DataType::Boolean => Ok(Self { expr, physical }),
             other => Err(format!("{sql:?} is a value of the type {other}, not a condition")),
         }
+    }
+
+    /// The condition `sql` in a session of its own, for tests.
+    #[cfg(test)]
+    pub(super) fn alone(schema: &DFSchema, sql: &str) -> Result<Self, String> {
+        let folder = tempfile::tempdir().unwrap();
+        let lake = timelake::Lake::open(folder.path().to_str().unwrap(), std::collections::HashMap::new()).unwrap();
+        Self::new(&Session::new(lake), schema, sql)
     }
 
     /// The columns it is about.
@@ -90,8 +101,7 @@ fn changing_function(expr: &Expr) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use timelake::arrow::array::{Array, Int64Array, StringArray};
-    use timelake::datafusion::prelude::SessionContext;
+    use timelake::arrow::array::{Array, Decimal128Array, Int64Array, StringArray};
 
     use super::*;
 
@@ -104,7 +114,7 @@ mod tests {
 
     fn condition(sql: &str) -> Result<Condition, String> {
         let schema = DFSchema::try_from(rows().schema()).unwrap();
-        Condition::new(&SessionContext::new().state(), &schema, sql)
+        Condition::alone(&schema, sql)
     }
 
     /// A row the condition fails on counts for nothing, and takes no other row with it.
@@ -121,6 +131,26 @@ mod tests {
         assert_eq!(evaluate("8 / n > 2", &rows().slice(1, 1)), (vec![None], 1));
         assert_eq!(evaluate("8 / n > 2", &rows().slice(0, 0)), (vec![], 0));
         assert_eq!(evaluate("true", &rows()).0.len(), rows().column(0).len());
+    }
+
+    /// As in a query, and not as the `double` nearest to it (#541).
+    #[test]
+    fn a_decimal_is_compared_with_the_number_as_it_is_written() {
+        let schema = timelake::parse_schema("price: decimal(10,2)").unwrap();
+        let prices = Decimal128Array::from(vec![123_456_788, 123_456_789, 123_456_790]);
+        let prices = prices.with_precision_and_scale(10, 2).unwrap();
+        let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(prices)]).unwrap();
+        let schema = DFSchema::try_from(schema).unwrap();
+        for (sql, expected) in [
+            ("price = 1234567.89", [false, true, false]),
+            ("price > 1234567.89", [false, false, true]),
+            ("price <= 1234567.89", [true, true, false]),
+            ("price > 1234567.885", [false, true, true]),
+            ("1234567.89 NOT IN (price)", [true, false, true]),
+        ] {
+            let (found, failed) = Condition::alone(&schema, sql).unwrap().evaluate(&rows);
+            assert_eq!((found, failed), (BooleanArray::from(expected.to_vec()), 0), "{sql}");
+        }
     }
 
     #[test]

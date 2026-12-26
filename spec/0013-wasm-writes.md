@@ -71,3 +71,6 @@ Append to and maintain tables from Cloudflare Workers and other JavaScript runti
 - 2026-12-25: whole numbers, decimals, dates, and times in JavaScript objects reach the shared write path as text, which
   reads them exactly or not at all. Before, `1.7` for a `bigint` was stored as 1, and times lost their microseconds
   (#464). A time that is a number in quotes stays an error, since nobody knows whether it counts seconds.
+- 2026-12-25: on lakekit 0.1.2. PyIceberg and DuckDB couldn't read the manifests of 0.1.1, which no release of Timelake
+  had ([#540](https://github.com/polythings/timelake/issues/540)). A test reads the table with both after every commit of
+  this writer, alone and in turns with the engine.

@@ -1,18 +1,28 @@
-//! What one rule finds in one series, reading after reading.
+//! What one rule finds in one series or group, row after row.
 
 use timelake_format::contract::duration_micros;
 
-use crate::config::{FlatlineRule, RangeRule, RateRule, SqlRule};
+use super::telling::Joined;
+use super::waits::Waits;
+use crate::config::{ExpectedRule, FlatlineRule, RangeRule, RateRule, SqlRule, TooOftenRule};
 
-/// What a rule remembers of a series.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// What a rule remembers of a series, or of a group of them.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Memory {
-    /// Since when the rule's condition holds (µs), if it does.
+    /// Since when the rule's condition holds (µs), if it does. Of an expected row, since when it is waited for.
     pub since: Option<i64>,
-    /// Whether there was an event about it.
+    /// Whether the rule has found an incident that hasn't ended.
     pub raised: bool,
+    /// How many rows it has counted since then.
+    pub rows: i64,
     /// The reading that the next one is compared with: the last one, or the first with the same value.
     pub before: Option<Reading>,
+    /// The time of the newest event (µs), as long as another one could have the same.
+    pub newest_event: Option<i64>,
+    /// Of a rule that counts rows or waits for them.
+    pub waits: Option<Box<Waits>>,
+    /// Of a rule with `min_interval`.
+    pub joined: Option<Box<Joined>>,
 }
 
 /// A value and its time (µs).
@@ -31,23 +41,66 @@ pub(super) enum Seen {
         when: bool,
         clear: bool,
     },
+    /// Whether it is one of the rows that are counted.
+    Counted(bool),
+    /// Whether it begins a wait, is what is waited for, and ends the wait without that.
+    Answer {
+        start: bool,
+        expect: bool,
+        abort: bool,
+    },
 }
 
-/// An incident that begins or ends.
+/// Why there is an event at its time: the column `reason`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reason {
+    /// A row shows it.
+    Rows,
+    /// The time for it is over.
+    Overdue,
+    /// A row says that what is expected won't come.
+    Aborted,
+    /// It had to wait for `min_interval`.
+    Delay,
+    /// The series is forgotten, or isn't in the table any more.
+    Forgotten,
+}
+
+impl Reason {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Rows => "rows",
+            Self::Overdue => "overdue",
+            Self::Aborted => "aborted",
+            Self::Delay => "delay",
+            Self::Forgotten => "forgotten",
+        }
+    }
+}
+
+/// An incident that begins or ends. Times are in µs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Change {
     pub raised: bool,
-    /// When the condition began to hold (µs).
+    pub time: i64,
+    /// When the condition began to hold.
     pub since: i64,
+    /// The end of the span that this is about, which isn't in it.
+    pub until: i64,
+    /// How many rows the rule has counted in the span, if it counts any.
+    pub rows: Option<i64>,
+    pub reason: Reason,
 }
 
-/// A rule on readings, in the units of the readings' times.
+/// What a rule compares, in the units of the rows' times.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Check {
-    Range { min: f64, max: f64, hysteresis: f64, held_for: i64 },
+    Range { min: f64, max: f64, hysteresis: f64, held_for: i64, count: u32 },
     Rate { max: f64, per: i64 },
     Flatline { tolerance: f64, held_for: i64 },
-    Sql { held_for: i64 },
+    Sql { held_for: i64, count: u32 },
+    TooOften { count: u32, within: i64 },
+    Expected { within: i64 },
 }
 
 impl From<&RangeRule> for Check {
@@ -57,6 +110,7 @@ impl From<&RangeRule> for Check {
             max: rule.max.unwrap_or(f64::INFINITY),
             hysteresis: rule.hysteresis,
             held_for: duration_micros(rule.held_for),
+            count: rule.count,
         }
     }
 }
@@ -75,7 +129,19 @@ impl From<&FlatlineRule> for Check {
 
 impl From<&SqlRule> for Check {
     fn from(rule: &SqlRule) -> Self {
-        Self::Sql { held_for: duration_micros(rule.held_for) }
+        Self::Sql { held_for: duration_micros(rule.held_for), count: rule.count }
+    }
+}
+
+impl From<&TooOftenRule> for Check {
+    fn from(rule: &TooOftenRule) -> Self {
+        Self::TooOften { count: rule.count, within: duration_micros(rule.within) }
+    }
+}
+
+impl From<&ExpectedRule> for Check {
+    fn from(rule: &ExpectedRule) -> Self {
+        Self::Expected { within: duration_micros(rule.within) }
     }
 }
 
@@ -88,27 +154,63 @@ struct Holds {
 }
 
 impl Check {
-    /// What the row at `time`, later than every one before, changes. `NaN` says nothing. Only the
-    /// times of rows count, not the clock, so the same rows always give the same changes.
-    pub(super) fn next(self, memory: &mut Memory, time: i64, seen: Seen) -> Option<Change> {
+    /// What the row at `time` changes, which the rules look at when the clock says `now`. Adds it to `changes`.
+    /// `NaN` says nothing. Only the times of rows count, and not the clock, so the same rows always give the
+    /// same changes.
+    pub(super) fn next(self, memory: &mut Memory, time: i64, seen: Seen, now: i64, changes: &mut Vec<Change>) {
+        match (self, seen) {
+            (Self::TooOften { count, within }, Seen::Counted(true)) => {
+                Waits::count(memory, time, count as usize, within, now, changes);
+            }
+            (Self::Expected { within }, Seen::Answer { start, expect, abort }) => {
+                Waits::answer(memory, time, [start, expect, abort], within, now, changes);
+            }
+            _ => changes.extend(self.compare(memory, time, seen)),
+        }
+    }
+
+    fn compare(self, memory: &mut Memory, time: i64, seen: Seen) -> Option<Change> {
         let Holds { since, clear } = self.holds(memory, time, seen)?;
+        // In a group, a row can be older than those before it. No span ends before it begins.
+        let until = memory.since.map_or(time, |since| since.max(time)).saturating_add(1);
+        let change =
+            |raised, since, rows| Some(Change { raised, time, since, until, rows: Some(rows), reason: Reason::Rows });
         if memory.raised {
+            memory.rows += 1;
             if !clear || since.is_some() {
                 return None;
             }
             memory.raised = false;
-            return Some(Change { raised: false, since: memory.since.take().unwrap_or(time) });
+            return change(false, memory.since.take().unwrap_or(time), std::mem::take(&mut memory.rows));
         }
-        memory.since = since.map(|since| memory.since.unwrap_or(since));
-        let since = memory.since?;
-        memory.raised = time.saturating_sub(since) >= self.held_for();
-        memory.raised.then_some(Change { raised: true, since })
+        let Some(since) = since else {
+            (memory.since, memory.rows) = (None, 0);
+            return None;
+        };
+        // The first of the same values counts too, and only the second one shows that they are the same.
+        let first = if matches!(self, Self::Flatline { .. }) { 2 } else { 1 };
+        memory.rows = if memory.since.is_some() { memory.rows + 1 } else { first };
+        let known = memory.since.get_or_insert(since);
+        if self.held_for() == 0 {
+            // Only the number of rows counts, and not in which order they come.
+            *known = since.min(*known);
+        }
+        let since = *known;
+        memory.raised = time.saturating_sub(since) >= self.held_for() && memory.rows >= self.count();
+        if memory.raised { change(true, since, memory.rows) } else { None }
     }
 
     fn held_for(self) -> i64 {
         match self {
-            Self::Range { held_for, .. } | Self::Flatline { held_for, .. } | Self::Sql { held_for } => held_for,
-            Self::Rate { .. } => 0,
+            Self::Range { held_for, .. } | Self::Flatline { held_for, .. } | Self::Sql { held_for, .. } => held_for,
+            Self::Rate { .. } | Self::TooOften { .. } | Self::Expected { .. } => 0,
+        }
+    }
+
+    fn count(self) -> i64 {
+        match self {
+            Self::Range { count, .. } | Self::Sql { count, .. } => count.into(),
+            _ => 0,
         }
     }
 
@@ -117,9 +219,8 @@ impl Check {
             (Self::Sql { .. }, Seen::Condition { when, clear }) => {
                 return Some(Holds { since: when.then_some(time), clear });
             }
-            (Self::Sql { .. }, Seen::Value(_)) | (_, Seen::Condition { .. }) => return None,
-            (_, Seen::Value(value)) if value.is_nan() => return None,
-            (_, Seen::Value(value)) => value,
+            (_, Seen::Value(value)) if !value.is_nan() => value,
+            _ => return None,
         };
         let outcome = |holds: bool, clear| Some(Holds { since: holds.then_some(time), clear });
         match self {
@@ -127,6 +228,10 @@ impl Check {
                 outcome(value < min || value > max, value >= min + hysteresis && value <= max - hysteresis)
             }
             Self::Rate { max, per } => {
+                // In a group, a row can be older than the last one. There is no rate between the two.
+                if memory.before.is_some_and(|before| time <= before.time) {
+                    return None;
+                }
                 let before = memory.before.replace(Reading { time, value })?;
                 #[expect(clippy::cast_precision_loss, reason = "a time between readings, compared with a limit")]
                 let steps = time.saturating_sub(before.time) as f64 / per as f64;
@@ -144,7 +249,7 @@ impl Check {
                 memory.before = Some(Reading { time, value });
                 outcome(false, true)
             }
-            Self::Sql { .. } => None,
+            Self::Sql { .. } | Self::TooOften { .. } | Self::Expected { .. } => None,
         }
     }
 }
@@ -162,9 +267,21 @@ mod tests {
         let mut events = vec![];
         for (second, value) in (0..).zip(values) {
             // What is remembered has to survive being stored at any time.
-            memory = stored(memory);
-            if let Some(Change { raised, since }) = check.next(&mut memory, second * SECOND, Seen::Value(*value)) {
-                events.push(format!("{second}: {}{}", if raised { '+' } else { '-' }, since / SECOND));
+            memory = stored(&memory);
+            let mut changes = vec![];
+            check.next(&mut memory, second * SECOND, Seen::Value(*value), 0, &mut changes);
+            for Change { raised, since, rows, until, .. } in changes {
+                let (sign, since) = (if raised { '+' } else { '-' }, since / SECOND);
+                events.push(format!("{second}: {sign}{since}"));
+                // Every value is a row that counts.
+                let counted = values.iter().take(usize::try_from(second + 1).unwrap()).filter(|v| !v.is_nan());
+                let from = usize::try_from(since).unwrap();
+                let before = values.iter().take(from).filter(|v| !v.is_nan()).count();
+                let counted = i64::try_from(counted.count() - before).unwrap();
+                // Between two infinite values there is no rate.
+                let has_rates = values.iter().all(|value| !value.is_infinite());
+                assert!(rows == Some(counted) || matches!(check, Check::Rate { .. }) && !has_rates, "{events:?}");
+                assert_eq!(until, second * SECOND + 1);
             }
         }
         events
@@ -172,7 +289,8 @@ mod tests {
 
     #[test]
     fn a_range_is_cleared_inside_of_the_hysteresis() {
-        let check = |min, max, hysteresis, seconds| Check::Range { min, max, hysteresis, held_for: seconds * SECOND };
+        let check =
+            |min, max, hysteresis, seconds| Check::Range { min, max, hysteresis, held_for: seconds * SECOND, count: 1 };
         let over = check(f64::NEG_INFINITY, 80.0, 5.0, 0);
         // 80 itself is fine, and so is 75 to clear.
         assert_eq!(events(over, &[80.0, 81.0, 79.0, 90.0, 75.1, 75.0, 79.0, 82.0]), ["1: +1", "5: -1", "7: +7"]);
@@ -188,15 +306,64 @@ mod tests {
     }
 
     #[test]
+    fn several_readings_in_a_row_have_to_be_outside() {
+        let check = |count, seconds| Check::Range {
+            min: f64::NEG_INFINITY,
+            max: 80.0,
+            hysteresis: 5.0,
+            held_for: seconds * SECOND,
+            count,
+        };
+        // A value that is only inside of the limit breaks the run, and one that says nothing doesn't.
+        let values = [90.0, 90.0, 79.0, 90.0, f64::NAN, 90.0, 90.0, 79.0, 70.0, 90.0];
+        assert_eq!(events(check(3, 0), &values), ["6: +3", "8: -3"]);
+        assert_eq!(events(check(1, 0), &values), ["0: +0", "8: -0", "9: +9"]);
+        // With a time, both have to be true.
+        assert_eq!(events(check(2, 3), &[90.0; 5]), ["3: +0"]);
+        assert_eq!(events(check(4, 1), &[90.0; 5]), ["3: +0"]);
+    }
+
+    /// The rows of a group come in any order, and `count` without `for` says nothing about their times.
+    #[test]
+    fn readings_that_come_out_of_order_count_too() {
+        let next = |check: Check, rows: &[(i64, f64)]| {
+            let (mut memory, mut changes) = (Memory::default(), vec![]);
+            for (time, value) in rows {
+                check.next(&mut memory, *time, Seen::Value(*value), 0, &mut changes);
+            }
+            let line = |Change { raised, time, since, until, .. }| (raised, time, since, until);
+            changes.into_iter().map(line).collect::<Vec<_>>()
+        };
+        let check = |held_for| Check::Range { min: f64::NEG_INFINITY, max: 80.0, hysteresis: 0.0, held_for, count: 2 };
+        // No span ends before it begins.
+        assert_eq!(next(check(0), &[(100, 90.0), (50, 90.0)]), [(true, 50, 50, 101)]);
+        assert_eq!(next(check(0), &[(50, 90.0), (100, 90.0), (40, 20.0)])[1..], [(false, 40, 50, 51)]);
+        // The row between the two could have ended it, so nothing says that it held for that long.
+        assert_eq!(next(check(5), &[(100, 90.0), (50, 90.0), (104, 90.0)]), []);
+        assert_eq!(next(check(5), &[(100, 90.0), (50, 90.0), (105, 90.0)]), [(true, 105, 100, 106)]);
+    }
+
+    #[test]
     fn a_rate_is_the_change_from_one_reading_to_the_next() {
         let check = Check::Rate { max: 60.0, per: 60 * SECOND };
         assert_eq!(events(check, &[5.0, 6.0, 7.1, 6.0, 5.5, 5.5, 3.0]), ["2: +2", "4: -2", "6: +6"]);
         assert_eq!(events(check, &[0.0, f64::INFINITY, f64::INFINITY, 0.0, 0.0]), ["1: +1", "4: -1"]);
         // The time between them counts, not that they follow each other.
         let mut memory = Memory::default();
-        assert_eq!(check.next(&mut memory, 0, Seen::Value(0.0)), None);
-        assert_eq!(check.next(&mut memory, 20 * SECOND, Seen::Value(20.0)), None);
-        assert_eq!(check.next(&mut memory, 39 * SECOND, Seen::Value(40.0)).map(|c| c.raised), Some(true));
+        let mut raises = |second, value| {
+            let mut changes = vec![];
+            check.next(&mut memory, second * SECOND, Seen::Value(value), 0, &mut changes);
+            changes.iter().any(|change| change.raised)
+        };
+        assert!(!raises(0, 0.0) && !raises(20, 20.0) && raises(39, 40.0));
+        // In a group, readings of several series come together, and not always in order.
+        memory = Memory::default();
+        let mut raises = |second, value| {
+            let mut changes = vec![];
+            check.next(&mut memory, second * SECOND, Seen::Value(value), 0, &mut changes);
+            !changes.is_empty()
+        };
+        assert!(!raises(10, 5.0) && !raises(10, 90.0) && !raises(9, 90.0) && !raises(11, 5.5));
     }
 
     #[test]
@@ -214,14 +381,18 @@ mod tests {
 
     #[test]
     fn a_condition_can_have_another_one_that_clears_it() {
-        let check = Check::Sql { held_for: 0 };
+        let check = Check::Sql { held_for: 0, count: 1 };
         let mut memory = Memory::default();
-        let mut next = |time, when, clear| check.next(&mut memory, time, Seen::Condition { when, clear });
+        let mut next = |time, when, clear| {
+            let mut changes = vec![];
+            check.next(&mut memory, time, Seen::Condition { when, clear }, 0, &mut changes);
+            changes.into_iter().map(|change| (change.raised, change.since)).next()
+        };
         assert_eq!(next(1, false, true), None);
-        assert_eq!(next(2, true, false), Some(Change { raised: true, since: 2 }));
+        assert_eq!(next(2, true, false), Some((true, 2)));
         assert_eq!(next(3, false, false), None);
         // Both at once: it still holds.
         assert_eq!(next(4, true, true), None);
-        assert_eq!(next(5, false, true), Some(Change { raised: false, since: 2 }));
+        assert_eq!(next(5, false, true), Some((false, 2)));
     }
 }

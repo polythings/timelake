@@ -8,7 +8,7 @@
 
 use arrow::array::types::{Decimal128Type, Decimal256Type, DecimalType};
 use arrow::datatypes::{DataType, i256};
-use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::config::ConfigOptions;
 use datafusion::error::Result as DfResult;
@@ -27,8 +27,16 @@ impl AnalyzerRule for DecimalLiterals {
     }
 
     fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> DfResult<LogicalPlan> {
+        let mut any = false;
+        plan.apply_with_subqueries(|node| {
+            any = has_double(node)?;
+            Ok(if any { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+        })?;
+        if !any {
+            return Ok(plan);
+        }
         plan.transform_up_with_subqueries(|plan| {
-            if !plan.expressions().iter().any(has_double) {
+            if !has_double(&plan)? {
                 return Ok(Transformed::no(plan));
             }
             let mut schema = merge_schema(&plan.inputs());
@@ -47,7 +55,7 @@ impl AnalyzerRule for DecimalLiterals {
 }
 
 /// `expr`, on rows of `schema`, with the `double` literals that it compares with decimals as decimals.
-fn decimal_literals(expr: Expr, schema: &DFSchema) -> DfResult<Transformed<Expr>> {
+pub(super) fn decimal_literals(expr: Expr, schema: &DFSchema) -> DfResult<Transformed<Expr>> {
     expr.transform_up(|mut expr| {
         let changed = match &mut expr {
             Expr::BinaryExpr(e) if is_comparison(e.op) => compare(&mut e.left, vec![&mut *e.right], schema),
@@ -100,8 +108,14 @@ fn double(expr: &Expr) -> Option<f64> {
     }
 }
 
-fn has_double(expr: &Expr) -> bool {
-    expr.exists(|e| Ok(matches!(e, Expr::Literal(ScalarValue::Float64(Some(_)), _)))).unwrap_or(true)
+/// Whether there is a `double` literal in the expressions of `node`.
+fn has_double(node: &LogicalPlan) -> DfResult<bool> {
+    let mut found = false;
+    node.apply_expressions(|expr| {
+        found = expr.exists(|e| Ok(matches!(e, Expr::Literal(ScalarValue::Float64(Some(_)), _))))?;
+        Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
+    })?;
+    Ok(found)
 }
 
 /// How many digits decimals have.
