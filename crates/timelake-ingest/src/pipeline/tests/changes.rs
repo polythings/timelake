@@ -313,15 +313,21 @@ async fn a_pipeline_has_a_limit_for_times_unless_the_table_says_another() {
     }
 }
 
-/// If the processors need every record of a batch, one that is too far ahead takes the others with it, as any other bad
-/// record does. All of them are counted.
+/// If the processors need every record of a batch, one that is too far ahead would take the others with it. So only a limit
+/// that the table sets counts there, also one that is as long as the pipeline's own.
 #[tokio::test]
-async fn a_batch_that_is_read_as_a_whole_is_rejected_for_a_time_too() {
+async fn a_batch_that_is_read_as_a_whole_is_rejected_for_a_time_only_if_the_table_says_so() {
     let query =
         "processors: [{sql: 'SELECT max(time) AS time, device, max(value) AS value FROM batch GROUP BY device'}]";
     let dir = TempDir::new().unwrap();
     let pipeline = Pipeline::open(config(&dir, query)).await.unwrap();
-    let done = commit(&pipeline, ndjson(&[record("a", 1), from_the_future("b")])).await;
+    let batch = || ndjson(&[record("a", 1), from_the_future("b")]);
+    let done = commit(&pipeline, batch()).await;
+    assert_eq!((done.rows, done.rejected, pipeline.stats().rejected_ahead), (2, 0, 0), "{done:?}");
+
+    set_max_time_ahead(&dir, Some("1d")).await;
+    commit(&pipeline, ndjson(&[record("a", 2)])).await;
+    let done = commit(&pipeline, batch()).await;
     assert_eq!((done.rows, done.rejected, pipeline.stats().rejected_ahead), (0, 2, 2), "{done:?}");
     pipeline.close(LONG).await.unwrap();
 }

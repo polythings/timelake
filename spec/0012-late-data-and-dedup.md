@@ -63,7 +63,8 @@ and no retention drops it before.
   stores the others. Without the setting it has a limit of one day, since nothing is refused or lost by it: a wrong clock is
   the more common case, and the record can be sent again. The setting of the table wins, whether it is less, more, or
   `off`. The records have a counter of their own (`rejected_ahead_records_total`), so that a table of forecasts whose
-  owner doesn't know of the limit is noticed.
+  owner doesn't know of the limit is noticed. If the processors need every record of a batch, only a limit that the table
+  sets counts: the pipeline's own would reject the data of all devices for the clock of one.
 - **The clock** is the one of the machine that ingests, or the stream's, if that says when it got a record. The pipeline
   checks when it reads a batch, against the time of its arrival, and tells the append that it has
   (`AppendOptions::times_checked`). An append that checked again could refuse a row that passed, after a change of the

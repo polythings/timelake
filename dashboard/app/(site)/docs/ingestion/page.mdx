@@ -286,7 +286,9 @@ If the pipeline or an input can’t go on, for example because [the table was dr
 
 ## Times ahead of the clock
 
-A device with a wrong clock can send a time that is years ahead. If such a row were stored, it would be the newest of its device until that time has come, and hide the readings after it from [latest-row queries](/docs/cli#latest) and [rules](#rules). So a pipeline takes no record whose time is **more than one day ahead of the clock**. It becomes a [dead letter](#dead-letters), and the other records of its batch are stored, unless the [processors need every record of a batch](#processors): then the whole batch is one dead letter.
+A device with a wrong clock can send a time that is years ahead. If such a row were stored, it would be the newest of its device until that time has come, and hide the readings after it from [latest-row queries](/docs/cli#latest) and [rules](#rules). So a pipeline takes no record whose time is **more than one day ahead of the clock**. It becomes a [dead letter](#dead-letters), and the other records of its batch are stored.
+
+**If the [processors need every record of a batch](#processors), this limit doesn’t apply**, since one wrong clock would reject the records of all other devices in the batch. The log says so when the pipeline opens. A limit that you set for the table applies there, too, and then the whole batch is one dead letter. To leave out only such rows, filter them in the first processor: `SELECT * FROM batch WHERE time < now() + INTERVAL '1 day'`.
 
 **If your data is ahead of the clock, as forecasts are, change the limit.** It is a setting of the output table, and the pipeline follows it from its next commit on. What the table says counts instead of the day, whether it is less, more, or `off` for no limit:
 
@@ -323,7 +325,7 @@ table = catalog.load_table("iot.readings")
 table.delete("device = 'pump-7' and time > '2027-01-01T00:00:00+00:00'")
 ```
 
-In a table with rollups, such a row stays until its time has come.
+In a table with rollups, such a row stays until its time has come, or until Timelake can delete rows ([#16](https://github.com/polythings/timelake/issues/16)).
 
 ## When the table changes
 

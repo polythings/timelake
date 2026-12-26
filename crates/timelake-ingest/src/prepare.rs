@@ -154,6 +154,13 @@ impl Preparer {
             target
                 .fit(&RecordBatch::new_empty(schema), Inserted::At(0))
                 .map_err(|why| wrong(format!("its rows don't fit {}: {why}", table.name())))?;
+            if !target.checks_times(by_record) {
+                tracing::info!(
+                    pipeline = %counters.pipeline, input = %name, table = %table.name(),
+                    "times ahead of the clock aren't checked, since the processors need every record of a batch, and one \
+                     such time would reject all of them; the table setting max-time-ahead sets a limit all the same"
+                );
+            }
             sources.push(Source { name: name.into(), decoder, by_record });
         }
         Ok(Self {
@@ -378,7 +385,13 @@ impl Preparer {
             let range = first..first + batch.num_rows();
             first = range.end;
             let inserted = rows.inserted.as_ref().map_or(inserted, |times| Inserted::Each(&times[range]));
-            (batch.num_rows() > 0).then(|| self.target.take(batch, inserted))
+            (batch.num_rows() > 0).then(|| {
+                if self.target.checks_times(source.by_record) {
+                    self.target.take(batch, inserted)
+                } else {
+                    Ok(self.target.fit(batch, inserted)?)
+                }
+            })
         };
         rows.rows.iter().filter_map(fit).collect()
     }

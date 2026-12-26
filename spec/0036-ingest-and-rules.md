@@ -878,7 +878,7 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-25: the Kinesis input, with its positions next to the table (#450)
 - 2026-12-25: the batches of a flush are one commit with their ids, and ids are known for 7 days (#48)
 - 2026-12-25: a record that is further ahead of the clock than the table's `max-time-ahead`, or than one day
-  without it, is a dead letter (#532)
+  without it, is a dead letter (#532); the day counts only where one record can be rejected alone
 - 2026-12-25: a batch that is sent again is read from the table also if its processors make other rows of it, or none
   (#521)
 - 2026-12-25: groups, `count`, `too_often`, `expected`, `min_interval`, occurrences, and commits that a rule failed on

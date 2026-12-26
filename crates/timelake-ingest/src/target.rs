@@ -48,7 +48,8 @@ impl Inserted<'_> {
 }
 
 /// How far ahead of the clock the time of a row may be if the output table doesn't say it (`max-time-ahead`). Another
-/// writer of the table has no such limit, but a pipeline can put the record aside, where nobody loses it.
+/// writer of the table has no such limit, but a pipeline can put the record aside, where nobody loses it. It has none
+/// either where it could only put aside the whole batch: a device's clock would stop the data of all others.
 const MAX_TIME_AHEAD: Duration = Duration::from_hours(24);
 
 /// Why rows can't be stored.
@@ -65,34 +66,35 @@ impl From<String> for Refusal {
     }
 }
 
-/// The contract of `table`, with the limit for times that a pipeline has by default. The table's own one counts instead,
-/// also `off`.
-fn contract_of(table: &Table) -> Contract {
-    let mut contract = table.contract().clone();
-    // A blank value counts as none.
-    if table.metadata().properties().get(property::MAX_TIME_AHEAD).is_none_or(|limit| limit.trim().is_empty()) {
-        contract.max_time_ahead = Some(MAX_TIME_AHEAD);
-    }
-    contract
-}
-
 /// What the output table takes.
 #[derive(Clone, Debug)]
 pub(crate) struct Target {
     schema: SchemaRef,
     contract: Contract,
+    /// Whether the table says how far ahead of the clock a time may be, if only that there is no limit.
+    has_limit: bool,
 }
 
 impl Target {
     pub(crate) fn new(table: &Table) -> Self {
-        Self { schema: table.schema(), contract: contract_of(table) }
+        let mut contract = table.contract().clone();
+        // A blank value counts as none.
+        let limit = table.metadata().properties().get(property::MAX_TIME_AHEAD);
+        let has_limit = limit.is_some_and(|limit| !limit.trim().is_empty());
+        if !has_limit {
+            contract.max_time_ahead = Some(MAX_TIME_AHEAD);
+        }
+        Self { schema: table.schema(), contract, has_limit }
     }
 
     /// Whether this is still what `table` takes.
     pub(crate) fn is_for(&self, table: &Table) -> bool {
-        let rules =
-            |c: &Contract| (c.time_column.clone(), c.chunk, c.ingest_time_column.clone(), c.dedup, c.max_time_ahead);
-        self.schema == table.schema() && rules(&self.contract) == rules(&contract_of(table))
+        let rules = |t: &Self| {
+            let c = &t.contract;
+            (c.time_column.clone(), c.chunk, c.ingest_time_column.clone(), c.dedup, c.max_time_ahead, t.has_limit)
+        };
+        let now = Self::new(table);
+        self.schema == now.schema && rules(self) == rules(&now)
     }
 
     /// The table's columns as records have to fill them: without an insertion time, which the
@@ -110,6 +112,12 @@ impl Target {
     /// The time column, if the table is partitioned by it.
     fn partitioned_by(&self) -> Option<&String> {
         self.contract.time_column.as_ref().filter(|_| self.contract.chunk.is_some())
+    }
+
+    /// Whether times are checked: always by the table's limit, and by the pipeline's own if it can reject one record of
+    /// a batch, `by_record`.
+    pub(crate) fn checks_times(&self, by_record: bool) -> bool {
+        by_record || self.has_limit
     }
 
     /// [`fit`](Self::fit) for rows that were just read, which refuses those that are too far ahead of the time they were
