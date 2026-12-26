@@ -76,6 +76,9 @@ missing.
 | 8 | [Every commit looks at the list of versions before it reports success](0008-list-after-each-commit.md) | Accepted | 2026-12-23 | High | Partly |
 | 9 | [Commits of one process wait in a queue instead of racing](0009-commit-queue.md) | Accepted | 2026-12-25 | High | None |
 | 10 | [Processes that write to one table don't take turns, and don't commit each other's appends](0010-no-turns-between-processes.md) | Rejected | 2026-12-26 | Medium | Partly |
+| 33 | [Whole numbers are written with a dictionary or as differences, whichever is smaller](0033-whole-numbers-dictionary-or-delta.md) | Accepted | 2026-12-26 | Medium | In the repository |
+| 34 | [ALP for doubles waits until DuckDB can read it](0034-alp-waits.md) | Put off | 2026-12-26 | Medium | In the repository |
+| 35 | [Row groups keep 1,048,576 rows, however many series they hold](0035-row-groups-of-a-million-rows.md) | Accepted | 2026-12-26 | Medium | In the repository |
 
 <!-- decisions:end -->
 

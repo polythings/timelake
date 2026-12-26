@@ -128,5 +128,44 @@
     "summary": "None of these is built, since none gets the longest append below 10 s. A pause and tickets cost a quarter to two fifths of all appends. Taking in others' appends is the best of them: a quarter to two fifths more appends, and about half the p95. But the longest still takes 15 s or more, and the median rises from 0.1 to over 0.4 s. It would also have to check the files of others, clean up after processes that ended, and could commit an append that nobody waits for any more. What helps instead is few processes with several writers in each ([decision 9](0009-commit-queue.md)), and larger, fewer appends.",
     "specs": [2],
     "issues": [557, 563, 592, 611]
+  },
+  {
+    "number": 33,
+    "slug": "0033-whole-numbers-dictionary-or-delta",
+    "title": "Whole numbers are written with a dictionary or as differences, whichever is smaller",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "Both, everywhere, and each column chunk keeps the smaller one. Neither encoding is good for all columns: differences alone make some ids eight times as large, and a dictionary alone makes a counter hundreds of times as large. Appends do it as well, for up to 0.5 ms more with 10,000 rows, and files that are 26% to 43% smaller. The setting `integer-encoding` chooses one of the two.",
+    "specs": [5],
+    "issues": [55, 608]
+  },
+  {
+    "number": 34,
+    "slug": "0034-alp-waits",
+    "title": "ALP for doubles waits until DuckDB can read it",
+    "status": "put-off",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "Not now. DuckDB can't read ALP, so a table with it would be closed to a tool that Timelake promises to work with, and Timelake isn't on arrow-rs 60. It also isn't better everywhere: calibrated values get 62% to 86% larger, so it could only be a choice for each column chunk. Whoever knows the decimals of a column declares them, which is smaller than ALP in most sets.",
+    "specs": [5],
+    "issues": [74]
+  },
+  {
+    "number": 35,
+    "slug": "0035-row-groups-of-a-million-rows",
+    "title": "Row groups keep 1,048,576 rows, however many series they hold",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "Row groups stay at 1,048,576 rows, without an automatic choice. With 256k, files get only 4% to 14% smaller, and scans of all series take 24% to 46% longer. One series reads 12% to 71% less, but gains 5 ms at most, since it sends about as many requests. The setting `row-group-rows` remains for a table that is only read by single series.",
+    "specs": [5],
+    "issues": [635]
   }
 ]

@@ -93,4 +93,7 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0008-list-after-each-commit": () => import("@spec/decisions/0008-list-after-each-commit.md"),
   "0009-commit-queue": () => import("@spec/decisions/0009-commit-queue.md"),
   "0010-no-turns-between-processes": () => import("@spec/decisions/0010-no-turns-between-processes.md"),
+  "0033-whole-numbers-dictionary-or-delta": () => import("@spec/decisions/0033-whole-numbers-dictionary-or-delta.md"),
+  "0034-alp-waits": () => import("@spec/decisions/0034-alp-waits.md"),
+  "0035-row-groups-of-a-million-rows": () => import("@spec/decisions/0035-row-groups-of-a-million-rows.md"),
 }
