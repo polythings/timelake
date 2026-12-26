@@ -4530,6 +4530,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "stacker",
  "tempfile",
  "thiserror",
  "timelake-format",

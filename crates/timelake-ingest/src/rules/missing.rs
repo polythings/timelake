@@ -236,7 +236,6 @@ impl MissingData {
 mod tests {
     use timelake::arrow::array::{ArrayRef, StringArray, TimestampMicrosecondArray};
     use timelake::datafusion::common::DFSchema;
-    use timelake::datafusion::prelude::SessionContext;
 
     use super::*;
 
@@ -318,7 +317,7 @@ mod tests {
     fn a_rule_is_not_cleared_by_what_another_one_knows_of_the_group() {
         let (mut missing, mut state) = (missing(), State::default());
         let schema = DFSchema::try_from(missing.schema.clone()).unwrap();
-        let of_a = Condition::new(&SessionContext::new().state(), &schema, "device = 'a'").unwrap();
+        let of_a = Condition::alone(&schema, "device = 'a'").unwrap();
         (missing.rules[0].filter, missing.rules[1].after) = (Some(of_a), 2 * HOUR);
         missing.rules.iter_mut().for_each(|rule| rule.per = Some(vec![]));
         let mut look = |now, newest: &[(&str, i64)]| look(&missing, &mut state, now, newest).0;

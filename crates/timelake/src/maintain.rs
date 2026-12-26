@@ -37,6 +37,7 @@ use crate::rollup::{
 use crate::storage::{ParquetFile, Uploads};
 use crate::summary;
 use crate::table::{LiveEntry, Table};
+use crate::upgrade::{build_index, lacks_index};
 use crate::write::{PartitionWriter, file_partition, row_groups, writer_properties};
 
 /// Rows per batch when reading a data file back for compaction. Batches of 1,024 to 16,384 rows
@@ -54,8 +55,8 @@ const CONCURRENT_METADATA_READS: usize = 16;
 
 impl Table {
     /// Runs maintenance on the table's newest version, whichever this one is: refreshing rollups, then
-    /// retention, then compaction, then snapshot expiry and file cleanup. Returns the new table
-    /// version. If another process replaces files that a step works on, the step starts again with
+    /// retention, then compaction, then the last-value index if there is none, then snapshot expiry and file cleanup.
+    /// Returns the new table version. If another process replaces files that a step works on, the step starts again with
     /// what is left, and fails after [`MAX_PLANS`] times ([`Error::Conflict`]).
     ///
     /// If a rollup can't be refreshed, the rest is done, and the error is [`Error::RollupNotRefreshed`]
@@ -129,7 +130,21 @@ async fn maintain_rows(
         // Boxed, or the future of every caller has its size.
         *table = Box::pin(compact(table, opts, report)).await?;
     }
+    // After compaction, so that it reads fewer files. An index that queries wouldn't read isn't built.
+    if opts.index && table.contract().index_counts() {
+        *table = Box::pin(add_index(table, report)).await?;
+    }
     Ok(())
+}
+
+/// Builds the last-value index if the table has none, and returns the version that has one.
+async fn add_index(table: &Table, report: &mut MaintainReport) -> Result<Table> {
+    if !lacks_index(table).await? {
+        return Ok(table.clone());
+    }
+    let (table, bytes) = build_index(table).await?;
+    (report.index_built, report.index_bytes_read) = (true, bytes);
+    Ok(table)
 }
 
 /// What the retention of `table` drops now, up to `keep_from`, and those files.

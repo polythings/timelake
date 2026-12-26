@@ -244,7 +244,7 @@ counts, not the latest commit.
 **After an engine's commit** the hint and the head are of its version, and the next refresh of a rollup has its rows. The
 snapshot has no last-value index ([spec 6](0006-last-value-index.md)), and Timelake's appends start none, since it would
 lack the engine's rows. So queries for the newest row of each series stay right, and read the data files for it, which is
-slower. `timelake upgrade` builds an index again. That maintenance does it is #481.
+slower. `timelake maintain` builds an index again.
 
 **After an engine's expiry or rollback** the table knows its batches as after Timelake's own
 ([spec 2](0002-commits.md)): a batch that is sent again isn't written twice, and one whose rows a rollback took out is

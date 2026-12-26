@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from timebench.process import side_by_side
+from timebench.process import UnfinishedError, side_by_side
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -37,6 +37,40 @@ def slow() -> Generator[Callable[[str], list[str]]]:
         return []
 
     yield check
+
+
+@contextmanager
+def failing() -> Generator[Callable[[str], list[str]]]:
+    """Starts a check that fails for ``error``, ends its process for ``exit``, and counts the groups since its start."""
+    checked: list[str] = []
+
+    def check(group: str) -> list[str]:
+        if group == "exit":
+            os._exit(3)
+        checked.append(group)
+        if group == "error":
+            msg = "no answer"
+            raise OSError(msg)
+        return [f"{group} is number {len(checked)}"]
+
+    yield check
+
+
+def test_the_others_go_on_when_a_group_fails() -> None:
+    results: dict[str, list[str]] = {}
+    with pytest.raises(UnfinishedError) as unfinished:
+        results.update(side_by_side(failing, ["a", "error", "b", "c"], 1))
+    assert unfinished.value.groups == {"error": "OSError: no answer"}
+    # What the check needs was started anew after the failure.
+    assert results == {"a": ["a is number 1"], "b": ["b is number 1"], "c": ["c is number 2"]}
+
+
+def test_the_others_go_on_when_a_process_ends() -> None:
+    results: dict[str, list[str]] = {}
+    with pytest.raises(UnfinishedError) as unfinished:
+        results.update(side_by_side(failing, ["exit", "a", "b", "c", "d"], 2))
+    assert unfinished.value.groups == {"exit": "a process of the check ended with 3"}
+    assert results.keys() == set("abcd")
 
 
 def one_result(name: str) -> None:

@@ -254,8 +254,8 @@ export interface InitOutput {
     readonly rust_zstd_wasm_shim_memmove: (a: number, b: number, c: number) => number;
     readonly rust_zstd_wasm_shim_memset: (a: number, b: number, c: number) => number;
     readonly rust_zstd_wasm_shim_qsort: (a: number, b: number, c: number, d: number) => void;
-    readonly wasm_bindgen_49557497b17383af___convert__closures_____invoke___js_sys_84e61b454f2df564___Function_fn_wasm_bindgen_49557497b17383af___JsValue_____wasm_bindgen_49557497b17383af___sys__Undefined___js_sys_84e61b454f2df564___Function_fn_wasm_bindgen_49557497b17383af___JsValue_____wasm_bindgen_49557497b17383af___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen_49557497b17383af___convert__closures_____invoke___wasm_bindgen_49557497b17383af___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_49557497b17383af___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_8ff61dac4ed3c4c3___convert__closures_____invoke___js_sys_d831b0ee0a600916___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined___js_sys_d831b0ee0a600916___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_8ff61dac4ed3c4c3___convert__closures_____invoke___wasm_bindgen_8ff61dac4ed3c4c3___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_8ff61dac4ed3c4c3___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

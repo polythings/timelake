@@ -652,7 +652,7 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
     {
         // Starting over took it, also in an earlier run that stopped after that. In an empty rollup, the next append
         // begins it.
-        rollup = build_index(&rollup).await?;
+        rollup = build_index(&rollup).await?.0;
     }
     let windows: Vec<Option<Range<i64>>> = match (buckets, from) {
         (Some(ranges), Some(from)) => each(windows(&starting_at(ranges, from), def.width)),

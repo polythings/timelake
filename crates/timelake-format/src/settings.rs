@@ -541,6 +541,18 @@ pub static SETTINGS: &[Setting] = &[
                       makes at most 10 million.",
     },
     Setting {
+        name: "max-query-depth",
+        kind: Kind::Count,
+        default: DefaultValue::Value("500"),
+        levels: &[Level::Session],
+        since: "0.8.0",
+        description: "A query with a plan of more levels than this ends with an error before it runs. Each operator in \
+                      another one is a level, so a chain such as `a + b + c` has two. A join, a `GROUP BY`, or a filter \
+                      on the result of another one is four. Every level takes some of a thread's stack, and a thread \
+                      that has none left ends the whole process: this is what half of 2 MB is enough for (100 in a debug \
+                      build, which takes more). Lists don't count. 0 is no limit.",
+    },
+    Setting {
         name: "target-file-size-bytes",
         kind: Kind::PositiveBytes,
         default: DefaultValue::Value("268435456"),
@@ -915,10 +927,11 @@ mod tests {
             property::SPILL_TO_DISK,
             property::QUERY_TIMEOUT,
             property::MAX_TIME_BUCKETS,
+            property::MAX_QUERY_DEPTH,
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 51, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 52, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.
