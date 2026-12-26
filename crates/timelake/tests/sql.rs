@@ -50,7 +50,7 @@ async fn namespaces_that_begin_with_an_underscore_have_no_tables() {
     lake.create_table("iot._r", &schema(), opts()).await.unwrap();
     let error = lake.create_table("_own.r", &schema(), opts()).await.unwrap_err().to_string();
     assert!(error.contains("namespaces that begin with `_` are Timelake's own"), "{error}");
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     for sql in ["CREATE SCHEMA _own", "SELECT * FROM _own.r"] {
         let done = async { s.sql(sql).await?.collect().await.map_err(timelake::Error::from) };
         assert!(done.await.is_err(), "{sql}");
