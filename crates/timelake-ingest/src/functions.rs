@@ -1,4 +1,4 @@
-//! Users' functions on the rows of a table, as they arrive and over its history (spec 49).
+//! Users' functions on the rows of a table, as they arrive and over its history (spec 50).
 
 mod engine;
 mod feed;

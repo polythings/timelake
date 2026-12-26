@@ -112,13 +112,35 @@ A function gets rows after their commit, so its results come after `buffer.max_a
 | `look_every` | `10s` | How often to look for rows of other processes |
 | `takeover_after` | `30s` | After how long without a sign of the process that runs the function another one goes on with it |
 
+## Metrics
+
+[The service’s `/metrics`](/docs/ingestion#as-a-service) has these for each `function`, and a library has them as `stats().functions`:
+
+| Metric | |
+|---|---|
+| `timelake_ingest_function_delay_seconds` | From the arrival of the last rows to their results in the tables |
+| `timelake_ingest_function_commits_behind` | Commits of the table that it hasn’t seen. A function that is too slow falls further and further behind |
+| `timelake_ingest_function_failing` | 1 while it stands still because of a failure. Set an alarm for this one |
+| `timelake_ingest_function_failures_total` | How often it began again from what was stored |
+| `timelake_ingest_function_rows_total`, `…_late_rows_total` | Rows that it was called with, and those that were too old |
+| `timelake_ingest_function_results_total`, `…_events_total` | Rows that it returned, and events and requests |
+| `timelake_ingest_function_busy_seconds_total`, `…_program_seconds_total` | The time from new rows to their results, and how much of it is the program’s. If the first one rises by close to a second per second, the function can’t take more |
+
 ## Replay
 
-`Replay` in the library calls a function with the rows that the table has, from the first one on, and with nothing remembered. The results go to tables that you name, or are returned. The running function isn’t touched.
+A replay calls a function with the rows that the table has already, from the first one on, and with nothing remembered. The running function isn’t touched, and nothing is sent.
 
-| Order | |
+```sh
+timelake-ingest functions replay pipeline.yaml --function too_warm --into iot.trial
+```
+
+The rows go to `iot.trial`, and the events to `iot.trial_events`. Without `--into`, the command only says how many there are. In the library it is `Replay`.
+
+| `--order` | |
 |---|---|
-| `arrival` | As the rows arrived: what the function would have done then |
-| `event_time` | By the rows’ own times: what it would have done if every row had come at once |
+| `arrival` | As the rows arrived: what the function would have done then. The default |
+| `event-time` | By the rows’ own times: what it would have done if every row had come at once |
+
+`--until 2026-01-31T00:00:00Z` leaves out what arrived later.
 
 Two things differ from what the live function did, since the table doesn’t have them: of a row that was sent twice it only has the last copy, with the arrival of that one, and rows of several writers are in the order of their clocks.

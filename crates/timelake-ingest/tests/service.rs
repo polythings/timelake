@@ -124,10 +124,11 @@ async fn a_pipeline_that_stops_ends_the_service() {
     assert!(matches!(&why, Error::Stopped(why) if why.contains("iot.r was dropped")), "{why}");
 }
 
-/// Every metric has its help and type, and names nothing of the configuration.
+/// Every metric has its help and type, and names nothing of the configuration but inputs and functions.
 #[tokio::test]
 async fn metrics_are_in_prometheus_text_format() {
-    let s = start("").await;
+    let s = start("functions: [{name: absent, program: absent.py, python: /absent}]\n").await;
+    metric(&s.status, "timelake_ingest_function_failing{function=\"absent\"} 1").await;
     let (status, text) = get(format!("{}/metrics", s.status)).await;
     assert_eq!(status, 200);
     let names = |prefix: &str| -> Vec<String> {

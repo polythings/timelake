@@ -24,7 +24,11 @@ fn python() -> PathBuf {
 }
 
 fn yaml(functions: &[&str], more: &str) -> String {
-    let program = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/functions/program.py");
+    yaml_with("tests/functions/program.py", functions, more)
+}
+
+fn yaml_with(program: &str, functions: &[&str], more: &str) -> String {
+    let program = Path::new(env!("CARGO_MANIFEST_DIR")).join(program);
     let functions = functions.iter().map(|name| {
         let (program, python) = (program.display(), python());
         format!("  - {{name: {name}, program: {program}, python: {}, settle: 0s, {more}}}\n", python.display())
@@ -130,8 +134,10 @@ async fn replay(lake: &Lake, config: &Config, function: &str, order: Order) -> (
     replay.order = order;
     replay.until = Some(chrono::Utc::now().timestamp_micros());
     replay.into = Some((rows.parse().unwrap(), events.parse().unwrap()));
-    let replayed = replay.run(lake, config, function).await.unwrap();
-    (replayed, contents(lake, &rows).await, contents(lake, &events).await)
+    let replayed = replay.run_in(lake, config, function).await.unwrap();
+    let has_rows = lake.table(&rows.parse().unwrap()).await.is_ok();
+    let rows = if has_rows { contents(lake, &rows).await } else { String::new() };
+    (replayed, rows, contents(lake, &events).await)
 }
 
 /// Commits, restarts, timers, and rows that come late.
@@ -163,6 +169,47 @@ async fn a_replay_comes_to_what_the_function_did() {
             assert!(live.contains(state), "no event {state}: {live}");
         }
         same(&live, &events);
+    }
+}
+
+/// The example has a metric, a detector, and a control loop. A fan takes too much for two minutes, and a room gets warmer
+/// than somebody wants it.
+#[tokio::test]
+#[ignore = "needs Python with PyArrow and NumPy"]
+async fn the_example_does_the_same_live_and_in_a_replay() {
+    let functions = ["five_minutes", "fan_overloaded", "hold_temperature"];
+    let dir = TempDir::new().unwrap();
+    let config = Config::from_yaml(&yaml_with("examples/functions/rooms.py", &functions, "")).unwrap();
+    let lake = lake(&dir);
+    let pipeline = Pipeline::open_in(&lake, config.clone()).await.unwrap();
+    let begin = chrono::Utc::now().timestamp_micros() - 300_000_000;
+    for second in 0..300 {
+        let time = chrono::DateTime::from_timestamp_micros(begin + second * 1_000_000).unwrap().to_rfc3339();
+        let power = if (60..180).contains(&second) { 100 } else { 50 };
+        // The control loop has nothing to do with a reading that is older than a minute.
+        let temperature = 20 + (second - 250).max(0) / 10;
+        let row =
+            |tag: &str, value: i64| format!(r#"{{"time": "{time}", "room": "lab", "tag": "{tag}", "value": {value}}}"#);
+        let rows = [row("set_point", 20), row("power", power), row("temperature", temperature)];
+        pipeline.push(Batch::new(Payload::Ndjson(rows.join("\n").into()))).unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    pipeline.close(Duration::from_secs(20)).await.unwrap();
+
+    for name in functions {
+        let (replayed, rows, events) = replay(&lake, &config, name, Order::Arrival).await;
+        assert_eq!(replayed.seen, 900);
+        if name != "fan_overloaded" {
+            same(&contents(&lake, &format!("iot.readings_{name}")).await, &rows);
+        }
+        let of_function = format!("(SELECT * FROM iot.readings_events WHERE rule = '{name}')");
+        same(&contents(&lake, &of_function).await, &events);
+        let expected: &[&str] = match name {
+            "five_minutes" => &[],
+            "fan_overloaded" => &["raised", "cleared"],
+            _ => &["fired", "percent"],
+        };
+        assert!(expected.iter().all(|word| events.contains(word)), "{name}: {events}");
     }
 }
 

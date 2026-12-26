@@ -20,6 +20,7 @@ use tokio::task::JoinSet;
 
 use crate::config::{Config, InputConfig, KinesisConfig, ServiceConfig};
 use crate::error::{Error, Result, panic_message};
+use crate::functions::FunctionStats;
 use crate::http::HttpServer;
 #[cfg(feature = "kinesis")]
 use crate::kinesis::KinesisReader;
@@ -269,11 +270,17 @@ fn render(stats: &Stats) -> String {
     }
     of_steps(stats, &mut out);
     of_inputs(stats, &mut out);
+    of_functions(stats, &mut out);
     out
 }
 
 /// The values of a metric, each with its labels.
 type Values = Vec<(String, f64)>;
+
+/// `n` as a value.
+fn whole(n: u64) -> f64 {
+    Duration::from_secs(n).as_secs_f64()
+}
 
 /// The time spent in each step.
 fn of_steps(stats: &Stats, out: &mut String) {
@@ -294,7 +301,6 @@ fn of_steps(stats: &Stats, out: &mut String) {
 fn of_inputs(stats: &Stats, out: &mut String) {
     // Names have no character that would need an escape.
     let of = |input: &str| format!("input=\"{input}\"");
-    let whole = |n: u64| Duration::from_secs(n).as_secs_f64();
     let connected = stats.connected.iter().map(|(input, connected)| (of(input), whole(u64::from(*connected))));
     let reading = stats.streams.iter().map(|(input, stream)| (of(input), whole(u64::from(stream.reads))));
     let gaps = stats.streams.iter().map(|(input, stream)| (of(input), whole(stream.gaps)));
@@ -320,6 +326,65 @@ fn of_inputs(stats: &Stats, out: &mut String) {
             "gauge",
             "Shards of which nothing gets into the table, although this process reads them.",
             stalled.collect(),
+        ),
+    ];
+    labelled(metrics, out);
+}
+
+/// The metrics that each function has for itself.
+fn of_functions(stats: &Stats, out: &mut String) {
+    let values = |value: fn(&FunctionStats) -> f64| -> Values {
+        stats.functions.iter().map(|(name, function)| (format!("function=\"{name}\""), value(function))).collect()
+    };
+    let delays = stats
+        .functions
+        .iter()
+        .filter_map(|(name, function)| Some((format!("function=\"{name}\""), function.delay?.as_secs_f64())));
+    let metrics = [
+        ("function_rows_total", "counter", "Rows that the function was called with.", values(|f| whole(f.rows))),
+        (
+            "function_late_rows_total",
+            "counter",
+            "Rows older than its max_age when they arrived, which it wasn't called with.",
+            values(|f| whole(f.late_rows)),
+        ),
+        ("function_results_total", "counter", "Rows that it returned.", values(|f| whole(f.results))),
+        ("function_events_total", "counter", "Its events and requests.", values(|f| whole(f.events))),
+        (
+            "function_failures_total",
+            "counter",
+            "Times that it couldn't go on, and began again from what was stored.",
+            values(|f| whole(f.failures)),
+        ),
+        (
+            "function_failing",
+            "gauge",
+            "1 while it stands still because of a failure.",
+            values(|f| whole(u64::from(f.failing.is_some()))),
+        ),
+        (
+            "function_commits_behind",
+            "gauge",
+            "Commits of the table that it hasn't seen.",
+            values(|f| whole(f.commits_behind as u64)),
+        ),
+        (
+            "function_delay_seconds",
+            "gauge",
+            "From the arrival of the last rows it was called with to their results in the tables.",
+            delays.collect(),
+        ),
+        (
+            "function_program_seconds_total",
+            "counter",
+            "Time that its process worked.",
+            values(|f| f.in_program.as_secs_f64()),
+        ),
+        (
+            "function_busy_seconds_total",
+            "counter",
+            "Time from new rows to their results in the tables, without waiting for rows.",
+            values(|f| f.busy.as_secs_f64()),
         ),
     ];
     labelled(metrics, out);

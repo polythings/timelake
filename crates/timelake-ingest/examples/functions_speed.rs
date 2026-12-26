@@ -1,4 +1,4 @@
-//! How long the results of a function take from the arrival of the rows, and how much work they are (spec 49).
+//! How long the results of a function take from the arrival of the rows, and how much work they are (spec 50).
 //!
 //! ```bash
 //! cargo run --release -p timelake-ingest --example functions_speed -- smooth --series 10000 --seconds 60

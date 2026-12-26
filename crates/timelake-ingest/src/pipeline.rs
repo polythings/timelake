@@ -41,7 +41,7 @@ const MAX_PARTITION: usize = 128;
 
 impl Config {
     /// Opens the lake at [`Config::warehouse`].
-    fn lake(&self) -> Result<Lake> {
+    pub(crate) fn lake(&self) -> Result<Lake> {
         let Some(warehouse) = &self.warehouse else {
             return Err(Error::config("warehouse: the pipeline needs one"));
         };

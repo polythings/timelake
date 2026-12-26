@@ -45,7 +45,12 @@ pub struct Replayed {
 impl Replay {
     /// Calls `function` of the pipeline `config` with the rows of its table, from the first one on, and with nothing
     /// remembered. The running function isn't touched.
-    pub async fn run(&self, lake: &Lake, config: &Config, function: &str) -> Result<Replayed> {
+    pub async fn run(&self, config: &Config, function: &str) -> Result<Replayed> {
+        self.run_in(&config.lake()?, config, function).await
+    }
+
+    /// As [`run`](Self::run), in a lake that is open already.
+    pub async fn run_in(&self, lake: &Lake, config: &Config, function: &str) -> Result<Replayed> {
         let Some(named) = config.functions.iter().find(|one| one.name == function) else {
             return Err(Error::config(format!("functions: there is none named {function:?}")));
         };
