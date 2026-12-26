@@ -350,6 +350,32 @@ unknown", [#317](https://github.com/polythings/timelake/issues/317)) was sent ag
 says which Timelake ran. `commit` and `versions` don't: the builds were unpacked beside the installed package. Runs since
 2026-12-24 say it in `build`.
 
+**Rows per second by size of the batch** (2026-12-26, main at b42378466, a c8gd.2xlarge with 8 cores that ran nothing else;
+closed loop, 20 s per case, no batch sent twice, one run of each). Every row was there once in all 18 cases, and no append
+gave up.
+
+| Rows per append | Writers | Local disk: rows/s | p50, p95 of an append | S3: rows/s | p50, p95 of an append | S3: slowest append | S3: requests per append |
+|--:|--:|--:|--:|--:|--:|--:|--:|
+| 5,000 | 1 | 320,000 | 3 ms, 104 ms | 47,000 | 76 ms, 205 ms | 1.2 s | 13 |
+| 5,000 | 4 | 492,000 | 4 ms, 277 ms | 46,000 | 78 ms, 1.8 s | 12.2 s | 31 |
+| 5,000 | 16 | 327,000 | 20 ms, 1.1 s | 42,000 | 80 ms, 16.5 s | 23.5 s | 97 |
+| 50,000 | 1 | 1,950,000 | 6 ms, 175 ms | 403,000 | 78 ms, 343 ms | 1.2 s | 13 |
+| 50,000 | 4 | 1,881,000 | 8 ms, 705 ms | 391,000 | 83 ms, 2.3 s | 11.4 s | 33 |
+| 50,000 | 16 | 1,782,000 | 131 ms, 2.2 s | 399,000 | 88 ms, 10.6 s | 18.5 s | 105 |
+| 500,000 | 1 | 5,364,000 | 42 ms, 241 ms | 2,611,000 | 114 ms, 388 ms | 1.1 s | 14 |
+| 500,000 | 4 | 6,659,000 | 92 ms, 1.0 s | 2,846,000 | 118 ms, 2.9 s | 5.1 s | 36 |
+| 500,000 | 16 | 3,515,000 | 210 ms, 11.8 s | 3,028,000 | 682 ms, 7.6 s | 13.8 s | 102 |
+
+- On S3, a table takes 5 to 9 commits per second whatever is in them, so rows per second grow almost with the batch.
+- More writers add little on S3: up to 16% with batches of 500,000 rows, and nothing below. They cost requests, 13 per append with one
+  writer and about 100 with 16, and they make single appends slow. Half of all appends take 80 ms, because the writer that
+  has just committed knows the newest version and wins again. The others try up to 38 times.
+- These rows are the easiest there are: a time, a series, and a value that is the same for the whole batch, so the files
+  are small. Real rows are wider and compress less, and a table takes fewer of them per second.
+
+The request counts can be slightly too low ([#585](https://github.com/polythings/timelake/pull/585)). The files name a commit
+that isn't in the repository, a copy of b42378466 on the machine.
+
 `TIMEBENCH_PROXY`, `TIMEBENCH_PROXY_ADMIN`, and `TIMEBENCH_S3_SETUP` (the store itself) give other addresses than
 `localhost:29100`, `localhost:29101`, and `localhost:29000`, so that runs can share a machine.
 
