@@ -83,7 +83,7 @@ missing.
 | 27 | [Queries don't read ahead](0027-no-read-ahead.md) | Rejected | 2026-12-23 | Medium | None |
 | 28 | [The threshold for giving up partial aggregation stays](0028-partial-aggregation-threshold.md) | Rejected | 2026-12-23 | Medium | None |
 | 29 | [Windows over each series read in series order only within one partition](0029-windows-in-series-order.md) | Accepted | 2026-10-19 | Medium | Partly |
-| 30 | [Files are split among cores only from 10 MiB on](0030-file-splits-ten-mebibytes.md) | Accepted | 2026-10-21 | High | In the repository |
+| 30 | [Files are split among cores only from 10 MiB on](0030-file-splits-ten-mebibytes.md) | Accepted | 2026-10-21 | Medium | Partly |
 | 31 | [Queries for the newest rows read the newest partitions first, more of them at a time](0031-newest-first.md) | Accepted | 2026-12-24 | High | None |
 | 32 | [The reader has a table provider of its own, not iceberg-datafusion](0032-own-table-provider.md) | Accepted | 2026-10-20 | Medium | None |
 

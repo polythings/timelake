@@ -227,11 +227,11 @@
     "status": "accepted",
     "supersededBy": null,
     "decided": "2026-10-21",
-    "confidence": "high",
-    "rawData": "all",
+    "confidence": "medium",
+    "rawData": "some",
     "summary": "Timelake sets 10 MiB, unless the caller sets something else. Small files have one group of rows or a few, and a range without one reads nothing.",
     "specs": [21],
-    "issues": [184]
+    "issues": [184, 675]
   },
   {
     "number": 31,
