@@ -99,6 +99,7 @@ missing.
 | 31 | [Queries for the newest rows read the newest partitions first, more of them at a time](0031-newest-first.md) | Accepted | 2026-12-24 | High | None |
 | 32 | [The reader has a table provider of its own, not iceberg-datafusion](0032-own-table-provider.md) | Accepted | 2026-10-20 | Medium | None |
 | 37 | [The version hint only goes up](0037-hint-only-goes-up.md) | Accepted | 2026-12-26 | High | In the repository |
+| 38 | [Within a process, one look at a time holds what the rules remember](0038-one-look-at-a-part.md) | Accepted | 2026-12-26 | High | None |
 | 39 | [On R2 and Google Cloud Storage, a process overwrites the hint and the head at most once a second](0039-one-overwrite-a-second.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 41 | [New rows can land in objects before they are committed, off by default](0041-landing-objects.md) | Accepted | 2026-12-26 | Medium | Partly |
 | 42 | [No cache service for several machines yet, the disk cache first](0042-no-shared-cache-service.md) | Put off | 2026-12-26 | Low | In the repository |

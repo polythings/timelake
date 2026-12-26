@@ -10,7 +10,7 @@ use crate::{FormatError, Result};
 pub const DEFAULT_NAMESPACE: &str = "default";
 
 /// A validated table name: `namespace.table`, or just `table` in the [`DEFAULT_NAMESPACE`].
-/// Both parts use `[A-Za-z0-9_-]`, so they are safe as path segments.
+/// Both parts use `[A-Za-z0-9_-]`, so they are safe as path segments. Namespaces that begin with `_` are Timelake's own.
 ///
 /// ```
 /// use timelake_format::name::TableName;
@@ -29,8 +29,17 @@ pub struct TableName {
 impl TableName {
     /// A name from its two parts.
     pub fn new(namespace: &str, name: &str) -> Result<Self> {
+        Self::parse(namespace, name, &format!("{namespace:?}.{name:?}"))
+    }
+
+    fn parse(namespace: &str, name: &str, given: &str) -> Result<Self> {
         if !valid_part(namespace) || !valid_part(name) {
-            return Err(invalid(&format!("{namespace:?}.{name:?}")));
+            return Err(FormatError::new(format!("table name {given} must be [namespace.]table using [A-Za-z0-9_-]")));
+        }
+        if is_reserved(namespace) {
+            return Err(FormatError::new(format!(
+                "table name {given}: namespaces that begin with `_` are Timelake's own"
+            )));
         }
         Ok(Self { namespace: namespace.to_string(), name: name.to_string() })
     }
@@ -50,8 +59,10 @@ fn valid_part(p: &str) -> bool {
     !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-fn invalid(name: &str) -> FormatError {
-    FormatError::new(format!("table name {name} must be [namespace.]table using [A-Za-z0-9_-]"))
+/// Whether Timelake keeps `namespace` for itself ([`crate::layout`]). Nobody can create a table in it, and it isn't in
+/// lists of namespaces.
+pub fn is_reserved(namespace: &str) -> bool {
+    namespace.starts_with('_')
 }
 
 impl FromStr for TableName {
@@ -59,7 +70,7 @@ impl FromStr for TableName {
 
     fn from_str(s: &str) -> Result<Self> {
         let (namespace, name) = s.split_once('.').unwrap_or((DEFAULT_NAMESPACE, s));
-        Self::new(namespace, name).map_err(|_| invalid(&format!("{s:?}")))
+        Self::parse(namespace, name, &format!("{s:?}"))
     }
 }
 
@@ -110,6 +121,17 @@ mod tests {
         let n: TableName = "my-table_2".parse().unwrap();
         assert_eq!((n.namespace(), n.name()), (DEFAULT_NAMESPACE, "my-table_2"));
         assert_eq!(n.to_string().parse::<TableName>().unwrap(), n);
+    }
+
+    #[test]
+    fn a_namespace_that_begins_with_an_underscore_is_timelakes() {
+        let of_text = "_timelake.readings".parse::<TableName>().unwrap_err();
+        let of_parts = TableName::new("_timelake", "readings").unwrap_err();
+        for err in [of_text, of_parts] {
+            assert!(err.to_string().contains("namespaces that begin with `_` are Timelake's own"), "{err}");
+        }
+        assert_eq!("_readings".parse::<TableName>().unwrap().name(), "_readings");
+        assert_eq!("iot._readings".parse::<TableName>().unwrap().name(), "_readings");
     }
 
     #[test]
