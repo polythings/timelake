@@ -798,15 +798,21 @@ async fn a_rollup_takes_no_deleted_rows_from_another() {
 
 /// Retention keeps the partitions that a rollup has to be computed again from, until a refresh has done it. After five
 /// hours of readings are gone, a new file has the rest of them. After all 24 are, the day only has an old file. If
-/// 0.7.0 has expired the snapshot that tells of it, only the numbers of readings do. Maintenance after an append
-/// refreshes a rollup for this that isn't due.
+/// 0.7.0 has expired the snapshot that tells of it, only the numbers of readings do, also if there was no record of
+/// changes yet. Maintenance after an append refreshes a rollup for this that isn't due.
 #[tokio::test]
 async fn retention_waits_for_the_buckets_of_deleted_rows() {
     let (always, due) = (RollupRefresh::Always, RollupRefresh::Due);
-    let deletions = [(12, 5, false), (12, 24, false), (11, 5, true), (11, 24, true)];
-    for ((age, hours, expired), rollups) in deletions.map(|d| (d, always)).into_iter().chain([((11, 24, true), due)]) {
-        let case = format!("{hours} hours, {age} days ago, expired: {expired}, {rollups:?}");
-        let store = refreshed(&[12, 11, 0]).await;
+    let there = [((12, 5), always), ((12, 24), always)].map(|(deleted, rollups)| (deleted, false, true, rollups));
+    let expired = [((11, 5), always), ((11, 24), always), ((11, 24), due)];
+    let expired = [true, false].map(|recorded| expired.map(|(deleted, rollups)| (deleted, true, recorded, rollups)));
+    for ((age, hours), expired, recorded, rollups) in there.into_iter().chain(expired.into_iter().flatten()) {
+        let case = format!("{hours} hours, {age} days ago, expired: {expired}, recorded: {recorded}, {rollups:?}");
+        let ages: Vec<i64> = (!recorded).then(first_of_a_week).into_iter().chain([12, 11, 0]).collect();
+        let store = refreshed(&ages).await;
+        if !recorded {
+            without_record(&store).await;
+        }
         for (name, _) in WIDTHS {
             let rollup = reopen(&store).table(format!("iot.{name}").as_str()).await.unwrap();
             rollup.set_properties(&[("rollup-refresh-interval", Some("1d"))]).await.unwrap();
@@ -830,7 +836,7 @@ async fn retention_waits_for_the_buckets_of_deleted_rows() {
             other => panic!("{case}: {other:?}"),
         }
         store.heal();
-        assert_eq!(maintain().await.unwrap().partitions_dropped, 2, "{case}");
+        assert_eq!(maintain().await.unwrap().partitions_dropped, ages.len() - 1, "{case}");
         // Without the snapshots, 0.7.0 can also have dropped the days before the first one. The week began with them,
         // so its bucket stays.
         let widths = if expired { &WIDTHS[..2] } else { &WIDTHS[..] };
@@ -993,7 +999,8 @@ async fn any_order(seed: u64) {
         for (name, _) in WIDTHS {
             let of_rest = |rows: String| -> Vec<String> {
                 let rows = rows.lines().filter(|l| l.starts_with("| 2") && l[2..] >= *rest);
-                rows.map(String::from).collect()
+                // Without the padding, which a row before that can make wider.
+                rows.map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect()
             };
             assert_eq!(of_rest(stored(&store, name).await), of_rest(created_now(&store, name).await), "{name}, {case}");
         }
