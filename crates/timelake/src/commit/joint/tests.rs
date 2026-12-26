@@ -16,8 +16,8 @@ use tokio::task::JoinHandle;
 use super::*;
 use crate::testing::commits::{devices, table_with};
 use crate::testing::{
-    Cut, FaultyStore, Op, T0, batch, builder_of, change_metadata, faulty_lake, new_files, no_maintenance, opts, reopen,
-    reopen_with_queue, schema,
+    Cut, FaultyStore, Op, T0, batch, builder_of, change_fields, change_metadata, faulty_lake, new_files,
+    no_maintenance, opts, reopen, reopen_with_queue, schema,
 };
 use crate::{AppendOptions, AppendResult, MaintainOptions, Session, TableOptions, lvi};
 
@@ -574,6 +574,39 @@ async fn a_table_that_cannot_be_written_any_more() {
             let files = store.paths().await;
             assert!(!files.iter().any(|path| written(path) || path.contains("v3.")), "{says}, {race}: {files:?}");
         }
+    }
+}
+
+/// Another program adds a column, while the appends wait, or so that their commit loses the race. They still go into one
+/// commit, and the last-value index has the new column, empty in their rows.
+#[tokio::test]
+async fn a_column_that_another_program_adds() {
+    let add = |fields: &mut Vec<Value>| {
+        fields.push(json!({"id": 100, "name": "note", "required": false, "type": "string"}));
+    };
+    for race in [false, true] {
+        let mut line = Line::new(opts()).await;
+        for device in 1..4 {
+            line.row(device, no_maintenance()).await;
+        }
+        let mut held = line.store.hold(Op::Put, "v2.metadata.json");
+        if race {
+            line.turn = None;
+            held.arrived().await;
+            change_fields(&line.table, add).await;
+            held.release();
+        } else {
+            drop(held);
+            change_fields(&line.table, add).await;
+            line.table.lake().table("iot.r").await.unwrap();
+        }
+        let (store, done) = line.go().await;
+        assert_eq!(versions(&done), [3; 3], "{race}");
+        assert_eq!(devices(&store).await, [1, 2, 3], "{race}");
+        let table = newest(&store).await;
+        assert!(table.schema().column_with_name("note").is_some(), "{race}");
+        let index = lvi::read(&table, &table.last_value_index().unwrap()).await.unwrap();
+        assert_eq!((index.num_rows(), index["note"].null_count()), (3, 3), "{race}");
     }
 }
 
