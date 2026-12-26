@@ -263,7 +263,10 @@ and has no option for them yet). The last number of each input is part of the st
 (`timelake.ingest.batch-number.<input>`), and each attempt looks at it where it looks for the IDs: that number and every
 lower one are known, whatever the ID, without a limit.
 
-- **Order.** An input has to append its batches in the order of their numbers, so it has one append on its way at a time.
+- **Order.** An input has to append its batches in the order of their numbers, so it has one append on its way at a time,
+  and sends the next one when the one before has succeeded. If it doesn't wait, and the first one fails for good while the
+  second one is committed, the first one is a duplicate when it is sent again
+  ([#621](https://github.com/polythings/timelake/issues/621)).
   A late one with a lower number would be taken for a duplicate, and its rows left out. The table can't tell the two
   apart. It does say the last number after a duplicate (`Table::batch_number`), so a caller can notice.
 - **Together with IDs.** A batch counts as known if its ID or its number is. The error for an append of which some
@@ -391,13 +394,15 @@ each starts from the newest version that the lake object has seen.
 - **The time a commit waits** counts for its `commit-timeout`. When that is up, it makes one attempt without a turn, so
   no commit fails that wouldn't have failed without the queue. The error of one that loses then says how long it waited.
 - **A commit that ends** in any way (an error, a panic, or cancelled by its caller) gives its turn back.
-- **A queue that doesn't move for 5 seconds** is left by those behind, which form a new one. The commit that held them up
-  races with them then. It may be slow, keep losing to other processes, or belong to a runtime that nobody drives any
-  more, as with several runtimes in one process.
+- **A queue that doesn't move for 5 seconds:** the next one gets the turn, and the others keep their places. The commit
+  that held them up races with them then. A commit loses its place if its runtime hasn't run for 6 seconds, or each of
+  those would hold up the queue once more. The commit with the turn may be slow, keep losing to other processes, or
+  belong to a runtime that nobody drives any more, as with several runtimes in one process.
 - **Not in the queue:** expiry and changes of settings and columns, which build a new version from the newest metadata
   within one round trip, and the last-value index that maintenance builds again, which is of no use once other rows are
   in the table.
-- **Switch:** the storage option `timelake_commit_queue`, `on` by default.
+- **Switch:** the storage option `timelake_commit_queue`, `on` by default. `one-by-one` is the queue as it's described and
+  measured here. With `on`, appends share a commit too (next section). `off` leaves the queue out.
 - **Several lake objects** in one process race as several processes do: they don't share the versions they have seen, so
   the next one in a common queue would start from an old one.
 
@@ -430,8 +435,7 @@ And in a simulation (30 ms ± 50% per request, Tokio's paused clock, 20 s, inlin
   the writer with the fewest commits had 5 to 21 of them in 20 s, and has 14 to 26 with the queue.
 - With 32 writers that each want to append once a second, the median rises from 0.9 to 2.7 s, though nothing appends
   without a pause: they ask for more commits than the table takes, about 9 a second, so nearly every append waits for
-  most of the others. Only more appends per commit would change that
-  ([#563](https://github.com/polythings/timelake/issues/563)).
+  most of the others. Only more appends per commit changes that (next section).
 - With several processes that append without a pause, a commit whose turn it is can lose to another process many times,
   and those behind it wait as long. So the slowest 1% took longer with 2 processes of 4 writers in the simulation. On S3
   they didn't: 11.9 s instead of 12.5, from 9.8 to 14.0 in the four rounds instead of 11.5 to 15.3.
@@ -439,6 +443,118 @@ And in a simulation (30 ms ± 50% per request, Tokio's paused clock, 20 s, inlin
 **Tried, and dropped:** a writer that lost a race goes on from the winner's metadata file, without loading the newest
 version first. In a simulation of the same kind, nothing got better, and with one append a second for each of 8 processes, the
 requests per commit went up from 47 to 58. Why isn't known.
+
+### Appends that wait go into one commit (#563, 2026-12-25)
+
+In the engine. A table takes about 9 commits a second on S3, however few rows each has, since each has to see the one
+before it. In the queue, the appends of a process that come faster wait longer and longer. So an append whose turn it is
+takes those that wait right behind it into its commit. (Databases do the same with the log that they flush for each
+transaction, as "group commit".) Each append keeps its own data files. Its result has its own number of rows, files, and
+bytes, and the version, snapshot, and attempts of the commit.
+
+- **Which go together:** the append whose turn it is and those right behind it, up to the first one that doesn't fit. That one
+  has the next turn, so nobody is overtaken. An append fits if:
+  - its data files are uploaded, so that nobody waits for another one's upload;
+  - it was written with the same schema;
+  - it has no batch that one before it has, nor a batch with a number of the same input. The second one is then a
+    duplicate in the next commit, or has a number that the table has to look at after the first;
+  - it has no property for the summary under a name that one before it uses for another value, such as the state of the
+    same ingestion;
+  - the commit gets no more than 1,000 batches, as many as one append of an ingestion has, and no more than 1,000 data
+    files. Each file is an entry in the manifest that every attempt writes, and a commit that takes long loses its races
+    against other processes. An append that alone has more goes alone;
+  - none of its rows can have the same insertion time as one of another append, or they wrote to different time
+    partitions. Of two rows with the same series and time, the one with the later insertion time counts. If that is
+    the same, too, or the table has none, the one in the later file counts, by commit and then by the file's name. For
+    two appends in one commit, that would be the order of names, which changes when some of the files are compacted,
+    and which the last-value index doesn't know.
+- **Insertion times:** by default every append gives its rows its own time, to the microsecond. Rows can also bring
+  theirs. So the times that the rows of the two appends really have are compared, up to 1,000 different ones in each.
+  Of two appends that wrote to the same partition, the second one waits for the next commit if the table has no insertion
+  time (`ingest_time=False`), if either has more times than that, or if both have the same one. A comparison of the
+  series in the two appends isn't built. Parallel writers usually have different devices, but it takes a set of series
+  for each append.
+- **Who gains from it:** programs whose threads or tasks append to a table through one lake object. Several processes
+  race for the next version as before. `timelake-ingest` gains nothing: it runs one pipeline in a process, which puts
+  the batches that wait into one append already, and makes one at a time. Several pipelines in one process of the
+  service aren't built. A Rust program can have them on one lake object (`Pipeline::open_in`). With HTTP inputs, each
+  batch has the time of its arrival, so their appends go together. A stream such as Kinesis gives each record a time
+  of its own, which can be more than 1,000 in an append, and two shards can give the same one. Then they go one by
+  one.
+- **What the table has already** is looked up before each attempt, for all batches at once. An append with a batch that
+  the table has is taken out, and finds out alone whether it's a duplicate or an error (a part of its batches). The others go
+  on. That happens with several processes, or after a lost race.
+- **If the commit fails** for a reason that isn't a lost race, nothing of it is in the table, and each append goes on
+  alone, so that each gets the error that is its own. They keep their places in the queue: they go on in their old
+  order, and before the appends that came after them. Otherwise the older of two rows with the same key could be
+  committed last, and count, or a numbered batch come after the next one of its input, and be left out. If the outcome isn't known, it isn't known for each, and nothing
+  is deleted.
+- **After a lost race** the appends try again together, but for those whose `commit-timeout` is up: they get their error.
+- **The summary** has the ids of all batches (in one file, if they are several) and the properties of all, so
+  `find_batches` finds each. `timelake.appends` is the number of appends, if they are several. Which rows came with which
+  isn't in the table. So `rows_of_append` and `rows_of_batch` return nothing for such a commit, and not the rows of the
+  others. The rules of an ingestion then take the rows that were sent again ([spec 36](0036-ingest-and-rules.md)).
+- **A rollback** goes to a snapshot, so it takes out all appends of a commit or none. `timelake info` and `info()` say how
+  many a snapshot has. With `one-by-one` each has its own.
+- **Maintenance:** one append does what is due for all, in the partitions that any of them wrote to; the results of the
+  others have no report. It's the last one that does maintenance and whose caller still waits: it has waited the
+  least. For other writers, the commit is that of one append with maintenance, whose turn comes by its sequence number
+  ([spec 20](0020-maintenance.md)).
+
+**A caller that gives up** (a cancelled future) leaves the commit, until its metadata is on its way: the append isn't
+committed then, as if it had a commit of its own. If it gives up later, and that attempt loses the race, the next one is
+without it, too.
+
+**Before each attempt** the commit looks at the same things as that of one append: whether this version of Timelake may still
+write to the table, which another process can have upgraded or partitioned in another way, and which batches the table has.
+
+**Where the commit runs.** In a task of its own on the runtime of the append whose turn it was. It can't be a part of
+that append's call: a caller that gives up would then end the commit of the others. A runtime of the engine's own would run
+the caller's object store and its connections on another runtime than the one they belong to. But a runtime can end, or
+stand still if nobody drives it, such as one that a thread only runs for the length of a call. So the others watch it:
+
+- The task counts up once a second. An append that sees no change for 5 seconds leaves the commit, and goes on alone, at
+  its place in the queue.
+- Right before the task sends the new version's metadata, it looks whether anybody has left, under the same lock. If so, it
+  begins again without them. So an append that has left is never committed by the task, also if the runtime goes on much later.
+- Once the metadata is on its way, nobody can leave: it may land at any time. An append that sees no change for 30 seconds
+  then ends with "commit outcome unknown". Sent again with its batch id, it's written once.
+- If the runtime ends, the others notice at once, and do the same.
+
+A slow commit isn't one that stands still: the task goes on counting while it waits for the store.
+
+**Switch:** `timelake_commit_queue` is `on` by default, and `one-by-one` leaves each append its own commit.
+
+**On S3** from one EC2 machine in the same region, with a table of 1,000 files, appends of 100 rows, and inline
+maintenance on, `off` → `one-by-one` → `on`, times in ms. Each number is of 960 appends in 2 rounds. None failed, and each
+table had every row once:
+
+| Processes × writers | p50 | p95 | p99 | Longest | Requests per append | Appends per second |
+|---|---|---|---|---|---|---|
+| 1 × 8, no pause | 80 → 660 → 189 | 3,549 → 1,550 → 452 | 11,026 → 2,273 → 628 | 24,341 → 5,649 → 2,141 | 35 → 15 → 5 | 9.4 → 9.5 → 28.5 |
+| 1 × 8, an append a second each | 362 → 241 → 158 | 2,318 → 699 → 520 | 4,012 → 1,103 → 1,005 | 7,405 → 1,879 → 1,537 | 35 → 14 → 11 | 6.4 → 7.8 → 7.9 |
+| 1 × 32, no pause | 102 → 2,635 → 321 | 14,221 → 5,490 → 390 | 29,395 → 6,076 → 488 | 45,790 → 8,508 → 613 | 95 → 15 → 2 | 9.2 → 9.7 → 90.5 |
+| 1 × 32, an append a second each | 912 → 2,647 → 163 | 10,849 → 5,560 → 338 | 20,006 → 7,649 → 404 | 32,270 → 8,539 → 436 | 115 → 15 → 3 | 8.0 → 9.4 → 30.9 |
+| 2 × 4, no pause | 81 → 286 → 160 | 3,278 → 2,841 → 655 | 15,218 → 9,560 → 5,231 | 24,911 → 20,468 → 15,863 | 37 → 23 → 14 | 9.0 → 9.5 → 14.5 |
+
+In one of the two rounds of 1 × 8 with an append a second each, the p99 was higher with `on` than with `one-by-one` (1,025 and
+878), and in the other lower (919 and 1,250).
+
+**One writer** must not pay for this. It was measured with two tables for each setting, and one append to each of the six
+tables in turns, 4,200 appends for each setting in 3 runs (ms; in brackets, the lowest and the highest of the six tables of
+a setting):
+
+| | `off` | `one-by-one` | `on` |
+|---|---|---|---|
+| p50 | 77.4 (76.9 to 78.1) | 78.1 (77.0 to 79.1) | 77.9 (77.2 to 78.6) |
+| p90 | 194 (192 to 195) | 196 (193 to 197) | 196 (194 to 198) |
+| p95 | 499 (499 to 522) | 508 (508 to 530) | 503 (503 to 538) |
+| p99 | 605 (596 to 612) | 615 (610 to 621) | 614 (609 to 631) |
+| Requests per append | 13.4 | 13.4 | 13.4 |
+
+Between `one-by-one` and `on`, append by append, the difference is 0.0 ± 0.3 ms on average. The queue itself, `off` against
+both, costs 1.2 ± 0.3 ms. The 95th percentile says little here: 5.0% of the appends do a merge that takes longer than 300 ms, so
+it falls right on the edge between them and the others, and small runs had anything from 219 to 270 ms or 500 there.
 
 ### iceberg-rust's write support (Q7, answered 2026-10-11)
 
@@ -455,9 +571,7 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 ## Open questions and issues
 
 - [#39](https://github.com/polythings/timelake/issues/39) Commit: specify how each pair of concurrent operations resolves
-- [#588](https://github.com/polythings/timelake/issues/588) A late version hint can replace a newer one
 - [#589](https://github.com/polythings/timelake/issues/589) Shared writer: a late version hint or head can replace a newer one
-- [#563](https://github.com/polythings/timelake/issues/563) Commits: appends that wait in the queue could go into one commit
 
 ## History
 
@@ -494,6 +608,8 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   without a time limit (#48).
 - 2026-12-25: commits of one lake object to the same table wait in a queue instead of racing (`timelake_commit_queue`).
 - 2026-12-25: both also hold after another engine's expiry or rollback, if it goes through the REST catalog (#558).
+- 2026-12-25: appends that wait in the queue go into one commit (#563). `timelake_commit_queue=one-by-one` leaves each its
+  own.
 - 2026-12-26: the version hint is written only if it is unchanged, so it never goes back to an older version (#588).
 - 2026-12-26: a commit can wait for its version hint and head (`timelake_background_writes=off`), for AWS Lambda.
 - 2026-12-26: nothing is added for many processes that append to one table (#592).

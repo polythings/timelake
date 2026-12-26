@@ -459,7 +459,7 @@ impl Table {
         lock(&self.inner).batch_number(input)
     }
 
-    /// Appends Arrow data as one commit and returns commit statistics.
+    /// Appends Arrow data in one commit and returns commit statistics.
     #[pyo3(signature = (data, batch_id=None, maintain=None, batch_ids=None, batch_number=None))]
     fn append<'py>(
         &self,

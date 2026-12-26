@@ -206,12 +206,14 @@ class PartitionInfo(TypedDict):
 class SnapshotInfo(TypedDict):
     """One snapshot, with the counts from its summary.
 
-    ``id`` is a string, as in the CLI's JSON; ``Table.rollback(int(id))`` returns to it.
+    ``id`` is a string, as in the CLI's JSON; ``Table.rollback(int(id))`` returns to it. ``appends`` is more than 1 if
+    several appends shared the commit; a rollback to the snapshot before it takes out all of them.
     """
 
     id: str
     timestamp_ms: int
     operation: str
+    appends: int
     added_records: int
     deleted_records: int
     added_files: int

@@ -27,6 +27,7 @@ use iceberg::spec::{
 
 use futures::future::BoxFuture;
 
+use timelake_format::batch_ids::{BatchId, Known};
 pub use timelake_format::commit::CommitInfo;
 use timelake_format::commit::{
     BaseSnapshot, FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, VersionId, backoff_millis,
@@ -49,10 +50,12 @@ pub(crate) mod batch_ids;
 mod contention;
 #[cfg(test)]
 mod crash;
+mod joint;
 mod put;
 pub(crate) mod queue;
 mod verify;
 
+pub(crate) use joint::{APPENDS, Append, Appended, append};
 pub(crate) use put::{PutResult, put_version};
 pub(crate) use verify::{BaseFile, dropped, find, has_expired, look, remove_own};
 use verify::{Confirmed, confirm, look_ahead, replaced, unless_deleted};
@@ -90,15 +93,13 @@ pub(crate) async fn commit(
 ) -> Result<(Table, CommitInfo)> {
     let mut attempts = Attempts::new(table);
     let result = async {
-        let (_turn, base) = queue::take(table, &change, &data, &mut attempts).await?;
+        let bytes = change.added().iter().map(DataFile::file_size_in_bytes).sum();
+        let (_turn, base) = queue::take(table, bytes, &data, &mut attempts, queue::Wait::Turn).await?;
         commit_with(base, attempts, &change, &props, &data).await
     }
     .await;
     data.abort().await;
-    match result? {
-        Outcome::Committed(table, info) => Ok((table, info)),
-        Outcome::Outdated(newest) => Err(Error::Conflict(format!("{}: its rows have changed", newest.name()))),
-    }
+    result?.committed()
 }
 
 /// How a commit ended.
@@ -106,6 +107,16 @@ pub(crate) enum Outcome {
     Committed(Table, CommitInfo),
     /// Not at all: this is the newest version, with other rows than the one that the change was made for.
     Outdated(Table),
+}
+
+impl Outcome {
+    /// For a commit that has to be made, whatever is in the table.
+    fn committed(self) -> Result<(Table, CommitInfo)> {
+        match self {
+            Self::Committed(table, info) => Ok((table, info)),
+            Self::Outdated(newest) => Err(Error::Conflict(format!("{}: its rows have changed", newest.name()))),
+        }
+    }
 }
 
 /// Commits `latest`, the newest row of every series in `table`, as its last-value index. If another writer commits
@@ -158,8 +169,7 @@ async fn commit_with(
 ) -> Result<Outcome> {
     let (mut base, mut looked) = (table.clone(), false);
     loop {
-        rows_writable(&base)?;
-        let known = match batch_ids::known(&base, change.batch_ids()).await {
+        let known = match before_attempt(&base, change.batch_ids()).await {
             Ok(known) => known,
             // A file that says it went with a version that expired.
             Err(e) => {
@@ -180,7 +190,7 @@ async fn commit_with(
             let info = CommitInfo {
                 snapshot_id,
                 version: base.version(),
-                attempts: attempts.made,
+                attempts: attempts.before + attempts.made,
                 duration: attempts.started.elapsed(),
                 duplicate: true,
                 index_deleted: false,
@@ -194,7 +204,7 @@ async fn commit_with(
                 let info = CommitInfo {
                     snapshot_id: writer.snapshot_id,
                     version: table.version(),
-                    attempts: attempts.made,
+                    attempts: attempts.before + attempts.made,
                     duration: attempts.started.elapsed(),
                     duplicate: false,
                     index_deleted: change
@@ -220,6 +230,14 @@ async fn commit_with(
     }
 }
 
+/// What has to be known of `base` before each attempt to commit rows on it, alone or with those of others: that this
+/// version of Timelake may write to it, as another process can have upgraded or changed it since the last attempt, and which
+/// of the `batches` it has.
+async fn before_attempt(base: &Table, batches: &[BatchId]) -> Result<Known> {
+    rows_writable(base)?;
+    batch_ids::known(base, batches).await
+}
+
 /// The newest version, if there is a newer one than `base`. What a handle knows can be from long ago: another process may
 /// have dropped the table since, or have taken batches out of it with a rollback.
 async fn newer(base: &Table) -> Result<Option<Table>> {
@@ -232,30 +250,42 @@ struct Attempts {
     started: Instant,
     limit: Duration,
     made: usize,
+    /// Those that a commit with others made, before this one had to go on alone.
+    before: usize,
     /// How long the commit waited for its turn.
     queued: Duration,
 }
 
 impl Attempts {
     fn new(table: &Table) -> Self {
-        Self { started: Instant::now(), limit: table.contract().commit_timeout, made: 1, queued: Duration::ZERO }
+        Self {
+            started: Instant::now(),
+            limit: table.contract().commit_timeout,
+            made: 1,
+            before: 0,
+            queued: Duration::ZERO,
+        }
     }
 
     /// Another writer committed the version after `base` first: the newest version (`newest`, if a check found one, or a
     /// newer one), to try again on after a wait, or an error if the time is up.
     async fn lost(&mut self, base: &Table, newest: Option<VersionId>) -> Result<Table> {
-        let waited = self.started.elapsed();
-        if waited >= self.limit {
-            let (why, queued) = (others_first(base.name(), waited), self.queued.as_secs_f64());
-            return Err(Error::Conflict(if queued < 1.0 {
-                why
-            } else {
-                format!("{why}, {queued:.1} s of it behind other commits of this process")
-            }));
+        if self.started.elapsed() >= self.limit {
+            return Err(self.gave_up(base.name()));
         }
         self.made += 1;
         back_off(self.made).await;
         rebase(base, newest).await
+    }
+
+    /// The error of a commit to the table `name` whose time is up.
+    fn gave_up(&self, name: &TableName) -> Error {
+        let (why, queued) = (others_first(name, self.started.elapsed()), self.queued.as_secs_f64());
+        Error::Conflict(if queued < 1.0 {
+            why
+        } else {
+            format!("{why}, {queued:.1} s of it behind other commits of this process")
+        })
     }
 }
 
@@ -457,6 +487,14 @@ struct Prepared {
     index: LastValueIndex,
 }
 
+/// Whether an attempt can send the metadata of its version.
+enum Ready {
+    /// Its files are uploaded, and the base is still there, with this `ETag`.
+    Yes(ETag, Box<Prepared>),
+    /// Another writer has committed first; with the newest version, if that is known.
+    Lost(Option<VersionId>),
+}
+
 /// The last-value index of the new snapshot.
 struct LastValueIndex {
     /// Location to record in the summary.
@@ -479,17 +517,29 @@ impl<'a> SnapshotWriter<'a> {
     }
 
     async fn commit(&self, props: &HashMap<String, String>, data: &Uploads) -> Result<Attempt> {
+        match self.ready(props, data).await? {
+            Ready::Yes(e_tag, prepared) => self.publish(&e_tag, *prepared).await,
+            Ready::Lost(newest) => Ok(Attempt::Lost(newest)),
+        }
+    }
+
+    /// Everything before the metadata of the new version is sent.
+    async fn ready(&self, props: &HashMap<String, String>, data: &Uploads) -> Result<Ready> {
         let (looked, prepared) = futures::join!(look_ahead(self.base), self.prepare(props, data));
-        let (e_tag, prepared) = match (looked, prepared) {
+        Ok(match (looked, prepared) {
             // Data files that aren't there are an error for every attempt.
             (_, Err(e)) if data.incomplete() => return Err(e),
             // Files this attempt couldn't read may have gone with the version.
-            (BaseFile::Gone, _) => return Ok(Attempt::Lost(None)),
-            (_, Err(e)) => return Ok(Attempt::Lost(has_expired(self.base, e).await?)),
-            (BaseFile::There(e_tag), Ok(prepared)) => (e_tag, prepared),
-        };
+            (BaseFile::Gone, _) => Ready::Lost(None),
+            (_, Err(e)) => Ready::Lost(has_expired(self.base, e).await?),
+            (BaseFile::There(e_tag), Ok(prepared)) => Ready::Yes(e_tag, Box::new(prepared)),
+        })
+    }
+
+    /// Sends the metadata of the new version. `e_tag` is that of the base's metadata file.
+    async fn publish(&self, e_tag: &ETag, prepared: Prepared) -> Result<Attempt> {
         let Prepared { metadata, manifest_list, manifests, index } = prepared;
-        let table = match publish(self.base, &e_tag, metadata, self.next_files()).await? {
+        let table = match publish(self.base, e_tag, metadata, self.next_files()).await? {
             Published::Committed(table) => table,
             Published::Lost(newest) => return Ok(Attempt::Lost(newest)),
         };
