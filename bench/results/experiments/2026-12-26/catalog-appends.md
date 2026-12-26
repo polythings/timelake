@@ -18,10 +18,12 @@ each run, the rows of every client were counted: all were in the table once, in 
 
 | File in `runs/catalog-appends/` | What | Commit |
 |---|---|---|
-| `alone.txt` | 2 to 16 clients, and 2 catalogs. Only the summary: the times of each append were lost | this change |
-| `beside.jsonl`, `beside.txt` | 16 clients, beside `timelake maintain`, `timelake append`, or both | this change |
-| `prototype-maintain.txt`, `prototype-writer.txt` | six ways to let others through | `prototype.patch` on a draft of this change |
-| `draft.txt` | a first version of what was built | a draft of this change |
+| `alone.jsonl`, `alone.txt` | 1 to 16 clients, and 2 catalogs | `8e4a9678` |
+| `alone-1.txt` | the same without a single client, a run before that. Only the summary: the times of each append were lost | #722 |
+| `deletes.jsonl`, `deletes.txt` | 1, 4, and 16 clients, beside `timelake maintain` and a client that appends a row and deletes it again | #722 |
+| `beside.jsonl`, `beside.txt` | 16 clients, beside `timelake maintain`, `timelake append`, or both | #722 |
+| `prototype-maintain.txt`, `prototype-writer.txt` | six ways to let others through | `prototype.patch` on a draft of #722 |
+| `draft.txt` | a first version of what was built | a draft of #722 |
 | `spark.txt` | what Spark does after a 409, and with its append on top | `spark_on_top.py.txt` beside it |
 
 - **In the prototypes and the draft,** the appends of all clients went on top (`--rebase-appends all` today). "off" is
@@ -29,6 +31,8 @@ each run, the rows of every client were counted: all were in the table once, in 
 - **`prototype.patch` doesn't apply to `main`.** The draft that it is for wasn't published. It is kept to show how each
   way worked: `CATALOG_PAUSE` is a number of milliseconds, `last`, or `turns` (the requests), and `CATALOG_MAINTAIN` is
   the maintenance inside the catalog.
+- **[#722](https://github.com/polythings/timelake/pull/722)** is the pull request that brought this in, as
+  `bb2ec5ae` on `main`. The catalog's code is the same in `8e4a9678`.
 - **In `draft.txt`, the rate beside the deletes is too low:** that program divided the appends by the time until the
   last delete had ended, long after the appends. `catalog_writers.py` divides by the clients' own time.
 
