@@ -15,10 +15,12 @@ import pyarrow.parquet as pq
 
 from timebench.s3 import BUCKET
 from timebench.systems import (
+    Exporter,
     Runner,
     System,
     datafusion_runner,
     duckdb_connection,
+    duckdb_exporter,
     duckdb_runner,
     package_versions,
 )
@@ -39,6 +41,7 @@ class ParquetFiles(System):
     name = "parquet"
     title = "Parquet files"
     readers = ("duckdb", "datafusion")
+    exporters = ("duckdb",)
     libraries = ("duckdb", "datafusion")
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
 
@@ -104,15 +107,25 @@ class ParquetFiles(System):
     def version(cls, place: Place) -> dict[str, str]:
         return package_versions("pyarrow", "duckdb", "datafusion")
 
+    @classmethod
+    def duckdb(cls, place: Place, state: dict[str, Any]) -> Any:  # noqa: ANN401
+        """A DuckDB connection with a view per table."""
+        con = duckdb_connection(place.s3)
+        for t, location in state["tables"].items():
+            files = f"{location}/**/*.parquet"
+            con.execute(f"CREATE VIEW {t} AS SELECT * FROM read_parquet('{files}', hive_partitioning = false)")
+        return con
+
+    @override
+    @classmethod
+    def open_exporter(cls, reader: str, place: Place, state: dict[str, Any]) -> Exporter:
+        return duckdb_exporter(cls.duckdb(place, state))
+
     @override
     @classmethod
     def open_reader(cls, reader: str, place: Place, state: dict[str, Any]) -> Runner:
         if reader == "duckdb":
-            con = duckdb_connection(place.s3)
-            for t, location in state["tables"].items():
-                files = f"{location}/**/*.parquet"
-                con.execute(f"CREATE VIEW {t} AS SELECT * FROM read_parquet('{files}', hive_partitioning = false)")
-            return duckdb_runner(con)
+            return duckdb_runner(cls.duckdb(place, state))
 
         from datafusion import SessionContext
 
