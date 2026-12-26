@@ -48,7 +48,7 @@ with the lowest and the highest in brackets. Runs: `runs/writers-py/`, one line 
 - With 16 writers every 4 s, main's slowest appends are slower than those of 0.7.0 (p95 2.0 → 3.3 s).
 
 What was tried against the long waits of several processes, in a simulation, and why none of it is built:
-[#592](https://github.com/polythings/timelake/issues/592).
+[many-processes.md](many-processes.md) (#592).
 
 ## Several writers in one process, with and without a shared commit (#563)
 
