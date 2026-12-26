@@ -19,6 +19,15 @@ export function SpecSidebar() {
         <Link href="/roadmap" className="block px-2 text-muted-foreground hover:text-foreground">
           Roadmap
         </Link>
+        <Link
+          href="/spec/decisions"
+          className={cn(
+            "block px-2 text-muted-foreground hover:text-foreground",
+            pathname.startsWith("/spec/decisions") && "font-medium text-foreground",
+          )}
+        >
+          Decision records
+        </Link>
         <StatusLegend className="px-2 pt-2" />
       </div>
       {AREAS.map((area) => (
