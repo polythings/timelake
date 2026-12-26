@@ -412,7 +412,8 @@ counts, filters, statistics per day, the newest rows (of all, or of a device tha
 row of each series. A rollup must give the answers of the same query of the table itself, by this version. The
 TypeScript clients of both versions read the tables too.
 After each write, PyIceberg reads the files, so a row that a version loses or changes shows at that step, and the next
-steps go on from what is in the files.
+steps go on from what is in the files. If the check itself breaks off at one kind of table, the others still run. It
+then fails, and lists the kinds that it didn't finish.
 
 Three groups of orders are about more than taking turns:
 
