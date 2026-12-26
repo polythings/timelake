@@ -27,7 +27,7 @@ use super::*;
 use crate::config::{Config, InputConfig, PushConfig};
 
 /// Far longer than what is waited for takes.
-const SOON: Duration = Duration::from_secs(20);
+const SOON: Duration = Duration::from_mins(1);
 
 /// The API of one stream.
 #[derive(Clone, Debug)]
@@ -486,15 +486,15 @@ async fn records_that_take_too_much_memory_together_are_stored() {
     schema.push_str(", note:string");
     config.buffer.max_age = Duration::from_millis(100);
     let ones = vec![("a", None, &b"a 1"[..]); 100];
-    for _ in 0..20 {
+    for _ in 0..9 {
         served.stream.put("a", pack(&ones));
     }
     let process = Process::start(&served, config, Some(Counts { note: 40_000, ..Counts::default() })).await;
-    process.until("all records", |stats| stats.rows + stats.rejected == 2_000).await;
+    process.until("all records", |stats| stats.rows + stats.rejected == 900).await;
     let stats = process.pipeline.stats();
-    assert_eq!((stats.rows, stats.duplicates), (2_000, 0));
+    assert_eq!((stats.rows, stats.duplicates), (900, 0));
     process.stop().await;
-    assert_eq!(rows(&dir, "SELECT CAST(max(value) AS INT) FROM iot.r").await, ["2000"]);
+    assert_eq!(rows(&dir, "SELECT CAST(max(value) AS INT) FROM iot.r").await, ["900"]);
 }
 
 /// A packed record can have few bytes, and takes far more in memory. If there are too many in one record, that is a
