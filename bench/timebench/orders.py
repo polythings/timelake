@@ -31,7 +31,7 @@ from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.table.metadata import TableMetadataUtil
 
 from timebench import meta
-from timebench.process import CheckError, Process, python, side_by_side
+from timebench.process import CheckError, Process, UnfinishedError, python, side_by_side
 from timebench.s3_memory import BUCKET, Bucket, Fate, Gate, Request, Server
 
 if TYPE_CHECKING:
@@ -407,15 +407,6 @@ def versions(keys: Iterable[str]) -> list[int]:
     return [v for key in keys if (v := Request(0, "", key).version)]
 
 
-FILE_IO = {
-    "s3.endpoint": "aws_endpoint",
-    "s3.access-key-id": "aws_access_key_id",
-    "s3.secret-access-key": "aws_secret_access_key",
-    "s3.region": "aws_region",
-}
-"""PyIceberg's properties, and what Timelake calls them."""
-
-
 def data_files(manifest: ManifestFile, files: FileIO) -> set[str]:
     """The locations of the data files in a manifest that are part of the table."""
     return {entry.data_file.file_path for entry in manifest.fetch_manifest_entry(files)}
@@ -460,7 +451,7 @@ class Engine(Process):
         if " at " not in address:
             msg = f"{program} doesn't serve: it ended with {self.catalog.wait()}"
             raise CheckError(msg)
-        files = json.dumps({s3: options[aws] for s3, aws in FILE_IO.items()})
+        files = json.dumps(server.pyiceberg_properties())
         script = Path(__file__).with_name("orders_catalog.py")
         super().__init__(
             [sys.executable, str(script), address.split(" at ")[1].split()[0], files, str(self.catalog.pid)]
@@ -497,7 +488,7 @@ class Orders:
         self.writers: list[Process] = []
         self.states: dict[str, State] = {}
         self.known_steps: dict[str, Steps] = {}
-        self.file_io = PyArrowFileIO({s3: self.direct.options()[aws] for s3, aws in FILE_IO.items()})
+        self.file_io = PyArrowFileIO(self.direct.pyiceberg_properties())
         self.in_manifests: dict[str, set[str]] = {}
         self.save("fresh", None, 4)
 
@@ -1837,6 +1828,14 @@ def told(results: Sequence[Result]) -> str:
     )
 
 
+def show(group: str, done: Sequence[Result]) -> None:
+    """Prints how a group went, and what was wrong."""
+    wrong = [r for r in done if r.wrong]
+    print(f"{group:20} {len(done):3} orders, {len(wrong)} wrong, in {sum(r.seconds for r in done):.0f} s", flush=True)
+    for r in wrong:
+        print(f"  {r.order} ({r.request}): {', '.join(r.wrong)}", *(f"\n    {n}" for n in r.notes))
+
+
 def main(options: Options, out: Path | None = None) -> bool:
     """Runs the orders and prints them; returns whether all were right."""
     began, results = time.monotonic(), []
@@ -1845,18 +1844,19 @@ def main(options: Options, out: Path | None = None) -> bool:
         print(f"without {' and '.join(STAGED)}, which need the catalog: cargo build -p timelake-catalog")
     if options.others:
         print(f"others {meta.build(meta.library(options.others))}")
-    for group, done in run(options):
-        results += done
-        wrong = [r for r in done if r.wrong]
-        print(
-            f"{group:20} {len(done):3} orders, {len(wrong)} wrong, in {sum(r.seconds for r in done):.0f} s", flush=True
-        )
-        for r in wrong:
-            print(f"  {r.order} ({r.request}): {', '.join(r.wrong)}", *(f"\n    {n}" for n in r.notes))
+    unfinished: dict[str, str] = {}
+    try:
+        for group, done in run(options):
+            results += done
+            show(group, done)
+    except UnfinishedError as e:
+        unfinished = e.groups
     if out:
         out.write_text("".join(json.dumps(asdict(r)) + "\n" for r in results))
     wrong = sum(bool(r.wrong) for r in results)
     bugs = sum(str(bug) in r.known for r in results for bug in BUGS)
     ran = f"{len(results)} orders, {wrong} wrong, {bugs} with an open bug, in {time.monotonic() - began:.0f} s"
     print(f"\n{table(results)}\n\n{told(results)}\n\n{ran}")
-    return not wrong
+    for group, why in unfinished.items():
+        print(f"NOT FINISHED {group}: {why}")
+    return not (wrong or unfinished)

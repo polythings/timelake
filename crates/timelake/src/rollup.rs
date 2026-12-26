@@ -36,6 +36,7 @@ use std::time::Duration;
 use arrow::array::RecordBatch;
 use arrow::datatypes::DataType;
 use datafusion::prelude::SessionContext;
+use iceberg::spec::SnapshotRef;
 use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::history::Commit;
 use timelake_format::maintain::{MaintainOptions, Turns};
@@ -259,15 +260,22 @@ pub(crate) fn in_history(raw: &Table, rollup: &Table) -> bool {
 /// current snapshot. Written whether or not the table lists rollups: one that is being created reflects a snapshot
 /// already, and isn't listed yet.
 pub(crate) fn rolled_back(table: &Table, current: Option<i64>) -> HashMap<String, String> {
+    rolled_back_with(table, &[], current)
+}
+
+/// The same if `new` snapshots come with the next version, of which `current` can be one.
+pub(crate) fn rolled_back_with(table: &Table, new: &[&SnapshotRef], current: Option<i64>) -> HashMap<String, String> {
     let metadata = table.metadata();
     let commits: Vec<_> = metadata
         .snapshots()
+        .chain(new.iter().copied())
         .map(|s| Commit { id: s.snapshot_id(), parent: s.parent_snapshot_id(), sequence: s.sequence_number() })
         .collect();
     let log = metadata.history().iter().map(|entry| entry.snapshot_id);
     let once_current: HashSet<i64> = log.chain(metadata.current_snapshot_id()).collect();
     let known = &table.contract().rolled_back;
-    let new = known.updated(&commits, current, &once_current, metadata.last_sequence_number());
+    let last = commits.iter().map(|c| c.sequence).fold(metadata.last_sequence_number(), i64::max);
+    let new = known.updated(&commits, current, &once_current, last);
     if new == *known { HashMap::new() } else { HashMap::from([(property::ROLLED_BACK.into(), new.to_string())]) }
 }
 

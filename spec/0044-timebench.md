@@ -3,15 +3,15 @@ number: 44
 title: Benchmark harness: timebench
 area: Benchmarks
 status: in-progress
-updated: 2026-12-25
+updated: 2026-12-26
 versions: []
 related: [8, 45, 46]
-issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 560]
+issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436]
 ---
 
 # 44. Benchmark harness: timebench
 
-**In progress** · updated 2026-12-25 · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Benchmarks against every alternative](milestones/benchmarks.md)
+**In progress** · updated 2026-12-26 · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Benchmarks against every alternative](milestones/benchmarks.md)
 · related: [spec 8](0008-format-versions.md), [spec 45](0045-iiot-benchmark.md), [spec 46](0046-agent-benchmark.md)
 
 ## Summary
@@ -103,10 +103,11 @@ database servers have both since 2026-10-20 too: TimescaleDB's continuous aggreg
 ClickHouse's materialized views (TSBS only: IIoT's rows repeat, and an insert-triggered view would count them twice),
 InfluxDB's last value cache. Where rows repeat, every system removes them in both tunings, since the answers are wrong
 otherwise. Measured on 7 days of IIoT (bench/results/experiments/2026-10-20), tuned against default after maintenance:
-TimescaleDB 378 → 59 ms, QuestDB 376 → 82 ms, ClickHouse 267 → 199 ms; InfluxDB as shipped fails 6 of 11 queries.
-TimescaleDB's continuous aggregates miss rows that arrive late into hours already materialized until the next
-refresh, so its tuned answers right after ingest are wrong where they read them. Work: #147 (harness), #148 (site), #149 (lake systems), #150 to #153 (TimescaleDB, ClickHouse,
-QuestDB, InfluxDB).
+TimescaleDB 378 → 59 ms, QuestDB 376 → 82 ms, ClickHouse 267 → 199 ms; InfluxDB as shipped refuses 3 of 11 queries,
+which would read more files than its limit, and 3 more ran into the time limit, which may have been the harness's fault
+(#560). TimescaleDB's continuous aggregates miss rows that arrive late into hours already materialized until the next
+refresh, so its tuned answers right after ingest are wrong where they read them. Work: #147 (harness), #148 (site), #149
+(lake systems), #150 to #153 (TimescaleDB, ClickHouse, QuestDB, InfluxDB).
 
 ### Methodology
 - **Same hardware and same object store** for every lake system:
@@ -191,8 +192,6 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 
 ## Open questions and issues
 
-- [#64](https://github.com/polythings/timelake/issues/64) Bench: report write amplification and requests per GB ingested
-- [#81](https://github.com/polythings/timelake/issues/81) Bench: a mixed read workload with p50/p90/p99 and hits per cache tier
 - [#90](https://github.com/polythings/timelake/issues/90) Submit an official ClickBench entry
 - [#94](https://github.com/polythings/timelake/issues/94) Bench: time moving data out of Tiger Cloud and Snowflake
 - [#137](https://github.com/polythings/timelake/issues/137) Bench: the public benchmarks still to run
@@ -237,3 +236,9 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-12-25: all cases of `timebench compat` run once a week, not only those that CI runs for each pull request.
 - 2026-12-25: two faults that measured every reader but Timelake's own too long (#560): the results are marked, from
   `bench/results/faults.json`.
+- 2026-12-26: one rule for what a query's time covers, with a test for every reader (#560). TimescaleDB and QuestDB answer
+  in PostgreSQL's binary format, and InfluxDB over Arrow Flight. Runs have `clock` in their header, and the charts over
+  time show where it changed.
+- 2026-12-26: a third fault (#560): asked over HTTP, InfluxDB now and then gave no answer to four `iiot` queries that it
+  answers in 1.4 to 4.3 s over Arrow Flight (scale `tiny`). Its timeouts in the published runs are marked.
+- 2026-12-26: the stream of small reads measured on S3, with each cache on and off (`bench/results/PERFORMANCE.md`, #81).

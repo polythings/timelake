@@ -23,6 +23,9 @@ use crate::guard;
 /// The format version, as engines ask for one among a new table's properties. It isn't kept as a property.
 const FORMAT_VERSION: &str = "format-version";
 
+/// How often to look for a table that others keep creating and dropping.
+const LOOKS: usize = 10;
+
 const OTHER_LAYOUT: &str = "the partitioning and the sort order of a Timelake table follow from its settings \
                             (timelake.time-column, timelake.series-key, and timelake.chunk-interval). Leave them out, or \
                             give the same";
@@ -71,73 +74,118 @@ impl Catalog {
         Ok(metadata)
     }
 
-    /// Creates the table that `commit` describes, with the snapshots that it adds.
+    /// Creates the table that `commit` describes, with the snapshots that it adds. The client may ask again, without having
+    /// got the first answer, or twice at once.
     pub(crate) async fn create_with(&self, name: &TableName, commit: Commit) -> Result<Table> {
+        let Some(uuid) = commit.table_uuid() else {
+            return self.create_new(name, &commit).await?.ok_or_else(|| already_exists(name));
+        };
+        for _ in 0..LOOKS {
+            let error = match self.create_new(name, &commit).await {
+                Ok(Some(table)) => return Ok(table),
+                Ok(None) => None,
+                Err(e @ Error::CommitStateUnknown(_)) => return Err(e),
+                Err(e) => Some(e),
+            };
+            if let Some(table) = self.created_before(name, uuid, &commit, error).await? {
+                return Ok(table);
+            }
+        }
+        Err(always_another(name))
+    }
+
+    /// `None` if another table is there.
+    async fn create_new(&self, name: &TableName, commit: &Commit) -> Result<Option<Table>> {
         self.namespace(name.namespace()).await?;
         match self.lake().table(name.clone()).await {
             Err(timelake::Error::NotFound(_)) => {}
-            found => return self.created_before(&found?, &commit).await,
+            Ok(_) => return Ok(None),
+            Err(e) => return Err(e.into()),
         }
-        let has_uuid = commit.updates.iter().any(|u| matches!(u, TableUpdate::AssignUuid { .. }));
-        if commit.snapshots().next().is_some() && !has_uuid {
+        if commit.snapshots().next().is_some() && commit.table_uuid().is_none() {
             return Err(Error::BadRequest(format!(
                 "{name}: a commit that creates a table with rows has to say for which one they were written \
                  (assign-uuid, with the table-uuid that stage-create returned)"
             )));
         }
-        let metadata = defined(name, &self.lake().table_location(name), &commit)?;
+        let metadata = defined(name, &self.lake().table_location(name), commit)?;
         let base = self.lake().table_to_be(name, metadata).map_err(Error::of_commit)?;
         let first = commit.without_definition();
         first.check(name, base.metadata())?;
         guard::check_request(&base, &first)?;
-        let files = match guard::new_files(&base, &first).await {
-            Ok(files) => files,
-            Err(e) => return Err(self.why_unreadable(name, base.metadata().uuid(), e).await),
-        };
+        let files = guard::new_files(&base, &first).await?;
         let builder = TableMetadataBuilder::new_from_metadata(base.metadata().clone(), None);
         let next = first.apply(name, builder)?.unwrap_or_else(|| base.metadata().clone());
         guard::check(&base, &next, &files).await?.map_err(|why| Error::BadRequest(format!("{name}: {why}")))?;
         match self.lake().create_table_from_metadata(name, next).await {
-            Err(timelake::Error::AlreadyExists(_)) => self.created_before(&self.table(name).await?, &commit).await,
-            created => created.map_err(Error::of_commit),
+            Ok(table) => Ok(Some(table)),
+            Err(timelake::Error::AlreadyExists(_)) => Ok(None),
+            Err(e) => Err(Error::of_commit(e)),
         }
     }
 
-    /// The answer to a commit that creates a table, where `table` is there: the client that created it may ask again,
-    /// without having got the first answer.
-    async fn created_before(&self, table: &Table, commit: &Commit) -> Result<Table> {
-        let (name, has_files) = (table.name(), commit.snapshots().next().is_some());
-        let asked = commit.updates.iter().rev().find_map(|u| match u {
-            TableUpdate::AssignUuid { uuid } => Some(*uuid),
-            _ => None,
-        });
-        if asked != Some(table.metadata().uuid()) {
-            if let Some(uuid) = asked.filter(|_| has_files) {
-                use timelake::Error as E;
-                match self.lake().check_reservation(name, uuid).await {
-                    Ok(()) | Err(E::AlreadyExists(_) | E::NotFound(_)) => {}
-                    // The client's own was there before this one, and its files were kept. Or that can't be told.
-                    Err(e) => return Err(Error::of_commit(e)),
+    /// The answer to a commit that was to create the table with `uuid`, and failed with `error`, or because another
+    /// table was there. It is an error that says so if the client's table never was there. The client deletes the files
+    /// that it wrote then. So whatever the error is, this looks for the table first: another request of the client may
+    /// have created it, also since this one looked.
+    ///
+    /// `None` if the other table is gone, and the client's can be created after all. "Already exists" would be wrong:
+    /// its other request may be about to create it.
+    async fn created_before(
+        &self,
+        name: &TableName,
+        uuid: Uuid,
+        commit: &Commit,
+        error: Option<Error>,
+    ) -> Result<Option<Table>> {
+        use timelake::Error as E;
+        if commit.snapshots().next().is_none() {
+            return match (self.lake().table(name.clone()).await, error) {
+                (Ok(table), _) if table.metadata().uuid() == uuid => Ok(Some(table)),
+                (_, Some(error)) => Err(error),
+                (Ok(_), None) => Err(already_exists(name)),
+                (Err(E::NotFound(_)), None) => Ok(None),
+                (Err(e), None) => Err(e.into()),
+            };
+        }
+        let unknown = |why: &str| Err(Error::CommitStateUnknown(format!("{name}: {why}")));
+        let mut other = None;
+        for _ in 0..LOOKS {
+            let found = match self.lake().table(name.clone()).await {
+                Ok(table) if table.metadata().uuid() != uuid => Some(table.metadata().uuid()),
+                Ok(table) if commit.is_done(table.metadata()) => return Ok(Some(table)),
+                Ok(_) => {
+                    return unknown("this client created it, and it doesn't have the commit's snapshots (any more)");
                 }
+                Err(E::NotFound(_)) => None,
+                Err(e) => return unknown(&Error::from(e).to_string()),
+            };
+            // Another table that was there before the check, and still is, was there all the time.
+            if found.is_some() && found == other {
+                return Err(already_exists(name));
             }
-            return Err(Error::CommitFailed(format!("Table already exists: {name}")));
+            other = found;
+            match self.lake().check_reservation(name, uuid).await {
+                Err(E::AlreadyExists(_)) => {}
+                // No table is there. Invalid: another program's files are, and nothing of Timelake's.
+                Ok(()) | Err(E::Invalid(_)) => return error.map_or(Ok(None), Err),
+                Err(E::NotFound(_)) if matches!(error, Some(Error::NoSuchNamespace(_))) => {
+                    return error.map_or(Ok(None), Err);
+                }
+                Err(gone @ (E::NotFound(_) | E::CommitUnknown(_))) => return Err(Error::of_commit(gone)),
+                Err(e) => return unknown(&Error::from(e).to_string()),
+            }
         }
-        if !has_files || commit.is_done(table.metadata()) {
-            return Ok(table.clone());
-        }
-        // Nobody else has the UUID. Told that it failed, the client would delete files that the table can still have.
-        Err(Error::CommitStateUnknown(format!(
-            "{name} was created by this client, and doesn't have the commit's snapshots, or not any more"
-        )))
+        Err(always_another(name))
     }
+}
 
-    /// The error of a commit whose files can't be read, which is `error` if no drop has deleted them.
-    async fn why_unreadable(&self, name: &TableName, uuid: Uuid, error: Error) -> Error {
-        match self.lake().check_reservation(name, uuid).await {
-            Err(gone @ (timelake::Error::NotFound(_) | timelake::Error::CommitUnknown(_))) => Error::of_commit(gone),
-            _ => error,
-        }
-    }
+fn always_another(name: &TableName) -> Error {
+    Error::CommitStateUnknown(format!("{name}: others keep creating and dropping it"))
+}
+
+fn already_exists(name: &TableName) -> Error {
+    Error::CommitFailed(format!("Table already exists: {name}"))
 }
 
 /// Whether an update says what a table is, and not what is in it.
@@ -163,6 +211,14 @@ impl Commit {
     /// Whether it creates the table, which must not be there.
     pub(crate) fn creates(&self) -> bool {
         self.requirements.contains(&TableRequirement::NotExist)
+    }
+
+    /// The `table-uuid` that it gives the table.
+    fn table_uuid(&self) -> Option<Uuid> {
+        self.updates.iter().rev().find_map(|u| match u {
+            TableUpdate::AssignUuid { uuid } => Some(*uuid),
+            _ => None,
+        })
     }
 
     /// What is left to do once the table is defined.

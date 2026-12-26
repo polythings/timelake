@@ -5,19 +5,21 @@ from __future__ import annotations
 import os
 import shutil
 import threading
+import time
 import urllib.error
 import urllib.request
 from itertools import permutations
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import pytest
 from pyarrow import fs
+from pyiceberg.io.pyarrow import PyArrowFileIO
 
 from timebench import orders
-from timebench.s3_memory import BUCKET, Bucket, Fate, Gate, Request, Server
+from timebench.s3_memory import BUCKET, CLIENT_LIMIT, Answer, Bucket, Fate, Gate, Request, Server
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
 
 @pytest.fixture
@@ -96,11 +98,32 @@ def test_an_object_comes_in_parts_and_in_chunks(server: Server) -> None:
         access_key=options["aws_access_key_id"],
         secret_key=options["aws_secret_access_key"],
         region=options["aws_region"],
+        connect_timeout=CLIENT_LIMIT,
+        request_timeout=CLIENT_LIMIT,
     )
     data = bytes(range(256)) * 50_000  # more than the first part, which is at least 5 MiB, holds
     with files.open_output_stream(f"{BUCKET}/a/day=1/file") as out:
         out.write(data)
     assert ask(server, "GET", "a/day=1/file")[1] == data
+
+
+def test_pyiceberg_waits_for_a_slow_server() -> None:
+    """On a busy machine an answer can take longer than the 3 seconds that PyArrow waits by itself."""
+
+    class Slow(Bucket):
+        @override
+        def answer(self, request: Request, query: Mapping[str, str], headers: Mapping[str, str]) -> Answer:
+            if request.method == "HEAD":
+                time.sleep(5)
+            return super().answer(request, query, headers)
+
+    bucket = Slow()
+    bucket.restore({"a": b"four"})
+    server = Server(bucket)
+    try:
+        assert len(PyArrowFileIO(server.pyiceberg_properties()).new_input(f"s3://{BUCKET}/a")) == 4
+    finally:
+        server.close()
 
 
 def test_the_gate_decides_what_happens_to_a_request(server: Server, gate: Gate) -> None:

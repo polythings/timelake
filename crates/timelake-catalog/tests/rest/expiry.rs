@@ -1,0 +1,215 @@
+//! Another engine expires snapshots, or rolls the table back, and Timelake's writers go on: they know which batches the
+//! table has, as after an expiry or a rollback of their own.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use futures::FutureExt;
+use serde_json::{Value, json};
+use timelake::{AppendOptions, BatchId, BatchNumber, MaintainOptions, Table, property};
+
+use crate::store::FaultyStore;
+use crate::{Client, TABLE, batch, foreign, options, requirement_main, rows, schema};
+
+/// A table with these settings, whose last-value index and files of batch ids go with their snapshots.
+async fn table_with(settings: &[(&str, &str)]) -> (Table, Arc<FaultyStore>, Client) {
+    let store = Arc::new(FaultyStore::default());
+    let mut options = options();
+    options.properties.extend(settings.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())));
+    let table = store.lake().create_table("iot.r", &schema(), options).await.unwrap();
+    let client = Client::new(store.lake());
+    (table, store, client)
+}
+
+/// Appends the batches `ids` in one commit, as the row of device `device`. An id such as `n3` has the number 3 of the
+/// input `n`. Whether it was a duplicate.
+async fn send(table: &Table, ids: &[&str], device: i32) -> (Table, bool) {
+    let numbered = |id: &str| {
+        let number = id.strip_prefix('n').map(|n| BatchNumber { of: "n".into(), number: n.parse().unwrap() });
+        BatchId { id: id.to_string(), number }
+    };
+    let batch_ids = ids.iter().map(|id| numbered(id)).collect();
+    let rows = [batch(&[(i64::from(device), device, 1.0)])];
+    let options = AppendOptions { batch_ids, maintain: Some(false), ..AppendOptions::default() };
+    let (table, report) = table.append(&rows, options).await.unwrap();
+    (table, report.commit.duplicate)
+}
+
+/// The commit of an engine that expires `snapshots`.
+fn removal(snapshots: &[i64]) -> Value {
+    json!({"requirements": [], "updates": [{"action": "remove-snapshots", "snapshot-ids": snapshots}]})
+}
+
+/// The snapshots of the newest version, oldest first, without the current one.
+async fn older_snapshots(store: &Arc<FaultyStore>) -> Vec<i64> {
+    let table = store.lake().table("iot.r").await.unwrap();
+    let mut snapshots: Vec<_> = table.metadata().snapshots().map(|s| (s.sequence_number(), s.snapshot_id())).collect();
+    snapshots.sort_unstable();
+    snapshots.pop();
+    snapshots.into_iter().map(|(_, id)| id).collect()
+}
+
+/// An engine's expiry of all snapshots but the current one.
+async fn expire_all(store: &Arc<FaultyStore>, client: &Client) {
+    let (status, answer) = client.post(TABLE, &removal(&older_snapshots(store).await)).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["metadata"]["snapshots"].as_array().unwrap().len(), 1);
+}
+
+/// Which of the batches `ids` are written if they are sent again, by a process that has `table` open and by a new one.
+async fn written_again(store: &Arc<FaultyStore>, table: &Table, ids: &[&'static str]) -> Vec<&'static str> {
+    let mut written = vec![];
+    for id in ids {
+        for table in [table, &store.lake().table("iot.r").await.unwrap()] {
+            if !send(table, &[id], 90).await.1 {
+                written.push(*id);
+            }
+        }
+    }
+    written
+}
+
+#[tokio::test]
+async fn batches_stay_known_when_another_engine_expires_their_snapshots() {
+    let (table, store, client) = table_with(&[]).await;
+    let (table, _) = send(&table, &["a"], 1).await;
+    let (table, _) = send(&table, &["b", "c"], 2).await;
+    let (table, _) = send(&table, &["n1", "n2"], 3).await;
+    expire_all(&store, &client).await;
+    let (table, _) = send(&table, &[], 4).await;
+    // Twice, so that the record of the first time is read and replaced.
+    expire_all(&store, &client).await;
+    assert_eq!(written_again(&store, &table, &["a", "b", "c", "n1", "n2"]).await, [""; 0]);
+    let (_, duplicate) = send(&table, &["d", "n3"], 5).await;
+    assert!(!duplicate);
+    assert_eq!(rows(&store).await.lines().count(), 5, "one row of each append");
+
+    // An engine that repeats a commit whose answer it never got finds it done.
+    let gone = older_snapshots(&store).await;
+    expire_all(&store, &client).await;
+    let version = store.lake().table("iot.r").await.unwrap().version();
+    assert_eq!(client.post(TABLE, &removal(&gone)).await.0, 200);
+    assert_eq!(store.lake().table("iot.r").await.unwrap().version(), version);
+}
+
+/// The settings that limit what Timelake's own expiry keeps.
+#[tokio::test]
+async fn ids_are_kept_as_long_as_the_settings_say() {
+    for (setting, value, forgotten) in
+        [(property::MAX_BATCH_IDS, "1", vec!["a"]), (property::BATCH_ID_RETENTION, "off", vec!["a", "b"])]
+    {
+        let (table, store, client) = table_with(&[(setting, value)]).await;
+        let (table, _) = send(&table, &["a"], 1).await;
+        let (table, _) = send(&table, &["b"], 2).await;
+        let (table, _) = send(&table, &[], 3).await;
+        expire_all(&store, &client).await;
+        assert_eq!(written_again(&store, &table, &["a", "b"]).await, forgotten, "{setting}={value}");
+    }
+}
+
+/// The batches whose rows a rollback took out can be sent again, and those before it stay known: also if the engine that
+/// rolled the table back expires all snapshots that would show it, later or in the same commit.
+#[tokio::test]
+async fn a_rollback_by_another_engine_takes_batches_out() {
+    for at_once in [false, true] {
+        let (table, store, client) = table_with(&[]).await;
+        let (table, _) = send(&table, &["a", "n1"], 1).await;
+        let back_to = table.metadata().current_snapshot_id().unwrap();
+        let (table, _) = send(&table, &["b", "n2"], 2).await;
+        let (table, _) = send(&table, &["c", "n3"], 3).await;
+        let current = table.metadata().current_snapshot_id();
+        let to = json!({"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": back_to});
+        let mut updates = vec![to];
+        if at_once {
+            let later = table.metadata().snapshots().map(|s| s.snapshot_id()).filter(|id| *id != back_to);
+            updates.push(json!({"action": "remove-snapshots", "snapshot-ids": later.collect::<Vec<_>>()}));
+        }
+        let rollback = json!({"requirements": [requirement_main(current)], "updates": updates});
+        let (status, answer) = client.post(TABLE, &rollback).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(rows(&store).await, "|1|1|1.0|");
+        let rolled_back = store.lake().table("iot.r").await.unwrap();
+        assert_eq!(rolled_back.batch_number("n"), Some(1), "at once: {at_once}");
+
+        // The engine goes on, and then nothing is left of the snapshots before.
+        let commit = foreign::append(&client, &store.lake(), &[(4, 4, 1.0)]).await;
+        assert_eq!(client.post(TABLE, &commit).await.0, 200);
+        expire_all(&store, &client).await;
+        let newest = store.lake().table("iot.r").await.unwrap();
+        assert_eq!(newest.batch_number("n"), Some(1), "at once: {at_once}");
+        assert!(send(&table, &["a"], 90).await.1 && send(&table, &["n1"], 90).await.1, "at once: {at_once}");
+        for (id, device) in [("b", 2), ("c", 3), ("n2", 5), ("n3", 6)] {
+            assert!(!send(&table, &[id], device).await.1, "at once: {at_once}, {id}");
+        }
+        assert_eq!(rows(&store).await.lines().count(), 6);
+    }
+}
+
+/// Timelake expires the same snapshots at the same time, and either of the two is first.
+#[tokio::test]
+async fn two_expiries_at_once_keep_what_each_has() {
+    for catalog_first in [false, true] {
+        let settings = [(property::SNAPSHOT_RETENTION, "0s"), (property::MIN_SNAPSHOTS, "1")];
+        let (table, store, client) = table_with(&settings).await;
+        let (table, _) = send(&table, &["a"], 1).await;
+        let (table, _) = send(&table, &["b", "c"], 2).await;
+        let (table, _) = send(&table, &[], 3).await;
+        let body = removal(&older_snapshots(&store).await);
+        let own = {
+            let table = table.clone();
+            let options = MaintainOptions { compact: false, ..MaintainOptions::default() };
+            async move { table.maintain(options).await.unwrap().0 }.boxed()
+        };
+        let catalogs = {
+            let client = client.clone();
+            async move { client.post(TABLE, &body).await }.boxed()
+        };
+        let mut held = store.hold();
+        let (status, answer) = if catalog_first {
+            let own = tokio::spawn(own);
+            held.arrived().await;
+            let answer = catalogs.await;
+            held.release();
+            own.await.unwrap();
+            answer
+        } else {
+            let catalogs = tokio::spawn(catalogs);
+            held.arrived().await;
+            own.await;
+            held.release();
+            catalogs.await.unwrap()
+        };
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(written_again(&store, &table, &["a", "b", "c"]).await, [""; 0], "catalog first: {catalog_first}");
+    }
+}
+
+/// What only Timelake knows of is on the list of a later expiry of its own: the engine can't delete it. The files of rows
+/// and manifests are the engine's to delete, which some engines leave to another command.
+#[tokio::test]
+async fn files_that_the_engine_doesnt_know_are_listed() {
+    let (table, store, client) = table_with(&[]).await;
+    let (table, _) = send(&table, &["a", "b"], 1).await;
+    let (table, _) = send(&table, &["c", "d"], 2).await;
+    let own = |table: &Table| -> HashSet<String> {
+        let of = |s: &Value| {
+            ["timelake.batch-ids", "timelake.last-value-index"].map(|key| s["summary"][key].as_str().map(String::from))
+        };
+        let metadata = serde_json::to_value(table.metadata()).unwrap();
+        metadata["snapshots"].as_array().unwrap().iter().flat_map(of).flatten().collect()
+    };
+    let before = own(&table);
+    expire_all(&store, &client).await;
+    let newest = store.lake().table("iot.r").await.unwrap();
+    let mut expected: HashSet<String> = before.difference(&own(&newest)).cloned().collect();
+    assert!(expected.len() >= 2, "{before:?}");
+    let record = newest.metadata().properties()[property::BATCH_ID_RECORD].clone();
+    // In case that the catalog stopped before the commit. An expiry that finds it in use takes it off the list.
+    expected.insert(record.clone());
+    let mut listed = HashSet::new();
+    for path in store.paths().await.iter().filter(|path| path.contains("/timelake-expired-")) {
+        let list: Value = serde_json::from_slice(&store.read(path).await).unwrap();
+        listed.extend(list["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()));
+    }
+    assert_eq!(listed, expected);
+}

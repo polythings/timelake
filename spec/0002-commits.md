@@ -234,6 +234,9 @@ knows which row belongs to which batch.
   empty file under the same name, since the summary of a snapshot can't be changed. They look at the newest version
   after that, as an expiry may have taken the file out of use. The maintenance after an append doesn't
   look.
+- **Another engine's expiry, through the REST catalog** ([spec 32](0032-rest-catalog.md)), moves the IDs to the record,
+  too, as the catalog commits with the same code. A rollback through it leaves the record of rollbacks and the state of
+  the ingestion (below). Without the catalog, another engine's expiry forgets the IDs.
 - **Mixed versions.** Timelake 0.7.0 doesn't know the record or the files: its expiry forgets the IDs of the snapshots
   that it removes, and its appends don't find those in files.
 - Considered: IDs in table properties, or in the summary of each snapshot, carried on. Both are in the metadata file that
@@ -251,7 +254,8 @@ snapshots before it: appends, compaction, and retention, of both writers.
   remembers, as for the record of IDs.
 - A rollback by Timelake writes the property as well, with the state of the snapshot that it goes back to.
 - What is left: a rollback to a snapshot of another engine, or one by another engine, once the snapshots below have
-  expired. Nothing says then what the version that is left had, so it has no state.
+  expired. Nothing says then what the version that is left had, so it has no state. If the engine rolls back through the
+  REST catalog, only the first of the two is left.
 
 **The number of a batch.** An ID is known for a limited time. A sender that numbers its batches can pass the number with
 the name of its input (`BatchId::number`, Python's `batch_number`; the writer for JavaScript runtimes keeps the numbers
@@ -465,3 +469,4 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   (#48). The state of an ingestion is carried on by every commit (#47). A batch can have a number, which a table knows
   without a time limit (#48).
 - 2026-12-25: commits of one lake object to the same table wait in a queue instead of racing (`timelake_commit_queue`).
+- 2026-12-25: both also hold after another engine's expiry or rollback, if it goes through the REST catalog (#558).

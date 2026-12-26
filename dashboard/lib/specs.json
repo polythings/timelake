@@ -269,7 +269,7 @@
     "versions": ["0.1.0", "unreleased"],
     "summary": "The Timelake reader (CLI, Rust, Python, and a WebAssembly reader for JavaScript) runs SQL on DataFusion over Timelake tables, and uses what a generic engine doesn't know: dedup on read, the last-value index, rollup routing, series-aware scans, time-series functions, and I/O tuned for object storage. Plain DuckDB still reads the same tables ([spec 1](0001-iceberg-tables.md)).",
     "related": [1, 6, 12, 22, 27, 33],
-    "issues": [17, 32, 36, 56, 62, 285, 286, 291],
+    "issues": [17, 32, 36, 56, 62, 285, 286, 291, 541],
     "milestones": ["v0"]
   },
   {
@@ -564,11 +564,11 @@
     "title": "Benchmark harness: timebench",
     "area": "Benchmarks",
     "status": "in-progress",
-    "updated": "2026-12-25",
+    "updated": "2026-12-26",
     "versions": [],
     "summary": "One reproducible suite run against Timelake and every alternative with each system's own tooling: TSBS IoT and DevOps plus lake-specific workloads (streaming ingest, late data, maintenance, cost), local and on object storage, every run kept with its commit, and a weekly regression run.",
     "related": [8, 45, 46],
-    "issues": [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 560],
+    "issues": [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436],
     "milestones": ["v0", "benchmarks"]
   },
   {

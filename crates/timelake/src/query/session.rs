@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use arrow::array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
+use datafusion::common::tree_node::TransformedResult;
 use datafusion::common::{DFSchema, TableReference};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::{SessionState, SessionStateBuilder};
@@ -14,6 +15,7 @@ use datafusion::sql::sqlparser::dialect::{Dialect, dialect_from_str};
 
 use super::CATALOG;
 use super::catalog::{INFORMATION_SCHEMA, LakeCatalog};
+use super::decimal_literals::decimal_literals;
 use super::depth::{self, MaxDepth};
 use super::limits::{QueryLimits, SessionMemory, check_time_buckets, query_timeout, within};
 use super::map_entries::split_map_entries;
@@ -142,7 +144,10 @@ impl Session {
             let mut parsed = state.sql_to_expr_with_alias(sql, &state.config().options().sql_parser.dialect)?;
             depth::balance_condition(&mut parsed.expr);
             let steps = max_depth.check_expression(&parsed.expr)?;
-            Ok(depth::with_steps(steps, || state.create_logical_expr_from_sql_expr(parsed, schema))?)
+            Ok(depth::with_steps(steps, || {
+                let expr = state.create_logical_expr_from_sql_expr(parsed, schema)?;
+                decimal_literals(expr, schema).data()
+            })?)
         })
     }
 
