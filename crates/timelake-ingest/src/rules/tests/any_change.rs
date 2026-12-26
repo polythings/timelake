@@ -322,6 +322,27 @@ impl Two {
         };
         self.kind.rows(&(0..count).map(row).collect::<Vec<_>>())
     }
+
+    /// Both look at everything once more. Then the state and the events agree, and once all series are retired, nothing is
+    /// open.
+    async fn end(&self, seed: u64) {
+        let Two { processes, log, .. } = self;
+        for rules in processes.iter().chain(processes) {
+            rules.reload().await.unwrap();
+            rules.look_around(false).await.unwrap();
+            rules.sweep(i64::MIN).await.unwrap();
+            rules.publish(WHOLE).await.unwrap();
+            rules.publish(MISSING).await.unwrap();
+        }
+        assert_eq!(open_by_the_events(log, seed), open_by_the_state(&processes[0]).await, "{seed}");
+        let all = json!({"retired": [{"site": {"like": "%"}}]}).to_string();
+        processes[1].change_set("set", |_| whole("set", all.as_bytes())).await.unwrap();
+        for rules in processes {
+            rules.look_around(false).await.unwrap();
+            rules.sweep(i64::MIN).await.unwrap();
+        }
+        assert_eq!(open_by_the_events(log, seed), BTreeSet::new(), "{seed}");
+    }
 }
 
 /// What has to happen in the histories for them to say something.
@@ -422,23 +443,8 @@ async fn any_change(seeds: std::ops::Range<u64>) {
                 }
             }
         }
-        let Two { processes, log, .. } = &two;
-        for rules in processes.iter().chain(processes) {
-            rules.reload().await.unwrap();
-            rules.look_around(false).await.unwrap();
-            rules.sweep(i64::MIN).await.unwrap();
-            rules.publish(WHOLE).await.unwrap();
-            rules.publish(MISSING).await.unwrap();
-        }
-        assert_eq!(open_by_the_events(log, seed), open_by_the_state(&processes[0]).await, "{seed}");
-        let all = json!({"retired": [{"site": {"like": "%"}}]}).to_string();
-        processes[1].change_set("set", |_| whole("set", all.as_bytes())).await.unwrap();
-        for rules in processes {
-            rules.look_around(false).await.unwrap();
-            rules.sweep(i64::MIN).await.unwrap();
-        }
-        assert_eq!(open_by_the_events(log, seed), BTreeSet::new(), "{seed}");
-        count.events += log.story().len();
+        two.end(seed).await;
+        count.events += two.log.story().len();
     }
     let Count { resent, changes_while_held, ended, events } = count;
     assert!(resent.min(changes_while_held).min(ended).min(events) > 0, "{count:?}");
