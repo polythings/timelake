@@ -8,13 +8,17 @@ tables. Its open-source edition keeps data on local disk; tiering to object stor
 from __future__ import annotations
 
 import time
+import urllib.parse
+import urllib.request
 from typing import TYPE_CHECKING, Any, LiteralString, cast, override
 
 import pyarrow as pa
 
+from timebench.exporters import pieces_of, write_bytes
 from timebench.meta import version
 from timebench.systems import (
     UNKNOWN,
+    Exporter,
     Runner,
     System,
     pg_execute,
@@ -71,6 +75,7 @@ class QuestDB(System):
     name = "questdb"
     title = "QuestDB"
     readers = ("questdb",)
+    exporters = ("questdb",)
     libraries = ("psycopg", "questdb")
     server = True
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
@@ -209,3 +214,18 @@ class QuestDB(System):
     @classmethod
     def open_reader(cls, reader: str, place: Place, state: dict[str, Any]) -> Runner:
         return pg_runner(connect(place.config))
+
+    @override
+    @classmethod
+    def open_exporter(cls, reader: str, place: Place, state: dict[str, Any]) -> Exporter:
+        """The server makes the file (its HTTP endpoint ``/exp``), and this process passes it on."""
+
+        def write(select: str, destination: str, file_format: str) -> None:
+            asked = {"query": select, "fmt": file_format}
+            if file_format == "parquet":
+                asked |= {"compression_codec": "ZSTD", "compression_level": "3"}
+            url = f"http://{place.config.questdb_http}/exp?{urllib.parse.urlencode(asked)}"
+            with urllib.request.urlopen(url) as answer:
+                write_bytes(place, destination, pieces_of(answer))
+
+        return write

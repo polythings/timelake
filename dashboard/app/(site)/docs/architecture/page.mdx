@@ -73,6 +73,8 @@ Some engines write a table’s first files before they create the table, such as
 
 A drop deletes every file in the table’s directory, whoever wrote it. That includes what [pipelines](/docs/ingestion#what-the-rules-remember) keep there about the table. If there is neither a table nor a marker, the directory may be another program’s, such as a table of another Iceberg catalog, or plain Parquet files. `drop_table` then deletes nothing if there is a file whose name isn’t one that Timelake gives, and returns an error, as `create_table` does. Files whose names start with a dot or an underscore don’t count.
 
+**Names stay.** The marker and the version hint are in the table’s directory, so the names of the table and its namespace stay in the bucket after a drop. If each customer has a table of their own, name it by a number or another id that doesn’t tell who the customer is, and keep the list of who is who elsewhere.
+
 #### Drops that leave the files
 
 `DROP TABLE` in DuckDB, Spark, and other engines, and `drop_table` in PyIceberg, leave a table’s files in the bucket, also when they go through Timelake’s [REST catalog](/docs/rest-catalog). So do `timelake drop --keep-files`, and `drop_table(…, keep_files=True)` in Python. Such a drop puts a marker that says so (`timelake-files-kept`), and deletes nothing. The table is gone for every reader and writer, and its name can be used again. **The data still costs storage, and whoever has access to the bucket can read it.** If you have to delete data, for example because a person asks for it, that isn’t enough.

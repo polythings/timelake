@@ -9,7 +9,15 @@ from typing import TYPE_CHECKING, Any, Protocol, override
 
 from timebench.config import AWS_REGION_ENV, TABLE_BUCKET_ENV, ConfigError
 from timebench.s3 import S3Endpoint
-from timebench.systems import Runner, System, duckdb_iceberg_runner, package_versions, store_options
+from timebench.systems import (
+    Exporter,
+    Runner,
+    System,
+    duckdb_iceberg_exporter,
+    duckdb_iceberg_runner,
+    package_versions,
+    store_options,
+)
 from timebench.targets import Tuning
 
 if TYPE_CHECKING:
@@ -34,6 +42,7 @@ class Iceberg(System):
     name = "iceberg"
     title = "Iceberg (PyIceberg)"
     readers = ("duckdb",)
+    exporters = ("duckdb",)
     libraries = ("pyiceberg.catalog.sql", "pyiceberg.catalog.rest", "pyiceberg.io.pyarrow", "duckdb")
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
 
@@ -75,6 +84,8 @@ class Iceberg(System):
 
     @override
     def append(self, table: str, data: pa.Table) -> None:
+        if table not in self.tables:  # an earlier process created it
+            self.tables[table] = self.catalog.load_table(f"{self.namespace}.{table}")
         self.tables[table].append(data)
 
     @override
@@ -113,6 +124,15 @@ class Iceberg(System):
             out[name] = {"files": int(total.get("total-data-files", 0)), "rows": int(total.get("total-records", 0))}
         return out
 
+    @override
+    def live_bytes(self) -> int:
+        size = 0
+        for _, name in self.catalog.list_tables(self.namespace):
+            snapshot = self.catalog.load_table(f"{self.namespace}.{name}").current_snapshot()
+            total = snapshot.summary.additional_properties if snapshot and snapshot.summary else {}
+            size += int(total.get("total-files-size", 0))
+        return size
+
     def current_tables(self) -> dict[str, str]:
         """Each table's current metadata file, from the catalog."""
         names = [t for _, t in self.catalog.list_tables(self.namespace)]
@@ -134,6 +154,11 @@ class Iceberg(System):
         # The tables' current versions, as a reader asking the catalog sees them (they change with every commit).
         tables = cls(place, state["namespace"]).current_tables() if "namespace" in state else state["tables"]
         return duckdb_iceberg_runner(place, tables)
+
+    @override
+    @classmethod
+    def open_exporter(cls, reader: str, place: Place, state: dict[str, Any]) -> Exporter:
+        return duckdb_iceberg_exporter(place, state["tables"])
 
 
 class TablesApi(Protocol):

@@ -83,7 +83,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 15 | [Backfill](0015-backfill.md) | Planned | – | 2026-10-11 |
 | 16 | [Import and migration](0016-import.md) | In progress | 0.1.0, unreleased | 2026-12-25 |
 | 17 | [Deletes](0017-deletes.md) | Planned | – | 2026-10-11 |
-| 18 | [GDPR erasure](0018-gdpr-erasure.md) | Planned | – | 2026-10-11 |
+| 18 | [GDPR erasure](0018-gdpr-erasure.md) | Planned | – | 2026-12-26 |
 
 ### Maintenance
 
@@ -120,7 +120,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 32 | [REST catalog](0032-rest-catalog.md) | In progress | unreleased | 2026-12-25 |
 | 33 | [DuckDB extension](0033-duckdb-extension.md) | Planned | – | 2026-10-12 |
 | 34 | [Snowflake connection](0034-snowflake.md) | Planned | – | 2026-11-30 |
-| 35 | [Multitenancy](0035-multitenancy.md) | Planned | – | 2026-12-25 |
+| 35 | [Multitenancy](0035-multitenancy.md) | Planned | – | 2026-12-26 |
 
 ### Services
 
