@@ -7,7 +7,9 @@ use arrow::array::{ArrayRef, BooleanArray, UInt64Array};
 use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datafusion::common::stats::Precision;
 use datafusion::common::{Column, ColumnStatistics, ScalarValue, Statistics};
-use datafusion::physical_optimizer::pruning::PruningStatistics;
+use datafusion::error::Result as DfResult;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_optimizer::pruning::{PruningPredicateBuilder, PruningStatistics};
 use iceberg::spec::{Datum, PrimitiveLiteral};
 
 use crate::table::LiveEntry;
@@ -74,9 +76,20 @@ pub(super) fn file_statistics(schema: &SchemaRef, f: &LiveEntry) -> Statistics {
     }
 }
 
+/// Which of `files` can have rows that `predicate` is true for, by the bounds and null counts of their columns.
+/// `predicate` is about the columns of `schema`, the table's.
+pub(super) fn can_match(
+    schema: &SchemaRef,
+    files: &[LiveEntry],
+    predicate: Arc<dyn PhysicalExpr>,
+) -> DfResult<Vec<bool>> {
+    let predicate = PruningPredicateBuilder::new().with_file_schema(schema.clone()).try_build(predicate)?;
+    predicate.prune(&FileStats::new(schema, files))
+}
+
 /// Per-file min/max/null/row counts for `PruningPredicate`, one container per file.
 #[derive(Debug)]
-pub(super) struct FileStats {
+struct FileStats {
     mins: HashMap<String, ArrayRef>,
     maxs: HashMap<String, ArrayRef>,
     nulls: HashMap<String, ArrayRef>,
@@ -85,7 +98,7 @@ pub(super) struct FileStats {
 }
 
 impl FileStats {
-    pub(super) fn new(schema: &SchemaRef, files: &[LiveEntry]) -> Self {
+    fn new(schema: &SchemaRef, files: &[LiveEntry]) -> Self {
         let (mut mins, mut maxs, mut nulls) = (HashMap::new(), HashMap::new(), HashMap::new());
         for (i, field) in schema.fields().iter().enumerate() {
             let Some(id) = field_id(schema, i) else { continue };
