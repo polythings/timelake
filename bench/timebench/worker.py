@@ -17,6 +17,7 @@ import resource
 import sys
 import time
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, TypeVar
 
 from timebench.config import BenchConfig
@@ -292,9 +293,14 @@ def reads(job: Job, queries: list[dict[str, str]], config: BenchConfig) -> list[
 
 
 def peak_mb() -> int:
-    """The most memory that this process has had so far."""
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return peak // (1_000_000 if sys.platform == "darwin" else 1_000)
+    """The most memory that this process has had so far.
+
+    On Linux from ``/proc``: ``ru_maxrss`` begins with the peak of the process that started this one.
+    """
+    if sys.platform == "linux":
+        status = Path("/proc/self/status").read_text()
+        return int(status.partition("VmHWM:")[2].split()[0]) // 1_000
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1_000_000
 
 
 def export(job: Job, what: ExportJob, config: BenchConfig) -> ExportResult:

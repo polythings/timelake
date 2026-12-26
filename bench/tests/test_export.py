@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -15,6 +17,7 @@ from timebench.config import BenchConfig
 from timebench.results import MAINTAINED, read_jsonl
 from timebench.systems.timelake import Timelake
 from timebench.targets import Place, Target
+from timebench.worker import peak_mb
 from timebench.workloads import tenants
 from timebench.workloads.tenants import CUSTOMERS, STEPS_PER_DAY, VALUES, Tenants
 
@@ -90,6 +93,14 @@ def test_a_file_with_wrong_rows_is_found(config: BenchConfig) -> None:
     assert verdict(theirs.iloc[1:]) == f"{rows - 1} rows instead of {rows}"
     assert verdict(theirs.assign(flow=theirs["flow"] + 1)) == "the sums of flow differ"
     assert "rows of other customers" in (verdict(everything) or "")
+
+
+def test_the_peak_memory_is_that_of_the_process_itself() -> None:
+    """Linux gives a new process the peak of the one that started it, which has held the tables' rows."""
+    held = np.ones(50_000_000)  # 400 MB
+    code = "from timebench.worker import peak_mb; print(peak_mb())"
+    child = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert int(child.stdout) < held.nbytes / 1e6 < peak_mb()
 
 
 @pytest.mark.parametrize("layout", tenants.LAYOUTS)
