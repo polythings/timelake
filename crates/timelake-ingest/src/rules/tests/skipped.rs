@@ -450,8 +450,9 @@ fn the_times_of_lost_commits_are_kept_apart_up_to_a_limit() {
             times: Some((first, last)),
             rows: 1,
             reason: String::new(),
+            key: None,
         });
-        let hides = |time: i64| whole.has_lost_for(&rule, (time, time, 0));
+        let hides = |time: i64| whole.has_lost_for(&rule, (time, time));
         (0..25_000).step_by(5).filter(|time| hides(*time)).collect::<Vec<_>>()
     };
     let mut expected = vec![];
@@ -469,7 +470,8 @@ fn the_times_of_lost_commits_are_kept_apart_up_to_a_limit() {
     assert_eq!(lose(5_040, 5_050), expected);
 }
 
-/// A row with the time of the newest one that was lost can have come before it.
+/// A row with the time of the newest one that was lost can have come before it. If nobody knows the times of the rows,
+/// they can be as far ahead of the commit as a row may be that rules look at.
 #[test]
 fn a_lost_commit_counts_up_to_its_newest_row() {
     let rule: Arc<str> = "r".into();
@@ -478,15 +480,16 @@ fn a_lost_commit_counts_up_to_its_newest_row() {
         whole.lose(&state::Skipped {
             rule: Some(rule.clone()),
             file: String::new(),
-            // Without the times of its rows, they are at most as new as the commit.
-            at: if times.is_some() { 0 } else { 20 },
+            at: if times.is_some() { 0 } else { 20 - 3_600_000_000 },
             tries: 0,
             went_on: false,
             batches: vec![],
             times,
             rows: 1,
             reason: String::new(),
+            key: None,
         });
         assert_eq!([19, 20, 21].map(|last| whole.has_lost_after(&rule, last)), [true, true, false]);
+        assert_eq!([19, 20, 21].map(|began| whole.has_lost_for(&rule, (began, 90))), [true, true, false]);
     }
 }

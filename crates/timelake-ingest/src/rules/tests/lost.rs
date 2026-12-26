@@ -138,10 +138,9 @@ async fn a_commit_that_there_is_no_place_for_hides_nothing_before_it() {
     }
 }
 
-/// All rules have failed at once, so nobody knows the times of the rows, and the answer is in a commit that there was no
-/// place for.
+/// All rules have failed at once, and the answer is in a commit that there was no place for.
 #[tokio::test]
-async fn a_commit_of_which_nobody_knows_the_times_can_have_the_answer() {
+async fn a_commit_that_all_rules_failed_on_can_have_the_answer() {
     for (late, answered) in LATE.into_iter().flat_map(|late| [(late, false), (late, true)]) {
         let (mut kind, _, log) = alone(&format!("{}, {HIGH}", answer(late)), "{}").await;
         if answered {
@@ -196,4 +195,81 @@ async fn what_was_lost_goes_with_the_rule() {
     kind.look(&kind.rules.journal, &[row(1, "a", 1.0)], 7).await;
     assert_eq!(skipped(&kind), 0);
     assert_eq!(in_the_end(&kind, &log).await, ["r x/a raised"]);
+}
+
+/// All rules have failed at once on the good row between two bad ones, whose device's clock is ahead.
+#[tokio::test]
+async fn a_run_begins_anew_after_a_commit_that_all_rules_failed_on() {
+    for ahead in [0, 60] {
+        let rule = "{name: r, range: {column: value, max: 80, count: 2}}";
+        let (mut kind, _, log) = alone(&format!("{rule}, {HIGH}"), "{}").await;
+        let at = |time: i64, value| Row { arrives: time, ..row(time + ahead, "a", value) };
+        kind.look(&kind.rules.journal, &[at(10, 90.0)], 10).await;
+        let index = std::mem::replace(&mut kind.rules.readings[1].index, 99);
+        for n in 0..100 {
+            kind.look(&kind.rules.journal, &[row(n - 1_000, "z", 90.0)], 11).await;
+        }
+        kind.look(&kind.rules.journal, &[at(20, 20.0), row(20, "q", 90.0)], 20).await;
+        kind.rules.readings[1].index = index;
+        retry(&kind, Otherwise::Keep, 21).await;
+        assert_eq!(skipped(&kind), 1);
+        // The first look at this one fails, so it isn't what shows that the rule goes on.
+        fail(&kind, 0, 3);
+        kind.look(&kind.rules.journal, &[at(30, 90.0)], 30).await;
+        let of_a = |keys: Vec<String>| keys.into_iter().filter(|key| key.starts_with("r x/a")).count();
+        assert_eq!(of_a(in_the_end(&kind, &log).await), 0, "{ahead}");
+    }
+}
+
+/// There is no place for a commit that a group's rule waits with, and then there is place for the next one, since another
+/// rule has caught up. The rule still knows then that it has missed rows.
+#[tokio::test]
+async fn a_rule_that_waits_knows_that_it_has_missed_an_earlier_commit() {
+    let rule = |name, max| format!("{{name: {name}, per: [site], range: {{column: value, max: {max}, count: 2}}}}");
+    let (kind, _, log) = alone(&format!("{}, {}", rule("r", 80), rule("other", 1_000)), "{}").await;
+    // The newest row of the group is newer than the ones that are lost.
+    kind.look(&kind.rules.journal, &[row(1, "a", 90.0), row(50, "b", f64::NAN)], 1).await;
+    fail(&kind, 1, u32::MAX);
+    for n in 0..100 {
+        // The first rule only fails with the last one.
+        fail(&kind, 0, if n < 99 { 0 } else { u32::MAX });
+        let another_group = Row { site: "y", ..row(n - 1_000, "z", 20.0) };
+        kind.look(&kind.rules.journal, &[another_group], 2).await;
+    }
+    kind.look(&kind.rules.journal, &[row(2, "a", 20.0)], 2).await;
+    assert_eq!(skipped(&kind), 103, "100 wait, and three are lost");
+    fail(&kind, 1, 0);
+    retry(&kind, Otherwise::Keep, 3).await;
+    kind.look(&kind.rules.journal, &[row(3, "a", 90.0)], 3).await;
+    assert_eq!(skipped(&kind), 5, "only two of the first rule wait now");
+    fail(&kind, 0, 0);
+    assert_eq!(in_the_end(&kind, &log).await, [""; 0]);
+    assert_eq!(skipped(&kind), 3);
+}
+
+/// A process ends before it acknowledges a batch that a rule failed on, and another one gets the batch again.
+#[tokio::test]
+async fn a_commit_that_is_sent_again_is_missed_once() {
+    // The last one that there is place for, and the first one that there is none for.
+    for before in [99, 100] {
+        let (kind, _, _) = alone(&answer("late_rows: count, "), "{}").await;
+        fail(&kind, 0, u32::MAX);
+        let look = async |batch: &str, rows: &[Row]| {
+            let (rows, ids) = (kind.batch(rows), [batch.into()]);
+            let now = START + 20 * SECOND;
+            assert!(matches!(
+                kind.rules.look(&kind.rules.journal, WHOLE, &rows, &ids, now).await,
+                Ok(Looked::Stored { .. })
+            ));
+        };
+        for n in 0..before {
+            look(&format!("{n}"), &[row(1, "b", 1.0)]).await;
+        }
+        for _ in 0..3 {
+            look("again", &[row(5, "a", 1.0)]).await;
+            assert_eq!(skipped(&kind), before + 1);
+        }
+        look("another", &[row(5, "a", 1.0)]).await;
+        assert_eq!(skipped(&kind), before + 2);
+    }
 }

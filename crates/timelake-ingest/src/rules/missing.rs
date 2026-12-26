@@ -345,6 +345,21 @@ mod tests {
         assert_eq!(look(102, &[]), [(false, 95 * HOUR, 95 * HOUR + 1)]);
     }
 
+    /// As for everything else that is forgotten, there is a limit for what is remembered of it.
+    #[test]
+    fn the_last_events_of_only_so_many_series_are_remembered_that_left_the_table() {
+        let (mut missing, mut state) = (missing(), State::default());
+        missing.rules.truncate(1);
+        missing.most = 2_000;
+        let names: Vec<_> = (0..1_001).map(|n| format!("{n:04}")).collect();
+        let newest: Vec<_> = names.iter().map(|name| (&**name, 95)).collect();
+        assert_eq!(look(&missing, &mut state, 100, &newest).0.len(), 1_001);
+        assert_eq!(state.whole.told(false, &"silent".into(), &"another".into()), None);
+        assert_eq!(look(&missing, &mut state, 100, &[]).0.len(), 1_001);
+        // There is no place for one of them, so its time counts for all others.
+        assert_eq!(state.whole.told(false, &"silent".into(), &"another".into()), Some(97 * HOUR + 1));
+    }
+
     /// Rules share the time of a group's newest row, and it can be the one of a row that only the other is about.
     #[test]
     fn an_incident_whose_rows_are_gone_ends_as_if_no_other_rule_was_there() {
