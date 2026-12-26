@@ -271,10 +271,10 @@ class System(ABC):
         """Files and rows of each table's current version, for systems that can tell."""
         return None
 
-    def live_size(self) -> tuple[int, int]:
-        """Bytes and rows of the data files that the tables' current versions have."""
-        msg = f"{self.name} can't tell how large its tables are"
-        raise NotImplementedError(msg)
+    def live_bytes(self) -> int:
+        """The size of the data that the tables' current versions have."""
+        stats = self.stats()
+        return stats["data_bytes"] - (stats.get("expiring_bytes") or 0)
 
     @classmethod
     @abstractmethod
@@ -389,8 +389,12 @@ def duckdb_iceberg_runner(place: Place, tables: Mapping[str, str]) -> Runner:
 
 
 def duckdb_iceberg_exporter(place: Place, tables: Mapping[str, str]) -> Exporter:
-    """Plain DuckDB writing files out of Iceberg tables, with zstd in Parquet as Timelake does."""
-    con = duckdb_iceberg(place, tables)
+    """Plain DuckDB writing files out of Iceberg tables."""
+    return duckdb_exporter(duckdb_iceberg(place, tables))
+
+
+def duckdb_exporter(con: Any) -> Exporter:  # noqa: ANN401 (DuckDB's connection has no public type)
+    """DuckDB's ``COPY``, with zstd in Parquet as Timelake's."""
     options = {"parquet": "FORMAT parquet, COMPRESSION zstd", "csv": "FORMAT csv, HEADER"}
 
     def write(select: str, destination: str, file_format: str) -> None:

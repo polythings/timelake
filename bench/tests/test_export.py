@@ -9,12 +9,16 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.dataset as pads
 import pyarrow.parquet as pq
 import pytest
+from stand_ins import ANSWERS, SQL, Influx
 
 from timebench import export, harness
 from timebench.config import BenchConfig
+from timebench.exporters import Pieces, csv_batches, write_batches
 from timebench.results import MAINTAINED, read_jsonl
+from timebench.systems.influxdb3 import InfluxDB3
 from timebench.systems.timelake import Timelake
 from timebench.targets import Place, Target
 from timebench.worker import peak_mb
@@ -120,6 +124,44 @@ def test_exports_out_of_timelake(config: BenchConfig, layout: str) -> None:
     assert not [r for r in records if r["kind"] == "beside"]
     before = next(r["beside"] for r in records if r["kind"] == "before")
     assert {"latest", "week"} <= set(before)  # an append to 100 tables can take longer than that
+    assert all(r["needed_bytes"] > 0 for r in exports)
     # The next export goes on where the appends of this one ended.
     again = read_jsonl(export.run(workload, [place], replace(options, pace=0, formats=("csv",))))
     assert next(r["arrived"] for r in again if r["kind"] == "tables") > 0
+
+
+@pytest.mark.parametrize("name", ["parquet", "iceberg", "lance"])
+def test_exports_out_of_other_files(config: BenchConfig, name: str) -> None:
+    workload = Tenants("tiny", days=2)
+    target = Target("local")
+    harness.run(harness.RunSpec(workload, target, [name], config=config, checkpoints=(MAINTAINED,)))
+    place = Place(target, workload.dataset, name, config=config)
+    records = read_jsonl(export.run(workload, [place], export.Options(runs=1, pace=0.2, before=1)))
+    exports = [r for r in records if r["kind"] == "export"]
+    assert [(r["status"], r.get("error")) for r in exports] == [("ok", None)] * 6
+    assert not [r for r in records if r["kind"] == "beside"]
+    assert all(r["needed_bytes"] > 0 for r in exports)
+
+
+def test_rows_that_a_server_sends_as_csv_become_parquet(config: BenchConfig, tmp_path: Path) -> None:
+    """As TimescaleDB's ``COPY`` sends them: a piece ends anywhere, and nothing in quotes isn't a null."""
+    place = Place(Target("local"), "tenants", "timescaledb", config=config)
+    text = b'device,value\nd1,1.5\n"",\n,2\n'
+    pieces = Pieces([text[:9], memoryview(text[9:10]), b"", text[10:]])
+    schema = pa.schema([("device", pa.string()), ("value", pa.float64())])
+    rows = csv_batches(pieces, schema)
+    write_batches(place, str(tmp_path / "rows.parquet"), "parquet", schema, rows)
+    assert pq.read_table(tmp_path / "rows.parquet").to_pydict() == {"device": ["d1", "", None], "value": [1.5, None, 2]}
+
+
+@pytest.mark.parametrize("file_format", export.FORMATS)
+def test_exports_out_of_influxdb(config: BenchConfig, tmp_path: Path, file_format: str) -> None:
+    server = Influx("grpc+tcp://localhost:0")
+    state = {"url": f"http://localhost:{server.port}", "database": "bench"}
+    place = Place(Target("local"), "tenants", "influxdb3", config=config)
+    write = InfluxDB3.open_exporter("influxdb3", place, state)
+    path = tmp_path / "rows"
+    write(SQL["time"], str(path), file_format)
+    server.shutdown()
+    kind = pads.CsvFileFormat() if file_format == "csv" else pads.ParquetFileFormat()
+    assert pads.dataset(path, ANSWERS["time"].schema, kind).to_table() == ANSWERS["time"]

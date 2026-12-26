@@ -18,11 +18,14 @@ from typing import TYPE_CHECKING, Any, override
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from timebench.systems import UNKNOWN, Runner, System, database_name, server_versions
+from timebench.exporters import write_batches
+from timebench.systems import UNKNOWN, Exporter, Runner, System, database_name, server_versions
 from timebench.targets import Tuning
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from pyarrow import flight
 
     from timebench.targets import Place, StorageStats
     from timebench.workloads import TableSpec
@@ -113,6 +116,7 @@ class InfluxDB3(System):
     name = "influxdb3"
     title = "InfluxDB 3 Core"
     readers = ("influxdb3",)
+    exporters = ("influxdb3",)
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
     server = True
     libraries = ("pyarrow.flight",)
@@ -208,6 +212,21 @@ class InfluxDB3(System):
     def open_reader(cls, reader: str, place: Place, state: dict[str, Any]) -> Runner:
         return sql_client(state["url"], state["database"])
 
+    @override
+    @classmethod
+    def open_exporter(cls, reader: str, place: Place, state: dict[str, Any]) -> Exporter:
+        """Arrow batches over Flight, written by this process: over HTTP, Parquet answers now and then don't come."""
+        ask = sql_stream(state["url"], state["database"])
+
+        def write(select: str, destination: str, file_format: str) -> None:
+            answer = ask(select).to_reader()
+            # InfluxDB's times have no zone, and its tags are dictionaries.
+            fields = [pa.field(f.name, plain_type(f.type)) for f in answer.schema]
+            schema = pa.schema(fields)
+            write_batches(place, destination, file_format, schema, (batch.cast(schema) for batch in answer))
+
+        return write
+
 
 def influx_type(t: pa.DataType) -> str:
     """A field's type as InfluxDB's table API names it."""
@@ -243,16 +262,29 @@ def request(
     return data
 
 
+def plain_type(t: pa.DataType) -> pa.DataType:
+    """A column's type as an export writes it."""
+    if pa.types.is_timestamp(t):
+        return pa.timestamp("us", tz="UTC")
+    return t.value_type if pa.types.is_dictionary(t) else t
+
+
 def sql_client(url: str, database: str) -> Callable[[str], pa.Table]:
     """Connects to the server at ``url``: a function that runs SQL there and takes the answer in Arrow batches."""
+    ask = sql_stream(url, database)
+    return lambda sql: ask(sql).read_all()
+
+
+def sql_stream(url: str, database: str) -> Callable[[str], flight.FlightStreamReader]:
+    """The same, with an answer that is still arriving."""
     from pyarrow import flight
 
     address = urllib.parse.urlsplit(url)
     client = flight.FlightClient(f"grpc+tcp://{address.hostname}:{address.port}")
     client.wait_for_available()
 
-    def query(sql: str) -> pa.Table:
+    def query(sql: str) -> flight.FlightStreamReader:
         ticket = json.dumps({"database": database, "sql_query": sql, "query_type": "sql"})
-        return client.do_get(flight.Ticket(ticket.encode())).read_all()
+        return client.do_get(flight.Ticket(ticket.encode()))
 
     return query

@@ -131,9 +131,8 @@ class Timelake(System):
         return {name: {"files": info["files"], "rows": info["rows"]} for name, info in infos.items()}
 
     @override
-    def live_size(self) -> tuple[int, int]:
-        infos = [self.lake.table(f"{self.namespace}.{name}").info() for name in self.specs]
-        return sum(i["bytes"] for i in infos), sum(i["rows"] for i in infos)
+    def live_bytes(self) -> int:
+        return sum(self.lake.table(f"{self.namespace}.{name}").info()["bytes"] for name in self.specs)
 
     @override
     def maintain(self) -> None:

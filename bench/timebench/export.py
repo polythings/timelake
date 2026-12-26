@@ -342,7 +342,8 @@ def of_system(place: Place, workload: Tenants, options: Options) -> Iterator[Map
     writer = systems()[place.system](uncounted, workload.namespace)
     writer.specs = system.specs = {t.name: t for t in workload.tables}
     traffic = Traffic(writer, workload, options.pace, arrived(writer, workload))
-    size, rows = system.live_size()
+    size = system.live_bytes()
+    rows = (workload.end + traffic.arrived) * len(workload.owners)
     yield {"kind": "tables", "system": system.name, "bytes": size, "rows": rows, "arrived": traffic.arrived}
     traffic.start()
     began = time.time()
@@ -390,6 +391,10 @@ def run(workload: Tenants, places: Sequence[Place], options: Options, label: str
     }
     if any(place.system == "timelake" for place in places):
         header["builds"] = meta.builds(config.timelake_cli)
+    if config.timelake_options:
+        header["reader_options"] = dict(config.timelake_options)
+    if config.timelake_settings:
+        header["reader_settings"] = dict(config.timelake_settings)
     append_jsonl(path, header)
     for place in places:
         for record in of_system(place, workload, options):
