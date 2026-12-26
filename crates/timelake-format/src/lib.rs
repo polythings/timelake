@@ -79,7 +79,9 @@ pub use contract::{
     parse_duration_or_off,
 };
 pub use types::IcebergType;
-pub use value::{AutoBool, Compression, CompressionCodec, FloatEncoding, ReadDedupStrategy, SeriesOrder};
+pub use value::{
+    AutoBool, AutoMaintainBy, Compression, CompressionCodec, FloatEncoding, ReadDedupStrategy, SeriesOrder,
+};
 pub use version::FormatVersion;
 
 /// Table property keys holding the [`Contract`].
@@ -100,6 +102,8 @@ pub mod property {
     pub const ROW_GROUP_ROWS: &str = "timelake.row-group-rows";
     /// `false` to skip inline maintenance on append.
     pub const AUTO_MAINTAIN: &str = "timelake.auto-maintain";
+    /// Which append does the maintenance that is due: `one-append` (default) or `every-append` (spec 20).
+    pub const AUTO_MAINTAIN_BY: &str = "timelake.auto-maintain-by";
     /// How long to keep old snapshots, e.g. `1h`.
     pub const SNAPSHOT_RETENTION: &str = "timelake.snapshot-retention";
     /// Snapshots always kept.
@@ -143,6 +147,8 @@ pub mod property {
     pub const QUERY_TIMEOUT: &str = "timelake.query-timeout";
     /// The most time buckets a query may group by (0: no cap).
     pub const MAX_TIME_BUCKETS: &str = "timelake.max-time-buckets";
+    /// How many levels the text and the plan of a query may have (0: no limit).
+    pub const MAX_QUERY_DEPTH: &str = "timelake.max-query-depth";
     /// Format of the head object (`metadata/timelake-head`): `arrow` (default), `json`, another
     /// registered codec, or `none` to not write one.
     pub const HEAD_FORMAT: &str = "timelake.head-format";
@@ -211,6 +217,13 @@ pub mod summary {
     pub const LAST_VALUE_INDEX: &str = "timelake.last-value-index";
     /// The writer-supplied idempotency key of an append.
     pub const BATCH_ID: &str = "timelake.batch-id";
+    /// On an append that does the maintenance that it finds due: `all` of it, or only that of the table's own `files`
+    /// ([`crate::maintain::Maintains`]).
+    pub const MAINTAINS: &str = "timelake.maintains";
+    /// On such an append to a table with a time column: the newest time in its rows, in microseconds since the epoch.
+    pub const NEWEST_TIME: &str = "timelake.newest-time";
+    /// On a compaction that stopped at its limit: `true`. The next append goes on with what it left.
+    pub const MORE_TO_COMPACT: &str = "timelake.more-to-compact";
     /// Location of an append's idempotency keys, if it has several (`batch_ids`).
     pub const BATCH_IDS: &str = "timelake.batch-ids";
     /// What the names of an ingestion's own state start with. Such state belongs to the table, not to

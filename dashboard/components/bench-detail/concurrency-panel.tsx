@@ -1,6 +1,6 @@
 import { NumberCell, SystemRow, SystemTable } from "@/components/bench-detail/system-table"
 import { WhyTooLong } from "@/components/too-long"
-import { type Run, measuredTooLong } from "@/lib/benchmarks"
+import { type Run, clientsInDoubt, measuredTooLong } from "@/lib/benchmarks"
 import { formatNumber, formatTime, orDash } from "@/lib/format"
 
 const clients = (n: number) => `${n} ${n === 1 ? "client" : "clients"}`
@@ -10,6 +10,7 @@ export function ConcurrencyPanel({ run }: { run: Run }) {
   if (run.concurrency.length === 0) return null
   const counts = [...new Set(run.concurrency.map((c) => c.clients))].sort((a, b) => a - b)
   const systems = [...new Set(run.concurrency.map((c) => c.system))]
+  const unanswered = [...new Set(clientsInDoubt(run))]
   return (
     <SystemTable
       title="Per system"
@@ -22,7 +23,10 @@ export function ConcurrencyPanel({ run }: { run: Run }) {
             <>
               {" "}
               Each client also checked every answer before its next query, so all of these are too low, most of all
-              TimescaleDB&apos;s and QuestDB&apos;s. <WhyTooLong />.
+              TimescaleDB&apos;s and QuestDB&apos;s.{" "}
+              {unanswered.length > 0 &&
+                `Clients of ${unanswered.join(" and ")} got no answer in time, which may come from how the benchmark asked. `}
+              <WhyTooLong />.
             </>
           )}
         </>

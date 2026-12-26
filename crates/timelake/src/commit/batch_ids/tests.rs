@@ -12,7 +12,7 @@ use timelake_format::error::WriteError;
 use timelake_format::property;
 
 use crate::commit::publish_retrying;
-use crate::testing::commits::{append, devices, expire, expiring, make_lists_due, table_with};
+use crate::testing::commits::{append, devices, expire, expiring, make_lists_due, table_with, tag};
 use crate::testing::{FaultyStore, Op, T0, batch, faulty_lake, no_maintenance, opts, reopen};
 use crate::{AppendOptions, Error, MaintainOptions, Table, summary};
 
@@ -38,21 +38,6 @@ fn known(sent: crate::Result<(Table, bool)>) -> Vec<String> {
 async fn table(store: &Arc<FaultyStore>) -> Table {
     crate::flush().await;
     reopen(store).table("iot.r").await.unwrap()
-}
-
-/// Tags the current snapshot, as another engine would.
-async fn tag(table: &Table, name: &str) -> Table {
-    let name = name.to_string();
-    let tagged = publish_retrying(table, move |base| {
-        let name = name.clone();
-        async move {
-            let snapshot = base.metadata().current_snapshot_id().unwrap();
-            let reference = SnapshotReference::new(snapshot, SnapshotRetention::Tag { max_ref_age_ms: None });
-            Ok(Some((base.next_metadata().set_ref(&name, reference)?.build()?.metadata, None, ())))
-        }
-        .boxed()
-    });
-    tagged.await.unwrap().0
 }
 
 /// The files of batch ids in the store, those of appends and records.
@@ -571,9 +556,13 @@ async fn batches_are_found_with_their_append() {
         Some(devices)
     };
     assert_eq!(devices(&reopened, current(&first)).await.unwrap(), [1, 2, 3]);
-    let of_a_batch = reopened.rows_of_batch("2").await.unwrap().unwrap();
-    assert_eq!(of_a_batch.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+    // Of a batch that came with others, nobody can tell which rows are its own. No file says so.
+    let before = store.gets();
+    assert!(reopened.rows_of_batch("2").await.unwrap().is_none());
     assert!(reopened.rows_of_batch("7").await.unwrap().is_none());
+    assert_eq!(store.gets(), before);
+    let of_one = reopened.rows_of_batch("4").await.unwrap().unwrap();
+    assert_eq!(of_one.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
 
     // The table still knows the batches of expired snapshots, but not which rows were theirs.
     let t = append(&reopened, 9).await.unwrap();

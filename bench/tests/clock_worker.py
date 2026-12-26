@@ -24,22 +24,21 @@ if TYPE_CHECKING:
 
 def watch() -> None:
     """Fails when an answer is looked at while the clock runs."""
-    timed = worker.Clock.timed
     running: list[bool] = []
 
-    def watched(clock: worker.Clock, work: Callable[[], T]) -> tuple[T, float]:
-        running.append(True)
-        done, seconds = timed(clock, work)
-        running.clear()
-        assert not isinstance(done, Result), "the answer was looked at while the clock ran"
-        return done, seconds
+    class Watched(worker.Clock):
+        def timed(self, work: Callable[[], T]) -> tuple[T, float]:
+            running.append(True)
+            done, seconds = super().timed(work)
+            running.clear()
+            assert not isinstance(done, Result), "the answer was looked at while the clock ran"
+            return done, seconds
 
     def look(answer: Answer) -> Result:
         assert not running, "the answer was looked at while the clock ran"
         return Result(getattr(answer, "num_rows", None) or max(getattr(answer, "rowcount", 0), 0))
 
-    worker.Clock.timed = watched
-    worker.look = look
+    vars(worker).update(Clock=Watched, look=look)
 
 
 def clickhouse_from_files(queries: dict[str, str]) -> None:
@@ -60,13 +59,13 @@ def clickhouse_from_files(queries: dict[str, str]) -> None:
         def _add_integration_tag(self, name: str) -> None:
             pass
 
-        def _update_arrow_settings(self, settings: dict[str, Any] | None, *_: object) -> dict[str, Any]:
-            return settings or {}
+        def _update_arrow_settings(self, settings: dict[str, Any] | None, use_strings: bool | None) -> dict[str, Any]:
+            return {**(settings or {}), "strings": use_strings}
 
         def raw_query(self, query: str, *_: object, **__: object) -> bytes:
             return files[query].read_bytes()
 
-    clickhouse.connect = lambda *_: Client()
+    vars(clickhouse).update(connect=lambda *_: Client())
 
 
 def main(job: Job, queries: dict[str, str]) -> None:

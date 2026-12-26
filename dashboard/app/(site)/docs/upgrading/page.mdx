@@ -113,7 +113,7 @@ An upgrade brings a table to the current format and layout:
 
 1. Records the table format and the field ids of the key columns, and keeps every snapshot for 7 days (`--keep-snapshots`).
 2. Records how far retention has dropped partitions, if the table has [rollups](#tables-with-a-retention-and-rollups) and no such record.
-3. Builds the last-value index, if a time-series table has none (written by another engine).
+3. Builds the last-value index, if a time-series table has none (written by another engine), or its file was deleted.
 4. Rewrites unsorted or small files into sorted ones, as `maintain` does (`--no-compact` skips it).
 5. Writes the head object.
 

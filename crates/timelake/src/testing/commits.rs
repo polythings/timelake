@@ -7,10 +7,12 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
+use iceberg::spec::{SnapshotReference, SnapshotRetention};
 use timelake_format::layout::{expired_files_due, expired_files_uri};
 use timelake_format::property;
 
 use super::{FaultyStore, T0, batch, no_maintenance, opts, reopen, schema};
+use crate::commit::publish_retrying;
 use crate::error::Result;
 use crate::{Lake, MaintainOptions, Session, Table, TableOptions};
 
@@ -37,8 +39,23 @@ pub(crate) async fn table_with(lake: &Lake, o: TableOptions, rows: Range<i32>) -
     t
 }
 
+/// Tags the current snapshot, as another engine would.
+pub(crate) async fn tag(table: &Table, name: &str) -> Table {
+    let name = name.to_string();
+    let tagged = publish_retrying(table, move |base| {
+        let name = name.clone();
+        async move {
+            let snapshot = base.metadata().current_snapshot_id().unwrap();
+            let reference = SnapshotReference::new(snapshot, SnapshotRetention::Tag { max_ref_age_ms: None });
+            Ok(Some((base.next_metadata().set_ref(&name, reference)?.build()?.metadata, None, ())))
+        }
+        .boxed()
+    });
+    tagged.await.unwrap().0
+}
+
 pub(crate) async fn expire(table: &Table) -> Table {
-    let only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+    let only = MaintainOptions { compact: false, retention: false, index: false, ..MaintainOptions::default() };
     table.maintain(only).await.unwrap().0
 }
 

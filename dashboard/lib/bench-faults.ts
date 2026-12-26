@@ -10,6 +10,9 @@ export type Phase = "query" | "live"
 /** How much too long, in milliseconds: for answers of up to so many values (rows times columns), at most so much. */
 export type Step = [values: number, ms: number]
 
+/** How much too long at most, where that grows with the answer: some milliseconds, and more for every 1,000 values. */
+export type Rate = { ms: number; per_1000_values: number; up_to_values: number }
+
 /** Which results have a fault, and how much too long they are at most. */
 export type Affected = {
   phase: Phase
@@ -17,8 +20,8 @@ export type Affected = {
   workload: string
   reader: string[]
   query: string[]
-  /** By machine: one number, or steps by the answer's size. A machine or a size that isn't there isn't measured. */
-  up_to_ms: Record<string, number | Step[]>
+  /** By machine: one number, or by the answer's size. A machine or a size that isn't there isn't measured. */
+  up_to_ms: Record<string, number | Step[] | Rate>
 }
 
 /** A fault, and the results that have it. */
@@ -31,7 +34,10 @@ export type Fault = {
   fixed: number
   /** Whether it concerns every run of a query, or only the first in a process. */
   runs: "first" | "every"
+  /** The first of them that fits a result counts. */
   affected: Affected[]
+  /** Whose queries ran into the time limit although the system may answer them: the harness asked in a way that hangs. */
+  timeouts?: { workload: string; reader: string[] }[]
 }
 
 /** What it needs of a run's header, and of a query. */
@@ -61,7 +67,9 @@ const matches = (names: string[], name: string) => names.includes(EVERY) || name
 /** How many milliseconds a fault adds at most to an answer of `values` values on a machine. */
 function atMost(upTo: Affected["up_to_ms"][string] | undefined, values: number): number {
   if (typeof upTo === "number") return upTo
-  return upTo?.find(([most]) => values <= most)?.[1] ?? Number.POSITIVE_INFINITY
+  if (upTo === undefined) return Number.POSITIVE_INFINITY
+  if (Array.isArray(upTo)) return upTo.find(([most]) => values <= most)?.[1] ?? Number.POSITIVE_INFINITY
+  return values <= upTo.up_to_values ? upTo.ms + (values / 1000) * upTo.per_1000_values : Number.POSITIVE_INFINITY
 }
 
 /**
@@ -73,17 +81,35 @@ export function excess(faults: Fault[], header: Header, q: Query, phase: Phase =
   const seconds = (runs: Fault["runs"]) =>
     faults
       .filter((f) => f.runs === runs && hasFault(f, header))
-      .flatMap((f) => f.affected)
-      .filter(
-        (a) =>
-          a.phase === phase &&
-          matches([a.workload], header.workload) &&
-          matches(a.query, q.query) &&
-          a.reader.includes(`${q.system}+${q.reader}`),
+      .flatMap(
+        (f) =>
+          f.affected.find(
+            (a) =>
+              a.phase === phase &&
+              matches([a.workload], header.workload) &&
+              matches(a.query, q.query) &&
+              a.reader.includes(`${q.system}+${q.reader}`),
+          ) ?? [],
       )
       .reduce((sum, a) => sum + atMost(a.up_to_ms[header.machine], values), 0) / 1000
   const repeat = seconds("every")
   return { first: q.loaded_while_timed ? Number.POSITIVE_INFINITY : seconds("first") + repeat, repeat }
+}
+
+/**
+ * Whether a query, or one of several clients, got no answer in time (or was skipped because the query hadn't before), and
+ * the harness may have been the reason. A query that the system refused isn't one.
+ */
+export function timeoutInDoubt(
+  faults: Fault[],
+  header: Header,
+  q: { system: string; reader: string; status?: string; error?: string },
+): boolean {
+  if (q.status !== "timeout" && !/^(client )?timed out/.test(q.error ?? "")) return false
+  return faults
+    .filter((f) => hasFault(f, header))
+    .flatMap((f) => f.timeouts ?? [])
+    .some((t) => matches([t.workload], header.workload) && t.reader.includes(`${q.system}+${q.reader}`))
 }
 
 /**

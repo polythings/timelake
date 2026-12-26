@@ -86,7 +86,9 @@ The marker isn't table metadata, and is at most 512 bytes long:
 ```
 
 `timelake-dropped-table` is the `table-uuid` of the table that was dropped. It is missing if that table's metadata
-couldn't be read.
+couldn't be read. With `"timelake-files-kept": true`, the table's files stay. With `timelake-reserved-for`, the marker
+isn't of a drop: it reserves the place for the table with that `table-uuid`, whose files are being written, and repeats
+the marker below it ([spec 3](0003-object-store-catalog.md)).
 
 **Tables dropped without a marker.** Timelake 0.7.0 and older, other engines (`DROP TABLE` in Spark), `aws s3 rm`, and
 a lifecycle rule delete the files and leave no marker. The next table starts at version 1 then, and the old one's writers
@@ -158,10 +160,10 @@ table's, its files go, as after any drop.
   repeated, it could arrive when another writer has used the number, where a drop left no marker. After an error the
   writer reads the file again, and if it is gone, the DELETE has worked.
 - The attempt's other files: a commit keeps them all. A lost race deletes its manifests, manifest list and last-value
-  index, and the next attempt uses the data files again, unless one of them failed to upload: that is an error for this
-  attempt and every later one. A dropped or replaced table: all of them are deleted, data files included; if the
-  metadata file can't be removed, the outcome is unknown instead, since that version may be the newest under the
-  table's name. Unknown: all of them stay.
+  index (the shared writer keeps some for the next attempt, below), and the next attempt uses the data files again,
+  unless one of them failed to upload: that is an error for this attempt and every later one. A dropped or replaced
+  table: all of them are deleted, data files included; if the metadata file can't be removed, the outcome is unknown
+  instead, since that version may be the newest under the table's name. Unknown: all of them stay.
 - "Unknown" is a commit outcome unknown (above). It takes a writer whose version N is still there, or was when it
   looked, while others have committed more versions than the metadata log lists, and either every snapshot of that time
   has expired since, or the change adds no snapshot (settings, expiry). And the write has to have landed under a number
@@ -299,6 +301,114 @@ gave up had only been unlucky ten times, and its caller had to send the rows aga
 - Dropping a table, and the reads that start over because another process changed what they read, still try ten times.
 - Considered: more attempts, or longer waits after several lost races. Longer waits let others go first, and don't change
   when to give up.
+- Measured on S3 with 8 and 16 writers, each in a process of its own: a wait that doesn't grow (5 to 50 ms, or 0 to 250),
+  and one that shrinks again after four attempts. None was better by more than two rounds of the same shape differ, and
+  each sent more requests in at least three of four cases
+  ([#557](https://github.com/polythings/timelake/issues/557) has the numbers). So the wait stays as it is.
+
+### What a lost attempt leaves to the next one (2026-12-25)
+
+In the shared writer (`timelake-format`). A commit that merges manifests, or removes files, reads the table's manifests
+and writes new ones. With 10,000 files that is 14 MiB. It did so again in each attempt, though the winner of the race had
+mostly only added a file.
+
+- **Kept from one attempt to the next:** the manifest of the files added, the manifests written in place of others, with
+  the paths of those that they replace, and the paths of the manifests read that have none of the files to remove. That
+  is a few paths and list entries per manifest, and never their contents.
+- **When they are used again:** if every manifest that they replace is still in the newest snapshot. A manifest never
+  changes, and a file is live in one manifest only, so the files in them are then as the attempt before had read them.
+  If one is gone, because another writer merged or removed files, the manifests are read again. So they are if a merge
+  would leave more than 8 manifests with those added since.
+- After losing to an append, an attempt so reads the newest version and its manifest list, and writes one manifest list
+  and the metadata file.
+- **Sequence numbers** differ between attempts. The files added inherit theirs from the manifest list, as the
+  specification of Iceberg has it, so the manifest doesn't name one that is wrong later.
+- **One snapshot id for all attempts,** as the manifests' entries name it. An attempt begins only once the one before is
+  known to have failed. The check compares the manifest list, too: if the newest version had the snapshot with that of an
+  earlier attempt, the outcome would be unknown, and nothing would be deleted.
+- **After "already exists",** when the file read back is another writer's, the attempt asks for no listing: the next one
+  loads the newest version anyway, and the check judges by that, with the rules above. Only if that one doesn't tell, it
+  reads version N+2. If the commit is in the table, it's done. That is the case of a write that was doubled on the way,
+  whose version has expired since, and whose number another writer has taken. The commit ends there and then, also if
+  its snapshot has expired in the newest version and only N+2 shows it: another attempt would write the rows again, and
+  the files that this one left would be deleted though the table uses them. If the time for attempts is up, the writer
+  loads the newest version once more for the check, before it reports that. An expiry has no snapshot of its own, so it
+  just begins again on the newest version.
+- **Files of a lost attempt** that the next one doesn't use are deleted beside the next one, once the newest version is
+  known not to have the snapshot, and the rest when the commit ends. If the process stops before that, they stay. No
+  snapshot uses them, so they only take space. Nothing deletes such files yet
+  ([#50](https://github.com/polythings/timelake/issues/50)).
+
+In a simulation (30 ms ± 50% per request, 60 MiB/s, no pause between appends, 480 appends per cell), together with one
+append doing the maintenance ([spec 20](0020-maintenance.md)), p50 is 47 to 56% lower than before both, and p95 21 to 30%
+lower with 4 writers and 9 to 18% with 8. The slowest 1% are 7 to 19% slower with 8 writers: that is the append that does
+a merge, while others commit. Without what a lost attempt leaves, that one append was so slow with 10,000 files that p95
+was 37% higher than with every writer merging.
+
+The engine doesn't keep anything yet: it reads manifests through its cache of metadata files, so it saves the requests,
+and not the writes.
+
+### Commits of one process wait in a queue (2026-12-25)
+
+In the engine. Of several writers in one process, such as the threads or tasks of a service, only one could commit the
+next version, and the others lost an attempt each time, for a race that the process can settle by itself. Now the commits
+that a lake object makes to the same table (by its location and uuid) wait in a queue, first come, first served, and
+each starts from the newest version that the lake object has seen.
+
+- **Held during a turn:** the commit only. Data files of 1 MiB and more are uploaded before the commit joins the queue.
+  Smaller ones go out with the manifests, as before, or while the commit waits. Maintenance is outside: each of its
+  steps waits for a turn only when it commits.
+- **The time a commit waits** counts for its `commit-timeout`. When that is up, it makes one attempt without a turn, so
+  no commit fails that wouldn't have failed without the queue. The error of one that loses then says how long it waited.
+- **A commit that ends** in any way (an error, a panic, or cancelled by its caller) gives its turn back.
+- **A queue that doesn't move for 5 seconds** is left by those behind, which form a new one. The commit that held them up
+  races with them then. It may be slow, keep losing to other processes, or belong to a runtime that nobody drives any
+  more, as with several runtimes in one process.
+- **Not in the queue:** expiry and changes of settings and columns, which build a new version from the newest metadata
+  within one round trip, and the last-value index that maintenance builds again, which is of no use once other rows are
+  in the table.
+- **Switch:** the storage option `timelake_commit_queue`, `on` by default.
+- **Several lake objects** in one process race as several processes do: they don't share the versions they have seen, so
+  the next one in a common queue would start from an old one.
+
+On S3 from one EC2 machine in the same region, with a table of 1,000 files and inline maintenance on, without the queue →
+with it, times in ms. Each number is of 960 appends in 2 rounds (1,440 in 4 rounds for 2 processes). None failed, and each
+table had every row once:
+
+| Processes × writers | p50 | p95 | p99 | Longest | Requests per append | Appends per second |
+|---|---|---|---|---|---|---|
+| 1 × 1, no pause | 79 → 78 | 244 → 220 | 618 → 612 | 1,098 → 1,133 | 14 → 14 | 8.1 → 8.3 |
+| 1 × 8, no pause | 85 → 676 | 2,420 → 1,588 | 12,195 → 2,630 | 32,078 → 4,043 | 34 → 15 | 9.0 → 9.2 |
+| 1 × 8, an append a second each | 391 → 264 | 2,391 → 719 | 3,919 → 1,340 | 6,507 → 2,721 | 36 → 14 | 6.3 → 7.7 |
+| 1 × 32, an append a second each | 923 → 2,700 | 11,316 → 5,595 | 21,696 → 7,952 | 35,803 → 8,732 | 114 → 15 | 7.7 → 9.3 |
+| 2 × 4, no pause | 83 → 312 | 3,282 → 2,404 | 12,537 → 11,939 | 20,559 → 18,204 | 36 → 22 | 8.7 → 9.2 |
+
+And in a simulation (30 ms ± 50% per request, Tokio's paused clock, 20 s, inline maintenance on, means of 3 rounds):
+
+| Processes × writers | Commits | p50 | p95 | p99 | Requests per commit |
+|---|---|---|---|---|---|
+| 1 × 4, no pause | 150 → 165 | 108 → 381 | 2,441 → 900 | 7,091 → 5,873 | 36 → 23 |
+| 1 × 8, no pause | 161 → 170 | 114 → 772 | 4,671 → 1,729 | 8,040 → 5,081 | 55 → 23 |
+| 1 × 32, no pause | 198 → 191 | 1,205 → 3,147 | 15,455 → 6,670 | 21,748 → 9,423 | 144 → 30 |
+| 1 × 8, an append a second each | 121 → 151 | 686 → 261 | 2,819 → 668 | 3,928 → 5,256 | 49 → 23 |
+| 2 × 4, no pause | 157 → 173 | 114 → 378 | 5,633 → 4,564 | 9,456 → 14,126 | 60 → 32 |
+| 4 × 8, no pause | 188 → 189 | 819 → 896 | 17,255 → 18,398 | 22,774 → 20,599 | 155 → 50 |
+| 8 × 1, no pause | 151 → 149 | 108 → 112 | 7,123 → 6,122 | 11,470 → 11,533 | 67 → 67 |
+
+- Without a pause, the median is higher with the queue. Before, it was that of one lucky writer: one that has just
+  committed is ahead of those that wait before they try again, and commits again. With 4 to 8 writers in one process,
+  the writer with the fewest commits had 5 to 21 of them in 20 s, and has 14 to 26 with the queue.
+- With 32 writers that each want to append once a second, the median rises from 0.9 to 2.7 s, though nothing appends
+  without a pause: they ask for more commits than the table takes, about 9 a second, so nearly every append waits for
+  most of the others. Only more appends per commit would change that
+  ([#563](https://github.com/polythings/timelake/issues/563)).
+- With several processes that append without a pause, a commit whose turn it is can lose to another process many times,
+  and those behind it wait as long. So the slowest 1% took longer with 2 processes of 4 writers in the simulation. On S3
+  they didn't: 11.9 s instead of 12.5, from 9.8 to 14.0 in the four rounds instead of 11.5 to 15.3.
+
+**Tried, and dropped:** a writer that lost a race goes on from the winner's metadata file, without loading the newest
+version first. In a simulation of the same kind, nothing got better, and with one append a second for each of 8 processes, the
+requests per commit went up from 47 to 58. Why isn't known.
 
 ### iceberg-rust's write support (Q7, answered 2026-10-11)
 
@@ -315,6 +425,7 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 ## Open questions and issues
 
 - [#39](https://github.com/polythings/timelake/issues/39) Commit: specify how each pair of concurrent operations resolves
+- [#563](https://github.com/polythings/timelake/issues/563) Commits: appends that wait in the queue could go into one commit
 
 ## History
 
@@ -340,6 +451,7 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   delete hitting the new table (#274), and an old writer's version or head hiding it (#51, #277). Now they delete no
   version but their own.
 - 2026-12-25: a commit keeps trying for a time (`commit-timeout`), not ten times.
+- 2026-12-25: in the shared writer, an attempt after a lost race uses the manifests of the one before it (#443).
 - 2026-12-25: a write that another writer's file refused is a lost race only if something shows it: the metadata log, the
   sequence numbers, or version N+2. Before, it always was one, also if the write had landed the first time and expired
   since. Its manifests were then deleted while the table used them, and an append wrote its rows twice (#518).
@@ -348,3 +460,4 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 - 2026-12-25: an append takes the IDs of several batches, and a table knows them after their snapshots have expired
   (#48). The state of an ingestion is carried on by every commit (#47). A batch can have a number, which a table knows
   without a time limit (#48).
+- 2026-12-25: commits of one lake object to the same table wait in a queue instead of racing (`timelake_commit_queue`).

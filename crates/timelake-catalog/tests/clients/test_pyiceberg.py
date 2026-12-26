@@ -196,6 +196,29 @@ def test_creates_tables(client: RestCatalog, warehouse: Warehouse) -> None:
     assert client.list_namespaces() == [("iot",)]
 
 
+def test_creates_tables_with_their_first_rows(client: RestCatalog, warehouse: Warehouse) -> None:
+    settings = {"timelake.time-column": "time", "timelake.series-key": "device"}
+    with client.create_table_transaction("iot.samples", SCHEMA, properties=settings) as transaction:
+        with transaction.update_schema() as schema:
+            schema.add_column("unit", StringType())
+        transaction.append(readings((0, 1, 1.0), (1, 1, 2.0)))
+        assert not client.table_exists("iot.samples")
+    warehouse.append("iot.samples", "time,device,value,unit\n2026-01-01T00:01:00Z,1,3.0,C\n")
+    warehouse.timelake("maintain", "iot.samples")
+    assert warehouse.rows("SELECT value, unit FROM iot.samples ORDER BY time") == [("1.0", ""), ("3.0", "C")]
+    assert client.load_table("iot.samples").scan().to_arrow().num_rows == 2
+
+    # Two clients prepare a table of one name.
+    first = client.create_table_transaction("iot.notes", pa.schema({"note": pa.string()}))
+    second = client.create_table_transaction("iot.notes", pa.schema({"note": pa.string()}))
+    first.append(pa.table({"note": ["first"]}))
+    second.append(pa.table({"note": ["second"]}))
+    first.commit_transaction()
+    with pytest.raises(CommitFailedException):
+        second.commit_transaction()
+    assert warehouse.rows("SELECT note FROM iot.notes") == [("first",)]
+
+
 def test_drops_and_purges(client: RestCatalog, warehouse: Warehouse) -> None:
     before = warehouse.files()
     client.drop_table("iot.readings")

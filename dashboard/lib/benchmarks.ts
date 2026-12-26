@@ -8,9 +8,10 @@ import { z } from "zod"
 import type { Racer } from "@/components/race"
 import FAULTS_FILE from "@/data/faults.json"
 
-import { type Fault, MARKED_FROM, excess, hasFault, leastFirstRun, tooLong } from "./bench-faults"
+import { type Fault, MARKED_FROM, excess, hasFault, leastFirstRun, timeoutInDoubt, tooLong } from "./bench-faults"
 import QUERY_FILES from "./bench-queries.json"
 import {
+  MORE_IN_PYTHON,
   TIMELAKE_ENGINE,
   engineLabel,
   engineOf,
@@ -23,6 +24,7 @@ import {
   type Ranking,
   type SystemsMeta,
 } from "./bench-systems"
+import { type NewVersion, newVersions } from "./bench-versions"
 import { runGaps } from "./run-gaps"
 
 export { engineLabel, type Rank, type Ranking } from "./bench-systems"
@@ -122,6 +124,8 @@ const ConcurrencySchema = z.object({
   p50_s: z.number().optional(),
   p95_s: z.number().optional(),
   errors: z.number(),
+  /** The first of the errors. */
+  error: z.string().optional(),
 })
 export type ConcurrencyRecord = z.infer<typeof ConcurrencySchema>
 
@@ -209,9 +213,17 @@ export const FAULTS: Fault[] = z
           workload: z.string(),
           reader: z.array(z.string()),
           query: z.array(z.string()),
-          up_to_ms: z.record(z.string(), z.union([z.number(), z.array(z.tuple([z.number(), z.number()]))])),
+          up_to_ms: z.record(
+            z.string(),
+            z.union([
+              z.number(),
+              z.array(z.tuple([z.number(), z.number()])),
+              z.object({ ms: z.number(), per_1000_values: z.number(), up_to_values: z.number() }),
+            ]),
+          ),
         }),
       ),
+      timeouts: z.array(z.object({ workload: z.string(), reader: z.array(z.string()) })).optional(),
     }),
   )
   .parse(FAULTS_FILE)
@@ -326,6 +338,8 @@ export type QueryResult = {
   ranking: Ranking
   /** Engines (`system+reader`) that failed or timed out on it. */
   failed: string[]
+  /** Those of them whose timeout may be the harness's fault, by name. */
+  doubtful: string[]
 }
 
 /** One suite at one checkpoint of a run: its overall ranking and each query's. */
@@ -358,6 +372,7 @@ const rank = (engine: string, rs: OkQuery[], header: RunHeader): Rank => {
       low: gm(rs.map((r) => leastFirstRun(r.times, excess(FAULTS, header, r)))),
       tooLong: over,
     }),
+    morePython: engine === TIMELAKE_ENGINE ? MORE_IN_PYTHON : undefined,
     repeat: gm(rs.map((r) => best(r.times))),
     requests: mean(requests),
     usd: mean(usd),
@@ -442,6 +457,9 @@ export function sections(run: Run, workload: Workload): Section[] {
             .sort((a, b) => a.value - b.value),
         },
         failed: all.filter((q) => q.query === query && q.status !== "ok").map(engineOf),
+        doubtful: all
+          .filter((q) => q.query === query && timeoutInDoubt(FAULTS, run.header, q))
+          .map((q) => engineLabel(engineOf(q), run.header.systems)),
       }))
       out.push({ suite: suite.id, suiteLabel: suite.label, checkpoint, label, ranking, queries })
     }
@@ -452,12 +470,13 @@ export function sections(run: Run, workload: Workload): Section[] {
 /** A section's first runs over time: the geometric mean over its queries, and each query's, per engine. */
 export type SectionHistory = { all: HistoryPoint[]; queries: Record<string, HistoryPoint[]> }
 
-/** A history point of a run, without times yet. */
-const pointOf = (run: Run): HistoryPoint => ({
+/** A history point of a run, without times yet; `news` are the new versions of each run in the chart. */
+const pointOf = (run: Run, news: Map<string, NewVersion[]>): HistoryPoint => ({
   run: run.header.id,
   date: runDate(run),
   commit: run.header.commit,
   clock: run.header.clock ?? 1,
+  newVersions: news.get(run.header.id) ?? [],
   times: {},
   tooLong: [],
 })
@@ -480,6 +499,7 @@ export function sectionHistory(runs: Run[], run: Run, suite: string, checkpoint:
       r.header.variant === run.header.variant &&
       tuningOf(r) === tuningOf(run),
   )
+  const news = newVersions(same.map((r) => r.header))
   const out: SectionHistory = { all: [], queries: {} }
   for (const r of same) {
     const here = r.queries.filter((q) => q.suite === suite && q.checkpoint === checkpoint)
@@ -487,14 +507,14 @@ export function sectionHistory(runs: Run[], run: Run, suite: string, checkpoint:
     const points = new Map<string, HistoryPoint>()
     const answered = new Map<string, OkQuery[]>()
     for (const q of here.filter(isOk)) {
-      const point = points.get(q.query) ?? pointOf(r)
+      const point = points.get(q.query) ?? pointOf(r, news)
       addTo(point, engineOf(q), r.header, [q])
       points.set(q.query, point)
       answered.set(engineOf(q), [...(answered.get(engineOf(q)) ?? []), q])
     }
     for (const [query, point] of points) (out.queries[query] ??= []).push(point)
     const asked = new Set(here.map((q) => q.query)).size
-    const all = pointOf(r)
+    const all = pointOf(r, news)
     for (const [engine, qs] of answered) if (qs.length === asked) addTo(all, engine, r.header, qs)
     out.all.push(all)
   }
@@ -512,8 +532,11 @@ export const runInfo = (run: Run): RunInfo => ({
   imported: Boolean(run.header.imported),
 })
 
-/** A query that failed or timed out: the engine's name, the query, its checkpoint and status. */
-export type Failure = { engine: string; query: string; checkpoint: string; status: string }
+/**
+ * A query that failed or timed out: the engine's name, the query, its checkpoint and status, and whether its timeout may
+ * be the harness's fault.
+ */
+export type Failure = { engine: string; query: string; checkpoint: string; status: string; doubtful: boolean }
 
 /** Queries that failed or timed out. */
 export function failures(run: Run): Failure[] {
@@ -524,8 +547,15 @@ export function failures(run: Run): Failure[] {
       query: q.query,
       checkpoint: q.checkpoint,
       status: q.status,
+      doubtful: timeoutInDoubt(FAULTS, run.header, q),
     }))
 }
+
+/** The systems, by name, whose clients got no answer in time when several asked at once, maybe by the harness's fault. */
+export const clientsInDoubt = (run: Run) =>
+  run.concurrency
+    .filter((c) => timeoutInDoubt(FAULTS, run.header, c))
+    .map((c) => systemLabel(c.system, run.header.systems))
 
 /** A system without any result in a run, or one of its readers, by name, and why. */
 export type Missing = { name: string; reason: string }
@@ -580,12 +610,16 @@ export function newestRun(runs: Run[], workload: string, target: string): Run | 
   )
 }
 
-/** One run in a chart over time: each engine's time, and the engines whose time faults of the harness made too high. */
+/**
+ * One run in a chart over time: each engine's time, the engines whose time faults of the harness made too high, and the
+ * programs with a new version since the run before.
+ */
 export type HistoryPoint = {
   run: string
   date: string
   commit: string
   clock: number
+  newVersions: NewVersion[]
   times: Record<string, number>
   tooLong: string[]
 }
@@ -607,10 +641,12 @@ export function history(
 ): { points: HistoryPoint[]; engines: string[] } {
   const points: HistoryPoint[] = []
   const engines = new Set<string>()
-  for (const r of runs) {
-    if (r.header.workload !== workload || r.header.target !== target || r.header.variant || tuningOf(r) !== tuning)
-      continue
-    const point = pointOf(r)
+  const shown = runs.filter(
+    (r) => r.header.workload === workload && r.header.target === target && !r.header.variant && tuningOf(r) === tuning,
+  )
+  const news = newVersions(shown.map((r) => r.header))
+  for (const r of shown) {
+    const point = pointOf(r, news)
     for (const system of Object.keys(r.header.readers)) {
       const engine = ownEngineIn(r, system)
       const rs = r.queries.filter(isOk).filter((q) => engineOf(q) === engine && q.checkpoint === checkpoint)

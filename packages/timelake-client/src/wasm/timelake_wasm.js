@@ -831,7 +831,7 @@ function __wbg_get_imports() {
                     const a = state0.a;
                     state0.a = 0;
                     try {
-                        return wasm_bindgen_8ff61dac4ed3c4c3___convert__closures_____invoke___js_sys_57b5378fa4caa9a5___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined___js_sys_57b5378fa4caa9a5___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined_______true_(a, state0.b, arg0, arg1);
+                        return wasm_bindgen_8ff61dac4ed3c4c3___convert__closures_____invoke___js_sys_d831b0ee0a600916___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined___js_sys_d831b0ee0a600916___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined_______true_(a, state0.b, arg0, arg1);
                     } finally {
                         state0.a = a;
                     }
@@ -861,7 +861,7 @@ function __wbg_get_imports() {
                     const a = state0.a;
                     state0.a = 0;
                     try {
-                        return wasm_bindgen_8ff61dac4ed3c4c3___convert__closures_____invoke___js_sys_57b5378fa4caa9a5___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined___js_sys_57b5378fa4caa9a5___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined_______true_(a, state0.b, arg0, arg1);
+                        return wasm_bindgen_8ff61dac4ed3c4c3___convert__closures_____invoke___js_sys_d831b0ee0a600916___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined___js_sys_d831b0ee0a600916___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined_______true_(a, state0.b, arg0, arg1);
                     } finally {
                         state0.a = a;
                     }
@@ -949,7 +949,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1490, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1500, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_8ff61dac4ed3c4c3___convert__closures_____invoke___wasm_bindgen_8ff61dac4ed3c4c3___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_8ff61dac4ed3c4c3___JsError___true_);
             return ret;
         },
@@ -996,8 +996,8 @@ function wasm_bindgen_8ff61dac4ed3c4c3___convert__closures_____invoke___wasm_bin
     }
 }
 
-function wasm_bindgen_8ff61dac4ed3c4c3___convert__closures_____invoke___js_sys_57b5378fa4caa9a5___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined___js_sys_57b5378fa4caa9a5___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined_______true_(arg0, arg1, arg2, arg3) {
-    wasm.wasm_bindgen_8ff61dac4ed3c4c3___convert__closures_____invoke___js_sys_57b5378fa4caa9a5___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined___js_sys_57b5378fa4caa9a5___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined_______true_(arg0, arg1, arg2, arg3);
+function wasm_bindgen_8ff61dac4ed3c4c3___convert__closures_____invoke___js_sys_d831b0ee0a600916___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined___js_sys_d831b0ee0a600916___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined_______true_(arg0, arg1, arg2, arg3) {
+    wasm.wasm_bindgen_8ff61dac4ed3c4c3___convert__closures_____invoke___js_sys_d831b0ee0a600916___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined___js_sys_d831b0ee0a600916___Function_fn_wasm_bindgen_8ff61dac4ed3c4c3___JsValue_____wasm_bindgen_8ff61dac4ed3c4c3___sys__Undefined_______true_(arg0, arg1, arg2, arg3);
 }
 
 const ParquetFileFinalization = (typeof FinalizationRegistry === 'undefined')

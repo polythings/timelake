@@ -80,6 +80,9 @@ enum Cmd {
         /// Don't refresh the tables' rollups.
         #[arg(long)]
         no_rollups: bool,
+        /// Don't build a last-value index for tables without one. That reads the series and time of every row.
+        #[arg(long)]
+        no_index: bool,
     },
     /// Bring tables to the current format: format version, last-value index, sorted and compacted
     /// files, head object. Each step is a commit; no snapshot expires for --keep-snapshots, so
@@ -227,12 +230,13 @@ async fn run(cli: Cli) -> Result<()> {
             let result = Session::new(lake).latest_with_stats(&table).await?;
             print_batches(result.schema, &result.batches, format)
         }
-        Cmd::Maintain { tables, no_compact, no_retention, no_expire, no_rollups } => {
+        Cmd::Maintain { tables, no_compact, no_retention, no_expire, no_rollups, no_index } => {
             let steps = MaintainSteps {
                 compact: !no_compact,
                 retention: !no_retention,
                 rollups: !no_rollups,
                 expire: !no_expire,
+                index: !no_index,
             };
             maintain(&lake, tables, steps.into()).await
         }
@@ -446,9 +450,14 @@ fn maintained(r: &MaintainReport) -> String {
         0 => String::new(),
         n => format!(", up to {n} rows not in them: dropped, or the rest of their bucket was"),
     };
+    let index = if r.index_built {
+        format!(", built the last-value index ({:.1} MB read)", info::megabytes(r.index_bytes_read))
+    } else {
+        String::new()
+    };
     format!(
         "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), \
-         dropped {} partitions ({} files, {} rows), refreshed {} rollups ({} rows{skipped}), expired {} snapshots, deleted {} \
+         dropped {} partitions ({} files, {} rows), refreshed {} rollups ({} rows{skipped}){index}, expired {} snapshots, deleted {} \
          objects{waiting}{kept}{outside}{lost} in {:.2}s",
         r.partitions_compacted,
         r.files_rewritten,
@@ -491,7 +500,11 @@ async fn duckdb(lake: &Lake, table: &str) -> Result<()> {
     println!("-- only v{}, without the requests that look up the newest version for every query:", t.version());
     println!("SELECT * FROM iceberg_scan('{}/metadata/v{}.metadata.json');", t.location(), t.version());
     // An index that queries don't read can have another column's values, or lack series.
-    if let Some(lvi) = t.last_value_index().filter(|_| t.contract().index_counts()) {
+    let index = t.last_value_index().filter(|_| t.contract().index_counts());
+    // Another program can have deleted it.
+    if let Some(lvi) = index
+        && lake.storage().exists(&lvi).await?
+    {
         println!("-- newest row per series (Timelake last-value index for v{}):", t.version());
         println!("SELECT * FROM read_parquet('{lvi}');");
     }
