@@ -113,6 +113,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `Table::find_batches` in Rust says which of several batch ids a table has, and in which append each came.
   `Table::rows_of_append` returns the rows that an append wrote, as long as the table has its snapshot, and
   `Table::rows_of_batch` those of one batch, or nothing if the snapshot is gone or the append has rows of other batches.
+  Neither returns the rows of a commit that several appends share.
 - `Table::earlier_schemas` in Rust returns the schemas that the table had before the one it has now.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog.
   It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
@@ -868,13 +869,18 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
-- Rust and Python: commits that one lake object makes to the same table wait in a queue, first come, first served, so
-  threads and tasks of one process no longer race for the next version. On S3 with 8 writers in one process, each with an
-  append a second, one in twenty appends took more than 0.7 seconds instead of 2.4, half of them more than 0.3 instead of
-  0.4, and requests per append went from 36 to 14. If all 8 append without a pause, one in a hundred took more than 2.6
-  seconds instead of 12. The median rises if there are more commits than the table takes, since each waits for its turn: from
-  0.1 seconds to 0.7 with those 8, and from 0.9 to 2.7 with 32 writers that each append once a second. Nothing changes
-  with one writer per process. The new storage option `timelake_commit_queue=off` turns the queue off.
+- Rust and Python: commits that one lake object makes to the same table wait in a queue, first come, first served, and
+  appends that wait there go into one commit (#563). So the threads and tasks of one process no longer race for the next
+  version, and a table takes more appends a second than commits. On S3 with 8 writers in one process, each with an append
+  a second, one in twenty appends took more than 0.5 seconds instead of 2.3, half of them more than 0.2 instead of 0.4,
+  and requests per append went from 35 to 11. If all 8 append without a pause, the table took 28 appends a second instead
+  of 9, and one append in a hundred took more than 0.6 seconds instead of 11, but half of them more than 0.2 instead of
+  0.1, since each waits for the commit before it. Nothing changes for a lake object with one writer, for several
+  processes, which race as before, and for `timelake-ingest`, which makes one append at a time. A snapshot can now have
+  the rows of several appends: a rollback to the one before it takes out all of them, and `rows_of_append` and
+  `rows_of_batch` return none. The new storage option `timelake_commit_queue=one-by-one` gives each append in the queue a
+  commit of its own, and `off` turns the queue off.
+- `timelake info` and `info()` say how many appends a snapshot has the rows of (`appends`).
 - The newest rows of some series come from the last-value index, as those of all series do, and no longer from a scan:
   `ROW_NUMBER() OVER (PARTITION BY <series key> ORDER BY time DESC) = 1` over a table with filters on the series key, a
   join with a list of series, or a lower bound for the time (`time >= now() - INTERVAL '2 hours'`). The same for
