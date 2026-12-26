@@ -121,7 +121,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `Table::find_batches` in Rust says which of several batch ids a table has, and in which append each came.
   `Table::rows_of_append` returns the rows that an append wrote, as long as the table has its snapshot, and
   `Table::rows_of_batch` those of one batch, or nothing if the snapshot is gone or the append has rows of other batches.
-  Neither returns the rows of a commit that several appends share.
+  If several appends share a commit, `rows_of_batch` still finds the rows of each (#714), and `rows_of_append` returns none.
 - The rules of `timelake-ingest` can change while it runs. Named rule sets, stored in `_timelake/` of the lake, hold rules,
   settings, known series, and retired ones; the library, `timelake-ingest rules`, and HTTP with a token replace one in a single
   step or change a part of it. A setting gives some series or groups other limits, another severity, or `params` of their
@@ -904,8 +904,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   of 9, and one append in a hundred took more than 0.6 seconds instead of 11, but half of them more than 0.2 instead of
   0.1, since each waits for the commit before it. Nothing changes for a lake object with one writer, for several
   processes, which race as before, and for `timelake-ingest`, which makes one append at a time. A snapshot can now have
-  the rows of several appends: a rollback to the one before it takes out all of them, and `rows_of_append` and
-  `rows_of_batch` return none. The new storage option `timelake_commit_queue=one-by-one` gives each append in the queue a
+  the rows of several appends: a rollback to the one before it takes out all of them, and `rows_of_append`
+  returns none. The new storage option `timelake_commit_queue=one-by-one` gives each append in the queue a
   commit of its own, and `off` turns the queue off.
 - `timelake info` and `info()` say how many appends a snapshot has the rows of (`appends`).
 - The newest rows of some series come from the last-value index, as those of all series do, and no longer from a scan:

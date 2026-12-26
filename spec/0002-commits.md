@@ -495,9 +495,12 @@ bytes, and the version, snapshot, and attempts of the commit.
   commit, so the later of two rows counts also then.
 - **After a lost race** the appends try again together, but for those whose `commit-timeout` is up: they get their error.
 - **The summary** has the ids of all batches (in one file, if they are several) and the properties of all, so
-  `find_batches` finds each. `timelake.appends` is the number of appends, if they are several. Which rows came with which
-  isn't in the table. So `rows_of_append` and `rows_of_batch` return nothing for such a commit, and not the rows of the
-  others. The rules of an ingestion then take the rows that were sent again ([spec 36](0036-ingest-and-rules.md)).
+  `find_batches` finds each. `timelake.appends` is the number of appends, if they are several, and `timelake.append-sizes`
+  tells them apart (#714): `2/1,1/1x3` is an append with two data files and one batch, and then three with one of each.
+  The files are in the manifest in the order of the appends, and so are the ids in their file. So `rows_of_batch` reads
+  only the files of the batch's own append. Without the property nobody can tell, and it returns nothing, as it does if
+  the append itself had several batches. `rows_of_append` returns nothing either: a snapshot's id doesn't say which of its
+  appends is meant. Both properties are only on commits of several appends.
 - **A rollback** goes to a snapshot, so it takes out all appends of a commit or none. `timelake info` and `info()` say how
   many a snapshot has. With `one-by-one` each has its own.
 - **Maintenance:** one append does what is due for all, in the partitions that any of them wrote to; the results of the
