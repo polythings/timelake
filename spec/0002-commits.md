@@ -13,7 +13,7 @@ issues: [26, 39, 312, 518]
 
 **Done** · updated 2026-12-25 · versions 0.1.0, 0.2.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 3](0003-object-store-catalog.md), [spec 11](0011-appends.md)
-· decision records: [Every commit looks at the list of versions before it reports success](decisions/0008-list-after-each-commit.md), [Commits of one process wait in a queue instead of racing](decisions/0009-commit-queue.md), [Processes that write to one table don't take turns, and don't commit each other's appends](decisions/0010-no-turns-between-processes.md), [Appends of one process that wait for each other go into one commit](decisions/0011-one-commit-for-waiting-appends.md)
+· decision records: [Every commit looks at the list of versions before it reports success](decisions/0008-list-after-each-commit.md), [Commits of one process wait in a queue instead of racing](decisions/0009-commit-queue.md), [Processes that write to one table don't take turns, and don't commit each other's appends](decisions/0010-no-turns-between-processes.md), [Appends of one process that wait for each other go into one commit](decisions/0011-one-commit-for-waiting-appends.md), [A writer gives up after a time, not after a number of attempts](decisions/0012-commit-timeout.md), [Timelake has a commit layer of its own on iceberg-rust's types](decisions/0013-own-commit-layer.md), [Ids of batches are in files of their own, not in the table's metadata](decisions/0014-batch-ids-in-files.md), [The version hint only goes up](decisions/0037-hint-only-goes-up.md)
 
 ## Summary
 
@@ -240,8 +240,7 @@ knows which row belongs to which batch.
   the ingestion (below). Without the catalog, another engine's expiry forgets the IDs.
 - **Mixed versions.** Timelake 0.7.0 doesn't know the record or the files: its expiry forgets the IDs of the snapshots
   that it removes, and its appends don't find those in files.
-- Considered: IDs in table properties, or in the summary of each snapshot, carried on. Both are in the metadata file that
-  every open reads and every commit writes.
+- Why files, and not the table's metadata: [decision 14](decisions/0014-batch-ids-in-files.md).
 
 **State that is carried on.** Snapshot summary properties whose names start with `timelake.ingest.` are the state of an
 ingestion, such as the offsets of a stream (`timelake_format::ingest_state`). Every commit takes them over from the
@@ -327,8 +326,7 @@ gave up had only been unlucky ten times, and its caller had to send the rows aga
   and one that is still of use would throw away the files it has written. In the simulation above, a merge needed 2
   attempts on average, and a minute is enough for about a hundred.
 - Dropping a table, and the reads that start over because another process changed what they read, still try ten times.
-- Considered: more attempts, or longer waits after several lost races. Longer waits let others go first, and don't change
-  when to give up.
+- Why a time and not a number of attempts: [decision 12](decisions/0012-commit-timeout.md).
 - Measured on S3 with 8 and 16 writers, each in a process of its own: a wait that doesn't grow (5 to 50 ms, or 0 to 250),
   and one that shrinks again after four attempts. None was better by more than two rounds of the same shape differ, and
   each sent more requests in at least three of four cases
@@ -572,7 +570,7 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 
 | ID | Decision | Status |
 |---|---|---|
-| D13 | Timelake owns its commit layer (append, replace, row-delta, overwrite, branch commits, rewrite-manifests) on iceberg-rust's public types. Forking and maintaining our own iceberg-rust is acceptable if needed. Upstreaming is welcome but low priority. Iceberg Java, iceberg-cpp, and iceberg-go serve as **reference implementations** to learn from (never to copy) and as **conformance oracles** in tests (Phase 0 finding, `spikes/iceberg-write`) | Accepted |
+| D13 | Timelake owns its commit layer (append, replace, row-delta, overwrite, branch commits, rewrite-manifests) on iceberg-rust's public types. Forking and maintaining our own iceberg-rust is acceptable if needed. Upstreaming is welcome but low priority. Iceberg Java, iceberg-cpp, and iceberg-go serve as **reference implementations** to learn from (never to copy) and as **conformance oracles** in tests (Phase 0 finding, `spikes/iceberg-write`) | Accepted ([why](decisions/0013-own-commit-layer.md)) |
 
 ## Open questions and issues
 

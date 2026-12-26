@@ -4,14 +4,14 @@ title: Commits of one process wait in a queue instead of racing
 status: accepted
 decided: 2026-12-25
 confidence: high
-raw-data: none
+raw-data: some
 specs: [2]
 issues: [563]
 ---
 
 # 9. Commits of one process wait in a queue instead of racing
 
-**Accepted** · decided 2026-12-25 · confidence: high · raw data: none · specs: [2](../0002-commits.md)
+**Accepted** · decided 2026-12-25 · confidence: high · raw data: partly · specs: [2](../0002-commits.md)
 
 ## Question
 
@@ -43,7 +43,9 @@ turns. 960 appends for each number in 2 rounds (1,440 in 4 rounds for 2 processe
 
 No append failed, and every table had every row once. [Spec 2](../0002-commits.md) also has the numbers of a simulation.
 
-**Raw results:** none in the repository. The numbers are from [#568](https://github.com/polythings/timelake/pull/568).
+**Raw results:** none in the repository for this table. Its numbers are from [#568](https://github.com/polythings/timelake/pull/568).
+A later run on the branch of #582 has them (`runs/shared-commits/` beside [`writers.md`](../../bench/results/experiments/2026-12-26/writers.md)), and shows the same: with
+8 writers without a pause, the longest append went from 24,341 to 5,649 ms, and p50 from 80 to 660 ms.
 
 **To repeat it:** the simulation is `cargo test -p timelake --lib contention -- --ignored --nocapture`. For S3, several threads would
 have to append through one lake object: `timebench writers` starts a process for each writer.
