@@ -545,6 +545,42 @@ limit ([#48](https://github.com/polythings/timelake/issues/48)): it is named, an
 the open bugs in `BUGS` (`timebench/orders.py`), each with its issue. A change that fixes one takes its entry out: the
 test of the quick set fails when an entry no longer shows.
 
+## A landing place for new rows
+```bash
+L="uv run python -m timebench.landing"
+$L sim --stream few-late --rate 1000 --hours 24 --probe 878 --copy-to BUCKET --out sims.jsonl    # on RustFS; copies to S3
+$L live --stream few-late --rate 1000 --probe 878 --s3-bucket BUCKET --out live.jsonl            # on S3, on a quiet machine
+$L delete --s3-bucket BUCKET                                                                 # the copies
+$L kills --out kills.jsonl                                                                   # offline
+$L report sims.jsonl live.jsonl                                                              # Markdown
+```
+An experiment for [#611](https://github.com/polythings/timelake/issues/611) and
+[#88](https://github.com/polythings/timelake/issues/88). It compares ways to store a stream whose rows come late:
+
+- `direct`: appends to the long-term table every 1 to 900 seconds,
+- `landing`: appends to a second table, whose rows move to the long-term table after 1 minute to 1 day,
+- `objects`: one Parquet object per batch and no commit, with the same move,
+- `rolling`: the same, and each object also holds the batches of its minute so far, and the newest row of each device.
+
+Nothing of it is in the engine: the script uses the Python package, ordinary tables, and a job that moves rows. The results
+are in [landing.md](results/experiments/2026-12-26/landing.md). `timebench/landing_postgres.py` lands the rows in a PostgreSQL
+database instead. It needs a server in a Docker container, and a table that `sim --copy-to` left.
+
+`sim` replays made-up readings of 10,000 devices from 18:00 to 18:00, after 18 hours that are loaded at once. Rows have
+a median delay of 30 seconds, 90% within 5 minutes. In `few-late`, another 2% of them come up to 6 hours late, and in
+`many-late`, 20%. These numbers are chosen, not measured on any real stream. The replay counts requests, rows written,
+files, and CPU time. They don't depend on how fast the rows are sent, except where the engine looks at the clock: files
+that a merge has replaced would stay for an hour, so here they are deleted at once. Where each append rewrites the day before
+([#66](https://github.com/polythings/timelake/issues/66)), it replays the first 2 minutes of the hour and counts them 30
+times. At the end, every option must have the same rows.
+
+`live` continues the copied tables on S3 at their real speed, and queries them at the same time: with empty caches, from
+the disk cache, through a cache that several machines share (`tools/s3proxy` with `-cache-mib`), and from a process that
+stays open. It reads the long-term table alone, and both places together.
+
+`kills` stops the writer and the move at each of their requests and at random, and starts them again, while another
+process reads. Every row must be there exactly once, in the end and in each read.
+
 ## Beside the last release
 ```bash
 uv run timebench compat                               # all: before a release (scripts/release.py) and once a week

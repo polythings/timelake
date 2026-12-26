@@ -100,6 +100,8 @@ missing.
 | 32 | [The reader has a table provider of its own, not iceberg-datafusion](0032-own-table-provider.md) | Accepted | 2026-10-20 | Medium | None |
 | 37 | [The version hint only goes up](0037-hint-only-goes-up.md) | Accepted | 2026-12-26 | High | In the repository |
 | 39 | [On R2 and Google Cloud Storage, a process overwrites the hint and the head at most once a second](0039-one-overwrite-a-second.md) | Accepted | 2026-12-26 | Medium | In the repository |
+| 41 | [New rows can land in objects before they are committed, off by default](0041-landing-objects.md) | Accepted | 2026-12-26 | Medium | Partly |
+| 42 | [No cache service for several machines yet, the disk cache first](0042-no-shared-cache-service.md) | Put off | 2026-12-26 | Low | In the repository |
 | 43 | [Customers share a table, with the customer first in the series key](0043-customer-first-in-the-key.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 48 | [History is written beside the table and published at once](0048-staged-loads.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 50 | [A writer that comes too late asks the catalog to wait](0050-a-writer-asks-a-catalog-to-wait.md) | Accepted | 2026-12-26 | Medium | Partly |

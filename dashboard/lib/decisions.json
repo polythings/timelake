@@ -442,6 +442,32 @@
     "issues": [469]
   },
   {
+    "number": 41,
+    "slug": "0041-landing-objects",
+    "title": "New rows can land in objects before they are committed, off by default",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "some",
+    "summary": "**If rows may be a minute old, commit once a minute.** That is the cheapest way, every engine sees the rows, and it stays the advice and the default. #66 comes first, since it helps everybody. **For rows that must be readable within seconds, build rolling objects,** as mode B of [spec 14](../0014-hot-tier.md): a setting per table, off by default, moved after 15 minutes. It is for tables that Timelake reads, get rows all the time, and have up to some ten thousand series. It saves about $0.88 a day per table against a commit every 5 s with #66 avoided, at any rate of rows, since the price follows the number of batches. A landing table isn't built: its appends are commits too, and it saves 18% at best.",
+    "specs": [14, 12, 11, 27],
+    "issues": [611, 107, 66, 610, 53, 40]
+  },
+  {
+    "number": 42,
+    "slug": "0042-no-shared-cache-service",
+    "title": "No cache service for several machines yet, the disk cache first",
+    "status": "put-off",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "low",
+    "rawData": "all",
+    "summary": "We don't build a cache service now. It makes long scans of a new process three times faster, but a warm local disk does the same without a service, and for the newest values and landed rows it gains nothing that counts. It would help processes that have neither a disk nor a life long enough to fill it, such as functions that scan days of data. Whoever has these can put any read-through proxy for S3 in front, since the files never change.",
+    "specs": [22],
+    "issues": [88, 611]
+  },
+  {
     "number": 43,
     "slug": "0043-customer-first-in-the-key",
     "title": "Customers share a table, with the customer first in the series key",
