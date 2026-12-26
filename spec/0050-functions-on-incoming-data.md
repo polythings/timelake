@@ -13,6 +13,7 @@ issues: [642, 638, 639, 487, 577]
 
 **In progress** · updated 2026-12-26 · versions unreleased · milestone: [Seconds-fresh data and ingestion](milestones/fresh-data.md)
 · related: [spec 14](0014-hot-tier.md), [spec 36](0036-ingest-and-rules.md), [spec 37](0037-data-to-events.md), [spec 39](0039-computed-metrics.md)
+· decision records: [Functions on incoming data read the table's commits](decisions/0057-functions-read-commits.md)
 
 ## Summary
 
@@ -183,7 +184,7 @@ What is remembered of 100,000 groups in 6 columns, as a file:
 
 | ID | Decision | Status |
 |---|---|---|
-| D73 | A function follows the table's commits with a position of its own. Alternative: a step of the pipeline, which is faster by a commit, but lets a slow function hold up storage, and doesn't see rows of other writers | Accepted |
+| D73 | A function follows the table's commits with a position of its own. Alternative: a step of the pipeline, which is faster by a commit, but lets a slow function hold up storage, and doesn't see rows of other writers | Accepted ([why](decisions/0057-functions-read-commits.md)) |
 | D74 | A function is called for each group and arrival by itself, however many of them are handed over at once. Alternative: one call for all rows that are there, which makes the result depend on how rows were cut into commits | Accepted |
 | D75 | Position, state, and results are one file that is created only if it isn't there; the tables get the results from it. Alternative: the results first and the state after them, which repeats actions after a crash | Accepted |
 | D76 | What a function remembers has declared columns, and is stored as Parquet. Alternative: pickled objects, which run code when somebody loads them, and which no other program can read | Accepted |
