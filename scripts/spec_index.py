@@ -1,7 +1,7 @@
-"""Write what is derived from the front matter of the specs and milestones.
+"""Write what is derived from the front matter of the specs, milestones, and decision records.
 
 That is each file's header (title and status line), the index in spec/README.md, the roadmap in
-spec/milestones/README.md, and the website's lists and pages of them.
+spec/milestones/README.md, the list in spec/decisions/README.md, and the website's lists and pages of them.
 
 uv run python scripts/spec_index.py           # rewrite them
 uv run python scripts/spec_index.py --check   # fail if one is out of date (a pre-commit hook)
@@ -17,9 +17,23 @@ from typing import Any, NoReturn, TypedDict
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = ROOT / "spec"
 MILESTONES = SPEC / "milestones"
+DECISIONS = SPEC / "decisions"
 LIB = ROOT / "dashboard" / "lib"
 STATUS = {"done": "Done", "in-progress": "In progress", "planned": "Planned", "dropped": "Dropped"}
 MILESTONE_STATUS = {"in-progress": "In progress", "planned": "Planned", "exploring": "Exploring", "done": "Done"}
+DECISION_STATUS = {"accepted": "Accepted", "rejected": "Rejected", "put-off": "Put off"}
+CONFIDENCE = ("high", "medium", "low")
+RAW_DATA = {"all": "In the repository", "some": "Partly", "none": "None"}
+"""Whether the raw results behind a record's numbers are in the repository."""
+DECISION_SECTIONS = (
+    "Question",
+    "Options",
+    "Measurements",
+    "Decision",
+    "How sure we are",
+    "What the measurements can't show",
+    "What would change our mind",
+)
 AREAS = [
     "Tables and storage",
     "Writing",
@@ -77,6 +91,23 @@ class Background(TypedDict):
     title: str
     updated: str
     summary: str
+
+
+class Decision(TypedDict):
+    """A decision record: why an idea was accepted, rejected, or put off."""
+
+    number: int
+    slug: str
+    title: str
+    status: str
+    supersededBy: int | None
+    """The record that replaces this one, if one does."""
+    decided: str
+    confidence: str
+    rawData: str
+    summary: str
+    specs: list[int]
+    issues: list[int]
 
 
 def fail(message: str) -> NoReturn:
@@ -182,6 +213,49 @@ def milestones(specs_: list[Spec]) -> list[Milestone]:
     return found
 
 
+def decisions(specs_: list[Spec]) -> list[Decision]:
+    """Every decision record, by number."""
+    numbers = {s["number"] for s in specs_}
+    found: list[Decision] = []
+    for path in DECISIONS.glob("[0-9][0-9][0-9][0-9]-*.md"):
+        fields, body = split(path)
+        need(path, fields, ("number", "title", "status", "decided", "confidence", "raw-data", "specs"))
+        for key, allowed in (("status", DECISION_STATUS), ("confidence", CONFIDENCE), ("raw-data", RAW_DATA)):
+            if fields[key] not in allowed:
+                fail(f"{path.name}: {key} must be one of {', '.join(allowed)}, not {fields[key]!r}")
+        if tuple(re.findall(r"^## (.+)$", body, re.MULTILINE)) != DECISION_SECTIONS:
+            fail(f"{path.name}: the sections must be {', '.join(DECISION_SECTIONS)}, in this order")
+        if int(fields["number"]) != int(path.name[:4]):
+            fail(f"{path.name}: number is {fields['number']}")
+        listed = [int(n) for n in fields["specs"]]
+        if missing := [n for n in listed if n not in numbers]:
+            fail(f"{path.name}: no spec {', '.join(map(str, missing))}")
+        found.append(
+            {
+                "number": int(fields["number"]),
+                "slug": path.stem,
+                "title": fields["title"],
+                "status": fields["status"],
+                "supersededBy": int(fields["superseded-by"]) if "superseded-by" in fields else None,
+                "decided": fields["decided"],
+                "confidence": fields["confidence"],
+                "rawData": fields["raw-data"],
+                "summary": section(path, body, "Decision"),
+                "specs": listed,
+                "issues": [int(n) for n in fields.get("issues", [])],
+            }
+        )
+    found.sort(key=lambda d: d["number"])
+    taken = [d["number"] for d in found]
+    if len(set(taken)) != len(taken):
+        fail("spec/decisions: two records have the same number; the one that isn't on main yet takes the next free one")
+    for d in found:
+        by = d["supersededBy"]
+        if by is not None and (by not in taken or by <= d["number"]):
+            fail(f"{d['slug']}.md: superseded-by must be the number of a later record, not {by}")
+    return found
+
+
 def background() -> list[Background]:
     """The background pages: spec/*.md that aren't specs."""
     found: list[Background] = []
@@ -202,7 +276,9 @@ def versions_text(versions: list[str] | str) -> str:
     return ", ".join(versions)
 
 
-def spec_header(spec: Spec, by_slug: dict[str, Milestone], by_number: dict[int, Spec]) -> str:
+def spec_header(
+    spec: Spec, by_slug: dict[str, Milestone], by_number: dict[int, Spec], records: dict[int, Decision]
+) -> str:
     """A spec's title and status line, as the file shows them on GitHub."""
     parts = [f"**{STATUS[spec['status']]}**", f"updated {spec['updated']}"]
     if spec["versions"]:
@@ -211,6 +287,9 @@ def spec_header(spec: Spec, by_slug: dict[str, Milestone], by_number: dict[int, 
     parts.append(f"milestone{'s' if len(spec['milestones']) > 1 else ''}: {links}")
     related = [f"[spec {n}]({by_number[n]['slug']}.md)" for n in spec["related"] if n in by_number]
     line = " · ".join(parts) + ("\n· related: " + ", ".join(related) if related else "")
+    why = [f"[{d['title']}](decisions/{d['slug']}.md)" for d in records.values() if spec["number"] in d["specs"]]
+    if why:
+        line += "\n· decision records: " + ", ".join(why)
     return f"# {spec['number']}. {spec['title']}\n\n{line}\n\n"
 
 
@@ -221,6 +300,38 @@ def milestone_header(m: Milestone) -> str:
         parts.append(f"versions {versions_text(m['versions'])}")
     parts.append(f"updated {m['updated']}")
     return f"# {m['title']}\n\n{' · '.join(parts)}\n\n"
+
+
+def decision_status(d: Decision, by_number: dict[int, Decision]) -> str:
+    """A record's status in words, with a link to the record that replaced it."""
+    by = d["supersededBy"]
+    label = DECISION_STATUS[d["status"]]
+    return label if by is None else f"Superseded by [{by}]({by_number[by]['slug']}.md), was {label.lower()}"
+
+
+def decision_header(d: Decision, by_number: dict[int, Decision], specs_: dict[int, Spec]) -> str:
+    """A record's title and status line."""
+    parts = [
+        f"**{decision_status(d, by_number)}**",
+        f"decided {d['decided']}",
+        f"confidence: {d['confidence']}",
+        f"raw data: {RAW_DATA[d['rawData']].lower()}",
+    ]
+    if d["specs"]:
+        parts.append("specs: " + ", ".join(f"[{n}](../{specs_[n]['slug']}.md)" for n in d["specs"]))
+    return f"# {d['number']}. {d['title']}\n\n{' · '.join(parts)}\n\n"
+
+
+def decision_table(listed: list[Decision]) -> str:
+    """spec/decisions/README.md's list of the records."""
+    by_number = {d["number"]: d for d in listed}
+    out = ["", "| # | Decision | Status | Decided | Confidence | Raw data |", "|---:|---|---|---|---|---|"]
+    out += [
+        f"| {d['number']} | [{d['title']}]({d['slug']}.md) | {decision_status(d, by_number)} | {d['decided']} "
+        f"| {d['confidence'].capitalize()} | {RAW_DATA[d['rawData']]} |"
+        for d in listed
+    ]
+    return "\n".join(out) + "\n\n"
 
 
 def spec_table(listed: list[Spec], prefix: str, columns: tuple[str, ...]) -> list[str]:
@@ -240,11 +351,11 @@ def spec_table(listed: list[Spec], prefix: str, columns: tuple[str, ...]) -> lis
     return out
 
 
-def with_header(path: Path, header: str) -> str:
-    """The file with everything between its front matter and `## Summary` replaced by `header`."""
+def with_header(path: Path, header: str, first: str = "## Summary") -> str:
+    """The file with everything between its front matter and its `first` section replaced by `header`."""
     text = path.read_text()
     end = text.index("\n---\n", 4) + 5
-    return text[:end] + "\n" + header + text[text.index("## Summary") :]
+    return text[:end] + "\n" + header + text[text.index(f"\n{first}\n") + 1 :]
 
 
 def between(text: str, start: str, end: str, content: str, name: str) -> str:
@@ -305,7 +416,9 @@ def ts_key(name: str) -> str:
     return name if name.isidentifier() else f'"{name}"'
 
 
-def pages_ts(specs_: list[Spec], milestones_: list[Milestone], background_: list[Background]) -> str:
+def pages_ts(
+    specs_: list[Spec], milestones_: list[Milestone], background_: list[Background], decisions_: list[Decision]
+) -> str:
     """The website's imports of each page's Markdown, rendered at build time."""
 
     def record(name: str, paths: list[tuple[str, str]]) -> str:
@@ -320,6 +433,8 @@ def pages_ts(specs_: list[Spec], milestones_: list[Milestone], background_: list
         + record("SPEC_PAGES", pages)
         + "\n/** Milestones, at /roadmap/<slug>. */\n"
         + record("MILESTONE_PAGES", [(m["slug"], f"milestones/{m['slug']}.md") for m in milestones_])
+        + "\n/** Decision records, at /spec/decisions/<slug>. */\n"
+        + record("DECISION_PAGES", [(d["slug"], f"decisions/{d['slug']}.md") for d in decisions_])
     )
 
 
@@ -328,18 +443,31 @@ def outputs() -> dict[Path, str]:
     specs_ = specs()
     milestones_ = milestones(specs_)
     background_ = background()
+    decisions_ = decisions(specs_)
+    records = {d["number"]: d for d in decisions_}
     by_slug = {m["slug"]: m for m in milestones_}
     by_number = {s["number"]: s for s in specs_}
     out: dict[Path, str] = {}
     for s in specs_:
         path = SPEC / f"{s['slug']}.md"
-        out[path] = with_header(path, spec_header(s, by_slug, by_number))
+        out[path] = with_header(path, spec_header(s, by_slug, by_number, records))
     for m in milestones_:
         path = MILESTONES / f"{m['slug']}.md"
         rows = spec_table([by_number[n] for n in m["specs"]], "../", ("number", "title", "status", "versions"))
         table = "\n## Specs\n\n" + "\n".join(rows) + "\n\n"
         text = with_header(path, milestone_header(m))
         out[path] = between(text, "<!-- specs:start -->", "<!-- specs:end -->", table, path.name)
+    for d in decisions_:
+        path = DECISIONS / f"{d['slug']}.md"
+        out[path] = with_header(path, decision_header(d, records, by_number), "## Question")
+    listed = DECISIONS / "README.md"
+    out[listed] = between(
+        listed.read_text(),
+        "<!-- decisions:start -->",
+        "<!-- decisions:end -->",
+        decision_table(decisions_),
+        "decisions/README.md",
+    )
     readme = SPEC / "README.md"
     listing = index(specs_, background_)
     out[readme] = between(readme.read_text(), "<!-- index:start -->", "<!-- index:end -->", listing, "README.md")
@@ -351,7 +479,8 @@ def outputs() -> dict[Path, str]:
     out[LIB / "specs.json"] = json_list(specs_)
     out[LIB / "milestones.json"] = json_list(milestones_)
     out[LIB / "background.json"] = json_list(background_)
-    out[LIB / "spec-pages.ts"] = pages_ts(specs_, milestones_, background_)
+    out[LIB / "decisions.json"] = json_list(decisions_)
+    out[LIB / "spec-pages.ts"] = pages_ts(specs_, milestones_, background_, decisions_)
     return out
 
 
