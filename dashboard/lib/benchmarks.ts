@@ -851,6 +851,8 @@ const median = (xs: number[]) => {
 export type LiveRow = {
   system: string
   probes: number
+  /** Whether probes failed, for example because the writer had the tables locked. */
+  failed: boolean
   behind: number
   maxLag: number
   queryMedian: number | null
@@ -865,6 +867,7 @@ export function liveRows(run: Run): LiveRow[] {
     return {
       system: r.system,
       probes: r.lag_s.length,
+      failed: r.errors.length > 0,
       behind: r.lag_s.filter((x) => x > 0).length,
       maxLag: Math.max(0, ...r.lag_s),
       queryMedian: times.length ? median(times) : null,

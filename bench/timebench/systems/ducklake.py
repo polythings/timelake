@@ -201,7 +201,7 @@ class DuckLakeFiles(DuckLake):
     """The same without inlining: every insert writes its Parquet files."""
 
     name = "ducklake-files"
-    title = "DuckLake (DuckDB file), no inlining"
+    title = "DuckLake files (DuckDB file)"
     on_request = True
     inlining = False
 
@@ -229,7 +229,7 @@ class DuckLakeSqliteFiles(DuckLakeSqlite):
     """The same without inlining."""
 
     name = "ducklake-sqlite-files"
-    title = "DuckLake (SQLite), no inlining"
+    title = "DuckLake files (SQLite)"
     inlining = False
 
 
@@ -314,5 +314,5 @@ class DuckLakePostgresFiles(DuckLakePostgres):
     """The same without inlining."""
 
     name = "ducklake-postgres-files"
-    title = "DuckLake (PostgreSQL), no inlining"
+    title = "DuckLake files (PostgreSQL)"
     inlining = False

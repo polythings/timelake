@@ -24,7 +24,7 @@ export function LivePanel({ run }: { run: Run }) {
         r.probes === 0 ? (
           <SystemRow key={r.system} system={r.system} systems={run.header.systems} plain>
             <TableCell colSpan={3} className="text-muted-foreground">
-              No probe finished during ingest.
+              {r.failed ? "No reader could open the tables during ingest." : "No probe finished during ingest."}
             </TableCell>
           </SystemRow>
         ) : (
