@@ -2,7 +2,7 @@ import { BenchHistory } from "@/components/bench-history"
 import { Panel } from "@/components/ranking-card"
 import { RunInfoButton } from "@/components/run-info"
 import { SectionHead } from "@/components/section-head"
-import { TooLongLines } from "@/components/too-long"
+import { NewVersions, TooLongLines } from "@/components/too-long"
 import { systemColor } from "@/lib/bench-systems"
 import {
   TUNING_LABELS,
@@ -45,6 +45,7 @@ export function OverTime({ runs, latest, workload }: { runs: Run[]; latest: Run[
               >
                 <BenchHistory lines={lines} rows={h.points} />
                 <TooLongLines lines={lines} points={h.points} />
+                <NewVersions lines={lines} points={h.points} />
               </Panel>
             )
           })}

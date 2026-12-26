@@ -44,6 +44,10 @@ const FAULT_TEXT: Record<string, { title: string; text: string }> = {
     title: "The answer was checked while the clock ran",
     text: "This concerns first runs and repeats. The harness adds up the columns of each answer, to compare it with the right one. Timelake's command line stopped the clock before that, all other readers after. How long it took depends on the size of the answer, and on its form: TimescaleDB and QuestDB returned Python rows, the others Arrow tables. The values of an answer are its rows times its columns. The largest answer, high-cpu-all of TSBS DevOps, has 21 million: the check took 10.8 s of the 13 to 14 s measured for TimescaleDB.",
   },
+  "influxdb-asked-over-http": {
+    title: "InfluxDB may have run into the time limit because of how we asked",
+    text: "This concerns four queries of the industrial benchmark: time-above-limit, time-weighted-avg, uptime, and energy. The benchmark sent InfluxDB's queries over HTTP, and got the answers as Parquet files. Asked like that, each of these queries once gave no answer within 60 s, on the smallest scale. Over Arrow Flight, as InfluxDB's own Python client asks, and as runs with the new clock do, they answered in 1.4 to 4 s every time. We haven't measured that on the scale of the published runs yet. There, these queries ran into the limit of 600 s, and were skipped from then on. The results pages mark them. They are in no ranking, neither for InfluxDB nor, in the means over all queries, for anybody else.",
+  },
 }
 
 /** Where a fault's times were measured, as the results pages call it. */
@@ -185,11 +189,14 @@ function WhatIsTimed() {
         <ul className="ml-5 list-disc space-y-1.5">
           <li>
             <span className="text-foreground">Opening the tables</span> is in Timelake&apos;s time, and not in that of
-            the other lake systems. @OPEN@ This favours the others.
+            the other lake systems, for which it takes 4 to 9 requests and 114 to 306 ms on S3. Their requests and bytes
+            don&apos;t include it either. This favours the others.
           </li>
           <li>
             <span className="text-foreground">Timelake&apos;s command line</span> doesn&apos;t hand its answer to
-            another program, and the others&apos; answers end up in Python. @CLI@ This favours Timelake.
+            another program, and the others&apos; answers end up in Python. Through Python, the same first runs take
+            about 3 ms more, and repeats take the same time. We measured that on a local disk, not on S3. This favours
+            Timelake, so the rankings say it beside its time.
           </li>
           <li>
             <span className="text-foreground">TimescaleDB and QuestDB</span> are timed until their answer is in the
@@ -206,6 +213,138 @@ function WhatIsTimed() {
   )
 }
 
+/** The mean of the first runs in ms, with the old clock and with the new one, by workload; null: not in that run. */
+const CLOCK_EFFECT: { reader: string; means: ([string, string] | null)[] }[] = [
+  {
+    reader: "timelake+duckdb",
+    means: [
+      ["47.6", "39.6"],
+      ["40.9", "23.7"],
+      ["139", "20.6"],
+    ],
+  },
+  {
+    reader: "iceberg+duckdb",
+    means: [
+      ["52.1", "51.2"],
+      ["38.2", "37.8"],
+      ["42.0", "40.6"],
+    ],
+  },
+  {
+    reader: "lance+duckdb",
+    means: [
+      ["80.5", "79.2"],
+      ["23.8", "22.9"],
+      ["22.6", "21.0"],
+    ],
+  },
+  {
+    reader: "lance+datafusion",
+    means: [
+      ["91.4", "89.9"],
+      ["31.3", "30.8"],
+      ["32.1", "30.5"],
+    ],
+  },
+  {
+    reader: "parquet+duckdb",
+    means: [
+      ["44.3", "36.3"],
+      ["29.8", "16.1"],
+      ["139", "21.1"],
+    ],
+  },
+  {
+    reader: "parquet+datafusion",
+    means: [
+      ["46.8", "46.0"],
+      ["16.6", "15.8"],
+      ["25.8", "24.6"],
+    ],
+  },
+  {
+    reader: "timescaledb+postgres",
+    means: [
+      ["57.5", "49.8"],
+      ["42.4", "38.5"],
+      ["22.9", "18.5"],
+    ],
+  },
+  { reader: "clickhouse+clickhouse", means: [["32.7", "31.7"], null, null] },
+  { reader: "questdb+questdb", means: [["42.2", "28.0"], null, null] },
+  { reader: "influxdb3+influxdb3", means: [["353", "99.4"], null, null] },
+]
+
+/** What the change of the clock does to the times by itself: the same tables, read with both clocks in turns. */
+function ClockEffect() {
+  return (
+    <div className="space-y-3">
+      <h3 id="clock-effect" className="scroll-mt-20 font-medium">
+        What the clock changes by itself
+      </h3>
+      <p className="text-muted-foreground">
+        The first run with the new clock is also the first with a new version of Lance and of DataFusion. So we measured
+        the clock alone, on 2026-12-25: the same tables and the same versions, read by the benchmark before and after
+        the change, in turns, three times each, on the machine of the weekly runs. The table has the geometric mean of
+        the first runs, before and after. Timelake&apos;s command line isn&apos;t in it, since its clock didn&apos;t
+        change.
+      </p>
+      <div className="overflow-x-auto">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Read by</TableHead>
+              <TableHead>Industrial IoT, 1 day</TableHead>
+              <TableHead>TSBS IoT</TableHead>
+              <TableHead>TSBS DevOps</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {CLOCK_EFFECT.map(({ reader, means }) => (
+              <TableRow key={reader}>
+                <TableCell className="min-w-36 align-top font-medium whitespace-normal">
+                  {engineLabel(reader)}
+                </TableCell>
+                {means.map((m, i) => (
+                  <TableCell key={i} className="align-top text-muted-foreground tabular-nums">
+                    {m ? `${m[0]} → ${m[1]} ms` : "–"}
+                  </TableCell>
+                ))}
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </div>
+      <p className="text-muted-foreground">
+        All four database servers are faster than the old clock said, on the industrial benchmark. For InfluxDB, the
+        mean is over the seven queries that it answered within 60 s both times: 353 ms before, and 99.4 after. For
+        QuestDB it is 42.2 and 28.0 ms, for TimescaleDB 57.5 and 49.8, and for ClickHouse 32.7 and 31.7. Since the
+        change, TimescaleDB and QuestDB also send their answers in PostgreSQL&apos;s binary format, and InfluxDB over
+        Arrow Flight. That is part of the difference.
+      </p>
+      <p className="text-muted-foreground">
+        What the lists above say are upper limits. Here, loading a library took up to 141 ms where they say 142
+        together, and up to 124 ms where they say 177.
+      </p>
+      <p className="text-muted-foreground">
+        One reader isn&apos;t in the table, since the results pages don&apos;t show it: the reference, DuckDB on plain
+        files, with whose answers the benchmark compares all others. It went from 242 to 219 ms. In trend-30d, it was
+        the loading of a library, 130 ms in ten more rounds. Its other ten queries took 9 ms less on average in these
+        rounds. That is little more than chance: the same clock against itself gave 1 ms the other way, and single first
+        runs differed by up to 115 ms.{" "}
+        <a
+          className="underline underline-offset-4"
+          href={`${REPO_URL}/blob/main/bench/results/experiments/2026-12-25/README.md#the-clock-560`}
+        >
+          All numbers
+        </a>
+        .
+      </p>
+    </div>
+  )
+}
+
 /** Which times the harness's faults made too high, from the list that the benchmark keeps. */
 function TooLong() {
   if (FAULTS.length === 0) return null
@@ -215,10 +354,11 @@ function TooLong() {
       <H2 id="too-long">Times that were measured too long</H2>
       <div className="space-y-3 text-muted-foreground">
         <p>
-          Until 2026-12-26, two faults of our benchmark favoured Timelake: it measured the queries of all other readers
-          too long, and Timelake&apos;s right. We keep the published times as they were measured. The results pages mark
-          them, and leave out how many times slower a system is, and which of two is faster, where these faults could
-          change that. In the charts over time, a dashed line shows where the clock changed. Details:{" "}
+          Until 2026-12-26, faults of our benchmark favoured Timelake: it measured the queries of all other readers too
+          long, and Timelake&apos;s right, and the way it asked InfluxDB may have made queries run into the time limit.
+          We keep the published times as they were measured. The results pages mark them, and leave out how many times
+          slower a system is, and which of two is faster, where these faults could change that. In the charts over time,
+          a dashed line shows where the clock changed. Details:{" "}
           {issues.map((issue) => (
             <a key={issue} className="underline underline-offset-4" href={`${REPO_URL}/issues/${issue}`}>
               #{issue}
@@ -239,9 +379,10 @@ function TooLong() {
           <p className="text-muted-foreground">
             In all runs from {fault.from} to the fix. {FAULT_TEXT[fault.id]?.text}
           </p>
-          <FaultTable fault={fault} />
+          {fault.affected.length > 0 && <FaultTable fault={fault} />}
         </div>
       ))}
+      <ClockEffect />
     </section>
   )
 }
@@ -417,7 +558,7 @@ export default function TimebenchPage() {
           <li>
             Every week, the same benchmarks run on one fixed AWS machine in us-east-2 (8 Graviton cores, local SSD):
             TSBS on Mondays, on the disk and on S3 in the same region, and industrial IoT on Thursdays. Other
-            systems&apos; versions are pinned, so a change in the history comes from Timelake.
+            systems&apos; versions are pinned, and the notes under a chart name the runs where one changed.
           </li>
           <li>
             Each run is one file in the repository, which the results pages chart over time. Each results page links the

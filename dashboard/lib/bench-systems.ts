@@ -58,6 +58,13 @@ const SYSTEM_COLORS: Record<string, string> = {
 /** Timelake read by its own reader: the entry the pages compare the others with. */
 export const TIMELAKE_ENGINE = "timelake+timelake"
 
+/**
+ * How many seconds more a first run takes when Timelake is asked from Python and not in its command line, which the
+ * queries at the checkpoints use: the difference of the means on 2026-12-25, 16.6 and 19.8 ms for `iiot`, 10.6 and 13.5
+ * for `tsbs-devops`, on the local disk (bench/README.md, "What is timed"). Repeats take the same time.
+ */
+export const MORE_IN_PYTHON = 0.003
+
 /** The color of anything the site has no color for, so it never passes for another system. */
 const NEUTRAL_COLOR = "var(--muted-foreground)"
 
@@ -286,6 +293,8 @@ export type Rank = {
   /** For query times that faults of the harness made too high: the least that the right value can be, and by how much. */
   low?: number
   tooLong?: TooLong
+  /** For first runs in Timelake's command line: how many seconds more they take in Python, where the others are timed. */
+  morePython?: number
   /** For query times: the best repeat, and a first run's requests, their price and the bytes it read (averaged over
    * the queries; on object storage only). */
   repeat?: number

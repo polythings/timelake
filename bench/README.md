@@ -103,11 +103,13 @@ uv run timebench history --workload tsbs-iot                  # one line per run
 ### Method
 - Each query runs in a fresh process: one first run, then `--runs` repeats (default 2). Row counts are compared across
   readers, and a mismatch is recorded in the run. What a time covers: [below](#what-is-timed).
-- **Two faults favour Timelake** in every run from 2026-10-16 until the clock was changed on 2026-12-26
+- **Three faults favour Timelake** in every run from 2026-10-16 until the clock was changed on 2026-12-26
   ([#560](https://github.com/polythings/timelake/issues/560)): the first run of some readers includes loading a Python
-  library, and every reader's runs but those of Timelake's command line include the check of the answer.
+  library, and every reader's runs but those of Timelake's command line include the check of the answer. And InfluxDB was
+  asked over HTTP for Parquet files, where a query now and then gives no answer: four `iiot` queries ran into the time
+  limit in the published runs, and answer in 1.4 to 4 s over Arrow Flight (scale `tiny`).
   [`results/faults.json`](results/faults.json) says which readers and queries, and by how much at most on the weekly
-  runs' machine; the website marks their times from it. The published times stay as they were measured.
+  runs' machine; the website marks their results from it. The published times stay as they were measured.
 - Right answers: when the run includes `reference` (first), every other answer is compared with its answer at the
   same checkpoint: the same row count and, per column, the same sum (timestamps in epoch seconds) within 1e-6. Each
   query record gets `correct`, and the `end` record lists the wrong ones.
@@ -160,17 +162,22 @@ should be none. `tests/test_clock.py` checks both for every reader and every kin
 |---|---|---|---|---|
 | Timelake: queries at the checkpoints | Timelake's command line, a new process per query | reading the tables' metadata and data; the answer as Arrow batches in the process's memory | nothing is read from the tables | empty caches |
 | Timelake: probes, dashboards, `reads` | Python, in the process | the same, and handing the answer to Python as an Arrow table | nothing is read from the tables | empty caches (dashboards and `reads`: what their own earlier queries left) |
-| DuckDB on Iceberg tables (`iceberg`, `s3tables`, `timelake`) | Python, in a new process per query | the answer as an Arrow table | the current metadata file of every table is looked up and read | @ICE@ |
+| DuckDB on Iceberg tables (`iceberg`, `s3tables`, `timelake`) | Python, in a new process per query | the answer as an Arrow table | the current metadata file of every table is looked up and read | no data, at most the metadata that was read before |
 | DuckDB or DataFusion on Lance tables | the same | the same | every table is opened: its newest manifest is read | Lance's caches with those manifests |
-| DuckDB or DataFusion on Parquet files (`parquet`, `reference`) | the same | the same | the files are listed, and their columns are read from @PQ@ | the listing isn't kept by DuckDB @PQ2@ |
+| DuckDB or DataFusion on Parquet files (`parquet`, `reference`) | the same | the same | the files are listed, and their columns are read from one file of each table (DuckDB) or from all of them (DataFusion) | no data; DataFusion keeps the listing, DuckDB lists the files again in every run |
 | TimescaleDB, QuestDB | the server, asked by a new Python process | the whole answer in the client's memory, in PostgreSQL's binary format; turning it into Python values isn't in it | the connection is open | the server's memory, warm from ingest and earlier queries |
 | ClickHouse, InfluxDB 3 | the same | the whole answer as an Arrow table | the connection is open | the same |
 
 What isn't equal, and whom it favours:
 - **Opening the tables** (favours the others): their metadata is read before the clock starts, Timelake's while it runs.
-  @OPEN@
+  On S3, that took them 4 to 9 requests for the tables of `iiot`, and 114 to 306 ms in the median, the start of
+  DuckDB included (2026-12-25, scale `tiny`, after maintenance). Before maintenance, DataFusion reads something of every
+  Parquet file there: 316 requests, 348 ms. A query's requests and bytes don't include them either. The record has them
+  as `setup_requests`, and the time as `setup_s`.
 - **Timelake's command line** (favours Timelake): it doesn't hand its answer to another program, and the others' ends up
-  in Python. @CLI@
+  in Python. Through Python, the same first runs take 2.7 ms more in the median (on 2026-12-25 a mean of 19.8 instead
+  of 16.6 ms for `iiot`, scale `tiny`, and 13.5 instead of 10.6 ms for `tsbs-devops`, scale `small`), and repeats take
+  the same time. That was on the local disk; on S3 it isn't measured.
 - **PostgreSQL's binary format** (favours TimescaleDB and QuestDB): the answer isn't turned into values that a program
   can use. Python takes about 0.5 ms for 1,000 values.
 - **Servers** (favours them): they run all the time, with an open connection and warm memory. Everything else starts with

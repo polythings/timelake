@@ -13,7 +13,7 @@ import {
   formatRankValue,
   metricOptions,
 } from "@/components/ranking-card"
-import { TooLongLines } from "@/components/too-long"
+import { NewVersions, TimeoutsInDoubt, TooLongLines } from "@/components/too-long"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { useMediaQuery } from "@/hooks/use-mobile"
 import { shownRatio } from "@/lib/bench-faults"
@@ -43,6 +43,8 @@ type Entry = {
   ranking: Ranking
   /** Engines (`system+reader`) that failed or timed out. */
   failed: string[]
+  /** Those of them whose timeout may be the benchmark's fault, by name. */
+  doubtful: string[]
   points: HistoryPoint[]
 }
 
@@ -65,6 +67,7 @@ export function SectionResults({ section, history }: { section: Section; history
           : `The geometric mean over the ${common} of ${asked} queries every reader answered.`,
       ranking: section.ranking,
       failed: [],
+      doubtful: [],
       points: history.all,
     },
     ...section.queries.map((q) => ({
@@ -75,6 +78,7 @@ export function SectionResults({ section, history }: { section: Section; history
       tuned: q.tuned,
       ranking: q.ranking,
       failed: q.failed,
+      doubtful: q.doubtful,
       points: history.queries[q.query] ?? [],
     })),
   ]
@@ -235,6 +239,7 @@ function Details({ entry, metric }: { entry: Entry; metric: Metric }) {
           Failed or timed out: {entry.failed.map((e) => engineLabel(e)).join(", ")}.
         </p>
       )}
+      <TimeoutsInDoubt names={entry.doubtful} />
       {entry.sql && <SqlBlock label="SQL every system runs" sql={entry.sql} />}
       {entry.tuned && <SqlBlock label="Timelake's SQL in a tuned run" sql={entry.tuned} />}
       <div className="flex flex-col gap-2 border-t pt-4">
@@ -247,6 +252,7 @@ function Details({ entry, metric }: { entry: Entry; metric: Metric }) {
           <>
             <BenchHistory lines={lines} rows={entry.points} />
             <TooLongLines lines={lines} points={entry.points} />
+            <NewVersions lines={lines} points={entry.points} />
           </>
         ) : (
           <p className="text-sm text-muted-foreground">One run so far: the history starts with the next.</p>

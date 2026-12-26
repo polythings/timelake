@@ -2,7 +2,15 @@ import { expect, mock, test } from "bun:test"
 import { readFileSync, readdirSync } from "node:fs"
 import path from "node:path"
 
-import { EVERY, excess, leastFirstRun, shownRatio, tooLong, unsureOrder } from "../dashboard/lib/bench-faults.ts"
+import {
+  EVERY,
+  excess,
+  leastFirstRun,
+  shownRatio,
+  timeoutInDoubt,
+  tooLong,
+  unsureOrder,
+} from "../dashboard/lib/bench-faults.ts"
 
 const RESULTS = path.resolve(import.meta.dirname, "../bench/results")
 
@@ -91,6 +99,22 @@ test("an answer or a machine that wasn't measured has no limit", () => {
   expect(excess(FAULTS, run, { ...answer(5, 2), rows: null }).first).toBe(Infinity)
 })
 
+test("a timeout is in doubt where the list says so, and a refusal never is", () => {
+  const asked = { ...FAULTS[0], id: "asked", affected: [], timeouts: [{ workload: "iiot", reader: ["a+a"] }] }
+  const doubt = (q, header = run) =>
+    timeoutInDoubt([...FAULTS, asked], header, { system: "a", reader: "a", query: "q", ...q })
+  expect(doubt({ status: "timeout" })).toBe(true)
+  expect(doubt({ status: "skipped", error: "timed out at 1d" })).toBe(true)
+  expect(doubt({ status: "error", error: "Query would scan 500 files" })).toBe(false)
+  expect(doubt({ status: "ok" })).toBe(false)
+  expect(doubt({ error: "client timed out" })).toBe(true)
+  expect(doubt({ error: "trend-30d: HTTP 500" })).toBe(false)
+  expect(doubt({ status: "timeout", system: "b" })).toBe(false)
+  expect(doubt({ status: "timeout" }, { ...run, workload: "devops" })).toBe(false)
+  expect(doubt({ status: "timeout" }, { ...run, clock: 2 })).toBe(false)
+  expect(excess([asked], run, answer(5, 2))).toEqual({ first: 0, repeat: 0 })
+})
+
 test("the least first run is the time without the excess, but at least the best repeat", () => {
   expect(leastFirstRun([0.3, 0.05, 0.04], { first: 0.1, repeat: 0 })).toBeCloseTo(0.2)
   expect(leastFirstRun([0.12, 0.05, 0.04], { first: 0.1, repeat: 0 })).toBeCloseTo(0.04)
@@ -148,6 +172,11 @@ test("the site marks every published time as the list says", async () => {
     const queries = records.filter((r) => r.kind === "query" && r.system !== "reference")
     const read = shown.get(header.id)
     expect(read.queries.map((q) => excess(used, read.header, q))).toEqual(queries.map((q) => excess(LIST, header, q)))
+    const doubtful = (r) =>
+      r.system.startsWith("influxdb3") && (r.status === "timeout" || r.error?.startsWith("timed out"))
+    expect(read.queries.map((q) => timeoutInDoubt(used, read.header, q))).toEqual(
+      queries.map((r) => r.status !== "ok" && doubtful(r)),
+    )
   }
 })
 

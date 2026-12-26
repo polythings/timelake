@@ -3,9 +3,10 @@ import { CircleAlert } from "lucide-react"
 import type { HistoryLine } from "@/components/bench-history"
 import { MARKED_FROM, unsureOrder } from "@/lib/bench-faults"
 import type { Rank } from "@/lib/bench-systems"
+import { versionsUnder } from "@/lib/bench-versions"
 import type { HistoryPoint } from "@/lib/benchmarks"
 import { formatTime } from "@/lib/format"
-import { TOO_LONG_HREF } from "@/lib/site"
+import { CLOCK_EFFECT_HREF, TOO_LONG_HREF, WHAT_IS_TIMED_HREF } from "@/lib/site"
 
 /** Names in a sentence: "A", "A and B", "A, B, and C". */
 const list = (names: string[]) =>
@@ -36,6 +37,17 @@ export function WhyTooLong() {
   )
 }
 
+/** Under the systems that timed out: whose timeouts may come from how the benchmark asked. */
+export function TimeoutsInDoubt({ names }: { names: string[] }) {
+  if (names.length === 0) return null
+  return (
+    <Caution>
+      {list([...new Set(names)])} may have run into the time limit because of how the benchmark asked, which favours
+      Timelake. <WhyTooLong />.
+    </Caution>
+  )
+}
+
 /** Beside a time: by how much it is too high, or for a mean in how many of its queries. Nothing for less than 2 ms. */
 export function TooLongMark({ row, queries }: { row: Rank; queries: number }) {
   if (!row.tooLong?.queries) return null
@@ -47,6 +59,23 @@ export function TooLongMark({ row, queries }: { row: Rank; queries: number }) {
           ? upTo(row.tooLong.upTo)
           : "too high"}
     </span>
+  )
+}
+
+/**
+ * Beside Timelake's time: how much more it would be in Python, where the others are timed. Nothing where that is less
+ * than a hundredth of it.
+ */
+export function MorePythonMark({ row }: { row: Rank }) {
+  if (!row.morePython || row.value > 100 * row.morePython) return null
+  return (
+    <a
+      href={WHAT_IS_TIMED_HREF}
+      title="Timelake ran in its command line, and the others in Python."
+      className="font-mono text-[11px] text-muted-foreground underline decoration-dotted underline-offset-4 hover:text-foreground"
+    >
+      about {formatTime(row.morePython)} more in Python
+    </a>
   )
 }
 
@@ -77,19 +106,50 @@ export function TooLongNote({ rows }: { rows: Rank[] }) {
 export const clockChanged = (points: HistoryPoint[]) =>
   points.find((p, i) => p.clock > (points[i - 1]?.clock ?? p.clock))
 
-/** Under a chart of first runs over time: the lines whose points are too high, and from which run on they aren't. */
+/**
+ * Under a chart of first runs over time: the lines whose points are too high, from which run on they aren't, and that
+ * run's new versions, whose effect the chart can't tell from the clock's.
+ */
 export function TooLongLines({ lines, points }: { lines: HistoryLine[]; points: HistoryPoint[] }) {
   const names = lines.filter((l) => points.some((p) => p.tooLong.includes(l.engine))).map((l) => l.label)
   const fixed = clockChanged(points)
-  if (names.length === 0) return null
+  if (names.length === 0 && !fixed) return null
+  const engines = lines.map((l) => l.engine)
+  const also = fixed ? versionsUnder(engines, [fixed]).flatMap((v) => v.names) : []
   return (
     <Caution>
-      {fixed ? `Before the dashed line at ${fixed.date}, the benchmark` : "The benchmark"} measured {list(names)} too
-      long, which favours Timelake.{" "}
-      {fixed
-        ? "A step down there comes from the benchmark, not from the system. "
-        : `${names.length > 1 ? "These lines are" : "This line is"} too high. `}
+      {names.length === 0
+        ? `At the dashed line, ${fixed?.date}, the benchmark's clock changed, which makes a difference of less than ${formatTime(MARKED_FROM)} for these lines. `
+        : `${fixed ? `Before the dashed line at ${fixed.date}, the benchmark` : "The benchmark"} measured ${list(names)} too long, which favours Timelake. `}
+      {names.length > 0 &&
+        (fixed
+          ? "A step down there comes from the benchmark, not from the system. "
+          : `${names.length > 1 ? "These lines are" : "This line is"} too high. `)}
+      {also.length > 0 &&
+        `The same run is the first with ${list(also)}. In the lines that use ${also.length > 1 ? "them" : "it"}, a step up or down can come from that as well. `}
+      {fixed && (
+        <>
+          <a href={CLOCK_EFFECT_HREF} className="underline underline-offset-4 hover:text-foreground">
+            What the clock changes by itself
+          </a>
+          .{" "}
+        </>
+      )}
       <WhyTooLong />.
     </Caution>
+  )
+}
+
+/** Under a chart of times over time: the runs with a new version of a program that its lines rest on. */
+export function NewVersions({ lines, points }: { lines: HistoryLine[]; points: HistoryPoint[] }) {
+  const news = versionsUnder(
+    lines.map((l) => l.engine),
+    points,
+  )
+  if (news.length === 0) return null
+  return (
+    <p className="text-xs text-muted-foreground">
+      New versions of other programs: {news.map((n) => `${list(n.names)} since ${n.point.date}`).join("; ")}.
+    </p>
   )
 }

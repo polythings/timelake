@@ -20,5 +20,10 @@
       {"phase": "live", "workload": "*", "reader": ["timescaledb+postgres", "questdb+questdb"], "query": ["*"], "up_to_ms": {"c8gd.2xlarge": [[8000, 4.5], [120000, 65]]}},
       {"phase": "live", "workload": "*", "reader": ["timelake+timelake", "iceberg+duckdb", "lance+duckdb", "parquet+duckdb", "clickhouse+clickhouse", "influxdb3+influxdb3", "influxdb3-defaults+influxdb3"], "query": ["*"], "up_to_ms": {"c8gd.2xlarge": [[600000, 1.7]]}}
     ]
+  },
+  {
+    "id": "influxdb-asked-over-http", "issue": 560, "from": "2026-10-16", "fixed": 2, "runs": "every",
+    "affected": [],
+    "timeouts": [{"workload": "iiot", "reader": ["influxdb3+influxdb3", "influxdb3-defaults+influxdb3"]}]
   }
 ]

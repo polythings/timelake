@@ -103,10 +103,11 @@ database servers have both since 2026-10-20 too: TimescaleDB's continuous aggreg
 ClickHouse's materialized views (TSBS only: IIoT's rows repeat, and an insert-triggered view would count them twice),
 InfluxDB's last value cache. Where rows repeat, every system removes them in both tunings, since the answers are wrong
 otherwise. Measured on 7 days of IIoT (bench/results/experiments/2026-10-20), tuned against default after maintenance:
-TimescaleDB 378 → 59 ms, QuestDB 376 → 82 ms, ClickHouse 267 → 199 ms; InfluxDB as shipped fails 6 of 11 queries.
-TimescaleDB's continuous aggregates miss rows that arrive late into hours already materialized until the next
-refresh, so its tuned answers right after ingest are wrong where they read them. Work: #147 (harness), #148 (site), #149 (lake systems), #150 to #153 (TimescaleDB, ClickHouse,
-QuestDB, InfluxDB).
+TimescaleDB 378 → 59 ms, QuestDB 376 → 82 ms, ClickHouse 267 → 199 ms; InfluxDB as shipped refuses 3 of 11 queries,
+which would read more files than its limit, and 3 more ran into the time limit, which may have been the harness's fault
+(#560). TimescaleDB's continuous aggregates miss rows that arrive late into hours already materialized until the next
+refresh, so its tuned answers right after ingest are wrong where they read them. Work: #147 (harness), #148 (site), #149
+(lake systems), #150 to #153 (TimescaleDB, ClickHouse, QuestDB, InfluxDB).
 
 ### Methodology
 - **Same hardware and same object store** for every lake system:
@@ -240,3 +241,5 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-12-26: one rule for what a query's time covers, with a test for every reader (#560). TimescaleDB and QuestDB answer
   in PostgreSQL's binary format, and InfluxDB over Arrow Flight. Runs have `clock` in their header, and the charts over
   time show where it changed.
+- 2026-12-26: a third fault (#560): asked over HTTP, InfluxDB now and then gave no answer to four `iiot` queries that it
+  answers in 1.4 to 4 s over Arrow Flight (scale `tiny`). Its timeouts in the published runs are marked.

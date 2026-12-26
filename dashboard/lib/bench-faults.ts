@@ -32,6 +32,8 @@ export type Fault = {
   /** Whether it concerns every run of a query, or only the first in a process. */
   runs: "first" | "every"
   affected: Affected[]
+  /** Whose queries ran into the time limit although the system may answer them: the harness asked in a way that hangs. */
+  timeouts?: { workload: string; reader: string[] }[]
 }
 
 /** What it needs of a run's header, and of a query. */
@@ -84,6 +86,22 @@ export function excess(faults: Fault[], header: Header, q: Query, phase: Phase =
       .reduce((sum, a) => sum + atMost(a.up_to_ms[header.machine], values), 0) / 1000
   const repeat = seconds("every")
   return { first: q.loaded_while_timed ? Number.POSITIVE_INFINITY : seconds("first") + repeat, repeat }
+}
+
+/**
+ * Whether a query, or one of several clients, got no answer in time (or was skipped because the query hadn't before), and
+ * the harness may have been the reason. A query that the system refused isn't one.
+ */
+export function timeoutInDoubt(
+  faults: Fault[],
+  header: Header,
+  q: { system: string; reader: string; status?: string; error?: string },
+): boolean {
+  if (q.status !== "timeout" && !/^(client )?timed out/.test(q.error ?? "")) return false
+  return faults
+    .filter((f) => hasFault(f, header))
+    .flatMap((f) => f.timeouts ?? [])
+    .some((t) => matches([t.workload], header.workload) && t.reader.includes(`${q.system}+${q.reader}`))
 }
 
 /**
