@@ -119,6 +119,8 @@ def test_a_stream_reports_each_kind_of_read(tmp_path: Path, monkeypatch: pytest.
     assert header["reader_options"] == {"timelake_cache": "off"}
     assert header["mix"] == mix
     assert header["state"] == "maintained"
+    sizes = {name: header["tables"][name]["tables"]["readings"].pop("bytes") for name in names}
+    assert all(size > 0 for size in sizes.values())
     assert header["tables"] == {
         name: {"run": made_by, "state": "maintained", "tables": {"readings": {"files": 1, "rows": 3 * 24 * 60}}}
         for name in names

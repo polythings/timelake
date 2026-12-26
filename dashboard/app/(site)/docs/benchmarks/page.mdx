@@ -23,8 +23,10 @@ uv run timebench report latest
   - `iiot`: industrial IoT, our own plant generator. History arrives in bulk with checkpoints after 1 and 7 days, then
     the last day live, through gateways that go offline and send some rows twice. `small` (1,000 tags, 30 days) to
     `xlarge` (1,000,000 tags).
-- **Systems:** Timelake, Iceberg written by PyIceberg, S3 Tables, Lance, plain Parquet files, and the databases
+- **Systems:** Timelake, Iceberg written by PyIceberg, S3 Tables, DuckLake, Lance, plain Parquet files, and the databases
   TimescaleDB, ClickHouse, QuestDB, and InfluxDB 3 Core, each in Docker at a pinned version (`bench/infra/servers.sh`).
+  DuckLake runs with its catalog in a DuckDB file, in SQLite, and in PostgreSQL, each with small inserts kept in the
+  catalog and without. These runs are started by hand (`bench/profiles/lakehouse.toml`).
   InfluxDB 3 Core runs twice: as shipped, and with its 432-file query limit raised.
 - **Right answers:** a `reference` system keeps every row that arrived, once. Every other answer is checked against it
   (row count and column sums), and a wrong one is marked next to its time.

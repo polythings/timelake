@@ -481,7 +481,7 @@ async fn a_dead_letter_table_may_be_a_time_series() {
     assert_eq!(count(&dir, "SELECT count(*) FROM iot.r_dead_letter WHERE payload = 'bad'").await, 1);
 }
 
-fn with_columns(dir: &TempDir, more: &str, columns: &str, key: &str) -> Config {
+pub(super) fn with_columns(dir: &TempDir, more: &str, columns: &str, key: &str) -> Config {
     let mut config = config(dir, more);
     let create = config.outputs.table.create.as_mut().unwrap();
     (create.schema, create.series_key) = (columns.into(), vec![key.into()]);
