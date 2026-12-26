@@ -1,0 +1,42 @@
+
+== 16 writers, writer, off
+  21 appends, 0.4/s, p50 47452 ms, p90 54994 ms, max 58987 ms; EACH ROW ONCE
+  told: {'200': 21, '409': 772, 'gave up': 146}
+  version 182, snapshots 63 to 178, 116 of them
+  the Timelake writer: 137 times, p50 272 ms, p90 461 ms, max 2560 ms, {'done': 137}
+
+== 16 writers, writer, none
+  598 appends, 12.2/s, p50 1105 ms, p90 1766 ms, max 2981 ms; EACH ROW ONCE
+  told: {'200': 598}
+  version 216, snapshots 259 to 602, 344 of them
+  the Timelake writer: 3 times, p50 373 ms, p90 48274 ms, max 48274 ms, {'done': 3}
+  the catalog: 210 versions of 2.8 appends; the commit: p50 184 ms, p90 270 ms, max 525 ms; the wait before it, 0 times: -
+
+== 16 writers, writer, 250
+  477 appends, 10.0/s, p50 1343 ms, p90 3039 ms, max 4305 ms; EACH ROW ONCE
+  told: {'200': 477}
+  version 130, snapshots 145 to 525, 377 of them
+  the Timelake writer: 39 times, p50 258 ms, p90 1162 ms, max 28607 ms, {'done': 39}
+  the catalog: 79 versions of 6.0 appends; the commit: p50 193 ms, p90 442 ms, max 3578 ms; the wait before it, 75 times: p50 251 ms, p90 254 ms, max 274 ms
+
+== 16 writers, writer, 500
+  385 appends, 8.4/s, p50 1619 ms, p90 2374 ms, max 7728 ms; EACH ROW ONCE
+  told: {'200': 385}
+  version 135, snapshots 314 to 463, 148 of them
+  the Timelake writer: 59 times, p50 353 ms, p90 2410 ms, max 3746 ms, {'done': 59}
+  the catalog: 46 versions of 8.4 appends; the commit: p50 210 ms, p90 711 ms, max 6419 ms; the wait before it, 37 times: p50 501 ms, p90 503 ms, max 535 ms
+
+== 16 writers, writer, last
+  350 appends, 7.4/s, p50 907 ms, p90 5796 ms, max 10977 ms; EACH ROW ONCE
+  told: {'200': 350}
+  version 173, snapshots 93 to 461, 369 of them
+  the Timelake writer: 95 times, p50 250 ms, p90 413 ms, max 17304 ms, {'done': 95}
+  the catalog: 57 versions of 6.1 appends; the commit: p50 140 ms, p90 403 ms, max 5586 ms; the wait before it, 52 times: p50 142 ms, p90 395 ms, max 5587 ms
+
+== 16 writers, writer, turns
+  754 appends, 16.2/s, p50 926 ms, p90 1364 ms, max 2372 ms; EACH ROW ONCE
+  told: {'200': 754}
+  version 188, snapshots 680 to 812, 131 of them
+  the Timelake writer: 38 times, p50 475 ms, p90 2942 ms, max 3109 ms, {'done': 38}
+  the catalog: 115 versions of 6.6 appends; the commit: p50 118 ms, p90 390 ms, max 1850 ms; the wait before it, 17 times: p50 520 ms, p90 750 ms, max 753 ms
+ 14:51:55 up 54 min,  0 users,  load average: 51.67, 83.19, 92.58

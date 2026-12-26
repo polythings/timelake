@@ -1,0 +1,14 @@
+{"engine": "0.7.0", "dataset": "tenants-small-customer", "days": 365, "table_settings": {}, "reader_settings": {"datafusion.execution.parquet.metadata_size_hint": "65536"}}
+{"files": 365, "file_bytes": 448048545, "footer_bytes": [6917, 6917]}
+{"cache": "default", "customer": "small", "rows": 210240, "requests": 751, "read_bytes": 451821048, "data_requests": 750, "data_bytes": 451626821, "ranges": ["1048576-2097151", "0-1048575"]}
+{"cache": "default", "customer": "middle", "rows": 420480, "requests": 751, "read_bytes": 451821048, "data_requests": 750, "data_bytes": 451626821, "ranges": ["1048576-2097151", "0-1048575"]}
+{"cache": "256 KiB blocks", "customer": "small", "rows": 210240, "requests": 815, "read_bytes": 418145542, "data_requests": 814, "data_bytes": 417951315, "ranges": ["1048576-1310719", "786432-1048575", "0-524287"]}
+{"cache": "256 KiB blocks", "customer": "middle", "rows": 420480, "requests": 751, "read_bytes": 451821048, "data_requests": 750, "data_bytes": 451626821, "ranges": ["1048576-1310719", "0-1048575"]}
+{"cache": "64 KiB blocks", "customer": "small", "rows": 210240, "requests": 1461, "read_bytes": 167093332, "data_requests": 1460, "data_bytes": 166899105, "ranges": ["1114112-1245183", "458752-524287", "851968-983039", "0-131071"]}
+{"cache": "64 KiB blocks", "customer": "middle", "rows": 420480, "requests": 1826, "read_bytes": 246916180, "data_requests": 1825, "data_bytes": 246721953, "ranges": ["1114112-1245183", "0-65535", "851968-1048575", "458752-655359", "131072-262143"]}
+{"cache": "16 KiB blocks", "customer": "small", "rows": 210240, "requests": 1461, "read_bytes": 102392742, "data_requests": 1460, "data_bytes": 102198515, "ranges": ["1146880-1228799", "884736-933887", "0-98303", "458752-524287"]}
+{"cache": "16 KiB blocks", "customer": "middle", "rows": 420480, "requests": 2556, "read_bytes": 121971622, "data_requests": 2555, "data_bytes": 121777395, "ranges": ["1146880-1228799", "573440-655359", "966656-1032191", "147456-212991", "458752-475135", "0-32767", "884736-901119"]}
+{"cache": "4 KiB blocks", "customer": "small", "rows": 210240, "requests": 1528, "read_bytes": 91997915, "data_requests": 1527, "data_bytes": 91803688, "ranges": ["1159168-1228799", "0-90111", "458752-524287", "884736-933887"]}
+{"cache": "4 KiB blocks", "customer": "middle", "rows": 420480, "requests": 2569, "read_bytes": 95807195, "data_requests": 2568, "data_bytes": 95612968, "ranges": ["1159168-1228799", "0-28671", "147456-208895", "458752-471039", "581632-643071", "884736-888831", "974848-1023999"]}
+{"cache": "off", "customer": "small", "rows": 210240, "requests": 579, "read_bytes": 459512985, "data_requests": 578, "data_bytes": 459318758, "ranges": ["1160783-1226318", "4-1218955"]}
+{"cache": "off", "customer": "middle", "rows": 420480, "requests": 579, "read_bytes": 459138495, "data_requests": 578, "data_bytes": 458944268, "ranges": ["1160783-1226318", "1158-1219083"]}

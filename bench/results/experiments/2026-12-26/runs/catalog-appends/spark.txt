@@ -1,0 +1,123 @@
+openjdk version "21.0.13.1" 2026-11-17 LTS
+Spark 4.1.4 with Iceberg 1.12.0
+
+INSERT; asked, without the header
+  Spark: done
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 409, "iot.readings: Requirement failed: Branch or tag `main`'s snapshot has changed"), (['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['1.0', '2.0'] 
+
+INSERT; asked, with the header
+  Spark: done
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['1.0', '2.0'] 
+
+INSERT; all
+  Spark: done
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['1.0', '2.0'] 
+
+MERGE that updates or inserts; asked, without the header
+  Spark: error: : org.apache.iceberg.exceptions.ValidationException: Found conflicting files that can contain records matching true: [s3://timelake-test/spark-on-top/5b496b58-5178-498b-a7e3-d69bd36127f7/iot/readings/data/time_day=2026-01-03/01a2b3a3-e023-72b8-8861-a702bce9d55a.parquet]
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 409, "iot.readings: Requirement failed: Branch or tag `main`'s snapshot has changed")]
+  device 7 has: ['1.0'] 
+
+MERGE that updates or inserts; asked, with the header
+  Spark: done
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['1.0', '2.0'] 
+
+MERGE that updates or inserts; all
+  Spark: done
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['1.0', '2.0'] 
+
+MERGE that only inserts; asked, without the header
+  Spark: done
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 409, "iot.readings: Requirement failed: Branch or tag `main`'s snapshot has changed"), (['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['1.0', '2.0'] 
+
+MERGE that only inserts; asked, with the header
+  Spark: done
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['1.0', '2.0'] 
+
+MERGE that only inserts; all
+  Spark: done
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['1.0', '2.0'] 
+
+overwrite of a day; asked, without the header
+  Spark: done
+  commits: [(['overwrite'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 409, "iot.readings: Requirement failed: Branch or tag `main`'s snapshot has changed"), (['overwrite'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['2.0'] 
+
+overwrite of a day; asked, with the header
+  Spark: done
+  commits: [(['overwrite'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 409, "iot.readings: Requirement failed: Branch or tag `main`'s snapshot has changed"), (['overwrite'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['2.0'] 
+
+overwrite of a day; all
+  Spark: done
+  commits: [(['overwrite'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 409, "iot.readings: Requirement failed: Branch or tag `main`'s snapshot has changed"), (['overwrite'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['2.0'] 
+Spark 4.0.5 with Iceberg 1.10.1
+
+INSERT; asked, without the header
+  Spark: done
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 409, "iot.readings: Requirement failed: Branch or tag `main`'s snapshot has changed"), (['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['1.0', '2.0'] 
+
+INSERT; asked, with the header
+  Spark: done
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['1.0', '2.0'] 
+
+INSERT; all
+  Spark: done
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['1.0', '2.0'] 
+
+MERGE that updates or inserts; asked, without the header
+  Spark: error: : org.apache.iceberg.exceptions.ValidationException: Found conflicting files that can contain records matching true: [s3://timelake-test/spark-on-top/b1cd9c19-1417-4c5b-ae84-0296d1ad2a77/iot/readings/data/time_day=2026-01-03/01a2b3a4-d54d-715e-8ba2-50933d9d62e8.parquet]
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 409, "iot.readings: Requirement failed: Branch or tag `main`'s snapshot has changed")]
+  device 7 has: ['1.0'] 
+
+MERGE that updates or inserts; asked, with the header
+  Spark: done
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['1.0', '2.0'] 
+
+MERGE that updates or inserts; all
+  Spark: done
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['1.0', '2.0'] 
+
+MERGE that only inserts; asked, without the header
+  Spark: done
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 409, "iot.readings: Requirement failed: Branch or tag `main`'s snapshot has changed"), (['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['1.0', '2.0'] 
+
+MERGE that only inserts; asked, with the header
+  Spark: done
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['1.0', '2.0'] 
+
+MERGE that only inserts; all
+  Spark: done
+  commits: [(['append'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['1.0', '2.0'] 
+
+overwrite of a day; asked, without the header
+  Spark: done
+  commits: [(['overwrite'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 409, "iot.readings: Requirement failed: Branch or tag `main`'s snapshot has changed"), (['overwrite'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['2.0'] 
+
+overwrite of a day; asked, with the header
+  Spark: done
+  commits: [(['overwrite'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 409, "iot.readings: Requirement failed: Branch or tag `main`'s snapshot has changed"), (['overwrite'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['2.0'] 
+
+overwrite of a day; all
+  Spark: done
+  commits: [(['overwrite'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 409, "iot.readings: Requirement failed: Branch or tag `main`'s snapshot has changed"), (['overwrite'], ['assert-table-uuid', 'assert-ref-snapshot-id'], 200, '')]
+  device 7 has: ['2.0'] 

@@ -25,7 +25,8 @@ concurrent writers need nothing but the bucket.
 
 - **Layout:** `<table>/metadata/vN.metadata.json`, committed with a conditional write that fails if the version
   exists (S3 `If-None-Match`; GCS and Azure preconditions) and confirmed by a listing ([spec 2](0002-commits.md)), and `<table>/metadata/version-hint.text`, updated after
-  each commit, in the background since the two-step commit ([spec 2](0002-commits.md)).
+  each commit, in the background since the two-step commit ([spec 2](0002-commits.md)). For a short time there can also be
+  `<table>/metadata/version-wanted-<uuid>`, with which a writer asks a REST catalog to wait ([spec 2](0002-commits.md)).
 - **Readers:** plain DuckDB `iceberg_scan('<table dir>')` and Spark's HadoopCatalog read the newest version through
   the hint. The Timelake reader finds it with a listing or the head ([spec 7](0007-table-head.md)).
 - **Lake:** a lake is a prefix in a bucket; `timelake-tables.json` lists its tables.
@@ -146,6 +147,9 @@ concurrent writers need nothing but the bucket.
     `timelake_overwrite_interval` after a write: 1 second on those two stores (R2 is known by its endpoint), none on
     others. `flush` waits for the last one. A head that another writer's got ahead of waits as well before it is
     tried again.
+  - The task runs on the runtime of the commit that started it. If that runtime ends, or nobody drives it any more, which
+    shows after 6 seconds, a commit on another runtime that waits for its state starts a new one. The old one stops
+    at its next step if its runtime goes on. A write that only takes long isn't replaced.
   - A 429 for one of these two objects is counted and sent again, but doesn't lower the rate. Nor does one for a new
     version's metadata file, which several writers can try to create within a second: each lost race lowered the
     loser's rate, down to a few requests a second. A 503 lowers it: S3 answers with it when a prefix gets too many

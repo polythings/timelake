@@ -106,6 +106,15 @@ pub enum Change<D, E> {
         /// properties by the same commit ([`Change::property`]).
         dropped_before: Option<i64>,
     },
+    /// Replace files with files that hold other rows: buckets of a rollup that were computed again.
+    Overwrite {
+        /// Files added.
+        added: Vec<D>,
+        /// Files removed.
+        removed: Vec<E>,
+        /// The newest row per series of the whole table afterwards. With `None`, it has no last-value index.
+        latest: Option<RecordBatch>,
+    },
     /// Set the last-value index of a table that has none (`timelake upgrade`); data is unchanged.
     Index {
         /// The newest row per series of the whole table.
@@ -135,7 +144,7 @@ impl<D, E> Change<D, E> {
     pub fn added(&self) -> &[D] {
         match self {
             Self::Append { files, .. } => files,
-            Self::Replace { added, .. } => added,
+            Self::Replace { added, .. } | Self::Overwrite { added, .. } => added,
             Self::Delete { .. } | Self::Index { .. } => &[],
         }
     }
@@ -144,7 +153,7 @@ impl<D, E> Change<D, E> {
     pub fn removed(&self) -> &[E] {
         match self {
             Self::Append { .. } | Self::Index { .. } => &[],
-            Self::Replace { removed, .. } | Self::Delete { removed, .. } => removed,
+            Self::Replace { removed, .. } | Self::Overwrite { removed, .. } | Self::Delete { removed, .. } => removed,
         }
     }
 
@@ -162,6 +171,7 @@ impl<D, E> Change<D, E> {
             Self::Append { .. } => Operation::Append,
             Self::Replace { .. } | Self::Index { .. } => Operation::Replace,
             Self::Delete { .. } => Operation::Delete,
+            Self::Overwrite { .. } => Operation::Overwrite,
         }
     }
 
@@ -193,11 +203,11 @@ impl<D, E> Change<D, E> {
                 let empty = total(base_summary, summary::TOTAL_RECORDS) == Some(0);
                 if has_index || empty { IndexAction::Extend(latest) } else { IndexAction::Drop }
             }
-            Self::Append { latest: None, .. } => IndexAction::Drop,
+            Self::Append { latest: None, .. } | Self::Overwrite { latest: None, .. } => IndexAction::Drop,
             Self::Delete { lvi_cutoff: Some(cutoff), .. } if has_index && time_column => IndexAction::Trim(*cutoff),
             Self::Delete { removed, lvi_cutoff: None, .. } if !removed.is_empty() => IndexAction::Drop,
             Self::Replace { .. } | Self::Delete { .. } => IndexAction::Keep,
-            Self::Index { latest } => IndexAction::Set(latest),
+            Self::Overwrite { latest: Some(latest), .. } | Self::Index { latest } => IndexAction::Set(latest),
         }
     }
 

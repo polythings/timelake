@@ -42,6 +42,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   retention drops. PyIceberg reads the files after each write.
 - Benchmarks: results say which build of Timelake they measured, by the SHA-256 of the library and the command line, and
   by its commit if they ran on the machine of the weekly runs. Until a release, all builds have one version.
+- Benchmarks: Delta Lake as a system, written by delta-rs and read by DuckDB. The lakehouse profile runs it.
+- Benchmarks: Paimon as a system, written through its Java API and read by DuckDB. The time its JVM takes to start is
+  recorded by itself. The lakehouse profile runs it.
+- Benchmarks: DuckLake as a system, with its catalog in a DuckDB file, in SQLite, or in PostgreSQL, and with or without
+  small inserts kept in the catalog. Results have the size of the catalog and the CPU time of the whole machine, and the
+  cost counts the catalog's disk. `bench/profiles/lakehouse.toml` runs it beside Timelake and Iceberg.
 - Benchmarks: `timebench reads` sends a stream of small reads (latest values, a machine's last alarms, the last hour, now
   and then a long range) to tables a run left, and reports p50, p90, and p99, requests, and the share served by each
   tier of the cache.
@@ -56,6 +62,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   they plan a condition, plan a query, and go down a plan, each with the stack that it needs.
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
   compares every row with what was sent. One case lets a writer wait while another commits 150 times.
+- Benchmarks: `timebench backfill` measures loading history into a live table and bringing its rollups up to date: time,
+  requests, bytes, and memory of each phase, the latency of live appends meanwhile, and why rows were written again (#679).
 - Storage option `timelake_request_rate`: when the store throttles (429 or 503), all requests of the lake slow down, and
   speed up again once it stops. Those for the metadata of tables go first, so commits don't wait behind the
   reads of a scan. `adaptive` by default; a number is a cap, `off` turns it off.
@@ -80,6 +88,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `--writer js`, the writer is JavaScript. The tests run a small set, the release script all.
 - Benchmarks: runs report write amplification, files per partition, and requests, uploads, and dollars per GB of rows
   appended. The industrial workload can let a share of its rows arrive late (`--param late=20:6`).
+- Benchmarks: `python -m timebench.ranges` counts the requests and bytes of reading one customer's rows with several
+  settings of the block cache, against a store in memory.
 - Benchmarks: runs record how much of the storage a system deletes by itself later, which the monthly cost leaves out,
   and the five slowest commits, with what they did and what the machine waited for meanwhile.
 - `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
@@ -105,6 +115,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timelake-ingest` acknowledges a batch once it is committed, and merges small files after that. The next batches are
   committed meanwhile, until a table is `limits.max_commits_behind` (16) commits behind
   ([docs](https://timelake.dev/docs/ingestion#compaction-after-a-commit)).
+- `timelake-ingest` goes on when another program drops a column, or changes its type, while batches are on their way
+  ([docs](https://timelake.dev/docs/ingestion#when-the-table-changes)). A batch that doesn't fit the table any more is
+  read again: from the stream, or its sender gets 503 (`WaitError::SchemaChanged` in Rust) and sends it again.
 - `timelake-ingest` counts the time that each step of its batches takes, as `timelake_ingest_seconds_total` with a
   `step` (decode, write, commit, wait, maintain, and failed) and `Stats::spent`, and the tries that its commits needed
   ([docs](https://timelake.dev/docs/ingestion#as-a-service)).
@@ -141,26 +154,30 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
   Engines list, load, create, and drop namespaces and tables through it, and commit to tables, while Timelake's own
   writers commit to the same bucket. A client that has a table's newest version isn't sent it again (`If-None-Match`,
-  which DuckDB uses), and `--max-age` saves the look for a newer version. A commit after which Timelake couldn't read or
-  write the table is refused with the reason, such as one with row-level deletes. An engine is told that its commit
-  failed only if no table needs the files that it wrote, also when a proxy sends the commit twice. If an engine expires
-  snapshots, the table still knows their batches, so one that is sent again isn't written twice. The program listens on
-  this machine only unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or
-  `--allow-anonymous` where other machines reach it. In the repository, not on crates.io yet ([spec
+  which DuckDB uses), and `--max-age` saves the look for a newer version. Clients that only add rows can say so with the
+  header `Timelake-Rebase-Appends: true`. Their appends go on top of what others committed first, several in one version,
+  where they would try again and give up (`--rebase-appends`). Timelake's own writers and `timelake maintain` ask it to let
+  them go first (`timelake_commit_requests`). Engines can ask the catalog which files a query has to read. A commit after
+  which Timelake couldn't read or write the table is refused with the reason, such as one with row-level deletes. An
+  engine is told that its commit failed only if no table needs the files that it wrote, also when a proxy sends the
+  commit twice.
+  If an engine expires snapshots, the table still knows their batches, so one that is sent again isn't written twice.
+  The program listens on this machine only unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or
+  `--token-file`) or `--allow-anonymous` where other machines reach it. In the repository, not on crates.io yet ([spec
   32](https://timelake.dev/spec/0032-rest-catalog)).
 - A table can be dropped without its files, as `DROP TABLE` in most engines does, and they ask the REST catalog for it:
   `timelake drop --keep-files`, `drop_table(…, keep_files=True)` in Python, and `Lake::drop_table_keeping_files` in Rust.
   A new table under the name has nothing to do with the files, and `timelake drop` deletes them, before or after
   ([Dropping a table](https://timelake.dev/docs/architecture#dropping-a-table)).
-- For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a table's
-  newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
+- For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a
+  table's newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
   `Lake::time_series_metadata` makes the first metadata of a table out of an Iceberg schema and properties, and
-  `Lake::create_table_from_metadata` creates a table with it, also with a first snapshot. `Lake::reserve_table`
-  reserves its place before its files are written, so that a drop beside it is noticed, and `Lake::check_reservation`
-  says whether a missing file is one that such a drop has deleted. `Table::gave_number_before` says whether a snapshot
-  can't have been in the table, also if the one with its number has expired, and `Lake::kept_tables` returns the tables
-  that were dropped under a name without their files.
-  `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.
+  `Lake::create_table_from_metadata` creates a table with it, also with a first snapshot. `Lake::reserve_table` reserves
+  its place before its files are written, so that a drop beside it is noticed, and `Lake::check_reservation` says
+  whether a missing file is one that such a drop has deleted. `Table::last_number_before` returns the last sequence
+  number that the table had given before a snapshot's files were written, and `Lake::kept_tables` returns the tables
+  that were dropped under a name without their files. `Lake::on_store` opens a warehouse on an `ObjectStore` that the
+  program made.
 - `timelake import` and `append` say how many rows the table's `retention` dropped after their commits, and how to keep
   them ([#477](https://github.com/polythings/timelake/issues/477)). A load of old data into a table with a retention
   looked like any other, and the table was empty after it. The report of `maintain` has the number as `rows_dropped`
@@ -382,6 +399,16 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   the buckets of partitions that the raw table's retention had dropped. Those buckets now stay (#307). If 0.7.0 or
   older dropped the partitions, let this version maintain the table once before you change its retention or roll it back:
   without that, they can still go.
+- Rollups: after another program deleted or overwrote rows of a raw table, queries on it could still count the old rows,
+  from its rollups, and a refresh left them there ([#374](https://github.com/polythings/timelake/issues/374)). Such a
+  rollup isn't used now until its next refresh, which replaces the buckets of that time. `EXPLAIN` names the rollups that
+  aren't used (`unused_rollups`), and so does `timelake info`. Expiry records which time was changed
+  (`timelake.changed-rows`). Buckets stay if nothing tells whether their rows were deleted or dropped by retention, and
+  `timelake info` on the rollup says up to which time. For changes from before the upgrade, see the upgrade guide.
+- Rollups: a refresh is one commit now, however many buckets it computes. One of more than about a million rows took
+  several. If one stopped in between, or if two ran at the same time, and the raw table was rolled back, queries could
+  count rows that were gone, and no later refresh took them out
+  ([#405](https://github.com/polythings/timelake/issues/405)).
 - Rollups: after another program renamed or swapped columns that a rollup names, queries got the values of the wrong
   column from it, and a refresh mixed two columns in one. Such a rollup is no longer used. Changing the names back is
   enough, unless Timelake 0.7.0 or older, or another program, wrote to the rollup or compacted the raw table in between.
@@ -394,6 +421,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   next refresh now computes such a rollup again, but for the buckets of dropped partitions. That needs a rollup that this
   version created, and a raw table that no other program has compacted since. Otherwise nothing is deleted, and the
   rollup is out of use until it is rolled back to its version from before, or created again (#409).
+- Rollups: if a raw table was dropped, and a new one created with its name, `REFRESH` on a rollup of the old table deleted
+  all its rows. It now fails, and says to create the rollup again
+  ([#427](https://github.com/polythings/timelake/issues/427)).
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
   went by its retention. Both now go by the newest version.
 - A lake that had loaded a table was never freed ([#341](https://github.com/polythings/timelake/issues/341)): its cache
@@ -748,6 +778,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   query and taking its whole answer, for every reader, and the published times up to then are marked (#560).
 - Benchmarks: InfluxDB is asked over Arrow Flight. Over HTTP, some of its queries now and then got no answer. The
   published runs in which that may have made a query run into the time limit are marked (#560).
+- Benchmarks: `timebench export` writes all rows of one of 100 customers to Parquet and CSV, with the customer in the
+  series key, as an ordinary column, or with a table of its own, while appends and queries go on (#612).
 - Benchmarks: if a query runs into the time limit, the run records what InfluxDB's server says of it: still running, or
   ended after how long. A client that hangs no longer looks like a slow server. The other servers follow (#581).
 - Benchmarks: ClickHouse's answer to TSBS IoT `avg-daily-driving-session` is right; the query relied on `lead` giving

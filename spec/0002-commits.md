@@ -3,7 +3,7 @@ number: 2
 title: Commits
 area: Tables and storage
 status: done
-updated: 2026-12-25
+updated: 2026-12-26
 versions: [0.1.0, 0.2.0, unreleased]
 related: [1, 3, 11]
 issues: [26, 39, 312, 518]
@@ -11,9 +11,9 @@ issues: [26, 39, 312, 518]
 
 # 2. Commits
 
-**Done** · updated 2026-12-25 · versions 0.1.0, 0.2.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
+**Done** · updated 2026-12-26 · versions 0.1.0, 0.2.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 3](0003-object-store-catalog.md), [spec 11](0011-appends.md)
-· decision records: [Every commit looks at the list of versions before it reports success](decisions/0008-list-after-each-commit.md), [Commits of one process wait in a queue instead of racing](decisions/0009-commit-queue.md), [Processes that write to one table don't take turns, and don't commit each other's appends](decisions/0010-no-turns-between-processes.md), [Appends of one process that wait for each other go into one commit](decisions/0011-one-commit-for-waiting-appends.md), [A writer gives up after a time, not after a number of attempts](decisions/0012-commit-timeout.md), [Timelake has a commit layer of its own on iceberg-rust's types](decisions/0013-own-commit-layer.md), [Ids of batches are in files of their own, not in the table's metadata](decisions/0014-batch-ids-in-files.md), [The version hint only goes up](decisions/0037-hint-only-goes-up.md), [On R2 and Google Cloud Storage, a process overwrites the hint and the head at most once a second](decisions/0039-one-overwrite-a-second.md), [The file with a commit's batch ids says which data files are whose](decisions/0062-files-of-a-batch.md)
+· decision records: [Every commit looks at the list of versions before it reports success](decisions/0008-list-after-each-commit.md), [Commits of one process wait in a queue instead of racing](decisions/0009-commit-queue.md), [Processes that write to one table don't take turns, and don't commit each other's appends](decisions/0010-no-turns-between-processes.md), [Appends of one process that wait for each other go into one commit](decisions/0011-one-commit-for-waiting-appends.md), [A writer gives up after a time, not after a number of attempts](decisions/0012-commit-timeout.md), [Timelake has a commit layer of its own on iceberg-rust's types](decisions/0013-own-commit-layer.md), [Ids of batches are in files of their own, not in the table's metadata](decisions/0014-batch-ids-in-files.md), [The version hint only goes up](decisions/0037-hint-only-goes-up.md), [On R2 and Google Cloud Storage, a process overwrites the hint and the head at most once a second](decisions/0039-one-overwrite-a-second.md), [A writer that comes too late asks the catalog to wait](decisions/0050-a-writer-asks-a-catalog-to-wait.md), [The file with a commit's batch ids says which data files are whose](decisions/0062-files-of-a-batch.md)
 
 ## Summary
 
@@ -394,6 +394,10 @@ each starts from the newest version that the lake object has seen.
   steps waits for a turn only when it commits.
 - **The time a commit waits** counts for its `commit-timeout`. When that is up, it makes one attempt without a turn, so
   no commit fails that wouldn't have failed without the queue. The error of one that loses then says how long it waited.
+- **The refresh of a rollup** is one commit, so it takes one turn, and it waits for none while it has one. It says which
+  files go and what the rollup reflects then, which is only right on the rows that it was made from. So it compares those
+  with the newest version after its wait, before the first attempt. If another refresh has finished meanwhile, it gives
+  the turn back and starts again.
 - **A commit that ends** in any way (an error, a panic, or cancelled by its caller) gives its turn back.
 - **A queue that doesn't move for 5 seconds:** the next one gets the turn, and the others keep their places. The commit
   that held them up races with them then. Behind a commit of several appends that is slow it takes 7 seconds: the turn
@@ -568,6 +572,33 @@ Between `one-by-one` and `on`, append by append, the difference is 0.0 ± 0.3 ms
 both, costs 1.2 ± 0.3 ms. The 95th percentile says little here: 5.0% of the appends do a merge that takes longer than 300 ms, so
 it falls right on the edge between them and the others, and small runs had anything from 219 to 270 ms or 500 there.
 
+### A writer asks a catalog to wait (2026-12-26)
+
+A REST catalog that puts appends on top of each other ([spec 32](0032-rest-catalog.md)) has the next version ready as soon
+as the last one is there. Those who write to the same table without it need more time for an attempt. An expiry of
+snapshots reads the files of all that are kept, which takes a second or more, so it could lose every race for longer than
+`commit-timeout`. Now they ask:
+
+- **A request** is a file beside the versions, `metadata/version-wanted-<uuid>`. A writer puts it when it has lost a
+  version to such a catalog, during the wait that comes then in any case, and again after each further race that it lost.
+  It deletes the file when it has committed or given up.
+- **Nobody looks for them.** The listing that ends each commit asks for names that begin with `v`, so the requests are in
+  it. As long as nobody asks, this costs no request and no time.
+- **The catalog waits** after its commit until the requests in that listing are gone. It looks every 50 ms, for 5 seconds
+  at most. Then it deletes those that are left, since their writers have ended or ask again, and goes on from the newest
+  version. Who asks meanwhile is waited for after the next commit. So there is at least one version of the catalog between
+  two waits, and a writer that was killed holds it up once.
+- **Only such a catalog is asked:** its snapshots have `timelake.rebased-manifest-list` in their summary. Writers don't
+  look at each other's requests, and catalogs don't ask. Taking turns among equals costs more appends than it brings
+  ([decision 10](decisions/0010-no-turns-between-processes.md)).
+- **The last-value index,** which maintenance builds again after another engine's commit, is made of the rows that the
+  newest version has, so each append is a lost race for it. One request stays for all its attempts.
+- **The WebAssembly writer** doesn't ask. It tries again as before.
+- **Switch:** the storage option `timelake_commit_requests`, `on` by default. With `off`, a writer doesn't ask, and a catalog
+  doesn't wait.
+
+What it brings, and what else was measured: [decision 50](decisions/0050-a-writer-asks-a-catalog-to-wait.md).
+
 ### iceberg-rust's write support (Q7, answered 2026-10-11)
 
 Append and read are solid and DuckDB-compatible on v2 and v3. Replace, row-delta, delete writers, branch commits,
@@ -625,3 +656,4 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 - 2026-12-26: the version hint is written only if it is unchanged, so it never goes back to an older version (#588).
 - 2026-12-26: a commit can wait for its version hint and head (`timelake_background_writes=off`), for AWS Lambda.
 - 2026-12-26: nothing is added for many processes that append to one table (#592).
+- 2026-12-26: a writer that loses to a REST catalog asks it to wait (`timelake_commit_requests`).

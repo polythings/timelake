@@ -99,13 +99,17 @@ pub enum PushError {
     Closed,
 }
 
-/// Why a batch's outcome isn't known. Send the batch again with the same id.
+/// Why a batch wasn't acknowledged. Send it again with the same id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ThisError)]
 #[non_exhaustive]
 pub enum WaitError {
     /// Not committed within the time given. The pipeline still has the batch and may commit it.
     #[error("not committed after {0:?}; it may still be")]
     TimedOut(Duration),
+    /// Another program changed the table's schema after the batch was read, and rows of it don't fit the new one.
+    /// None of them were written. The pipeline goes on, and reads the batch into the new schema when it comes again.
+    #[error("the table's schema changed, and rows of the batch don't fit it any more: send the batch again")]
+    SchemaChanged,
     /// The pipeline stopped first. A commit that was under way may have landed. Why it stopped is
     /// in [`Stats::failing`](crate::Stats::failing), and [`crate::Pipeline::close`] returns it.
     #[error("the pipeline stopped before the batch was acknowledged")]

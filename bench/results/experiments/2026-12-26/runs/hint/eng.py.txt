@@ -1,0 +1,76 @@
+"""eng.py: Timelake's Python package, 0.7.0 and main in turns, 1 to 16 writers on one table on S3, each a process of its own that
+keeps its table open. Env: S3_PREFIX, V070 and MAIN (interpreters), CASES ("writers,pause in ms" each), ROUNDS, FIRST, SECONDS_, FILES,
+OUT, PROXY=1 (through the proxy that logs each request, to count them: times from such rounds aren't comparable)."""
+import datetime as dt, json, os, subprocess, sys, time
+
+def lake():
+    import timelake
+    o = {"aws_region": "us-east-2"}
+    uri = os.environ["AT"]
+    if os.environ.get("PROXY") == "1":
+        o |= {"aws_endpoint": "http://localhost:39100", "aws_access_key_id": "k", "aws_secret_access_key": "s", "aws_allow_http": "true"}
+    return timelake.Lake(uri, storage_options=o)
+
+def schema():
+    import pyarrow as pa
+    return pa.schema([("time", pa.timestamp("us", tz="UTC")), ("device", pa.int32()), ("value", pa.float64())])
+
+def fill(files):
+    import pyarrow as pa
+    t = lake().create_table("iot.r", schema(), time_column="time", series_key=["device"], dedup=False)
+    old, each = dt.datetime(1990, 1, 1, tzinfo=dt.UTC), files // 5
+    for m in range(5):
+        t.append(pa.table({"time": [old + dt.timedelta(days=m * each + i) for i in range(each)], "device": pa.array([0] * each, pa.int32()),
+                           "value": [0.5 + i for i in range(each)]}, schema=schema()), maintain=False)
+
+def writer(w, at, seconds, pause):
+    import pyarrow as pa
+    table = lake().table("iot.r"); start = dt.datetime(2026, 1, 1, tzinfo=dt.UTC); n = 0
+    time.sleep(max(0, at - time.time()) + (pause * (w - 1) / int(os.environ["WRITERS"])))
+    while time.time() < at + seconds:
+        data = pa.table({"time": [start + dt.timedelta(seconds=n * 100 + i) for i in range(100)], "device": pa.array([w] * 100, pa.int32()),
+                         "value": [float(n * 100 + i) for i in range(100)]}, schema=schema())
+        when, began = time.time(), time.perf_counter()
+        try: r = table.append(data); row = {"attempts": r["attempts"], "merged": bool((r.get("maintenance") or {}).get("files_rewritten"))}
+        except Exception as e: row = {"error": f"{type(e).__name__}: {e}"[:300]}
+        print(json.dumps({"w": w, "n": n, "at": when * 1000, "ms": (time.perf_counter() - began) * 1000, **row}), flush=True)
+        n += 1
+        if pause: time.sleep(max(0, when + pause - time.time()))
+
+def check(out):
+    q = lake().sql("SELECT count(*) AS n, count(DISTINCT device * 100000000 + CAST(value AS BIGINT)) AS d FROM iot.r WHERE device > 0").to_pylist()[0]
+    print(json.dumps(q))
+
+if len(sys.argv) > 1:
+    kind, *a = sys.argv[1:]
+    {"fill": lambda: fill(int(a[0])), "writer": lambda: writer(int(a[0]), float(a[1]), float(a[2]), float(a[3])), "check": lambda: check(None)}[kind](); sys.exit()
+
+env = os.environ; prefix = env["S3_PREFIX"].rstrip("/"); bucket = prefix.split("/")[2]
+files, seconds, first = int(env.get("FILES", 1000)), float(env.get("SECONDS_", 60)), int(env.get("FIRST", 1))
+python = {"v070": env["V070"], "main": env["MAIN"]}
+for v, p in python.items(): print(v, subprocess.run([p, "-c", "import timelake,hashlib,glob,os;f=glob.glob(os.path.dirname(timelake.__file__)+'/*.so')[0];print(timelake.__version__,f,hashlib.sha256(open(f,'rb').read()).hexdigest()[:16])"], capture_output=True, text=True).stdout.strip(), flush=True)
+k = 0
+for r in range(first, first + int(env.get("ROUNDS", 1))):
+    for case in env.get("CASES", "1,0 4,0 8,0 16,0 1,4000 4,4000 8,4000 16,4000").split():
+        w, pause = map(int, case.split(","))
+        for v in (("v070", "main") if (r + k) % 2 else ("main", "v070")):
+            if v not in env.get("VERSIONS", "v070 main").split(): continue
+            at_uri = f"{prefix}/e{first}-{r}-{w}-{pause}-{v}"; e = {**env, "AT": at_uri, "WRITERS": str(w)}; me = os.path.abspath(__file__)
+            subprocess.run([python[v], me, "fill", str(files)], env={**e, "PROXY": ""}, check=True)
+            log = proxy = None
+            if env.get("PROXY") == "1":
+                log = open("reqs.log", "w+"); proxy = subprocess.Popen(["./s3log", "-aws-bucket", bucket, "-listen", ":39100", "-admin", ":39101", "-ttfb", "0ms"], stdout=log, stderr=open("s3log.err", "a")); time.sleep(1.5)
+            at = time.time() + 4
+            ps = [subprocess.Popen([python[v], me, "writer", str(i + 1), str(at), str(seconds), str(pause / 1000)], env=e, stdout=subprocess.PIPE, text=True) for i in range(w)]
+            rows = [json.loads(l) for p in ps for l in p.communicate()[0].splitlines()]
+            codes = [p.returncode for p in ps]; asked = None
+            if proxy:
+                proxy.terminate(); proxy.wait(); log.seek(0); asked = [l.rstrip("\n").split("\t") for l in log]
+            got = json.loads(subprocess.run([env["MAIN"], me, "check"], env={**e, "PROXY": ""}, capture_output=True, text=True, check=True).stdout.splitlines()[-1])
+            good = [x for x in rows if "error" not in x]; bad = len(rows) - len(good)
+            right = len(good) > 0 and got["n"] == got["d"] and len(good) * 100 <= got["n"] <= len(rows) * 100 and not any(codes)
+            with open(env["OUT"], "a") as f: f.write(json.dumps({"round": r, "name": v, "files": files, "writers": w, "pace": pause, "proxy": bool(proxy), "got": got, "right": right, "appends": rows, "asked": asked}) + "\n")
+            s = sorted(x["ms"] for x in good) or [0]
+            print(time.strftime("%H:%M:%S", time.gmtime()), r, case, v, len(good), "bad", bad, "p50 %.0f p95 %.0f max %.0f" % (s[len(s) // 2], s[int(len(s) * .95)], s[-1]), "asked", asked and len(asked), "right" if right else f"WRONG {got}", flush=True)
+            subprocess.run(["aws", "s3", "rm", "--recursive", "--quiet", at_uri + "/"], check=False)
+    k += 1

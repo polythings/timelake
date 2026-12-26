@@ -718,6 +718,61 @@ async fn the_time_that_the_rules_take_is_counted() {
     assert!(pipeline.stats().spent.judging > Duration::ZERO);
 }
 
+/// A batch goes back to its sender since a column of the table was dropped, and comes again. The rules have seen nothing
+/// of it before its rows are in the table, and see them once: neither the events nor what is kept has anything of the
+/// first time.
+#[tokio::test]
+async fn a_batch_that_goes_back_is_looked_at_once_it_is_stored() {
+    let columns = "time:timestamptz, device:string, value:double, extra:double";
+    let more = format!("inputs: [{{type: push, name: push, decode: {{unknown_fields: ignore}}}}]\n{HELD}");
+    let batches = |device: &str| {
+        // The second one brings the first as far as `longer` needs, and `jump` compares it with the last value.
+        let first = reading(device, 1, 90.0).replace('}', r#", "extra": 5}"#);
+        [
+            ndjson(&[first]).with_id(format!("{device}-1")),
+            ndjson(&[reading(device, 3, 95.0)]).with_id(format!("{device}-2")),
+        ]
+    };
+    // What the same rows give if nothing goes back.
+    let calm = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(changes::with_columns(&calm, &more, columns, "device")).await.unwrap();
+    for batch in batches("a") {
+        commit(&pipeline, batch).await;
+    }
+    let expected = events(&calm).await;
+    assert!(expected.len() >= 2, "{expected:?}");
+
+    let dir = TempDir::new().unwrap();
+    let permits = Arc::new(Semaphore::new(0));
+    let fault = Fault::HangUntilPermitted(permits.clone());
+    let (pipeline, table) = start_faulty(&dir, changes::with_columns(&dir, &more, columns, "device"), fault).await;
+    let [first, second] = batches("a");
+    let receipt = pipeline.push(first.clone()).unwrap();
+    let flush = {
+        let pipeline = pipeline.clone();
+        tokio::spawn(async move { pipeline.flush().await })
+    };
+    table.attempted(1).await;
+    changes::drop_column(&dir, "extra").await;
+    permits.add_permits(100);
+    tokio::time::timeout(SOON, flush).await.expect("the pipeline stalls").unwrap().unwrap();
+    assert_eq!(receipt.committed().await, Err(WaitError::SchemaChanged));
+    assert_eq!((stored(&dir).await, events(&dir).await), (0, vec![]));
+    assert_eq!((pipeline.stats().returned, pipeline.stats().events), (1, 0));
+    assert!(!state_file(&dir, "_all", 1).exists(), "a state knows of rows that aren't stored");
+
+    for (batch, number) in [first.clone(), second].into_iter().zip(1..) {
+        let done = commit(&pipeline, batch).await;
+        assert_eq!((done.rows, done.duplicate), (1, false));
+        assert!(state_file(&dir, "_all", number).exists() && !state_file(&dir, "_all", number + 1).exists());
+    }
+    assert_eq!(events(&dir).await, expected);
+    // Once more, now that they have seen it.
+    assert!(commit(&pipeline, first).await.duplicate);
+    pipeline.close(LONG).await.unwrap();
+    assert_eq!(events(&dir).await, expected);
+}
+
 /// The state is what keeps rows from being looked at twice, and has the events, so it is stored before
 /// anyone is told.
 #[cfg(unix)]

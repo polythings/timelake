@@ -36,6 +36,7 @@ use timelake_format::layout::{head_uri, hint_uri, is_timelakes, metadata_uri, me
 
 use super::{Lake, Versions};
 use crate::TableName;
+use crate::commit::wanted::is_request;
 use crate::commit::{PutResult, back_off, dropped, gave_up, put_version, remove_own};
 use crate::error::{Error, Result};
 use crate::head;
@@ -567,7 +568,8 @@ impl Lake {
         let mut left: Vec<String> = listed.into_iter().map(|file| file.uri).collect();
         // If no version of the next table is among them, no other file of it is.
         let of_both = left.iter().any(|uri| is_newer(uri));
-        left.retain(|uri| !shared.contains(uri) && !is_newer(uri) && !is_marker(uri));
+        // Requests for a version are deleted by who made them.
+        left.retain(|uri| !shared.contains(uri) && !is_newer(uri) && !is_marker(uri) && !is_request(uri));
         let (old, unclear): (Vec<_>, Vec<_>) =
             left.into_iter().partition(|uri| !of_both || metadata_version(uri).is_some());
         // Another drop may have deleted them since.
@@ -705,7 +707,12 @@ fn check_files(name: &TableName, table_uuid: &str, has_files: bool, markers: &Ma
 /// an underscore don't: those of file managers do, and other programs don't read them as data.
 fn is_foreign(location: &str, uri: &str) -> bool {
     let hidden = uri.rsplit('/').next().is_some_and(|name| name.starts_with(['.', '_']));
-    !hidden && !is_timelakes(location, uri)
+    !hidden && !is_own(location, uri)
+}
+
+/// Whether the file at `uri` has a name that Timelake gives to a file of the table at `location`.
+fn is_own(location: &str, uri: &str) -> bool {
+    is_timelakes(location, uri) || is_request(uri)
 }
 
 #[cfg(test)]

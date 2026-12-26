@@ -6,7 +6,9 @@ uv run timebench run tsbs-iot --target s3 --ttfb-ms 20        # local RustFS beh
 uv run timebench run tsbs-iot --pace 1 --live-interval 15 --concurrency 1,4,16   # probes during ingest; dashboards
 uv run timebench profile weekly                                # bench/profiles/weekly.toml
 uv run timebench reads iiot --systems timelake,iceberg          # a stream of small reads, on the tables of a run
+uv run timebench export --systems timelake                      # all rows of one customer, to Parquet and CSV
 uv run timebench writers --target s3 --writers 1,4,16 --pace 0,5   # many writers on one table
+uv run timebench backfill --way deferred                        # a machine's history, loaded into a live table
 uv run timebench report latest
 uv run timebench gate latest                                   # request and byte counts against the baseline
 uv run timebench history --workload tsbs-iot
@@ -18,11 +20,12 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime as dt
 import json
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import tomllib
 
@@ -89,13 +92,14 @@ def cmd_list(_args: argparse.Namespace, _config: BenchConfig) -> None:
             print(f"    {scale:9} {about}{' (default)' if scale == w.default_scale else ''}")
     print("Systems (readers):")
     for s in systems().values():
-        print(f"  {s.name:12} {s.title} ({', '.join(s.readers)}){'; a database server' if s.server else ''}")
+        server = "; a database server" if s.server else "; needs a server for its catalog" if s.catalog_server else ""
+        print(f"  {s.name:23} {s.title} ({', '.join(s.readers)}){server}")
 
 
 def cmd_run(args: argparse.Namespace, config: BenchConfig) -> None:
     """Runs one workload on some systems."""
     workload = make_workload(args.workload, args.scale, parse_params(args.param))
-    lakes = [n for n, s in systems().items() if not (s.server or s.local or s.aws_only)]
+    lakes = [n for n, s in systems().items() if not (s.server or s.local or s.aws_only or s.on_request)]
     names = split(args.systems) or lakes
     unknown = set(names) - set(systems())
     if unknown:
@@ -137,7 +141,9 @@ def cmd_profile(args: argparse.Namespace, config: BenchConfig) -> None:
         (entry, Tuning(tuning))
         for entry in profile["run"]
         for tuning in entry.get("tunings", profile.get("tunings", [Tuning.TUNED]))
-        if not args.target or entry["target"] == args.target
+        if args.target in {None, entry["target"]}
+        and args.workload in {None, entry["workload"]}
+        and args.tuning in {None, tuning}
     ]
     for entry, tuning in entries:
         names = [s for s in entry["systems"] if tuning in systems()[s].tunings]
@@ -178,6 +184,24 @@ def cmd_reads(args: argparse.Namespace, config: BenchConfig) -> None:
     places = [Place(target, workload.dataset, s, args.tuning, config=config) for s in args.systems.split(",")]
     path = reads.run(workload, places, stream, args.state)
     print(f"{path}\n\n{reads.table(path)}")
+
+
+def cmd_export(args: argparse.Namespace, config: BenchConfig) -> None:
+    """All rows of one customer to files, out of the tables that an earlier run left (``timebench.export``)."""
+    from timebench import export
+    from timebench.workloads.tenants import Tenants
+
+    target = Target(args.target)
+    if target.s3:
+        set_proxy(config.proxy, "ttfb", f"ms={args.ttfb_ms}")
+        set_proxy(config.proxy, "mibps", f"v={args.mibps}")
+    workload = Tenants(args.scale, **cast("dict[str, Any]", parse_params(args.param)))
+    places = [Place(target, workload.dataset, s, args.tuning, config=config) for s in args.systems.split(",")]
+    options = export.Options(tuple(args.formats.split(",")), args.runs, args.pace, args.before, args.appends, args.drop)
+    path = export.run(workload, places, options, args.label)
+    print(f"{path}\n\n{export.table(path)}")
+    if failed := [r for r in read_jsonl(path) if r["kind"] == "beside" or r.get("status", "ok") != "ok"]:
+        sys.exit(f"{len(failed)} exports failed or were wrong, or what went on beside them did")
 
 
 def cmd_writers(args: argparse.Namespace, config: BenchConfig) -> None:
@@ -286,6 +310,28 @@ def add_reads(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
     r.set_defaults(func=cmd_reads)
 
 
+def add_export(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """The ``export`` command's options."""
+    e = commands.add_parser("export", help="all rows of one customer to files, on the tables of a `tenants` run")
+    e.add_argument("--scale", help="default: the workload's default scale")
+    e.add_argument("--param", action="append", default=[], help="as the run had them, e.g. layout=device")
+    e.add_argument("--systems", default="timelake", help="comma-separated; each with all readers that can export")
+    e.add_argument("--target", default="local", help="local, s3 (RustFS via the proxy), or an AWS target name")
+    e.add_argument("--tuning", type=Tuning, default=Tuning.TUNED, choices=list(Tuning), help="which tables")
+    e.add_argument("--formats", default="parquet,csv", help="comma-separated")
+    e.add_argument("--runs", type=int, default=3, help="exports of each customer and format, each in a new process")
+    e.add_argument("--pace", type=float, default=5, help="seconds between two appends beside them; 0 = nothing beside")
+    e.add_argument("--before", type=float, default=60, help="seconds of appends and queries alone before the first")
+    e.add_argument("--appends", type=int, default=0, help="readings appended before that, to count their requests")
+    e.add_argument(
+        "--drop", action="store_true", help="at the end, drop the exported customers' tables (layout=tables)"
+    )
+    e.add_argument("--ttfb-ms", type=int, default=0, help="latency the proxy adds per request (local object stores)")
+    e.add_argument("--mibps", type=int, default=0, help="throughput cap per response the proxy applies, 0 for none")
+    e.add_argument("--label", default="", help="free text recorded with the run")
+    e.set_defaults(func=cmd_export)
+
+
 def add_writers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """The ``writers`` command's options."""
     w = commands.add_parser("writers", help="many Timelake writers on one table")
@@ -302,6 +348,43 @@ def add_writers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
     w.add_argument("--ttfb-ms", type=int, default=0, help="latency the proxy adds per request (local object stores)")
     w.add_argument("--label", default="", help="free text recorded with the run")
     w.set_defaults(func=cmd_writers)
+
+
+def cmd_backfill(args: argparse.Namespace, config: BenchConfig) -> None:
+    """Loads history into a live table and brings its rollups up to date (``timebench.backfill``)."""
+    from timebench import backfill
+
+    shape = backfill.Shape(args.machines, args.days, args.step)
+    known = backfill.cases(shape, args.batches)
+    chosen = args.cases.split(",") if args.cases else [*known]
+    if unknown := set(chosen) - set(known):
+        sys.exit(f"no such case: {', '.join(sorted(unknown))}; there are {', '.join(known)}")
+    name = f"backfill-{dt.datetime.now(dt.UTC):%Y%m%dT%H%M%SZ}"
+    root = f"{args.root.rstrip('/')}/{name}" if args.root else str(config.lakes / "local" / name)
+    settings = dict(pair.split("=", 1) for pair in args.set)
+    live = not args.live_no_maintain
+    setup = backfill.Setup(root, shape, args.way, args.pace, settings, args.rollup_refresh, live)
+    path = backfill.run(setup, {name: known[name] for name in chosen}, config)
+    print(f"{path}\nThe tables are still at {root}")
+    if failed := [r.get("case", "values") for r in read_jsonl(path) if not r.get("ok", "error" not in r)]:
+        sys.exit(f"failed, or a rollup differs from the table: {', '.join(failed)}")
+
+
+def add_backfill(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """The ``backfill`` command's options."""
+    b = commands.add_parser("backfill", help="load history into a live table with rollups")
+    b.add_argument("--root", default="", help="where the lake goes, e.g. s3://bucket/prefix (default: the local disk)")
+    b.add_argument("--way", default="inline", choices=["inline", "deferred", "once"], help="when appends are compacted")
+    b.add_argument("--cases", default="", help="comma-separated (default: all)")
+    b.add_argument("--machines", type=int, default=40, help="machines that the table has, of 50 sensors each")
+    b.add_argument("--days", type=int, default=365, help="days that the table has, and a new machine's history")
+    b.add_argument("--step", type=int, default=600, help="seconds between a sensor's readings")
+    b.add_argument("--batches", type=int, default=1000, help="appends of the case with many")
+    b.add_argument("--pace", type=float, default=1, help="seconds between live appends")
+    b.add_argument("--set", action="append", default=[], metavar="NAME=VALUE", help="a setting of the table")
+    b.add_argument("--rollup-refresh", default="1m", help="the rollups' refresh interval, or off")
+    b.add_argument("--live-no-maintain", action="store_true", help="live appends without maintenance")
+    b.set_defaults(func=cmd_backfill)
 
 
 def cmd_orders(args: argparse.Namespace, _: BenchConfig) -> None:
@@ -444,7 +527,7 @@ def main() -> None:
     r = commands.add_parser("run", help="run one workload")
     r.add_argument("workload")
     r.add_argument("--scale", help="default: the workload's default scale")
-    r.add_argument("--systems", help="comma-separated (default: every lake system)")
+    r.add_argument("--systems", help="comma-separated (default: every lake system, in one form)")
     r.add_argument("--readers", help="comma-separated (default: every reader of each system)")
     r.add_argument("--target", default="local", help="local, s3 (RustFS via the proxy), or an AWS target name")
     r.add_argument(
@@ -514,10 +597,14 @@ def main() -> None:
     pr = commands.add_parser("profile", help="run a set of runs (profiles/<name>.toml)")
     pr.add_argument("name")
     pr.add_argument("--target", help="only the entries with this target")
+    pr.add_argument("--workload", help="only the entries with this workload")
+    pr.add_argument("--tuning", type=Tuning, choices=list(Tuning), help="only the runs with this tuning")
     pr.set_defaults(func=cmd_profile)
 
     add_reads(commands)
+    add_export(commands)
     add_writers(commands)
+    add_backfill(commands)
 
     add_results(commands)
     add_orders(commands)

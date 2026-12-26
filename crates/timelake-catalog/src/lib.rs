@@ -20,20 +20,24 @@
 
 #![warn(missing_docs)]
 
+mod append;
 mod catalog;
 mod commit;
 mod create;
 mod error;
+mod filter;
 mod guard;
 mod namespace;
+mod plan;
 mod rest;
 mod service;
 
-pub use catalog::Catalog;
+pub use catalog::{Catalog, RebasedAppends};
 pub use commit::Commit;
 pub use create::NewTable;
 pub use error::{Error, Result};
 pub use namespace::Properties;
+pub use plan::{Scan, ScannedFile};
 pub use rest::router;
 pub use service::{Access, Token, serve};
 pub use timelake_service::Limits;

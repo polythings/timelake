@@ -3,15 +3,20 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 )
 
 func TestFinalResponse(t *testing.T) {
@@ -239,5 +244,43 @@ func TestAdminAnswersOnlyOnceTheOtherPortsAreBound(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAnEmptyObjectIsSentWithItsLength(t *testing.T) {
+	var length int64 // -1 if the body comes in chunks
+	s3 := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { length = r.ContentLength }))
+	defer s3.Close()
+	keys := aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+		return aws.Credentials{AccessKeyID: "key", SecretAccessKey: "secret"}, nil
+	})
+	proxy := &awsProxy{service: "s3", region: "us-east-2", signer: v4.NewSigner(), cfg: aws.Config{Credentials: keys}}
+	for name, header := range map[string]http.Header{
+		"plain":       {},
+		"aws-chunked": {"Content-Encoding": {"aws-chunked"}, "X-Amz-Decoded-Content-Length": {"0"}},
+	} {
+		request := httptest.NewRequest(http.MethodPut, s3.URL+"/folder/", io.NopCloser(strings.NewReader("")))
+		request.RequestURI, request.ContentLength, request.Header = "", 0, header
+		if _, err := proxy.RoundTrip(request); err != nil {
+			t.Fatal(err)
+		}
+		if length != 0 {
+			t.Errorf("%s: the length is %d", name, length)
+		}
+	}
+}
+
+func TestTheSourceOfACopyIsInTheRealBucket(t *testing.T) {
+	proxy := &awsProxy{clientBucket: "bench", bucket: "real"}
+	for from, want := range map[string]string{
+		"bench/a/b":      "real/a/b",
+		"/bench/a/b":     "real/a/b",
+		"bench%2Fa%2Fb":  "real%2Fa%2Fb",
+		"benchmark/a":    "benchmark/a",
+		"/other/bench/a": "/other/bench/a",
+	} {
+		if got := proxy.copySource(from); got != want {
+			t.Errorf("copySource(%q) = %q, want %q", from, got, want)
+		}
 	}
 }

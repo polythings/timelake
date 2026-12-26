@@ -28,7 +28,7 @@ use crate::TableName;
 use crate::alter::property_key;
 use crate::cache::{Caches, MetadataCacheStats, MetadataFile, Seen};
 use crate::commit::queue::Queues;
-use crate::commit::{BaseFile, dropped, look};
+use crate::commit::{BaseFile, dropped, look, wanted};
 use crate::contract::{Chunk, Contract, TableOptions, format_duration};
 use crate::error::{Error, Result};
 use crate::head::{self, Codecs, HeadCodec};
@@ -110,6 +110,7 @@ struct LakeInner {
     pointers: Pointers,
     head_codecs: Codecs,
     commit_queues: Queues,
+    requests: wanted::Requests,
 }
 
 impl Lake {
@@ -137,6 +138,7 @@ impl Lake {
                 warning,
                 head_codecs: Codecs::default(),
                 commit_queues: Queues::default(),
+                requests: wanted::Requests::default(),
             }),
         }
     }
@@ -475,7 +477,9 @@ impl Lake {
 
     /// Every version whose metadata file is there. An error on stores that can't list.
     pub(crate) async fn listed_versions(&self, location: &str) -> Result<Versions> {
-        Ok(versions(self.storage().list_prefix_all(&metadata_prefix(location)).await?))
+        let listed = self.storage().list_prefix_all(&metadata_prefix(location)).await?;
+        self.requests().note(location, listed.iter().map(|file| file.uri.as_str()));
+        Ok(versions(listed))
     }
 
     /// The newest version of the table at `location` by a listing. An error on stores that can't list.
@@ -684,6 +688,11 @@ impl Lake {
     /// The queues of this lake's commits.
     pub(crate) fn commit_queues(&self) -> &Queues {
         &self.inner.commit_queues
+    }
+
+    /// The requests for a table's next version that were listed.
+    pub(crate) fn requests(&self) -> &wanted::Requests {
+        &self.inner.requests
     }
 
     /// The newest version of `table` that this lake has seen, if it's a newer one.

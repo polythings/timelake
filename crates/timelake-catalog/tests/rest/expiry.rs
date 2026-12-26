@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use serde_json::{Value, json};
-use timelake::{AppendOptions, BatchId, BatchNumber, MaintainOptions, Table, property};
+use timelake::{AppendOptions, BatchId, BatchNumber, MaintainOptions, RollupRefresh, Table, property};
 
+use crate::contract::oldest_file;
 use crate::store::FaultyStore;
-use crate::{Client, TABLE, batch, foreign, options, requirement_main, rows, schema};
+use crate::{Client, T0, TABLE, append, batch, foreign, options, query, requirement_main, rows, schema};
 
 /// A table with these settings, whose last-value index and files of batch ids go with their snapshots.
 async fn table_with(settings: &[(&str, &str)]) -> (Table, Arc<FaultyStore>, Client) {
@@ -145,6 +146,61 @@ async fn a_rollback_by_another_engine_takes_batches_out() {
     }
 }
 
+/// A program that writes to the bucket itself deletes rows of the oldest day, and before the rollup is refreshed, an
+/// engine expires all snapshots that say so. The files that are left are older than the rollup's last refresh, so only
+/// the record that the catalog adds to the expiry tells which buckets are wrong: those of that day.
+#[tokio::test]
+async fn a_rollup_is_computed_again_where_rows_were_deleted() {
+    const DAY: i64 = 86_400;
+    const NEXT_DAYS: &str = "|1|1|1|\n|2|1|1|\n|3|1|1|";
+    for (left, went_back) in [(vec![(0, 1, 1.0)], false), (vec![], false), (vec![(0, 1, 1.0)], true)] {
+        let case = format!("left: {left:?}, went back in the same commit: {went_back}");
+        let (table, store, client) = table_with(&[]).await;
+        let table = append(&table, &[(0, 1, 1.0), (60, 2, 2.0)]).await.unwrap();
+        let oldest = oldest_file(&table).await;
+        let table = append(&table, &[(DAY, 1, 1.0)]).await.unwrap();
+        append(&table, &[(2 * DAY, 1, 1.0)]).await.unwrap();
+        let rollup = "CREATE MATERIALIZED ROLLUP iot.r_1h AS SELECT device, time_bucket(INTERVAL '1 hour', time) AS \
+                      bucket, count(*) AS n FROM iot.r GROUP BY device, bucket";
+        query(&store, rollup).await;
+        let stored = "SELECT date_part('day', bucket) - 1 AS day, device, n FROM iot.r_1h ORDER BY 1, 2";
+        assert_eq!(query(&store, stored).await, "|0|1|1|\n|0|2|1|\n|1|1|1|\n|2|1|1|", "{case}");
+
+        let delete = foreign::rewrite(&client, &store.lake(), &oldest, &left).await;
+        // The catalog refuses that for a table with rollups.
+        foreign::commit_past_the_catalog(&store.lake(), &delete).await;
+        let table = append(&store.lake().table("iot.r").await.unwrap(), &[(3 * DAY, 1, 1.0)]).await.unwrap();
+        if went_back {
+            let back_to = table.metadata().current_snapshot_id();
+            let current = append(&table, &[(4 * DAY, 1, 1.0)]).await.unwrap().metadata().current_snapshot_id();
+            let mut gone = older_snapshots(&store).await;
+            gone.retain(|id| Some(*id) != back_to);
+            gone.extend(current);
+            let commit = json!({"requirements": [requirement_main(current)], "updates": [
+                {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": back_to},
+                {"action": "remove-snapshots", "snapshot-ids": gone},
+            ]});
+            let (status, answer) = client.post(TABLE, &commit).await;
+            assert_eq!(status, 200, "{case}: {answer}");
+        } else {
+            expire_all(&store, &client).await;
+        }
+
+        let table = store.lake().table("iot.r").await.unwrap();
+        assert_eq!(table.metadata().snapshots().count(), 1, "{case}");
+        table.maintain(MaintainOptions::default()).await.unwrap();
+        let first = if left.is_empty() { "" } else { "|0|1|1|\n" };
+        assert_eq!(query(&store, stored).await, format!("{first}{NEXT_DAYS}"), "{case}");
+        let record: Value = serde_json::from_str(&table.metadata().properties()[property::CHANGED_ROWS]).unwrap();
+        let changes = record["changes"].as_array().unwrap_or_else(|| panic!("{case}: {record}"));
+        let times: Vec<_> =
+            changes.iter().map(|c| [&c["time"]["start"], &c["time"]["end"]].map(Value::as_i64)).collect();
+        let first_day =
+            |time: &Option<i64>| time.is_some_and(|ms| (0..=DAY).contains(&(ms - T0 / 1000).div_euclid(1000)));
+        assert!(!times.is_empty() && times.iter().flatten().all(first_day), "{case}: {record}");
+    }
+}
+
 /// An engine replaces all rows. As after a rollback, the batches of the old rows aren't in the table any more, by their
 /// ids and by their numbers, whenever the snapshots before expire.
 #[tokio::test]
@@ -178,6 +234,89 @@ async fn batches_whose_rows_were_replaced_can_be_sent_again() {
         assert_eq!(written_again(&store, &table, &["a", "b", "n1", "n2"]).await, [""; 0], "{expires}");
         let there = if expires == "after" { 6 } else { 5 };
         assert_eq!(rows(&store).await.lines().count(), there, "{expires}");
+    }
+}
+
+/// Who expires the snapshots from before all rows were replaced.
+#[derive(Clone, Copy, Debug)]
+enum Expires {
+    /// Timelake's own maintenance.
+    Timelake,
+    /// A program that writes to the bucket itself, as PyIceberg does with a catalog of its own. It writes no records.
+    Program,
+}
+
+/// A program that writes to the bucket itself replaces all rows, and the snapshots from before expire before a rollup is
+/// refreshed, or a batch is sent again. Queries on the table never count the old rows, and the batches that brought
+/// them are written again.
+///
+/// If Timelake expires them, it writes down that they are out of the history. If the program does, nothing tells any more
+/// why the rows are gone. If the day has fewer rows than the rollup counted, a retention can have dropped it before the
+/// others came, so its buckets stay, and the refresh says so. With as many rows, all buckets are computed again.
+///
+/// A limitation, not the wanted answer: once the snapshot that replaced the rows is gone too, the batches that were in the
+/// record of ids before count as sent, though their rows are gone. The table looks as after any expiry then.
+#[tokio::test]
+async fn rows_that_were_replaced_and_expired_are_gone() {
+    let as_many = [(120, 3, 7.0), (240, 1, 7.0)];
+    let cases = [Expires::Timelake, Expires::Program].into_iter().flat_map(|e| [(e, false), (e, true)]);
+    for ((expires, twice), new) in cases.flat_map(|case| [(case, &as_many[..1]), (case, &as_many[..])]) {
+        let case = format!("{expires:?}, twice: {twice}, new rows: {}", new.len());
+        let settings = [(property::SNAPSHOT_RETENTION, "0s"), (property::MIN_SNAPSHOTS, "1")];
+        let (table, store, client) = table_with(&settings).await;
+        let (table, _) = send(&table, &["a", "n1"], 1).await;
+        send(&table, &["b", "n2"], 2).await;
+        // The table has a record of batch ids then.
+        expire_all(&store, &client).await;
+        let rollup = "CREATE MATERIALIZED ROLLUP iot.r_1m AS SELECT device, time_bucket(INTERVAL '1 minute', time) AS \
+                      bucket, count(*) AS n FROM iot.r GROUP BY device, bucket";
+        query(&store, rollup).await;
+        timelake::flush().await;
+        let replace = foreign::replace(&client, &store.lake(), new).await;
+        foreign::commit_past_the_catalog(&store.lake(), &replace).await;
+
+        let expire = async || match expires {
+            Expires::Timelake => {
+                let table = store.lake().table("iot.r").await.unwrap();
+                let options = MaintainOptions { rollups: RollupRefresh::Never, ..MaintainOptions::default() };
+                assert!(table.maintain(options).await.unwrap().1.snapshots_expired > 0, "{case}");
+            }
+            Expires::Program => {
+                let removal = removal(&older_snapshots(&store).await);
+                foreign::commit_past_the_catalog(&store.lake(), &removal).await;
+            }
+        };
+        expire().await;
+        let mut want = if new.len() == 1 { "|3|2|1|" } else { "|1|4|1|\n|3|2|1|" }.to_string();
+        if twice {
+            send(&store.lake().table("iot.r").await.unwrap(), &["c"], 180).await;
+            expire().await;
+            want += "\n|180|3|1|";
+        }
+        assert_eq!(store.lake().table("iot.r").await.unwrap().metadata().snapshots().count(), 1, "{case}");
+
+        let minutes = "SELECT device, date_part('minute', bucket) AS minute, n";
+        let counts = format!(
+            "{minutes} FROM (SELECT device, time_bucket(INTERVAL '1 minute', time) AS bucket, count(*) AS n FROM iot.r \
+             GROUP BY device, bucket) ORDER BY 1, 2"
+        );
+        assert_eq!(query(&store, &counts).await, want, "{case}, before the refresh");
+        let newest = store.lake().table("iot.r").await.unwrap();
+        let (_, report) = newest.maintain(MaintainOptions::default()).await.unwrap();
+        assert_eq!(query(&store, &counts).await, want, "{case}, after the refresh");
+        let by_program = matches!(expires, Expires::Program);
+        let kept = by_program && !twice && new.len() == 1;
+        assert_eq!(report.partitions_taken_for_dropped.len(), usize::from(kept), "{case}: {report:?}");
+        let stored = query(&store, &format!("{minutes} FROM iot.r_1m ORDER BY 1, 2")).await;
+        assert_eq!(stored, if kept { "|1|0|1|\n|2|0|1|" } else { &want }, "{case}, in the rollup");
+
+        let table = store.lake().table("iot.r").await.unwrap();
+        assert_eq!(table.batch_number("n"), None, "{case}");
+        // The snapshot of "a" and "n1" had expired before the rows were replaced. That they count as sent is the
+        // limitation.
+        for (id, device, in_record) in [("a", 1, true), ("b", 2, false), ("n1", 4, true), ("n2", 5, false)] {
+            assert_eq!(send(&table, &[id], device).await.1, by_program && twice && in_record, "{case}: {id}");
+        }
     }
 }
 

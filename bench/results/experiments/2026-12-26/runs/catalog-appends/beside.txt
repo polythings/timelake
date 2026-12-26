@@ -1,0 +1,46 @@
+16 clients, 1 catalogs --rebase-appends none, beside them: maintain, writer
+  appends: 25, p50 34448 ms, p90 50851 ms, max 52005 ms, 0.5 a second, each row once
+  answers: {'409': 923, 'gave up': 176, '200': 25}, version 237
+  maintain: 6, p50 2151 ms, p90 4185 ms, max 4185 ms, {'done': 6}
+  writer: 171, p50 200 ms, p90 352 ms, max 1618 ms, {'done': 171}
+16 clients, 1 catalogs -o timelake_commit_requests=off, beside them: maintain, writer
+  appends: 709, p50 893 ms, p90 1663 ms, max 2477 ms, 15.4 a second, each row once
+  answers: {'200': 709}, version 268
+  maintain: 2, p50 18743 ms, p90 35889 ms, max 35889 ms, {'done': 2}
+  writer: 26, p50 215 ms, p90 776 ms, max 40129 ms, {'done': 26}
+16 clients, 1 catalogs , beside them: maintain, writer
+  appends: 664, p50 899 ms, p90 1462 ms, max 4611 ms, 14.5 a second, each row once
+  answers: {'200': 664}, version 184
+  maintain: 5, p50 3700 ms, p90 4598 ms, max 4598 ms, {'done': 5}
+  writer: 49, p50 246 ms, p90 3122 ms, max 3698 ms, {'done': 49}
+16 clients, 1 catalogs --rebase-appends none, beside them: maintain, writer
+  appends: 22, p50 40378 ms, p90 54912 ms, max 56785 ms, 0.4 a second, each row once
+  answers: {'409': 834, 'gave up': 157, '200': 22}, version 206
+  maintain: 6, p50 1484 ms, p90 4757 ms, max 4757 ms, {'done': 6}
+  writer: 149, p50 246 ms, p90 430 ms, max 1814 ms, {'done': 149}
+16 clients, 1 catalogs -o timelake_commit_requests=off, beside them: maintain, writer
+  appends: 636, p50 1043 ms, p90 1341 ms, max 3196 ms, 13.8 a second, each row once
+  answers: {'200': 636}, version 238
+  maintain: 2, p50 18982 ms, p90 35780 ms, max 35780 ms, {'done': 2}
+  writer: 19, p50 303 ms, p90 3707 ms, max 32603 ms, {'done': 19}
+16 clients, 1 catalogs , beside them: maintain, writer
+  appends: 551, p50 1290 ms, p90 1724 ms, max 2564 ms, 12.1 a second, each row once
+  answers: {'200': 551}, version 143
+  maintain: 5, p50 4644 ms, p90 5256 ms, max 5256 ms, {'done': 5}
+  writer: 27, p50 914 ms, p90 4166 ms, max 4856 ms, {'done': 27}
+16 clients, 1 catalogs -o timelake_commit_requests=off, beside them: maintain
+  appends: 613, p50 1150 ms, p90 1532 ms, max 2587 ms, 13.2 a second, each row once
+  answers: {'200': 613}, version 237
+  maintain: 1, p50 43489 ms, p90 43489 ms, max 43489 ms, {'Error: commit conflict: iot.readings: gave up after 10 attempts\n': 1}
+16 clients, 1 catalogs , beside them: maintain
+  appends: 631, p50 1059 ms, p90 1470 ms, max 2307 ms, 13.9 a second, each row once
+  answers: {'200': 631}, version 196
+  maintain: 5, p50 4682 ms, p90 5552 ms, max 5552 ms, {'done': 5}
+16 clients, 1 catalogs -o timelake_commit_requests=off, beside them: writer
+  appends: 685, p50 986 ms, p90 1370 ms, max 1852 ms, 14.9 a second, each row once
+  answers: {'200': 685}, version 261
+  writer: 20, p50 287 ms, p90 868 ms, max 40456 ms, {'done': 20}
+16 clients, 1 catalogs , beside them: writer
+  appends: 693, p50 692 ms, p90 1140 ms, max 10596 ms, 15.2 a second, each row once
+  answers: {'200': 693}, version 221
+  writer: 76, p50 203 ms, p90 2431 ms, max 2911 ms, {'done': 76}

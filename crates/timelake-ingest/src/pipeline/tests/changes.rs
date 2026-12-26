@@ -7,6 +7,15 @@ use serde_json::{Value, json};
 use super::*;
 use crate::config::WhenReplaced;
 
+/// Permits for all commits that are left.
+const MANY: usize = 1_000;
+
+/// Starts to commit what the pipeline holds.
+fn flush(pipeline: &Pipeline) -> tokio::task::JoinHandle<Result<(), WaitError>> {
+    let pipeline = pipeline.clone();
+    tokio::spawn(async move { pipeline.flush().await })
+}
+
 /// The directory of `iot.<table>`.
 fn directory(dir: &TempDir, table: &str) -> PathBuf {
     dir.path().join("iot").join(table)
@@ -37,6 +46,10 @@ pub(super) async fn alter_fields(dir: &TempDir, change: impl FnOnce(&mut Vec<Val
         metadata["last-column-id"] = json!(100);
     })
     .await;
+}
+
+pub(crate) async fn drop_column(dir: &TempDir, column: &str) {
+    alter_fields(dir, |fields| fields.retain(|field| field["name"] != column)).await;
 }
 
 /// Records are read into the table's new columns from the next commit on.
@@ -128,36 +141,142 @@ async fn a_new_column_can_be_used_once_a_batch_is_acknowledged() {
     assert_eq!((done.rows, done.rejected), (1, 0), "{done:?}");
 }
 
-/// Buffered rows with a value for a column that is gone can't be committed, however often it is
-/// tried. Their senders aren't told that they were, and the next records are judged by the new
-/// schema after a restart.
+/// A column is dropped while a batch with a value for it is written, together with one that has none. Only the first one
+/// goes back to its sender, also if both share an id in the table, and the pipeline goes on. Sent again, the value is
+/// what any other field without a column is.
 #[tokio::test]
-async fn a_dropped_column_stops_the_pipeline_instead_of_stalling_it() {
+async fn a_batch_with_a_value_for_a_dropped_column_is_read_again() {
+    for (unknown_fields, has_ids, expected) in
+        [("reject", true, (1, 1)), ("ignore", true, (2, 0)), ("ignore", false, (2, 0))]
+    {
+        let dir = TempDir::new().unwrap();
+        let input = format!("inputs: [{{type: push, name: push, decode: {{unknown_fields: {unknown_fields}}}}}]\n");
+        let columns = "time:timestamptz, device:string, value:double, extra:double";
+        let permits = Arc::new(Semaphore::new(0));
+        let fault = Fault::HangUntilPermitted(permits.clone());
+        let (pipeline, table) = start_faulty(&dir, with_columns(&dir, &input, columns, "device"), fault).await;
+        let with_extra = record("a", 1).replace('}', r#", "extra": 5}"#);
+        let named = |batch: Batch, id: &str| if has_ids { batch.with_id(id) } else { batch };
+        let batch = || named(ndjson(&[with_extra.clone(), record("a", 2)]), "1");
+        let [first, other] = [batch(), named(ndjson(&[record("b", 1)]), "2")].map(|b| pipeline.push(b).unwrap());
+        let flush = flush(&pipeline);
+        table.attempted(1).await;
+        drop_column(&dir, "extra").await;
+        permits.add_permits(MANY);
+        tokio::time::timeout(SOON, flush).await.expect("the pipeline stalls").unwrap().unwrap();
+        assert_eq!(first.committed().await, Err(WaitError::SchemaChanged));
+        assert_eq!((other.committed().await.unwrap().rows, stored(&dir).await), (1, 1));
+        assert_eq!((pipeline.stats().returned, pipeline.stats().failing), (1, None));
+
+        let done = commit(&pipeline, batch()).await;
+        assert_eq!((done.rows, done.rejected, done.duplicate), (expected.0, expected.1, false), "{unknown_fields}");
+        assert!(done.rejections.iter().all(|rejection| rejection.reason.contains("\"extra\"")), "{done:?}");
+        assert_eq!((stored(&dir).await, pipeline.stats().returned), (1 + expected.0 as u64, 1));
+        pipeline.close(LONG).await.unwrap();
+    }
+}
+
+/// A column is added and another one gets wider while a batch is written. Its rows still fit.
+#[tokio::test]
+async fn a_new_and_a_wider_column_send_nothing_back() {
+    let dir = TempDir::new().unwrap();
+    let permits = Arc::new(Semaphore::new(0));
+    let config = with_columns(&dir, "", "time:timestamptz, device:string, value:float", "device");
+    let (pipeline, table) = start_faulty(&dir, config, Fault::HangUntilPermitted(permits.clone())).await;
+    let receipt = pipeline.push(ndjson(&[record("a", 1)]).with_id("1")).unwrap();
+    let flush = flush(&pipeline);
+    table.attempted(1).await;
+    alter_type(&dir, "value", "double").await;
+    alter_fields(&dir, |fields| {
+        fields.push(json!({"id": 100, "name": "note", "required": false, "type": "string"}));
+    })
+    .await;
+    permits.add_permits(MANY);
+    tokio::time::timeout(SOON, flush).await.expect("the pipeline stalls").unwrap().unwrap();
+    assert_eq!(receipt.committed().await.unwrap().rows, 1);
+    let stats = pipeline.stats();
+    assert_eq!((stored(&dir).await, stats.returned, stats.failures), (1, 0, 0));
+}
+
+/// Another program changes the schema and takes that back before the pipeline has looked at it. The rows fit what the
+/// table has now, so they are appended once more.
+#[tokio::test]
+async fn a_schema_that_is_back_sends_nothing_back() {
+    let dir = TempDir::new().unwrap();
+    let (pipeline, table) = open_faulty(&dir, "", Fault::UnfitOnce).await;
+    assert_eq!(commit(&pipeline, ndjson(&[record("a", 1)]).with_id("1")).await.rows, 1);
+    let stats = pipeline.stats();
+    assert_eq!((stored(&dir).await, stats.returned, stats.failures, stats.failing), (1, 0, 1, None));
+    table.attempted(2).await;
+}
+
+/// The commit of a batch lands, its answer gets lost, and then a column is dropped. The batch is in the table, so it
+/// doesn't go back.
+#[tokio::test]
+async fn a_batch_that_landed_before_a_column_was_dropped_is_acknowledged() {
+    let dir = TempDir::new().unwrap();
+    let permits = Arc::new(Semaphore::new(0));
+    let (pipeline, table) = open_faulty(&dir, "", Fault::UnknownUntilPermitted(permits.clone())).await;
+    let receipt = pipeline.push(ndjson(&[record("a", 1)]).with_id("1")).unwrap();
+    let flush = flush(&pipeline);
+    drop(tokio::time::timeout(SOON, table.reached.acquire()).await.expect("nothing lands").unwrap());
+    drop_column(&dir, "value").await;
+    permits.add_permits(1);
+    tokio::time::timeout(SOON, flush).await.expect("the pipeline stalls").unwrap().unwrap();
+    let done = receipt.committed().await.unwrap();
+    assert_eq!((done.rows, done.duplicate, stored(&dir).await), (1, false, 1));
+    // The next one is read into the new schema.
+    assert_eq!(commit(&pipeline, ndjson(&[record("a", 2)])).await.rejected, 1);
+}
+
+/// Rows that were read before a column was dropped, and that have a value for it, never fit the table again, however
+/// often that is tried. Their senders aren't told that they were stored.
+#[tokio::test]
+async fn rows_that_wait_while_a_column_is_dropped_go_back() {
     let dir = TempDir::new().unwrap();
     // One batch in each commit.
     let (lake, config) = (lake(&dir), config(&dir, ""));
     let table = open_table(&lake, &config.outputs.table).await.unwrap();
     let (destination, counters) =
         (Arc::new(Watched::new(&table)), Arc::new(Counters::new(&config.name, config.limits.max_commits_behind)));
-    let pipeline = Pipeline::start(&lake, config.clone(), &table, destination, counters).await.unwrap();
+    let pipeline = Pipeline::start(&lake, config, &table, destination, counters).await.unwrap();
     commit(&pipeline, ndjson(&[record("a", 1)])).await;
-    alter_fields(&dir, |fields| fields.retain(|f| f["name"] != "value")).await;
+    drop_column(&dir, "value").await;
     // The first commit learns of the new schema, and the second one's rows don't fit it.
     let batches = [2, 3].map(|s| ndjson(&[record("a", s)]).with_id(s.to_string()));
     let [first, second] = batches.map(|b| pipeline.push(b).unwrap());
     let flushed = tokio::time::timeout(SOON, pipeline.flush()).await.expect("the pipeline stalls");
-    assert_eq!(flushed, Err(WaitError::Stopped));
+    assert_eq!(flushed, Ok(()));
     assert_eq!(first.committed().await.unwrap().rows, 1);
-    assert_eq!(second.committed().await, Err(WaitError::Stopped));
-    assert_eq!(pipeline.push(ndjson(&[record("a", 4)])).unwrap_err(), PushError::Closed);
-    let failing = pipeline.stats().failing.unwrap();
-    let closed = pipeline.close(LONG).await.unwrap_err().to_string();
-    assert!(failing.contains("value") && closed.contains("value"), "{failing} / {closed}");
-    assert_eq!((stored(&dir).await, pipeline.stats().held_batches), (2, 0));
-
-    let restarted = Pipeline::open(config).await.unwrap();
-    let done = commit(&restarted, ndjson(&[record("a", 3), r#"{"time": "2026-01-01T00:00:03Z"}"#.into()])).await;
+    assert_eq!(second.committed().await, Err(WaitError::SchemaChanged));
+    let stats = pipeline.stats();
+    assert_eq!((stored(&dir).await, stats.returned, stats.held_batches, stats.failures), (2, 1, 0, 0));
+    assert_eq!(stats.failing, None);
+    let without = r#"{"time": "2026-01-01T00:00:04Z", "device": "a"}"#;
+    let done = commit(&pipeline, ndjson(&[record("a", 3), without.into()]).with_id("3")).await;
     assert_eq!((done.rows, done.rejected), (1, 1), "{done:?}");
+}
+
+/// Rows that were read before a column was dropped are committed if they have no value for it.
+#[tokio::test]
+async fn a_dropped_column_without_values_stops_nothing() {
+    let dir = TempDir::new().unwrap();
+    // One batch in each commit.
+    let config = with_columns(&dir, "", "time:timestamptz, device:string, value:double, extra:double", "device");
+    let table = open_table(&lake(&dir), &config.outputs.table).await.unwrap();
+    let (destination, counters) =
+        (Arc::new(Watched::new(&table)), Arc::new(Counters::new(&config.name, config.limits.max_commits_behind)));
+    let pipeline = Pipeline::start(&lake(&dir), config, &table, destination, counters).await.unwrap();
+    commit(&pipeline, ndjson(&[record("a", 1)])).await;
+    drop_column(&dir, "extra").await;
+    // The first commit learns of the new schema, and all rows were read into the old one.
+    let receipts = [2, 3, 4].map(|s| pipeline.push(ndjson(&[record("a", s)]).with_id(s.to_string())).unwrap());
+    tokio::time::timeout(SOON, pipeline.flush()).await.expect("the pipeline stalls").unwrap();
+    for receipt in receipts {
+        assert_eq!(receipt.committed().await.unwrap().rows, 1);
+    }
+    let stats = pipeline.stats();
+    assert_eq!((stored(&dir).await, stats.failures, stats.failing), (4, 0, None));
 }
 
 /// Rows for a table that is gone have nowhere to go, and one created again under its name may be for
@@ -188,8 +307,8 @@ async fn a_dropped_table_stops_the_pipeline() {
     }
 }
 
-/// With the option, waiting and later batches go into the new table. It doesn't know the ids of the
-/// old one, and rows that don't fit it still stop the pipeline.
+/// With the option, waiting and later batches go into the new table. It doesn't know the ids of the old one, and a batch
+/// whose rows don't fit it has to be sent again.
 #[tokio::test]
 async fn a_pipeline_can_go_on_with_a_table_created_again() {
     let going_on = |dir: &TempDir| {
@@ -215,10 +334,11 @@ async fn a_pipeline_can_go_on_with_a_table_created_again() {
     other.outputs.table.create.as_mut().unwrap().schema = "time:timestamptz, device:string, level:double".into();
     Pipeline::open(other).await.unwrap().close(LONG).await.unwrap();
     let flushed = tokio::time::timeout(SOON, pipeline.flush()).await.expect("the pipeline stalls");
-    assert_eq!((flushed, waiting.committed().await), (Err(WaitError::Stopped), Err(WaitError::Stopped)));
-    let failing = pipeline.stats().failing.unwrap();
-    assert!(failing.contains("buffered rows don't fit it") && failing.contains("value"), "{failing}");
-    assert_eq!(stored(&dir).await, 0);
+    assert_eq!((flushed, waiting.committed().await), (Ok(()), Err(WaitError::SchemaChanged)));
+    let level = record("a", 3).replace("value", "level");
+    let done = commit(&pipeline, ndjson(&[record("a", 3), level])).await;
+    assert_eq!((done.rows, done.rejected, stored(&dir).await), (1, 1, 1), "{done:?}");
+    assert_eq!(pipeline.stats().failing, None);
 }
 
 /// The configuration has to work with the table as it is, not only as it was at the start. What was
@@ -361,7 +481,7 @@ async fn a_dead_letter_table_may_be_a_time_series() {
     assert_eq!(count(&dir, "SELECT count(*) FROM iot.r_dead_letter WHERE payload = 'bad'").await, 1);
 }
 
-fn with_columns(dir: &TempDir, more: &str, columns: &str, key: &str) -> Config {
+pub(super) fn with_columns(dir: &TempDir, more: &str, columns: &str, key: &str) -> Config {
     let mut config = config(dir, more);
     let create = config.outputs.table.create.as_mut().unwrap();
     (create.schema, create.series_key) = (columns.into(), vec![key.into()]);
