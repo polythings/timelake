@@ -98,9 +98,10 @@ missing.
 | 30 | [Files are split among cores only from 10 MiB on](0030-file-splits-ten-mebibytes.md) | Accepted | 2026-10-21 | Medium | Partly |
 | 31 | [Queries for the newest rows read the newest partitions first, more of them at a time](0031-newest-first.md) | Accepted | 2026-12-24 | High | None |
 | 32 | [The reader has a table provider of its own, not iceberg-datafusion](0032-own-table-provider.md) | Accepted | 2026-10-20 | Medium | None |
-| 37 | [The version hint only goes up](0037-hint-only-goes-up.md) | Accepted | 2026-12-26 | High | None |
+| 37 | [The version hint only goes up](0037-hint-only-goes-up.md) | Accepted | 2026-12-26 | High | In the repository |
 | 39 | [On R2 and Google Cloud Storage, a process overwrites the hint and the head at most once a second](0039-one-overwrite-a-second.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 43 | [Customers share a table, with the customer first in the series key](0043-customer-first-in-the-key.md) | Accepted | 2026-12-26 | Medium | In the repository |
+| 52 | [A batch that doesn't fit a changed table is read again](0052-batches-read-again.md) | Accepted | 2026-12-26 | Medium | None |
 
 <!-- decisions:end -->
 

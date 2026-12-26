@@ -1,5 +1,8 @@
 # Experiments of 2026-12-26: many TypeScript writers on S3, and requests that weren't counted (#585)
 
+Also of this day: [writers from Python](writers.md), [many processes](many-processes.md), [one write a second to an
+object](overwrites.md), and [a version hint that only goes up](hint.md).
+
 ## Writers from TypeScript on one table
 
 `TableWriter` of `@timelake/client`, 0.7.0 against main at [a467aa747](https://github.com/polythings/timelake/commit/a467aa747)
