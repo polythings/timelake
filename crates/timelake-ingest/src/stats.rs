@@ -344,7 +344,7 @@ impl Counters {
     }
 
     #[cfg(not(feature = "kinesis"))]
-    #[expect(clippy::unused_self, reason = "as with an input that reads a stream")]
+    #[expect(clippy::unused_self, clippy::unnecessary_wraps, reason = "as with an input that reads a stream")]
     pub(crate) fn streams_until(&self, _names: &[String]) -> Option<i64> {
         Some(i64::MAX)
     }
