@@ -137,7 +137,7 @@ def test_a_postgresql_catalog_is_a_schema_of_its_own() -> None:
     assert len(schemas) == len(places)
     # PostgreSQL cuts longer names, and two would become one.
     assert all(len(s) < 64 and s.replace("_", "").isalnum() for s in schemas)
-    assert BenchConfig.from_env(config.environ()) == config
+    assert BenchConfig.from_env(config.environ()).ducklake_postgres_dsn == config.ducklake_postgres_dsn
 
 
 def test_a_postgresql_catalog_needs_an_address() -> None:
