@@ -283,11 +283,9 @@ makes the one conditional write of `vN+1.metadata.json`. The version hint is upd
 another process committed in the meantime, the late one put the older number back, until the table's next commit.
 Timelake's readers noticed. DuckDB counted 1 row of 2, and failed once that version's file was gone. Now the hint is
 read first, and replaced only if it is unchanged (`If-Match`), as the head is, with up to five tries. One that names a
-later version stays, unless a table that was dropped without a marker left it. That is 1 GET more for each commit, in
-the background.
-
-- Considered: remembering the `ETag` of this process's last hint, and trying with it first. That saves a single writer
-  the GET, about 0.6% of what an append costs on S3, for more code.
+later version stays, unless a table that was dropped without a marker left it. A lake object remembers the `ETag` of the
+hint that it wrote last, and tries with that first. So a single writer reads its table's hint once, and each commit after
+one of another process takes a GET more, in the background. Nobody waits for it.
 - The shared writer has no such write (#589).
 
 ### How long a writer keeps trying (2026-12-25)

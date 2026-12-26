@@ -155,7 +155,7 @@ async fn write_if_newer(table: &Table, uri: &str, bytes: Bytes) -> Result<()> {
             return Ok(());
         }
         let expected = stored.map(|(_, stored)| stored);
-        if storage.write_versioned(uri, bytes.clone(), expected).await? == VersionedWrite::Written {
+        if storage.write_versioned(uri, bytes.clone(), expected).await? != VersionedWrite::Changed {
             break;
         }
     }
