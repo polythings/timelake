@@ -130,6 +130,19 @@
     "issues": [557, 563, 592, 611]
   },
   {
+    "number": 11,
+    "slug": "0011-one-commit-for-waiting-appends",
+    "title": "Appends of one process that wait for each other go into one commit",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "Appends that wait for each other in one process go into one commit by default. With 8 threads that append without a pause, the table takes 28 appends a second instead of 9, for a third of the requests. The cost: a snapshot can have the rows of several appends, so a rollback takes out all of them, and `rows_of_append` can't tell them apart. `one-by-one` keeps one snapshot for each append.",
+    "specs": [2],
+    "issues": [563, 621]
+  },
+  {
     "number": 12,
     "slug": "0012-commit-timeout",
     "title": "A writer gives up after a time, not after a number of attempts",

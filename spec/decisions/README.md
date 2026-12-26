@@ -76,6 +76,7 @@ missing.
 | 8 | [Every commit looks at the list of versions before it reports success](0008-list-after-each-commit.md) | Accepted | 2026-12-23 | High | Partly |
 | 9 | [Commits of one process wait in a queue instead of racing](0009-commit-queue.md) | Accepted | 2026-12-25 | High | Partly |
 | 10 | [Processes that write to one table don't take turns, and don't commit each other's appends](0010-no-turns-between-processes.md) | Rejected | 2026-12-26 | Medium | Partly |
+| 11 | [Appends of one process that wait for each other go into one commit](0011-one-commit-for-waiting-appends.md) | Accepted | 2026-12-26 | High | Partly |
 | 12 | [A writer gives up after a time, not after a number of attempts](0012-commit-timeout.md) | Accepted | 2026-12-25 | Medium | None |
 | 13 | [Timelake has a commit layer of its own on iceberg-rust's types](0013-own-commit-layer.md) | Accepted | 2026-10-11 | High | None |
 | 14 | [Ids of batches are in files of their own, not in the table's metadata](0014-batch-ids-in-files.md) | Accepted | 2026-12-25 | Medium | None |

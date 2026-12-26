@@ -13,7 +13,7 @@ issues: [26, 39, 312, 518]
 
 **Done** · updated 2026-12-25 · versions 0.1.0, 0.2.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 3](0003-object-store-catalog.md), [spec 11](0011-appends.md)
-· decision records: [Every commit looks at the list of versions before it reports success](decisions/0008-list-after-each-commit.md), [Commits of one process wait in a queue instead of racing](decisions/0009-commit-queue.md), [Processes that write to one table don't take turns, and don't commit each other's appends](decisions/0010-no-turns-between-processes.md), [A writer gives up after a time, not after a number of attempts](decisions/0012-commit-timeout.md), [Timelake has a commit layer of its own on iceberg-rust's types](decisions/0013-own-commit-layer.md), [Ids of batches are in files of their own, not in the table's metadata](decisions/0014-batch-ids-in-files.md), [The version hint only goes up](decisions/0037-hint-only-goes-up.md)
+· decision records: [Every commit looks at the list of versions before it reports success](decisions/0008-list-after-each-commit.md), [Commits of one process wait in a queue instead of racing](decisions/0009-commit-queue.md), [Processes that write to one table don't take turns, and don't commit each other's appends](decisions/0010-no-turns-between-processes.md), [Appends of one process that wait for each other go into one commit](decisions/0011-one-commit-for-waiting-appends.md), [A writer gives up after a time, not after a number of attempts](decisions/0012-commit-timeout.md), [Timelake has a commit layer of its own on iceberg-rust's types](decisions/0013-own-commit-layer.md), [Ids of batches are in files of their own, not in the table's metadata](decisions/0014-batch-ids-in-files.md), [The version hint only goes up](decisions/0037-hint-only-goes-up.md)
 
 ## Summary
 
@@ -295,6 +295,17 @@ hint that it wrote last, and tries with that first. So a single writer reads its
 one of another process takes a GET more, in the background. Nobody waits for it.
 - The shared writer has no such write (#589).
 
+**A host that stops a process between calls,** as AWS Lambda does, stops these writes too. With the storage option
+`timelake_background_writes=off`, a commit waits for them, at most for `commit-timeout`, and succeeds in any case:
+`Table::unwritten` names what isn't written, and Python warns. `flush` waits for all that a process still writes, and
+returns the same. `on` stays the default, since `off` costs time in each commit and gives readers of Timelake nothing.
+
+Tried on S3 with processes that were stopped (SIGSTOP) as soon as `append` had returned. With `on`, the hint was behind on
+each of 11 tables during the stop, and with `off` on none of 11. After at least 8 seconds, the process went on, and both
+were written. After 17 minutes, the requests of 4 processes out of 6 had failed. The hint of 2 tables stayed behind until
+the next commit; for the other 2, another process had committed meanwhile. No late write replaced a newer hint, and all
+rows were there each time.
+
 ### How long a writer keeps trying (2026-12-25)
 
 Only one writer can commit the version after N. One that lost waits 5 to 50 ms for each attempt so far, at most ten times
@@ -320,6 +331,12 @@ gave up had only been unlucky ten times, and its caller had to send the rows aga
   and one that shrinks again after four attempts. None was better by more than two rounds of the same shape differ, and
   each sent more requests in at least three of four cases
   ([#557](https://github.com/polythings/timelake/issues/557) has the numbers). So the wait stays as it is.
+- Also considered for many processes on one table, in the simulation with 8 of them
+  ([#592](https://github.com/polythings/timelake/issues/592) has the numbers). The goal was a longest append below 10
+  seconds, and no fewer appends in all. A pause of the winner, and tickets for those that lost, cost a quarter to two
+  fifths of the appends. Taking in the finished files of those that lost gives about a third more, but the longest append
+  still takes 15 seconds, the median is five times higher, and somebody has to remove what is left lying. So nothing is
+  built, and the docs advise few processes with several writers in each, whose appends share a commit.
 
 ### What a lost attempt leaves to the next one (2026-12-25)
 
@@ -377,7 +394,8 @@ each starts from the newest version that the lake object has seen.
   no commit fails that wouldn't have failed without the queue. The error of one that loses then says how long it waited.
 - **A commit that ends** in any way (an error, a panic, or cancelled by its caller) gives its turn back.
 - **A queue that doesn't move for 5 seconds:** the next one gets the turn, and the others keep their places. The commit
-  that held them up races with them then. A commit loses its place if its runtime hasn't run for 6 seconds, or each of
+  that held them up races with them then. Behind a commit of several appends that is slow it takes 7 seconds: the turn
+  comes to the first of them, who looks for 2 more whether the commit still moves. That counts for all of them. A commit loses its place if its runtime hasn't run for 6 seconds, or each of
   those would hold up the queue once more. The commit with the turn may be slow, keep losing to other processes, or
   belong to a runtime that nobody drives any more, as with several runtimes in one process.
 - **Not in the queue:** expiry and changes of settings and columns, which build a new version from the newest metadata
@@ -468,8 +486,13 @@ bytes, and the version, snapshot, and attempts of the commit.
 - **If the commit fails** for a reason that isn't a lost race, nothing of it is in the table, and each append goes on
   alone, so that each gets the error that is its own. They keep their places in the queue: they go on in their old
   order, and before the appends that came after them. Otherwise the older of two rows with the same key could be
-  committed last, and count, or a numbered batch come after the next one of its input, and be left out. If the outcome isn't known, it isn't known for each, and nothing
-  is deleted.
+  committed last, and count, or a numbered batch come after the next one of its input, and be left out. If the outcome
+  isn't known, it isn't known for each, and nothing is deleted.
+- **A slow commit has no places to go back to.** If it was overtaken after 7 seconds and fails later, its appends go to
+  the end of the queue. Keeping the places wouldn't keep the order either: the append that overtook them is in the table
+  by then, as it is when the slow commit succeeds. So whoever needs an order waits for one append before making the next
+  ([#621](https://github.com/polythings/timelake/issues/621)). Rows have an insertion time by default, from before the
+  commit, so the later of two rows counts also then.
 - **After a lost race** the appends try again together, but for those whose `commit-timeout` is up: they get their error.
 - **The summary** has the ids of all batches (in one file, if they are several) and the properties of all, so
   `find_batches` finds each. `timelake.appends` is the number of appends, if they are several. Which rows came with which
@@ -592,3 +615,5 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 - 2026-12-25: appends that wait in the queue go into one commit (#563). `timelake_commit_queue=one-by-one` leaves each its
   own.
 - 2026-12-26: the version hint is written only if it is unchanged, so it never goes back to an older version (#588).
+- 2026-12-26: a commit can wait for its version hint and head (`timelake_background_writes=off`), for AWS Lambda.
+- 2026-12-26: nothing is added for many processes that append to one table (#592).

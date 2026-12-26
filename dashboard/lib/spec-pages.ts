@@ -94,6 +94,7 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0008-list-after-each-commit": () => import("@spec/decisions/0008-list-after-each-commit.md"),
   "0009-commit-queue": () => import("@spec/decisions/0009-commit-queue.md"),
   "0010-no-turns-between-processes": () => import("@spec/decisions/0010-no-turns-between-processes.md"),
+  "0011-one-commit-for-waiting-appends": () => import("@spec/decisions/0011-one-commit-for-waiting-appends.md"),
   "0012-commit-timeout": () => import("@spec/decisions/0012-commit-timeout.md"),
   "0013-own-commit-layer": () => import("@spec/decisions/0013-own-commit-layer.md"),
   "0014-batch-ids-in-files": () => import("@spec/decisions/0014-batch-ids-in-files.md"),
