@@ -128,4 +128,5 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0060-the-catalog-plans-scans-if-asked": () => import("@spec/decisions/0060-the-catalog-plans-scans-if-asked.md"),
   "0061-the-catalog-announces-no-commits": () => import("@spec/decisions/0061-the-catalog-announces-no-commits.md"),
   "0063-newest-row-from-the-index": () => import("@spec/decisions/0063-newest-row-from-the-index.md"),
+  "0068-first-read-of-a-footer": () => import("@spec/decisions/0068-first-read-of-a-footer.md"),
 }
