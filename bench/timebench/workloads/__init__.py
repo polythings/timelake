@@ -32,6 +32,8 @@ class TableSpec:
     """None for a dimension table."""
     series_key: tuple[str, ...] = ()
     """The columns that identify one series (Timelake's series key; TimescaleDB's segment-by)."""
+    chunk: str | None = None
+    """How much time a partition covers (``day`` or ``month``), where it isn't what the system does by itself."""
     dedup: bool = False
     """Rows may arrive twice: one row per series key and time counts, where the system can keep it so."""
 
@@ -81,7 +83,7 @@ class Workload(ABC):
     default_scale: ClassVar[str]
     namespace: ClassVar[str]
     """The namespace (schema) the tables are created in."""
-    tables: ClassVar[tuple[TableSpec, ...]]
+    tables: tuple[TableSpec, ...]
     suites: ClassVar[tuple[str, ...]]
     """Query suites (``queries/<suite>``)."""
     dashboard_suite: ClassVar[str | None] = None
@@ -196,6 +198,7 @@ class Workload(ABC):
 def workloads() -> dict[str, type[Workload]]:
     """All workloads by name."""
     from timebench.workloads.iiot import Iiot
+    from timebench.workloads.tenants import Tenants
     from timebench.workloads.tsbs import TsbsDevops, TsbsIot
 
-    return {w.name: w for w in (TsbsIot, TsbsDevops, Iiot)}
+    return {w.name: w for w in (TsbsIot, TsbsDevops, Iiot, Tenants)}

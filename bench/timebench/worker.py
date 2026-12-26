@@ -13,6 +13,7 @@ What the query needs is imported before, and the answer is checked after. Settin
 from __future__ import annotations
 
 import json
+import resource
 import sys
 import time
 from functools import partial
@@ -48,8 +49,8 @@ class Job(TypedDict):
     """Repeat runs after the first run (single queries)."""
     count: NotRequired[bool]
     """Whether to count the query's requests (default: yes, where the proxy counts the system's traffic)."""
-    mode: NotRequired[Literal["client", "reads"]]
-    """A dashboard client, or a stream of reads (``reads.py``), instead of a single query."""
+    mode: NotRequired[Literal["client", "reads", "export"]]
+    """A dashboard client, a stream of reads (``reads.py``), or an export (``export.py``), not a single query."""
     queries: NotRequired[list[dict[str, str]]]
     """A client's queries (``name``, ``sql``)."""
     seconds: NotRequired[float]
@@ -81,6 +82,31 @@ class ReadResult(TypedDict):
     bytes: NotRequired[int]
     cache: NotRequired[tuple[int, int, int]]
     """Blocks the reader's cache had in memory, had on disk, and fetched."""
+
+
+class ExportJob(TypedDict):
+    """What to export, on stdin."""
+
+    select: str
+    destination: str
+    """A file: its path, or its ``s3://`` URL."""
+    format: str
+    """``parquet`` or ``csv``."""
+
+
+class ExportResult(TypedDict):
+    """What one export measured."""
+
+    began: float
+    """Epoch seconds."""
+    seconds: float
+    peak_mb: int
+    opened_mb: int
+    """The most memory before the export began, the reader open."""
+    requests: NotRequired[int]
+    kinds: NotRequired[dict[str, int]]
+    read_bytes: NotRequired[int]
+    uploaded_bytes: NotRequired[int]
 
 
 class WorkerError(RuntimeError):
@@ -265,6 +291,33 @@ def reads(job: Job, queries: list[dict[str, str]], config: BenchConfig) -> list[
     return out
 
 
+def peak_mb() -> int:
+    """The most memory that this process has had so far."""
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak // (1_000_000 if sys.platform == "darwin" else 1_000)
+
+
+def export(job: Job, what: ExportJob, config: BenchConfig) -> ExportResult:
+    """Writes the rows of a query to a file on the target."""
+    place = place_of(job, config)
+    system = systems()[job["system"]]
+    counted = system.on_s3(place.target)
+    load_libraries(system)
+    write = system.open_exporter(job["reader"], place, system.current_state(place))
+    opened = peak_mb()
+    before = config.proxy.stats() if counted else None
+    began = time.time()
+    _, seconds = Clock().timed(partial(write, what["select"], what["destination"], what["format"]))
+    out: ExportResult = {"began": began, "seconds": seconds, "peak_mb": peak_mb(), "opened_mb": opened}
+    if before:
+        after = config.proxy.stats()
+        out["requests"] = after["requests"] - before["requests"]
+        out["kinds"] = request_kinds(before, after)
+        out["read_bytes"] = after["bytes"] - before["bytes"]
+        out["uploaded_bytes"] = after.get("uploaded", 0) - before.get("uploaded", 0)
+    return out
+
+
 def main() -> None:
     """Runs one job and prints its measurements as one JSON line."""
     job: Job = json.loads(sys.argv[1])
@@ -274,6 +327,8 @@ def main() -> None:
             out: object = client(job, config)
         case "reads":
             out = reads(job, json.load(sys.stdin), config)
+        case "export":
+            out = export(job, json.load(sys.stdin), config)
         case None:
             out = single(job, sys.stdin.read(), config)
     print(json.dumps(out))
