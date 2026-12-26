@@ -186,12 +186,12 @@ class Meter:
 
     def phase(self, name: str, work: Callable[[], Phase]) -> None:
         """Runs a phase and adds what it took to what it returned. Its commits' last writes belong to it."""
-        from timelake._timelake import flush_background_writes
+        import timelake
 
         begin_peak()
         before, started = self.lake.request_stats(), time.monotonic()
         out = work()
-        flush_background_writes()
+        timelake.flush()
         seconds = out.get("seconds", time.monotonic() - started)
         after = self.lake.request_stats()
         kinds = {
