@@ -492,5 +492,18 @@
     "summary": "The batch is read again. Dropping a column is an ordinary change, and a pipeline that stands still is an outage, so it can't stop. Keeping the records would take three times the memory for every batch that waits, so a pipeline with the same limit would hold a third of the records, for something that happens a few times in a table's life. A dead letter that is made from a row has what the decoder and the processors made of the record, and not what was sent, so nobody could correct it and send it again.",
     "specs": [36],
     "issues": [701]
+  },
+  {
+    "number": 63,
+    "slug": "0063-newest-row-from-the-index",
+    "title": "The newest row of some series comes from the last-value index",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "The index answers it if every condition keeps a series' newest row or drops the whole series. The time then depends on the number of series asked for, and hardly on the history.",
+    "specs": [6],
+    "issues": [618]
   }
 ]

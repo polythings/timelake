@@ -236,6 +236,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- `SET datafusion.execution.parquet.metadata_size_hint` applies to the scans of a session that is already open. Before,
+  only the settings that a session was opened with did.
 - The TypeScript writer stored `NaN` and `Infinity` as null, without an error, since JSON has no such numbers, and an
   invalid `Date`, too. A `float` or `double` column keeps these numbers now, other columns of numbers refuse them, and an
   invalid `Date` is an error. `append` with an Arrow IPC stream was never affected.
@@ -898,6 +900,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- A query reads less from the end of each data file to get its footer: about as much as a footer takes with the table's
+  columns, row groups, and pages, and at least 64 KiB, instead of always 512 KiB (#636).
+  `datafusion.execution.parquet.metadata_size_hint` still sets the size, if it is another than DataFusion's default.
 - Rust and Python: commits that one lake object makes to the same table wait in a queue, first come, first served, and
   appends that wait there go into one commit (#563). So the threads and tasks of one process no longer race for the next
   version, and a table takes more appends a second than commits. On S3 with 8 writers in one process, each with an append
