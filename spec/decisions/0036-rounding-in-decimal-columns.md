@@ -55,6 +55,9 @@ while the decimal is smaller at the same precision and sums exactly. Rounding is
 number, once, before anything else sees the row, and with one implementation for all writers. Every append counts the values it
 changed. NaN, infinity, and numbers with too many digits stay errors. Decimals for each series aren't worth 3%.
 
+The setting binds Timelake's writers only. Other engines that write through the catalog convert by their own rules: of 200,000 made-up
+doubles with three decimals, DuckDB 2.0.1 converted 911 to another `decimal(10,2)` than this rule does.
+
 ## How sure we are
 
 High for the rule: a test compares the fast path with the decimal text on random numbers. Medium for the sizes, which depend on the data.
