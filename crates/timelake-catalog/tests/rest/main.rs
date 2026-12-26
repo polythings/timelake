@@ -8,6 +8,7 @@ mod commits;
 mod contract;
 mod creates;
 mod drops;
+mod expiry;
 mod foreign;
 mod races;
 mod read;
@@ -15,6 +16,7 @@ mod service;
 mod spec;
 mod staged;
 mod store;
+mod twice;
 
 use std::collections::HashMap;
 use std::sync::Arc;

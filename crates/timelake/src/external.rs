@@ -18,6 +18,7 @@ use timelake_format::{Contract, FormatError, INGEST_TIME_COLUMN};
 use crate::commit::publish_retrying;
 use crate::error::{Error, Result};
 use crate::lake::{Lake, metadata_of, with_key_ids};
+use crate::maintain::with_own_records;
 use crate::storage::{Storage, base_of};
 use crate::table::{Table, column_history};
 use crate::warehouse::Warehouse;
@@ -236,6 +237,9 @@ impl Table {
     /// aren't, this is an error, and nothing is written. Whether the snapshots have files that Timelake can read is for
     /// the caller to check.
     ///
+    /// If it has fewer snapshots than before, or goes back to an earlier one, the table gets the same records as after an
+    /// expiry and a rollback of Timelake's own: it still knows which batches it has.
+    ///
     /// [`Error::CommitUnknown`] means that the metadata may be in the table, so nothing it references may be deleted.
     /// After any other error it isn't there.
     pub async fn commit_metadata<R: Send + 'static>(
@@ -253,6 +257,7 @@ impl Table {
                     }
                     ControlFlow::Continue(metadata) => {
                         check(base, &metadata).await?;
+                        let metadata = with_own_records(base, metadata).await?;
                         let same_rows = metadata.current_snapshot_id() == base.metadata().current_snapshot_id();
                         let files = base.known_files().filter(|_| same_rows).cloned();
                         Ok(Some((metadata, files, ())))
