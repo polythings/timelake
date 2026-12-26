@@ -1,7 +1,7 @@
 //! An in-memory object store whose requests can be held back, and whose conditional writes of table metadata can go wrong.
 
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ use object_store::{
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use timelake::Lake;
+use timelake_format::layout::metadata_version;
 use tokio::sync::oneshot;
 
 /// What happens to conditional writes of table metadata.
@@ -75,6 +76,20 @@ pub(crate) struct FaultyStore {
     /// How long each request takes to arrive, if that is random.
     latency: Mutex<Option<StdRng>>,
     commits: AtomicUsize,
+    /// Whose requests these are.
+    process: &'static str,
+    /// What arrived so far, from all processes.
+    order: Arc<Mutex<Vec<String>>>,
+    /// The newest version of a table that this process knows of.
+    newest_seen: Arc<AtomicU64>,
+}
+
+/// The versions among `objects`, sorted.
+fn versions(objects: &[Result<ObjectMeta>]) -> Vec<u64> {
+    let mut versions: Vec<u64> =
+        objects.iter().flatten().filter_map(|object| metadata_version(object.location.as_ref())).collect();
+    versions.sort_unstable();
+    versions
 }
 
 fn gate() -> (Gate, Held) {
@@ -91,6 +106,27 @@ impl FaultyStore {
     /// Another store with what is in this one.
     pub(crate) fn fork(&self) -> Arc<Self> {
         Arc::new(Self { inner: Arc::new(self.inner.fork()), ..Self::default() })
+    }
+
+    /// This store as `process` uses it, whose name its requests have in the [`order`](Self::order).
+    pub(crate) fn used_by(&self, process: &'static str) -> Arc<Self> {
+        Arc::new(Self { inner: self.inner.clone(), order: self.order.clone(), process, ..Self::default() })
+    }
+
+    /// The requests so far, a line each, in the order in which they arrived.
+    pub(crate) fn order(&self) -> String {
+        self.order.lock().unwrap().join("\n")
+    }
+
+    /// The newest version of a table that this process knows of: from its last listing, and its requests for versions
+    /// since. After one for a version that isn't there, it is the newest at that moment. For a store with one table.
+    pub(crate) fn newest_seen(&self) -> u64 {
+        self.newest_seen.load(Ordering::SeqCst)
+    }
+
+    /// Adds a line to the order.
+    pub(crate) fn note(&self, what: &str) {
+        self.order.lock().unwrap().push(format!("{} {what}", self.process));
     }
 
     pub(crate) fn set(&self, fault: Fault) {
@@ -113,6 +149,9 @@ impl FaultyStore {
     }
 
     /// Lets each request take up to 10 ms, at random. Only for tests that pause the clock.
+    ///
+    /// The order isn't the same each time that a test runs with this seed: a writer that lost a race waits for a time
+    /// that the engine draws itself (`backoff_millis`). So a test that fails has to print the [`order`](Self::order).
     pub(crate) fn delay_each(&self, seed: u64) {
         *self.latency.lock().unwrap() = Some(StdRng::seed_from_u64(seed));
     }
@@ -203,7 +242,11 @@ impl ObjectStore for FaultyStore {
         let fault = *self.fault.lock().unwrap();
         *self.broken.lock().unwrap() = matches!(fault, Fault::LandThenBreak | Fault::Break);
         match fault {
-            Fault::None => self.inner.put_opts(path, payload, opts).await,
+            Fault::None => {
+                let put = self.inner.put_opts(path, payload, opts).await;
+                self.note(&format!("PUT {path}: {}", if put.is_ok() { "done" } else { "refused" }));
+                put
+            }
             Fault::LandThenFail | Fault::LandThenBreak => {
                 self.inner.put_opts(path, payload, opts).await.and(Err(lost()))
             }
@@ -218,7 +261,18 @@ impl ObjectStore for FaultyStore {
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> Result<GetResult> {
         self.arrive().await?;
-        self.inner.get_opts(path, options).await
+        let method = if options.head { "HEAD" } else { "GET" };
+        let got = self.inner.get_opts(path, options).await;
+        self.note(&format!("{method} {path}: {}", if got.is_ok() { "there" } else { "not there" }));
+        match (metadata_version(path.as_ref()), &got) {
+            (Some(version), Ok(_)) => drop(self.newest_seen.fetch_max(version, Ordering::SeqCst)),
+            (Some(_), Err(_)) => {
+                let there: Vec<_> = self.inner.list(None).collect().await;
+                self.newest_seen.store(versions(&there).last().copied().unwrap_or(0), Ordering::SeqCst);
+            }
+            (None, _) => {}
+        }
+        got
     }
 
     fn delete_stream(&self, paths: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
@@ -231,9 +285,14 @@ impl ObjectStore for FaultyStore {
         }
         // What is there when the request arrives.
         let (on_its_way, inner, prefix) = (self.on_its_way(), self.inner.clone(), prefix.cloned());
+        let (process, order, newest_seen) = (self.process, self.order.clone(), self.newest_seen.clone());
         let listed = async move {
             on_its_way.await;
-            inner.list(prefix.as_ref())
+            let there: Vec<_> = inner.list(prefix.as_ref()).collect().await;
+            let versions = versions(&there);
+            order.lock().unwrap().push(format!("{process} LIST: versions {versions:?}"));
+            newest_seen.store(versions.last().copied().unwrap_or(0), Ordering::SeqCst);
+            futures::stream::iter(there)
         };
         futures::stream::once(listed).flatten().boxed()
     }

@@ -77,19 +77,29 @@ impl Catalog {
     /// Creates the table that `commit` describes, with the snapshots that it adds. The client may ask again, without having
     /// got the first answer, or twice at once.
     pub(crate) async fn create_with(&self, name: &TableName, commit: Commit) -> Result<Table> {
-        match (self.create_new(name, &commit).await, commit.table_uuid()) {
-            (Err(e), Some(uuid)) if !matches!(e, Error::CommitStateUnknown(_)) => {
-                self.created_before(name, uuid, &commit, e).await
+        let Some(uuid) = commit.table_uuid() else {
+            return self.create_new(name, &commit).await?.ok_or_else(|| already_exists(name));
+        };
+        for _ in 0..LOOKS {
+            let error = match self.create_new(name, &commit).await {
+                Ok(Some(table)) => return Ok(table),
+                Ok(None) => None,
+                Err(e @ Error::CommitStateUnknown(_)) => return Err(e),
+                Err(e) => Some(e),
+            };
+            if let Some(table) = self.created_before(name, uuid, &commit, error).await? {
+                return Ok(table);
             }
-            (created, _) => created,
         }
+        Err(always_another(name))
     }
 
-    async fn create_new(&self, name: &TableName, commit: &Commit) -> Result<Table> {
+    /// `None` if another table is there.
+    async fn create_new(&self, name: &TableName, commit: &Commit) -> Result<Option<Table>> {
         self.namespace(name.namespace()).await?;
         match self.lake().table(name.clone()).await {
             Err(timelake::Error::NotFound(_)) => {}
-            Ok(_) => return Err(already_exists(name)),
+            Ok(_) => return Ok(None),
             Err(e) => return Err(e.into()),
         }
         if commit.snapshots().next().is_some() && commit.table_uuid().is_none() {
@@ -107,27 +117,43 @@ impl Catalog {
         let builder = TableMetadataBuilder::new_from_metadata(base.metadata().clone(), None);
         let next = first.apply(name, builder)?.unwrap_or_else(|| base.metadata().clone());
         guard::check(&base, &next, &files).await?.map_err(|why| Error::BadRequest(format!("{name}: {why}")))?;
-        self.lake().create_table_from_metadata(name, next).await.map_err(|e| match e {
-            timelake::Error::AlreadyExists(_) => already_exists(name),
-            e => Error::of_commit(e),
-        })
+        match self.lake().create_table_from_metadata(name, next).await {
+            Ok(table) => Ok(Some(table)),
+            Err(timelake::Error::AlreadyExists(_)) => Ok(None),
+            Err(e) => Err(Error::of_commit(e)),
+        }
     }
 
-    /// The answer to a commit that creates the table with `uuid`, and failed with `error`: an error that says so, if the
-    /// table never was there. The client deletes the files that it wrote then. So whatever the error is, this looks for
-    /// the table first: another request of the client may have created it, also since this one looked.
-    async fn created_before(&self, name: &TableName, uuid: Uuid, commit: &Commit, error: Error) -> Result<Table> {
+    /// The answer to a commit that was to create the table with `uuid`, and failed with `error`, or because another
+    /// table was there. It is an error that says so if the client's table never was there. The client deletes the files
+    /// that it wrote then. So whatever the error is, this looks for the table first: another request of the client may
+    /// have created it, also since this one looked.
+    ///
+    /// `None` if the other table is gone, and the client's can be created after all. "Already exists" would be wrong:
+    /// its other request may be about to create it.
+    async fn created_before(
+        &self,
+        name: &TableName,
+        uuid: Uuid,
+        commit: &Commit,
+        error: Option<Error>,
+    ) -> Result<Option<Table>> {
         use timelake::Error as E;
         if commit.snapshots().next().is_none() {
-            let table = self.lake().table(name.clone()).await;
-            return table.ok().filter(|table| table.metadata().uuid() == uuid).ok_or(error);
+            return match (self.lake().table(name.clone()).await, error) {
+                (Ok(table), _) if table.metadata().uuid() == uuid => Ok(Some(table)),
+                (_, Some(error)) => Err(error),
+                (Ok(_), None) => Err(already_exists(name)),
+                (Err(E::NotFound(_)), None) => Ok(None),
+                (Err(e), None) => Err(e.into()),
+            };
         }
         let unknown = |why: &str| Err(Error::CommitStateUnknown(format!("{name}: {why}")));
         let mut other = None;
         for _ in 0..LOOKS {
             let found = match self.lake().table(name.clone()).await {
                 Ok(table) if table.metadata().uuid() != uuid => Some(table.metadata().uuid()),
-                Ok(table) if commit.is_done(table.metadata()) => return Ok(table),
+                Ok(table) if commit.is_done(table.metadata()) => return Ok(Some(table)),
                 Ok(_) => {
                     return unknown("this client created it, and it doesn't have the commit's snapshots (any more)");
                 }
@@ -141,15 +167,21 @@ impl Catalog {
             other = found;
             match self.lake().check_reservation(name, uuid).await {
                 Err(E::AlreadyExists(_)) => {}
-                // Invalid: another program's files are there, and nothing of Timelake's.
-                Ok(()) | Err(E::Invalid(_)) => return Err(error),
-                Err(E::NotFound(_)) if matches!(error, Error::NoSuchNamespace(_)) => return Err(error),
+                // No table is there. Invalid: another program's files are, and nothing of Timelake's.
+                Ok(()) | Err(E::Invalid(_)) => return error.map_or(Ok(None), Err),
+                Err(E::NotFound(_)) if matches!(error, Some(Error::NoSuchNamespace(_))) => {
+                    return error.map_or(Ok(None), Err);
+                }
                 Err(gone @ (E::NotFound(_) | E::CommitUnknown(_))) => return Err(Error::of_commit(gone)),
                 Err(e) => return unknown(&Error::from(e).to_string()),
             }
         }
-        unknown("others keep creating and dropping it")
+        Err(always_another(name))
     }
+}
+
+fn always_another(name: &TableName) -> Error {
+    Error::CommitStateUnknown(format!("{name}: others keep creating and dropping it"))
 }
 
 fn already_exists(name: &TableName) -> Error {
