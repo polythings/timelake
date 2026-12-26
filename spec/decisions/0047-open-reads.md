@@ -61,15 +61,15 @@ resolver, and drops more. The slow runs sent about 1,300 within a second. "Dropp
 | 128 open reads | 0.80 / 5.21 | 0.87 / 5.22 | 0.89 / 5.21 |
 | 32 footers and 64 open reads | 0.61 / 0.63 | 0.65 / 0.74 | 0.72 / 0.83 |
 
-**With one processor,** 10 runs, p50 / slowest in s:
+**With fewer processors,** 10 runs, p50 / slowest in s:
 
-| | One export | Four equal ones at once |
-|---|---:|---:|
-| As on main | 1.30 / 1.33 | 2.15 / 2.21 |
-| 32 footers | 0.97 / 1.15 | 1.82 / 1.89 |
-| 32 open reads | 1.04 / 1.07 | 1.86 / 1.91 |
-| **64 open reads** | 0.99 / 1.03 | 1.82 / 1.84 |
-| 128 open reads | 1.12 / 1.15 | 1.95 / 1.98 |
+| | One export, 1 processor | 2 processors | Four equal ones at once, 1 processor | 2 processors |
+|---|---:|---:|---:|---:|
+| As on main | 1.30 / 1.33 | 0.92 / 1.11 | 2.15 / 2.21 | 1.31 / 1.51 |
+| 32 footers | 0.97 / 1.15 | 0.68 / 0.76 | 1.82 / 1.89 | 1.13 / 1.15 |
+| 32 open reads | 1.04 / 1.07 | 0.89 / 0.91 | 1.86 / 1.91 | 1.23 / 1.24 |
+| **64 open reads** | 0.99 / 1.03 | 0.69 / 0.72 | 1.82 / 1.84 | 1.10 / 1.15 |
+| 128 open reads | 1.12 / 1.15 | 0.74 / 0.89 | 1.95 / 1.98 | 1.18 / 1.23 |
 
 **Large files,** 8 runs, p50 in s / requests / peak memory in MiB:
 
@@ -115,7 +115,7 @@ the code, which isn't in the repository.
 
 ## Decision
 
-**A lake has at most 64 reads of data open at the same time.** 64 was the best number for both kinds of table. 128 had runs of 5 s again, and with 32 the
+**A lake has at most 64 reads of data open at the same time.** 64 was the best number for both kinds of table, and with 1, 2, and 8 processors. 128 had runs of 5 s again, and with 32 the
 export was as slow as on main at the median. Reads of table metadata and writes don't wait, so a commit doesn't wait behind a scan.
 
 Rejected:

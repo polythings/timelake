@@ -489,7 +489,7 @@
     "decided": "2026-12-26",
     "confidence": "medium",
     "rawData": "all",
-    "summary": "**A lake has at most 64 reads of data open at the same time.** 64 was the best number for both kinds of table. 128 had runs of 5 s again, and with 32 the export was as slow as on main at the median. Reads of table metadata and writes don't wait, so a commit doesn't wait behind a scan.",
+    "summary": "**A lake has at most 64 reads of data open at the same time.** 64 was the best number for both kinds of table, and with 1, 2, and 8 processors. 128 had runs of 5 s again, and with 32 the export was as slow as on main at the median. Reads of table metadata and writes don't wait, so a commit doesn't wait behind a scan.",
     "specs": [22],
     "issues": [636, 671, 713]
   },

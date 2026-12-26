@@ -146,7 +146,7 @@ that took longer than 1.4 s. The files are in [`runs/open-reads`](runs/open-read
   saw the packets from and to port 53, `ethtool -S` counted the dropped ones, and `nstat` the connections. "Most packets in 1 s" counts questions and
   answers.
 - `one-limit-or-two.txt`: an export from 365 small files, one and four at once, with a limit on footers, on open reads, or both, 15 runs.
-- `one-limit-one-processor.txt`: the same with one processor, 10 runs.
+- `one-limit-one-processor.txt`, `one-limit-two-processors.txt`: the same with fewer processors, 10 runs.
 - `large-files.txt`: sums over six files of 189 MB, by the limit and the largest request, 8 runs.
 - `share.txt`: a limit of 32 footers, with and without a share of the cache for each scan, 15 runs.
 
