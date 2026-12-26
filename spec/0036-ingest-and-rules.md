@@ -188,22 +188,29 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   id (`Table::rows_of_batch`), in the order in which they were sent: files are sorted by time. Rows that aren't among
   those sent this time come before the first later one of their series.
   - They come from the files that the commit wrote, not from the table as it is now. Those are there as long as the
-    commit's snapshot, also after a compaction, and have no rows of other batches: if the rules look at rows, each batch
-    with an id is an append of its own.
+    commit's snapshot, also after a compaction. If the rules look at rows, or would if the table had their columns, each
+    batch with an id is an append of its own, so these files have no rows of other batches.
+  - A process without such rules appends many batches at once: before the pipeline got its first one, or while others
+    run with it already. If one of those batches comes again, its rows aren't read, since the table doesn't tell the
+    rows of one append apart. The rules would see rows of other batches with it, and in the state of its part of the
+    source also those of other parts, whose incidents nothing would end there. And each of up to 1,000 batches would
+    read all rows of the append. So it is looked at like one whose snapshot has expired (below). `rows_of_batch`
+    decides that and not its caller: only the engine knows the snapshot's summary, which says whether the append had
+    several ids, and rows of others would be wrong for every caller. `Table::rows_of_append` returns them all.
   - Only the table can tell whether the rules have seen a batch: neither the rows that are made of it now nor the state
     say what was stored. So a process reads each batch that comes again, but only once: it keeps the ids of the last
     10,000 that it has shown to the rules. A source that sends thousands of batches again after a restart costs a few
     requests for each, eight batches at a time.
   - Of a batch without any rows this time, the table's newest version tells whether it has some of the first time. One
-    look is for all such batches of a flush. If the table's history has forgotten the batch
-    ([#48](https://github.com/polythings/timelake/issues/48)), it is acknowledged like one that never had rows. The
-    rules may have missed those that the table has then, and no counter says so.
-  - If the snapshot has expired, or its files are gone, nobody can tell the batch's rows from others. The rules then
-    look at the rows that were sent, without those that have the time of their arrival, because nobody can tell any
-    more which time these have in the table. They have a counter of their own, since an event may be missing. Leaving
-    out the whole batch would lose events, if it comes again long after a process ended. The table knows ids for
-    longer than it keeps snapshots ([#48](https://github.com/polythings/timelake/issues/48)), so this can happen to
-    every batch that comes late.
+    look is for all such batches of a flush. If the table has forgotten the batch's id, its snapshot has expired, or
+    its append had other batches, it is acknowledged like one that never had rows. The rules may have missed those that
+    the table has then, and no counter says so.
+  - If the append had other batches, its snapshot has expired, or its files are gone, nobody can tell the batch's rows
+    from others. The rules then look at the rows that were sent, without those that have the time of their arrival,
+    because nobody can tell which time these have in the table. They have a counter of their own, since an event may
+    be missing. Leaving out the whole batch would lose events, if it comes again long after a process ended. The table
+    knows ids for longer than it keeps snapshots ([#48](https://github.com/polythings/timelake/issues/48)), so this can
+    happen to every batch that comes late.
   - A read that fails is repeated until it works, as an append is, and the batch isn't acknowledged before.
 - **Every incident is raised once and cleared once,** also with several processes on one state, of which any can end or be
   held up at any step (`journal.rs`; `rules/tests.rs` tries it out).
@@ -259,6 +266,9 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   error. That needs the earlier schema in the table's metadata: if another program has removed it, as Iceberg's expiry
   can once no snapshot uses it, the rule looks like one that never worked, and the pipeline stops. The rule goes on from
   its state when the column is back.
+  - It has missed the rows in between, and nothing keeps them for it: a column can be gone for good. So a run of rows
+    that is no incident yet and an answer that is waited for begin anew then. An open incident stays open until a later
+    row ends it.
   - A sweep for missing data makes its rules for the table's newest schema by itself, since the pipeline follows a new
     one only with the next batch, and no batch may come.
 - **A series key with a wider type** (#522): the events table has the key's columns, so they get the wider type as well
@@ -276,17 +286,17 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
     that the process has seen earlier, another process's state could be about newer rows. An incident that is over
     would be raised again, or one that is open be forgotten.
   - A row more than an hour ahead of the clock says nothing about when a device was last heard of, and the index has no
-    other row of the series. So it raises and clears nothing. If the series has an open incident, the state has its last
-    row before that, and rules with a longer `after` go by it. Finding that row for other series would be a query over
-    the table's files at each sweep.
+    other row of the series. So it raises and clears nothing, for a group with this series either. The state can have an
+    older row of the series, but not whether others have come since. Finding that out would be a query over the table's
+    files at each sweep. What is open stays open, and in a group a row of another series clears it.
 - **The events table is created when the pipeline opens.** Nobody is told of a batch before its events are written, so a
   table that can't be created, or that another pipeline created with other columns, would hold up every batch from the
   first event on.
 - **A mistake in the rules doesn't keep rows out of the table.** If looking at a commit panics or fails, its rows are
-  acknowledged, the log says why, and `stats().rule_errors` counts them.
+  acknowledged, and the state remembers the commit until the rules have looked at it (D48, below).
 
 ### Rules, part 2: when a job is worth running
-Not built yet; the table at the end of this section says what is. The rules above judge values. These also decide when
+The table at the end of this section says what is built. The rules above judge values. These also decide when
 a job should run for a series: its data is there, something didn't come, or it is time. They write that as an event,
 and [spec 37](0037-data-to-events.md) takes it to a queue. Rules look only at committed rows, and know nothing but
 tables, columns, series, rules, and time.
@@ -299,7 +309,8 @@ rules:
     target: pump-efficiency
     sinks: [jobs]
   - name: no-answer                       # an expected event did not follow
-    expected: { start: "kind = 'command'", expect: "kind = 'reply'", within: 30s, settle: 10s }
+    expected: { start: "kind = 'command'", expect: "kind = 'reply'", within: 30s }
+    settle: 10s
   - name: low-pressure                    # not while the pump is off
     where: tag = 'pressure'
     while: { per: [site, pump], where: tag = 'running', when: value = 1 }
@@ -312,7 +323,7 @@ rule_engine: { look_every: 5s, backlog: 10m }
 |---|---|---|
 | `range`, `sql` | also `count`: that many bad readings in a row; with `for`, both have to be true | `raised`, `cleared` |
 | `too_often` | `when`, `count`, `within`: that many rows within that time of each other | `raised`, `cleared` |
-| `expected` | `start`, `expect`, `abort`, `within`, `settle` | `raised`, `cleared` |
+| `expected` | `start`, `expect`, `abort`, `within` | `raised`, `cleared` |
 | `missing_data` | also `repeat`, `never_sent`, `count_from: row` or `arrival` | `raised`, again with each `repeat`, `cleared` |
 | `enough_rows` | `count`, `span`, `all_of`, `max_delay`, `after_delay: restart` or `keep` | `fired` |
 | `window_complete` | `every`, `offset`, `all_of` | `fired` |
@@ -326,7 +337,10 @@ Every rule can also have:
   occurrence, which counts once, whenever it arrives. For the kinds that count or wait for rows.
 - `while`: a condition on the newest row of another series of the group `per`, in the order the rows arrive. Rows count
   only while it is true, and an open incident is cleared when it no longer is. Before the first such row it is false.
-- `min_interval`: at most one event for each rule and group in that time. What comes meanwhile is in the next one.
+- `min_interval`: at most one event `raised` for each rule and group in that time. What comes meanwhile is in the next
+  one, which says how many incidents it stands for. If the last of them is over, its `cleared` follows at once.
+- `settle`: how long a verdict of the clock waits for rows that are delivered late, by default twice
+  `buffer.max_age`. It is a setting of the rule and not of a kind (D54), since `min_interval` waits as well.
 - `severity`, `target`, `params`, `sinks`, `enabled`, `on_change`, and `table`.
 
 **What the clock decides** (D37). A clock can't give the same answer twice, and it doesn't have to: a decision is
@@ -335,15 +349,31 @@ what it decided and begins from the newer state. Three rules keep the clock's pa
 - Rows come first. If a row shows that a wait is over, that ends it. The clock only ends what no row has ended.
 - An event has the time of the deadline, not of when somebody noticed. So it is the same if it is found an hour later.
 - `settle` is how long a verdict waits for rows that are delivered late. The times of the rows then say what came
-  first.
+  first. It begins at the deadline, or when the row that began the wait arrived, if that was later.
+- A wait begins when the process does, at the earliest (D63). A source keeps rows while no pipeline runs, and they have
+  to come first. Otherwise each start after a stop would raise what the next rows show to be wrong. So an event can
+  come later by `settle` after a start. Other processes' waits, which a process looks after, aren't put off. The same
+  goes for `timelake-ingest rules retry`, which can run while the pipeline is stopped.
+- A process whose clock was ahead can have stored that a row arrived at a time that is still to come. Then the wait
+  begins when that is noticed. An event that comes later is better than one that is wrong.
+- That later rows of the same group have arrived ends no wait, unless one of them can't be judged otherwise: a second
+  `start` after the deadline of the first, or a new run of rows after the last one. Else a device that sends out of
+  order would raise what a moment later is known to be wrong.
 
 `max_delay` counts from when the first waiting row arrived, so old rows that are sent late still get their time.
 `count_from: arrival` does the same for devices with a wrong clock. Arrival times are part of the state.
 
-**Deadlines.** All kinds have one state. `missing_data`, which has one of its own today (`_missing_data`) and reads the
-newest row of every series with each sweep, joins it. A row of the state says when it is due. A process keeps the
-deadlines in a queue in memory, and wakes for the next one, at most once a second. So the work grows with the rows that
-arrive and with what is due, not with the quiet series.
+**Deadlines, as built** (D55). The state of a part has the wait of each rule and group. A process goes through all of
+them when it has looked at rows, and remembers only when the next one is due. Encoding the state takes far longer than
+that. Once a second it compares this time with the clock, without a request. Once a minute it lists the states of all
+parts, and reads those that no process has written since the last time: whoever worked on them may have ended with a
+deadline open. `Pipeline::sweep()` does the same at once, for all parts.
+
+**Deadlines, planned.** All kinds have one state. `missing_data`, which has one of its own today (`_missing_data`) and reads the
+newest row of every series with each sweep, joins it. A row of the state says when it is due. Once a
+commit writes only what changed ([#490](https://github.com/polythings/timelake/issues/490)), a process keeps the
+deadlines in a queue in memory. So the work grows with the rows that arrive and with what is due, not with the quiet
+series.
 - Rows from every writer count for `missing_data`, as today. So before it raises anything, it looks at the last-value
   index: another writer may have sent a row.
 - `check_every` remains for what no deadline can tell: series that are new to the table, and incidents that another
@@ -371,43 +401,93 @@ That is an error in the log, a metric that stays above 0, and shown with the rea
 recorded as after a failure (below), and the rule goes on once it can. If the events table can't take the events any
 more, all rules are set aside.
 
-**Beyond `limits.max_rule_series`** (D53), the series with the oldest rows are forgotten, as today, but not without a
-word:
-- What is forgotten is decided after the comparison with the state before, never ahead of it. Today an event that was
-  found in a series can get lost because the series is forgotten in the same step.
+**Beyond `limits.max_rule_series`** (D53), the series with the oldest rows are forgotten, and as many groups can be
+remembered besides. Not without a word:
+- What is forgotten is decided after the comparison with the state before, never ahead of it. So an event that was
+  found in a series isn't lost if the series is forgotten in the same step.
 - An open incident that is forgotten is cleared, with the `reason` `forgotten`.
 - The state has the time of the newest row that was forgotten. A row of an unknown series that isn't later than it
   doesn't count. So a batch that is sent again raises nothing again. A new series whose rows are older than that has to
   wait for a later one, and `stats().rule_skips` counts its rows.
-- No rule looks at a forgotten series until its next row, `missing_data` included, and the look every `check_every`
-  adds none while there is no room. The log, a metric with the number of forgotten series, and the command line say so.
+- The last event of a series can be later than its last row: one that `min_interval` held, or a deadline. A group that is
+  forgotten can still get rows of a series that isn't. So the state also has the time of the last event of those that a
+  new event could have the same time as, and such an event is a microsecond later. Otherwise it would have the id of the
+  earlier one, and replace it in the events table. For each rule these are at most 10,000 series and as many groups, the
+  latest ones; the fields are in the metadata of the state's file.
+- `missing_data` doesn't raise anything for a series that has no place in its state, since the next look would raise it
+  again. The log says how many there are.
+- The log and a metric with the number of forgotten series say so.
+- A series that isn't in the table any more is forgotten, too, and its incidents are cleared in the same way.
 
 **Occurrences** (`late_rows: count`) go around the check that leaves out late rows. An exact repeat doesn't count
 (D47): a batch comes again if a process ended between storing the state and acknowledging, and a device may send a row
 twice. So the state has the time and a hash of all values, without the insertion time, of the newest 1,000 occurrences
-of each group and rule (`limits.max_occurrences`). The hash is of the row as the table has it, also for a batch that is
-sent again. Beyond that limit, the time of the newest one that was forgotten is the border: a row that isn't later than
-it doesn't count, and `stats().rule_skips` says so. So an occurrence can be left out, if it is older than the 1,000
+of each group and rule (`limits.max_occurrences`), and in all ten times as many as `max_rule_series` allows series
+(D56), since 100,000 series with 1,000 each would be more than fits into memory. A rule whose `count` is over the limit
+for all could never be reached, so that is an error when the pipeline opens. The hash is of the row as the table
+has it, also for a batch that is sent again. Beyond that limit, the time of the newest one that was forgotten is the
+border: a row that isn't later than it doesn't count, and `stats().rule_skips` says so. The log says when rows begin to be forgotten, and
+`stats().rule_rows_forgotten` counts them. So an occurrence can be left out, if it is older than the 1,000
 newest, and none ever counts twice. Remembering the ids of batches instead wouldn't do: not every batch has one, and a
 sender can cut the same rows differently the second time.
 
 **Which series a row is of** is decided as the table decides it. The state names a series by its key as JSON, which has
-no `inf` and no `NaN`: today both are written like a missing value, and are one series. They are to be written as text,
-which a column of numbers can't have otherwise.
+no `inf` and no `NaN`. They are written as text, which a column of numbers can't have otherwise.
 
-**If a rule fails on a commit** (D48), its rows stay in the table and are acknowledged, as today. But today they are
-only counted, and for a rule that counts rows they would be missing for good. So:
+**If a rule fails on a commit** (D48), its rows stay in the table and are acknowledged. For a rule that counts rows
+they would be missing for good. So:
 - The rule alone is left out. The others look at the commit, and their state is stored.
-- It is tried again twice, since a failure can pass, such as one for lack of memory. Then the state records what was
-  skipped, in the same step as everything else: the rule, the commit, the span of its rows, their number, and the
-  reason.
-- That shows in the log, in a metric that stays above 0, in the command line, and over HTTP.
-- What was skipped is looked at again when the pipeline starts, when the rule changes, and on `timelake-ingest rules
-  retry`. A rule that counts takes the rows of the commit from the table. Any other judges the newest row of each
-  series, since the earlier ones are late. The record goes away in the same step.
-- If the commit's snapshot has expired by then, the rows can't be told from others any more. The record then stays, and
-  says so, until somebody removes it with `retry --forget`. At most 100 records are kept for each part; more only raise
-  the number.
+- It is tried again twice at once. Then the state records what was skipped, in the same step as everything else: the
+  rule, the commit, the span of its rows, their number, when they came, and the reason.
+- That shows in the log and in a metric that stays above 0. The command line and HTTP follow with
+  [#488](https://github.com/polythings/timelake/issues/488).
+- **The rule catches up in order** (D62). A failure can pass, such as one for lack of memory. Each later look, with rows
+  or every 10 seconds without, first tries the commit again, and what came after it waits for the rule. So the rule
+  finds what it would have found without the failure, only later. Its clock stands still meanwhile, since the row that
+  ends a wait can be among those it hasn't looked at.
+- After five such looks it goes on without the commit, or one commit that it can never look at would silence it. As long
+  as such a commit is recorded, the next failure isn't taken for one that passes, and the rule goes on at once.
+- What it went on without is looked at again once after a pipeline has started or has met the part, and on
+  `timelake-ingest rules retry`. When a rule changes it is, too, once rules can change
+  ([#484](https://github.com/polythings/timelake/issues/484)). The state has the time up to which the rule itself has
+  looked at each series of such a commit. Rows that are later count. The others are late by then, and count only for a
+  rule with `late_rows: count`. So an incident that began and ended in such a commit can be missing, and none is raised
+  that a later row has already shown to be over. The record goes away in the same step.
+- **What it went on without can hide what is true,** so the rule tells less until it has looked, and nothing wrong:
+  - The clock ends no wait into which a row of such a commit falls. A row that comes still can.
+  - A run of rows that is no incident yet begins anew after a gap: rows that hold for some time, `count` of them in a
+    row, a value that doesn't change, or an answer that is waited for.
+  - An incident that is open stays open until a later row ends it.
+  - The rows of a group count only in their order, except for `too_often`. So once a rule about groups has gone on, those
+    that it missed are late. Rows with `late_rows: count` aren't.
+  - One case is left: if not even the series of the rows could be read, nobody knows where the gap is.
+- **The rows are kept in a file of their own** beside the state, `<part>/rows/<id>.arrows`, from before the state that
+  refers to it until no state does. The table has them too, but not in the order in which they came, and nothing there
+  says which part of the source they came through, or that there were two rows with the same series and time. A process
+  that ends between the two steps leaves a file that nobody refers to.
+  - **What limits them:** the 100 records of a part. Each file has the rows of one commit, so at most what
+    `limits.max_held_bytes` lets a pipeline hold, and rules that fail on the same commit share it.
+  - **Who deletes them:** the process that stores a state without the record, right after that. The record goes when the
+    rule has looked, when somebody gives it up, or when the rule isn't in the configuration any more. A rule that is
+    changed and keeps its name looks at the rows as it is then. The files of a table that is dropped go with its folder.
+  - **After a crash:** a running pipeline looks around every minute, and lists the folder for that anyway. It deletes a
+    file that is older than a day and that no state refers to. The day is for a process that has written the file and is
+    about to store the state.
+  - **What is given up is counted:** `stats().rule_skips` has the rows of each record that `retry --forget` removes, and
+    of each commit that there is no place for. The log says how many rows of which rule these are.
+- A batch that comes again together with new ones, and that this process has shown to the rules, isn't part of the
+  record: the rules get no rows of it. If a rule failed on it the first time, its own record is still there.
+- If somebody deletes the file, the record stays, and says so, until it is removed with `retry --forget`. If it can't be
+  read, that counts as a failure of the rule, and doesn't hold up new rows.
+- A record names the first three batches and has the reason, cut to 300 characters, since a commit can have thousands of
+  batches. At most 100 records are kept for each part, together less than about 100 kB in the state.
+  Of more, only the number is, and the span of their times for each rule, and the rule goes on without their rows for
+  good. A wait that such a row could have ended is dropped without an event. So is one that a row could have ended in a
+  commit that is given up with `--forget`.
+- A rule that goes on without a commit is one of `stats().failing_rules`, with the reason.
+- If looking at the clock fails, what the rule remembers of that series stays as it was, and it is tried again after 10
+  seconds. If the events can't be made, or series can't be forgotten, the state is read again and nothing of the look
+  counts but the record.
 
 **Rule sets** (D39, D40). Rules and settings that change while the service runs come from named rule sets, each stored
 as `<table>/ingest/<pipeline>/rule-sets/<name>/v<number>.json`:
@@ -439,8 +519,7 @@ as `<table>/ingest/<pipeline>/rule-sets/<name>/v<number>.json`:
   a rule has been there without a break. If that is later than the version that the state was made with, what the state
   remembers of the rule doesn't count. So it doesn't matter whether anybody looked at rows meanwhile. That goes for
   incidents too: one that ended while the rule was away must not hide the next one. What the state still has of a rule
-  that is gone is removed with its next write, and is no reason for one: today each sweep writes a file for a
-  `missing_data` rule that was renamed.
+  that is gone is removed with its next write, and is no reason for one.
 - **A rule belongs to one rule set.** The YAML file comes first, then the names in alphabetical order. Any rule set can
   have settings for any rule.
 - **A setting** replaces limits and times of a rule, or its `severity`, `target`, `params`, and `enabled`, for the
@@ -451,6 +530,9 @@ as `<table>/ingest/<pipeline>/rule-sets/<name>/v<number>.json`:
   a mistake in it is an error when the pipeline opens, if the rule has never run. One that has run before is set aside.
 - **Known and retired series.** `never_sent` counts from when a series was put into `series`. A retired one has no
   events, and its open incidents end.
+
+Until [#484](https://github.com/polythings/timelake/issues/484) is built, a rule whose kind changes under the same name
+goes on with what it remembers, and has to be renamed to begin anew.
 
 **What a change does.** Each row of the state has two hashes of what its rule and setting were: one of the limits and
 times, and one of the rest that matters. So a change is noticed also if it was made while nothing ran. Text,
@@ -474,9 +556,8 @@ and both are measured then. At 10 s it is good enough: encoding it takes 0.06 to
 the time. At one commit a second that is up to 8% of a core, and there the other form has to show what it saves. It
 saves nothing if every series is in every commit. How long the upload to S3 takes isn't measured yet for either form.
 
-**A table that is created again** under its old name is another table. Today both have the same files, so a process
-that still knows the old one can take the next number, and the new one then forgets its open incidents. The folder of
-the state gets the table's id, `rules/<table-id>/<part>/`, so that the two never meet. Dropping a table removes all of
+**A table that is created again** under its old name is another table. The folder of the state has the table's id,
+`rules/<table-id>/<part>/`, so that a process that still knows the old one never meets the new one's files. Dropping a table removes all of
 `ingest/`, the rule sets included; the rules of the YAML file are stored again when the pipeline opens.
 
 **When a shard is split or merged** (D41), the memory of a series moves to the part through which its rows arrive. A
@@ -488,9 +569,10 @@ with one state, and doesn't need it. AWS Lambda does: there, each shard has a pa
 a series through one part at a time, as Kinesis and Kafka do with a key.
 
 That isn't so for a rule whose group is larger than what the source keeps together, such as `per: [site, pump]` with a
-stream that is split by device. The memory of a group would move back and forth with each batch. So the state counts
-the moves of a group. With the third one within an hour, the rule is set aside, and the reason names the group and the
-parts.
+stream that is split by device. The memory of a group would move back and forth with each batch. So the state keeps
+the last few parts of a group, and counts its returns: moves to a part that it was at before. A group that moves on and
+on never returns, however often shards are split. With the second return within an hour, the rule is set aside, and the
+reason names the group and the parts.
 
 **Rows of other writers** (D42). `rule_engine.tables` names the tables that rules look at, and how: `rows: pushed`, as
 they pass through the pipeline (the default for its own table), or `rows: committed`, commit by commit, whoever wrote
@@ -514,19 +596,19 @@ of the decisions below.
 | A4b | … series that never sent a row | planned | [#483](https://github.com/polythings/timelake/issues/483), [#484](https://github.com/polythings/timelake/issues/484) |
 | A4c | … counted from the arrival | planned | [#483](https://github.com/polythings/timelake/issues/483) |
 | A4d | … noticed within about a second | planned | [#483](https://github.com/polythings/timelake/issues/483) |
-| A5 | An expected event did not follow | planned | [#482](https://github.com/polythings/timelake/issues/482) |
-| A6 | Too often | planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| A5 | An expected event did not follow | built | [#482](https://github.com/polythings/timelake/issues/482) |
+| A6 | Too often | built | [#482](https://github.com/polythings/timelake/issues/482) |
 | A7 | It is time (cron) | planned | [#483](https://github.com/polythings/timelake/issues/483) |
-| A8 | Several bad readings in a row | `for` is built, `count` planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| A8 | Several bad readings in a row | built | [#482](https://github.com/polythings/timelake/issues/482) |
 | A9 | Depends on another series of the group | planned | [#484](https://github.com/polythings/timelake/issues/484) |
-| B1 | A rule for a group | planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| B1 | A rule for a group | built | [#482](https://github.com/polythings/timelake/issues/482) |
 | B2 | Series by exact value and pattern | `where` is built, settings planned | [#484](https://github.com/polythings/timelake/issues/484) |
 | B3 | Settings and `params` per series, several by key | planned | [#484](https://github.com/polythings/timelake/issues/484) |
 | B4 | One setting for several groups | planned | [#484](https://github.com/polythings/timelake/issues/484) |
-| B5 | Signals and occurrences | signals are built, occurrences planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| B5 | Signals and occurrences | built | [#482](https://github.com/polythings/timelake/issues/482) |
 | B6 | Several tables, and rows of other writers | only `missing_data` sees them | [#486](https://github.com/polythings/timelake/issues/486) |
-| C1 | `min_interval` | planned | [#482](https://github.com/polythings/timelake/issues/482) |
-| C2 | An event has a span and a number of rows | planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| C1 | `min_interval` | built | [#482](https://github.com/polythings/timelake/issues/482) |
+| C2 | An event has a span and a number of rows | built | [#482](https://github.com/polythings/timelake/issues/482) |
 | D1 | Rule sets, replaced in one step | planned | [#484](https://github.com/polythings/timelake/issues/484) |
 | D2 | Changed without a restart, also one at a time | planned | [#484](https://github.com/polythings/timelake/issues/484) |
 | D3 | What can't be used is left out and reported | planned | [#484](https://github.com/polythings/timelake/issues/484) |
@@ -546,13 +628,13 @@ of the decisions below.
 | G2 | Metrics by rule and reason, and delays | planned | [#488](https://github.com/polythings/timelake/issues/488) |
 | G3 | Health of each series ([spec 37](0037-data-to-events.md)) | planned | [#489](https://github.com/polythings/timelake/issues/489) |
 | R1 | A rule that can't run any more is set aside, and rows go on (review of [#473](https://github.com/polythings/timelake/issues/473)) | planned | [#484](https://github.com/polythings/timelake/issues/484) |
-| R2 | Beyond the limit of series: nothing raised twice, and it shows | planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| R2 | Beyond the limit of series: nothing raised twice, and it shows | built | [#482](https://github.com/polythings/timelake/issues/482) |
 | R3 | A rule that was away begins anew | planned | [#484](https://github.com/polythings/timelake/issues/484) |
-| R4 | A process of a dropped table leaves the new one's state alone | in #473 | [#482](https://github.com/polythings/timelake/issues/482) |
-| R5 | The events table takes a key column that got wider ([spec 37](0037-data-to-events.md)) | planned | [#482](https://github.com/polythings/timelake/issues/482) |
-| R6 | A commit that a rule failed on is recorded, and looked at again | planned | [#482](https://github.com/polythings/timelake/issues/482) |
-| R7 | What the state has of a rule that is gone causes no writes | planned | [#482](https://github.com/polythings/timelake/issues/482) |
-| R8 | Series whose keys differ only in `inf` and `NaN` are two | planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| R4 | A process of a dropped table leaves the new one's state alone | built in [#473](https://github.com/polythings/timelake/issues/473) | |
+| R5 | The events table takes a key column that got wider ([spec 37](0037-data-to-events.md)) | built | [#482](https://github.com/polythings/timelake/issues/482) |
+| R6 | A commit that a rule failed on is recorded, and looked at again | built | [#482](https://github.com/polythings/timelake/issues/482) |
+| R7 | What the state has of a rule that is gone causes no writes | built | [#482](https://github.com/polythings/timelake/issues/482) |
+| R8 | Series whose keys differ only in `inf` and `NaN` are two | built in [#473](https://github.com/polythings/timelake/issues/473) | |
 
 Planned for 100,000 series with three rules each in one process, a commit every 1 to 10 s, and 10,000 settings.
 
@@ -597,6 +679,11 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 | D51 | The rules of the YAML file are stored as a rule set, and the process that opened last decides. Alternative: each process goes by its own file, and two of them undo each other's changes while one replaces the other | Accepted |
 | D52 | A rule that has run and can't any more is set aside, and the pipeline goes on and opens without it. A rule that never ran is an error, since it is most likely a typing mistake. Alternative: always an error, which keeps rows out of the table | Accepted |
 | D53 | Beyond the limit of series, forgotten incidents are cleared, and rows of unknown series count only if they are later than all that was forgotten. Alternative: treat a forgotten series as new, which raises again when a batch is sent again | Accepted |
+| D54 | `settle` belongs to every rule for which the clock decides something, and is twice `buffer.max_age` by default. Alternative: a setting of `expected` alone, which leaves `too_often` and `min_interval` without one | Accepted |
+| D55 | A process goes through all waits after each write, and looks once a minute for parts that nobody works on. Alternatives: a queue of deadlines at once, which saves nothing while each commit writes the complete state; or looking at every part each second, which costs a listing a second | Accepted |
+| D56 | All occurrences of a part together are limited to ten for each series that may be remembered. Beyond that, the oldest are forgotten, and older rows don't count any more. Alternative: only the limit for each group, with which the state can outgrow the memory | Accepted |
+| D62 | A rule that failed on a commit tries it again at the next looks before it looks at anything later, up to five times, and the rows are kept beside the state. Alternatives: go on at once and look at the commit later, which misses incidents although the failure has passed, or raises old ones; or read the rows from the table, which has neither their order nor the part they came through | Accepted |
+| D63 | What a process finds waiting when it starts gets `settle` from the start on, as `missing_data` counts from there. Alternative: go by the deadline alone, which raises for every row that waited for the pipeline to start | Accepted |
 
 - **Commit every 10 s by default**, not the 60 s first planned: a sender waits for the commit, and HTTP clients give up
   after about 30 s. It costs six times the commits; `buffer.max_age` changes it.
@@ -651,4 +738,8 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-25: the batches of a flush are one commit with their ids, and ids are known for 7 days (#48)
 - 2026-12-25: a batch that is sent again is read from the table also if its processors make other rows of it, or none
   (#521)
+- 2026-12-25: groups, `count`, `too_often`, `expected`, `min_interval`, occurrences, and commits that a rule failed on
+  (#482); D54 to D56. No `missing_data` event is raised for a series with a row from the future any more
+- 2026-12-25: after the review of #517: a rule that failed catches up in order, and a start gives rows time to come;
+  D62 and D63 (D57 to D61 belong to #484)
 - 2026-12-25: a rule whose column is gone is left out, and the events table follows a wider series key (#522)

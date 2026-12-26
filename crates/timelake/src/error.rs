@@ -41,7 +41,8 @@ pub enum Error {
     /// Somebody deleted this file, which has ids of batches in the table.
     #[error("{}", timelake_format::error::batch_ids_lost(.0))]
     BatchIdsLost(String),
-    /// A query reached one of its session's limits: `memory-limit`, `query-timeout` or `max-time-buckets`.
+    /// A query reached one of its session's limits: `memory-limit`, `query-timeout`, `max-time-buckets`, or
+    /// `max-query-depth`.
     #[error("{0}")]
     LimitExceeded(String),
     /// A query was planned before another program changed a column that it reads. The same query, planned again, finds the
@@ -127,10 +128,13 @@ impl From<Infallible> for Error {
 impl From<datafusion::error::DataFusionError> for Error {
     fn from(e: datafusion::error::DataFusionError) -> Self {
         use datafusion::error::DataFusionError as D;
+        let is_own = |e: &(dyn std::error::Error + Send + Sync + 'static)| {
+            matches!(e.downcast_ref(), Some(Self::LimitExceeded(_) | Self::Outdated(_)))
+        };
         match e {
-            D::External(e) if matches!(e.downcast_ref(), Some(Self::LimitExceeded(_) | Self::Outdated(_))) => {
-                e.downcast().map_or_else(|e| Self::DataFusion(D::External(e)), |e| *e)
-            }
+            // The context is the name of the rule that found it.
+            D::Context(_, e) if matches!(&*e, D::External(e) if is_own(&**e)) => Self::from(*e),
+            D::External(e) if is_own(&*e) => e.downcast().map_or_else(|e| Self::DataFusion(D::External(e)), |e| *e),
             e => Self::DataFusion(e),
         }
     }

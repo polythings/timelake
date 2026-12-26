@@ -70,11 +70,11 @@
     "title": "Last-value index",
     "area": "Tables and storage",
     "status": "in-progress",
-    "updated": "2026-12-24",
+    "updated": "2026-12-25",
     "versions": ["0.1.0", "0.5.0", "unreleased"],
     "summary": "The latest row of every series, kept in a small Parquet file per snapshot, so \"the current state of every device\" is answered in a few requests instead of a scan. Latest-row queries are rewritten onto it automatically. It works at hundreds of thousands of series; making its cost per commit independent of the series count is open.",
     "related": [4, 7, 12, 19, 21],
-    "issues": [19, 57, 119, 120, 288, 290, 361, 366],
+    "issues": [19, 57, 119, 120, 288, 290, 361, 366, 481, 555],
     "milestones": ["v0", "millions-of-series"]
   },
   {
@@ -410,7 +410,7 @@
     "status": "in-progress",
     "updated": "2026-12-25",
     "versions": ["unreleased"],
-    "summary": "`timelake-catalog`, an Iceberg REST catalog that is optional and can scale to zero, so Snowflake, Trino, Athena and Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans with Timelake's indexes. Built: the part of the API for reading and changing tables, as a library and a program over the object-store catalog ([spec 3](0003-object-store-catalog.md)). To come: creating a table with its first commit, a metadata cache, commit queueing, scan planning, and commit events.",
+    "summary": "`timelake-catalog`, an Iceberg REST catalog that is optional and can scale to zero, so Snowflake, Trino, Athena and Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans with Timelake's indexes. Built: the part of the API for reading and changing tables, as a library and a program over the object-store catalog ([spec 3](0003-object-store-catalog.md)). To come: a metadata cache, commit queueing, scan planning, and commit events.",
     "related": [2, 3, 27, 34, 35],
     "issues": [129],
     "milestones": ["any-engine", "technical-preview"]
