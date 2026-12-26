@@ -57,7 +57,7 @@ This is Iceberg’s Hadoop-catalog convention, which is why DuckDB’s `iceberg_
    Every commit is checked this way (appends, compaction, retention, expiry, settings, and rollups), before anything else is written or deleted on the strength of it. While it uploads, the writer also looks whether version N is still there, so one that has been idle for long goes straight to the newest version. A retry uses the data files again, and a commit that fails deletes all its files, unless its outcome is unknown.
 
    A writer that crashes between steps 3 and 4 can leave a metadata file that isn’t a version of the table. It is below the newest version, so nobody reads it, and expiry deletes it.
-5. Overwrite `version-hint.text` with `N+1` and write the new head, in the background. The commit doesn’t wait for them; the CLI and the Python package wait for them before the process exits (`timelake::flush` in Rust). The WebAssembly writer writes both at once and waits for them before it returns, since a Worker may stop when its request ends.
+5. Overwrite `version-hint.text` with `N+1` and write the new head, in the background, each only if the one that is there isn’t newer. The commit doesn’t wait for them; the CLI and the Python package wait for them before the process exits (`timelake::flush` in Rust). The WebAssembly writer writes both at once and waits for them before it returns, since a Worker may stop when its request ends.
 
 So a commit waits for three round trips to the store: the uploads, the conditional write, and the listing.
 

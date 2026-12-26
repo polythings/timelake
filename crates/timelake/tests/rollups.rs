@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray, BooleanArray, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow::compute::filter_record_batch;
-use arrow::datatypes::Int32Type;
+use arrow::datatypes::{DataType, Field, Int32Type, Schema};
 use common::{DAY, T0, batch, no_maintenance, opts, rows, scalar_i64, session, temp_lake};
 use timelake::{AppendOptions, Lake, Session, TableOptions, property};
 
@@ -283,6 +283,64 @@ async fn first_and_last_values_need_every_key_of_the_rollup() {
     let days = rows(&s, "SELECT first, last FROM iot.r_all ORDER BY bucket").await;
     let days = arrow::util::pretty::pretty_format_batches(&days).unwrap().to_string();
     assert!(days.contains("| 300.0 | 23.0 |") && days.contains("| 324.0 | 47.0 |"), "{days}");
+}
+
+/// A chart of one series filters by it and doesn't group by it. The rollup answers if the filters leave one series.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_a_filter_fixes_counts_as_grouped_by() {
+    let (_dir, lake) = temp_lake();
+    // Two sensors for each device, the second of which reads 20 minutes later and another value.
+    let mut fields = common::schema().fields().to_vec();
+    fields.push(Arc::new(Field::new("sensor", DataType::Utf8, true)));
+    let schema = Arc::new(Schema::new(fields));
+    let options = TableOptions { series_key: vec!["device".into(), "sensor".into()], ..opts() };
+    let mut table = lake.create_table("iot.r", &schema, options).await.unwrap();
+    for (sensor, minute) in [("a", 35), ("b", 55)] {
+        let value = move |device, hour| f64::from(device) * 1000.0 + f64::from(minute) + hour as f64;
+        let readings = batch(T0 + i64::from(minute) * MINUTE, 48, HOUR, 5, value);
+        let sensors: ArrayRef = Arc::new(StringArray::from(vec![sensor; readings.num_rows()]));
+        let columns = readings.columns().iter().cloned().chain([sensors]).collect();
+        let readings = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        table = table.append(&[readings], no_maintenance()).await.unwrap().0;
+    }
+    let (s, unrouted) = (session(lake.clone()), session(lake));
+    unrouted.sql("SET timelake.rollup_routing = false").await.unwrap();
+    rows(
+        &s,
+        "CREATE MATERIALIZED ROLLUP iot.r_1h AS SELECT device, sensor, time_bucket(INTERVAL '1 hour', time) AS bucket,
+         max(value) AS high, count(*) AS n, first_value(value ORDER BY time) AS first,
+         last_value(value ORDER BY time) AS last FROM iot.r GROUP BY device, sensor, bucket
+         WITH (refresh_interval = 'off')",
+    )
+    .await;
+
+    // The filter, whether it leaves one series, and whether it is one on columns that it fixes.
+    let filters = [
+        ("device = 3 AND sensor = 'a'", true, true),
+        ("sensor IN ('b') AND 3 = device", true, true),
+        ("device = 3", false, true),
+        ("(device = 3 OR device = 4) AND sensor = 'a'", false, false),
+        ("device IN (SELECT 3) AND sensor = 'a'", false, false),
+        ("device = 3 AND sensor <> 'b'", false, false),
+    ];
+    for (filter, one_series, fixed) in filters {
+        for width in ["1 hour", "1 day"] {
+            for (aggregates, routable) in
+                [("last_value(value ORDER BY time), first(time, value)", one_series), ("max(value), count(*)", fixed)]
+            {
+                let sql = format!(
+                    "SELECT time_bucket(INTERVAL '{width}', time) AS b, 1 AS one, {aggregates} FROM iot.r
+                     WHERE {filter} GROUP BY 1"
+                );
+                assert_eq!(reads_rollup(&s, &sql).await, routable, "{sql}");
+                assert_eq!(answer(&s, &sql).await, answer(&unrouted, &sql).await, "{sql}");
+            }
+        }
+        // Without buckets.
+        let sql = format!("SELECT max(value), count(*) FROM iot.r WHERE {filter}");
+        assert_eq!(reads_rollup(&s, &sql).await, fixed, "{sql}");
+        assert_eq!(answer(&s, &sql).await, answer(&unrouted, &sql).await, "{sql}");
+    }
 }
 
 /// A rollup with averages and counts but no sums answers wider buckets by weighting each

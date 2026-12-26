@@ -374,6 +374,9 @@ they are. Measured on IIoT small (30 days, 1,000 tags, 1-minute rollup of 30 M r
 0.25 s, 6-hourly totals over all tags 1.10 → 0.11 s, hourly for 20 tags 144 → 66 ms; answers equal the raw table's
 to floating-point rounding (relative difference at most 9 × 10⁻¹³).
 
+A key that a filter holds to one value (`device = 3`, but not a floating-point one, of which 0.0 and -0.0 are equal)
+counts as one that the query groups by.
+
 `first_value` and `last_value` need all of the rollup's keys in the query. With fewer, rows of several series share a
 bucket, and nothing tells which series read first or last in it. `m4` has the times of its points, so it merges over
 series, too. A rollup that stored the time of its first and last reading could answer them (#616).

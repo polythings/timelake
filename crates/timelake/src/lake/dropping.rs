@@ -34,10 +34,11 @@ use iceberg::spec::TableMetadata;
 use timelake_format::commit::{COMMITTED_AND_KEPT, Dropped, MAX_ATTEMPTS, Put, VersionId};
 use timelake_format::layout::{head_uri, hint_uri, is_timelakes, metadata_uri, metadata_version};
 
-use super::Lake;
+use super::{Lake, Versions};
 use crate::TableName;
 use crate::commit::{PutResult, back_off, dropped, gave_up, put_version, remove_own};
 use crate::error::{Error, Result};
+use crate::head;
 use crate::storage::{ETag, ListedObject, VersionedWrite};
 use crate::table::Table;
 
@@ -409,17 +410,59 @@ impl Lake {
     /// Whether the table with `table_uuid` was at `location`, and was dropped without its files, which are there. Another
     /// table may be there by now.
     async fn was_kept(&self, location: &str, table_uuid: &str) -> Result<bool> {
+        let markers = self.markers_among(location, &self.listed_versions(location).await?).await?;
+        Ok(is_kept(&markers, table_uuid) == Some(true))
+    }
+
+    /// The markers among `versions`. One that is gone by now was below one that says that the files are deleted, like all
+    /// others then.
+    async fn markers_among(&self, location: &str, versions: &Versions) -> Result<Markers> {
         let mut markers = Markers::new();
-        for (version, file) in self.listed_versions(location).await? {
-            // A marker that is gone was below one that says that the files are deleted, like all others then.
-            if file.size <= Dropped::MAX_BYTES
-                && let Some(file) = self.storage().read_opt(&metadata_uri(location, version)).await?
+        for (&version, _) in versions.iter().filter(|(_, file)| file.size <= Dropped::MAX_BYTES) {
+            if let Some(file) = self.storage().read_opt(&metadata_uri(location, version)).await?
                 && let Some(marker) = Dropped::read(&file)
             {
                 markers.insert(version, marker);
             }
         }
-        Ok(is_kept(&markers, table_uuid) == Some(true))
+        Ok(markers)
+    }
+
+    /// The tables that were dropped under this name without their files, which are still there: the metadata of the last
+    /// version of each, the oldest first. An error if one can't be read.
+    ///
+    /// What that metadata refers to is needed by whoever wants the table back.
+    pub async fn kept_tables(&self, name: &TableName) -> Result<Vec<TableMetadata>> {
+        let location = self.table_location(name);
+        'again: for attempt in 1..=MAX_ATTEMPTS {
+            if attempt > 1 {
+                back_off(attempt).await;
+            }
+            let versions = self.listed_versions(&location).await?;
+            let markers = self.markers_among(&location, &versions).await?;
+            let mut tables = vec![];
+            for (&version, marker) in &markers {
+                let Some(uuid) = &marker.table_uuid else { continue };
+                // A reservation repeats what the marker below it says.
+                let is_first = markers.range(..version).all(|(_, below)| below.table_uuid.as_ref() != Some(uuid));
+                if !is_first || is_kept(&markers, uuid) != Some(true) {
+                    continue;
+                }
+                let last = versions.keys().copied().rev().find(|v| *v < version && !markers.contains_key(v));
+                let last = last.ok_or_else(|| deleted_unread(&location))?;
+                // Without it, another process is deleting the files.
+                let Some(file) = self.storage().read_opt(&metadata_uri(&location, last)).await? else {
+                    continue 'again;
+                };
+                let metadata: TableMetadata = serde_json::from_slice(&file)?;
+                if metadata.uuid().to_string() != *uuid {
+                    return Err(Error::invalid(format!("{name}: version {last} isn't of the table dropped above it")));
+                }
+                tables.push(metadata);
+            }
+            return Ok(tables);
+        }
+        Err(deleted_unread(&location))
     }
 
     /// Puts `marker` as version `version`, and checks that no version of its table is above it. If one is, the number was
@@ -538,15 +581,48 @@ impl Lake {
 
     /// Points the version hint at `version`, unless it names a later one.
     pub(super) async fn raise_hint(&self, location: &str, version: u64) -> Result<()> {
-        let uri = hint_uri(location);
+        self.raise_hint_of(location, version, None).await
+    }
+
+    /// Points the version hint at `table`'s version, unless it names a later one of the same table.
+    pub(crate) async fn raise_hint_to(&self, table: &Table) -> Result<()> {
+        self.raise_hint_of(table.location(), table.version(), Some(table)).await
+    }
+
+    /// Points the version hint at `version`, unless it names a later one. With the `table` of that version, a later one
+    /// that a dropped table left doesn't count. If the hint changes after it was read, it is read again. A hint that this
+    /// process wrote isn't read, as long as nobody else has written it since.
+    async fn raise_hint_of(&self, location: &str, version: u64, table: Option<&Table>) -> Result<()> {
+        let (uri, hint) = (hint_uri(location), Bytes::from(version.to_string()));
+        let write = async |stored| {
+            let written = self.storage().write_versioned(&uri, hint.clone(), stored).await?;
+            if let VersionedWrite::Written(stored) = &written
+                && stored.e_tag.is_some()
+            {
+                self.caches().hints.insert(uri.clone(), (version, stored.clone()));
+            }
+            Ok::<_, Error>(written != VersionedWrite::Changed)
+        };
+        if let Some((named, stored)) = self.caches().hints.get(&uri)
+            && named < version
+            && write(Some(stored)).await?
+        {
+            return Ok(());
+        }
         for _ in 0..HINT_ATTEMPTS {
             let stored = self.storage().read_prefix_versioned(&uri, MAX_HINT_BYTES).await?;
-            if stored.as_ref().and_then(|(hint, _)| super::parse_hint(hint)) >= Some(version) {
-                return Ok(());
+            if let Some(named) = stored.as_ref().and_then(|(hint, _)| super::parse_hint(hint))
+                && named >= version
+            {
+                let left_over = match table {
+                    Some(table) if named > version => head::is_left_over(table, named).await?,
+                    _ => false,
+                };
+                if !left_over {
+                    return Ok(());
+                }
             }
-            let hint = Bytes::from(version.to_string());
-            let written = self.storage().write_versioned(&uri, hint, stored.map(|(_, version)| version)).await?;
-            if written == VersionedWrite::Written {
+            if write(stored.map(|(_, version)| version)).await? {
                 break;
             }
         }

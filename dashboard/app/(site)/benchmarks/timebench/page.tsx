@@ -93,13 +93,13 @@ function FaultTable({ fault }: { fault: Fault }) {
             <TableRow key={[a.phase, a.workload, ...a.reader].join()} className="align-top">
               <TableCell className="font-medium">{workloadName(a.workload)}</TableCell>
               <TableCell className="text-muted-foreground">{PHASES[a.phase]}</TableCell>
-              <TableCell className="min-w-44 whitespace-normal text-muted-foreground">
+              <TableCell className="min-w-36 whitespace-normal text-muted-foreground">
                 {a.reader
                   .filter((r) => systemOf(r) !== REFERENCE)
                   .map((r) => engineLabel(r))
                   .join(", ")}
               </TableCell>
-              <TableCell className="min-w-44 whitespace-normal text-muted-foreground">
+              <TableCell className="min-w-36 whitespace-normal text-muted-foreground">
                 {a.query.includes(EVERY) ? "All" : a.query.join(", ")}
               </TableCell>
               <TableCell className="text-muted-foreground">
@@ -391,6 +391,17 @@ function TooLong() {
           {fault.affected.length > 0 && <FaultTable fault={fault} />}
         </div>
       ))}
+      <div className="space-y-3">
+        <h3 className="font-medium">Requests that weren&apos;t counted</h3>
+        <p className="text-muted-foreground">
+          This isn&apos;t about times, but it favours Timelake as well. In runs until the clock changed, Timelake&apos;s
+          requests and uploaded bytes while data arrived are slightly too low. Its commits return before the last two
+          small files are written, and the benchmark missed those requests whenever it had just stopped counting to look
+          at the table. In four measured runs of each version (Industrial IoT, 1 day), at most 0.75% of the requests and
+          1.0% of the uploaded bytes were missing. For the other benchmarks, and for other lakes, we haven&apos;t
+          measured it.
+        </p>
+      </div>
       <ClockEffect />
     </section>
   )
