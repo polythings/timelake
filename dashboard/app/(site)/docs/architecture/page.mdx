@@ -146,16 +146,17 @@ The commit runs on the [Tokio](https://tokio.rs) runtime of the append whose tur
 
 All of this is about threads and tasks that append through one lake object. Several processes race for the next version, each with its own queue. The service [`timelake-ingest`](/docs/ingestion) runs one pipeline, which puts the batches that wait into one append and makes one append at a time, so it has nothing to join.
 
-What the queue does was measured on S3 with a table of 1,000 files, for one process (times in ms, without the queue → with it):
+Measured on S3 with a table of 1,000 files and appends of 100 rows, for one process (times in ms, `off` → `on`):
 
-| Writers | Half of the appends took more than | One in twenty | One in a hundred | Requests per append |
-|---|---|---|---|---|
-| 1 | 79 → 78 | 244 → 220 | 618 → 612 | 14 → 14 |
-| 8, one append a second each | 391 → 264 | 2,391 → 719 | 3,919 → 1,340 | 36 → 14 |
-| 8, without a pause | 85 → 676 | 2,420 → 1,588 | 12,195 → 2,630 | 34 → 15 |
-| 32, one append a second each | 923 → 2,700 | 11,316 → 5,595 | 21,696 → 7,952 | 114 → 15 |
+| Writers | Half of the appends took more than | One in twenty | One in a hundred | Requests per append | Appends a second |
+|---|---|---|---|---|---|
+| 1 | 77 → 78 | 499 → 503 | 605 → 614 | 13 → 13 | 8.5 → 8.5 |
+| 8, one append a second each | 362 → 158 | 2,318 → 520 | 4,012 → 1,005 | 35 → 11 | 6.4 → 7.9 |
+| 8, without a pause | 80 → 189 | 3,549 → 452 | 11,026 → 628 | 35 → 5 | 9.4 → 28.5 |
+| 32, one append a second each | 912 → 163 | 10,849 → 338 | 20,006 → 404 | 115 → 3 | 8.0 → 30.9 |
+| 32, without a pause | 102 → 321 | 14,221 → 390 | 29,395 → 488 | 95 → 2 | 9.2 → 90.5 |
 
-So the slowest appends are faster, and **with more commits than the table takes, about 9 a second here, the median is higher**: each append then waits for its turn, while without the queue some get through at once and others wait far longer. If a process has that many appends, put the rows of several into one with the [ids](#batch-ids) of all of their batches.
+A single writer has nothing to wait for, so nothing changes. **Without a pause, the median is higher**: each append waits for the commit before it, while without the queue some get through at once and others wait far longer. With `one-by-one`, the table takes about 9 appends a second however many writers there are, so with 32 of them half of the appends took more than 2.6 seconds.
 
 ## Head object
 

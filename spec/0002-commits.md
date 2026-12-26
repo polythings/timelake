@@ -489,6 +489,37 @@ A slow commit isn't one that stands still: the task goes on counting while it wa
 
 **Switch:** `timelake_commit_queue` is `on` by default, and `one-by-one` leaves each append its own commit.
 
+**On S3** from one EC2 machine in the same region, with a table of 1,000 files, appends of 100 rows, and inline
+maintenance on, `off` → `one-by-one` → `on`, times in ms. Each number is of 960 appends in 2 rounds. None failed, and each
+table had every row once:
+
+| Processes × writers | p50 | p95 | p99 | Longest | Requests per append | Appends per second |
+|---|---|---|---|---|---|---|
+| 1 × 8, no pause | 80 → 660 → 189 | 3,549 → 1,550 → 452 | 11,026 → 2,273 → 628 | 24,341 → 5,649 → 2,141 | 35 → 15 → 5 | 9.4 → 9.5 → 28.5 |
+| 1 × 8, an append a second each | 362 → 241 → 158 | 2,318 → 699 → 520 | 4,012 → 1,103 → 1,005 | 7,405 → 1,879 → 1,537 | 35 → 14 → 11 | 6.4 → 7.8 → 7.9 |
+| 1 × 32, no pause | 102 → 2,635 → 321 | 14,221 → 5,490 → 390 | 29,395 → 6,076 → 488 | 45,790 → 8,508 → 613 | 95 → 15 → 2 | 9.2 → 9.7 → 90.5 |
+| 1 × 32, an append a second each | 912 → 2,647 → 163 | 10,849 → 5,560 → 338 | 20,006 → 7,649 → 404 | 32,270 → 8,539 → 436 | 115 → 15 → 3 | 8.0 → 9.4 → 30.9 |
+| 2 × 4, no pause | 81 → 286 → 160 | 3,278 → 2,841 → 655 | 15,218 → 9,560 → 5,231 | 24,911 → 20,468 → 15,863 | 37 → 23 → 14 | 9.0 → 9.5 → 14.5 |
+
+In one of the two rounds of 1 × 8 with an append a second each, the p99 was higher with `on` than with `one-by-one` (1,025 and
+878), and in the other lower (919 and 1,250).
+
+**One writer** must not pay for this. It was measured with two tables for each setting, and one append to each of the six
+tables in turns, 4,200 appends for each setting in 3 runs (ms; in brackets, the lowest and the highest of the six tables of
+a setting):
+
+| | `off` | `one-by-one` | `on` |
+|---|---|---|---|
+| p50 | 77.4 (76.9 to 78.1) | 78.1 (77.0 to 79.1) | 77.9 (77.2 to 78.6) |
+| p90 | 194 (192 to 195) | 196 (193 to 197) | 196 (194 to 198) |
+| p95 | 499 (499 to 522) | 508 (508 to 530) | 503 (503 to 538) |
+| p99 | 605 (596 to 612) | 615 (610 to 621) | 614 (609 to 631) |
+| Requests per append | 13.4 | 13.4 | 13.4 |
+
+Between `one-by-one` and `on`, append by append, the difference is 0.0 ± 0.3 ms on average. The queue itself, `off` against
+both, costs 1.2 ± 0.3 ms. The 95th percentile says little here: 5.0% of the appends do a merge that takes longer than 300 ms, so
+it falls right on the edge between them and the others, and small runs had anything from 219 to 270 ms or 500 there.
+
 ### iceberg-rust's write support (Q7, answered 2026-10-11)
 
 Append and read are solid and DuckDB-compatible on v2 and v3. Replace, row-delta, delete writers, branch commits,
