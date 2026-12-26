@@ -32,7 +32,7 @@ public final class Main {
                     if (command.get("op").asText().equals("open")) {
                         tables = open(command);
                     } else {
-                        run(command, tables, allocator);
+                        run(command, tables, allocator, answer);
                     }
                     answer.put("ok", true);
                 } catch (Throwable error) {
@@ -61,10 +61,14 @@ public final class Main {
         };
     }
 
-    private static void run(JsonNode command, Tables tables, RootAllocator allocator) throws Exception {
+    private static void run(JsonNode command, Tables tables, RootAllocator allocator, ObjectNode answer) throws Exception {
         String op = command.get("op").asText();
         if (op.equals("maintain")) {
             tables.maintain();
+            return;
+        }
+        if (op.equals("current_bytes")) {
+            answer.put("bytes", tables.currentBytes());
             return;
         }
         String table = command.get("table").asText();

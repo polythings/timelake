@@ -86,6 +86,7 @@ def test_a_run_answers_as_the_reference_does(name: str, tuning: Tuning, config: 
     records = read_jsonl(harness.run(spec))
     phases = [r for r in records if r["kind"] in {"ingest", "maintain"} and r["system"] == name]
     assert [r["status"] for r in phases] == ["ok", "ok"], phases
+    assert 0 < phases[1]["current_data_bytes"] <= phases[1]["data_bytes"]
     assert phases[0]["jvm_start_s"] > 0
     queries = [r for r in records if r["kind"] == "query" and r["system"] == name]
     assert {q["checkpoint"] for q in queries} == {"ingested", "maintained"}
@@ -101,4 +102,6 @@ def test_a_row_that_arrives_again_is_kept_once(kind: type[JvmSystem], tuning: Tu
     system.append("readings", rows(2, 3))
     assert values(system) == [1, 2, 3]
     system.maintain()
+    assert isinstance(system, kind)
+    system.release()
     assert values(system) == [1, 2, 3]

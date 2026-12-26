@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 
 class JvmSystem(System):
-    """Tables written by one process, which starts before the clock and ends with the maintenance."""
+    """Tables written by one process, which starts before the clock and ends after the maintenance."""
 
     on_request = True  # it needs infra/jvm.sh
 
@@ -67,7 +67,12 @@ class JvmSystem(System):
     @override
     def maintain(self) -> None:
         self.writer().send("maintain")
+
+    @override
+    def maintain_extras(self) -> IngestRecord:
+        current = self.writer().send("current_bytes")["bytes"]
         self.release()
+        return {"current_data_bytes": current}
 
     @override
     def ingest_extras(self) -> IngestRecord:

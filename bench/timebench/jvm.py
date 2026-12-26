@@ -63,8 +63,8 @@ class JvmWriter:
         self.send("open", format=kind, **options)
         self.start_seconds = time.perf_counter() - started
 
-    def send(self, op: str, **arguments: object) -> None:
-        """Runs one command and waits for its answer."""
+    def send(self, op: str, **arguments: object) -> dict[str, Any]:
+        """Runs one command and returns its answer."""
         stdin, stdout = cast("IO[str]", self.process.stdin), cast("IO[str]", self.process.stdout)
         stdin.write(json.dumps({"op": op, **arguments}) + "\n")
         stdin.flush()
@@ -75,6 +75,7 @@ class JvmWriter:
         answer: dict[str, Any] = json.loads(line)
         if "error" in answer:
             raise JvmError(answer["error"])
+        return answer
 
     def write(self, data: pa.Table) -> str:
         """The rows as a file for the process."""

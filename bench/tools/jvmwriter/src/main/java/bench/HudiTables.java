@@ -23,13 +23,17 @@ import org.apache.avro.generic.GenericRecord;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hudi.client.HoodieJavaWriteClient;
 import org.apache.hudi.client.common.HoodieJavaEngineContext;
+import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.engine.EngineType;
 import org.apache.hudi.common.model.HoodieAvroRecord;
+import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.view.FileSystemViewManager;
+import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.storage.StorageConfiguration;
@@ -239,6 +243,22 @@ final class HudiTables implements Tables {
             }
             table.client.clean();
         }
+    }
+
+    /** The base files alone: the maintenance has merged the logs into them. */
+    @Override
+    public long currentBytes() {
+        long bytes = 0;
+        for (Open table : open.values()) {
+            HoodieTableMetaClient meta =
+                    HoodieTableMetaClient.builder().setConf(storage).setBasePath(path(table.spec.name())).build();
+            try (HoodieTableFileSystemView files = FileSystemViewManager.createInMemoryFileSystemView(
+                    new HoodieJavaEngineContext(storage), meta, HoodieMetadataConfig.newBuilder().build())) {
+                files.loadAllPartitions();
+                bytes += files.getLatestBaseFiles().mapToLong(HoodieBaseFile::getFileSize).sum();
+            }
+        }
+        return bytes;
     }
 
     @Override
