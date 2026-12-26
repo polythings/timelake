@@ -97,6 +97,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   long that takes, and a second process can take over. As long as the stream still has the records, nothing is lost, and
   rows are written twice only in [two cases](https://timelake.dev/docs/ingestion/kinesis#when-rows-are-written-twice).
   Records that the stream had deleted before they were read are reported.
+- `timelake-ingest` acknowledges a batch once it is committed, and merges small files after that. The next batches are
+  committed meanwhile, until a table is `limits.max_commits_behind` (16) commits behind
+  ([docs](https://timelake.dev/docs/ingestion#compaction-after-a-commit)).
 - `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
   told to stop, it commits what it holds and answers the requests that wait for it.
 - Rules in `timelake-ingest` ([docs](https://timelake.dev/docs/ingestion#rules)): a value over or under a limit with

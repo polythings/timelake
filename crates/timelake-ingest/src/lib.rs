@@ -53,6 +53,7 @@ mod halves;
 mod http;
 #[cfg(feature = "kinesis")]
 mod kinesis;
+mod maintenance;
 mod memory;
 mod numbered;
 mod payload;

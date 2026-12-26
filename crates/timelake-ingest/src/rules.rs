@@ -186,7 +186,7 @@ impl Rules {
         });
         let sweeps_every = sweeps.min();
         let events = config.events_table()?;
-        let events = Events::new(lake.clone(), events, &config.name, table.name(), &key_fields, &config.rules)?;
+        let events = Events::new(lake.clone(), events, counters, table.name(), &key_fields, &config.rules)?;
         let compiler = Compiler {
             session: Session::new(lake.clone()),
             schema: schema.clone(),
