@@ -95,3 +95,5 @@ for a quarter more ingest time, and that is what a reader of fresh data sees.
 **How sure:** the difference between none and 100 is far larger than what runs differ by; between 500 and 100 there is one
 run each, in a fixed order, so the smaller differences may be chance. **What would change it:** other sizes of commits, a
 catalog on another machine, or a checkpoint that runs beside the writer instead of in its turn.
+
+Why Timelake stores more than DuckLake on TSBS IoT: [stored-bytes.md](stored-bytes.md).
