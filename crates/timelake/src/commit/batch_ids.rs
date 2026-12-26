@@ -2,13 +2,13 @@
 //! of metadata files, and the state of an ingestion ([`timelake_format::ingest_state`]).
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use futures::StreamExt;
 use iceberg::spec::{SnapshotRef, TableMetadataBuilder};
 use timelake_format::batch_ids::{
-    BatchId, BatchIdRecord, Committed, Known, Leaving, Limits, Lost, NextRecord, READS_AT_ONCE, Sources, Wanted,
-    decode, decode_in_order,
+    BatchId, BatchIdRecord, Committed, Known, Leaving, Limits, Lost, NextRecord, READS_AT_ONCE, Sources, Wanted, decode,
 };
 use timelake_format::history::Commit;
 use timelake_format::ingest_state::IngestState;
@@ -167,9 +167,10 @@ pub(crate) fn remember(table: &Table, uri: &str, batches: &[BatchId]) {
     table.lake().caches().metadata.insert(uri.to_string(), ids);
 }
 
-/// The ids in the file `uri` of one commit, as it has them.
-pub(crate) async fn in_order(table: &Table, uri: &str) -> Result<Vec<String>> {
-    Ok(decode_in_order(table.lake().storage().read(uri).await?)?)
+/// The places of the data files of the batch `id` among those that its commit added, whose ids are in the file `uri`.
+/// `None` if nobody can tell.
+pub(crate) async fn files_of(table: &Table, uri: &str, id: &str) -> Result<Option<Range<usize>>> {
+    Ok(timelake_format::batch_ids::files_of(table.lake().storage().read(uri).await?, id)?)
 }
 
 async fn ids_in(table: &Table, uri: &str) -> Result<Arc<HashSet<String>>> {

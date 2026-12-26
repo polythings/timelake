@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -35,9 +36,12 @@ use crate::layout::batch_ids_uri;
 use crate::store::Store;
 use crate::{Contract, lvi, property, summary};
 
-/// Column names of both files; a file of one append has the first alone.
+/// Column names of the files; that of one append has the first alone.
 const BATCH_ID: &str = "batch_id";
 const SEQUENCE_NUMBER: &str = "sequence_number";
+/// In the file of a commit of several appends.
+const FIRST_FILE: &str = "first_file";
+const FILES: &str = "files";
 const COMMITTED_AT: &str = "committed_at";
 
 /// How many files of ids are read at once.
@@ -184,6 +188,24 @@ impl Named {
             }
         };
         Ok(Self { properties, file })
+    }
+
+    /// For a commit of several appends, whose `batches` are in the data files at the places `files`, as
+    /// [`encode_with_files`] has them. The ids are always in a file.
+    pub fn of_several(
+        batches: &[BatchId],
+        files: Vec<Option<Range<usize>>>,
+        location: &str,
+        unique: impl Display,
+    ) -> WriteResult<Self> {
+        let mut properties: Vec<_> = numbers(batches).collect();
+        if batches.is_empty() {
+            return Ok(Self { properties, file: None });
+        }
+        let uri = batch_ids_uri(location, unique);
+        properties.push((summary::BATCH_IDS.into(), uri.clone()));
+        let ids = batches.iter().map(|batch| batch.id.as_str()).zip(files);
+        Ok(Self { properties, file: Some((uri, encode_with_files(ids)?)) })
     }
 }
 
@@ -581,20 +603,48 @@ pub fn encode<'a>(ids: impl IntoIterator<Item = &'a str>) -> WriteResult<Vec<u8>
     lvi::encode(&RecordBatch::try_new(Arc::new(schema), vec![ids])?)
 }
 
-/// Reads the file of one append's ids.
-pub fn decode(file: Bytes) -> WriteResult<HashSet<String>> {
-    Ok(decode_in_order(file)?.into_iter().collect())
+/// The ids of a commit of several appends, as a file, each with the places of its rows' data files among those that the
+/// commit added. `None` if its append had other batches, too: nobody can tell which rows are whose.
+pub fn encode_with_files<'a>(ids: impl IntoIterator<Item = (&'a str, Option<Range<usize>>)>) -> WriteResult<Vec<u8>> {
+    let (ids, files): (Vec<_>, Vec<_>) = ids.into_iter().unzip();
+    let number = |of: fn(&Range<usize>) -> usize| -> ArrayRef {
+        let numbers = files.iter().map(|files| i64::try_from(of(files.as_ref()?)).ok());
+        Arc::new(numbers.collect::<Int64Array>())
+    };
+    let columns: Vec<ArrayRef> =
+        vec![Arc::new(StringArray::from_iter_values(ids)), number(|files| files.start), number(ExactSizeIterator::len)];
+    let schema = Schema::new(vec![
+        Field::new(BATCH_ID, DataType::Utf8, false),
+        Field::new(FIRST_FILE, DataType::Int64, true),
+        Field::new(FILES, DataType::Int64, true),
+    ]);
+    lvi::encode(&RecordBatch::try_new(Arc::new(schema), columns)?)
 }
 
-/// [`decode`], in the order in which the ids were written.
-pub fn decode_in_order(file: Bytes) -> WriteResult<Vec<String>> {
-    let mut out = vec![];
+/// Reads the file of one commit's ids.
+pub fn decode(file: Bytes) -> WriteResult<HashSet<String>> {
+    let mut out = HashSet::new();
     for batch in ParquetRecordBatchReaderBuilder::try_new(file)?.build()? {
         for id in ids(&batch?)? {
-            out.push(id.ok_or_else(corrupt)?.to_string());
+            out.insert(id.ok_or_else(corrupt)?.to_string());
         }
     }
     Ok(out)
+}
+
+/// The places of the data files of the batch `id` among those that its commit added, from the file with the commit's
+/// ids. `None` if the file doesn't say.
+pub fn files_of(file: Bytes, id: &str) -> WriteResult<Option<Range<usize>>> {
+    for batch in ParquetRecordBatchReaderBuilder::try_new(file)?.build()? {
+        let batch = batch?;
+        let Some(row) = ids(&batch)?.iter().position(|known| known == Some(id)) else { continue };
+        let number = |name: &str| {
+            let numbers = batch.column_by_name(name)?.as_primitive_opt::<Int64Type>()?;
+            usize::try_from(numbers.is_valid(row).then(|| numbers.value(row))?).ok()
+        };
+        return Ok(number(FIRST_FILE).zip(number(FILES)).map(|(first, files)| first..first.saturating_add(files)));
+    }
+    Ok(None)
 }
 
 fn column<'a>(batch: &'a RecordBatch, name: &str) -> WriteResult<&'a ArrayRef> {
@@ -809,6 +859,15 @@ mod tests {
     fn files_round_trip() {
         let ids = ["b", "a", "ü"];
         assert_eq!(decode(encode(ids).unwrap().into()).unwrap(), ids.map(str::to_string).into());
+        // Of a commit of several appends. Who doesn't know the other columns reads the ids all the same.
+        let files = [Some(0..1), None, Some(3..5)];
+        let several = || Bytes::from(encode_with_files(ids.into_iter().zip(files.clone())).unwrap());
+        assert_eq!(decode(several()).unwrap(), decode(encode(ids).unwrap().into()).unwrap());
+        for (id, files) in ids.into_iter().zip(files.clone()) {
+            assert_eq!(files_of(several(), id).unwrap(), files);
+            assert_eq!(files_of(encode(ids).unwrap().into(), id).unwrap(), None);
+        }
+        assert_eq!(files_of(several(), "another").unwrap(), None);
         for record in [record(3, 2), BatchIdRecord::default()] {
             assert_eq!(BatchIdRecord::decode(record.encode().unwrap().into()).unwrap(), record);
         }

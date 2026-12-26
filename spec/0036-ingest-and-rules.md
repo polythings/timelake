@@ -301,7 +301,7 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   - They come from the files that the commit wrote, not from the table as it is now. Those are there as long as the
     commit's snapshot, also after a compaction. If the rules look at rows, or would if the table had their columns, each
     batch with an id is an append of its own, so these files have no rows of other batches. Appends of other pipelines
-    that share the lake object can be in the same commit; its snapshot says which files are of which append
+    that share the lake object can be in the same commit; the file with its ids says which data files are of which batch
     ([spec 2](0002-commits.md)). Before it did, a process that ended between such a commit and its state lost the events of
     rows without a time of their own (#714).
   - A process without such rules appends many batches at once: before the pipeline got its first one, or while others

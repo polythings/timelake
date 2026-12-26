@@ -495,12 +495,14 @@ bytes, and the version, snapshot, and attempts of the commit.
   commit, so the later of two rows counts also then.
 - **After a lost race** the appends try again together, but for those whose `commit-timeout` is up: they get their error.
 - **The summary** has the ids of all batches (in one file, if they are several) and the properties of all, so
-  `find_batches` finds each. `timelake.appends` is the number of appends, if they are several, and `timelake.append-sizes`
-  tells them apart (#714): `2/1,1/1x3` is an append with two data files and one batch, and then three with one of each.
-  The files are in the manifest in the order of the appends, and so are the ids in their file. So `rows_of_batch` reads
-  only the files of the batch's own append. Without the property nobody can tell, and it returns nothing, as it does if
-  the append itself had several batches. `rows_of_append` returns nothing either: a snapshot's id doesn't say which of its
-  appends is meant. Both properties are only on commits of several appends.
+  `find_batches` finds each. `timelake.appends` is the number of appends, if they are several.
+- **Which rows are whose** is in the file with the ids, which a commit of several appends has also for a single id (#714).
+  For each batch it says where its data files are among those that the commit added (`first_file`, `files`): the manifest
+  has them in the order of the appends. So `rows_of_batch` reads only the files of the batch's own append, after one
+  request for this file. It returns nothing if the append itself had several batches, or if the file doesn't say.
+  `rows_of_append` returns nothing for any commit of several appends: a snapshot's id doesn't say which of them is meant.
+  In the snapshot's summary, the places would make `metadata.json` larger, which every commit writes anew: by 28 bytes a
+  snapshot if all appends have the same size, and by up to 4 KB if none has that of its neighbour.
 - **A rollback** goes to a snapshot, so it takes out all appends of a commit or none. `timelake info` and `info()` say how
   many a snapshot has. With `one-by-one` each has its own.
 - **Maintenance:** one append does what is due for all, in the partitions that any of them wrote to; the results of the

@@ -15,6 +15,7 @@
 //! order, and before the appends that came after them.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -41,11 +42,6 @@ mod tests;
 
 /// The summary's property with the number of appends in a commit, if they are several.
 pub(crate) const APPENDS: &str = "timelake.appends";
-
-/// The summary's property that tells these appends apart ([`Size`]), such as `2/1,1/1x3`: the first one has the commit's
-/// first two data files and its first batch, and each of the next three has one file and one batch. If a commit of several
-/// appends doesn't have it, nobody can tell.
-pub(crate) const APPEND_SIZES: &str = "timelake.append-sizes";
 
 /// How many batch ids go into one commit at most: as many as one append of an ingestion has.
 const MAX_BATCHES: usize = 1_000;
@@ -79,40 +75,6 @@ pub(crate) struct Append {
     pub properties: HashMap<String, String>,
     /// Whether it does the maintenance that is due.
     pub maintains: bool,
-}
-
-/// How many of a commit's data files and batches are of one append. They are in the order of the appends, in the manifest
-/// and in the file with the ids.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Size {
-    pub files: usize,
-    pub batches: usize,
-}
-
-impl Size {
-    fn of(append: &Append) -> Self {
-        Self { files: append.files.len(), batches: append.batch_ids.len() }
-    }
-
-    /// The value of [`APPEND_SIZES`]: every commit writes the summaries of all snapshots anew, so it is short.
-    fn write(all: &[Self]) -> String {
-        let runs = all.chunk_by(|a, b| a == b).map(|run| {
-            let Self { files, batches } = run[0];
-            if run.len() == 1 { format!("{files}/{batches}") } else { format!("{files}/{batches}x{}", run.len()) }
-        });
-        runs.collect::<Vec<_>>().join(",")
-    }
-
-    /// Reads the value of [`APPEND_SIZES`], each size with the number of appends in a row that have it. `None` if it isn't
-    /// one.
-    pub(crate) fn read(value: &str) -> Option<Vec<(Self, usize)>> {
-        let run = |run: &str| {
-            let (size, appends) = run.split_once('x').unwrap_or((run, "1"));
-            let (files, batches) = size.split_once('/')?;
-            Some((Self { files: files.parse().ok()?, batches: batches.parse().ok()? }, appends.parse().ok()?))
-        };
-        value.split(',').map(run).collect()
-    }
 }
 
 /// An append that is in the table, or was before.
@@ -176,7 +138,7 @@ async fn alone(
     data: &Uploads,
 ) -> Result<Appended> {
     let lake = base.lake().clone();
-    let new = NewSnapshot::of(&base, append, &[Size::of(append)], data)?;
+    let new = NewSnapshot::of(&base, append, &[], data)?;
     let result = commit_with(base, attempts, &new.change, &new.properties, data).await.and_then(Outcome::committed);
     let nothing = !matches!(&result, Ok((_, info)) if !info.duplicate);
     if nothing && !matches!(result, Err(Error::CommitUnknown(_))) {
@@ -192,16 +154,21 @@ async fn alone(
 struct NewSnapshot {
     change: Change,
     properties: HashMap<String, String>,
-    /// The file with the ids of the batches, if they are several.
+    /// The file with the ids of the batches, if there is one.
     batch_ids: Option<String>,
 }
 
 impl NewSnapshot {
-    /// For a commit on `base` with `append`, which stands for several if there are several `sizes`. `data` uploads what is to be written
-    /// before the commit's own files.
-    fn of(base: &Table, append: &Append, sizes: &[Size], data: &Uploads) -> Result<Self> {
+    /// For a commit on `base` with `append`, which stands for `several` if there are any. `data` uploads what is to be
+    /// written before the commit's own files.
+    fn of(base: &Table, append: &Append, several: &[&Offer], data: &Uploads) -> Result<Self> {
         let Append { files, latest, batch_ids, .. } = append.clone();
-        let named = Named::new(&batch_ids, base.location(), uuid::Uuid::new_v4())?;
+        let (location, unique) = (base.location(), uuid::Uuid::new_v4());
+        let named = if several.len() > 1 {
+            Named::of_several(&batch_ids, files_of_batches(several), location, unique)?
+        } else {
+            Named::new(&batch_ids, location, unique)?
+        };
         let mut properties = append.properties.clone();
         properties.extend(named.properties);
         let file = match named.file {
@@ -215,9 +182,8 @@ impl NewSnapshot {
         if append.maintains && base.contract().auto_maintain_by == AutoMaintainBy::OneAppend {
             properties.extend(Maintains::All.summary(append.newest));
         }
-        if sizes.len() > 1 {
-            properties.insert(APPENDS.into(), sizes.len().to_string());
-            properties.insert(APPEND_SIZES.into(), Size::write(sizes));
+        if several.len() > 1 {
+            properties.insert(APPENDS.into(), several.len().to_string());
         }
         Ok(Self { change: Change::Append { files, latest, batch_ids }, properties, batch_ids: file })
     }
@@ -338,6 +304,19 @@ fn join(base: &Table, offers: &[&Offer]) -> Result<Append> {
         all.maintains |= maintains;
     }
     Ok(all)
+}
+
+/// For each batch of these appends: the places of its data files among those of all, which are in the manifest in this
+/// order. `None` if its append has other batches, too.
+fn files_of_batches(offers: &[&Offer]) -> Vec<Option<Range<usize>>> {
+    let mut first = 0;
+    let of_append = |offer: &&Offer| {
+        let files = first..first + offer.append.files.len();
+        first = files.end;
+        let batches = offer.append.batch_ids.len();
+        vec![(batches == 1).then_some(files); batches]
+    };
+    offers.iter().flat_map(of_append).collect()
 }
 
 /// What an append hears from the commit that it was to be a part of.
@@ -626,9 +605,8 @@ impl Joint {
             }
             if prepared.as_ref().is_none_or(|(of, ..)| *of != there) {
                 let offers: Vec<&Offer> = there.iter().map(|&number| members[number].offer.as_ref()).collect();
-                let sizes: Vec<_> = offers.iter().map(|offer| Size::of(&offer.append)).collect();
                 let data = Uploads::default();
-                let new = NewSnapshot::of(&base, &join(&base, &offers)?, &sizes, &data)?;
+                let new = NewSnapshot::of(&base, &join(&base, &offers)?, &offers, &data)?;
                 if let Some(before) = std::mem::replace(batch_ids, new.batch_ids.clone()) {
                     let _ = base.lake().storage().delete_many(vec![before]).await;
                 }

@@ -138,7 +138,7 @@
     "decided": "2026-12-26",
     "confidence": "high",
     "rawData": "some",
-    "summary": "Appends that wait for each other in one process go into one commit by default. With 8 threads that append without a pause, the table takes 28 appends a second instead of 9, for a third of the requests. The cost: a snapshot can have the rows of several appends, so a rollback takes out all of them, and `rows_of_append` can't tell them apart. (Since #714 the snapshot says which files are of which append, so `rows_of_batch` can.) `one-by-one` keeps one snapshot for each append.",
+    "summary": "Appends that wait for each other in one process go into one commit by default. With 8 threads that append without a pause, the table takes 28 appends a second instead of 9, for a third of the requests. The cost: a snapshot can have the rows of several appends, so a rollback takes out all of them, and `rows_of_append` can't tell them apart. (Since #714 the file with the batch ids says which data files are of which batch, so `rows_of_batch` can.) `one-by-one` keeps one snapshot for each append.",
     "specs": [2],
     "issues": [563, 621]
   },

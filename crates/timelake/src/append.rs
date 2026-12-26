@@ -10,7 +10,7 @@ use arrow::datatypes::TimestampMicrosecondType;
 use futures::StreamExt;
 use iceberg::spec::{DataFile, ManifestStatus, Snapshot};
 
-use crate::commit::{self, APPEND_SIZES, APPENDS, Append, CommitInfo, Size, batch_ids, rebase, rows_writable};
+use crate::commit::{self, APPENDS, Append, CommitInfo, batch_ids, rebase, rows_writable};
 use crate::error::{Error, Result};
 use crate::maintain::{Appended, MaintainOptions, MaintainReport};
 use crate::query::all_rows;
@@ -223,8 +223,9 @@ impl Table {
     /// The rows of the batch `id`, as [`Table::rows_of_append`] returns them, also if other appends went into the same
     /// commit. `None` if nobody can tell which these are:
     /// - The table doesn't know the batch, or its snapshot has expired.
-    /// - Its append had other batches, too, and the table doesn't tell their rows apart. The snapshot says so, and no data
-    ///   file is read for that. [`Table::find_batches`] has the snapshot, for the rows of the whole append.
+    /// - Its append had other batches, too, and the table doesn't tell their rows apart. The file with the commit's ids
+    ///   says so, and no data file is read for that. [`Table::find_batches`] has the snapshot, for the rows of the whole
+    ///   append.
     pub async fn rows_of_batch(&self, id: &str) -> Result<Option<Vec<RecordBatch>>> {
         let found = match self.find_batches(&[id.to_string()]).await {
             Err(Error::BatchIdsLost(_)) => return Ok(None),
@@ -234,14 +235,13 @@ impl Table {
         let Some(snapshot) = self.metadata().snapshot_by_id(*snapshot) else { return Ok(None) };
         let properties = &snapshot.summary().additional_properties;
         let rows = async {
-            let files = if properties.contains_key(APPENDS) {
-                let Some(files) = self.files_of_batch(id, properties).await? else { return Ok(None) };
-                files
-            } else if properties.contains_key(summary::BATCH_IDS) {
-                return Ok(None);
-            } else {
-                0..usize::MAX
+            let is_shared = properties.contains_key(APPENDS);
+            let files = match properties.get(summary::BATCH_IDS) {
+                None if !is_shared => Some(0..usize::MAX),
+                Some(uri) if is_shared => batch_ids::files_of(self, uri, id).await?,
+                _ => None,
             };
+            let Some(files) = files else { return Ok(None) };
             self.rows_added_by(snapshot, files).await.map(Some)
         };
         match rows.await {
@@ -249,27 +249,6 @@ impl Table {
             Err(e) if is_about_a_missing_file(&e) => Ok(None),
             rows => rows,
         }
-    }
-
-    /// Which of the data files of a commit of several appends have the rows of the batch `id`, by their place. `None` if
-    /// its append had other batches, too, or the summary with these `properties` doesn't tell the appends apart.
-    async fn files_of_batch(&self, id: &str, properties: &HashMap<String, String>) -> Result<Option<Range<usize>>> {
-        let Some(sizes) = properties.get(APPEND_SIZES).and_then(|sizes| Size::read(sizes)) else { return Ok(None) };
-        let place = match properties.get(summary::BATCH_IDS) {
-            Some(uri) => batch_ids::in_order(self, uri).await?.iter().position(|known| known == id),
-            None => Some(0),
-        };
-        let Some(place) = place else { return Ok(None) };
-        let (mut files, mut batches) = (0, 0);
-        for (size, appends) in sizes {
-            let before = (place - batches).checked_div(size.batches).filter(|before| *before < appends);
-            if let Some(before) = before {
-                let first = files + before * size.files;
-                return Ok((size.batches == 1).then(|| first..first + size.files));
-            }
-            (files, batches) = (files + appends * size.files, batches + appends * size.batches);
-        }
-        Ok(None)
     }
 
     /// The rows in those data files that `snapshot` added, which have these `places` in its manifest.

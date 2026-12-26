@@ -161,7 +161,7 @@ async fn devices_of(table: &Table, id: &str) -> Option<Vec<i32>> {
     Some(devices)
 }
 
-/// The snapshot says which files and ids are of which append, also to another process, and once the files are merged.
+/// The file with the ids says which data files are of which batch, also to another process, and once the files are merged.
 #[tokio::test]
 async fn the_rows_of_a_batch_are_told_from_those_of_other_appends() {
     let mut line = Line::new(opts()).await;
@@ -176,7 +176,7 @@ async fn the_rows_of_a_batch_are_told_from_those_of_other_appends() {
     let snapshot = done[0].as_ref().unwrap().1.commit.snapshot_id;
     let table = newest(&store).await;
     let summary = &table.metadata().current_snapshot().unwrap().summary().additional_properties;
-    assert_eq!((summary[APPENDS].as_str(), summary[APPEND_SIZES].as_str()), ("7", "1/1,1/0,1/2,2/1,1/1x3"));
+    assert_eq!(summary[APPENDS], "7");
     let mut merged = table.clone();
     for device in 10..14 {
         merged = merged.append(&[batch(&[row(device)])], no_maintenance()).await.unwrap().0;
@@ -195,7 +195,7 @@ async fn the_rows_of_a_batch_are_told_from_those_of_other_appends() {
     }
 }
 
-/// If only one of the appends has an id, there is no file with ids, and it needn't be the first one.
+/// It needn't be the first one.
 #[tokio::test]
 async fn the_only_batch_of_a_commit_can_be_of_any_append() {
     let mut line = Line::new(opts()).await;
@@ -204,20 +204,6 @@ async fn the_only_batch_of_a_commit_can_be_of_any_append() {
     line.row(3, no_maintenance()).await;
     let (store, _) = line.go().await;
     assert_eq!(devices_of(&newest(&store).await, "a").await, Some(vec![2]));
-}
-
-#[test]
-fn sizes_that_nobody_understands_tell_nothing() {
-    let size = |files, batches| Size { files, batches };
-    let mut all = vec![size(1, 1); 1_000];
-    assert_eq!(Size::write(&all), "1/1x1000");
-    all.extend([size(12, 3), size(1, 0), size(1, 0)]);
-    assert_eq!(Size::write(&all), "1/1x1000,12/3,1/0x2");
-    let runs = vec![(size(1, 1), 1_000), (size(12, 3), 1), (size(1, 0), 2)];
-    assert_eq!(Size::read(&Size::write(&all)), Some(runs));
-    for value in ["", "1", "1/", "1/1,", "a/1", "1/1/1", "-1/1", "1/1x", "1/1x-1", "1/1x1x1"] {
-        assert_eq!(Size::read(value), None, "{value:?}");
-    }
 }
 
 /// An append that doesn't go with those before it has the next turn, and those behind it wait for that one: none
