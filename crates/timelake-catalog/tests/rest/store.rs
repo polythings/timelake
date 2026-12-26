@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, UploadPart,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -99,19 +99,58 @@ fn versions(objects: &[Result<ObjectMeta>]) -> Vec<u64> {
     versions
 }
 
-/// When each object was written, by the store's clock. A minute passes with each request.
-#[derive(Clone, Default)]
-struct Written(Arc<Mutex<HashMap<Path, DateTime<Utc>>>>);
+/// When each object was written, by the store's clock. A minute passes with each request. An object that is deleted
+/// leaves its time here, where the next one at its path has another.
+type Times = HashMap<Path, DateTime<Utc>>;
+
+#[derive(Clone, Debug, Default)]
+struct Written(Arc<Mutex<Times>>);
 
 impl Written {
-    fn now(&self, path: &Path, requests: usize) {
-        let at = DateTime::UNIX_EPOCH + TimeDelta::minutes(i64::try_from(requests).unwrap());
-        self.0.lock().unwrap().insert(path.clone(), at);
+    /// Sends `request` to the in-memory store, and lets `then` read or set the times. All that writes an object, or
+    /// asks for when it was written, goes through here, one after the other. So nobody sees an object without its time,
+    /// or with that of another version. A listing is made when it is asked for, so `request` isn't called before it is
+    /// its turn.
+    fn during<R: Future, T>(&self, request: impl FnOnce() -> R, then: impl FnOnce(&mut Times, R::Output) -> T) -> T {
+        let mut times = self.0.lock().unwrap();
+        let done = request().now_or_never().expect("the in-memory store answers at once");
+        then(&mut times, done)
+    }
+}
+
+fn date(times: &Times, object: ObjectMeta) -> ObjectMeta {
+    ObjectMeta { last_modified: times[&object.location], ..object }
+}
+
+/// An upload in parts. Its object is there once it is complete, with the time at which it began, as on S3.
+#[derive(Debug)]
+struct Upload {
+    inner: Box<dyn MultipartUpload>,
+    path: Path,
+    began: DateTime<Utc>,
+    written: Written,
+}
+
+#[async_trait::async_trait]
+impl MultipartUpload for Upload {
+    fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        self.inner.put_part(data)
     }
 
-    fn date(&self, object: ObjectMeta) -> ObjectMeta {
-        let last_modified = self.0.lock().unwrap()[&object.location];
-        ObjectMeta { last_modified, ..object }
+    async fn complete(&mut self) -> Result<PutResult> {
+        let Self { inner, path, began, written } = self;
+        written.during(
+            || inner.complete(),
+            |times, put| {
+                let put = put?;
+                times.insert(path.clone(), *began);
+                Ok(put)
+            },
+        )
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        self.inner.abort().await
     }
 }
 
@@ -128,11 +167,11 @@ impl FaultyStore {
 
     /// Another store with what is in this one.
     pub(crate) fn fork(&self) -> Arc<Self> {
-        let written = Written(Arc::new(self.written.0.lock().unwrap().clone().into()));
+        let (inner, times) = self.written.during(|| async { self.inner.fork() }, |times, inner| (inner, times.clone()));
         Arc::new(Self {
-            inner: Arc::new(self.inner.fork()),
+            inner: Arc::new(inner),
             requests: Arc::new(self.requests().into()),
-            written,
+            written: Written(Arc::new(times.into())),
             ..Self::default()
         })
     }
@@ -263,10 +302,18 @@ impl FaultyStore {
         Some(self.inner.get(&Path::from(path)).await.ok()?.bytes().await.unwrap().to_vec())
     }
 
-    async fn write(&self, path: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
-        let put = self.inner.put_opts(path, payload, opts).await?;
-        self.written.now(path, self.requests());
-        Ok(put)
+    /// The time by the store's clock.
+    fn now(&self) -> DateTime<Utc> {
+        DateTime::UNIX_EPOCH + TimeDelta::minutes(i64::try_from(self.requests()).unwrap())
+    }
+
+    /// Sends `request` to the in-memory store, which writes the object at `path`.
+    fn write<R: Future<Output = Result<T>>, T>(&self, path: &Path, request: impl FnOnce() -> R) -> Result<T> {
+        self.written.during(request, |times, done| {
+            let done = done?;
+            times.insert(path.clone(), self.now());
+            Ok(done)
+        })
     }
 
     fn check(&self) -> Result<()> {
@@ -298,7 +345,7 @@ impl ObjectStore for FaultyStore {
     async fn put_opts(&self, path: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
         self.arrive().await?;
         if opts.mode != PutMode::Create || !path.as_ref().ends_with(".metadata.json") {
-            return self.write(path, payload, opts).await;
+            return self.write(path, || self.inner.put_opts(path, payload, opts));
         }
         self.commits.fetch_add(1, Ordering::SeqCst);
         let gate = self.gate.lock().unwrap().take();
@@ -307,27 +354,31 @@ impl ObjectStore for FaultyStore {
         }
         let fault = *self.fault.lock().unwrap();
         *self.broken.lock().unwrap() = matches!(fault, Fault::LandThenBreak | Fault::Break);
+        let write = || self.write(path, || self.inner.put_opts(path, payload, opts));
         match fault {
             Fault::None => {
-                let put = self.write(path, payload, opts).await;
+                let put = write();
                 self.note(&format!("PUT {path}: {}", if put.is_ok() { "done" } else { "refused" }));
                 put
             }
-            Fault::LandThenFail | Fault::LandThenBreak => self.write(path, payload, opts).await.and(Err(lost())),
+            Fault::LandThenFail | Fault::LandThenBreak => write().and(Err(lost())),
             Fault::Fail | Fault::Break => Err(lost()),
         }
     }
 
     async fn put_multipart_opts(&self, path: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
         self.arrive().await?;
-        self.written.now(path, self.requests());
-        self.inner.put_multipart_opts(path, opts).await
+        let inner = self.inner.put_multipart_opts(path, opts).await?;
+        Ok(Box::new(Upload { inner, path: path.clone(), began: self.now(), written: self.written.clone() }))
     }
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> Result<GetResult> {
         self.arrive().await?;
         let method = if options.head { "HEAD" } else { "GET" };
-        let got = self.inner.get_opts(path, options).await;
+        let got = self.written.during(
+            || self.inner.get_opts(path, options),
+            |times, got| got.map(|got| GetResult { meta: date(times, got.meta), ..got }),
+        );
         self.note(&format!("{method} {path}: {}", if got.is_ok() { "there" } else { "not there" }));
         match (metadata_version(path.as_ref()), &got) {
             (Some(version), Ok(_)) => drop(self.newest_seen.fetch_max(version, Ordering::SeqCst)),
@@ -337,7 +388,7 @@ impl ObjectStore for FaultyStore {
             }
             (None, _) => {}
         }
-        got.map(|got| GetResult { meta: self.written.date(got.meta), ..got })
+        got
     }
 
     fn delete_stream(&self, paths: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
@@ -354,7 +405,12 @@ impl ObjectStore for FaultyStore {
         let written = self.written.clone();
         let listed = async move {
             on_its_way.await;
-            let there: Vec<_> = inner.list(prefix.as_ref()).map_ok(move |object| written.date(object)).collect().await;
+            let there: Vec<_> = written.during(
+                || inner.list(prefix.as_ref()).collect(),
+                |times, there: Vec<_>| {
+                    there.into_iter().map(|object| object.map(|object| date(times, object))).collect()
+                },
+            );
             let versions = versions(&there);
             order.lock().unwrap().push(format!("{process} LIST: versions {versions:?}"));
             newest_seen.store(versions.last().copied().unwrap_or(0), Ordering::SeqCst);
@@ -365,14 +421,67 @@ impl ObjectStore for FaultyStore {
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
         self.arrive().await?;
-        let listed = self.inner.list_with_delimiter(prefix).await?;
-        let objects = listed.objects.into_iter().map(|object| self.written.date(object)).collect();
-        Ok(ListResult { objects, ..listed })
+        self.written.during(
+            || self.inner.list_with_delimiter(prefix),
+            |times, listed| {
+                let listed = listed?;
+                let objects = listed.objects.into_iter().map(|object| date(times, object)).collect();
+                Ok(ListResult { objects, ..listed })
+            },
+        )
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
-        self.inner.copy_opts(from, to, options).await?;
-        self.written.now(to, self.requests());
-        Ok(())
+        self.write(to, || self.inner.copy_opts(from, to, options))
     }
+}
+
+/// While several threads write the same objects, others read them. Each version of an object, by its tag, is always
+/// seen with the time at which it was written, and all versions have times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_object_is_seen_with_its_time() {
+    const THREADS: usize = 4;
+    const ROUNDS: usize = 3000;
+    let store = Arc::new(FaultyStore::default());
+    // Some objects are new, and others are there already.
+    let path = |i: usize| Path::from(format!("a/{}", if i.is_multiple_of(2) { i % 8 } else { i }));
+    let mut tasks = tokio::task::JoinSet::new();
+    for thread in 0..THREADS {
+        let (writer, reader) = (store.clone(), store.clone());
+        tasks.spawn(async move {
+            for i in 0..ROUNDS {
+                let (path, rows) = (path(i), PutPayload::from(vec![0; 8]));
+                match (thread + i) % 4 {
+                    0 => drop(writer.copy(&path, &Path::from("a/copy")).await),
+                    1 => {
+                        let mut upload = writer.put_multipart(&path).await.unwrap();
+                        upload.put_part(rows).await.unwrap();
+                        upload.complete().await.unwrap();
+                    }
+                    2 if i % 5 == 0 => drop(writer.delete(&path).await),
+                    _ => drop(writer.put(&path, rows).await.unwrap()),
+                }
+            }
+            vec![]
+        });
+        tasks.spawn(async move {
+            let mut seen = vec![];
+            for i in 0..ROUNDS {
+                match (thread + i) % 16 {
+                    0 => seen.extend(reader.list(None).try_collect::<Vec<_>>().await.unwrap()),
+                    1 => seen.extend(reader.list_with_delimiter(Some(&Path::from("a"))).await.unwrap().objects),
+                    2 => seen.extend(reader.head(&Path::from("a/copy")).await),
+                    _ => seen.extend(reader.get(&path(i)).await.map(|got| got.meta)),
+                }
+            }
+            seen
+        });
+    }
+    let seen = tasks.join_all().await.concat();
+    let mut times = HashMap::new();
+    for ObjectMeta { location, last_modified, e_tag, .. } in seen {
+        let first = *times.entry(e_tag.unwrap()).or_insert(last_modified);
+        assert_eq!(first, last_modified, "{location}");
+    }
+    assert!(times.len() > ROUNDS / 10, "the readers saw only {} versions", times.len());
 }
