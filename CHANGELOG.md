@@ -892,11 +892,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Compaction no longer rewrites partitions past the retention.
 - `REFRESH MATERIALIZED ROLLUP` returns `rows_skipped`, and maintenance reports `rollup_rows_skipped`: rows a rollup will
   never have, because retention dropped them, or the rest of their bucket, first.
-- The Python wheels no longer contain symbol names, so the installed package is about 55 MB smaller (Linux on arm64: 188 →
-  133 MB), and the backtrace of a crash has no function names; its message still says where it happened. Creating
-  tables, appending, and maintenance work without pyarrow, which is now tested and documented: with `pip install
-  --no-deps timelake arro3-core arro3-io` a function that writes takes about 162 MB and fits in a zip-deployed AWS Lambda
-  function (250 MB) (#98).
+- The installed Python package takes 109 MB on Linux for x86_64, and 96 MB for arm64; 0.7.0's took 199 and 188 MB. The
+  wheels no longer contain symbol names, so the backtrace of a crash has no function names (its message still says where
+  it happened), and releases no longer have several copies of a generic function (#552). Creating tables, appending, and
+  maintenance work without pyarrow, which is now tested and documented: with `pip install --no-deps timelake arro3-core
+  arro3-io` a function that writes takes about 144 MB on x86_64 and 126 MB on arm64, and fits in a zip-deployed AWS
+  Lambda function (250 MB) (#98).
 - The WASM reader and the writer for JavaScript runtimes read and write Iceberg manifests, manifest lists and table
   metadata through [lakekit](https://github.com/polythings/lakekit), a separate project for table formats without I/O of
   their own, and both writers, the engine's included, take a data file's Iceberg statistics from it. The files they
