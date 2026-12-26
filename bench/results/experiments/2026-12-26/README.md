@@ -177,6 +177,71 @@ around a slow wave. Bytes for each value. Runs: `runs/calibrated.jsonl` (its tim
 These are sizes of the whole file. A dictionary for fewer series is smaller, so its numbers take fewer bits: 15% to 26%
 less with one series in each row group. It costs more row groups to plan and read, which isn't measured yet.
 
+### Appends and merges: both ways, everywhere
+
+Files of small appends are merged soon. Is it worth it to encode their whole numbers twice, too, or is a dictionary enough
+until the merge?
+
+**Method:** the same machine, release build at `e1937f061`, local disk, no store. Made-up tables of up to 1,000 series with
+1 or 8 `decimal(18,2)` columns that walk by up to 0.40. Ten appends, then a merge of their files, four rounds with the
+settings in turns. Median milliseconds for an append and for the merge, and the size of the ten files. Runs:
+`runs/appends.jsonl`.
+
+| Columns, rows in an append | dictionary | delta | both, as chosen |
+|---|---:|---:|---:|
+| 1, 1,000 | 1.3, 3.6, 47 kB | 1.2, 3.6, 35 kB | 1.3, 3.9, 35 kB |
+| 1, 10,000 | 2.2, 11, 277 kB | 2.1, 11, 189 kB | 2.4, 12, 189 kB |
+| 1, 100,000 | 5.7, 43, 1.8 MB | 5.1, 41, 1.2 MB | 7.9, 56, 1.2 MB |
+| 1, 1,000,000 | 40, 362, 16.7 MB | 35, 308, 9.7 MB | 51, 486, 9.7 MB |
+| 8, 1,000 | 1.8, 5.4, 244 kB | 1.8, 4.8, 148 kB | 2.0, 5.3, 148 kB |
+| 8, 10,000 | 3.3, 18, 1.9 MB | 3.1, 14, 1.2 MB | 3.8, 20, 1.2 MB |
+| 8, 100,000 | 9.1, 82, 13.7 MB | 7.4, 68, 8.7 MB | 10.6, 100, 8.7 MB |
+| 8, 1,000,000 | 58, 711, 132.2 MB | 49, 633, 75.8 MB | 73, 947, 75.8 MB |
+
+**Decision:** both ways in appends as well as in merges. Next to a dictionary alone, that takes up to 0.5 ms more for an
+append of 10,000 rows, and 11 to 15 ms more for a million. The files are 26% to 43% smaller, 0.7 to 5.6 MB for each append
+of a million rows, which has to be uploaded and read until the merge. Merges take up to 34% longer.
+
+**Rejected:** a dictionary only, until the merge: it saves less time than the larger files are likely to cost on object
+storage. Delta only in appends: the fastest and as small here, but 200 different ids of 64 bits take eight times the bytes.
+`integer-encoding` chooses either for a table that wants it. **How sure:** this data suits delta, and columns with few
+different values gain nothing for the same time. The upload wasn't measured. **What would change it:** an append on object
+storage that is faster with the larger files.
+
+### ALP in Parquet (#74): put off
+
+ALP stores doubles that are short decimals as whole numbers, and keeps the exact bits. arrow-rs 60 can write and read it.
+Timelake is on an older version.
+
+**Method:** a program on arrow and parquet 60.3, same machine and columns as above, one file for each column: ZSTD 3 (or
+none), pages of 20,000 rows, row groups of 1,048,576. Every file was read back and compared bit by bit. Times are the
+best of seven reads with one thread. Decimals are read as `Decimal128`, not converted to a `double`. The filter keeps the
+largest 1% of the values. Numbers are the mean of a set's columns: bytes for each value, nanoseconds to decode, and
+nanoseconds to read with the filter. Runs: `runs/alp.jsonl`, with byte-stream-split, too.
+
+| Data | `double`, as now | ALP, ZSTD | ALP alone | decimal, delta |
+|---|---:|---:|---:|---:|
+| TSBS DevOps | 0.80, 1.8, 3.3 | 0.69, 1.5, 2.8 | 0.76, 0.6, 1.2 | 0.36, 2.1, 4.1 |
+| TSBS IoT, readings | 2.36, 3.9, 4.7 | 1.30, 2.9, 3.4 | 1.32, 2.5, 2.8 | 0.92, 3.7, 4.7 |
+| TSBS IoT, diagnostics | 0.68, 3.1, 4.4 | 0.69, 3.2, 4.4 | 0.90, 2.7, 3.6 | 0.75, 4.0, 6.3 |
+| IIoT | 1.90, 3.5, 5.3 | 1.98, 2.9, 4.4 | 2.47, 0.9, 1.4 | 1.31, 1.7, 2.9 |
+| meters | 1.30, 6.6, 7.9 | 1.92, 2.9, 3.3 | 2.55, 0.9, 1.1 | 0.36, 2.0, 2.8 |
+| repeats, both | 0.93, 2.4, 3.3 | 0.81, 1.8, 2.6 | 1.26, 0.7, 1.2 | 0.93, 2.3, 3.7 |
+| calibrated, walk | 0.40, 3.4 | 0.75, 5.5 | 8.55, 1.5 | |
+| calibrated, noise | 1.07, 2.5 | 1.73, 8.8 | 7.40, 1.3 | |
+
+- For values that are decimals, a `decimal` column is smaller than ALP, in all sets but the diagnostics and `repeats`.
+- ALP helps where a column has short decimals that nobody declared: 45% smaller for the TSBS IoT readings. For IIoT, the
+  diagnostics, and `meters` it is larger than the dictionary of today.
+- Values with a calibration get larger, 62% to 86% with ZSTD. So it could only ever be a choice for each column chunk.
+- ALP without ZSTD decodes up to four times as fast as today's encoding.
+
+**Decision:** not now. The version of arrow-rs that Timelake is on can't write it, and DuckDB can't read it, so a table
+with it would be closed to a tool that Timelake promises to work with. **What would change that:** Timelake on arrow-rs 60
+and a DuckDB release that reads ALP. Then measure a third way in the choice for each chunk of a `double` column, on
+decoding time as well as size. **How sure:** the sizes are exact. The times are of one machine and one thread, without
+object storage.
+
 ### Decisions
 
 1. Whole numbers, decimals of up to 18 digits, and times other than the time column are encoded both ways, and each column
