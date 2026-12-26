@@ -53,8 +53,8 @@ pub(crate) mod queue;
 mod verify;
 
 pub(crate) use put::{PutResult, put_version};
-pub(crate) use verify::{BaseFile, dropped, find, look, remove_own};
-use verify::{Confirmed, confirm, has_expired, look_ahead, replaced};
+pub(crate) use verify::{BaseFile, dropped, find, has_expired, look, remove_own};
+use verify::{Confirmed, confirm, look_ahead, replaced, unless_deleted};
 
 /// What a commit changes, with iceberg-rust's data files and the engine's manifest entries.
 pub(crate) type Change = timelake_format::commit::Change<DataFile, LiveEntry>;
@@ -182,6 +182,7 @@ async fn commit_with(
                 attempts: attempts.made,
                 duration: attempts.started.elapsed(),
                 duplicate: true,
+                index_deleted: false,
             };
             return Ok(Outcome::Committed(base, info));
         }
@@ -195,6 +196,8 @@ async fn commit_with(
                     attempts: attempts.made,
                     duration: attempts.started.elapsed(),
                     duplicate: false,
+                    index_deleted: change
+                        .lost_index(base.last_value_index().as_deref(), table.last_value_index().as_deref()),
                 };
                 return Ok(Outcome::Committed(table, info));
             }
@@ -648,11 +651,13 @@ impl<'a> SnapshotWriter<'a> {
         let new = match self.change.index_action(base_summary, time_column.is_some()) {
             IndexAction::Keep => return Ok(unchanged()),
             IndexAction::Drop => None,
-            IndexAction::Extend(latest) => lvi::merged(base, latest).await?,
+            // Without the one before, the new one would lack the series that aren't in this append.
+            IndexAction::Extend(latest) => unless_deleted(base, lvi::merged(base, latest).await).await?.flatten(),
             IndexAction::Trim(cutoff) => match (base.last_value_index(), time_column) {
-                (Some(location), Some(time)) => {
-                    Some(timelake_format::lvi::retain_since(&lvi::read(base, &location).await?, time, cutoff)?)
-                }
+                (Some(location), Some(time)) => unless_deleted(base, lvi::read(base, &location).await)
+                    .await?
+                    .map(|index| timelake_format::lvi::retain_since(&index, time, cutoff))
+                    .transpose()?,
                 _ => return Ok(unchanged()),
             },
             IndexAction::Set(latest) => Some(latest.clone()),

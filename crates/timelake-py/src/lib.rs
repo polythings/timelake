@@ -486,6 +486,7 @@ impl Table {
             commit_ms: result.commit.duration.as_secs_f64() * 1000.0,
             attempts: result.commit.attempts,
             duplicate: result.commit.duplicate,
+            index_deleted: result.commit.index_deleted,
         };
         let dict = summary.into_pyobject(py)?;
         // `maintenance` is only present when inline maintenance ran. A failed one doesn't undo the committed append:
@@ -503,9 +504,9 @@ impl Table {
         Ok(dict)
     }
 
-    /// Compaction (sort + dedup), retention, rollup refresh and snapshot expiry. Returns what was
-    /// done.
-    #[pyo3(signature = (compact=true, retention=true, expire=true, rollups=true))]
+    /// Compaction (sort + dedup), retention, rollup refresh, a last-value index if there is none, and snapshot expiry.
+    /// Returns what was done.
+    #[pyo3(signature = (compact=true, retention=true, expire=true, rollups=true, index=true))]
     #[expect(clippy::fn_params_excessive_bools, reason = "Python keyword arguments, each a step to skip")]
     fn maintain<'py>(
         &self,
@@ -514,8 +515,9 @@ impl Table {
         retention: bool,
         expire: bool,
         rollups: bool,
+        index: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let options = MaintainSteps { compact, retention, rollups, expire }.into();
+        let options = MaintainSteps { compact, retention, rollups, expire, index }.into();
         let done = self.try_commit(py, |table| async move { table.maintain(options).await })?;
         let report = done.map_err(|err| maintain_err(py, err))?;
         report_dict(py, &report)
@@ -583,6 +585,7 @@ struct AppendSummary {
     commit_ms: f64,
     attempts: usize,
     duplicate: bool,
+    index_deleted: bool,
 }
 
 /// `Table.maintain` result, also `maintenance` in an append result: the report's fields, as
@@ -609,7 +612,7 @@ struct UpgradeSummary {
     keep_snapshots_until_ms: Option<i64>,
 }
 
-/// Waits for background writes (version hints) to land; registered with `atexit`.
+/// Waits for the version hints and heads that this process's commits still write in the background. Also runs at exit.
 #[pyfunction]
 fn flush_background_writes(py: Python<'_>) {
     py.detach(|| runtime().block_on(timelake::flush()));
@@ -624,7 +627,8 @@ fn timelake_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ConflictError", m.py().get_type::<ConflictError>())?;
     m.add("RollupError", m.py().get_type::<RollupError>())?;
     let flush = wrap_pyfunction!(flush_background_writes, m)?;
-    m.py().import("atexit")?.call_method1("register", (flush,))?;
+    m.py().import("atexit")?.call_method1("register", (&flush,))?;
+    m.add_function(flush)?;
     Ok(())
 }
 

@@ -2,7 +2,15 @@ import { expect, mock, test } from "bun:test"
 import { readFileSync, readdirSync } from "node:fs"
 import path from "node:path"
 
-import { EVERY, excess, leastFirstRun, shownRatio, tooLong, unsureOrder } from "../dashboard/lib/bench-faults.ts"
+import {
+  EVERY,
+  excess,
+  leastFirstRun,
+  shownRatio,
+  timeoutInDoubt,
+  tooLong,
+  unsureOrder,
+} from "../dashboard/lib/bench-faults.ts"
 
 const RESULTS = path.resolve(import.meta.dirname, "../bench/results")
 
@@ -18,6 +26,7 @@ const FAULTS = [
     id: "first",
     issue: 1,
     from: "2026-10-16",
+    fixed: 2,
     runs: "first",
     affected: [
       affected("parquet+duckdb", "trend", { fast: 100 }),
@@ -28,6 +37,7 @@ const FAULTS = [
     id: "every",
     issue: 1,
     from: "2026-10-16",
+    fixed: 2,
     runs: "every",
     affected: [
       affected(
@@ -68,10 +78,27 @@ test("a time is too long only where the list says so", () => {
   expect(excess(FAULTS, run, own, "live").first).toBe(0.1)
 })
 
+test("a run with the fixed clock has no faults, unless a query's process still loaded something", () => {
+  const right = { first: 0, repeat: 0 }
+  expect(excess(FAULTS, { ...run, clock: 1 }, trend).first).toBe(0.1)
+  expect(excess(FAULTS, { ...run, clock: 2 }, trend)).toEqual(right)
+  expect(excess(FAULTS, { ...run, clock: 2 }, answer(501, 2))).toEqual(right)
+  expect(excess(FAULTS, { ...run, clock: 2 }, { ...trend, loaded_while_timed: ["pandas"] }).first).toBe(Infinity)
+})
+
 test("a check of the answer adds to every run, by the answer's size", () => {
   expect(excess(FAULTS, run, answer(5, 2))).toEqual({ first: 0.001, repeat: 0.001 })
   expect(excess(FAULTS, run, answer(6, 2))).toEqual({ first: 0.02, repeat: 0.02 })
   expect(excess(FAULTS, { ...run, workload: "devops" }, answer(6, 2)).repeat).toBe(0.02)
+})
+
+test("a limit can grow with the answer, and the first entry that fits a query counts", () => {
+  const rate = (per_1000_values) => ({ fast: { ms: 0.5, per_1000_values, up_to_values: 5000 } })
+  const grows = { ...FAULTS[1], affected: [affected("a+a", "short", rate(0.5)), affected("a+a", EVERY, rate(1))] }
+  const limit = (query, rows) => excess([grows], run, { system: "a", reader: "a", query, rows, sums: [1, 1] })
+  expect(limit("long", 1000).repeat).toBeCloseTo(0.0025)
+  expect(limit("short", 1000).first).toBeCloseTo(0.0015)
+  expect(limit("short", 2501).first).toBe(Infinity)
 })
 
 test("an answer or a machine that wasn't measured has no limit", () => {
@@ -79,6 +106,22 @@ test("an answer or a machine that wasn't measured has no limit", () => {
   expect(excess(FAULTS, { ...run, machine: "laptop" }, trend).first).toBe(Infinity)
   expect(excess(FAULTS, run, { ...answer(5, 2), sums: undefined }).first).toBe(Infinity)
   expect(excess(FAULTS, run, { ...answer(5, 2), rows: null }).first).toBe(Infinity)
+})
+
+test("a timeout is in doubt where the list says so, and a refusal never is", () => {
+  const asked = { ...FAULTS[0], id: "asked", affected: [], timeouts: [{ workload: "iiot", reader: ["a+a"] }] }
+  const doubt = (q, header = run) =>
+    timeoutInDoubt([...FAULTS, asked], header, { system: "a", reader: "a", query: "q", ...q })
+  expect(doubt({ status: "timeout" })).toBe(true)
+  expect(doubt({ status: "skipped", error: "timed out at 1d" })).toBe(true)
+  expect(doubt({ status: "error", error: "Query would scan 500 files" })).toBe(false)
+  expect(doubt({ status: "ok" })).toBe(false)
+  expect(doubt({ error: "client timed out" })).toBe(true)
+  expect(doubt({ error: "trend-30d: HTTP 500" })).toBe(false)
+  expect(doubt({ status: "timeout", system: "b" })).toBe(false)
+  expect(doubt({ status: "timeout" }, { ...run, workload: "devops" })).toBe(false)
+  expect(doubt({ status: "timeout" }, { ...run, clock: 2 })).toBe(false)
+  expect(excess([asked], run, answer(5, 2))).toEqual({ first: 0, repeat: 0 })
 })
 
 test("the least first run is the time without the excess, but at least the best repeat", () => {
@@ -138,6 +181,11 @@ test("the site marks every published time as the list says", async () => {
     const queries = records.filter((r) => r.kind === "query" && r.system !== "reference")
     const read = shown.get(header.id)
     expect(read.queries.map((q) => excess(used, read.header, q))).toEqual(queries.map((q) => excess(LIST, header, q)))
+    const doubtful = (r) =>
+      r.system.startsWith("influxdb3") && (r.status === "timeout" || r.error?.startsWith("timed out"))
+    expect(read.queries.map((q) => timeoutInDoubt(used, read.header, q))).toEqual(
+      queries.map((r) => r.status !== "ok" && doubtful(r)),
+    )
   }
 })
 

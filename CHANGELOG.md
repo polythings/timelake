@@ -18,8 +18,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   100 commits by any writer. The settings `batch-id-retention` and `max-batch-ids` change that. The ids of expired
   snapshots are in one file that writers read and queries don't. If another program deletes such a file, appends with an
   id fail and name it, until `timelake maintain` has put an empty one in its place (`batch_id_files_lost`). Exclude
-  `metadata/batch-ids-*` when another engine removes orphan files, and `metadata/lvi-*` too: without the last-value index
-  and the head, every append fails ([#555](https://github.com/polythings/timelake/issues/555)).
+  `metadata/batch-ids-*` when another engine removes orphan files, and `metadata/lvi-*` too, the last-value index.
+- `timelake maintain` builds a last-value index for a table that has none, since another engine has committed or has
+  deleted it. Before, only `timelake upgrade` did. It reads the series key and the time of every row, and says how much
+  that was. `--no-index` (`index=False` in Python) leaves the table as it is: where another engine commits often, each run
+  would read them again. `timelake info` has a warning for a table without an index.
 - A batch can have a number beside its id, for senders that number their batches and append them in that order:
   `append(…, batch_number=("line 1", 42))` in Python, `BatchId::number` in Rust. The table keeps the last number of each
   input without a time limit (`Table.batch_number(input)`). A batch with that number or a lower one is a duplicate.
@@ -106,7 +109,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
   Engines list, load, create, and drop namespaces and tables through it, and commit to tables, while Timelake's own
   writers commit to the same bucket. A commit after which Timelake couldn't read or write the table is refused with the
-  reason, such as one with row-level deletes. The program listens on this machine only unless told otherwise, and needs
+  reason, such as one with row-level deletes. If an engine expires snapshots, the table still knows their batches, so
+  one that is sent again isn't written twice. The program listens on this machine only unless told otherwise, and needs
   a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines reach it. In the
   repository, not on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
 - A table can be dropped without its files, as `DROP TABLE` in most engines does, and they ask the REST catalog for it:
@@ -195,6 +199,15 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A `decimal` column compared with a number such as `1234567.89` missed equal rows without an error, with `=`, `IN`, and
+  `BETWEEN`, and `>` found a row that is equal ([#541](https://github.com/polythings/timelake/issues/541)). Such a number
+  is a `double` for DataFusion, whose cast to a decimal has other last digits. It's now compared as it's written, up to
+  15 digits. Computed numbers, and columns that are `double`, still need a `CAST`
+  ([docs](https://timelake.dev/docs/querying#decimals)).
+- If another program deleted the last-value index and the head, which Iceberg's metadata doesn't name, every append failed
+  from then on, and so did queries for the newest rows. Both go on now. The append says so (`index_deleted`, in
+  TypeScript `indexDeleted`), and the queries read the data files until `timelake maintain` has built an index
+  ([#555](https://github.com/polythings/timelake/issues/555)).
 - A batch that is sent again counts as written only if the newest version of the table has it. A process that had the
   table open answered from its own version: also after another one had dropped the table, or taken the batch out with a
   rollback.
@@ -669,6 +682,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Benchmarks: concurrent dashboard clients start together once all have opened their readers, so queries per second
   counts clients that overlap. A/B reader settings apply to probes and dashboard clients too, not only the measured
   queries.
+- Benchmarks: every query was timed too long but those of Timelake's command line, which favoured Timelake: the time
+  included a check of the answer, and in many first runs the loading of a Python library. The clock now covers sending a
+  query and taking its whole answer, for every reader, and the published times up to then are marked (#560).
+- Benchmarks: InfluxDB is asked over Arrow Flight. Over HTTP, some of its queries now and then got no answer. The
+  published runs in which that may have made a query run into the time limit are marked (#560).
+- Benchmarks: if a query runs into the time limit, the run records what InfluxDB's server says of it: still running, or
+  ended after how long. A client that hangs no longer looks like a slow server. The other servers follow (#581).
 - Benchmarks: ClickHouse's answer to TSBS IoT `avg-daily-driving-session` is right; the query relied on `lead` giving
   NULL at a series' edge, which ClickHouse doesn't. QuestDB commits reuse one client instead of connecting each time.
   S3 Tables maintenance that never compacted is an error, not ok. Lance's maintenance on the local S3 target goes
@@ -873,11 +893,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Compaction no longer rewrites partitions past the retention.
 - `REFRESH MATERIALIZED ROLLUP` returns `rows_skipped`, and maintenance reports `rollup_rows_skipped`: rows a rollup will
   never have, because retention dropped them, or the rest of their bucket, first.
-- The Python wheels no longer contain symbol names, so the installed package is about 55 MB smaller (Linux on arm64: 188 →
-  133 MB), and the backtrace of a crash has no function names; its message still says where it happened. Creating
-  tables, appending, and maintenance work without pyarrow, which is now tested and documented: with `pip install
-  --no-deps timelake arro3-core arro3-io` a function that writes takes about 162 MB and fits in a zip-deployed AWS Lambda
-  function (250 MB) (#98).
+- The installed Python package takes 109 MB on Linux for x86_64, and 96 MB for arm64; 0.7.0's took 199 and 188 MB. The
+  wheels no longer contain symbol names, so the backtrace of a crash has no function names (its message still says where
+  it happened), and releases no longer have several copies of a generic function (#552). Creating tables, appending, and
+  maintenance work without pyarrow, which is now tested and documented: with `pip install --no-deps timelake arro3-core
+  arro3-io` a function that writes takes about 144 MB on x86_64 and 126 MB on arm64, and fits in a zip-deployed AWS
+  Lambda function (250 MB) (#98).
 - The WASM reader and the writer for JavaScript runtimes read and write Iceberg manifests, manifest lists and table
   metadata through [lakekit](https://github.com/polythings/lakekit), a separate project for table formats without I/O of
   their own, and both writers, the engine's included, take a data file's Iceberg statistics from it. The files they

@@ -11,9 +11,10 @@ use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
 use arrow::datatypes::SchemaRef;
 use futures::{StreamExt, TryStreamExt, stream};
-use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata};
+use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata, TableMetadataBuilder};
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use timelake_format::batch_ids::NextRecord;
 use timelake_format::columns::TableColumns;
 use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::layout::{expired_files_prefix, metadata_uri};
@@ -30,10 +31,13 @@ use tokio::sync::{Semaphore, mpsc};
 use crate::TableName;
 use crate::commit::{BaseFile, Change, Next, batch_ids, commit, find, look, publish_retrying, rebase, rows_writable};
 use crate::error::{Error, Result};
-use crate::rollup::{FirstRecord, RollupRefresh, begin_record, lacking, refresh_all, rolled_back, rows_rollups_lack};
+use crate::rollup::{
+    FirstRecord, RollupRefresh, begin_record, lacking, refresh_all, rolled_back, rolled_back_with, rows_rollups_lack,
+};
 use crate::storage::{ParquetFile, Uploads};
 use crate::summary;
 use crate::table::{LiveEntry, Table};
+use crate::upgrade::{build_index, lacks_index};
 use crate::write::{PartitionWriter, file_partition, row_groups, writer_properties};
 
 /// Rows per batch when reading a data file back for compaction. Batches of 1,024 to 16,384 rows
@@ -51,8 +55,8 @@ const CONCURRENT_METADATA_READS: usize = 16;
 
 impl Table {
     /// Runs maintenance on the table's newest version, whichever this one is: refreshing rollups, then
-    /// retention, then compaction, then snapshot expiry and file cleanup. Returns the new table
-    /// version. If another process replaces files that a step works on, the step starts again with
+    /// retention, then compaction, then the last-value index if there is none, then snapshot expiry and file cleanup.
+    /// Returns the new table version. If another process replaces files that a step works on, the step starts again with
     /// what is left, and fails after [`MAX_PLANS`] times ([`Error::Conflict`]).
     ///
     /// If a rollup can't be refreshed, the rest is done, and the error is [`Error::RollupNotRefreshed`]
@@ -126,7 +130,21 @@ async fn maintain_rows(
         // Boxed, or the future of every caller has its size.
         *table = Box::pin(compact(table, opts, report)).await?;
     }
+    // After compaction, so that it reads fewer files. An index that queries wouldn't read isn't built.
+    if opts.index && table.contract().index_counts() {
+        *table = Box::pin(add_index(table, report)).await?;
+    }
     Ok(())
+}
+
+/// Builds the last-value index if the table has none, and returns the version that has one.
+async fn add_index(table: &Table, report: &mut MaintainReport) -> Result<Table> {
+    if !lacks_index(table).await? {
+        return Ok(table.clone());
+    }
+    let (table, bytes) = build_index(table).await?;
+    (report.index_built, report.index_bytes_read) = (true, bytes);
+    Ok(table)
 }
 
 /// What the retention of `table` drops now, up to `keep_from`, and those files.
@@ -685,24 +703,81 @@ async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option
     let due = &(&reachable(base, &due, Missing::Skip).await? - &kept) - &waiting;
     let (due, waiting) = (in_store(due), in_store(waiting));
     let record = batch_ids::after_expiry(base, &ids, now_ms).await?;
-    let mut replaced =
-        Replaced { due, waiting, delete_after_ms: split.delete_after_ms, written: record.uri().map(str::to_string) };
-    let current = batch_ids::record_uri(base).cloned();
-    kept.extend(if record.replaces() { record.uri().map(str::to_string) } else { current.clone() });
-    replaced.record(current.filter(|_| record.replaces()));
-    // Reading all that can take a while, and lists are due some time after they are written.
-    let (written_ms, unique) = (chrono::Utc::now().timestamp_millis(), || uuid::Uuid::new_v4().to_string());
-    let new = lock(lists).add(replaced, written_ms, unique)?;
-    for (uri, bytes) in new {
-        storage.write(&uri, bytes.into()).await?;
-    }
-    batch_ids::write(base, &record).await?;
+    kept.extend(if record.replaces() {
+        record.uri().map(str::to_string)
+    } else {
+        batch_ids::record_uri(base).cloned()
+    });
+    let replaced = Replaced { due, waiting, delete_after_ms: split.delete_after_ms, written: None };
+    write_down(base, lists, replaced, &record).await?;
     // The snapshots to expire may be all that shows a rollback.
     let rolled_back = rolled_back(base, base.metadata().current_snapshot_id());
     let next = base.next_metadata().remove_snapshots(&ids).set_properties(rolled_back)?;
     let metadata = batch_ids::point_to(&record, next)?.build()?.metadata;
     // Expiry keeps the current snapshot, so its files stay the same.
     Ok(Some((metadata, base.known_files().cloned(), Expired { snapshots: ids.len(), outside, kept })))
+}
+
+/// Writes the lists of what an expiry of `base` takes out of use, which is `replaced` and the table's record of batch
+/// ids, and then the `record` that comes in place of that one.
+async fn write_down(base: &Table, lists: &Mutex<RunLists>, mut replaced: Replaced, record: &NextRecord) -> Result<()> {
+    replaced.written = record.uri().map(str::to_string);
+    replaced.record(batch_ids::record_uri(base).cloned().filter(|_| record.replaces()));
+    // Finding all that can take a while, and lists are due some time after they are written.
+    let (written_ms, unique) = (chrono::Utc::now().timestamp_millis(), || uuid::Uuid::new_v4().to_string());
+    let new = lock(lists).add(replaced, written_ms, unique)?;
+    for (uri, bytes) in new {
+        base.lake().storage().write(&uri, bytes.into()).await?;
+    }
+    batch_ids::write(base, record).await
+}
+
+/// `next`, a version that another program made of `base`, with what Timelake's own expiry and rollback leave in the
+/// table, if the program removed snapshots or went back to an earlier one: the ids of the batches, the state of the
+/// ingestions, and which snapshots are out of the history.
+///
+/// Of the files that are out of use, only those are listed for a later expiry that the program doesn't know. The others
+/// are for the program to delete, or to keep.
+pub(crate) async fn with_own_records(base: &Table, next: TableMetadata) -> Result<TableMetadata> {
+    let (before, now) = (base.metadata(), &next);
+    let gone: Vec<&SnapshotRef> =
+        before.snapshots().filter(|s| now.snapshot_by_id(s.snapshot_id()).is_none()).collect();
+    // The newest snapshot of `base` that is in the history from now on.
+    let history = std::iter::successors(now.current_snapshot(), |s| {
+        let parent = s.parent_snapshot_id()?;
+        before.snapshot_by_id(parent).or_else(|| now.snapshot_by_id(parent))
+    });
+    let from = history.take(now.snapshots().count() + 1).find_map(|s| before.snapshot_by_id(s.snapshot_id()));
+    let went_back = from.map(|s| s.snapshot_id()) != before.current_snapshot_id();
+    if gone.is_empty() && !went_back {
+        return Ok(next);
+    }
+    let new: Vec<&SnapshotRef> = now.snapshots().filter(|s| before.snapshot_by_id(s.snapshot_id()).is_none()).collect();
+    let rolled_back = rolled_back_with(base, &new, now.current_snapshot_id());
+    let mut builder = TableMetadataBuilder::new_from_metadata(now.clone(), None).set_properties(rolled_back)?;
+    if let Some(from) = from.filter(|_| went_back) {
+        builder = batch_ids::roll_back_state(base, builder, from)?;
+    }
+    if !gone.is_empty() {
+        let ids: Vec<i64> = gone.iter().map(|s| s.snapshot_id()).collect();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let record = batch_ids::after_expiry(base, &ids, now_ms).await?;
+        let kept: HashSet<&String> = now.snapshots().flat_map(own_files).collect();
+        let waiting = gone.into_iter().flat_map(own_files).filter(|f| !kept.contains(f)).cloned().collect();
+        let replaced = replaced_at(before.history().iter().map(|l| (l.snapshot_id, l.timestamp_ms())));
+        let delete_after_ms = split_expired(base.contract(), &ids, &replaced, now_ms).delete_after_ms;
+        let lists = Mutex::new(RunLists::new(base.location(), &base.id().table_uuid));
+        let replaced = Replaced { waiting, delete_after_ms, ..Replaced::default() };
+        write_down(base, &lists, replaced, &record).await?;
+        builder = batch_ids::point_to(&record, builder)?;
+    }
+    Ok(builder.build()?.metadata)
+}
+
+/// The files of a snapshot that only its summary names, in properties of Timelake's own.
+fn own_files(snapshot: &SnapshotRef) -> impl Iterator<Item = &String> {
+    let summary = &snapshot.summary().additional_properties;
+    [summary::LAST_VALUE_INDEX, summary::BATCH_IDS].into_iter().filter_map(|name| summary.get(name))
 }
 
 /// Deletes what no snapshot uses any more: the files this run took out of use (`run`), those on the
@@ -891,10 +966,7 @@ async fn reachable(table: &Table, snapshots: &[SnapshotRef], missing: Missing) -
     let mut out = HashSet::new();
     for s in snapshots {
         out.insert(s.manifest_list().to_string());
-        let summary = &s.summary().additional_properties;
-        out.extend(
-            [summary::LAST_VALUE_INDEX, summary::BATCH_IDS].iter().filter_map(|name| summary.get(*name).cloned()),
-        );
+        out.extend(own_files(s).cloned());
     }
     let version = table.metadata().format_version();
     let absent = |snapshot: i64, uri: &str| -> Result<()> {

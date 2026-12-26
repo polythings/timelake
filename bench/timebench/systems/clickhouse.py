@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, override
 
 import pyarrow as pa
 
-from timebench.systems import Runner, System, arrow_result, database_name, package_versions, server_versions
+from timebench.systems import Runner, System, database_name, package_versions, server_versions
 from timebench.targets import Tuning
 
 if TYPE_CHECKING:
@@ -79,6 +79,7 @@ class ClickHouse(System):
     name = "clickhouse"
     title = "ClickHouse"
     readers = ("clickhouse",)
+    libraries = ("clickhouse_connect",)
     server = True
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
 
@@ -168,4 +169,4 @@ class ClickHouse(System):
     def open_reader(cls, reader: str, place: Place, state: dict[str, Any]) -> Runner:
         client = connect(place.config, state["database"])
         settings = {"final": 1} if state.get("final") else {}
-        return lambda sql: arrow_result(client.query_arrow(sql, settings=settings))
+        return lambda sql: client.query_arrow(sql, settings=settings)
