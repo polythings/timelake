@@ -211,9 +211,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Rollups: 0.7.0 could give the first or last value of the wrong series for a query over several, such as
   `last_value(temp ORDER BY time)` grouped by `time_bucket` alone, if the rollup is per series: it doesn't tell which of
   them read last within a bucket. Such queries read the raw rows now, which takes longer. A query for one series (`WHERE
-  device = 3`) reads the rollup, now also if it doesn't group by the device, and with any aggregate. A rollup of first
-  or last values that groups by fewer columns than another rollup of the same table can have wrong values stored. Drop
-  all such rollups of the table first, then create them again: a rollup is computed from a narrower one if it can be.
+  device = 3`) reads the rollup, now also if it doesn't group by the device, and with any aggregate. In the small
+  industrial benchmark, a 30-day trend of one tag reads 1.1 MB in 5 requests that way, and 4.3 MB in 8 before. A rollup
+  of first or last values that groups by fewer columns than another rollup of the same table can have wrong values
+  stored. Drop all such rollups of the table first, then create them again: a rollup is computed from a narrower one if
+  it can be.
 - The version hint of a slow writer could replace that of a newer commit by another process, until the table's next
   commit ([#588](https://github.com/polythings/timelake/issues/588)). Timelake's readers noticed, but DuckDB read the
   older version, without the newest rows. The hint is now written only if it hasn't changed since this process wrote or
