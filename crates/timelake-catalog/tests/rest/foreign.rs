@@ -3,14 +3,19 @@
 //! catalog.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use iceberg::TableUpdate;
 use iceberg::spec::{
-    DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, ManifestFile, ManifestList,
+    DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, Literal, ManifestFile, ManifestList,
     ManifestListWriter, ManifestWriterBuilder, PartitionSpec, Struct, TableMetadata,
 };
-use parquet::arrow::ArrowWriter;
+use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use serde_json::{Value, json};
 use timelake::Lake;
+use timelake::arrow::array::RecordBatch;
+use timelake::arrow::datatypes::{Field, Schema};
+use timelake_format::layout::metadata_uri;
 
 use crate::{Client, T0, TABLE, batch, requirement_main};
 
@@ -133,8 +138,19 @@ fn now_ms() -> u64 {
     u64::try_from(now.as_millis()).unwrap()
 }
 
+/// `batch` with the ids that its columns have in the table, as engines write them into their files.
+fn with_field_ids(batch: &RecordBatch, metadata: &TableMetadata) -> RecordBatch {
+    let with_id = |field: &Arc<Field>| {
+        let id = metadata.current_schema().field_id_by_name(field.name()).unwrap();
+        let id = (PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string());
+        field.as_ref().clone().with_metadata(HashMap::from([id]))
+    };
+    let fields: Vec<_> = batch.schema().fields().iter().map(with_id).collect();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), batch.columns().to_vec()).unwrap()
+}
+
 async fn data_file(lake: &Lake, metadata: &TableMetadata, rows: &[(i64, i32, f64)], writes: Writes) -> DataFile {
-    let batch = batch(rows);
+    let batch = with_field_ids(&batch(rows), metadata);
     let mut writer = ArrowWriter::try_new(vec![], batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     let bytes = writer.into_inner().unwrap();
@@ -152,7 +168,12 @@ async fn data_file(lake: &Lake, metadata: &TableMetadata, rows: &[(i64, i32, f64
         0 => Struct::empty(),
         _ => Struct::from_iter([Some(Literal::date(day(rows[0].0) + i32::from(writes == Writes::NextDay)))]),
     };
-    let time = |f: fn(i64, i64) -> i64| rows.iter().map(|r| T0 + r.0 * 1_000_000).reduce(f).unwrap();
+    let bounds = |times: fn(i64, i64) -> i64, values: fn(f64, f64) -> f64| {
+        let time = rows.iter().map(|r| T0 + r.0 * 1_000_000).reduce(times).unwrap();
+        // As they are, also a zero, which Parquet's writers widen to both.
+        let value = rows.iter().map(|r| r.2).reduce(values).unwrap();
+        HashMap::from([(1, Datum::timestamptz_micros(time)), (3, Datum::double(value))])
+    };
     DataFileBuilder::default()
         .content(if writes == Writes::Deletes { DataContentType::PositionDeletes } else { DataContentType::Data })
         .file_path(uri)
@@ -160,10 +181,11 @@ async fn data_file(lake: &Lake, metadata: &TableMetadata, rows: &[(i64, i32, f64
         .partition(partition)
         .partition_spec_id(spec.spec_id())
         .record_count(rows.len() as u64)
-        .null_value_counts(HashMap::from([(1, u64::from(writes == Writes::NoTime))]))
+        .null_value_counts(HashMap::from([(1, u64::from(writes == Writes::NoTime)), (3, 0)]))
+        .nan_value_counts(HashMap::from([(3, 0)]))
         .file_size_in_bytes(size)
-        .lower_bounds(HashMap::from([(1, iceberg::spec::Datum::timestamptz_micros(time(i64::min)))]))
-        .upper_bounds(HashMap::from([(1, iceberg::spec::Datum::timestamptz_micros(time(i64::max)))]))
+        .lower_bounds(bounds(i64::min, f64::min))
+        .upper_bounds(bounds(i64::max, f64::max))
         .build()
         .unwrap()
 }
@@ -211,6 +233,15 @@ async fn write_list(lake: &Lake, metadata: &TableMetadata, id: i64, sequence: i6
     writer.add_manifests(all.into_iter()).unwrap();
     writer.close().await.unwrap();
     uri
+}
+
+/// Commits `commit` as a program does that writes to the bucket itself: without the catalog, and what it checks.
+pub(crate) async fn commit_past_the_catalog(lake: &Lake, commit: &Value) {
+    let table = lake.table("iot.r").await.unwrap();
+    let updates: Vec<TableUpdate> = serde_json::from_value(commit["updates"].clone()).unwrap();
+    let next = updates.into_iter().fold(table.metadata_builder(), |builder, update| update.apply(builder).unwrap());
+    let next = serde_json::to_vec(&next.build().unwrap().metadata).unwrap();
+    lake.storage().write(&metadata_uri(table.location(), table.version() + 1), next.into()).await.unwrap();
 }
 
 /// A commit that replaces `old` by a file of `rows`, as an engine deletes rows by copy-on-write;

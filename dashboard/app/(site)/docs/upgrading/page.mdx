@@ -53,8 +53,13 @@ It can still miss days that were dropped, if no day is missing in the table by t
 - At least as many rows arrived again for the last dropped day as it had.
 - Rows arrived again for a dropped day, and another program deleted some of them. That matters if there had been at least as many as the day had before, and the snapshot of the drop has expired.
 - None of the table’s rollups has a `count(*)`, and a few rows arrived again for the first dropped day. A rollup without any `count` only shows that a bucket had a row, and one with `count(temperature)` only how many rows had a temperature. So these few can be as many as it shows.
+- A reading was written for a day while 0.7.0 dropped it. Its file stays, so the day looks as if it had never been dropped.
 
 Later readings for such a day then replace its buckets.
+
+A day that 0.7.0 dropped before any refresh had its readings has no buckets. A later reading makes none either: its value alone would be wrong for the day. Only the snapshot of the drop tells, though. Once that has expired, such a reading makes a bucket of its own.
+
+The same goes for days that a process with 0.7.0 drops later, beside the new version. So [upgrade every process that writes the table](/docs/limitations).
 
 If the record includes a day that has rows, `upgrade` and `maintain` print its name. Rollups count more rows there than the table has, so the day was dropped, and its rows came later. Its buckets stay as they are, and queries on the raw table read the rows that are there. Rows that another program deleted can look the same if none of the day’s rows was inserted before the day was over. The table’s snapshots tell the two apart in most cases, but only until they expire (by default after an hour). If that’s what happened, drop the rollup and create it again to have its buckets without the deleted rows, and with those that arrived later.
 
@@ -95,6 +100,18 @@ In a test with 12 readings of four devices, compaction removed 3 of them in the 
 If another program changed the default sort order of the table and wrote files in it, 0.7.0 merges them as if they were sorted by the key. Its queries can then return duplicates, and its compaction can write them into new files. A newer version sorts such files first, and its first `timelake maintain` removes the duplicates. That run [rewrites every file of 0.7.0 and older](/docs/settings#key-columns-that-another-program-renamed), as it does if the name of a key column has gone to another column.
 
 So upgrade every reader and writer of a table before another program changes its columns, these settings, or its sort order. The table format doesn’t keep older versions out.
+
+### Rollups and other programs
+
+This matters if another program, such as Spark or PyIceberg, deletes or overwrites rows of a table that has rollups, or if such a table was rolled back. Timelake 0.7 and older don’t notice a deletion: queries on the table can count the old rows, and a refresh leaves them in the rollups. Later versions [replace those buckets](/docs/rollups#after-rows-were-deleted). Their first refresh of a rollup also looks for what happened before the upgrade:
+
+- **As long as the snapshot of the change is there,** it finds the time that was changed.
+- **After that, it compares counts.** Where a rollup has `count(*)`, and counts more or fewer rows than the table has, the buckets are computed again. It can’t see a value that was overwritten, and it can’t see anything in a rollup without `count(*)`. If that may have happened before the upgrade, drop all rollups of the table that it can be true of, and then create them again, the one with the narrowest buckets first. Don’t drop and create them one by one: a daily rollup is computed from an hourly one if there is one, and would get the old rows from it. A rollup that keeps buckets longer than the table keeps its rows loses the older ones that way, for good.
+- **If retention has dropped the partitions since,** the deleted rows stay in the rollup, which has the only copy of the rest. Creating the rollup again leaves out all buckets of that time.
+- **If all rows of the oldest partitions were deleted,** those count as dropped by retention, since 0.7 and older don’t write down what it dropped. Their buckets stay in the rollup, and queries on the table read the rows that are there. To have the rollups without them, drop all of the table’s rollups, and create them again in the same way.
+- **After a rollback,** 0.7 and older can leave buckets of rows that the rollback took out: if a refresh of more than about a million rows stopped on the way, or if another refresh ran at the same time. The first refresh finds them by the counts too, with the same limits.
+
+If 0.7 or older goes on refreshing the rollups, the same can happen again, and each refresh by the later version looks again. So upgrade every program that writes to the table.
 
 ## Upgrading tables
 

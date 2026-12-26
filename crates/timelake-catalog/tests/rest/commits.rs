@@ -198,6 +198,37 @@ async fn replaced_rows_are_gone_everywhere() {
     }
 }
 
+/// A program that writes to the bucket itself replaces all rows, in one commit, or in two, with a table without a
+/// snapshot in between. Queries don't take the old ones from a rollup, neither before nor after its next refresh.
+#[tokio::test]
+async fn rows_replaced_past_the_catalog_are_gone_from_rollups() {
+    for in_two in [false, true] {
+        let (table, store, client) = setup().await;
+        append(&table, &[(0, 1, 1.0), (0, 2, 5.0)]).await.unwrap();
+        let rollup = "CREATE MATERIALIZED ROLLUP iot.r_1m AS SELECT device, time_bucket(INTERVAL '1 minute', time) AS \
+                      bucket, count(*) AS n FROM iot.r GROUP BY device, bucket";
+        query(&store, rollup).await;
+        timelake::flush().await;
+        let stored = "SELECT device, date_part('minute', bucket) AS minute, n FROM iot.r_1m ORDER BY 1, 2";
+        let counts = "SELECT device, date_part('minute', bucket) AS minute, n FROM (SELECT device, \
+                      time_bucket(INTERVAL '1 minute', time) AS bucket, count(*) AS n FROM iot.r \
+                      GROUP BY device, bucket) ORDER BY 1, 2";
+        assert_eq!(query(&store, counts).await, "|1|0|1|\n|2|0|1|", "in two: {in_two}");
+
+        let replace = foreign::replace(&client, &store.lake(), &[(120, 3, 7.0)]).await;
+        if in_two {
+            let empty = json!({"updates": [{"action": "remove-snapshot-ref", "ref-name": "main"}]});
+            foreign::commit_past_the_catalog(&store.lake(), &empty).await;
+            assert_eq!(query(&store, counts).await, "");
+        }
+        foreign::commit_past_the_catalog(&store.lake(), &replace).await;
+        assert_eq!(query(&store, counts).await, "|3|2|1|", "in two: {in_two}");
+        store.lake().table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
+        assert_eq!(query(&store, stored).await, "|3|2|1|", "in two: {in_two}");
+        assert_eq!(query(&store, counts).await, "|3|2|1|", "in two: {in_two}");
+    }
+}
+
 /// What Timelake keeps beside a table for its readers: the hint and the head are of the engine's version, the last-value
 /// index of the version before isn't taken for its, and rollups take its rows in.
 #[tokio::test]

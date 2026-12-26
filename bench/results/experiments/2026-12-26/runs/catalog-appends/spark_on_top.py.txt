@@ -1,0 +1,184 @@
+"""What Spark's INSERT, MERGE, and overwrite do if somebody else commits just before them. A one-off experiment.
+
+A proxy in front of `timelake-catalog` lets another writer add a row for the same device and day right before the first
+commit that Spark sends goes on to the catalog. The store is RustFS on localhost:9000.
+
+    python spark_on_top.py 4.1_2.13 1.12.0    # the runtime of Iceberg, and its version
+"""
+
+import http.server
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+import uuid
+
+import pyspark
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col
+
+ROOT = pathlib.Path("target/debug").resolve()
+RUNTIME, VERSION = sys.argv[1:]
+PACKAGES = [f"org.apache.iceberg:iceberg-{name}:{VERSION}" for name in (f"spark-runtime-{RUNTIME}", "aws-bundle")]
+STORE, KEY, SECRET = "http://localhost:9000", "testkey", "testsecret"
+os.environ |= {"AWS_ENDPOINT": STORE, "AWS_ACCESS_KEY_ID": KEY, "AWS_SECRET_ACCESS_KEY": SECRET}
+os.environ |= {"AWS_REGION": "us-east-1", "AWS_ALLOW_HTTP": "true"}
+S3 = {
+    ".io-impl": "org.apache.iceberg.aws.s3.S3FileIO",
+    ".s3.endpoint": STORE,
+    ".s3.path-style-access": "true",
+    ".s3.access-key-id": KEY,
+    ".s3.secret-access-key": SECRET,
+    ".client.region": "us-east-1",
+}
+SETTINGS = {
+    "asked, without the header": (["--rebase-appends", "asked"], {}),
+    "asked, with the header": (["--rebase-appends", "asked"], {"header.Timelake-Rebase-Appends": "true"}),
+    "all": (["--rebase-appends", "all"], {}),
+}
+OTHER = "time,device,value\n2026-01-03T00:00:00Z,7,1.0\n"
+ROW = "SELECT TIMESTAMP '2026-01-03 00:01:00' AS time, 7L AS device, 2.0D AS value"
+
+
+class Proxy(http.server.BaseHTTPRequestHandler):
+    upstream = ""
+    before_commit = None
+    seen: list = []
+
+    def log_message(self, *args):
+        pass
+
+    def forward(self):
+        length = int(self.headers.get("content-length") or 0)
+        body = self.rfile.read(length) if length else None
+        is_commit = self.command == "POST" and b'"add-snapshot"' in (body or b"")
+        if is_commit and Proxy.before_commit:
+            Proxy.before_commit, before = None, Proxy.before_commit
+            before()
+        skip = ("host", "content-length", "connection", "accept-encoding")
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in skip}
+        request = urllib.request.Request(Proxy.upstream + self.path, data=body, method=self.command, headers=headers)
+        try:
+            with urllib.request.urlopen(request) as answer:
+                status, out, kind = answer.status, answer.read(), answer.headers.get("content-type")
+        except urllib.error.HTTPError as e:
+            status, out, kind = e.code, e.read(), e.headers.get("content-type")
+        if is_commit:
+            commit = json.loads(body)
+            operations = [
+                u["snapshot"]["summary"]["operation"] for u in commit["updates"] if u["action"] == "add-snapshot"
+            ]
+            Proxy.seen.append(
+                (
+                    operations,
+                    [r["type"] for r in commit["requirements"]],
+                    status,
+                    "" if status < 400 else json.loads(out)["error"]["message"],
+                )
+            )
+        self.send_response(status)
+        if kind:
+            self.send_header("content-type", kind)
+        self.send_header("content-length", str(len(out)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(out)
+
+    do_GET = do_POST = do_DELETE = do_HEAD = forward
+
+
+proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+threading.Thread(target=proxy.serve_forever, daemon=True).start()
+spark = (
+    SparkSession.builder.master("local[2]")
+    .config("spark.jars.packages", ",".join(PACKAGES))
+    .config("spark.sql.extensions", "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
+    .config("spark.sql.session.timeZone", "UTC")
+    .config("spark.ui.enabled", "false")
+    .getOrCreate()
+)
+spark.sparkContext.setLogLevel("OFF")
+print("Spark", pyspark.__version__, "with Iceberg", VERSION, flush=True)
+
+
+def merge(table):
+    spark.sql(
+        f"MERGE INTO {table} AS old USING ({ROW}) AS new ON old.device = new.device "
+        "WHEN MATCHED THEN UPDATE SET value = new.value WHEN NOT MATCHED THEN INSERT *"
+    )
+
+
+def merge_only_new(table):
+    spark.sql(
+        f"MERGE INTO {table} AS old USING ({ROW}) AS new ON old.device = new.device WHEN NOT MATCHED THEN INSERT *"
+    )
+
+
+def overwrite(table):
+    day = (col("time") >= "2026-01-03") & (col("time") < "2026-01-04")
+    spark.sql(ROW).writeTo(table).overwrite(day)
+
+
+def insert(table):
+    spark.sql(f"INSERT INTO {table} {ROW}")
+
+
+number = 0
+for name, change in {
+    "INSERT": insert,
+    "MERGE that updates or inserts": merge,
+    "MERGE that only inserts": merge_only_new,
+    "overwrite of a day": overwrite,
+}.items():
+    for setting, (args, properties) in SETTINGS.items():
+        number += 1
+        warehouse = f"s3://timelake-test/spark-on-top/{uuid.uuid4()}"
+        timelake = [str(ROOT / "timelake"), "-w", warehouse]
+
+        def add(text, timelake=timelake):
+            file = pathlib.Path(tempfile.mkdtemp()) / "rows.csv"
+            file.write_text(text)
+            subprocess.run(
+                [*timelake, "append", "iot.readings", str(file), "--no-maintain"], check=True, stdout=subprocess.DEVNULL
+            )
+
+        layout = ["--time-column", "time", "--series-key", "device", "--no-ingest-time"]
+        columns = "time:timestamptz,device:long,value:double"
+        subprocess.run(
+            [*timelake, "create", "iot.readings", "--schema", columns, *layout], check=True, stdout=subprocess.DEVNULL
+        )
+        add("time,device,value\n2026-01-01T00:00:00Z,1,1.5\n")
+        command = [str(ROOT / "timelake-catalog"), "--warehouse", warehouse, "--listen", "127.0.0.1:0", *args]
+        server = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+        Proxy.upstream = server.stdout.readline().split(" at ")[1].split()[0]
+        lake = f"lake{number}"
+        conf = {
+            "": "org.apache.iceberg.spark.SparkCatalog",
+            ".type": "rest",
+            ".uri": f"http://127.0.0.1:{proxy.server_port}",
+        }
+        conf |= S3 | {f".{key}": value for key, value in properties.items()}
+        for key, value in conf.items():
+            spark.conf.set(f"spark.sql.catalog.{lake}{key}", value)
+        Proxy.seen = []
+        Proxy.before_commit = lambda: add(OTHER)
+        try:
+            change(f"{lake}.iot.readings")
+            told = "done"
+        except Exception as e:
+            causes = [line for line in str(e).split("\n") if "xception" in line and not line.strip().startswith("at ")]
+            told = "error: " + " | ".join(dict.fromkeys(causes))[:600]
+        query = "SELECT value FROM iot.readings WHERE device = 7 ORDER BY time"
+        done = subprocess.run([*timelake, "sql", "--format", "csv", query], capture_output=True, text=True)
+        rows = done.stdout.split()[1:]
+        print(
+            f"\n{name}; {setting}\n  Spark: {told}\n  commits: {Proxy.seen}\n  device 7 has: {rows} {done.stderr[:200]}",
+            flush=True,
+        )
+        server.kill()
+spark.stop()

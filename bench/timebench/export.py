@@ -330,9 +330,10 @@ def arrived(system: System, workload: Tenants) -> int:
     kind = type(system)
     run = kind.open_reader(kind.readers[0], system.place, kind.current_state(system.place))
     table = workload.table_of(workload.customers[0])
-    newest = (
-        f"SELECT CAST(floor(@EPOCH(newest)) AS BIGINT) AS newest FROM (SELECT max(time) AS newest FROM {table}) AS t"
-    )
+    # From the history's last reading on: the newest of the whole year takes InfluxDB more memory than it gives a query.
+    last = dt.datetime.fromtimestamp(START + (workload.end - 1) * STEP, dt.timezone.utc)
+    recent = f"SELECT max(time) AS newest FROM {table} WHERE time >= @TS('{last:%Y-%m-%d %H:%M:%S}')"
+    newest = f"SELECT CAST(floor(@EPOCH(newest)) AS BIGINT) AS newest FROM ({recent}) AS t"
     answer = run(Query("export", "newest", newest).sql_for(kind.readers[0], system.place.tuning))
     seconds = answer.column(0)[0].as_py() if isinstance(answer, pa.Table) else answer.fetchall()[0][0]
     return (int(seconds) - START) // STEP + 1 - workload.end

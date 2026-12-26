@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
@@ -16,6 +17,9 @@ if TYPE_CHECKING:
 
     from timebench.config import BenchConfig
     from timebench.s3 import S3Endpoint
+
+LOG = re.compile(r"/(metadata|_delta_log)/")
+"""Where a table format keeps its own files, some of them Parquet too."""
 
 
 class Tuning(StrEnum):
@@ -148,9 +152,7 @@ class Place:
         ``stats`` say otherwise.
         """
         files = self.files()
-        data = [
-            size for path, size in files.items() if path.endswith((".parquet", ".lance")) and "/metadata/" not in path
-        ]
+        data = [size for path, size in files.items() if path.endswith((".parquet", ".lance")) and not LOG.search(path)]
         return {
             "objects": len(files),
             "bytes": sum(files.values()),

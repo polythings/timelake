@@ -146,6 +146,19 @@ func (p *awsProxy) rewrite(pr *httputil.ProxyRequest) {
 	u.RawQuery = query
 	pr.Out.URL = u
 	pr.Out.Host = host
+	if from := pr.Out.Header.Get("X-Amz-Copy-Source"); from != "" {
+		pr.Out.Header.Set("X-Amz-Copy-Source", p.copySource(from))
+	}
+}
+
+// copySource maps the client bucket to the real one in the header that names the object to copy.
+func (p *awsProxy) copySource(from string) string {
+	if key, ok := strings.CutPrefix(strings.TrimPrefix(from, "/"), p.clientBucket); ok {
+		if strings.HasPrefix(key, "/") || strings.HasPrefix(key, "%2F") {
+			return p.bucket + key
+		}
+	}
+	return from
 }
 
 func classify(r *http.Request) string {
@@ -209,6 +222,10 @@ func (p *awsProxy) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
 		r.TransferEncoding = nil
+	}
+	if r.ContentLength == 0 {
+		// An object of 0 bytes: Go sends a body that it can't tell to be empty in chunks, which S3 refuses.
+		r.Body = http.NoBody
 	}
 	for _, h := range []string{"Authorization", "X-Amz-Date", "X-Amz-Security-Token", "X-Amz-S3session-Token"} {
 		r.Header.Del(h)

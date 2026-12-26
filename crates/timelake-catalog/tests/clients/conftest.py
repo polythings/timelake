@@ -98,9 +98,9 @@ TOKEN = secrets.token_hex(16)
 
 
 @contextmanager
-def serving(warehouse: Warehouse, token: str = "") -> Generator[str]:
+def serving(warehouse: Warehouse, *options: str, token: str = "") -> Generator[str]:
     """Serves the warehouse on a free port, and gives the catalog's address."""
-    command = [program("timelake-catalog"), "--warehouse", str(warehouse.path), "--listen", "127.0.0.1:0"]
+    command = [program("timelake-catalog"), "--warehouse", str(warehouse.path), "--listen", "127.0.0.1:0", *options]
     environment = os.environ | {"TIMELAKE_CATALOG_TOKEN": token}
     with subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, text=True) as server:  # noqa: S603  # our own binary
         try:
@@ -120,5 +120,18 @@ def catalog(warehouse: Warehouse) -> Iterator[str]:
 @pytest.fixture
 def guarded(warehouse: Warehouse) -> Iterator[str]:
     """The address of a catalog that wants `TOKEN`."""
-    with serving(warehouse, TOKEN) as address:
+    with serving(warehouse, token=TOKEN) as address:
         yield address
+
+
+@pytest.fixture
+def rebasing_all(warehouse: Warehouse) -> Iterator[str]:
+    """The address of a catalog that puts everybody's appends on top of what came before them."""
+    with serving(warehouse, "--rebase-appends", "all") as address:
+        yield address
+
+
+@pytest.fixture(params=["asked", "all"])
+def rebasing(request: pytest.FixtureRequest) -> str:
+    """The address of a catalog, by default and with `--rebase-appends all`."""
+    return request.getfixturevalue({"asked": "catalog", "all": "rebasing_all"}[request.param])

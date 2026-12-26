@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use timelake::{Lake, parse_duration};
-use timelake_catalog::{Access, Catalog, Limits, Token, serve};
+use timelake_catalog::{Access, Catalog, Limits, RebasedAppends, Token, serve};
 use timelake_service::Signals;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -40,6 +40,12 @@ struct Args {
     /// clients see what others commit or drop that much later. Commits always start from the newest version.
     #[arg(long, value_name = "DURATION", default_value = "0s", value_parser = parse_duration)]
     max_age: Duration,
+    /// Which appends to time-series tables go on top of commits that came before them, instead of being refused (409).
+    /// `asked`: those of clients that send the header Timelake-Rebase-Appends: true. `all`: also those of clients that
+    /// don't say. Then a MERGE or an overwrite that finds nothing to replace isn't done again either, and rows can be
+    /// there twice without any error. All catalogs that serve a warehouse need the same setting.
+    #[arg(long, value_name = "WHICH", value_enum, default_value = "asked", hide_possible_values = true)]
+    rebase_appends: RebasedAppends,
     /// Connections open at a time. More wait until one ends.
     #[arg(long, value_name = "NUMBER", default_value_t = 1024)]
     max_connections: usize,
@@ -115,7 +121,8 @@ async fn main() -> Result<()> {
         let signal = signals.next().await;
         tracing::info!("{signal}: finishing the requests under way");
     };
-    Ok(serve(listener, Catalog::new(lake).with_max_age(args.max_age), access, limits, stop).await?)
+    let catalog = Catalog::new(lake).with_max_age(args.max_age).with_rebased_appends(args.rebase_appends);
+    Ok(serve(listener, catalog, access, limits, stop).await?)
 }
 
 #[cfg(test)]

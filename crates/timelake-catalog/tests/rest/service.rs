@@ -60,7 +60,7 @@ impl Drop for Program {
 
 #[tokio::test]
 async fn with_a_token_nothing_is_said_without_it() {
-    let (warehouse, _) = Warehouse::new().await;
+    let (warehouse, table) = Warehouse::new().await;
     let program = Program::start(&warehouse, Some("correct-horse"));
     // Also for paths that aren't there.
     for path in ["/v1/config", TABLE, "/v1/namespaces/iot/tables/nope", "/nope"] {
@@ -74,10 +74,15 @@ async fn with_a_token_nothing_is_said_without_it() {
     let (status, _, answer) = program.get(TABLE, &["Host: catalog.example.org", token]).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(program.get("/nope", &["Host: catalog.example.org", token]).await.0, 406);
+    // An error that goes to the log.
+    let next = format!("{}/metadata/v{}.metadata.json", table.location(), table.version() + 1);
+    std::fs::write(next.strip_prefix("file://").unwrap(), "{}").unwrap();
+    assert_eq!(program.get(TABLE, &["Host: catalog.example.org", token]).await.0, 500);
 
     drop(program);
     let mut log = String::new();
     std::fs::File::open(warehouse.dir.path().join("log")).unwrap().read_to_string(&mut log).unwrap();
+    assert!(log.contains("status=500"), "{log}");
     assert!(!log.contains("correct-horse") && !log.contains("battery-staple"), "{log}");
 }
 
