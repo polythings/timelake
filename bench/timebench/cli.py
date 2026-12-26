@@ -7,6 +7,7 @@ uv run timebench run tsbs-iot --pace 1 --live-interval 15 --concurrency 1,4,16  
 uv run timebench profile weekly                                # bench/profiles/weekly.toml
 uv run timebench reads iiot --systems timelake,iceberg          # a stream of small reads, on the tables of a run
 uv run timebench writers --target s3 --writers 1,4,16 --pace 0,5   # many writers on one table
+uv run timebench backfill --way deferred                        # a machine's history, loaded into a live table
 uv run timebench report latest
 uv run timebench gate latest                                   # request and byte counts against the baseline
 uv run timebench history --workload tsbs-iot
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import datetime as dt
 import json
 import os
 import sys
@@ -304,6 +306,43 @@ def add_writers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
     w.set_defaults(func=cmd_writers)
 
 
+def cmd_backfill(args: argparse.Namespace, config: BenchConfig) -> None:
+    """Loads history into a live table and brings its rollups up to date (``timebench.backfill``)."""
+    from timebench import backfill
+
+    shape = backfill.Shape(args.machines, args.days, args.step)
+    known = backfill.cases(shape, args.batches)
+    chosen = args.cases.split(",") if args.cases else [*known]
+    if unknown := set(chosen) - set(known):
+        sys.exit(f"no such case: {', '.join(sorted(unknown))}; there are {', '.join(known)}")
+    name = f"backfill-{dt.datetime.now(dt.UTC):%Y%m%dT%H%M%SZ}"
+    root = f"{args.root.rstrip('/')}/{name}" if args.root else str(config.lakes / "local" / name)
+    settings = dict(pair.split("=", 1) for pair in args.set)
+    live = not args.live_no_maintain
+    setup = backfill.Setup(root, shape, args.way, args.pace, settings, args.rollup_refresh, live)
+    path = backfill.run(setup, {name: known[name] for name in chosen}, config)
+    print(f"{path}\nThe tables are still at {root}")
+    if failed := [r.get("case", "values") for r in read_jsonl(path) if not r.get("ok", "error" not in r)]:
+        sys.exit(f"failed, or a rollup differs from the table: {', '.join(failed)}")
+
+
+def add_backfill(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """The ``backfill`` command's options."""
+    b = commands.add_parser("backfill", help="load history into a live table with rollups")
+    b.add_argument("--root", default="", help="where the lake goes, e.g. s3://bucket/prefix (default: the local disk)")
+    b.add_argument("--way", default="inline", choices=["inline", "deferred", "once"], help="when appends are compacted")
+    b.add_argument("--cases", default="", help="comma-separated (default: all)")
+    b.add_argument("--machines", type=int, default=40, help="machines that the table has, of 50 sensors each")
+    b.add_argument("--days", type=int, default=365, help="days that the table has, and a new machine's history")
+    b.add_argument("--step", type=int, default=600, help="seconds between a sensor's readings")
+    b.add_argument("--batches", type=int, default=1000, help="appends of the case with many")
+    b.add_argument("--pace", type=float, default=1, help="seconds between live appends")
+    b.add_argument("--set", action="append", default=[], metavar="NAME=VALUE", help="a setting of the table")
+    b.add_argument("--rollup-refresh", default="1m", help="the rollups' refresh interval, or off")
+    b.add_argument("--live-no-maintain", action="store_true", help="live appends without maintenance")
+    b.set_defaults(func=cmd_backfill)
+
+
 def cmd_orders(args: argparse.Namespace, _: BenchConfig) -> None:
     """Tries every order of events around a commit; fails if a row is missing or there twice."""
     if args.list:
@@ -518,6 +557,7 @@ def main() -> None:
 
     add_reads(commands)
     add_writers(commands)
+    add_backfill(commands)
 
     add_results(commands)
     add_orders(commands)
