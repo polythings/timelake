@@ -983,3 +983,23 @@ async fn every_batch_is_there_once() {
     assert_eq!(devices(&store).await, all);
     assert!(together > 20, "{together} appends went into a commit with others");
 }
+
+/// A caller that gives up first ends its waiting, and then says that its append leaves. The other way round, the next
+/// attempt could begin in between, and take an append that nobody waits for: the seat is held up between the two.
+#[test]
+fn a_caller_that_gives_up_ends_its_waiting_first() {
+    let state = Mutex::new(State { sent: true, ..State::default() });
+    let joint = Arc::new(Joint { table: "iot.r".to_string(), beats: AtomicU64::new(0), state });
+    let (answers, answer) = oneshot::channel();
+    let seat = Seat { joint: Arc::clone(&joint), number: 0, answer };
+    let held = joint.state();
+    let gives_up = thread::spawn(move || drop(seat));
+    let started = std::time::Instant::now();
+    while !answers.is_closed() && started.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let closed = answers.is_closed();
+    drop(held);
+    gives_up.join().unwrap();
+    assert!(closed, "the append left before its caller stopped waiting");
+}
