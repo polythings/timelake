@@ -8,7 +8,6 @@ use std::ops::Range;
 use timelake::arrow::array::Array;
 use timelake::arrow::datatypes::Int64Type;
 use timelake::datafusion::common::DFSchema;
-use timelake::datafusion::prelude::SessionContext;
 
 use super::super::condition::Condition;
 use super::super::missing::{Missing, MissingData};
@@ -332,11 +331,11 @@ fn looks(rng: &mut StdRng, corrected: bool) -> Vec<(i64, Newest)> {
 
 fn look_for_silent(rules: &[&Silent], looks: &[(i64, Newest)]) -> Vec<Line> {
     let schema = timelake::parse_schema("time:timestamptz, site:string, device:string").unwrap();
-    let (context, columns) = (SessionContext::new().state(), DFSchema::try_from(schema.clone()).unwrap());
+    let columns = DFSchema::try_from(schema.clone()).unwrap();
     let rule = |(index, (filter, per, interval, after, settle)): (usize, &&Silent)| MissingData {
         index,
         name: index.to_string().into(),
-        filter: filter.map(|filter| Condition::new(&context, &columns, filter).unwrap()),
+        filter: filter.map(|filter| Condition::alone(&columns, filter).unwrap()),
         after: after * HOUR,
         per: per.clone(),
         telling: Telling { interval: interval * HOUR },

@@ -37,7 +37,6 @@ use timelake::arrow::array::RecordBatch;
 use timelake::arrow::datatypes::{FieldRef, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
 use timelake::datafusion::common::DFSchema;
-use timelake::datafusion::execution::session_state::SessionState;
 use timelake::{Lake, Session, Table, TableName};
 use timelake_format::contract::duration_micros;
 use uuid::Uuid;
@@ -189,7 +188,7 @@ impl Rules {
         let events = config.events_table()?;
         let events = Events::new(lake.clone(), events, &config.name, table.name(), &key_fields, &config.rules)?;
         let compiler = Compiler {
-            state: Session::new(lake.clone()).context().state(),
+            session: Session::new(lake.clone()),
             schema: schema.clone(),
             settle: config.buffer.max_age.saturating_mul(2),
         };
@@ -804,7 +803,7 @@ fn wrong(rule: &RuleConfig, why: &str) -> Error {
 
 /// Makes rules for the columns of a table.
 struct Compiler {
-    state: SessionState,
+    session: Session,
     schema: SchemaRef,
     /// How long rules wait for rows that are on their way, if they don't say.
     settle: Duration,
@@ -812,7 +811,7 @@ struct Compiler {
 
 impl Compiler {
     fn for_schema(&self, schema: SchemaRef) -> Self {
-        Self { state: self.state.clone(), schema, settle: self.settle }
+        Self { session: self.session.clone(), schema, settle: self.settle }
     }
 
     /// Whether `rule` works with these columns, or why not.
@@ -824,7 +823,7 @@ impl Compiler {
 
     fn condition(&self, key: &str, sql: &str) -> Result<Condition, String> {
         let schema = DFSchema::try_from(self.schema.clone()).map_err(|e| e.to_string())?;
-        Condition::new(&self.state, &schema, sql).map_err(|why| format!("{key}: {why}"))
+        Condition::new(&self.session, &schema, sql).map_err(|why| format!("{key}: {why}"))
     }
 
     /// A column whose values can be compared.
