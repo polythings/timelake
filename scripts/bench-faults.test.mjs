@@ -92,6 +92,15 @@ test("a check of the answer adds to every run, by the answer's size", () => {
   expect(excess(FAULTS, { ...run, workload: "devops" }, answer(6, 2)).repeat).toBe(0.02)
 })
 
+test("a limit can grow with the answer, and the first entry that fits a query counts", () => {
+  const rate = (per_1000_values) => ({ fast: { ms: 0.5, per_1000_values, up_to_values: 5000 } })
+  const grows = { ...FAULTS[1], affected: [affected("a+a", "short", rate(0.5)), affected("a+a", EVERY, rate(1))] }
+  const limit = (query, rows) => excess([grows], run, { system: "a", reader: "a", query, rows, sums: [1, 1] })
+  expect(limit("long", 1000).repeat).toBeCloseTo(0.0025)
+  expect(limit("short", 1000).first).toBeCloseTo(0.0015)
+  expect(limit("short", 2501).first).toBe(Infinity)
+})
+
 test("an answer or a machine that wasn't measured has no limit", () => {
   expect(excess(FAULTS, run, answer(501, 2))).toEqual({ first: Infinity, repeat: Infinity })
   expect(excess(FAULTS, { ...run, machine: "laptop" }, trend).first).toBe(Infinity)

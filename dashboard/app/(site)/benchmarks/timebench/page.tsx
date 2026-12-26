@@ -59,6 +59,15 @@ const workloadName = (id: string) => (id === EVERY ? "All" : (BENCHMARKS.find((b
 function AtMost({ upTo }: { upTo: Affected["up_to_ms"][string] | undefined }) {
   if (upTo === undefined) return "Not measured yet"
   if (typeof upTo === "number") return formatTime(upTo / 1000)
+  if (!Array.isArray(upTo))
+    return (
+      <>
+        <span className="block whitespace-nowrap">{formatTime(upTo.ms / 1000)},</span>
+        <span className="block whitespace-nowrap">
+          and {formatTime(upTo.per_1000_values / 1000)} per {formatCompact(1000)} values
+        </span>
+      </>
+    )
   return upTo.map(([values, ms]) => (
     <span key={values} className="block whitespace-nowrap">
       {formatTime(ms / 1000)} up to {formatCompact(values)} values

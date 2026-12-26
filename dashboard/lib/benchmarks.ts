@@ -213,7 +213,14 @@ export const FAULTS: Fault[] = z
           workload: z.string(),
           reader: z.array(z.string()),
           query: z.array(z.string()),
-          up_to_ms: z.record(z.string(), z.union([z.number(), z.array(z.tuple([z.number(), z.number()]))])),
+          up_to_ms: z.record(
+            z.string(),
+            z.union([
+              z.number(),
+              z.array(z.tuple([z.number(), z.number()])),
+              z.object({ ms: z.number(), per_1000_values: z.number(), up_to_values: z.number() }),
+            ]),
+          ),
         }),
       ),
       timeouts: z.array(z.object({ workload: z.string(), reader: z.array(z.string()) })).optional(),
