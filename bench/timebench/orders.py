@@ -14,7 +14,10 @@ beside processes that use an older release (``--others``).
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
+import sys
 import time
 from collections import defaultdict
 from contextlib import contextmanager
@@ -22,7 +25,7 @@ from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from itertools import count, product, takewhile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, override
+from typing import TYPE_CHECKING, Any, cast, override
 
 from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.table.metadata import TableMetadataUtil
@@ -94,6 +97,8 @@ SCENARIOS = {
     "takeback": "a writer deletes the version it wrote after the drop, and goes on when others have written more",
     "retention": "a process that drops old partitions is held, while others append a reading of a new series as old",
     "restart": "a rollup is refreshed after a rollback of its table, beside a refresh that began before the rollback",
+    "staged": "another engine that creates a table with its first rows is held, while others create, use, and drop it",
+    "purger": "the process that drops the table is held, while another engine creates one with its first rows",
 }
 LEAST = {
     "dropper": 40,
@@ -105,10 +110,15 @@ LEAST = {
     "unclear": 4,
     "below": 4,
     "gap": 3,
+    "staged": 40,
+    "purger": 40,
 }
 """The fewest orders that these have; the others in ``SCENARIOS`` have 2. A group that runs fewer has failed: it has
 missed what it is about."""
-NOT_JS = ("dropper", "keeper", "creator", "compactor", "unread", "numbered", "restart")
+STAGED = ("staged", "purger")
+"""The scenarios with another engine, PyIceberg, which needs a catalog (``timelake-catalog``). Older releases don't look
+for what it reserves."""
+NOT_JS = ("dropper", "keeper", "creator", "compactor", "unread", "numbered", "restart", *STAGED)
 """What the JavaScript writer is never in: it creates, drops, and compacts no tables, holds one only once it has
 appended, has no option for the number of a batch, and refreshes no rollups."""
 QUICK = (
@@ -135,10 +145,14 @@ KEPT = "its files are still there"
 """The error of a drop that found another table under the name before it had deleted the files."""
 MAYBE = "its files may still be there"
 """The same, where another process had dropped the table, too, and the drop can't tell whose the files are."""
+CHANGED = "the table changed while it was dropped"
+"""The error of a drop that found no table, only its place reserved, and then the table that this was for."""
 REPEATED = "the client sent the PUT again by itself"
 UNREAD = "a DELETE without a look at the file since the one before"
 TAKEN_BACK = "rows that a rollback has taken back"
 INDEX = "the last-value index has other series or times than the rows"
+REFUSED = "the engine was told that its table isn't there, for no reason that it knows"
+FALSE = "the engine was told something that isn't so"
 BROKEN = "the check failed"
 NOTICED = "the writer noticed the drop, and left no version"
 """Not what a ``left`` order is about: it doesn't count as right, and at the commit itself it is a failure."""
@@ -186,7 +200,13 @@ class Result:
     known: list[str] = field(default_factory=list)
     """Known limits and open bugs it ran into."""
     notes: list[str] = field(default_factory=list)
+    answers: dict[str, str] = field(default_factory=dict)
+    """What processes were told, for the groups in which more than one answer is right."""
     seconds: float = 0
+
+    def told(self, who: str, answer: dict[str, Any]) -> None:
+        """Notes what a process was told."""
+        self.answers[who] = answer.get("error", "ok")
 
     def add(self, problem: str, note: str) -> None:
         """Notes a problem, once."""
@@ -436,13 +456,47 @@ def client(server: Server, engine: Path | None) -> Process:
     return python(Path(__file__).with_name("orders_process.py"), [ROOT, json.dumps(server.options())], engine)
 
 
+class Engine(Process):
+    """Another engine (``orders_catalog.py``) with a catalog of its own. The requests of both go through a server."""
+
+    def __init__(self, program: Path, server: Server) -> None:
+        options = server.options()
+        given = [part for key, value in options.items() for part in ("-o", f"{key}={value}")]
+        command = [str(program), "--warehouse", ROOT, "--listen", "127.0.0.1:0", *given]
+        self.catalog = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        address = self.catalog.stdout.readline() if self.catalog.stdout else ""
+        if " at " not in address:
+            msg = f"{program} doesn't serve: it ended with {self.catalog.wait()}"
+            raise CheckError(msg)
+        files = json.dumps({s3: options[aws] for s3, aws in FILE_IO.items()})
+        script = Path(__file__).with_name("orders_catalog.py")
+        super().__init__(
+            [sys.executable, str(script), address.split(" at ")[1].split()[0], files, str(self.catalog.pid)]
+        )
+
+    @override
+    def kill(self) -> None:
+        super().kill()
+        self.catalog.kill()
+        self.catalog.wait()
+        if self.catalog.stdout:
+            self.catalog.stdout.close()
+
+
+def built_catalog() -> Path | None:
+    """The catalog's program as it was built last (``cargo build -p timelake-catalog``), if it was."""
+    target = Path(os.environ.get("CARGO_TARGET_DIR", Path(__file__).parents[2] / "target"))
+    built = [path for kind in ("debug", "release") if (path := target / kind / "timelake-catalog").exists()]
+    return max(built, key=lambda path: path.stat().st_mtime, default=None)
+
+
 class Orders:
     """The server, the processes, and the states of the table that orders start from."""
 
-    def __init__(
-        self, engine: Path | None = None, others: Path | None = None, life: Life = DEFAULT, *, js: bool = False
-    ) -> None:
-        self.life, self.js, self.keeps = life, js, others is None
+    def __init__(self, options: Options) -> None:
+        engine, others, js = options.engine, options.others, options.js
+        self.life, self.js, self.keeps = SHORT if options.quick else DEFAULT, js, others is None
+        self.catalog = options.catalog
         self.bugs = bugs(js=js)
         self.bucket, self.gate = Bucket(), Gate()
         self.engine, self.others = engine, others or engine
@@ -519,7 +573,9 @@ class Orders:
     def kept_files(self) -> set[str]:
         """The files that the last version refers to of each table that was dropped without its files."""
         objects, versions = self.objects(), self.versions()
-        dropped = [v - 1 for v, key in versions.items() if b'"timelake-files-kept"' in objects[key]]
+        kept = {v: objects[key] for v, key in versions.items() if b'"timelake-files-kept"' in objects[key]}
+        # What reserves the place of a table repeats the marker below.
+        dropped = [v - 1 for v, marker in kept.items() if b'"timelake-reserved-for"' not in marker]
         used = {file for v in dropped for file in used_by(objects[versions[v]], self.file_io, self.in_manifests)}
         return {versions[v] for v in dropped} | {file.removeprefix(f"s3://{BUCKET}/") for file in used}
 
@@ -832,15 +888,18 @@ class Orders:
         self.require(self.leave(Result("", "")), "no version is left behind")
         return dict(new.rows)
 
-    def steps_of(self, command: str, position: str | None = None, **options: bool) -> list[Step]:
-        """The requests of a process that creates the table, or does something with it in a position."""
+    def steps_of(self, command: str, position: str | dict[str, bytes] | None = None, **options: bool) -> list[Step]:
+        """The requests of a process that creates the table, or does something with it in a position.
+
+        That can also be what is in the bucket.
+        """
         runs = []
         for _ in range(TRIES):
-            if position:
+            if isinstance(position, str):
                 process, _ = self.start(position)
             else:
                 self.end_writer()
-                self.bucket.restore({})
+                self.bucket.restore(position or {})
                 process = self.writer()
             self.gate.reset()
             process.do(command, TABLE, **options)
@@ -849,10 +908,10 @@ class Orders:
         sent = min(runs, key=len)
         return shared(sent, sent, runs)
 
-    def hold(self, process: Process, command: str, step: Step, **options: bool) -> None:
-        """Sends a command to a process, and holds it at a request."""
+    def hold(self, process: Process, command: str, step: Step, *more: object, **options: bool) -> None:
+        """Sends a command about the table to a process, and holds it at a request."""
         self.gate.reset(held_from(step))
-        process.send(command, TABLE, **options)
+        process.send(command, TABLE, *more, **options)
         self.require(self.gate.reached.wait(PATIENCE), f"the {command} never came to {step}")
 
     def dropper(self) -> Iterator[Result]:
@@ -973,10 +1032,13 @@ class Orders:
                     self.leave(result)
                 else:
                     self.gate.open()
-                    result.expect(process.answer(), STUCK, "the create that was held")
+                    answer = process.answer()
+                    # It has created the table, and says that this was dropped since.
+                    if not (result.committed and "was dropped" in answer.get("error", "")):
+                        result.expect(answer, STUCK, "the create that was held")
                     self.gate.settle()
                 self.compare_kept(result, kept, "when the create has ended")
-                # It is there again, if that create went on from the drop.
+                # It is there again, if that create had not put its version before the drop, and went on from there.
                 created = self.late.call("create", TABLE)
                 if not created.get("error", "").startswith("FileExistsError:"):
                     result.expect(created, STUCK, "create again")
@@ -1464,6 +1526,194 @@ class Orders:
             self.compare_index(result, ROLLUP, "after another refresh")
             yield result
 
+    def places(self) -> dict[str, dict[str, bytes]]:
+        """What can be where another engine creates a table. The namespace is there in any case."""
+        self.engine_at({}, self.direct).do("namespace", "iot")
+        places = {"nothing": self.objects()}
+        for place, options in (("a dropped table", {}), ("a table dropped without its files", {"keep_files": True})):
+            self.bucket.restore(places["nothing"])
+            self.holder.do("create", TABLE)
+            self.holder.do("many", "old", 0, 2)
+            self.direct.gate.settle()
+            places["a table"] = self.objects()
+            self.drop(**options)
+            self.direct.gate.settle()
+            places[place] = self.objects()
+        return places
+
+    def engine_at(self, objects: dict[str, bytes], server: Server) -> Engine:
+        """Another engine with these objects in the bucket, instead of the last writer."""
+        self.end_writer()
+        self.bucket.restore(objects)
+        self.require(self.catalog, "no catalog")
+        engine = Engine(cast("Path", self.catalog), server)
+        self.writers = [engine]
+        server.gate.settle()
+        return engine
+
+    def staged(self) -> Iterator[Result]:
+        """Another engine is held at what it writes, and at the listings before, while others use the name."""
+        places = self.places()
+        steps = {place: self.steps_of_engine(places[place]) for place in places if place != "a table"}
+        whats = ("drop", "keep", "create", "create, drop", "create, keep", "keep, create")
+        uses = [("nothing", use) for use in whats]
+        uses += [(place, "drop") for place in steps if place != "nothing"]
+        for (place, use), step in [(where, step) for where in uses for step in steps[where[0]]]:
+            result = Result("staged", f"{use} at {step}, after {place}")
+            engine = self.engine_at(places[place], self.gated)
+            self.hold(engine, "create", step, "staged", 2)
+            result.request = str(self.gate.met)
+            for what in use.split(", "):
+                self.use(what)
+            self.direct.gate.settle()
+            kept = self.kept_files()
+            self.gate.open()
+            answer = engine.answer()
+            self.check_told(result, engine, answer)
+            self.gate.settle()
+            self.compare_kept(result, kept, "when the engine has ended")
+            self.compare_staged(result, engine, answer)
+            yield result
+
+    def purger(self) -> Iterator[Result]:
+        """A drop with the files is held, and the engine takes its steps before, beside, and after it."""
+        places = self.places()
+        work: list[tuple[str, list[object]]] = [("stage", [TABLE]), ("write", ["staged", 2]), ("commit", [])]
+
+        def begin(place: str, before: int) -> Engine:
+            engine = self.engine_at(places[place], self.direct)
+            for command, args in work[:before]:
+                engine.do(command, *args)
+            self.direct.gate.settle()
+            return engine
+
+        for place, before, beside in (
+            ("a table", 0, 3),
+            ("a table", 0, 2),
+            ("nothing", 2, 3),
+            ("nothing", 2, 2),
+            ("a table dropped without its files", 1, 2),
+        ):
+            begin(place, before)
+            for step in self.steps_of("drop", self.objects()):
+                engine, answer = begin(place, before), {"ok": None}
+                process = self.new(self.gated)
+                self.writers.append(process)
+                self.hold(process, "drop", step)
+                what = ", ".join(command for command, _ in work[before:beside]) or "nothing"
+                result = Result("purger", f"{what} at {step}, after {place} and {before} steps of the engine")
+                result.request = str(self.gate.met)
+                for command, args in work[before:beside]:
+                    answer = engine.call(command, *args) if "ok" in answer else answer
+                self.check_told(result, engine, answer)
+                self.direct.gate.settle()
+                self.gate.open()
+                dropped = process.answer()
+                self.gate.settle()
+                for command, args in work[beside:]:
+                    answer = engine.call(command, *args) if "ok" in answer else answer
+                self.check_told(result, engine, answer)
+                self.direct.gate.settle()
+                result.told("drop", dropped)
+                if not any(told in dropped.get("error", "") for told in (KEPT, MAYBE, CHANGED)):
+                    result.expect(dropped, STUCK, "drop")
+                self.compare_staged(result, engine, answer)
+                if "error" in dropped:
+                    self.drop_again(result, process)
+                yield result
+
+    def drop_again(self, result: Result, process: Process) -> None:
+        """A process whose drop has failed tries again: it takes the table that is there now, with all of its files."""
+        again = process.call("drop", TABLE)
+        result.told("drop, again", again)
+        self.gate.settle()
+        if result.expect(again, STUCK, "drop again"):
+            objects, versions = self.objects(), self.versions()
+            marker = versions[max(versions)]
+            left = {key for key in objects if key.startswith(FILES)} - {marker, f"{FILES}metadata/version-hint.text"}
+            if left or b'"timelake-dropped-table"' not in objects[marker]:
+                result.add(LEFT, f"after another drop: {marker}, {sorted(left)[:6]}")
+
+    def steps_of_engine(self, objects: dict[str, bytes]) -> list[Step]:
+        """The requests of an engine that creates a table: those that write, and listings."""
+        runs = []
+        for _ in range(TRIES):
+            engine = self.engine_at(objects, self.gated)
+            self.gate.reset()
+            engine.do("create", TABLE, "staged", 2)
+            self.gate.settle()
+            runs.append(sorted((r for r, _ in self.gate.served), key=lambda r: r.number))
+        sent = min(runs, key=len)
+        steps = shared((r for r in sent if r.listing or r.method not in {"GET", "HEAD"}), sent, runs)
+        self.require(Step(("PUT v",), 2) in steps, f"no reservation, or no table: {steps}")
+        return steps
+
+    def check_told(self, result: Result, engine: Engine, answer: dict[str, Any]) -> None:
+        """An error if the engine was told that there is no table, and somebody needs its files at that moment.
+
+        A client deletes them after such an answer. So no version of any table may refer to them, but for those that a
+        drop is about to delete.
+        """
+        error = answer.get("error", "")
+        if not error or error.startswith("CommitStateUnknown"):
+            return
+        written, objects, needed = set(engine.call("files").get("ok", ())), self.objects(), []
+        for version, key in sorted(self.versions().items()):
+            if b'"timelake-dropped-ms"' in objects[key]:
+                needed = needed if json.loads(objects[key]).get("timelake-files-kept") else []
+            elif written & {s.manifest_list for s in TableMetadataUtil.parse_raw(objects[key].decode()).snapshots}:
+                needed.append(version)
+        if needed:
+            result.add(FALSE, f"the versions {needed} have its files, and it was told: {error}")
+
+    def use(self, what: str) -> None:
+        """What others do with the name. There may be nothing to drop, or a table already."""
+        if what == "create":
+            if "ok" in self.late.call("create", TABLE):
+                self.late.do("many", "new", 0, 3)
+        else:
+            self.late.call("drop", TABLE, **{"keep_files": True} if what == "keep" else {})
+
+    def compare_staged(self, result: Result, engine: Engine, answer: dict[str, Any]) -> None:
+        """Compares what is under the name with what the engine was told of its table, and lets others go on."""
+        table = engine.call("uuid").get("ok", "none was staged")
+        objects, versions = self.objects(), self.versions()
+        newest = objects[versions[max(versions)]]
+        found = json.loads(newest).get("table-uuid")
+        error = answer.get("error", "")
+        result.told("engine", answer)
+        if found == table and error:
+            result.add(FALSE, f"its table is there, and it was told: {error}")
+        was_dropped = any(f'"timelake-dropped-table":"{table}"'.encode() in objects[key] for key in versions.values())
+        if not error and found != table and not was_dropped:
+            result.add(MISSING, "it was told that its table is there")
+        # A drop since, or another table: a commit that failed, whose files the engine can delete. PyIceberg has no
+        # error of its own for a commit that gets 404.
+        gone = ("NoSuchTableError", "RESTError: NoSuchTableException")
+        why = (*gone, "TableAlreadyExistsError", "CommitFailedException", "BadRequestError")
+        if error and not (error.startswith(why) or (was_dropped and error.startswith("CommitStateUnknown"))):
+            result.add(REFUSED, error[:200])
+        want: dict[str, int] = {}
+        if found:
+            used = {file.removeprefix(f"s3://{BUCKET}/") for file in used_by(newest, self.file_io, self.in_manifests)}
+            if lost := used - objects.keys():
+                result.add(DELETED, f"deleted: {sorted(key.removeprefix(FILES) for key in lost)[:4]}")
+            want = {"staged": 2} if found == table else {"new": 3}
+        elif not error:
+            result.expect(self.late.call("create", TABLE), STUCK, "create")
+        if error and found != table:
+            again = engine.call("create", TABLE, "staged", 2)
+            result.told("engine, again", again)
+            for server in (self.gated, self.direct):
+                server.gate.settle()
+            if not found and result.expect(again, STUCK, "the engine creates it again"):
+                want = {"staged": 2}
+            elif found and not again.get("error", "").startswith("TableAlreadyExistsError"):
+                result.add(FALSE, f"another table is there, and it was told: {again}")
+        result.compare(self.rows(), want, "the table")
+        self.holder.call("open", TABLE)
+        self.go_on(result, want)
+
     def group(self, name: str, *, quick: bool = False, issue: int = 0) -> list[Result]:
         """All orders of a group, or the ones around its commit. ``issue``: an open bug that counts as wrong."""
         results: list[Result] = []
@@ -1525,11 +1775,14 @@ class Options:
     """The writer, and a process that opens the table late, are JavaScript. The others stay Python."""
     issue: int = 0
     """Only the groups that run into the open bug with this issue, and it counts as wrong."""
+    catalog: Path | None = field(default_factory=built_catalog)
+    """The program ``timelake-catalog``, for the groups with another engine. ``None``: without them."""
 
     def possible(self) -> list[str]:
         """The groups that the writer can be in."""
         names = QUICK if self.quick else groups()
-        without = (NOT_JS if self.js else ()) + (KEEPING if self.others else ())
+        without = (NOT_JS if self.js else ()) + ((*KEEPING, *STAGED) if self.others else ())
+        without += () if self.catalog else STAGED
         return [name for name in names if not set(name.split("/")) & set(without)]
 
     def chosen(self) -> list[str]:
@@ -1555,7 +1808,7 @@ class Options:
 @contextmanager
 def started(options: Options) -> Generator[Callable[[str], list[Result]]]:
     """The server and the processes, and the function that runs a group of orders with them."""
-    orders = Orders(options.engine, options.others, SHORT if options.quick else DEFAULT, js=options.js)
+    orders = Orders(options)
     try:
         yield partial(orders.group, quick=options.quick, issue=options.issue)
     finally:
@@ -1579,10 +1832,25 @@ def table(results: Sequence[Result]) -> str:
     return "\n".join(lines)
 
 
+def told(results: Sequence[Result]) -> str:
+    """What processes were told, per group: each answer with the number of orders that led to it, and the first."""
+    answers: dict[tuple[str, str], dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    for r in results:
+        for who, answer in r.answers.items():
+            answers[r.group, who][re.sub(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|\d+", "N", answer)].append(r.order)
+    return "\n".join(
+        f"{group:20} {who}: {len(orders)} x {answer} (first: {orders[0]})"
+        for (group, who), each in answers.items()
+        for answer, orders in sorted(each.items(), key=lambda item: -len(item[1]))
+    )
+
+
 def main(options: Options, out: Path | None = None) -> bool:
     """Runs the orders and prints them; returns whether all were right."""
     began, results = time.monotonic(), []
     print(f"engine {meta.build(meta.library(options.engine))}")
+    if not (options.catalog or options.js or options.others):
+        print(f"without {' and '.join(STAGED)}, which need the catalog: cargo build -p timelake-catalog")
     if options.others:
         print(f"others {meta.build(meta.library(options.others))}")
     for group, done in run(options):
@@ -1598,5 +1866,5 @@ def main(options: Options, out: Path | None = None) -> bool:
     wrong = sum(bool(r.wrong) for r in results)
     bugs = sum(str(bug) in r.known for r in results for bug in BUGS)
     ran = f"{len(results)} orders, {wrong} wrong, {bugs} with an open bug, in {time.monotonic() - began:.0f} s"
-    print(f"\n{table(results)}\n\n{ran}")
+    print(f"\n{table(results)}\n\n{told(results)}\n\n{ran}")
     return not wrong

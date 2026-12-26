@@ -283,6 +283,9 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   schedule starts. It compares the newest row of each series, from the last-value index, with the clock. The time of
   the event is that of the last row and `after`, not that of the sweep, so it doesn't matter when or how often a sweep
   ran. A sweep that fails is tried again and doesn't stop the pipeline.
+  - If rows are deleted from the table, or corrected to an older time, the same silence can be found again. Its event
+    `raised` has the id of the first one, so the events table keeps one row and nobody hears of it a second time. That
+    is intended: it is the same silence.
   - It reads the state first, and then loads the newest version of the table. The other way round, or with a version
     that the process has seen earlier, another process's state could be about newer rows. An incident that is over
     would be raised again, or one that is open be forgotten.
@@ -480,6 +483,9 @@ they would be missing for good. So:
     about to store the state.
   - **What is given up is counted:** `stats().rule_skips` has the rows of each record that `retry --forget` removes, and
     of each commit that there is no place for. The log says how many rows of which rule these are.
+- A process can end after a rule has failed on a commit and before its batches are acknowledged. When they come again in
+  the same commit, the rule doesn't count it a second time. The record is known by the ids of the batches, the times,
+  and the number of rows. Of the commits that there was no place for, only the last one is known.
 - A batch that comes again together with new ones, and that this process has shown to the rules, isn't part of the
   record: the rules get no rows of it. If a rule failed on it the first time, its own record is still there.
 - If somebody deletes the file, the record stays, and says so, until it is removed with `retry --forget`. If it can't be
@@ -787,3 +793,5 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
   go with a table that is dropped also if it has no marker (second review of #517)
 - 2026-12-25: rule sets, settings, `while`, known and retired series, and what a change does (#484); D57 to D61,
   and D64 to D66
+- 2026-12-25: rows of a lost commit whose times nobody knows can be up to an hour ahead of it, and a commit that comes
+  again is recorded once (review of #573)

@@ -259,6 +259,14 @@ impl InForce {
         Ok(Flush { rows, located, new, timely, retired, groups })
     }
 
+    /// The times of the oldest and the newest row of `commit` that a rule could look at.
+    pub(super) fn times_of(&self, commit: Commit<'_>) -> Result<Option<(i64, i64)>, ArrowError> {
+        let flush = self.flush(commit.rows, |_| None, commit.at)?;
+        let times = flush.located.times.iter().zip(&flush.timely);
+        let times: Vec<i64> = times.filter(|(_, timely)| **timely).filter_map(|(time, _)| *time).collect();
+        Ok(times.iter().copied().min().zip(times.iter().copied().max()))
+    }
+
     /// What the rules find in the rows of `commit`, in the order they arrived, and remember of them in `state`.
     ///
     /// A rule that fails is left out alone, and so is one that has to look at an earlier commit first. `state` remembers
@@ -312,6 +320,7 @@ impl InForce {
                         times: times().min().zip(times().max()),
                         rows: order.len(),
                         reason: reason.clone(),
+                        key: None,
                     });
                     if !is_kept {
                         given_up += self.give_up(&rule.name, order.len(), &reason);
@@ -834,16 +843,15 @@ impl ReadingRule {
 
     /// Whether the rule goes on without a commit in which a row can be that ends what `memory` waits for.
     fn can_have_missed(&self, check: Check, memory: &Memory, whole: &Whole) -> bool {
-        let Some((due, arrived)) = Check::due(memory) else { return false };
+        let Some((due, _)) = Check::due(memory) else { return false };
         let is_ours = |skipped: &&Skipped| skipped.rule.as_ref().is_none_or(|other| *other == self.name);
         let began = check.began(due);
-        whole.skipped.iter().filter(is_ours).any(|skipped| skipped.matters_to(began, due, arrived))
+        whole.skipped.iter().filter(is_ours).any(|skipped| skipped.matters_to(began, due))
     }
 
     /// Whether a row can be in a commit that nobody can look at any more that ends what `memory` waits for.
     pub(super) fn has_lost_what_it_waits_for(&self, check: Check, memory: &Memory, whole: &Whole) -> bool {
-        Check::due(memory)
-            .is_some_and(|(due, arrived)| whole.has_lost_for(&self.name, (check.began(due), due, arrived)))
+        Check::due(memory).is_some_and(|(due, _)| whole.has_lost_for(&self.name, (check.began(due), due)))
     }
 
     /// Whether it doesn't matter to what it finds in which order the rows of a group come.

@@ -240,6 +240,17 @@ mod tests {
         assert_eq!(events(20, &[(1, 3), (5, 6)], 20).len(), 2);
     }
 
+    /// The state can know an older row by then: the one that it is about was corrected.
+    #[test]
+    fn what_is_forgotten_does_not_end_before_it_began() {
+        let (telling, mut out) = (Telling { interval: 0 }, vec![]);
+        for last in [5, 20] {
+            let mut memory = Memory { raised: true, since: Some(10), ..Memory::default() };
+            telling.forget(&mut memory, last, (30, Reason::Rows), &mut out);
+        }
+        assert_eq!(out.iter().map(|told| told.change.until).collect::<Vec<_>>(), [11, 21]);
+    }
+
     #[test]
     fn an_event_that_is_held_keeps_its_value() {
         let (telling, mut memory, mut out) = (Telling { interval: 20 }, Memory::default(), vec![]);

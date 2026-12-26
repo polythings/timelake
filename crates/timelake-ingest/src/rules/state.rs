@@ -24,7 +24,11 @@ use timelake::datafusion::parquet::errors::{ParquetError, Result as ParquetResul
 use timelake::datafusion::parquet::file::metadata::KeyValue;
 use timelake::datafusion::parquet::file::properties::WriterProperties;
 
+use uuid::Uuid;
+
 use super::check::{Memory, Reading};
+use super::events::NAMESPACE;
+use super::readings::AHEAD;
 use super::telling::{Held, Joined, Open};
 use super::variant::Which;
 use super::waits::Waits;
@@ -116,6 +120,8 @@ struct Lost {
     times: Vec<(i64, i64)>,
     /// When the last one came whose rows' times aren't known (µs).
     unknown: Option<i64>,
+    /// The [key](Skipped::key) of the last one.
+    last: Option<u64>,
 }
 
 /// A commit that rules couldn't look at.
@@ -137,6 +143,8 @@ pub(super) struct Skipped {
     pub times: Option<(i64, i64)>,
     pub rows: usize,
     pub reason: String,
+    /// What tells the commit from others when its batches are sent again, unless they have no ids.
+    pub key: Option<u64>,
 }
 
 /// So many looks a rule tries a commit again before it goes on without it. Until then, the later ones wait, so that a
@@ -197,8 +205,18 @@ impl Whole {
         }
     }
 
-    /// Remembers that a commit has to be looked at again. Returns whether there is place for it.
+    /// Remembers that a commit has to be looked at again, once if its batches are sent again. Returns whether there is
+    /// place for it.
     pub(super) fn skip(&mut self, mut skipped: Skipped) -> bool {
+        skipped.key = skipped.make_key();
+        let is_same =
+            |rule: &Option<Arc<str>>, key| skipped.key.is_some() && (rule, key) == (&skipped.rule, skipped.key);
+        if self.skipped.iter().any(|other| is_same(&other.rule, other.key)) {
+            return true;
+        }
+        if self.lost.iter().any(|lost| is_same(&lost.rule, lost.last)) {
+            return false;
+        }
         if self.skipped.len() == MOST_SKIPPED {
             self.lose(&skipped);
             return false;
@@ -244,11 +262,12 @@ impl Whole {
     /// Remembers only that `skipped` was there. No rule looks at it again.
     pub(super) fn lose(&mut self, skipped: &Skipped) {
         let place = self.lost.iter().position(|lost| lost.rule == skipped.rule).unwrap_or_else(|| {
-            self.lost.push(Lost { rule: skipped.rule.clone(), count: 0, times: vec![], unknown: None });
+            self.lost.push(Lost { rule: skipped.rule.clone(), count: 0, times: vec![], unknown: None, last: None });
             self.lost.len() - 1
         });
         let lost = &mut self.lost[place];
         lost.count += 1;
+        lost.last = skipped.key;
         match skipped.times {
             Some(times) => lost.add(times),
             None => lost.unknown = lost.unknown.max(Some(skipped.at)),
@@ -261,21 +280,21 @@ impl Whole {
     }
 
     /// Whether `rule` can have missed rows for good of a series or group whose newest row that it has looked at is of
-    /// the time `last`. Those of an unknown time are at most as new as the commit.
+    /// the time `last`. Those of an unknown time are at most [`AHEAD`] of the commit.
     pub(super) fn has_lost_after(&self, rule: &Arc<str>, last: i64) -> bool {
         self.lost.iter().filter(|lost| lost.rule.as_ref().is_none_or(|other| other == rule)).any(|lost| {
             let newest = lost.times.last().map(|(_, to)| *to);
-            newest.max(lost.unknown).is_some_and(|newest| last <= newest)
+            newest.max(lost.newest_unknown()).is_some_and(|newest| last <= newest)
         })
     }
 
     /// Whether a row can be in one of these commits that matters to a wait of `rule` for rows of the times from `began`
-    /// to `due`, which began at `arrived` by the clock.
-    pub(super) fn has_lost_for(&self, rule: &Arc<str>, (began, due, arrived): (i64, i64, i64)) -> bool {
+    /// to `due`.
+    pub(super) fn has_lost_for(&self, rule: &Arc<str>, (began, due): (i64, i64)) -> bool {
         let of_rule = self.lost.iter().filter(|lost| lost.rule.as_ref().is_none_or(|other| other == rule));
         of_rule.into_iter().any(|lost| {
             lost.times.iter().any(|(first, last)| *first <= due && began <= *last)
-                || lost.unknown.is_some_and(|at| arrived <= at)
+                || lost.newest_unknown().is_some_and(|newest| began <= newest)
         })
     }
 
@@ -322,6 +341,11 @@ impl Whole {
 }
 
 impl Lost {
+    /// The time that the newest row can have of those whose times aren't known.
+    fn newest_unknown(&self) -> Option<i64> {
+        self.unknown.map(|at| at.saturating_add(AHEAD))
+    }
+
     /// Adds the times of one more commit.
     fn add(&mut self, (mut first, mut last): (i64, i64)) {
         self.times.retain(|(from, to)| {
@@ -344,6 +368,12 @@ impl Lost {
 }
 
 impl Skipped {
+    fn make_key(&self) -> Option<u64> {
+        let Self { batches, times, rows, .. } = self;
+        let text = (!batches.is_empty()).then(|| serde_json::json!([batches, times, rows]).to_string())?;
+        Some(Uuid::new_v5(&NAMESPACE, text.as_bytes()).as_u64_pair().0)
+    }
+
     /// Cuts what only a person reads. All records are read and written with every commit, and a commit can have
     /// thousands of batches.
     fn shorten(&mut self) {
@@ -355,10 +385,9 @@ impl Skipped {
         self.reason = cut(&self.reason, 300).unwrap_or_else(|| std::mem::take(&mut self.reason));
     }
 
-    /// Whether a row of this commit can matter to a wait for rows of the times from `began` to `due`, which began at
-    /// `arrived` by the clock.
-    pub(super) fn matters_to(&self, began: i64, due: i64, arrived: i64) -> bool {
-        self.times.map_or(arrived <= self.at, |(first, last)| first <= due && began <= last)
+    /// Whether a row of this commit can matter to a wait for rows of the times from `began` to `due`.
+    pub(super) fn matters_to(&self, began: i64, due: i64) -> bool {
+        self.times.map_or(began <= self.at.saturating_add(AHEAD), |(first, last)| first <= due && began <= last)
     }
 
     /// Whether the rule looks at nothing else before it has looked at this.
@@ -1093,6 +1122,7 @@ mod tests {
             times: Some((1, 2)),
             rows: 3,
             reason: "\"why\"".into(),
+            key: None,
         };
         state.whole.skip(skipped.clone());
         state.whole.skip(Skipped { rule: None, times: None, ..skipped });
@@ -1200,6 +1230,7 @@ mod tests {
                 times: Some((1, 2)),
                 rows: n,
                 reason: "\u{e9}".repeat(10_000),
+                key: None,
             });
         }
         assert_eq!(whole.count_skipped(), MOST_SKIPPED + 1);

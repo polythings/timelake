@@ -8,7 +8,6 @@ use std::ops::Range;
 use timelake::arrow::array::Array;
 use timelake::arrow::datatypes::Int64Type;
 use timelake::datafusion::common::DFSchema;
-use timelake::datafusion::prelude::SessionContext;
 
 use super::super::condition::Condition;
 use super::super::missing::{Awaited, Missing, MissingData};
@@ -231,6 +230,63 @@ async fn side_by_side(seeds: Range<u64>) {
     }
 }
 
+/// `count` without `for` in a group, by its definition: so many rows over the limit in the order in which they come,
+/// whatever their times are. `until` isn't compared, since a rule doesn't know the newest row of them (spec 36).
+async fn counted(seeds: Range<u64>) {
+    for count in 1..=4 {
+        let rule = format!("{{name: r, per: [site], range: {{column: value, max: 80, count: {count}}}}}");
+        let kind = Kind::new(&rule).await;
+        for seed in seeds.clone() {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let size = rng.random_range(10..60);
+            let rows = grid(&mut rng, size);
+            let (objects, log) = (Arc::new(InMemory::new()), Arc::<Lines>::default());
+            let own = journal(&kind, &objects, &log);
+            for rows in rows.chunks(rng.random_range(1..6)) {
+                kind.look(&own, rows, rows[rows.len() - 1].arrives).await;
+            }
+            own.publish(WHOLE).await.unwrap();
+            let found = log.all();
+            check(&found, false, &format!("seed {seed}, count {count}"));
+            for site in SITES {
+                let of_site = found.iter().filter(|line| line.group == format!("{site}/*"));
+                let of_site: Vec<_> = of_site.map(|line| (line.raised, line.time, line.since, line.rows)).collect();
+                assert_eq!(of_site, by_definition(&rows, site, count), "seed {seed}, count {count}, {site}");
+            }
+        }
+    }
+}
+
+fn by_definition(rows: &[Row], site: &str, count: usize) -> Vec<(bool, i64, i64, Option<i64>)> {
+    let (mut events, mut last_event, mut last) = (vec![], i64::MIN, HashMap::new());
+    let (mut run, mut is_open) = (Vec::<i64>::new(), false);
+    for row in rows.iter().filter(|row| row.site == site) {
+        if last.get(row.device).is_some_and(|last| row.time <= *last) {
+            continue;
+        }
+        last.insert(row.device, row.time);
+        let is_over = row.value > 80.0;
+        if is_over || is_open {
+            run.push(row.time * SECOND);
+        }
+        if is_over == is_open || is_over && run.len() < count {
+            if !is_over {
+                run.clear();
+            }
+            continue;
+        }
+        is_open = is_over;
+        last_event = (row.time * SECOND).max(last_event.saturating_add(1));
+        // An incident begins with the oldest of the rows that raised it, and later ones don't change that.
+        let since = *run[..count].iter().min().unwrap();
+        events.push((is_open, last_event, since, i64::try_from(run.len()).ok()));
+        if !is_open {
+            run.clear();
+        }
+    }
+    events
+}
+
 const HOUR: i64 = 3_600_000_000;
 
 /// A rule about missing data, as `where`, the columns of `per`, `min_interval`, `after`, and `settle`, in hours.
@@ -276,13 +332,13 @@ fn looks(rng: &mut StdRng, corrected: bool) -> Vec<(i64, Newest)> {
 
 fn look_for_silent(rules: &[&Silent], looks: &[(i64, Newest)]) -> Vec<Line> {
     let schema = timelake::parse_schema("time:timestamptz, site:string, device:string").unwrap();
-    let (context, columns) = (SessionContext::new().state(), DFSchema::try_from(schema.clone()).unwrap());
+    let columns = DFSchema::try_from(schema.clone()).unwrap();
     let rule = |(place, (filter, per, interval, after, settle)): (usize, &&Silent)| {
         let yaml = format!("{{name: '{place}', min_interval: {interval}h, missing_data: {{after: {after}h}}}}");
         let own = Variant::new(&yaml_serde::from_str(&yaml).unwrap(), None, place, settle * HOUR).unwrap();
         MissingData {
             name: place.to_string().into(),
-            filter: filter.map(|filter| Condition::new(&context, &columns, filter).unwrap()),
+            filter: filter.map(|filter| Condition::alone(&columns, filter).unwrap()),
             per: per.clone(),
             only_while: None,
             variants: Variants::new(Some(Arc::new(own)), vec![], Index::default()),
@@ -359,6 +415,11 @@ async fn rules_side_by_side_find_what_each_finds_alone() {
     side_by_side(0..60).await;
 }
 
+#[tokio::test]
+async fn rows_out_of_order_are_counted_as_they_come() {
+    counted(0..40).await;
+}
+
 #[test]
 fn rules_about_missing_data_side_by_side_find_what_each_finds_alone() {
     silent(0..300, false);
@@ -387,6 +448,7 @@ more_histories! {
     few_places_3: few_places(21_000..31_000, true).await,
     few_places_4: few_places(31_000..41_000, true).await,
     side_by_side_1: side_by_side(1_000..4_000).await,
+    counted_1: counted(1_000..4_000).await,
     silent_1: silent(1_000..31_000, false),
     silent_2: silent(31_000..61_000, true),
 }

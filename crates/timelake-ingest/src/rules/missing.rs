@@ -386,7 +386,6 @@ fn evaluate(condition: &Condition, rows: &[RecordBatch]) -> Result<BooleanArray,
 mod tests {
     use timelake::arrow::array::{ArrayRef, StringArray, TimestampMicrosecondArray};
     use timelake::datafusion::common::DFSchema;
-    use timelake::datafusion::prelude::SessionContext;
 
     use super::super::select::Index;
     use super::*;
@@ -503,15 +502,31 @@ mod tests {
         assert_eq!(look(96, 94), [(false, 95 * HOUR, 95 * HOUR + 1)]);
     }
 
+    /// As for everything else that is forgotten, there is a limit for what is remembered of it.
+    #[test]
+    fn the_last_events_of_only_so_many_series_are_remembered_that_left_the_table() {
+        let (mut missing, mut state) = (missing(), State::default());
+        missing.rules.truncate(1);
+        missing.most = 2_000;
+        let names: Vec<_> = (0..1_001).map(|n| format!("{n:04}")).collect();
+        let newest: Vec<_> = names.iter().map(|name| (&**name, 95)).collect();
+        assert_eq!(look(&missing, &mut state, 100, &newest).0.len(), 1_001);
+        let silent = super::super::variant::Which::new(&missing.rules[0].name, None);
+        assert_eq!(state.whole.told(false, &silent, &"another".into()), None);
+        assert_eq!(look(&missing, &mut state, 100, &[]).0.len(), 1_001);
+        // There is no place for one of them, so its time counts for all others.
+        assert_eq!(state.whole.told(false, &silent, &"another".into()), Some(97 * HOUR + 1));
+    }
+
     /// Rules share the time of a group's newest row, and it can be the one of a row that only the other is about.
     #[test]
     fn an_incident_whose_rows_are_gone_ends_as_if_no_other_rule_was_there() {
-        let (context, columns) = (SessionContext::new().state(), DFSchema::try_from(missing().schema).unwrap());
+        let columns = DFSchema::try_from(missing().schema).unwrap();
         let events = |rules: usize| {
             let (mut missing, mut state) = (missing(), State::default());
             missing.rules.truncate(rules);
             missing.rules.iter_mut().for_each(|rule| rule.per = Some(vec![]));
-            missing.rules[0].filter = Some(Condition::new(&context, &columns, "device = 'a'").unwrap());
+            missing.rules[0].filter = Some(Condition::alone(&columns, "device = 'a'").unwrap());
             let mut look = |now, newest: &[(&str, i64)]| look_at(&missing, &mut state, now, newest).events;
             let mut events = look(100, &[("a", 95), ("b", 95)]);
             events.extend(look(130, &[("a", 95), ("b", 101)]));
@@ -546,7 +561,7 @@ mod tests {
     fn a_rule_is_not_cleared_by_what_another_one_knows_of_the_group() {
         let (mut missing, mut state) = (missing(), State::default());
         let schema = DFSchema::try_from(missing.schema.clone()).unwrap();
-        let of_a = Condition::new(&SessionContext::new().state(), &schema, "device = 'a'").unwrap();
+        let of_a = Condition::alone(&schema, "device = 'a'").unwrap();
         missing.rules[0].filter = Some(of_a);
         missing.rules[1].variants = variants(1, "{name: longer, missing_data: {after: 2h}}");
         missing.rules.iter_mut().for_each(|rule| rule.per = Some(vec![]));

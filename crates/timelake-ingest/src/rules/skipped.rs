@@ -139,9 +139,10 @@ impl InForce {
             tries: 0,
             went_on: false,
             batches: commit.batches.iter().map(Arc::clone).collect(),
-            times: None,
+            times: guarded(|| self.times_of(commit)).ok().flatten(),
             rows,
             reason: reason.into(),
+            key: None,
         });
         if !is_kept || state.whole.has_given_up(None) {
             state.forget_while(None);

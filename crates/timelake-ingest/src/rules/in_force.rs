@@ -12,7 +12,6 @@ use timelake::arrow::compute::cast;
 use timelake::arrow::datatypes::{Field, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
 use timelake::datafusion::common::DFSchema;
-use timelake::datafusion::execution::session_state::SessionState;
 use timelake::{Lake, Session, Table, TableName};
 use timelake_format::contract::duration_micros;
 
@@ -265,7 +264,7 @@ impl InForce {
         }
         let mut compiler = Compiler {
             source,
-            state: Session::new(source.lake.clone()).context().state(),
+            session: Session::new(source.lake.clone()),
             schema: source.schema.clone(),
             groupings: vec![source.keys.clone()],
             made: BTreeMap::new(),
@@ -366,7 +365,7 @@ impl InForce {
 /// Makes rules for the columns of a table.
 struct Compiler<'a> {
     source: &'a Source,
-    state: SessionState,
+    session: Session,
     /// The columns that conditions are about.
     schema: SchemaRef,
     /// See [`InForce::groupings`].
@@ -414,7 +413,7 @@ impl Compiler<'_> {
 
     fn condition(&self, key: &str, sql: &str) -> Result<Condition, String> {
         let schema = DFSchema::try_from(self.schema.clone()).map_err(|e| e.to_string())?;
-        Condition::new(&self.state, &schema, sql).map_err(|why| format!("{key}: {why}"))
+        Condition::new(&self.session, &schema, sql).map_err(|why| format!("{key}: {why}"))
     }
 
     /// A column whose values can be compared.
