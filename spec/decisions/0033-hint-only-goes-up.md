@@ -1,5 +1,5 @@
 ---
-number: 11
+number: 33
 title: The version hint only goes up
 status: accepted
 decided: 2026-12-26
@@ -9,7 +9,7 @@ specs: [2, 3]
 issues: [588, 589]
 ---
 
-# 11. The version hint only goes up
+# 33. The version hint only goes up
 
 **Accepted** · decided 2026-12-26 · confidence: high · raw data: none · specs: [2](../0002-commits.md), [3](../0003-object-store-catalog.md)
 

@@ -111,7 +111,7 @@
     "supersededBy": null,
     "decided": "2026-12-25",
     "confidence": "high",
-    "rawData": "none",
+    "rawData": "some",
     "summary": "The queue is on by default (`timelake_commit_queue`). The longest append of 8 writers takes 4 s instead of 32, and each sends less than half the requests. The median gets worse when more appends come than the table takes, about 9 a second. Before, it was that of one lucky writer, while the others waited far longer.",
     "specs": [2],
     "issues": [563]
@@ -128,19 +128,6 @@
     "summary": "None of these is built, since none gets the longest append below 10 s. A pause and tickets cost a quarter to two fifths of all appends. Taking in others' appends is the best of them: a quarter to two fifths more appends, and about half the p95. But the longest still takes 15 s or more, and the median rises from 0.1 to over 0.4 s. It would also have to check the files of others, clean up after processes that ended, and could commit an append that nobody waits for any more. What helps instead is few processes with several writers in each ([decision 9](0009-commit-queue.md)), and larger, fewer appends.",
     "specs": [2],
     "issues": [557, 563, 592, 611]
-  },
-  {
-    "number": 11,
-    "slug": "0011-hint-only-goes-up",
-    "title": "The version hint only goes up",
-    "status": "accepted",
-    "supersededBy": null,
-    "decided": "2026-12-26",
-    "confidence": "high",
-    "rawData": "none",
-    "summary": "The hint is replaced only if it is unchanged, and only by a later number ([#600](https://github.com/polythings/timelake/pull/600)). It costs a single writer nothing, and no commit waits for it. Other engines can't be sent back to an old version by a late request any more.",
-    "specs": [2, 3],
-    "issues": [588, 589]
   },
   {
     "number": 12,
@@ -284,5 +271,18 @@
     "summary": "A crate of its own (D31). The others keep the current version of a table in their database, so a writer that commits to the bucket directly is invisible to them. What would be left of them for Timelake is the HTTP layer, and the types for that are in iceberg-rust.",
     "specs": [32],
     "issues": [105, 129]
+  },
+  {
+    "number": 33,
+    "slug": "0033-hint-only-goes-up",
+    "title": "The version hint only goes up",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "high",
+    "rawData": "none",
+    "summary": "The hint is replaced only if it is unchanged, and only by a later number ([#600](https://github.com/polythings/timelake/pull/600)). It costs a single writer nothing, and no commit waits for it. Other engines can't be sent back to an old version by a late request any more.",
+    "specs": [2, 3],
+    "issues": [588, 589]
   }
 ]

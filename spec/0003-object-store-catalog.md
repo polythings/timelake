@@ -12,7 +12,7 @@ related: [2, 7, 32]
 
 **Done** · updated 2026-12-25 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
 · related: [spec 2](0002-commits.md), [spec 7](0007-table-head.md), [spec 32](0032-rest-catalog.md)
-· decision records: [The version hint only goes up](decisions/0011-hint-only-goes-up.md), [A dropped table leaves a last version as its marker](decisions/0015-drop-leaves-a-version.md)
+· decision records: [A dropped table leaves a last version as its marker](decisions/0015-drop-leaves-a-version.md), [The version hint only goes up](decisions/0033-hint-only-goes-up.md)
 
 ## Summary
 
