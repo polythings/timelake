@@ -124,7 +124,7 @@
     "supersededBy": null,
     "decided": "2026-12-26",
     "confidence": "medium",
-    "rawData": "none",
+    "rawData": "some",
     "summary": "None of these is built, since none gets the longest append below 10 s. A pause and tickets cost a quarter to two fifths of all appends. Taking in others' appends is the best of them: a quarter to two fifths more appends, and about half the p95. But the longest still takes 15 s or more, and the median rises from 0.1 to over 0.4 s. It would also have to check the files of others, clean up after processes that ended, and could commit an append that nobody waits for any more. What helps instead is few processes with several writers in each ([decision 9](0009-commit-queue.md)), and larger, fewer appends.",
     "specs": [2],
     "issues": [557, 563, 592, 611]

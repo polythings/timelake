@@ -4,14 +4,14 @@ title: Processes that write to one table don't take turns, and don't commit each
 status: rejected
 decided: 2026-12-26
 confidence: medium
-raw-data: none
+raw-data: some
 specs: [2]
 issues: [557, 563, 592, 611]
 ---
 
 # 10. Processes that write to one table don't take turns, and don't commit each other's appends
 
-**Rejected** · decided 2026-12-26 · confidence: medium · raw data: none · specs: [2](../0002-commits.md)
+**Rejected** · decided 2026-12-26 · confidence: medium · raw data: partly · specs: [2](../0002-commits.md)
 
 ## Question
 
@@ -65,11 +65,12 @@ What several writers in one process bring instead, on S3 with 100 rows for each 
 a second (p95 6.1 s, longest 25.6 s), and one process with 8 writers 28.5 (0.45 s, 2.1 s). The second number is from the branch of #563,
 which isn't in `main`.
 
-**Raw results:** none in the repository. The numbers are from comments on
-[#592](https://github.com/polythings/timelake/issues/592), which also has 4 processes with 8 writers each.
+**Raw results:** [#661](https://github.com/polythings/timelake/pull/661) adds the output of the simulations to
+`bench/results/experiments/2026-12-26/`, with 4 processes of 8 writers and with 16 writers as well. The numbers above are also in the
+comments on [#592](https://github.com/polythings/timelake/issues/592). None for #557.
 
-**To repeat it:** `cargo test -p timelake --lib contention -- --ignored --nocapture` has today's wait. The code of the other options wasn't
-kept.
+**To repeat it:** `cargo test -p timelake --lib contention -- --ignored --nocapture` has today's wait. The other options are patches in
+#661, prototypes without tests, with the commits that they apply to.
 
 ## Decision
 

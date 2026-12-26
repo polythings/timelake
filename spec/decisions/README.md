@@ -75,7 +75,7 @@ missing.
 | 7 | [Tables are partitioned by day unless told otherwise](0007-day-partitions.md) | Accepted | 2026-10-19 | Low | None |
 | 8 | [Every commit looks at the list of versions before it reports success](0008-list-after-each-commit.md) | Accepted | 2026-12-23 | High | Partly |
 | 9 | [Commits of one process wait in a queue instead of racing](0009-commit-queue.md) | Accepted | 2026-12-25 | High | None |
-| 10 | [Processes that write to one table don't take turns, and don't commit each other's appends](0010-no-turns-between-processes.md) | Rejected | 2026-12-26 | Medium | None |
+| 10 | [Processes that write to one table don't take turns, and don't commit each other's appends](0010-no-turns-between-processes.md) | Rejected | 2026-12-26 | Medium | Partly |
 
 <!-- decisions:end -->
 
