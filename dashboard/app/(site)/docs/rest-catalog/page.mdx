@@ -117,6 +117,8 @@ Rows that they add to a Timelake table are read and compacted as its own. A comm
 - in a table with dedup, removing or rewriting a file while other files may have versions of its rows. Run `timelake maintain` first;
 - deleting rows of a table with [rollups](/docs/rollups), and writing to a rollup.
 
+**Writing to one table from Timelake and another engine:** they can store different values for the same number in a [`round-decimals`](/docs/settings) table, such as `1.01` and `1.00` for `1.005` ([why](#creating-tables)). Repeated rows are found by series key and time, never by their values, so a row that came through both still counts once, with the value that was inserted last.
+
 After such an engine’s commit, a table has no last-value index until the next `timelake maintain`, which builds it again (`--no-index` leaves that out, since it reads the time and series key of every row). Queries for the newest row of each series are right without it, but read data files ([#481](https://github.com/polythings/timelake/issues/481)).
 
 **Expiring snapshots and rolling back** work, too. The table still knows its [batch ids](/docs/ingestion#batch-ids) afterwards, so a batch that is sent again isn’t written twice. PyIceberg leaves the files of expired snapshots in the bucket.

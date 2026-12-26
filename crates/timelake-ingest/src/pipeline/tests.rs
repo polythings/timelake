@@ -2,6 +2,7 @@
 //! down while a commit is held at a chosen step: whatever wasn't written then never is.
 
 use std::collections::HashSet;
+use std::panic::Location;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
@@ -75,14 +76,24 @@ fn ndjson(lines: &[String]) -> Batch {
     Payload::Ndjson(lines.join("\n").into()).into()
 }
 
-/// Pushes `batch` and commits it.
-async fn commit(pipeline: &Pipeline, batch: Batch) -> Committed {
-    let receipt = pipeline.push(batch).unwrap();
-    tokio::time::timeout(SOON, pipeline.flush())
-        .await
-        .unwrap_or_else(|_| panic!("the commit doesn't end: {:?}", pipeline.stats()))
-        .unwrap();
-    receipt.committed_within(SOON).await.unwrap()
+/// Pushes `batch` and commits it. If that takes too long or fails, the error names the line that asked for it.
+#[track_caller]
+fn commit(pipeline: &Pipeline, batch: Batch) -> impl Future<Output = Committed> {
+    let asked = Location::caller();
+    async move {
+        let receipt = pipeline.push(batch).unwrap();
+        flushed(pipeline, asked).await.unwrap_or_else(|e| panic!("the flush of {asked}: {e}"));
+        receipt.committed_within(SOON).await.unwrap_or_else(|e| panic!("the batch of {asked}: {e}"))
+    }
+}
+
+/// Commits what `pipeline` holds. If that isn't over [`SOON`], the panic says which line `asked`, how long it waited, and
+/// what the pipeline holds.
+async fn flushed(pipeline: &Pipeline, asked: &Location<'_>) -> Result<(), WaitError> {
+    let since = Instant::now();
+    tokio::time::timeout(SOON, pipeline.flush()).await.unwrap_or_else(|_| {
+        panic!("the commit of {asked} doesn't end, after {:?}: {:?}", since.elapsed(), pipeline.stats())
+    })
 }
 
 /// The first column of a query's only row, over a lake opened anew.

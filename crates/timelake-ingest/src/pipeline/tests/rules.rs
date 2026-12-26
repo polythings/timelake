@@ -647,7 +647,7 @@ async fn looking_for_a_batch_does_not_take_another_table_for_the_first_one() {
         let found = commit(&pipeline, nothing).await;
         assert_eq!((found.rows, found.duplicate), (0, false), "{when_replaced:?}");
         let receipt = pipeline.push(ndjson(&[reading("a", 3, 90.0)])).unwrap();
-        let flushed = tokio::time::timeout(SOON, pipeline.flush()).await.expect("the pipeline stalls");
+        let flushed = flushed(&pipeline, Location::caller()).await;
         let stops = when_replaced == WhenReplaced::Stop;
         assert_eq!((flushed.is_err(), receipt.committed().await.is_err()), (stops, stops), "{when_replaced:?}");
         assert_eq!(stored(&dir).await, if stops { 1 } else { 2 }, "{when_replaced:?}");
