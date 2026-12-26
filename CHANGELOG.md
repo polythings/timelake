@@ -208,6 +208,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- The version hint of a slow writer could replace that of a newer commit by another process, until the table's next
+  commit ([#588](https://github.com/polythings/timelake/issues/588)). Timelake's readers noticed, but DuckDB read the
+  older version, without the newest rows. The hint is now written only if it hasn't changed since this process wrote or
+  read it, which takes one more GET for a commit after one of another process. The WebAssembly writer still has this fault
+  ([#589](https://github.com/polythings/timelake/issues/589)).
 - A `decimal` column compared with a number such as `1234567.89` missed equal rows without an error, with `=`, `IN`, and
   `BETWEEN`, and `>` found a row that is equal ([#541](https://github.com/polythings/timelake/issues/541)). Such a number
   is a `double` for DataFusion, whose cast to a decimal has other last digits. It's now compared as it's written, up to
