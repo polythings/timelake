@@ -104,13 +104,13 @@ jobs:
           } > "$body"
           grep "^- " "$body" | sed 's/^- /::warning title=No results::/' || true
           git switch -c "$BRANCH"
-          git commit -m "Bench: runs collected $(date -u +%F)"
+          git commit -m "chore(bench): runs collected $(date -u +%F)"
           git push --force origin "HEAD:refs/heads/$BRANCH"
           number=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')
           if [ -n "$number" ]; then
             gh api --silent --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$number" -F "body=@$body"
           else
-            gh pr create --base main --head "$BRANCH" --title "Bench: new benchmark runs" --body-file "$body"
+            gh pr create --base main --head "$BRANCH" --title "chore(bench): new benchmark runs" --body-file "$body"
           fi
 
   missed:

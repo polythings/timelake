@@ -1,0 +1,31 @@
+# A pull request is squashed into one commit on main whose subject is its title, so the title follows Conventional
+# Commits (CONTRIBUTING.md, "Commits"). Apart from ci.yml, so that a new title doesn't run every test again.
+name: Pull request title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  title:
+    name: Title follows Conventional Commits
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: dashboard/package.json
+      # Anyone can write a title: the script reads it from the environment, and no shell line contains it.
+      - run: bun scripts/commit-message.mjs
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
