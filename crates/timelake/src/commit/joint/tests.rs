@@ -633,7 +633,8 @@ async fn the_runtime_with_the_commit_ends() {
     }
 }
 
-/// A commit that is slow, but goes on, keeps its appends: they wait for it as they would for a commit of their own.
+/// A commit that is slow, but goes on, keeps its appends: they wait for it as they would for a commit of their own. One
+/// that comes later waits once until that is clear, and not once for each of them.
 #[tokio::test(start_paused = true)]
 async fn the_others_stay_with_a_commit_that_is_slow() {
     for at in ["/snap-", "v2.metadata.json"] {
@@ -647,9 +648,12 @@ async fn the_others_stay_with_a_commit_that_is_slow() {
             line.turn = None;
             held.arrived().await;
             if overtaken {
-                let table = line.table.clone();
-                line.appends
-                    .push(tokio::spawn(async move { table.append(&[batch(&[row(4)])], no_maintenance()).await }));
+                let (table, began) = (line.table.clone(), Instant::now());
+                line.appends.push(tokio::spawn(async move {
+                    let done = table.append(&[batch(&[row(4)])], no_maintenance()).await;
+                    assert_eq!(began.elapsed().as_secs(), (STUCK_AFTER + 2 * BEAT).as_secs());
+                    done
+                }));
             }
             let release = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(50)).await;
