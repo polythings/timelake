@@ -323,6 +323,28 @@ async fn an_older_file_shows_that_a_day_was_not_dropped_if_its_bounds_do() {
     }
 }
 
+/// 0.7.0 drops the oldest day, and refreshes the rollups after a late reading for it, without looking for rows that are
+/// gone. All later files are newer. So the file with the late reading is the oldest one, and older than the last
+/// refresh, but doesn't show that the day was kept.
+#[tokio::test]
+async fn a_refresh_by_0_7_0_does_not_show_that_a_day_was_kept() {
+    let store = refreshed_rollups(&ROLLUPS, &[days(&[12], 0, &[1, 2])]).await;
+    replace_as(&store, &[12], ("delete", true), |_| true, &[]).await;
+    append(&store, days(&[12], 1, &[1])).await;
+    refresh(&store).await;
+    for (name, _) in ROLLUPS {
+        without_field_ids(&reopen(&store).table(&format!("iot.{name}")).await.unwrap()).await;
+    }
+    let before = all_buckets(&store).await;
+    append(&store, days(&[1, 0], 0, &[1, 2])).await;
+    append(&store, days(&[0], 1, &[1])).await;
+    expired_by_others(&store, Parent::Unnamed).await;
+    let report = maintain(&store).await.unwrap();
+    assert_eq!(report.partitions_taken_for_dropped, [Chunk::Day.label(day_number(12))]);
+    assert_eq!(all_buckets(&store).await, before);
+    check_answers(&store, "after a refresh by 0.7.0").await;
+}
+
 /// A reading of the oldest day was written again, without its value. So the day has fewer values than its bucket counts,
 /// but as many rows. That isn't a drop, also if nothing tells what happened.
 #[tokio::test]

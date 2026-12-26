@@ -12,6 +12,7 @@ use iceberg::spec::{DataContentType, DataFileBuilder, ManifestListWriter, Manife
 use lakekit_core::{Rng, SeededRng};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
+use timelake_format::layout;
 
 use super::taken::tests::refreshed_rollups;
 use super::tests::{
@@ -730,10 +731,11 @@ async fn late_readings_that_a_drop_leaves_are_no_deletion() {
 }
 
 /// A refresh that takes out buckets leaves the last-value index with the newest bucket of each series: also of one whose
-/// buckets it only copies, since their file has others that go, and of one whose files stay.
+/// buckets it only copies, since their file has others that go, and of one whose files stay. The same if another program
+/// has deleted the index and the head.
 #[tokio::test]
 async fn the_index_keeps_the_newest_bucket_of_each_series() {
-    for (age, copied) in [(11, true), (10, false)] {
+    for (age, copied, deleted) in [(11, true, false), (10, false, false), (11, true, true), (10, false, true)] {
         let rows = [days(&[11, 0], 60, &[1, 2]), days(&[age], 9 * 60, &[3])];
         // Buckets of less than an hour are in partitions of a day.
         let store = refreshed_rollups(&[("r_half", "30 minutes"), ("r_day", "1 day")], &rows).await;
@@ -745,6 +747,14 @@ async fn the_index_keeps_the_newest_bucket_of_each_series() {
         };
         let before = files().await;
         change_rows(&store, |t, d| d == 1 && of_day(t, 11), &[(days_ago(11) + HOUR, 1, 7.0)]).await;
+        if deleted {
+            for name in ["iot.r_half", "iot.r_day"] {
+                let t = reopen(&store).table(name).await.unwrap();
+                for uri in [t.last_value_index().unwrap(), layout::head_uri(t.location())] {
+                    t.lake().storage().delete(&uri).await.unwrap();
+                }
+            }
+        }
         refresh_only(&store).await;
         assert_eq!(files().await != before, copied);
         for name in ["iot.r_half", "iot.r_day"] {
@@ -757,7 +767,7 @@ async fn the_index_keeps_the_newest_bucket_of_each_series() {
             let s = Session::new(reopen(&store));
             let by_index = lines(&s.latest(name).await.unwrap().collect().await.unwrap());
             let read = s.read_newest_rows(rollup.without_index(), "bucket").await.unwrap();
-            assert_eq!(by_index, lines(&read.batches), "{name}, copied: {copied}");
+            assert_eq!(by_index, lines(&read.batches), "{name}, copied: {copied}, deleted: {deleted}");
             assert_eq!(by_index.iter().filter(|l| l.starts_with("| 2")).count(), 3, "{name}: {by_index:?}");
         }
     }
