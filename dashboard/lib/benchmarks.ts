@@ -86,8 +86,14 @@ const PhaseSchema = z.object({
   bytes: z.number().optional(),
   data_files: z.number().optional(),
   data_bytes: z.number().optional(),
+  /** The data files of the tables' current versions, where a system can tell (runs since 2026-12-26). */
+  current_data_bytes: z.number().optional(),
   /** How many of `bytes`, at least, the system deletes by itself later (runs since 2026-12-25). */
   expiring_bytes: z.number().optional(),
+  /** How many of `bytes` are in the database of the system's catalog (DuckLake). */
+  catalog_bytes: z.number().optional(),
+  /** CPU time of the whole machine during the phase, on Linux (runs since 2026-12-26). */
+  machine_cpu_s: z.number().optional(),
   requests: z.number().optional(),
   compaction_after_ingest_s: z.record(z.string(), z.number()).optional(),
   /** The phase's requests at the store's list prices. */
@@ -571,7 +577,7 @@ export function missing(run: Run): Missing[] {
 }
 
 /** How the site names run variants. */
-const VARIANTS: Record<string, string> = { bulk: "bulk load", late: "late data" }
+const VARIANTS: Record<string, string> = { bulk: "bulk load", late: "late data", lakehouse: "lakehouse formats" }
 
 /** A run's tuning (D23): every system as installed (`default`) or as its docs recommend (`tuned`). */
 export const tuningOf = (run: Run) => run.header.tuning ?? "tuned"
@@ -799,8 +805,18 @@ export function fasterOnFreshData(run: Run): [least: number, most: number] | nul
 /** The query the request race runs: the latest position of every truck. */
 export const LAST_LOC = "last-loc"
 
-/** The engines in the request race: Timelake's own reader, then the others through DuckDB. */
-const RACE_ENGINES = [TIMELAKE_ENGINE, "lance+duckdb", "iceberg+duckdb", "parquet+duckdb"]
+/**
+ * The engines in the request race: Timelake's own reader, then the others through DuckDB. Where DuckLake's catalog is
+ * doesn't change its requests, so one form of each kind is enough.
+ */
+const RACE_ENGINES = [
+  TIMELAKE_ENGINE,
+  "ducklake+duckdb",
+  "ducklake-files+duckdb",
+  "lance+duckdb",
+  "iceberg+duckdb",
+  "parquet+duckdb",
+]
 
 /** The race engines' first answers to "last-loc" right after ingest, in race order. */
 export function lastLoc(run: Run): { engine: string; query: OkQuery }[] {
@@ -847,6 +863,8 @@ const median = (xs: number[]) => {
 export type LiveRow = {
   system: string
   probes: number
+  /** Whether probes failed, for example because the writer had the tables locked. */
+  failed: boolean
   behind: number
   maxLag: number
   queryMedian: number | null
@@ -861,6 +879,7 @@ export function liveRows(run: Run): LiveRow[] {
     return {
       system: r.system,
       probes: r.lag_s.length,
+      failed: r.errors.length > 0,
       behind: r.lag_s.filter((x) => x > 0).length,
       maxLag: Math.max(0, ...r.lag_s),
       queryMedian: times.length ? median(times) : null,

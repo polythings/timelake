@@ -1071,6 +1071,7 @@ def test_the_config_reaches_worker_processes_unchanged(tmp_path: Path) -> None:
         s3tables_wait_s=60,
         timelake_options={"timelake_cache": "off"},
         timelake_settings={"read_dedup": "false", "a": "b=c"},
+        timelake_table_settings={"max-snapshots": "1"},
     )
     back = BenchConfig.from_env(config.to_env())
     assert dataclasses.replace(back, proxy=PROBE_PROXY) == config

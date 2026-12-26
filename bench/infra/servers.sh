@@ -8,14 +8,15 @@
 # servers' own plus 20000 (TimescaleDB 25432, ClickHouse 28123, ...), clear of servers already running on a laptop;
 # QuestDB's HTTP port is 29900, as timebench's own S3 proxy uses 29000. All are below 32768: Linux gives outgoing
 # connections the ports from there to 60999, and one of them could have a server's.
-# Names: timescaledb clickhouse questdb influxdb3 influxdb3-defaults
+# Names: timescaledb clickhouse questdb influxdb3 influxdb3-defaults postgres (DuckLake's catalog)
 set -euo pipefail
 DIR=${BENCH_SERVERS_DIR:-$(cd "$(dirname "$0")/.." && pwd)/data/servers}
-ALL=(timescaledb clickhouse questdb influxdb3 influxdb3-defaults)
+ALL=(timescaledb clickhouse questdb influxdb3 influxdb3-defaults postgres)
 
 TIMESCALEDB=timescale/timescaledb:2.30.2-pg18
 CLICKHOUSE=clickhouse/clickhouse-server:26.8.28.14
 QUESTDB=questdb/questdb:10.0.1
+POSTGRES=postgres:18.7
 INFLUXDB=influxdb:3.12.1-core
 INFLUXDB_FILE_LIMIT=100000  # InfluxDB 3 Core's default is 432 files, about 3 days in 10-minute files
 
@@ -79,12 +80,18 @@ up() {
         --object-store file --data-dir /var/lib/influxdb3/data --without-auth ${limit[@]+"${limit[@]}"}
       wait_for "$1" curl -sf -m 5 http://localhost:$port/health
       ;;
+    postgres)
+      start postgres $POSTGRES -p 25433:5432 -e POSTGRES_PASSWORD=bench -e POSTGRES_DB=bench \
+        -v "$DIR/postgres:/var/lib/postgresql"
+      wait_for postgres docker exec timelake-bench-postgres pg_isready -q -t 5 -h 127.0.0.1 -U postgres
+      ;;
     *) echo "unknown server $1 (${ALL[*]})" >&2; return 1 ;;
   esac
 }
 
 env_vars() {
   echo "export BENCH_TIMESCALEDB_DSN=postgresql://postgres:bench@localhost:25432/bench"
+  echo "export BENCH_DUCKLAKE_POSTGRES_DSN=postgresql://postgres:bench@localhost:25433/bench"
   echo "export BENCH_CLICKHOUSE_URL=http://default:bench@localhost:28123"
   echo "export BENCH_QUESTDB_HTTP=localhost:29900 BENCH_QUESTDB_PG=localhost:28812"
   echo "export BENCH_INFLUXDB_URL=http://localhost:28181"

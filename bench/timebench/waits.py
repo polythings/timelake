@@ -73,6 +73,15 @@ def iowait(proc: Path) -> dict[str, float]:
     return {"iowait": int(cpu[5]) * 1000 / os.sysconf("SC_CLK_TCK")}
 
 
+def cpu_seconds(proc: Path = PROC) -> float | None:
+    """How long processors have worked since the machine started, added up over all of them; None without ``/proc``."""
+    try:
+        cpu = (proc / "stat").read_text().splitlines()[0].split()  # cpu user nice system idle iowait irq softirq ...
+        return sum(int(cpu[i]) for i in (1, 2, 3, 6, 7)) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, LookupError):
+        return None
+
+
 def memory(proc: Path) -> MemoryRecord:
     """How much written data isn't on the disk yet, and how much memory is unused."""
     lines = dict(line.split(":", 1) for line in (proc / "meminfo").read_text().splitlines())

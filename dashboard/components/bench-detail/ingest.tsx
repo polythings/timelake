@@ -2,7 +2,7 @@ import { BenchCards } from "@/components/bench-cards"
 import { NumberCell, SystemRow, SystemTable } from "@/components/bench-detail/system-table"
 import { TableCell } from "@/components/ui/table"
 import { SYSTEM_INFO } from "@/lib/bench-systems"
-import { type Run, s3TablesDelay } from "@/lib/benchmarks"
+import { type PhaseRecord, type Run, s3TablesDelay } from "@/lib/benchmarks"
 import { formatBytes, formatDuration, formatMs, formatNumber, orDash } from "@/lib/format"
 
 /** A run's ingest: load and commit rankings, the requests one query takes, and the per-system table. */
@@ -22,6 +22,10 @@ export function IngestContent({ run }: { run: Run }) {
   )
 }
 
+/** The machine's CPU time over ingest and maintenance; undefined where the run didn't record it. */
+const cpuSeconds = (ingest: PhaseRecord, maintain?: PhaseRecord) =>
+  ingest.machine_cpu_s == null ? undefined : ingest.machine_cpu_s + (maintain?.machine_cpu_s ?? 0)
+
 /** Each system's ingest and maintenance: time committing, commit latency, files and storage after maintenance. */
 function IngestPanel({ run }: { run: Run }) {
   const ingest = run.phases.filter((p) => p.kind === "ingest")
@@ -31,6 +35,10 @@ function IngestPanel({ run }: { run: Run }) {
   const staged = ingest.some((p) => p.stages)
   // Older runs didn't record it.
   const expiring = run.phases.some((p) => p.expiring_bytes != null)
+  const current = run.phases.some((p) => p.current_data_bytes != null)
+  const catalogs = run.phases.some((p) => p.catalog_bytes != null)
+  const cpu = run.phases.some((p) => p.machine_cpu_s != null)
+  const extra = [current, expiring, catalogs, cpu].filter(Boolean).length
   return (
     <SystemTable
       title="Per system"
@@ -38,9 +46,15 @@ function IngestPanel({ run }: { run: Run }) {
         <>
           Committing is the time spent in all commits together
           {staged ? "; commit times are the live day's, a 5-minute window per commit" : ""}. Storage is all files after
-          maintenance, counting replaced files still waiting for cleanup.
+          maintenance, counting replaced files still waiting for cleanup, and the files of old snapshots that a system
+          keeps.
+          {current &&
+            " Current data is the data files of the tables' newest version alone, so that systems that keep more history compare. In the tuned form, Timelake's have its rollups."}
           {expiring &&
             " Deleted later is how much of it, at least, the system deletes by itself, without another command. Timelake keeps replaced files for an hour for running queries, and deletes them with the next expiry after that. Files that stay until someone cleans up aren't counted. Runs before 2026-12-25 don't have this number, and leave such files out of ClickHouse's storage."}
+          {catalogs && " In the catalog is how much of the storage is in the database that keeps a system's metadata."}
+          {cpu &&
+            " CPU is what all processors worked during ingest and maintenance, with a catalog's server and the readers that query meanwhile."}
         </>
       }
       columns={[
@@ -50,7 +64,10 @@ function IngestPanel({ run }: { run: Run }) {
         "Maintenance",
         "Files",
         "Storage",
+        ...(current ? ["Current data"] : []),
         ...(expiring ? ["Deleted later"] : []),
+        ...(catalogs ? ["In the catalog"] : []),
+        ...(cpu ? ["CPU"] : []),
       ]}
     >
       {ingest.map((p) => {
@@ -60,7 +77,7 @@ function IngestPanel({ run }: { run: Run }) {
           return (
             <SystemRow key={p.system} system={p.system} systems={run.header.systems} plain>
               <TableCell
-                colSpan={(staged ? 5 : 6) + (expiring ? 1 : 0)}
+                colSpan={(staged ? 5 : 6) + extra}
                 className="min-w-56 whitespace-normal text-muted-foreground"
               >
                 Load failed: {p.error?.split("\n")[0] ?? p.status}
@@ -77,7 +94,10 @@ function IngestPanel({ run }: { run: Run }) {
             </NumberCell>
             <NumberCell>{orDash(after.data_files, formatNumber)}</NumberCell>
             <NumberCell>{orDash(after.bytes, formatBytes)}</NumberCell>
+            {current && <NumberCell>{orDash(after.current_data_bytes, formatBytes)}</NumberCell>}
             {expiring && <NumberCell>{orDash(after.expiring_bytes, formatBytes)}</NumberCell>}
+            {catalogs && <NumberCell>{orDash(after.catalog_bytes, formatBytes)}</NumberCell>}
+            {cpu && <NumberCell>{orDash(cpuSeconds(p, m), formatDuration)}</NumberCell>}
           </SystemRow>
         )
       })}

@@ -1,0 +1,262 @@
+TSBS IoT small on local disk, 1,728 commits, 2026-12-26, at d070bf76a. Printed by the first version of scripts/stored_bytes.py,
+which says "unreferenced" for "in no snapshot" and "old" for "older snapshots only".
+
+
+######## Tuned
+
+178.3 MB in 8542 files
+    69.44 MB    872  lake/tsbs/readings               unreferenced time_day=#/#.parquet
+    19.72 MB      3  lake/tsbs/readings               data, live
+    18.62 MB    880  lake/tsbs/diagnostics            unreferenced time_day=#/#.parquet
+    17.37 MB    864  lake/tsbs/readings               unreferenced metadata/lvi#.parquet
+    14.75 MB    112  lake/tsbs/readings               data, old snapshots only
+     7.26 MB    864  lake/tsbs/diagnostics            unreferenced metadata/lvi#.parquet
+     4.01 MB    885  lake/tsbs/readings               unreferenced metadata/#m.avro
+     3.68 MB    883  lake/tsbs/diagnostics            unreferenced metadata/#m.avro
+     2.65 MB    104  lake/tsbs/diagnostics            data, old snapshots only
+     2.54 MB      3  lake/tsbs/diagnostics            data, live
+     2.41 MB     21  lake/tsbs/diagnostics            metadata.json, older
+     2.40 MB     21  lake/tsbs/readings               metadata.json, older
+     2.21 MB    887  lake/tsbs/diagnostics            unreferenced metadata/snap#.avro
+     2.20 MB    887  lake/tsbs/readings               unreferenced metadata/snap#.avro
+     1.65 MB    206  lake/tsbs/readings               unreferenced metadata/#merged-m.avro
+     1.19 MB    201  lake/tsbs/diagnostics            unreferenced metadata/#merged-m.avro
+     0.90 MB    109  lake/tsbs/readings               unreferenced metadata/#leted-m.avro
+     0.79 MB    138  lake/tsbs/readings               manifest, old snapshots only
+     0.77 MB    109  lake/tsbs/diagnostics            unreferenced metadata/#leted-m.avro
+     0.68 MB    140  lake/tsbs/diagnostics            manifest, old snapshots only
+     0.67 MB     44  lake/tsbs/diagnostics            unreferenced metadata/timelake-expir#.json
+     0.66 MB     44  lake/tsbs/readings               unreferenced metadata/timelake-expir#.json
+     0.28 MB      3  lake/tsbs/readings_10m           data, live
+     0.25 MB     99  lake/tsbs/diagnostics            manifest list, old snapshots only
+     0.25 MB      3  lake/tsbs/diagnostics_10m        data, live
+     0.25 MB     99  lake/tsbs/readings               manifest list, old snapshots only
+     0.10 MB      1  lake/tsbs/diagnostics            metadata.json, newest
+     0.10 MB      1  lake/tsbs/readings               metadata.json, newest
+     0.10 MB      2  lake/tsbs/readings_10m           data, old snapshots only
+     0.09 MB      2  lake/tsbs/diagnostics_10m        data, old snapshots only
+     0.05 MB      1  lake/tsbs/readings               unreferenced metadata/timelake-head
+     0.03 MB      1  lake/tsbs/diagnostics            unreferenced metadata/timelake-head
+     0.03 MB      4  lake/tsbs/readings               manifest, live
+     0.02 MB      4  lake/tsbs/diagnostics            manifest, live
+     0.02 MB      1  lake/tsbs/readings_10m           unreferenced metadata/timelake-head
+     0.02 MB      1  lake/tsbs/diagnostics_10m        unreferenced metadata/timelake-head
+     0.01 MB      3  lake/tsbs/diagnostics_10m        manifest, live
+     0.01 MB      3  lake/tsbs/readings_10m           manifest, live
+     0.01 MB      2  lake/tsbs/readings_10m           unreferenced metadata/lvi#.parquet
+     0.01 MB      2  lake/tsbs/diagnostics_10m        unreferenced metadata/lvi#.parquet
+     0.01 MB      3  lake/tsbs/readings_10m           metadata.json, older
+     0.01 MB      3  lake/tsbs/diagnostics_10m        metadata.json, older
+     0.01 MB      2  lake/tsbs/diagnostics_10m        manifest, old snapshots only
+     0.01 MB      2  lake/tsbs/readings_10m           manifest, old snapshots only
+     0.01 MB      1  lake/tsbs/tags                   unreferenced metadata/timelake-head
+
+== lake/tsbs/diagnostics
+   time {'bytes': 359413, 'raw': 3693301, 'RLE,DELTA_BINARY_PACKED ZSTD': 3}
+   tags_id {'bytes': 11486, 'raw': 14777, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   fuel_state {'bytes': 89751, 'raw': 148201, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   current_load {'bytes': 1549383, 'raw': 1898818, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   status {'bytes': 420592, 'raw': 516942, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   _ingest_ts {'bytes': 95043, 'raw': 149828, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   (all) {'rows': 1166918, 'groups': 3, 'files': 3, 'size': 2544491}
+
+== lake/tsbs/diagnostics_10m
+   tags_id {'bytes': 8708, 'raw': 13673, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   bucket {'bytes': 26944, 'raw': 148568, 'RLE,DELTA_BINARY_PACKED ZSTD': 3}
+   status_sum {'bytes': 28834, 'raw': 37934, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   status_n {'bytes': 14026, 'raw': 17210, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   load_sum {'bytes': 134177, 'raw': 266756, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   load_n {'bytes': 14316, 'raw': 17365, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   n {'bytes': 12972, 'raw': 16233, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   (all) {'rows': 31682, 'groups': 3, 'files': 3, 'size': 248023}
+
+== lake/tsbs/readings
+   time {'bytes': 359541, 'raw': 3694077, 'RLE,DELTA_BINARY_PACKED ZSTD': 3}
+   tags_id {'bytes': 11544, 'raw': 14765, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   latitude {'bytes': 6432463, 'raw': 9740886, 'PLAIN,RLE,RLE_DICTIONARY,BYTE_STREAM_SPLIT ZSTD': 3}
+   longitude {'bytes': 6299689, 'raw': 9723912, 'PLAIN,RLE,RLE_DICTIONARY,BYTE_STREAM_SPLIT ZSTD': 3}
+   elevation {'bytes': 1659871, 'raw': 1751622, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   velocity {'bytes': 1056811, 'raw': 1071309, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   heading {'bytes': 1357255, 'raw': 1366329, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   grade {'bytes': 1054727, 'raw': 1071766, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   fuel_consumption {'bytes': 1361230, 'raw': 1368856, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   _ingest_ts {'bytes': 94973, 'raw': 149974, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   (all) {'rows': 1167288, 'groups': 3, 'files': 3, 'size': 19720617}
+
+== lake/tsbs/readings_10m
+   tags_id {'bytes': 8749, 'raw': 13553, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   bucket {'bytes': 27196, 'raw': 149160, 'RLE,DELTA_BINARY_PACKED ZSTD': 3}
+   velocity_sum {'bytes': 69232, 'raw': 142075, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   velocity_n {'bytes': 13635, 'raw': 16710, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   fuel_sum {'bytes': 125045, 'raw': 232374, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   fuel_n {'bytes': 13201, 'raw': 16658, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   n {'bytes': 12718, 'raw': 16082, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   (all) {'rows': 31789, 'groups': 3, 'files': 3, 'size': 277834}
+
+== lake/tsbs/tags
+   id {'bytes': 1426, 'raw': 2330, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   name {'bytes': 566, 'raw': 993, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   fleet {'bytes': 259, 'raw': 241, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   driver {'bytes': 323, 'raw': 305, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   model {'bytes': 244, 'raw': 226, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   device_version {'bytes': 247, 'raw': 235, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   load_capacity {'bytes': 244, 'raw': 226, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   fuel_capacity {'bytes': 240, 'raw': 225, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   nominal_fuel_consumption {'bytes': 239, 'raw': 227, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   (all) {'rows': 445, 'groups': 1, 'files': 1, 'size': 6906}
+
+== other  tags
+   id {'bytes': 890, 'raw': 1807, 'PLAIN ZSTD': 1}
+   name {'bytes': 571, 'raw': 1086, 'PLAIN_DICTIONARY ZSTD': 1}
+   fleet {'bytes': 253, 'raw': 271, 'PLAIN_DICTIONARY ZSTD': 1}
+   driver {'bytes': 325, 'raw': 354, 'PLAIN_DICTIONARY ZSTD': 1}
+   model {'bytes': 247, 'raw': 264, 'PLAIN_DICTIONARY ZSTD': 1}
+   device_version {'bytes': 245, 'raw': 270, 'PLAIN_DICTIONARY ZSTD': 1}
+   load_capacity {'bytes': 245, 'raw': 260, 'PLAIN_DICTIONARY ZSTD': 1}
+   fuel_capacity {'bytes': 244, 'raw': 262, 'PLAIN_DICTIONARY ZSTD': 1}
+   nominal_fuel_consumption {'bytes': 236, 'raw': 260, 'PLAIN_DICTIONARY ZSTD': 1}
+   _ducklake_internal_row_id {'bytes': 727, 'raw': 3587, 'PLAIN ZSTD': 1}
+   _ducklake_internal_snapshot_id {'bytes': 68, 'raw': 50, 'PLAIN_DICTIONARY ZSTD': 1}
+   (all) {'rows': 445, 'groups': 1, 'files': 1, 'size': 6028}
+
+== other  readings
+   time {'bytes': 1373324, 'raw': 3053160, 'PLAIN_DICTIONARY ZSTD': 9, 'PLAIN ZSTD': 3}
+   tags_id {'bytes': 8857, 'raw': 15623, 'PLAIN_DICTIONARY ZSTD': 12}
+   latitude {'bytes': 4722362, 'raw': 9342395, 'PLAIN ZSTD': 12}
+   longitude {'bytes': 4650171, 'raw': 9343654, 'PLAIN ZSTD': 12}
+   elevation {'bytes': 1646774, 'raw': 1944581, 'PLAIN_DICTIONARY ZSTD': 12}
+   velocity {'bytes': 1044649, 'raw': 1148117, 'PLAIN_DICTIONARY ZSTD': 12}
+   heading {'bytes': 1328283, 'raw': 1461123, 'PLAIN_DICTIONARY ZSTD': 12}
+   grade {'bytes': 1043133, 'raw': 1148024, 'PLAIN_DICTIONARY ZSTD': 12}
+   fuel_consumption {'bytes': 1341944, 'raw': 1474307, 'PLAIN_DICTIONARY ZSTD': 12}
+   _ducklake_internal_row_id {'bytes': 2064616, 'raw': 9338676, 'PLAIN ZSTD': 12}
+   _ducklake_internal_snapshot_id {'bytes': 73952, 'raw': 170489, 'PLAIN_DICTIONARY ZSTD': 12}
+   (all) {'rows': 1167288, 'groups': 12, 'files': 3, 'size': 19531917}
+
+== other  diagnostics
+   time {'bytes': 1362584, 'raw': 3050200, 'PLAIN_DICTIONARY ZSTD': 9, 'PLAIN ZSTD': 3}
+   tags_id {'bytes': 8203, 'raw': 12927, 'PLAIN_DICTIONARY ZSTD': 12}
+   fuel_state {'bytes': 76645, 'raw': 245350, 'PLAIN_DICTIONARY ZSTD': 12}
+   current_load {'bytes': 962160, 'raw': 2234380, 'PLAIN_DICTIONARY ZSTD': 12}
+   status {'bytes': 406159, 'raw': 571135, 'PLAIN_DICTIONARY ZSTD': 12}
+   _ducklake_internal_row_id {'bytes': 2088517, 'raw': 9335716, 'PLAIN ZSTD': 12}
+   _ducklake_internal_snapshot_id {'bytes': 73770, 'raw': 170230, 'PLAIN_DICTIONARY ZSTD': 12}
+   (all) {'rows': 1166918, 'groups': 12, 'files': 3, 'size': 5244490}
+
+
+######## Default
+
+177.7 MB in 8500 files
+    69.44 MB    872  lake/tsbs/readings               unreferenced time_day=#/#.parquet
+    19.72 MB      3  lake/tsbs/readings               data, live
+    18.62 MB    880  lake/tsbs/diagnostics            unreferenced time_day=#/#.parquet
+    17.37 MB    864  lake/tsbs/readings               unreferenced metadata/lvi#.parquet
+    14.75 MB    112  lake/tsbs/readings               data, old snapshots only
+     7.25 MB    864  lake/tsbs/diagnostics            unreferenced metadata/lvi#.parquet
+     4.02 MB    885  lake/tsbs/readings               unreferenced metadata/#m.avro
+     3.69 MB    883  lake/tsbs/diagnostics            unreferenced metadata/#m.avro
+     2.65 MB    104  lake/tsbs/diagnostics            data, old snapshots only
+     2.54 MB      3  lake/tsbs/diagnostics            data, live
+     2.45 MB     21  lake/tsbs/diagnostics            metadata.json, older
+     2.44 MB     21  lake/tsbs/readings               metadata.json, older
+     2.25 MB    887  lake/tsbs/diagnostics            unreferenced metadata/snap#.avro
+     2.23 MB    887  lake/tsbs/readings               unreferenced metadata/snap#.avro
+     1.66 MB    206  lake/tsbs/readings               unreferenced metadata/#merged-m.avro
+     1.20 MB    201  lake/tsbs/diagnostics            unreferenced metadata/#merged-m.avro
+     0.91 MB    109  lake/tsbs/readings               unreferenced metadata/#leted-m.avro
+     0.79 MB    138  lake/tsbs/readings               manifest, old snapshots only
+     0.77 MB    109  lake/tsbs/diagnostics            unreferenced metadata/#leted-m.avro
+     0.70 MB     44  lake/tsbs/diagnostics            unreferenced metadata/timelake-expir#.json
+     0.69 MB     44  lake/tsbs/readings               unreferenced metadata/timelake-expir#.json
+     0.68 MB    140  lake/tsbs/diagnostics            manifest, old snapshots only
+     0.25 MB     99  lake/tsbs/diagnostics            manifest list, old snapshots only
+     0.25 MB     99  lake/tsbs/readings               manifest list, old snapshots only
+     0.11 MB      1  lake/tsbs/diagnostics            metadata.json, newest
+     0.11 MB      1  lake/tsbs/readings               metadata.json, newest
+     0.05 MB      1  lake/tsbs/readings               unreferenced metadata/timelake-head
+     0.03 MB      1  lake/tsbs/diagnostics            unreferenced metadata/timelake-head
+     0.03 MB      4  lake/tsbs/readings               manifest, live
+     0.02 MB      4  lake/tsbs/diagnostics            manifest, live
+     0.01 MB      1  lake/tsbs/tags                   unreferenced metadata/timelake-head
+     0.01 MB      1  lake/tsbs/tags                   data, live
+     0.00 MB      1  lake/tsbs/tags                   manifest, live
+     0.00 MB      1  lake/tsbs/diagnostics            manifest list, live
+     0.00 MB      1  lake/tsbs/readings               manifest list, live
+     0.00 MB      1  lake/tsbs/tags                   metadata.json, newest
+     0.00 MB      1  lake/tsbs/tags                   manifest list, live
+     0.00 MB      1  lake/tsbs/tags                   metadata.json, older
+     0.00 MB      1  (lake)                           unreferenced state.json
+     0.00 MB      1  (lake)                           unreferenced lake/timelake-tables.json
+     0.00 MB      1  lake/tsbs/diagnostics            unreferenced metadata/version-hint.text
+     0.00 MB      1  lake/tsbs/readings               unreferenced metadata/version-hint.text
+     0.00 MB      1  lake/tsbs/tags                   unreferenced metadata/version-hint.text
+
+== lake/tsbs/diagnostics
+   time {'bytes': 359413, 'raw': 3693301, 'RLE,DELTA_BINARY_PACKED ZSTD': 3}
+   tags_id {'bytes': 11486, 'raw': 14777, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   fuel_state {'bytes': 89751, 'raw': 148201, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   current_load {'bytes': 1549383, 'raw': 1898818, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   status {'bytes': 420592, 'raw': 516942, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   _ingest_ts {'bytes': 95036, 'raw': 149828, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   (all) {'rows': 1166918, 'groups': 3, 'files': 3, 'size': 2544484}
+
+== lake/tsbs/readings
+   time {'bytes': 359541, 'raw': 3694077, 'RLE,DELTA_BINARY_PACKED ZSTD': 3}
+   tags_id {'bytes': 11544, 'raw': 14765, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   latitude {'bytes': 6432463, 'raw': 9740886, 'PLAIN,RLE,RLE_DICTIONARY,BYTE_STREAM_SPLIT ZSTD': 3}
+   longitude {'bytes': 6299689, 'raw': 9723912, 'PLAIN,RLE,RLE_DICTIONARY,BYTE_STREAM_SPLIT ZSTD': 3}
+   elevation {'bytes': 1659871, 'raw': 1751622, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   velocity {'bytes': 1056811, 'raw': 1071309, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   heading {'bytes': 1357255, 'raw': 1366329, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   grade {'bytes': 1054727, 'raw': 1071766, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   fuel_consumption {'bytes': 1361230, 'raw': 1368856, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   _ingest_ts {'bytes': 94960, 'raw': 149974, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 3}
+   (all) {'rows': 1167288, 'groups': 3, 'files': 3, 'size': 19720604}
+
+== lake/tsbs/tags
+   id {'bytes': 1426, 'raw': 2330, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   name {'bytes': 566, 'raw': 993, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   fleet {'bytes': 259, 'raw': 241, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   driver {'bytes': 323, 'raw': 305, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   model {'bytes': 244, 'raw': 226, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   device_version {'bytes': 247, 'raw': 235, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   load_capacity {'bytes': 244, 'raw': 226, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   fuel_capacity {'bytes': 240, 'raw': 225, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   nominal_fuel_consumption {'bytes': 239, 'raw': 227, 'PLAIN,RLE,RLE_DICTIONARY ZSTD': 1}
+   (all) {'rows': 445, 'groups': 1, 'files': 1, 'size': 6906}
+
+== other  tags
+   id {'bytes': 1811, 'raw': 1807, 'PLAIN SNAPPY': 1}
+   name {'bytes': 640, 'raw': 1086, 'PLAIN_DICTIONARY SNAPPY': 1}
+   fleet {'bytes': 238, 'raw': 271, 'PLAIN_DICTIONARY SNAPPY': 1}
+   driver {'bytes': 314, 'raw': 354, 'PLAIN_DICTIONARY SNAPPY': 1}
+   model {'bytes': 231, 'raw': 264, 'PLAIN_DICTIONARY SNAPPY': 1}
+   device_version {'bytes': 231, 'raw': 270, 'PLAIN_DICTIONARY SNAPPY': 1}
+   load_capacity {'bytes': 227, 'raw': 260, 'PLAIN_DICTIONARY SNAPPY': 1}
+   fuel_capacity {'bytes': 229, 'raw': 262, 'PLAIN_DICTIONARY SNAPPY': 1}
+   nominal_fuel_consumption {'bytes': 229, 'raw': 260, 'PLAIN_DICTIONARY SNAPPY': 1}
+   (all) {'rows': 445, 'groups': 1, 'files': 1, 'size': 5753}
+
+== other  readings
+   time {'bytes': 550953, 'raw': 872277, 'PLAIN_DICTIONARY SNAPPY': 874}
+   tags_id {'bytes': 2238752, 'raw': 2624726, 'PLAIN_DICTIONARY SNAPPY': 874}
+   latitude {'bytes': 18350053, 'raw': 18716384, 'PLAIN SNAPPY': 874}
+   longitude {'bytes': 18357975, 'raw': 18720788, 'PLAIN SNAPPY': 874}
+   elevation {'bytes': 5716663, 'raw': 11309019, 'PLAIN SNAPPY': 864, 'PLAIN_DICTIONARY SNAPPY': 10}
+   velocity {'bytes': 2693311, 'raw': 3180270, 'PLAIN_DICTIONARY SNAPPY': 874}
+   heading {'bytes': 4570999, 'raw': 10830296, 'PLAIN SNAPPY': 864, 'PLAIN_DICTIONARY SNAPPY': 10}
+   grade {'bytes': 2691592, 'raw': 3176953, 'PLAIN_DICTIONARY SNAPPY': 874}
+   fuel_consumption {'bytes': 5483597, 'raw': 10841970, 'PLAIN SNAPPY': 864, 'PLAIN_DICTIONARY SNAPPY': 10}
+   (all) {'rows': 2334576, 'groups': 874, 'files': 865, 'size': 66922471}
+   _ducklake_internal_row_id {'bytes': 4672590, 'raw': 9338614, 'PLAIN SNAPPY': 10}
+   _ducklake_internal_snapshot_id {'bytes': 6702, 'raw': 9963, 'PLAIN_DICTIONARY SNAPPY': 10}
+
+== other  diagnostics
+   time {'bytes': 548964, 'raw': 864730, 'PLAIN_DICTIONARY SNAPPY': 874}
+   tags_id {'bytes': 2240824, 'raw': 2622616, 'PLAIN_DICTIONARY SNAPPY': 874}
+   fuel_state {'bytes': 776953, 'raw': 1141572, 'PLAIN_DICTIONARY SNAPPY': 874}
+   current_load {'bytes': 571291, 'raw': 1032579, 'PLAIN_DICTIONARY SNAPPY': 874}
+   status {'bytes': 1153055, 'raw': 1296711, 'PLAIN_DICTIONARY SNAPPY': 874}
+   (all) {'rows': 2333836, 'groups': 874, 'files': 865, 'size': 11034207}
+   _ducklake_internal_row_id {'bytes': 4671093, 'raw': 9335654, 'PLAIN SNAPPY': 10}
+   _ducklake_internal_snapshot_id {'bytes': 6701, 'raw': 9963, 'PLAIN_DICTIONARY SNAPPY': 10}

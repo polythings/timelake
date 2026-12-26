@@ -134,6 +134,12 @@ const TIMED: { readers: string; where: string; answer: string; before: string }[
     before: "Each table's newest metadata is looked up and read",
   },
   {
+    readers: "DuckDB on DuckLake tables",
+    where: "Python, a new process for each query",
+    answer: "An Arrow table",
+    before: "The catalog is attached. It is on the same machine",
+  },
+  {
     readers: "DuckDB and DataFusion on Lance tables",
     where: "Python, a new process for each query",
     answer: "An Arrow table",

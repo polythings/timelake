@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-26
 versions: []
 related: [8, 45, 46]
-issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 581]
+issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 581, 644, 645]
 ---
 
 # 44. Benchmark harness: timebench
@@ -88,6 +88,7 @@ defaults nobody keeps:
 |---|---|---|
 | Timelake | the contract only (time column, series key), default settings | rollups for the workload's bucketed queries, settings for the workload; queries unchanged (routing) |
 | Iceberg, S3 Tables | PyIceberg appends, day partitions | a sort order on (series key, time) and sorting compaction; later the expert writer below (#138) |
+| DuckLake | tables as `CREATE TABLE` makes them, inserts of up to 10 rows kept in the catalog, `CHECKPOINT` | day partitions, a sort order on (series key, time), zstd, inserts of up to 100,000 rows kept in the catalog, `CHECKPOINT` every 100 commits ([compared](../bench/results/experiments/2026-12-26/README.md)), old snapshots and files deleted |
 | Lance | appends | compaction and scalar indexes on the series key and time |
 | Parquet files | a file per commit | one sorted file per day |
 | TimescaleDB | a hypertable, row store | columnstore (segment by the series key, order by time) and continuous aggregates, read by its tuned queries |
@@ -123,7 +124,7 @@ refresh, so its tuned answers right after ingest are wrong where they read them.
 - **Configurations:** Every system's configuration and version is committed, in a default and a tuned form (above), and vendors are invited to review.
 - **Harness (built 2026-10-15):** `timebench` in `bench/timebench`, named on its own because it may move to its own repository: only its Timelake adapter knows Timelake. The website explains its method at /benchmarks/timebench. Our own benchmark system, extended over time with new workloads and systems: public benchmarks miss most of what a time-series lake has to do in practice (streaming commits, late data, maintenance, cost), and it isn't limited to Iceberg.
   - A **workload** is data at a named scale, the order its rows arrive in (in stages, each optionally ending at a checkpoint), and its queries (written once with dialect placeholders; a reader-specific version only where its SQL lacks a construct). Now: TSBS IoT (`small`, `standard`, `large`), TSBS DevOps cpu-only (`small`, `standard` = 4,000 hosts) and IIoT ([spec 45](0045-iiot-benchmark.md)).
-  - A **system** is one adapter: create tables, append a commit, run its own maintenance, open its readers. Now: Timelake, Iceberg (PyIceberg), S3 Tables, Lance, plain Parquet files, TimescaleDB (any server: a container, the benchmark instance, Tiger Cloud), ClickHouse, QuestDB, InfluxDB 3 Core, and `reference` (the right answers, [spec 45](0045-iiot-benchmark.md)).
+  - A **system** is one adapter: create tables, append a commit, run its own maintenance, open its readers. Now: Timelake, Iceberg (PyIceberg), S3 Tables, DuckLake (its catalog in a DuckDB file, SQLite, or PostgreSQL, each with small inserts kept in the catalog and without), Lance, plain Parquet files, TimescaleDB (any server: a container, the benchmark instance, Tiger Cloud), ClickHouse, QuestDB, InfluxDB 3 Core, and `reference` (the right answers, [spec 45](0045-iiot-benchmark.md)).
   - A **run** streams the workload into each system, then runs every query in a fresh process on every reader at each checkpoint (right after ingest, after maintenance), and checks that row counts match across readers.
   - **Under load (2026-10-15):** fresh readers probe each system while it ingests (query latency under writes, and whether they see every finished commit); then 1, 4 and 16 dashboard clients query at once (queries per second, p50/p95/p99). On AWS, every record carries its cost at S3 list prices; machines are not priced yet.
   - **History:** every run is one file in `bench/results/runs/` with the commit, machine, versions and all measurements. The website charts it per target. Runs from before the harness (v0, Tiger Cloud) were converted.
@@ -134,6 +135,7 @@ refresh, so its tuned answers right after ingest are wrong where they read them.
 - **A stream of small reads:** `timebench reads` sends a seeded stream (84% one series' latest value, 1% a machine's last 10 alarms, 5% every series' latest value, 9% one series' last hour, 1% a long range; popular series far more often) to tables a run left, in one process that keeps its reader open and in a new process per read. It reports p50, p90, and p99 per kind of read, requests and bytes, and the share of blocks from memory, disk, and the store. The baseline is DuckDB on plain Iceberg, and both systems' tables must be in the same state: after their maintenance, unless the run asks for them as ingest left them. The results name the run that made the tables, and their live files and rows. Results in `bench/results/reads/`.
 - **Orders of events around a commit (2026-12-23):** a check from outside rather than a benchmark: `timebench orders` holds a writer back at each of its requests in turn, on an S3 server in memory, while others commit, the process ends, an answer is lost, or the table is dropped and created again, and then counts the rows. An order that isn't in the situation it is about fails. It found that a late write of the head, or an expiry, by a writer of a dropped table made the new one unreadable ([#277](https://github.com/polythings/timelake/issues/277), [#293](https://github.com/polythings/timelake/issues/293)); since drops leave a marker ([spec 2](0002-commits.md)), neither does. Open bugs are listed in the check with their issue; whoever fixes one takes it out. With `--writer js`, the writer and a late process are JavaScript (`TableWriter`, `Lake`); that found that the client read a dropped table's version ([#326](https://github.com/polythings/timelake/issues/326)). Two groups are about maintenance: a retention that is held while others append a reading of a new series as old ([#290](https://github.com/polythings/timelake/issues/290)), and a rollup that is refreshed after a rollback of its table, beside a refresh from before it ([#405](https://github.com/polythings/timelake/issues/405)). They compare the last-value index with the rows, too. `bench/tests` runs a small set of both, with tables that expire metadata sooner; all of them run before a release.
 - **Beside the last release (2026-12-24):** `timebench compat` lets this version and the last release, from PyPI and npm, use the same tables in turns ([spec 8](0008-format-versions.md)). PyIceberg reads the files after each write, by field id, as a judge that knows nothing of Timelake. Another program can change the table in between (names, wider types, new and dropped columns and fields, settings, rows of its own, rows it deletes or gives to another device under a rollup, and the rollup's own files, written again), and a retention can be made longer, shorter, or removed while a rollup keeps the history. A table can be dropped and created again while the last release goes on writing to the old one. What is found goes into issues, and stays in the check's list of known problems until it is fixed.
+- **The other lakehouse formats (since 2026-12-26):** `bench/profiles/lakehouse.toml`, run by hand and shown on the website as the variant `lakehouse`, so that it doesn't take the place of the weekly run. DuckLake is there; Delta Lake, Hudi, and Paimon come next (#644). A catalog's database counts: its bytes are in the storage, at the price of a disk, and a run records the CPU time of the whole machine, with the processes that a system needs beside its writer. Storage has the snapshots that a system keeps; [where the bytes are](../bench/results/experiments/2026-12-26/stored-bytes.md).
 - **Weekly regression run (decided 2026-10-15):** `bench/profiles/weekly.toml` every Monday (and `iiot.toml`, industrial IoT, every Thursday, so each fits in a day: every system on local disk, then the lake systems on S3, since 2026-10-20) on one fixed instance in us-east-2 (c8gd.2xlarge, local NVMe), started by a GitHub Actions workflow through a role limited to that instance. The instance stops itself when done; an hourly job commits finished runs, so a run may take longer than a GitHub job. When AWS has no capacity for the instance, the start asks again every 15 minutes for up to 5 hours. Same workloads, scales and pinned competitor versions each week, so changes in the history come from Timelake. No benchmark runs in CI.
 - **A gate on request and byte counts in CI (2026-12-23):** those counts don't depend on the machine, so they catch an extra metadata read or a lost pruning step on every push. The job streams 12 million IIoT rows (`iiot tiny`: 500 tags, 2 days, enough for every query to find rows) into Timelake on a local S3 server, runs the queries at every checkpoint, and `timebench gate` compares the counts with `bench/baselines/`: exact for the requests of queries, and 2%, 3 requests, or 4 KB elsewhere. In four CI runs of one commit, all 44 request counts of queries were equal, and ingest's requests differed by 0.3%. A change that moves a count updates the baseline. Measured first with `spikes/request-counts` (2026-10-15): across three runs, query request counts were exact or within one or two requests, bytes within 0.5%, and Timelake's ingest within 0.1%.
 
@@ -162,6 +164,24 @@ Full results: [`bench/results/BASELINE.md`](../bench/results/BASELINE.md).
   - Timelake commits fastest: 0.48 s median, vs 0.99 s for Lance, 1.46 s for S3 Tables and 2.41 s for Iceberg.
   - Every engine is 9–24× slower on S3 than on local disk for first runs. → The reader cache matters.
   - Lance reads stale versions on S3 Express One Zone (unsorted listings); Timelake doesn't.
+
+### Beside DuckLake (2026-12-26)
+Tuned tables on S3 on a c8gd.2xlarge in the bucket's region; DuckLake is its best and worst form. TSBS IoT is the range of [five runs](../bench/results/experiments/2026-12-26/README.md), IIoT a single run. All answers were right, but for the known duplicates of the Iceberg baseline and of plain DuckDB on Timelake's tables before maintenance.
+
+| | TSBS IoT: Timelake | DuckLake | IIoT: Timelake | DuckLake |
+|---|---:|---:|---:|---:|
+| Commit, median | 89 to 92 ms | 35 to 77 ms | 91 ms | 235 to 586 ms |
+| Commit, 95th percentile | 230 to 274 ms | 49 to 93 ms | 343 ms | 445 to 1,248 ms |
+| Requests during ingest | 8,930 | 60 to 1,111 | 4,807 | 341 |
+| Stored after maintenance, without what is deleted within the hour | 56 MB | 25 to 39 MB | 54 MB | 89 to 100 MB |
+| Data files of the current versions | 23 MB | 25 MB | not measured | not measured |
+| First runs of the queries, before maintenance (geometric mean) | 103 to 108 ms | 103 to 189 ms | 161 ms | 207 to 347 ms |
+| The same after maintenance | 99 to 112 ms | 109 to 130 ms | 120 ms | 204 to 211 ms |
+| After maintenance, with DuckDB as the reader of both | 178 to 189 ms | 109 to 130 ms | 314 ms | 204 to 211 ms |
+
+- **Where Timelake is behind:** the time and the requests of a commit where rows don't repeat ([#691](https://github.com/polythings/timelake/issues/691)), the space of coordinates ([#692](https://github.com/polythings/timelake/issues/692)), kept snapshots (100, where tuned DuckLake keeps one; with one, Timelake stores 24 MB: [measured](../bench/results/experiments/2026-12-26/stored-bytes.md)), and first runs of plain DuckDB on S3. With its own reader, it is behind DuckLake's best form on 8 of the 17 queries, and by more than a quarter on 4 that read many trucks (`avg-load`, `breakdown-frequency`, `stationary-trucks`, and `fleet-last-hour-avg`: [#695](https://github.com/polythings/timelake/issues/695)).
+- **Where it is ahead:** rows that can arrive twice (DuckLake has no keys and needs a `MERGE`), queries with its own reader, most of all on local disk (13 against 44 to 47 ms), and a commit on local disk (3.5 against 10 to 36 ms).
+- **What doesn't compare:** DuckLake needs a database for its catalog, which the run has on the same machine. With a DuckDB file as the catalog, nothing else can read the tables while they are written.
 
 ### Public benchmarks (reviewed 2026-10-15)
 We run the public benchmarks that fit a time-series lake, so results compare with published numbers, and say why for the others. The website lists the same, with a methodology page for each benchmark we run or plan (`dashboard/lib/benchmark-catalog.ts`).
@@ -198,6 +218,8 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - [#138](https://github.com/polythings/timelake/issues/138) Bench: Iceberg written the way an expert team would
 - [#139](https://github.com/polythings/timelake/issues/139) Bench: one published run per popular object store, and a compatibility matrix in CI
 - [#581](https://github.com/polythings/timelake/issues/581) Benchmark: a query without an answer says what its server knows
+- [#644](https://github.com/polythings/timelake/issues/644) Bench: add DuckLake, Delta Lake, Hudi, and Paimon
+- [#645](https://github.com/polythings/timelake/issues/645) Bench: measure each system at what it says it is good at
 
 ## History
 
@@ -244,3 +266,4 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
   answers in 1.4 to 4.3 s over Arrow Flight (scale `tiny`). Its timeouts in the published runs are marked.
 - 2026-12-26: a query without an answer has the word of its server in the run, for InfluxDB first (#581).
 - 2026-12-26: the stream of small reads measured on S3, with each cache on and off (`bench/results/PERFORMANCE.md`, #81).
+- 2026-12-26: DuckLake, with each of its catalogs and with data inlining on and off (#644).

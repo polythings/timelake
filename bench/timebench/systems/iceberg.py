@@ -110,7 +110,11 @@ class Iceberg(System):
         for _, name in self.catalog.list_tables(self.namespace):
             snapshot = self.catalog.load_table(f"{self.namespace}.{name}").current_snapshot()
             total = snapshot.summary.additional_properties if snapshot and snapshot.summary else {}
-            out[name] = {"files": int(total.get("total-data-files", 0)), "rows": int(total.get("total-records", 0))}
+            out[name] = {
+                "files": int(total.get("total-data-files", 0)),
+                "rows": int(total.get("total-records", 0)),
+                "bytes": int(total.get("total-files-size", 0)),
+            }
         return out
 
     def current_tables(self) -> dict[str, str]:

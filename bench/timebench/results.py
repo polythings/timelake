@@ -64,6 +64,10 @@ class RunRecord(TypedDict, total=False):
     """A kind of run of the same workload and target (``bulk``: loaded in large commits); absent for the default."""
     reader_settings: dict[str, str]
     """Session settings of Timelake's reader (``TIMEBENCH_TIMELAKE_SETTINGS``), for comparing them; absent if unset."""
+    table_settings: dict[str, str]
+    """Settings of Timelake's tables (``TIMEBENCH_TIMELAKE_TABLE_SETTINGS``), for comparing them; absent if unset."""
+    ducklake_checkpoint_commits: int
+    """The commits between two checkpoints of a tuned DuckLake during ingest (``BENCH_DUCKLAKE_CHECKPOINT_COMMITS``)."""
     reader_options: dict[str, str]
     """Storage options of Timelake's readers (``TIMEBENCH_TIMELAKE_OPTIONS``); absent if unset."""
     started: str
@@ -219,6 +223,8 @@ class StageRecord(TypedDict, total=False):
     data_bytes: int
     expiring_bytes: int
     """How many of ``bytes``, at least, the system deletes by itself later (since 2026-12-25)."""
+    catalog_bytes: int
+    """How many of ``bytes`` are in the database of the system's catalog (DuckLake)."""
     partition_files: int
     """The most live files of one time partition: how many small files a reader of it opens."""
 
@@ -287,8 +293,15 @@ class IngestRecord(TypedDict, total=False):
     bytes: int
     data_files: int
     data_bytes: int
+    current_data_bytes: int
+    """The data files of the tables' current versions after maintenance, where a system can tell (since 2026-12-26)."""
     expiring_bytes: int
     """How many of ``bytes``, at least, the system deletes by itself later (since 2026-12-25)."""
+    catalog_bytes: int
+    """How many of ``bytes`` are in the database of the system's catalog, on that database's disk (DuckLake)."""
+    machine_cpu_s: float
+    """CPU time of the whole machine during the phase, on Linux: with other processes' (a catalog's server), and with
+    that of the readers that probe during ingest."""
     inline_compactions: int
     input_bytes: int
     """The rows appended, as Arrow buffers: the same for every system, so its requests and uploads compare per GB."""
@@ -318,7 +331,8 @@ class IngestRecord(TypedDict, total=False):
     usd: float
     """The phase's requests (and uploads) at the target's list prices (priced targets only)."""
     storage_usd_month: float
-    """What keeping ``bytes`` without ``expiring_bytes`` costs a month at the target's list prices."""
+    """What keeping ``bytes`` without ``expiring_bytes`` costs a month at the target's list prices, with
+    ``catalog_bytes`` as a disk."""
     probed: bool
     """Fresh readers queried the tables during ingest (a ``live`` record follows), so ingest shared the machine."""
     stages: dict[str, StageRecord]
