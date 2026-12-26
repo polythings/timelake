@@ -78,7 +78,6 @@ pub(crate) struct Target {
 impl Target {
     pub(crate) fn new(table: &Table) -> Self {
         let mut contract = table.contract().clone();
-        // A blank value counts as none.
         let has_limit = table.metadata().properties().contains_key(property::MAX_TIME_AHEAD);
         if !has_limit {
             contract.max_time_ahead = Some(MAX_TIME_AHEAD);
