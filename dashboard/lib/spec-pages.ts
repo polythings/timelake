@@ -119,5 +119,8 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0039-one-overwrite-a-second": () => import("@spec/decisions/0039-one-overwrite-a-second.md"),
   "0043-customer-first-in-the-key": () => import("@spec/decisions/0043-customer-first-in-the-key.md"),
   "0048-staged-loads": () => import("@spec/decisions/0048-staged-loads.md"),
+  "0050-a-writer-asks-a-catalog-to-wait": () => import("@spec/decisions/0050-a-writer-asks-a-catalog-to-wait.md"),
+  "0051-a-client-asks-for-its-appends-to-go-on-top": () =>
+    import("@spec/decisions/0051-a-client-asks-for-its-appends-to-go-on-top.md"),
   "0052-batches-read-again": () => import("@spec/decisions/0052-batches-read-again.md"),
 }

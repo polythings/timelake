@@ -59,6 +59,7 @@ pub use append::{AppendOptions, AppendResult};
 pub use background::{Flushed, flush, flush_within};
 pub use cache::MetadataCacheStats;
 pub use commit::CommitInfo;
+pub use commit::wanted::REBASED_MANIFEST_LIST;
 pub use error::{Error, Result};
 pub use info::{ColumnInfo, PartitionInfo, RollupInfo, SnapshotInfo, TableInfo};
 pub use lake::Lake;

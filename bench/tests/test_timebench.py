@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 import tomllib
 
-from timebench import BENCH, meta, queries
+from timebench import BENCH, cli, meta, queries
 from timebench.config import BenchConfig
 from timebench.queries import (
     CLICKBENCH_COMMIT,
@@ -128,8 +128,8 @@ def test_clickbench_queries_come_from_the_download_cache(tmp_path: Path, monkeyp
     assert clickbench_queries("duckdb-parquet-partitioned") == [("q00", "SELECT 1;"), ("q01", "SELECT 2;")]
 
 
-@pytest.mark.parametrize("name", ["weekly", "iiot"])
-def test_the_weekly_profiles_name_real_workloads_systems_and_scales(name: str) -> None:
+@pytest.mark.parametrize("name", ["weekly", "iiot", "lakehouse"])
+def test_the_profiles_name_real_workloads_systems_and_scales(name: str) -> None:
     profile = tomllib.loads((BENCH / "profiles" / f"{name}.toml").read_text())
     assert {Tuning(t) for t in profile.get("tunings", [Tuning.TUNED])}  # a tuning that doesn't exist raises
     for entry in profile["run"]:
@@ -198,3 +198,16 @@ def test_a_run_names_the_build_of_timelake(tmp_path: Path) -> None:
     assert meta.build(library) == builds[1], "the note is about an older build"
     assert meta.library(tmp_path) is None
     assert meta.build(None) == meta.build(tmp_path / "absent") == {}
+
+
+def test_a_part_of_a_profile_can_be_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    ran = []
+    monkeypatch.setattr(cli, "run", lambda spec: ran.append((spec.workload.name, spec.target.name, spec.tuning)))
+    monkeypatch.setattr(cli, "Run", lambda path: path)
+    monkeypatch.setattr(cli, "markdown", lambda _: "")
+    monkeypatch.setattr(
+        "sys.argv",
+        ["timebench", "profile", "lakehouse", "--target", "local", "--workload", "iiot", "--tuning", "default"],
+    )
+    cli.main()
+    assert ran == [("iiot", "local", Tuning.DEFAULT)]
