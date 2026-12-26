@@ -219,7 +219,8 @@ pub const CACHE_OPTION: &str = "timelake_cache";
 pub const CACHE_DIR_OPTION: &str = "timelake_cache_dir";
 /// Storage option: the memory cache's budget in bytes (default 256 MiB).
 pub const CACHE_MEMORY_BYTES_OPTION: &str = "timelake_cache_memory_bytes";
-/// Storage option: the most that one scan uses through the cache, in bytes (default: half of the larger budget).
+/// Storage option: the most that one scan uses through the cache, in bytes (default: half of the larger budget). Past
+/// that, it takes what the cache has, and reads the rest from the store without keeping it.
 pub const CACHE_SCAN_BYTES_OPTION: &str = "timelake_cache_scan_bytes";
 /// Storage option: the disk cache's budget in bytes (default 4 GiB).
 pub const CACHE_DISK_BYTES_OPTION: &str = "timelake_cache_disk_bytes";

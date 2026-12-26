@@ -51,6 +51,12 @@ for a newer table version, which P6 addresses.
 - `timelake_cache = off | memory | disk`: memory by default for object stores and HTTPS, off for local disk.
 - Hits, misses and bytes fetched are counted per lake (`Storage::cache_stats`, `Lake.cache_stats()` in Python, and
   per run in the benchmark output).
+- Each scan has a share of the cache (`timelake_cache_scan_bytes`, half of the larger budget by default). Past it, the scan
+  takes the blocks that are there, and fetches only the bytes it needs otherwise, with ranges at most 1 MiB apart in one
+  request, and keeps none of them. Before, a scan larger than the cache pushed out the blocks around its files' footers
+  before it read the files, and fetched them again (#636).
+- A last block of up to half a block is fetched with the run before it, so a file slightly larger than one block takes one
+  request.
 - The blocks are the read-ahead: a sorted file has a series' neighbouring times in the same block, so a read isn't
   widened further (#84, measured: no request for the hours before and the machine's other tags).
 - Table metadata (manifest lists, manifests, last-value indexes, footers) is kept parsed in one cache per lake, bounded
@@ -61,6 +67,9 @@ for a newer table version, which P6 addresses.
   sessions share it; DataFusion's own cache of footers (one per session) isn't used for a lake's files. A scan holds the
   footers of its files while it runs, so it reads each at most once with any budget.
 - Not in the budget: loaded table versions with their file lists (#278), and the footers a running query holds.
+- Footers at once (`timelake_footer_reads`, default 64): the queries of a lake read at most that many at the same time. A
+  query over many files read all of them at once before, and opened a connection for each. The background task that writes a
+  head reads 16 at once: nobody waits for it, and queries need the connections more.
 - Request rate (`timelake_request_rate = adaptive | <requests a second> | off`): when the store answers 429 or 503, the
   rate of all requests to it halves, then grows by 5% of the throttled rate a second, and the limit is lifted at twice
   that rate. `object_store` retries each throttled request by itself, which leaves the rate of the others as it was. A
