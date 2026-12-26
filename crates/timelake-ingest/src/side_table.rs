@@ -1,7 +1,7 @@
 //! A table that the pipeline writes beside the output table: the dead letters, and the rules'
 //! events. One that is there already has to have its columns.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use timelake::arrow::array::RecordBatch;
 use timelake::arrow::datatypes::{DataType, SchemaRef};
@@ -9,14 +9,16 @@ use timelake::{AppendOptions, Lake, Table, TableName, TableOptions, widens};
 
 use crate::destination::AppendError;
 use crate::error::{Error, Result};
+use crate::maintenance::{Maintenance, Newest};
 
 #[derive(Debug)]
 pub(crate) struct SideTable {
     lake: Lake,
     name: TableName,
     needs: Needs,
-    /// The newest version this process knows.
-    table: Mutex<Option<Table>>,
+    /// `None` before the first append, and after one that failed.
+    table: Mutex<Option<Arc<Newest>>>,
+    maintenance: Arc<Maintenance>,
 }
 
 /// What a side table is like.
@@ -38,8 +40,8 @@ pub(crate) struct Needs {
 }
 
 impl SideTable {
-    pub(crate) fn new(lake: Lake, name: TableName, needs: Needs) -> Self {
-        Self { lake, name, needs, table: Mutex::default() }
+    pub(crate) fn new(lake: Lake, name: TableName, needs: Needs, maintenance: Arc<Maintenance>) -> Self {
+        Self { lake, name, needs, table: Mutex::default(), maintenance }
     }
 
     /// Errs if the table exists and wouldn't keep every row: nobody looks at it before something has
@@ -74,12 +76,15 @@ impl SideTable {
         let known = self.table.lock().unwrap_or_else(PoisonError::into_inner).take();
         let table = match known {
             Some(table) => table,
-            None => self.open().await?,
+            None => Arc::new(Newest::new(self.open().await?)),
         };
-        let options = AppendOptions { batch_id: Some(id.into()), ..AppendOptions::default() };
-        let (table, appended) = table.append(rows, options).await?;
+        self.maintenance.keeps_up(&table).await;
+        let options = AppendOptions { batch_id: Some(id.into()), maintain_later: true, ..AppendOptions::default() };
+        let (newest, result) = table.get().append(rows, options).await?;
+        table.set(newest);
+        self.maintenance.after(&table, result.appended);
         *self.table.lock().unwrap_or_else(PoisonError::into_inner) = Some(table);
-        Ok(!appended.commit.duplicate)
+        Ok(!result.commit.duplicate)
     }
 
     async fn open(&self) -> Result<Table, AppendError> {
