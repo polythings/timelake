@@ -6,6 +6,7 @@ from typing import final
 import pyarrow as pa
 
 from timelake._types import (
+    AddResult,
     AppendResult,
     ArrowArrayExportable,
     ArrowSchemaExportable,
@@ -13,13 +14,14 @@ from timelake._types import (
     CacheStats,
     HasArrowSchema,
     MaintainReport,
+    PublishResult,
     QueryStats,
     RequestStats,
     TableInfo,
     UpgradeReport,
 )
 
-__all__ = ["BatchesKnownError", "ConflictError", "Lake", "RollupError", "Table", "flush_background_writes"]
+__all__ = ["BatchesKnownError", "ConflictError", "Lake", "Load", "RollupError", "Table", "flush_background_writes"]
 
 class BatchesKnownError(RuntimeError):
     """The table has some of an append's batches already, and others not. Nothing was written: append the others."""
@@ -242,6 +244,24 @@ class Table:
         A rollback lowers it, as it takes the rows out of the table. Call ``refresh()`` before for the newest version.
         """
 
+    def load(self, load_id: str) -> Load:
+        """Begins a load of history in parts, which readers see all at once, or goes on with the load ``load_id``.
+
+        Unlike appends, the parts are in no version of the table until ``Load.publish``. So live appends don't slow
+        down, and each file of the table is written once, however many parts there are and in whatever order they come.
+
+        >>> load = table.load("pump-7")
+        >>> for month in months:
+        ...     load.add(month.name, month.rows)
+        >>> load.publish()
+
+        A run that stopped can be started again with the same id: parts that are there are skipped. Once the load is
+        published, a run with its id adds nothing, as long as the table keeps batch ids (``batch-id-retention``).
+
+        Raises:
+            ValueError: The id is empty, or the store can't list objects.
+        """
+
     def maintain(
         self,
         compact: bool = True,
@@ -313,6 +333,42 @@ class Table:
 
     def info(self) -> TableInfo:
         """Contract, size and layout of the current version: the fields of ``timelake info --json``."""
+
+@final
+class Load:
+    """A load of history in parts, from ``Table.load``. Several processes can add parts to it at once."""
+
+    @property
+    def id(self) -> str:
+        """The id it was begun with."""
+
+    @property
+    def published(self) -> bool:
+        """Whether it was published already when it was opened: there is nothing left to do then."""
+
+    def parts(self) -> list[str]:
+        """The names of the parts that it has."""
+
+    def add(self, name: str, data: ArrowArrayExportable | ArrowStreamExportable) -> AddResult:
+        """Writes rows as the part ``name``, sorted and split by time. They are in the table after ``publish``.
+
+        If there is a part of that name, nothing is written and ``duplicate`` is set. So a run that goes on after an
+        earlier one has to give the same rows the same name. Of rows with the same series and time, those added last
+        count, as with appends.
+
+        Raises:
+            ConflictError: The load is being published.
+        """
+
+    def publish(self) -> PublishResult:
+        """Commits all parts at once and refreshes the table's rollups. Can be called again after a failure."""
+
+    def discard(self) -> None:
+        """Deletes the parts.
+
+        Raises:
+            ConflictError: Publishing has begun.
+        """
 
 def flush_background_writes() -> None:
     """Waits for the version hints and heads that this process's commits still write in the background.

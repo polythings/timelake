@@ -451,6 +451,24 @@ async fn rewrite_groups(
     Ok(futures::stream::iter(rewrites).buffered(CONCURRENT_REWRITES).collect().await)
 }
 
+/// Merges each group of files, which no snapshot has to refer to, as compaction does. The new files of each group are
+/// queued in `uploads`. Once one group fails, so does all of it, and the caller aborts the uploads.
+pub(crate) async fn merge_files(
+    table: &Table,
+    groups: &[(Option<i32>, Vec<LiveEntry>)],
+    uploads: &Uploads,
+) -> Result<Vec<Vec<DataFile>>> {
+    let merged = rewrite_groups(table, groups, uploads).await?;
+    let files = |rewrite: Result<Rewrite>| match rewrite? {
+        Rewrite::Done(rewritten) => Ok(rewritten.files),
+        Rewrite::Unmatched(paths) => {
+            let name = table.name();
+            Err(Error::Conflict(format!("{name}: its columns no longer match those of {}", paths.join(", "))))
+        }
+    };
+    merged.into_iter().map(files).collect()
+}
+
 /// Merges the rows of `files` (oldest commit first), files of one partition, into sorted,
 /// deduplicated new files that `writer` writes, as streams (spec 19): memory is a few batches per
 /// file and the row group being written, however large the partition.

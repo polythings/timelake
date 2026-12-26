@@ -172,6 +172,32 @@ class AppendResult(_AppendResult, total=False):
     maintenance_error: str
 
 
+class AddResult(TypedDict):
+    """What ``Load.add`` wrote. All 0 if the load had the part (``duplicate``)."""
+
+    rows: int
+    files: int
+    bytes: int
+    duplicate: bool
+
+
+class PublishResult(TypedDict):
+    """What ``Load.publish`` committed. 0 rows, files and bytes if an earlier run published it (``duplicate``).
+
+    ``files_merged`` counts the parts' files that were merged with others first. ``maintenance`` is the refresh of the
+    rollups after the commit.
+    """
+
+    rows: int
+    files: int
+    bytes: int
+    version: int
+    files_merged: int
+    commit_ms: float
+    duplicate: bool
+    maintenance: MaintainReport
+
+
 class ColumnInfo(TypedDict):
     """A top-level column: its Arrow ``type`` as Arrow prints it."""
 

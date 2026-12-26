@@ -504,6 +504,12 @@ impl Table {
         Ok(dict)
     }
 
+    /// Begins a load in parts, or goes on with it.
+    fn load(&self, py: Python<'_>, load_id: &str) -> PyResult<Load> {
+        let table = self.get();
+        Ok(Load { inner: run(py, async move { table.load(load_id).await })? })
+    }
+
     /// Compaction (sort + dedup), retention, rollup refresh, a last-value index if there is none, and snapshot expiry.
     /// Returns what was done.
     #[pyo3(signature = (compact=true, retention=true, expire=true, rollups=true, index=true))]
@@ -588,6 +594,88 @@ struct AppendSummary {
     index_deleted: bool,
 }
 
+/// A load in parts, which readers see at once.
+#[pyclass(frozen, module = "timelake")]
+struct Load {
+    inner: timelake::Load,
+}
+
+#[pymethods]
+impl Load {
+    /// The id it was begun with.
+    #[getter]
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    /// Whether it was published when this handle was made.
+    #[getter]
+    fn published(&self) -> bool {
+        self.inner.is_published()
+    }
+
+    /// The names of its parts.
+    fn parts(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        let mut parts: Vec<_> = run(py, self.inner.parts())?.into_iter().collect();
+        parts.sort_unstable();
+        Ok(parts)
+    }
+
+    /// Writes rows as a part.
+    fn add(&self, py: Python<'_>, name: &str, data: &Bound<'_, PyAny>) -> PyResult<AddedSummary> {
+        let batches = read_batches(data)?;
+        let added = run(py, self.inner.add(name, &batches))?;
+        Ok(AddedSummary { rows: added.rows, files: added.files, bytes: added.bytes, duplicate: added.duplicate })
+    }
+
+    /// Commits the parts at once, and refreshes the table's rollups.
+    fn publish<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let (table, published) = run(py, self.inner.publish())?;
+        let summary = PublishedSummary {
+            rows: published.rows,
+            files: published.files,
+            bytes: published.bytes,
+            version: table.version(),
+            files_merged: published.files_merged,
+            commit_ms: published.commit.as_secs_f64() * 1000.0,
+            duplicate: published.duplicate,
+        };
+        let dict = summary.into_pyobject(py)?;
+        dict.set_item("maintenance", report_dict(py, &published.rollups)?)?;
+        Ok(dict)
+    }
+
+    /// Deletes what it has written.
+    fn discard(&self, py: Python<'_>) -> PyResult<()> {
+        run(py, self.inner.discard())
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Load({:?})", self.inner.id())
+    }
+}
+
+/// `Load.add` result.
+#[derive(IntoPyObject)]
+struct AddedSummary {
+    rows: u64,
+    files: usize,
+    bytes: u64,
+    duplicate: bool,
+}
+
+/// `Load.publish` result, beside `maintenance`.
+#[derive(IntoPyObject)]
+struct PublishedSummary {
+    rows: u64,
+    files: usize,
+    bytes: u64,
+    version: u64,
+    files_merged: usize,
+    commit_ms: f64,
+    duplicate: bool,
+}
+
 /// `Table.maintain` result, also `maintenance` in an append result: the report's fields, as
 /// `timelake_format` serializes them (`duration` as `seconds`).
 fn report_dict<'py>(py: Python<'py>, report: &timelake::MaintainReport) -> PyResult<Bound<'py, PyAny>> {
@@ -623,6 +711,7 @@ fn flush_background_writes(py: Python<'_>) {
 fn timelake_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Lake>()?;
     m.add_class::<Table>()?;
+    m.add_class::<Load>()?;
     m.add("BatchesKnownError", m.py().get_type::<BatchesKnownError>())?;
     m.add("ConflictError", m.py().get_type::<ConflictError>())?;
     m.add("RollupError", m.py().get_type::<RollupError>())?;
