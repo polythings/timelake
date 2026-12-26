@@ -865,7 +865,8 @@ mod tests {
     async fn a_commit_does_not_wait_forever_for_its_hint() {
         let (_, store) = faulty_lake();
         let storage = Storage::from_store(store.clone(), "memory://test").without_background_writes();
-        let lake = Lake::with_storage(storage, "memory://test/wh");
+        // Writes are known by their URI in the whole process, and other tests have tables in `wh`.
+        let lake = Lake::with_storage(storage, "memory://test/unanswered");
         let mut o = opts();
         o.properties.insert(crate::property::COMMIT_TIMEOUT.into(), "20s".into());
         let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
