@@ -231,9 +231,15 @@ impl ToPipeline {
     /// What `taken` holds, or why that is too much: a few bytes can be a packed record, and each takes far more than
     /// that before anybody has read it.
     fn messages(&self, taken: &Taken) -> Result<Vec<Message>, String> {
-        let unpacked: Vec<_> = taken.records.iter().map(|arrived| unpack(&arrived.record.data)).collect();
-        let (count, limit) = (unpacked.iter().flatten().map(Vec::len).sum::<usize>(), self.input.place().memory);
-        if count.saturating_mul(PACKED_TAKES) > limit {
+        let limit = self.input.place().memory;
+        let (most, mut count) = (limit / PACKED_TAKES, 0_usize);
+        let unpack = |arrived: &Arrived| {
+            let packed = unpack(&arrived.record.data, most.saturating_sub(count))?;
+            count += packed.as_ref().map_or_else(|count| *count, Vec::len);
+            packed.ok()
+        };
+        let unpacked: Vec<_> = taken.records.iter().map(unpack).collect();
+        if count > most {
             return Err(format!(
                 "{count} records are packed in it, and take more than {limit} bytes in memory (limits.max_held_bytes)"
             ));

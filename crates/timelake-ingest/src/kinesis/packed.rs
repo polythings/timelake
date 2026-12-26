@@ -38,26 +38,36 @@ pub(super) fn hash(key: &str) -> u128 {
     u128::from_be_bytes(Md5::digest(key).into())
 }
 
-/// The records that are packed in `data`. `None` if it isn't in that format, although it can begin alike.
-pub(super) fn unpack(data: &Bytes) -> Option<Vec<Packed>> {
+/// The records that are packed in `data`, or how many there are if that is more than `most`. `None` if it isn't in that
+/// format, although it can begin alike.
+pub(super) fn unpack(data: &Bytes, most: usize) -> Option<Result<Vec<Packed>, usize>> {
     let packed = data.strip_prefix(&MAGIC)?;
     let (message, digest) = packed.split_at_checked(packed.len().checked_sub(DIGEST)?)?;
     if Md5::digest(message)[..] != *digest {
         return None;
     }
     let (mut keys, mut hashes, mut records) = (Vec::<Arc<str>>::new(), vec![], vec![]);
-    let mut fields = Fields(message);
+    let (mut fields, mut counts) = (Fields(message), [0; 3]);
     while let Some(field) = fields.next()? {
+        let (field @ 1..=3, Value::Bytes(bytes)) = field else { continue };
+        // Two bytes are enough for each of them, and take far more here. So those that are too many are only counted.
+        let count = counts.get_mut(usize::try_from(field - 1).ok()?)?;
+        *count += 1;
+        if *count > most {
+            continue;
+        }
         match field {
-            (1, Value::Bytes(key)) => {
-                let key = std::str::from_utf8(key).ok()?;
+            1 => {
+                let key = std::str::from_utf8(bytes).ok()?;
                 // No stream takes a longer one.
                 keys.push((key.chars().count() <= LONGEST_KEY).then(|| key.into())?);
             }
-            (2, Value::Bytes(hash)) => hashes.push(std::str::from_utf8(hash).ok()?.parse().ok()?),
-            (3, Value::Bytes(record)) => records.push(record),
-            _ => {}
+            2 => hashes.push(std::str::from_utf8(bytes).ok()?.parse().ok()?),
+            _ => records.push(bytes),
         }
+    }
+    if let Some(count) = counts.into_iter().max().filter(|count| *count > most) {
+        return Some(Err(count));
     }
     let record = |record: &[u8]| {
         let (mut key, mut hash, mut content) = (None, None, None);
@@ -72,7 +82,7 @@ pub(super) fn unpack(data: &Bytes) -> Option<Vec<Packed>> {
         }
         Some(Packed { partition_key: key?.clone(), hash, data: content? })
     };
-    records.into_iter().map(record).collect()
+    records.into_iter().map(record).collect::<Option<_>>().map(Ok)
 }
 
 enum Value<'a> {
@@ -174,14 +184,19 @@ mod tests {
     fn finds_the_records_in_a_packed_one() {
         let long = "x".repeat(300);
         let packed = pack(&[("a", None, b"1"), ("b", Some(7), long.as_bytes()), ("a", None, b"")]);
-        let records = unpack(&packed).unwrap();
+        let records = unpack(&packed, 3).unwrap().unwrap();
         let found: Vec<_> = records.iter().map(|r| (&*r.partition_key, &r.data[..])).collect();
         assert_eq!(found, [("a", &b"1"[..]), ("b", long.as_bytes()), ("a", b"")]);
         let there = |hashes| records.iter().map(|r| r.belongs_to(hashes)).collect::<Vec<_>>();
         assert_eq!(there(None), [true; 3]);
         assert_eq!(there(Some((0, 7))), [false, true, false]);
         assert_eq!(there(Some((8, u128::MAX))), [true, false, true]);
-        assert_eq!(unpack(&pack(&[])), Some(vec![]));
+        assert_eq!(unpack(&pack(&[]), 0), Some(Ok(vec![])));
+        // Too many records, or as many keys that nobody has.
+        assert_eq!(unpack(&packed, 2), Some(Err(3)));
+        let message = [0x0a, 0].repeat(5);
+        let keys = Bytes::from([&MAGIC[..], &message, &Md5::digest(&message)].concat());
+        assert_eq!((unpack(&keys, 4), unpack(&keys, 5)), (Some(Err(5)), Some(Ok(vec![]))));
         // The MD5 of the key as a number.
         assert_eq!(hash("a"), 0x0cc1_75b9_c0f1_b6a8_31c3_99e2_6977_2661);
     }
@@ -191,19 +206,19 @@ mod tests {
         let packed = pack(&[("a", None, b"1"), ("b", None, b"2")]);
         // Any byte that is wrong or missing.
         for i in 0..packed.len() {
-            assert_eq!(unpack(&packed.slice(..i)), None, "{i}");
+            assert_eq!(unpack(&packed.slice(..i), 9), None, "{i}");
             let mut wrong = packed.to_vec();
             wrong[i] ^= 1;
-            assert_eq!(unpack(&wrong.into()), None, "{i}");
+            assert_eq!(unpack(&wrong.into(), 9), None, "{i}");
         }
         // A message that is broken, or refers to a key that isn't there, with a right MD5.
         for message in [&[0x1a, 2, 0x08, 0][..], &[0x1a, 4, 0x08, 0, 0x1a, 0], &[0x0a, 9, b'a'], &[0x0b], &[0xff; 12]] {
             let whole = [&MAGIC[..], message, &Md5::digest(message)].concat();
-            assert_eq!(unpack(&whole.into()), None, "{message:?}");
+            assert_eq!(unpack(&whole.into(), 9), None, "{message:?}");
         }
-        assert_eq!(unpack(&Bytes::from_static(b"{}")), None);
+        assert_eq!(unpack(&Bytes::from_static(b"{}"), 9), None);
         let key = |length| "é".repeat(length);
-        assert!(unpack(&pack(&[(&key(256), None, b"1")])).is_some());
-        assert_eq!(unpack(&pack(&[(&key(257), None, b"1")])), None);
+        assert!(unpack(&pack(&[(&key(256), None, b"1")]), 9).is_some());
+        assert_eq!(unpack(&pack(&[(&key(257), None, b"1")]), 9), None);
     }
 }
