@@ -204,7 +204,7 @@ concurrent writers need nothing but the bucket.
   create whose hint can't be written says that its outcome is unknown, since the table is there.
 - 2026-12-25: tables in S3 directory buckets, which list whole directories only (#451). Tested by hand in a real one,
   with one writer and with six: 280 appends, none failed, no rows missing.
+- 2026-12-25: the hint and the head are written at most once a second where the store takes no more (#469).
 - 2026-12-25: a warehouse is in the folder that was named, whatever characters its path has (#323). Considered: refusing
   such paths for new warehouses, and moving old ones, whose metadata has the paths of all files. PyIceberg 0.12 and
   DuckDB 2.0 read tables in such folders, except for `#` and `?` (PyIceberg), and `"` (DuckDB).
-- 2026-12-25: the hint and the head are written at most once a second where the store takes no more (#469).
