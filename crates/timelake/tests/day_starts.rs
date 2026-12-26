@@ -248,6 +248,42 @@ async fn a_filter_by_the_day_reads_the_rollup() {
     read_the_rollups(lake, queries).await;
 }
 
+/// If a rollup fits every site, no reading is read, also if there are more sites than readings: the plan can't know that
+/// before it runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn readings_are_not_read_if_a_rollup_fits_every_site() {
+    let (_dir, lake) = lake_with_sites().await;
+    let s = session(lake);
+    // Enough for the optimizer to take the readings for the smaller side.
+    const SITES: i64 = 200_000;
+    for (start, reads_readings) in [("360", false), ("CASE WHEN n = 3 THEN 375 ELSE 360 END", true)] {
+        let sites = format!(
+            "(SELECT n, 'America/Chicago' AS zone, {start} AS start FROM generate_series(0, {SITES}) AS g(n)) s"
+        );
+        for join in [
+            format!("iot.r r JOIN {sites} ON s.n = r.device"),
+            format!("{sites} JOIN iot.r r ON s.n = r.device"),
+            format!("iot.r r JOIN iot.sites o ON o.device = r.device JOIN {sites} ON s.n = r.device"),
+        ] {
+            // Days that the rollups have, from one of their hours to another.
+            let sql = format!(
+                "SELECT r.device, time_bucket(INTERVAL '1 day', r.time, s.zone, s.start) AS d, 1 AS one, {TOTALS}
+                 FROM {join} WHERE r.time >= TIMESTAMP '2026-03-05' AND r.time < TIMESTAMP '2026-03-09' GROUP BY 1, 2"
+            );
+            assert_eq!(rollups_in(&s, &sql).await, ["r_1h", "r_30m"], "{sql}");
+            let plan = rows(&s, &format!("EXPLAIN ANALYZE {sql}")).await;
+            let plan = arrow::util::pretty::pretty_format_batches(&plan).unwrap().to_string();
+            let of_readings =
+                plan.lines().filter(|line| line.contains("DataSourceExec") && line.contains("/iot/r/data/"));
+            let read: Vec<&str> = of_readings
+                .map(|line| line.split("output_rows=").nth(1).and_then(|rest| rest.split(',').next()).unwrap())
+                .collect();
+            assert!(!read.is_empty(), "{plan}");
+            assert_eq!(read.iter().any(|rows| *rows != "0"), reads_readings, "{read:?} {plan}");
+        }
+    }
+}
+
 /// A site without a zone or start has a null day. One with a zone that doesn't exist is an error that names it.
 #[tokio::test(flavor = "multi_thread")]
 async fn sites_without_a_clock_and_with_an_unknown_zone() {
@@ -284,7 +320,7 @@ async fn the_cap_on_time_buckets_counts_days() {
         };
         assert_eq!(result.is_ok(), allowed, "{max}: {result:?}");
         if let Err(e) = result {
-            assert!(e.contains("up to 41 time buckets of 1 days"), "{e}");
+            assert!(e.contains("into time buckets of 1 days, more than timelake.max_time_buckets, 40"), "{e}");
         }
     }
     // Nor does a query without buckets have any.

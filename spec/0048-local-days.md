@@ -70,7 +70,9 @@ those rows instead of the readings. Two things have to hold:
 If zone and start are constants, the widest rollup that fits is known when the query is planned. If they are columns, each
 site has its own. The plan then has a branch for every rollup and one for the raw rows, and each row of the sites goes to
 one of them, by the function `fitting_rollup(zone, day_start)`. A site with a null zone goes to the widest rollup, and one
-with an unknown zone to the raw rows, where it's an error if it has readings. The setting `rollup-routing` turns all of
+with an unknown zone to the raw rows, where it's an error if it has readings. The raw rows aren't read if no
+site needs them: their branch reads its sites first, and the join ends there if it has none. So the optimizer isn't told how many
+readings there are, or it would read them first if there are fewer of them than sites. The setting `rollup-routing` turns all of
 this off. Buckets with an origin come from a rollup in the same way, and so do plain ones for the joins and filters that
 [spec 27](0027-rollups.md) leaves to the raw rows.
 

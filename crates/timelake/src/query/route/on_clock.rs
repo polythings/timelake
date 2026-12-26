@@ -27,7 +27,7 @@ use datafusion::prelude::{cast, ident, lit};
 
 use super::{
     Merge, RollupRewrite, as_schema, fixed_key, mark_routed, merges, part_columns, partial, routable, time_bounds,
-    transform_rows, with_column,
+    transform_rows, with_column, with_scans,
 };
 use crate::query::BUCKET;
 use crate::query::clock::{Width, gcd};
@@ -396,7 +396,8 @@ fn is_readings(plan: &LogicalPlan) -> bool {
 }
 
 /// `plan` with `rows` instead of its readings, and without the projections of columns between. Rows of a rollup have the
-/// start of a `bucket` instead of a time.
+/// start of a `bucket` instead of a time. The readings themselves come second in each join: what they are joined with is
+/// read first then, and they aren't read if that has no rows.
 fn with_rows(plan: &LogicalPlan, time: &Column, rows: &LogicalPlan, bucket: Option<&Expr>) -> DfResult<LogicalPlan> {
     if is_readings(plan) {
         return Ok(rows.clone());
@@ -418,6 +419,10 @@ fn with_rows(plan: &LogicalPlan, time: &Column, rows: &LogicalPlan, bucket: Opti
             join.filter = join.filter.as_ref().map(for_rows).transpose()?;
             let side = if join.left.schema().has_column(time) { &mut join.left } else { &mut join.right };
             *side = Arc::new(with_rows(side, time, rows, bucket)?);
+            if bucket.is_none() && join.left.schema().has_column(time) {
+                std::mem::swap(&mut join.left, &mut join.right);
+                join.on = join.on.into_iter().map(|(left, right)| (right, left)).collect();
+            }
             LogicalPlan::Join(join).recompute_schema()
         }
         other => Ok(other.clone()),
@@ -547,9 +552,10 @@ impl Branches<'_> {
         self.project(rows, filter, groups, cast(self.bucket.clone(), DataType::Int64) + lit(width))
     }
 
-    /// From the readings themselves.
+    /// From the readings themselves, for the sites that no rollup fits. Often there are none, and nothing is read: the
+    /// optimizer mustn't take the readings for the smaller side of a join, and read them first.
     fn of_readings(&self, readings: &LogicalPlan, filter: Expr) -> DfResult<LogicalPlan> {
-        let readings = mark_routed(readings.clone())?;
+        let readings = with_scans(mark_routed(readings.clone())?, TimelakeProvider::of_hidden_size)?;
         let rows = with_rows(self.shape.input, &self.shape.time, &readings, None)?;
         let groups = self.shape.groups.iter().enumerate().map(|(i, g)| unalias(g).clone().alias(format!("g{i}")));
         let last = agg::max(Expr::Column(self.shape.time.clone())).alias(BUCKET);

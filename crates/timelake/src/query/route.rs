@@ -905,11 +905,16 @@ fn rollup_rows(
 /// `plan` with its Timelake scan marked as routed, so the rule leaves it alone from now on; not the
 /// scans of a semi-join's subquery, which may still be routed themselves.
 fn mark_routed(plan: LogicalPlan) -> DfResult<LogicalPlan> {
+    with_scans(plan, TimelakeProvider::routed)
+}
+
+/// `plan` with `change` made to its scans of tables.
+fn with_scans(plan: LogicalPlan, change: fn(&TimelakeProvider) -> TimelakeProvider) -> DfResult<LogicalPlan> {
     transform_rows(plan, &mut |node| {
         let LogicalPlan::TableScan(scan) = &node else { return Ok(Transformed::no(node)) };
         let Some(p) = TimelakeProvider::of_scan(scan) else { return Ok(Transformed::no(node)) };
         let mut scan = scan.clone();
-        scan.source = provider_as_source(Arc::new(p.routed()));
+        scan.source = provider_as_source(Arc::new(change(p)));
         Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
     })
     .map(|t| t.data)

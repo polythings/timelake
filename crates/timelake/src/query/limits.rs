@@ -29,7 +29,6 @@ use tokio::time::Instant;
 use super::BUCKET;
 use super::clock::ClockBuckets;
 use super::dedup::time_span;
-use super::gapfill::MAX_BUCKETS;
 use super::provider::{Kind, TimelakeProvider, scan_under};
 use super::rollup::{bucket, is_time, unalias};
 use super::route::time_bounds;
@@ -311,8 +310,9 @@ pub(super) async fn check_time_buckets(plan: &LogicalPlan, options: &ConfigOptio
     for b in bucketed {
         let n = b.count(max).await?;
         if n > max {
+            let count = if matches!(b.buckets, Buckets::Fixed { .. }) { format!("up to {n} ") } else { String::new() };
             return Err(Error::LimitExceeded(format!(
-                "the query groups {} into up to {n} time buckets of {}, more than timelake.max_time_buckets, {max}. \
+                "the query groups {} into {count}time buckets of {}, more than timelake.max_time_buckets, {max}. \
                  Use wider buckets or a shorter time range, or raise the setting (0, the default: no cap)",
                 b.provider.table().name(),
                 b.buckets
@@ -354,8 +354,9 @@ impl Buckets {
         clocks.min_by_key(|c| c.width).map(Self::Clock)
     }
 
-    /// How many have a time in `from..=to`.
-    fn within(&self, from: i64, to: i64) -> u64 {
+    /// How many have a time in `from..=to`. On a clock they are counted one by one, and not further than to one more than
+    /// `enough`: without a filter, the time ends in the year 294247.
+    fn within(&self, from: i64, to: i64, enough: u64) -> u64 {
         if to < from {
             return 0;
         }
@@ -364,10 +365,10 @@ impl Buckets {
                 let bucket = |t: i64| t.saturating_sub(*origin).div_euclid(*width);
                 bucket(to).abs_diff(bucket(from)).saturating_add(1)
             }
-            // `None` is for times too far away to count to, as without a filter.
+            // `None` is for times that no clock shows, as without a filter.
             Self::Clock(clock) => {
-                let starts =
-                    clock.starts(from, to.saturating_add(1), usize::try_from(MAX_BUCKETS).unwrap_or(usize::MAX));
+                let enough = usize::try_from(enough).unwrap_or(usize::MAX);
+                let starts = clock.starts(from, to.saturating_add(1), enough);
                 starts.map_or(u64::MAX, |starts| u64::try_from(starts.len()).unwrap_or(u64::MAX))
             }
         }
@@ -417,9 +418,10 @@ impl Bucketed {
     }
 
     /// At most how many buckets there are: those of the time the files read span, and no more than their rows. Stops
-    /// at an estimate of `enough` or less, before looking at the files if it can.
+    /// at an estimate of `enough` or less, before looking at the files if it can. If there are more, those on a clock
+    /// aren't all counted.
     async fn count(&self, enough: u64) -> Result<u64> {
-        let filtered = self.buckets.within(self.from, self.to);
+        let filtered = self.buckets.within(self.from, self.to, enough);
         if filtered <= enough {
             return Ok(filtered);
         }
@@ -433,7 +435,7 @@ impl Bucketed {
             (first, last) = (first.min(lo), last.max(hi));
             rows += file.data_file.record_count();
         }
-        Ok(self.buckets.within(first.max(self.from), last.min(self.to)).min(rows))
+        Ok(self.buckets.within(first.max(self.from), last.min(self.to), enough).min(rows))
     }
 }
 
@@ -456,8 +458,10 @@ fn below(e: &Expr, p: &Projection) -> Option<Expr> {
 
 #[cfg(test)]
 mod tests {
+    use datafusion::common::ScalarValue;
     use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
+    use super::super::clock::Width;
     use super::*;
     use crate::testing::{
         T0, answer, assert_rows_once, batch, faulty_lake, in_partitions, no_maintenance, opts, readings, reopen, schema,
@@ -477,6 +481,19 @@ mod tests {
             Err(Error::LimitExceeded(m)) => m,
             other => panic!("not stopped by a limit: {other:?}"),
         }
+    }
+
+    /// A query for the last days has no upper bound, and isn't counted up to the year 9999.
+    #[test]
+    fn buckets_on_a_clock_are_counted_as_far_as_needed() {
+        let width = Width::of(&ScalarValue::new_interval_mdn(0, 0, 900_000_000_000)).unwrap();
+        let clock = constant(width, &[lit("America/Chicago"), lit(360i64)]).unwrap();
+        let buckets = Buckets::Clock(clock);
+        assert_eq!(buckets.within(T0, i64::MAX, 1000), 1001);
+        assert_eq!(buckets.within(T0, T0 + 3_600_000_000 - 1, 1000), 4);
+        assert_eq!(buckets.within(i64::MIN, T0, 1000), u64::MAX);
+        let fixed = Buckets::Fixed { width: 900_000_000, origin: 0 };
+        assert_eq!(fixed.within(0, 86_400_000_000 - 1, 10), 96);
     }
 
     #[tokio::test]

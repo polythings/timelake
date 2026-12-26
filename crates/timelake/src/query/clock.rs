@@ -522,6 +522,13 @@ mod tests {
                     let inside = rng.random_range(bucket.clone());
                     assert_eq!(b.bucket(inside), Some(bucket.clone()), "{b:?} {}", text(inside));
                     assert_eq!(b.bucket(bucket.end - 1), Some(bucket.clone()), "{b:?} {}", text(t));
+                    assert!(shows_an_edge(&b, bucket.start), "{b:?} {}", text(bucket.start));
+                    if let Step::Part(_) = step {
+                        // Nor does the clock show another edge until the next one starts.
+                        let quarter = inside - inside.rem_euclid(HOUR / 4);
+                        let within = quarter > bucket.start && shows_an_edge(&b, quarter);
+                        assert!(!within, "{b:?} {}", text(quarter));
+                    }
                     edges.extend((bucket.start > from).then_some(bucket.start));
                     t = bucket.end;
                 }
@@ -538,6 +545,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Whether the clock shows an edge at `t`, by its date and time of day; or would show one if it hadn't changed since.
+    fn shows_an_edge(b: &ClockBuckets, t: i64) -> bool {
+        let is_edge = |offset: i64| {
+            let shown = Timestamp::from_microsecond(t + offset - b.day_start.micros()).unwrap();
+            let shown = Offset::UTC.to_datetime(shown);
+            let time = shown.time().duration_since(jiff::civil::Time::midnight()).as_micros();
+            match b.width.0 {
+                Step::Part(part) => time % i128::from(part) == 0,
+                Step::Days(1) => time == 0,
+                Step::Days(_) => time == 0 && shown.weekday() == jiff::civil::Weekday::Monday,
+                Step::Months(_) => time == 0 && shown.day() == 1,
+            }
+        };
+        let period = b.zone.period(t).unwrap();
+        // A time that a change skipped comes at most as long after the change as that skipped.
+        let skipped = period.begin.filter(|change| t - change.at < period.offset - change.before);
+        is_edge(period.offset) || skipped.is_some_and(|change| is_edge(change.before))
     }
 
     /// Whether the clock changed in the days before `t`. The check then looks at an offset that no start has: that from
