@@ -27,7 +27,7 @@ use tokio::time::{Instant, timeout};
 
 use super::queue::{Call, STUCK_AFTER, Turn, take};
 use super::verify::has_expired;
-use super::{Attempt, Attempts, Change, CommitInfo, Outcome, Ready, SnapshotWriter, batch_ids, commit_with, newer};
+use super::{Attempt, Attempts, Change, CommitInfo, Outcome, Ready, SnapshotWriter, batch_ids, commit_with};
 use crate::error::{Error, Result};
 use crate::storage::{CommitQueue, Uploads};
 use crate::table::Table;
@@ -503,7 +503,7 @@ impl Joint {
         batch_ids: &mut Option<String>,
     ) -> Result<Option<Done>> {
         let mut attempts = Attempts { limit: Duration::MAX, ..Attempts::new(&base) };
-        let (mut looked, mut prepared) = (false, None::<(Vec<usize>, NewSnapshot, Uploads)>);
+        let mut prepared = None::<(Vec<usize>, NewSnapshot, Uploads)>;
         loop {
             let there = self.begin(members);
             if there.is_empty() {
@@ -519,12 +519,7 @@ impl Joint {
                 }
             };
             if !known.is_empty() {
-                if !std::mem::replace(&mut looked, true)
-                    && let Some(newest) = newer(&base).await?
-                {
-                    base = newest;
-                    continue;
-                }
+                // Alone, they look at the newest version, too.
                 self.dismiss(members, &known, || Answer::Alone);
                 continue;
             }

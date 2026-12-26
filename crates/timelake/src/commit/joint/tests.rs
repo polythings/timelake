@@ -317,6 +317,19 @@ async fn a_caller_that_gives_up() {
     }
 }
 
+/// A batch that is sent again after its caller gave up isn't taken for one that waits twice.
+#[tokio::test]
+async fn a_batch_whose_caller_gave_up_can_be_sent_again() {
+    let mut line = Line::new(opts()).await;
+    line.row(1, no_maintenance()).await;
+    line.row(2, batch_id("a")).await;
+    give_up(line.appends.pop().unwrap()).await;
+    line.row(2, batch_id("a")).await;
+    let (store, done) = line.go().await;
+    assert_eq!(versions(&done), [2, 2]);
+    assert_eq!(devices(&store).await, [1, 2]);
+}
+
 async fn give_up(append: Appending) {
     append.abort();
     assert!(append.await.unwrap_err().is_cancelled());
@@ -444,7 +457,8 @@ async fn the_others_stay_with_a_commit_that_is_slow() {
     }
 }
 
-/// Another process commits first, with one of the batches. The others go on from its version.
+/// Another process commits first, with one of the batches. The others go on from its version, with a new file for their
+/// batch ids.
 #[tokio::test]
 async fn a_commit_that_lost_a_race_goes_on_without_a_known_batch() {
     let mut line = Line::new(opts()).await;
@@ -464,6 +478,30 @@ async fn a_commit_that_lost_a_race_goes_on_without_a_known_batch() {
     assert_eq!(devices(&store).await, [1, 2, 3]);
     let table = newest(&store).await;
     assert_eq!(table.metadata().current_snapshot().unwrap().summary().additional_properties[APPENDS], "2");
+    assert_eq!(store.paths().await.iter().filter(|path| path.contains("batch-ids")).count(), 1);
+}
+
+/// After a lost race nothing of the commit is in the table. So a caller can give up until the next metadata is on its way.
+#[tokio::test]
+async fn a_caller_can_give_up_after_a_lost_race() {
+    let mut line = Line::new(opts()).await;
+    for device in 1..4 {
+        line.row(device, no_maintenance()).await;
+    }
+    let mut held = line.store.hold(Op::Put, "v2.metadata.json");
+    line.turn = None;
+    held.arrived().await;
+    let other = reopen(&line.store).table("iot.r").await.unwrap();
+    assert_eq!(other.append(&[batch(&[row(4)])], no_maintenance()).await.unwrap().0.version(), 2);
+    crate::flush().await;
+    let mut again = line.store.hold(Op::Put, "/snap-");
+    held.release();
+    again.arrived().await;
+    give_up(line.appends.remove(1)).await;
+    again.release();
+    let (store, done) = line.go().await;
+    assert_eq!(versions(&done), [3, 3]);
+    assert_eq!(devices(&store).await, [1, 3, 4]);
 }
 
 /// Each append has its own time for attempts. One whose time is up gets its error, and the others try on.
