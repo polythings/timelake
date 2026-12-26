@@ -730,7 +730,8 @@ impl RefreshOf<'_> {
         Err(gave_up(self.name))
     }
 
-    /// Returns what it did, and whether that is all: not if another refresh finished first.
+    /// Returns what it did, and whether that is all: not if another refresh finished first, or if the raw table got new
+    /// rows while a drop was recorded.
     async fn attempt(self, raw: Option<&Table>) -> Result<(Refresh, bool)> {
         let Self { lake, name, mode, rows_at_once } = self;
         let rollup = lake.load(name).await?;
@@ -763,6 +764,12 @@ impl RefreshOf<'_> {
             return Ok((done, false));
         }
         let rollup = marked;
+        let of_snapshot = |r: &FirstRecord| r.table.metadata().current_snapshot_id() == Some(snapshot.snapshot_id());
+        if !done.recorded.as_ref().is_none_or(of_snapshot) {
+            // Another writer committed to `raw` before the record of a drop did. The buckets would have its rows, and
+            // the rollup wouldn't say so. The drop is recorded now, so this happens once.
+            return Ok((done, false));
+        }
         let raw = done.recorded.as_ref().map_or(raw, |r| r.table.clone());
         let session = crate::query::refresh_session(lake, raw.name(), name).await?;
         let work = Work { raw: &raw, def: &def, session, rows_at_once };

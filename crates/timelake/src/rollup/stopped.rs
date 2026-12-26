@@ -367,9 +367,10 @@ async fn both_sides_of_a_rollback(store: Arc<FaultyStore>, back_to: i64, held: u
     }
     let mut second = store.hold(Op::Put, &commit_after(version().await + 1));
     let mut late = tokio::spawn(async move { hourly_in_parts(&late, Some(&raw), rows_at_once).await });
-    let half_way = tokio::select! { _ = second.arrived() => true, _ = &mut late => false };
+    let ended = tokio::select! { _ = second.arrived() => None, done = &mut late => Some(done.unwrap()) };
     let mut second = Some(second);
-    if !half_way {
+    if ended.is_some() {
+        // Or it would hold the other one's commit.
         second.take().unwrap().release();
     }
     if let Some(commit) = waits {
@@ -377,14 +378,14 @@ async fn both_sides_of_a_rollback(store: Arc<FaultyStore>, back_to: i64, held: u
     }
     let case = format!("back to {back_to}, held at commit {held}, {rows_at_once} rows at once");
     // Either can find that the other one has changed what it started from.
-    let done = other.await;
-    assert!(matches!(done, Ok(_) | Err(Error::Conflict(_))), "{case}: {done:?}");
+    let check = |done: Result<Refresh>| assert!(matches!(done, Ok(_) | Err(Error::Conflict(_))), "{case}: {done:?}");
+    check(other.await);
+    ended.into_iter().for_each(&check);
     crate::flush().await;
     check_answers(&store, &format!("{case}, one refresh done")).await;
     if let Some(second) = second {
         second.release();
-        let done = late.await.unwrap();
-        assert!(matches!(done, Ok(_) | Err(Error::Conflict(_))), "{case}: {done:?}");
+        check(late.await.unwrap());
     }
     crate::flush().await;
     check_rollup(&store, &case).await;

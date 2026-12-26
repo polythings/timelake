@@ -792,14 +792,57 @@ async fn a_rollup_takes_no_deleted_rows_from_another() {
     change_rows(&store, |t, d| d == 1 && of_day(t, 11), &[]).await;
     append_one(&store).await;
     expired_by_others(&store, Parent::Named).await;
-    let alone = store.fork();
-    for (name, _) in WIDTHS.iter().filter(|(name, _)| *name != "r_day") {
-        answer(&Session::new(reopen(&alone)), &format!("DROP MATERIALIZED ROLLUP iot.{name}")).await.unwrap();
+    let want = created_now(&store, "r_day").await;
+    assert!(!want.contains(&format!("| {}T00:00:00Z | 1 ", crate::Chunk::Day.label(day_number(11)))), "{want}");
+    assert!(want.contains(&format!("| {}T00:00:00Z | 2 ", crate::Chunk::Day.label(day_number(11)))), "{want}");
+    let hours = stored(&store, "r_hour").await;
+
+    let refreshed = store.fork();
+    refresh(&reopen(&refreshed), &"iot.r_day".parse().unwrap(), None, RollupRefresh::Always).await.unwrap();
+    crate::flush().await;
+    let created = store.fork();
+    let (name, width) = WIDTHS.iter().find(|(name, _)| *name == "r_day").unwrap();
+    for sql in [format!("DROP MATERIALIZED ROLLUP iot.{name}"), create_rollup(name, width)] {
+        answer(&Session::new(reopen(&created)), &sql).await.unwrap();
+        crate::flush().await;
     }
-    let created = created_now(&store, "r_day").await;
-    assert_eq!(created, created_now(&alone, "r_day").await);
-    assert!(!created.contains(&format!("| {}T00:00:00Z | 1 ", crate::Chunk::Day.label(day_number(11)))), "{created}");
-    assert!(created.contains(&format!("| {}T00:00:00Z | 2 ", crate::Chunk::Day.label(day_number(11)))), "{created}");
+    for (what, store) in [("refreshed", refreshed), ("created", created)] {
+        assert_eq!(stored(&store, "r_hour").await, hours, "{what}: the hours still have the deleted rows");
+        assert_eq!(stored(&store, "r_day").await, want, "{what}");
+    }
+}
+
+/// Another writer appends between a refresh's look at the raw table and its record of a drop. The rollup says that it
+/// has those rows, or a refresh after a rollback to before the append would leave them.
+#[tokio::test]
+async fn an_append_before_the_record_of_a_drop_can_be_rolled_back() {
+    let store = refreshed(&[12, 11, 0]).await;
+    change_rows(&store, |t, _| of_day(t, 12), &[]).await;
+    append_one(&store).await;
+    expired_by_others(&store, Parent::Named).await;
+    let t = reopen(&store).table("iot.r").await.unwrap();
+    let before = t.metadata().current_snapshot_id().unwrap();
+
+    let mut record = store.hold(Op::Put, &format!("iot/r/metadata/v{}.metadata.json", t.version() + 1));
+    let lake = reopen(&store);
+    let refreshing =
+        tokio::spawn(async move { refresh(&lake, &"iot.r_hour".parse().unwrap(), None, RollupRefresh::Always).await });
+    record.arrived().await;
+    append_without_index(&t, &[batch(&[(days_ago(11) + HOUR / 2, 1, 1.0)])]).await;
+    record.release();
+    let done = refreshing.await.unwrap().unwrap();
+    crate::flush().await;
+    assert_eq!(done.recorded.unwrap().refilled.len(), 1, "the report names the day");
+    let kept = |buckets: String| {
+        let of_12 = format!("| {}T", crate::Chunk::Day.label(day_number(12)));
+        buckets.lines().filter(|l| !l.starts_with(&of_12)).map(String::from).collect::<Vec<_>>()
+    };
+    assert_eq!(kept(stored(&store, "r_hour").await), kept(created_now(&store, "r_hour").await), "with the append");
+
+    reopen(&store).table("iot.r").await.unwrap().rollback(before).await.unwrap();
+    crate::flush().await;
+    refresh_only(&store).await;
+    assert_eq!(kept(stored(&store, "r_hour").await), kept(created_now(&store, "r_hour").await), "rolled back");
 }
 
 /// The upgrade guide's way to get rows out of rollups without `count(*)` that were deleted before the upgrade: drop all
