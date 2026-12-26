@@ -93,7 +93,7 @@ class RunSpec:
     """Only these queries (by name)."""
     runs: int = 2
     """Repeat runs per query after the first run."""
-    timeout: int = 600
+    timeout: float = 600
     """Seconds per query process (all its runs)."""
     reference_timeout: int = 1800
     """``timeout`` for the reference system, whose answers the checks need."""

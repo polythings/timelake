@@ -205,8 +205,8 @@ class InfluxDB3(System):
             return "it doesn't know the query"
         if known["running"][0].as_py():
             return "running"
-        seconds = pc.divide(known["end2end_duration"].cast(pa.duration("ns")).cast(pa.int64()), 1e9)[0].as_py()
-        return f"ended after {seconds:.1f} s ({known['phase'][0].as_py()})"
+        nanoseconds = known["end2end_duration"].cast(pa.duration("ns")).cast(pa.int64())[0].as_py()
+        return f"ended after {nanoseconds / 1e9:.1f} s ({known['phase'][0].as_py()})"
 
     @override
     @classmethod
