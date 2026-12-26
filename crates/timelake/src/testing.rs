@@ -1127,6 +1127,12 @@ pub(crate) fn reopen_with_queue(store: &Arc<FaultyStore>, queue: CommitQueue) ->
     Lake::with_storage(storage, "memory://test/wh")
 }
 
+/// Like [`reopen`], with `timelake_commit_requests=off`.
+pub(crate) fn reopen_without_commit_requests(store: &Arc<FaultyStore>) -> Lake {
+    let storage = Storage::from_store(store.clone(), "memory://test").without_commit_requests();
+    Lake::with_storage(storage, "memory://test/wh")
+}
+
 /// Like [`reopen`], with `timelake_metadata_cache_bytes=<bytes>`.
 pub(crate) fn reopen_caching_metadata(store: &Arc<FaultyStore>, bytes: u64) -> Lake {
     let storage = Storage::from_store(store.clone(), "memory://test").cache_metadata(bytes);
