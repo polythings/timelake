@@ -34,7 +34,9 @@ Reject = dict[str, str]
 # With Timelake 0.7 and older, open the lake again in every call, don't keep it while the function is warm: a lake kept
 # through a pause can take its old version of a table for the newest one, and what it then appends is lost. This makes
 # that unlikely, not impossible: https://github.com/polythings/timelake/issues/256. Newer versions check every commit.
-# There, ``@functools.cache`` on this function saves a warm function the loading of the table.
+# There, ``@functools.cache`` on this function saves a warm function the loading of the table, and
+# ``storage_options={"timelake_background_writes": "off"}`` finishes each commit's version hint before Lambda stops the
+# function. 0.7 and older refuse that option.
 def lake() -> timelake.Lake:
     """The lake at ``TIMELAKE_WAREHOUSE``."""
     return timelake.Lake(os.environ["TIMELAKE_WAREHOUSE"])

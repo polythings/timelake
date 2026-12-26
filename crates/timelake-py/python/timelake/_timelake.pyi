@@ -11,6 +11,7 @@ from timelake._types import (
     ArrowSchemaExportable,
     ArrowStreamExportable,
     CacheStats,
+    FlushReport,
     HasArrowSchema,
     MaintainReport,
     QueryStats,
@@ -19,7 +20,7 @@ from timelake._types import (
     UpgradeReport,
 )
 
-__all__ = ["BatchesKnownError", "ConflictError", "Lake", "RollupError", "Table", "flush_background_writes"]
+__all__ = ["BatchesKnownError", "ConflictError", "Lake", "RollupError", "Table", "flush"]
 
 class BatchesKnownError(RuntimeError):
     """The table has some of an append's batches already, and others not. Nothing was written: append the others."""
@@ -319,8 +320,19 @@ class Table:
     def info(self) -> TableInfo:
         """Contract, size and layout of the current version: the fields of ``timelake info --json``."""
 
-def flush_background_writes() -> None:
-    """Waits for the version hints and heads that this process's commits still write in the background.
+def flush(timeout: float | None = None) -> FlushReport:
+    """Waits until the version hints and heads of this process's commits so far are written.
 
-    Not part of the package's API: it runs at exit by itself. The benchmarks call it to count every request.
+    A commit returns before they are, since readers find its rows without them, with more requests. Call it before
+    something stops the process, such as at the end of an AWS Lambda handler. At a normal exit it runs by itself. To
+    have each commit wait instead, open the lake with the storage option ``timelake_background_writes`` set to ``off``.
+
+    It covers all lakes of the process. A write that failed raises nothing, since the commit is safe: the report says
+    so.
+
+    Args:
+        timeout: The longest wait in seconds. Writes that aren't finished by then go on. ``None``: no limit.
+
+    Raises:
+        ValueError: ``timeout`` is negative or not a finite number.
     """
