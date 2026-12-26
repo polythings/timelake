@@ -6,13 +6,14 @@ status: in-progress
 updated: 2026-12-25
 versions: [unreleased]
 related: [2, 11, 14, 37, 42]
-issues: [48, 109, 110, 113, 270, 426, 446, 482, 483, 484, 485, 486, 488, 490, 492, 493]
+issues: [48, 109, 110, 113, 270, 426, 482, 483, 484, 485, 486, 488, 490, 492, 493]
 ---
 
 # 36. Ingestion and rules
 
 **In progress** · updated 2026-12-25 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 11](0011-appends.md), [spec 14](0014-hot-tier.md), [spec 37](0037-data-to-events.md), [spec 42](0042-edge-gateway.md)
+· decision records: [Within a process, one look at a time holds what the rules remember](decisions/0038-one-look-at-a-part.md)
 
 ## Summary
 
@@ -73,6 +74,17 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   client's records, a rejected row never has to be traced back through a query.
 - **Acknowledged** means committed to the table, and rejected records to the dead-letter table. Nothing is acknowledged
   from memory. Dead letters are written before the rows, so a crash can repeat them but not lose them.
+- **Maintenance comes after the acknowledgement** (`maintenance.rs`, #446). An append leaves it for later
+  (`maintain_later`), and a task beside the commits does it ([spec 20](0020-maintenance.md)), for one table of the
+  pipeline at a time, so that no two merges take memory at once. What was committed while it waited or ran is done in
+  one run.
+  - A table whose files come faster than they can be merged would get more and more of them. So a commit waits once the
+    table has got `limits.max_commits_behind` commits since the last run for it began. It waits before the claim on its
+    batches is looked at (below), since a merge takes longer than that look is good for.
+  - A run that fails doesn't stop anything. It is tried once more after the next commit, with what that needs. After
+    that, and after a crash, the turns of the engine see to it: another append takes over what is still due.
+  - Closing a pipeline gives maintenance the rest of the time, also the one after the last flush: a program that opens a
+    pipeline for one batch would never compact its table otherwise. If the time isn't enough, that is no error.
 - **With other writers:** a process that held a table while others committed past metadata expiry could lose its next
   append and report it as committed, until the engine checked every commit after its write (#256,
   [spec 2](0002-commits.md)). The test is `a_flush_after_many_commits_by_another_writer_loses_nothing`.
@@ -237,8 +249,11 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   - **A reader that gets nowhere says so.** A shard of which nothing comes into the table for 10 minutes, although this
     process reads, is an error in the log with the reason, and in the metric `stream_stalled_shards`. A call that fails
     for a minute, for the list or for any shard, is in the log and in `stats().failing`, too, and `/ready` says no. A
-    shard that others read too much of isn't such a failure. The process keeps its place all the same, so one that
-    stands by doesn't take over ([#554](https://github.com/polythings/timelake/issues/554)).
+    shard that others read too much of isn't such a failure.
+  - **A process that can't read any shard for `takeover_after` gives up its place** (#554), once the batch on its way is
+    settled. The files don't show others that it has lost its way to the stream: with credentials that have expired it
+    could renew them for ever. A list that works isn't enough, since a role can allow only that. It waits for half of
+    `takeover_after` before it tries again, longer than others wait between two looks, so one that stands by is first.
   - **The model** (`model.rs`) runs these parts as they are, with a stream, a store, and a clock that are made up.
     Processes end or stand still at each step, for longer than the table remembers ids, and thousands of random
     histories have splits, merges, refused calls, lists of shards that are late, records that expire, a retention that
@@ -315,7 +330,8 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   held up at any step (`journal.rs`; `rules/tests.rs` tries it out).
   - Only one process can store the next state. The others have told nobody what they found, and look at their rows again.
   - Within a process, one look at a time holds the state of a part, from reading it until it is stored. The rows of a
-    commit and the clock can come at the same moment, and one of them would read the state's file again otherwise.
+    commit and the clock can come at the same moment, and one of them would read the state's file again otherwise
+    ([why](decisions/0038-one-look-at-a-part.md)). Nothing depends on it for being right.
   - The next state doesn't have the events of the one before. So whoever reads a state, a process that starts or one
     that was refused, writes its events to their table before anything else.
   - Events that are in the table already write nothing: they are appended under an id that is made from theirs. The
@@ -854,7 +870,7 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 | D65 | If the files of a rule set are gone, a pipeline that runs keeps it as it was, and one that starts opens without it. What is remembered of its rules stays, and it is one of `stats().failing_rules`, until the files are back or somebody stores the rule set again, also as an empty one. `rule_engine.rule_sets` names those that have to be there when a pipeline opens. Alternatives: take it for a rule set that was taken away, which clears every open incident; stop, so that no rows are stored; or keep the content in the state, which every commit would write again with all settings | Accepted |
 | D66 | An event says which version of a rule set its rule comes from (`rule_version`, such as `north/v3`), and which one its setting. It is null for the YAML file, which has no version that people know. After a change, an event for older rows has the new version, since that decided it. Alternative: a hash of the rule, which is the same everywhere and says nothing to people | Accepted |
 | D67 | `part` belongs to the series key of the events table and to the ids of events. Each part has a state of its own, and `missing_data` has one beside the others, so two of them can tell of one rule, group, and time: a group whose series come through two parts, or a rule that has become one of another kind. Alternative: a new state takes over the time of the last event, which another process can still write while it is read | Accepted |
-| D68 | Before the first rows of a part are appended, its first state is stored, if a rule has `while`. If the pipeline ends before the rules have looked, its own rows are then no news from before. That is one PUT for each part, once. Alternative: take the condition as unknown at each first look, which would lose what the table knows from other writers | Accepted |
+| D68 | Before the first rows of a part are appended, its first state is stored, if a rule has `while`. If these are the first rules about rows, that state judges the newest row of each series, as the clock would. If the pipeline ends before the rules have looked, its own rows are then no news from before. That is one PUT for each part, once. Alternative: take the condition as unknown at each first look, which would lose what the table knows from other writers | Accepted |
 | D69 | A rule set or a setting that can't be read ends nothing, and the rule's own limits don't replace those of a setting that can't be used. Alternative: go by the rest, which raises and clears by limits that nobody wanted | Accepted |
 
 - **Commit every 10 s by default**, not the 60 s first planned: a sender waits for the commit, and HTTP clients give up
@@ -872,7 +888,6 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 
 - [#426](https://github.com/polythings/timelake/issues/426) Line protocol: fields of one point in different requests replace each other
 - [#270](https://github.com/polythings/timelake/issues/270) Question: which defaults and settings `timelake-ingest` should have
-- [#446](https://github.com/polythings/timelake/issues/446) Acknowledge after the commit, not after the compaction that follows it
 - [#492](https://github.com/polythings/timelake/issues/492) Read Sparkplug B
 - [#493](https://github.com/polythings/timelake/issues/493) Kinesis: enhanced fan-out
 - [#109](https://github.com/polythings/timelake/issues/109) Question: rule engine scope, a rules DSL or YAML presets with a SQL escape hatch (D34)
@@ -888,6 +903,8 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - [#593](https://github.com/polythings/timelake/issues/593) Rules: processes with different buffer.max_age raise and clear events in turns
 - [#594](https://github.com/polythings/timelake/issues/594) Rules: notice a rule set whose files were deleted by hand and stored again
 - [#595](https://github.com/polythings/timelake/issues/595) Rules: a condition in SQL can take all memory
+- [#683](https://github.com/polythings/timelake/issues/683) Rules: a look at the clock between an append and its rows counts only the newest row of each series
+- [#684](https://github.com/polythings/timelake/issues/684) Rules: a new condition on another series reads too much of the table
 
 ## History
 
@@ -935,5 +952,9 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
   and the first rule that looks at rows; D67 to D69
 - 2026-12-25: a stream of which no shard was found is lost from its creation on, and a batch that the rules can't look
   at is counted (second review of #544)
+- 2026-12-25: batches are acknowledged before the maintenance after them, which is one table at a time (#446)
+- 2026-12-25: a process that can't read a stream any more lets another one take over (#554)
 - 2026-12-26: one look at a time holds a part's state. Two at once appended its events a second time, which wrote nothing,
   but failed if the events table had been created again in between (found by a test on a busy machine)
+- 2026-12-26: after the second review of #577: the first rules about rows judge the newest ones also if a commit comes before
+  the clock

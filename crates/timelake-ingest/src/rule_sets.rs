@@ -56,7 +56,7 @@ impl RuleSets {
         config.validate()?;
         let lake = config.lake()?;
         let table = open_table(&lake, &config.outputs.table).await?;
-        let counters = Arc::new(Counters::new(config.name.clone()));
+        let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
         match Rules::new(&lake, &config, &counters, &table, Opening::Beside).await? {
             Some(rules) => Ok(Self { of: Of::Table(Arc::new(rules)) }),
             None => Err(Self::none()),

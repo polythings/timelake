@@ -3316,6 +3316,7 @@ async fn a_rewritten_rollup_keeps_what_the_shared_retention_dropped() {
         )
     };
     let another_program_writes = async |name: &str| {
+        timelake::flush().await;
         let rollup = reopen(&dir).table(name).await.unwrap();
         change_metadata(&dir, &rollup, |metadata| {
             let current = metadata["current-snapshot-id"].clone();

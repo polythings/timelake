@@ -22,6 +22,7 @@ use crate::config::{ExpectedRule, FlatlineRule, MissingRule, RangeRule, RateRule
 use crate::destination::AppendError;
 use crate::error::Result;
 use crate::side_table::{Needs, SideTable};
+use crate::stats::Counters;
 
 /// The columns before those of the series key. A column of the series key that has the name of one
 /// of these, or of those after it, gets `series_` in front, or more of them if that is taken as well.
@@ -69,7 +70,7 @@ impl Events {
     pub(super) fn new(
         lake: Lake,
         name: TableName,
-        pipeline: &str,
+        counters: &Counters,
         source: &TableName,
         keys: &[FieldRef],
     ) -> Result<Self> {
@@ -111,8 +112,9 @@ impl Events {
             follows: true,
             dedup: "an event written again would be in it twice, or would replace another one",
         };
-        let table = Arc::new(SideTable::new(lake, name, needs));
-        Ok(Self { table, schema, keys: of_source, pipeline: pipeline.into(), source: source.to_string() })
+        let table = Arc::new(SideTable::new(lake, name, needs, counters.maintenance.clone()));
+        let pipeline = counters.pipeline.clone();
+        Ok(Self { table, schema, keys: of_source, pipeline, source: source.to_string() })
     }
 
     /// Creates the table if it isn't there, and errs if it can't take the events. Not only when there is one:
@@ -326,7 +328,7 @@ mod tests {
         let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
         let (name, source) = ("iot.r_events".parse().unwrap(), "iot.r".parse().unwrap());
         let keys = timelake::parse_schema(keys).unwrap();
-        Events::new(lake, name, pipeline, &source, keys.fields()).unwrap()
+        Events::new(lake, name, &Counters::new(pipeline, 0), &source, keys.fields()).unwrap()
     }
 
     fn variant(rule: &str) -> Arc<Variant> {

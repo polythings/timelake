@@ -211,7 +211,8 @@ impl FakeStream {
     pub(super) fn comes_from(&self, created_at: i64, shard: &str, other: &str) -> bool {
         let state = self.lock();
         let mut before = vec![shard.to_string()];
-        let stream = state.created.iter().position(|at| *at == created_at).unwrap();
+        // The last one, if several were made at the same time.
+        let stream = state.created.iter().rposition(|at| *at == created_at).unwrap();
         // Each is listed after those that it was made from.
         for shard in state.before.get(stream).unwrap_or(&state.shards).iter().rev() {
             if before.contains(&shard.shard.id) {

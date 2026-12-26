@@ -212,7 +212,7 @@ impl Rules {
             return if own.is_empty() && opening != Opening::Beside { Ok(None) } else { Err(Error::config(why)) };
         };
         let events = config.events_table()?;
-        let events = Events::new(lake.clone(), events, &config.name, table.name(), &source.key_fields())?;
+        let events = Events::new(lake.clone(), events, counters, table.name(), &source.key_fields())?;
         let stores = match opening {
             Opening::First => !own.is_empty() || known.contains_key(FILE),
             Opening::Again => !own.is_empty() && !known.contains_key(FILE) && !unreadable.contains_key(FILE),
