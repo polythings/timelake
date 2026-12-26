@@ -10,6 +10,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- Days that start at another time than midnight UTC, in a time zone: `time_bucket(INTERVAL '1 day', time,
+  'America/Chicago', 360)` for days from 6:00, with 23 or 25 hours when the clock changes, and `local_date` for their
+  date ([#596](https://github.com/polythings/timelake/issues/596)). The zone and the start can be columns, so one query
+  covers sites that differ. Weeks, months, and shifts work the same way, and `time_buckets` lists them. An hourly rollup,
+  or a narrower one, answers these queries if no day starts within one of its buckets. So it does now for `time_bucket`
+  with an origin, too. A third argument that is a string was an origin; it is a time zone now if there is one of
+  that name.
 - For AWS Lambda and other hosts that stop a process between calls: with the storage option
   `timelake_background_writes=off`, a commit returns after its version hint and head are written. `timelake.flush()` in
   Python waits for those of earlier commits, with an optional `timeout`, and says what isn't written. Before, they could

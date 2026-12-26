@@ -30,15 +30,17 @@ use timelake_format::rows::UTC;
 
 use super::limits::max_time_buckets;
 use super::time;
+use super::time_bucket::starts_on_clock;
 use crate::error::Error;
 
 /// The most buckets that `time_buckets` makes without the setting `max-time-buckets`: a guard against a width typed in the
 /// wrong unit.
-const MAX_BUCKETS: u64 = 10_000_000;
+pub(super) const MAX_BUCKETS: u64 = 10_000_000;
 
 /// `time_buckets(width, start, end [, origin])`: one row per bucket, column `bucket`, from the
 /// bucket holding `start` (aligned like `time_bucket`, to the Unix epoch or `origin`) to the last
-/// one starting before `end`.
+/// one starting before `end`. With a time zone and the start of a day instead of an origin, the buckets are those on
+/// that clock ([`super::time_bucket`]).
 #[derive(Debug)]
 pub(super) struct TimeBuckets;
 
@@ -58,10 +60,24 @@ impl TableFunctionImpl for TimeBuckets {
                 other => plan_err!("time_buckets takes constants, not {other}"),
             })
             .collect::<DfResult<Vec<_>>>()?;
+        let max = max_time_buckets(session.config_options());
+        if let [width, start, end, clock @ ..] = values.as_slice()
+            && matches!(
+                clock.first(),
+                Some(ScalarValue::Utf8(_) | ScalarValue::Utf8View(_) | ScalarValue::LargeUtf8(_))
+            )
+        {
+            let starts = starts_on_clock(width, micros_of_time(start)?..micros_of_time(end)?, clock, max)?;
+            return table_of(TimestampMicrosecondArray::from(starts));
+        }
         let (width, start, end, origin) = match values.as_slice() {
             [w, s, e] => (micros_of_interval(w)?, micros_of_time(s)?, micros_of_time(e)?, 0),
             [w, s, e, o] => (micros_of_interval(w)?, micros_of_time(s)?, micros_of_time(e)?, micros_of_time(o)?),
-            _ => return plan_err!("time_buckets takes (width, start, end [, origin])"),
+            _ => {
+                return plan_err!(
+                    "time_buckets takes (width, start, end [, origin]) or (width, start, end, zone [, day_start])"
+                );
+            }
         };
         if width <= 0 {
             return plan_err!("time_buckets needs a positive width");
@@ -69,20 +85,28 @@ impl TableFunctionImpl for TimeBuckets {
         let (first, count) = buckets(width, start, end, origin).ok_or_else(|| {
             DataFusionError::Plan("time_buckets: the buckets fall outside the timestamp range".into())
         })?;
-        let max = max_time_buckets(session.config_options()).unwrap_or(MAX_BUCKETS);
+        let max = max.unwrap_or(MAX_BUCKETS);
         if count.unsigned_abs() > max {
-            let msg = format!(
-                "time_buckets would make {count} buckets, more than {max}. Use wider buckets or a shorter time range, or \
-                 raise the setting timelake.max_time_buckets"
-            );
-            return Err(Error::LimitExceeded(msg).into());
+            return Err(too_many(&count.to_string(), max).into());
         }
-        let buckets =
-            TimestampMicrosecondArray::from_iter_values((0..count).map(|i| first + i * width)).with_timezone(UTC);
-        let schema = Arc::new(Schema::new(vec![Field::new("bucket", buckets.data_type().clone(), false)]));
-        let batch = arrow::array::RecordBatch::try_new(schema.clone(), vec![Arc::new(buckets)])?;
-        Ok(Arc::new(MemTable::try_new(schema, vec![vec![batch]])?))
+        table_of(TimestampMicrosecondArray::from_iter_values((0..count).map(|i| first + i * width)))
     }
+}
+
+/// The table with the starts of the buckets.
+fn table_of(starts: TimestampMicrosecondArray) -> DfResult<Arc<dyn TableProvider>> {
+    let starts = starts.with_timezone(UTC);
+    let schema = Arc::new(Schema::new(vec![Field::new("bucket", starts.data_type().clone(), false)]));
+    let batch = arrow::array::RecordBatch::try_new(schema.clone(), vec![Arc::new(starts)])?;
+    Ok(Arc::new(MemTable::try_new(schema, vec![vec![batch]])?))
+}
+
+/// The error for `count` buckets, which are more than `max`.
+pub(super) fn too_many(count: &str, max: u64) -> Error {
+    Error::LimitExceeded(format!(
+        "time_buckets would make {count} buckets, more than {max}. Use wider buckets or a shorter time range, or raise \
+         the setting timelake.max_time_buckets"
+    ))
 }
 
 /// The first bucket (µs) and the number of buckets from the one holding `start` to the last one

@@ -459,9 +459,9 @@ fn session_config(lake: &Lake, config: SessionConfig) -> SessionConfig {
 
 /// Registers Timelake's SQL functions with `ctx`.
 fn register_functions(ctx: &SessionContext) {
-    // time_bucket(width, ts [, origin]) is the name time-series users know for date_bin.
-    let time_bucket = datafusion::functions::datetime::date_bin().as_ref().clone().with_aliases(["time_bucket"]);
-    ctx.register_udf(time_bucket);
+    for f in super::time_bucket::udfs() {
+        ctx.register_udf(f);
+    }
     ctx.register_udf(super::asof::marker_udf());
     ctx.register_udaf(super::m4::m4_udaf());
     ctx.register_udaf(super::ohlc::udaf());

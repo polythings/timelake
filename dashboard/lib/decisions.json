@@ -427,5 +427,18 @@
     "summary": "The hint is replaced only if it is unchanged, and only by a later number ([#600](https://github.com/polythings/timelake/pull/600)). It costs a single writer nothing, and no commit waits for it. Other engines can't be sent back to an old version by a late request any more.",
     "specs": [2, 3],
     "issues": [588, 589]
+  },
+  {
+    "number": 40,
+    "slug": "0040-local-days-from-utc-rollups",
+    "title": "Local days come from rollups in UTC",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "The zone and the start belong to the query. One rollup in UTC then serves sites with any zones and starts, a change of the start needs no new rollup, and the answer is the one of the raw rows. It costs up to 1.7 times a day in UTC, and a sixth to a ninth of reading the raw rows.",
+    "specs": [27, 48],
+    "issues": [596]
   }
 ]

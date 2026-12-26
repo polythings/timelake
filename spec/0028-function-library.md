@@ -3,16 +3,16 @@ number: 28
 title: Function library
 area: SQL functions
 status: in-progress
-updated: 2026-12-25
+updated: 2026-12-26
 versions: [0.1.0, 0.7.0, unreleased]
-related: [29, 30, 31, 33]
+related: [29, 30, 31, 33, 48]
 issues: [124, 125, 126, 127]
 ---
 
 # 28. Function library
 
-**In progress** · updated 2026-12-25 · versions 0.1.0, 0.7.0, unreleased · milestone: [Time-series SQL](milestones/time-series-sql.md)
-· related: [spec 29](0029-gap-filling.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md), [spec 33](0033-duckdb-extension.md)
+**In progress** · updated 2026-12-26 · versions 0.1.0, 0.7.0, unreleased · milestone: [Time-series SQL](milestones/time-series-sql.md)
+· related: [spec 29](0029-gap-filling.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md), [spec 33](0033-duckdb-extension.md), [spec 48](0048-local-days.md)
 
 ## Summary
 
@@ -28,7 +28,7 @@ Every function has a plain, descriptive name. Where pandas uses a different name
 
 | Category | Functions (pandas alias in brackets, where it differs) | Status |
 |----------|-----------|---|
-| Bucketing | `time_bucket`; `time_buckets(width, start, end [, origin])`, every bucket in a range (`date_range`) ([spec 29](0029-gap-filling.md)) | Built (fixed widths) |
+| Bucketing | `time_bucket`; `time_buckets(width, start, end [, origin])`, every bucket in a range (`date_range`) ([spec 29](0029-gap-filling.md)); both with a time zone and the start of the day, and `local_date` ([spec 48](0048-local-days.md)) | Built |
 | Gap filling | `forward_fill` (`ffill`), `backward_fill` (`bfill`), `interpolate` ([spec 29](0029-gap-filling.md)) | Built |
 | Time-weighted | `time_weighted_mean` (`forward_fill` or `linear`), `integral` ([spec 30](0030-signal-aggregates.md)). **Critical for IoT** because sampling is irregular | Built |
 | Changes | `counter_diff` and `counter_rate`, across counter resets ([spec 30](0030-signal-aggregates.md)) | Built |
@@ -87,3 +87,4 @@ Every function has a plain, descriptive name. Where pandas uses a different name
   can't read that form, so the word `ASOF` was taken out of the text, and the join looked up again by its position. The
   tokens get a `MATCH_CONDITION` instead now, which the parser reads. The word stays, so a join in a place that isn't
   handled is an error. Without keys, all rows are one series; that was a panic.
+- 2026-12-26: a time zone and the start of the day for `time_bucket` and `time_buckets`, and `local_date` (spec 48).

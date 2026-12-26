@@ -3,16 +3,16 @@ number: 29
 title: Time buckets and gap filling
 area: SQL functions
 status: done
-updated: 2026-10-19
+updated: 2026-12-26
 versions: [0.1.0, unreleased]
-related: [27, 28]
+related: [27, 28, 48]
 issues: [59]
 ---
 
 # 29. Time buckets and gap filling
 
-**Done** · updated 2026-10-19 · versions 0.1.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Time-series SQL](milestones/time-series-sql.md)
-· related: [spec 27](0027-rollups.md), [spec 28](0028-function-library.md)
+**Done** · updated 2026-12-26 · versions 0.1.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Time-series SQL](milestones/time-series-sql.md)
+· related: [spec 27](0027-rollups.md), [spec 28](0028-function-library.md), [spec 48](0048-local-days.md)
 
 ## Summary
 
@@ -23,12 +23,13 @@ lists every bucket of a range, empty ones included, to join readings against; an
 ## Design
 
 - **`time_bucket(width, time [, origin])`** (also `date_bin`): fixed widths; built in v0. Rollups group by it
-  ([spec 27](0027-rollups.md)). Calendar buckets (months), offsets and time zones are not built.
+  ([spec 27](0027-rollups.md)). With a time zone, days, months, and parts of a day on its clock are in
+  [spec 48](0048-local-days.md).
 - **`time_buckets(width, start, end [, origin])`** (pandas `date_range`): a table function returning one column,
   `bucket`, from the bucket holding `start` (aligned like `time_bucket`, to the Unix epoch or `origin`) to the last one
   starting before `end`. Arguments may be expressions (`now() - INTERVAL '1 day'`), folded before planning. At most
   10 million buckets, or `max-time-buckets` if it is set, a guard against a width typed in the wrong unit; months are
-  rejected. Joined against a grouped query, it keeps empty buckets, which a window function then fills:
+  rejected without a time zone. Joined against a grouped query, it keeps empty buckets, which a window function then fills:
   ```sql
   SELECT b.bucket, forward_fill(h.temp) OVER (ORDER BY b.bucket) AS temp
   FROM time_buckets(INTERVAL '1 hour', now() - INTERVAL '1 day', now()) b
@@ -52,3 +53,4 @@ lists every bucket of a range, empty ones included, to join readings against; an
 - 2026-10-12: `time_bucket` in v0
 - 2026-10-19: `time_buckets`, `forward_fill`, `backward_fill`, `interpolate`; moved from SPEC.md into spec 24, then
   into this spec when the specs were regrouped one per feature.
+- 2026-12-26: a time zone and the start of the day (spec 48).

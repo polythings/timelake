@@ -1,0 +1,32 @@
+=== main
+UTC days, 10 series      median  14.106 ms (13.693 to 14.560)
+UTC days, 1000 series    median  44.144 ms (43.275 to 45.167)
+newest rows              median   5.282 ms (5.072 to 5.477)
+=== pr
+UTC days, 10 series      median  14.022 ms (13.742 to 14.360)
+UTC days, 1000 series    median  44.500 ms (43.604 to 45.535)
+newest rows              median   5.595 ms (5.411 to 5.750)
+=== pr
+UTC days, 10 series      median  14.385 ms (14.100 to 14.671)
+UTC days, 1000 series    median  43.896 ms (43.079 to 45.108)
+newest rows              median   5.496 ms (5.313 to 5.651)
+=== main
+UTC days, 10 series      median  14.518 ms (14.153 to 14.879)
+UTC days, 1000 series    median  44.268 ms (43.241 to 45.513)
+newest rows              median   5.523 ms (5.229 to 5.761)
+=== main
+UTC days, 10 series      median  14.454 ms (14.166 to 14.745)
+UTC days, 1000 series    median  44.277 ms (43.465 to 45.289)
+newest rows              median   5.255 ms (5.061 to 5.466)
+=== pr
+UTC days, 10 series      median  14.145 ms (13.904 to 14.462)
+UTC days, 1000 series    median  46.272 ms (45.321 to 47.572)
+newest rows              median   5.661 ms (5.425 to 5.821)
+=== pr
+UTC days, 10 series      median  14.157 ms (13.829 to 14.410)
+UTC days, 1000 series    median  44.086 ms (43.224 to 45.080)
+newest rows              median   5.867 ms (5.578 to 6.248)
+=== main
+UTC days, 10 series      median  14.837 ms (14.440 to 15.533)
+UTC days, 1000 series    median  44.067 ms (43.101 to 45.448)
+newest rows              median   5.201 ms (4.969 to 5.453)

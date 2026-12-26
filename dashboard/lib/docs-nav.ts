@@ -143,6 +143,7 @@ export const DOCS_NAV: { title: string; items: DocsLink[] }[] = [
       { href: "/docs/recipes/buildings", label: "Buildings" },
       { href: "/docs/recipes/service-metrics", label: "Service metrics" },
       { href: "/docs/recipes/trades", label: "Trades and quotes" },
+      { href: "/docs/recipes/local-days", label: "Sites with their own day" },
       { href: "/docs/recipes/migrations", label: "From another database" },
     ],
   },

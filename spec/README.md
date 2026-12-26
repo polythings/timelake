@@ -54,7 +54,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 <!-- index:start -->
 
-47 specs: 19 done, 12 in progress, 16 planned. Milestones group them on the [roadmap](milestones/README.md).
+48 specs: 20 done, 12 in progress, 16 planned. Milestones group them on the [roadmap](milestones/README.md).
 
 ### Tables and storage
 
@@ -103,13 +103,14 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 25 | [Newest-first scans](0025-newest-first.md) | Done | 0.7.0, unreleased | 2026-12-24 |
 | 26 | [Scans in series order](0026-series-order.md) | Done | 0.7.0, unreleased | 2026-12-25 |
 | 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-26 |
+| 48 | [Days in a time zone](0048-local-days.md) | Done | unreleased | 2026-12-26 |
 
 ### SQL functions
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 28 | [Function library](0028-function-library.md) | In progress | 0.1.0, 0.7.0, unreleased | 2026-12-25 |
-| 29 | [Time buckets and gap filling](0029-gap-filling.md) | Done | 0.1.0, unreleased | 2026-10-19 |
+| 28 | [Function library](0028-function-library.md) | In progress | 0.1.0, 0.7.0, unreleased | 2026-12-26 |
+| 29 | [Time buckets and gap filling](0029-gap-filling.md) | Done | 0.1.0, unreleased | 2026-12-26 |
 | 30 | [Signal aggregates](0030-signal-aggregates.md) | Done | 0.7.0, unreleased | 2026-10-19 |
 | 31 | [Downsampling with m4](0031-m4.md) | Done | 0.7.0 | 2026-10-18 |
 

@@ -346,7 +346,7 @@
     "updated": "2026-12-26",
     "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A rollup is a Timelake table of aggregates per time bucket, defined in SQL, refreshed incrementally from the raw table's changed buckets, and used automatically by the reader with exact answers. Coarser queries and fewer keys are answered by re-aggregating a rollup, and wider rollups are computed from narrower ones.",
-    "related": [12, 28, 30, 31],
+    "related": [12, 28, 30, 31, 48],
     "issues": [15, 136, 616],
     "milestones": ["time-series-sql", "millions-of-series"]
   },
@@ -356,10 +356,10 @@
     "title": "Function library",
     "area": "SQL functions",
     "status": "in-progress",
-    "updated": "2026-12-25",
+    "updated": "2026-12-26",
     "versions": ["0.1.0", "0.7.0", "unreleased"],
     "summary": "Time-series SQL functions with descriptive names and pandas aliases: bucketing, gap filling, selection, statistics, quantiles, changes, time-weighted aggregates, downsampling, rolling windows. Functions with a design of their own have their own spec; the rest are listed here with their issues. Built so far: `time_bucket`, `time_buckets`, the fills, the signal aggregates, the gap aggregates, `m4`, and `first`, `last` and `value_at`.",
-    "related": [29, 30, 31, 33],
+    "related": [29, 30, 31, 33, 48],
     "issues": [124, 125, 126, 127],
     "milestones": ["time-series-sql"]
   },
@@ -369,10 +369,10 @@
     "title": "Time buckets and gap filling",
     "area": "SQL functions",
     "status": "done",
-    "updated": "2026-10-19",
+    "updated": "2026-12-26",
     "versions": ["0.1.0", "unreleased"],
     "summary": "`time_bucket` groups readings into fixed-width buckets; the table function `time_buckets(width, start, end [, origin])` lists every bucket of a range, empty ones included, to join readings against; and the window functions `forward_fill`, `backward_fill` and `interpolate` fill the empty ones. Together they give one row per bucket for charts and reports.",
-    "related": [27, 28],
+    "related": [27, 28, 48],
     "issues": [59],
     "milestones": ["v0", "time-series-sql"]
   },
@@ -609,5 +609,18 @@
     "related": [1, 2, 7, 9, 12, 13, 21, 24],
     "issues": [189, 190, 191, 193],
     "milestones": ["formats"]
+  },
+  {
+    "number": 48,
+    "slug": "0048-local-days",
+    "title": "Days in a time zone",
+    "area": "Reading",
+    "status": "done",
+    "updated": "2026-12-26",
+    "versions": ["unreleased"],
+    "summary": "A site's day often starts at a time of its own, such as 6:00 or 8:00, when the first shift begins, in its time zone, and has 23 or 25 hours when the clock changes. `time_bucket` takes a time zone and the start of the day for that, as constants or as columns of a table of sites, so that one query covers many sites. The answer comes from an ordinary rollup, such as an hourly one, if none of its buckets has rows of two of these days. No rollup per start of the day is needed, and a site can change its start.",
+    "related": [27, 28, 29],
+    "issues": [596],
+    "milestones": ["time-series-sql"]
   }
 ]

@@ -94,24 +94,32 @@ pub(crate) struct TimelakeProvider {
     routed: bool,
     /// Under a signal aggregate: how each series' rows come in time order ([`super::series_order`]).
     series_order: Option<Order>,
+    /// Plans don't know how many rows it has.
+    hides_size: bool,
 }
 
 impl TimelakeProvider {
     pub(super) fn data(table: Table) -> Self {
-        Self { table, kind: Kind::Data, routed: false, series_order: None }
+        Self { table, kind: Kind::Data, routed: false, series_order: None, hides_size: false }
     }
 
     pub(super) fn latest(table: Table) -> Self {
-        Self { table, kind: Kind::Latest, routed: false, series_order: None }
+        Self { table, kind: Kind::Latest, routed: false, series_order: None, hides_size: false }
     }
 
     pub(super) fn newest(table: Table, newest: Newest) -> Self {
-        Self { table, kind: Kind::Newest(newest), routed: false, series_order: None }
+        Self { table, kind: Kind::Newest(newest), routed: false, series_order: None, hides_size: false }
     }
 
     /// This scan, marked as dealt with by rollup routing.
     pub(super) fn routed(&self) -> Self {
         Self { routed: true, ..self.clone() }
+    }
+
+    /// This scan, of a size that plans don't know: a join then keeps its other side as the one to read first, and this one
+    /// isn't read at all if that has no rows.
+    pub(super) fn of_hidden_size(&self) -> Self {
+        Self { hides_size: true, ..self.clone() }
     }
 
     /// This scan, reading each series in time order as `order` says.
@@ -168,7 +176,7 @@ impl TimelakeProvider {
         limit: Option<usize>,
     ) -> DfResult<(Arc<dyn ExecutionPlan>, PlanCounters)> {
         keys_known(table)?;
-        let scan = Scan::new(table, state, projection, filters)?;
+        let scan = Scan { hides_size: self.hides_size, ..Scan::new(table, state, projection, filters)? };
         let plan = match self.kind {
             Kind::Latest => scan_latest(table, projection).await?,
             Kind::Data => scan.data(&table.files().await?, limit, self.series_order).await?,
@@ -211,6 +219,7 @@ struct Scan<'a> {
     opened: Arc<ScanFiles>,
     /// What planning it considered and skipped.
     counters: PlanCounters,
+    hides_size: bool,
 }
 
 /// How [`Scan::files`] spreads files over partitions.
@@ -275,7 +284,16 @@ impl<'a> Scan<'a> {
         let url = ObjectStoreUrl::parse(table.lake().storage().url())?;
         let used = used_columns(table, state, projection, filters);
         let opened = Arc::new(ScanFiles::new(state.runtime_env().object_store(&url)?, used));
-        Ok(Self { table, state, projection, filters, url, opened, counters: PlanCounters::default() })
+        Ok(Self {
+            table,
+            state,
+            projection,
+            filters,
+            url,
+            opened,
+            counters: PlanCounters::default(),
+            hides_size: false,
+        })
     }
 
     /// A scan of `files`, data files of `table`; with `series_order`, for a signal aggregate.
@@ -479,7 +497,7 @@ impl<'a> Scan<'a> {
         options.global.pushdown_filters = pushdown;
         options.global.reorder_filters = pushdown;
         let mut stats = Statistics::new_unknown(&schema);
-        stats.num_rows = Precision::Exact(usize::try_from(total_rows).unwrap_or(usize::MAX));
+        stats.num_rows = self.size(Precision::Exact, total_rows);
         let mut builder = self
             .parquet(ParquetSource::new(schema.clone()), options)
             .with_file_groups(groups)
@@ -503,6 +521,11 @@ impl<'a> Scan<'a> {
             builder = builder.with_expr_adapter(with_nested_casts(&schema, Some(split)));
         }
         Ok(DataSourceExec::from_data_source(builder.build()))
+    }
+
+    /// The number of rows for the optimizer.
+    fn size(&self, precision: fn(usize) -> Precision<usize>, rows: u64) -> Precision<usize> {
+        if self.hides_size { Precision::Absent } else { precision(usize::try_from(rows).unwrap_or(usize::MAX)) }
     }
 
     /// A scan of the table's store by `source` with `options`, which opens files with the footers read for it.
@@ -860,7 +883,7 @@ impl Ranked {
             source = source.with_predicate(state.create_physical_expr(predicate, &df_schema)?);
         }
         let mut stats = Statistics::new_unknown(&with_rank);
-        stats.num_rows = Precision::Inexact(usize::try_from(self.rows).unwrap_or(usize::MAX));
+        stats.num_rows = scan.size(Precision::Inexact, self.rows);
         let lists = scan.in_lists(filters);
         let groups = self
             .groups
@@ -957,6 +980,9 @@ impl TableProvider for TimelakeProvider {
     }
 
     fn statistics(&self) -> Option<Statistics> {
+        if self.hides_size {
+            return None;
+        }
         let rows = self.table.summary_value(summary::TOTAL_RECORDS)?.parse().ok()?;
         let mut s = Statistics::new_unknown(&self.table.schema());
         s.num_rows = Precision::Inexact(rows);

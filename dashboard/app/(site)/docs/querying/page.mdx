@@ -23,6 +23,50 @@ WHERE time >= now() - INTERVAL '1 day'
 GROUP BY 1, 2
 ```
 
+### Days in a time zone
+
+A site's day often starts at midnight in its own time zone, or at another time, such as 6:00. For that, `time_bucket` takes a time zone and the start of the day:
+
+```sql
+SELECT device_id, time_bucket(INTERVAL '1 day', time, 'America/Chicago', 360) AS day,   -- 360 minutes: 6:00
+       local_date(time, 'America/Chicago', 360) AS date, avg(temp), count(*)
+FROM iot.readings
+WHERE time >= now() - INTERVAL '30 days'
+GROUP BY 1, 2, 3
+```
+
+| Function | Gives |
+| --- | --- |
+| `time_bucket(width, time, zone [, day_start])` | when the bucket starts |
+| `local_date(time, zone [, day_start])` | the date on which the day of `time` starts |
+| `time_buckets(width, start, end, zone [, day_start])` | [every bucket of a range](#gap-filling) |
+
+- **The zone** is a name of the [IANA database](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones), such as `Europe/Berlin`.
+- **`day_start`** is a number of minutes after midnight, from 0 to 1439, or an interval such as `INTERVAL '7 hours'`. Without it, days start at midnight.
+- **Both can be columns** of a table of sites that the readings are joined with. Then each site has its own days in one query ([recipe](/docs/recipes/local-days)). A site without a zone or start has a null bucket. An unknown zone is an error that names it.
+
+A day lasts until the next one starts, so it has 23 or 25 hours when the clock changes. If the clock shows the start twice, the day begins at the first. If the change skips it, the day begins that much later: one that starts at 2:30 begins at 3:30 on that day.
+
+The width is a number of days, a number of months, or a part of a day that divides 24 hours. Parts of a day count from its start: `INTERVAL '8 hours'` with a start of 360 gives shifts from 6:00, 14:00, and 22:00.
+
+**Weeks start on Mondays with a time zone, and on Thursdays without one:**
+
+```console
+$ timelake sql "
+    SELECT time_bucket(INTERVAL '7 days', t, 'UTC') AS with_zone, time_bucket(INTERVAL '7 days', t) AS without_zone,
+           time_bucket(INTERVAL '7 days', t, TIMESTAMP '2000-01-03') AS from_a_monday
+    FROM (VALUES (TIMESTAMP '2026-03-11 12:00:00')) AS v(t)"
++---------------------+---------------------+---------------------+
+| with_zone           | without_zone        | from_a_monday       |
++---------------------+---------------------+---------------------+
+| 2026-03-09T00:00:00 | 2026-03-05T00:00:00 | 2026-03-09T00:00:00 |
++---------------------+---------------------+---------------------+
+```
+
+Without a zone, buckets are aligned to 1 January 1970, which was a Thursday. Rollups are stored so.
+
+These days are read from an [hourly rollup](/docs/rollups#days-in-a-time-zone), or a narrower one, if there is one that fits.
+
 ## Time-weighted averages, integrals and counters
 
 Sensors report at irregular times, so a plain `avg` over-weights the moments with many readings, and a plain
@@ -215,7 +259,8 @@ ORDER BY minute
 
 `GROUP BY time_bucket(…)` gives no row for a bucket without readings. `time_buckets(width, start, end [, origin])` is
 a table of every bucket in a range, aligned like `time_bucket`, to join the readings against; `start` and `end` can
-be expressions such as `now() - INTERVAL '1 day'`. Window functions then fill the empty buckets:
+be expressions such as `now() - INTERVAL '1 day'`. With a [time zone](#days-in-a-time-zone) instead of an origin, and
+the start of the day, these are the buckets on that clock. Window functions then fill the empty buckets:
 
 | Function | Fills a null with |
 |---|---|
@@ -267,7 +312,7 @@ A file with NaN in a float column is never skipped by that column, since the bou
 A query sorted by time, newest first, with a limit (`ORDER BY time DESC LIMIT 100`) reads the newest time partition
 first and older ones only while they can still hold one of the rows asked for (setting `newest-first`). On 30 days of
 the industrial benchmark, the 100 newest readings before a past time took 38 ms instead of 298 ms. The newest buckets
-of a `GROUP BY time_bucket(…)` sorted by the bucket (`ORDER BY bucket DESC LIMIT 5`) work the same way: the
+of a `GROUP BY time_bucket(…)` without a time zone, sorted by the bucket (`ORDER BY bucket DESC LIMIT 5`) work the same way: the
 TSBS DevOps query for the last five minutes' maximum took 115 ms instead of 254 ms. Further sort columns
 (`ORDER BY time DESC, device LIMIT 100`) read no more than the time alone, and put rows of the same time in a fixed
 order.

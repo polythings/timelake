@@ -314,7 +314,8 @@ async fn a_key_that_a_filter_fixes_counts_as_grouped_by() {
     )
     .await;
 
-    // The filter, whether it leaves one series, and whether it is one on columns that it fixes.
+    // The filter, whether it leaves one series, and whether it is one on columns that it fixes. With buckets, the rows that
+    // other filters by the series key keep are merged, but not into first and last values.
     let filters = [
         ("device = 3 AND sensor = 'a'", true, true),
         ("sensor IN ('b') AND 3 = device", true, true),
@@ -326,7 +327,7 @@ async fn a_key_that_a_filter_fixes_counts_as_grouped_by() {
     for (filter, one_series, fixed) in filters {
         for width in ["1 hour", "1 day"] {
             for (aggregates, routable) in
-                [("last_value(value ORDER BY time), first(time, value)", one_series), ("max(value), count(*)", fixed)]
+                [("last_value(value ORDER BY time), first(time, value)", one_series), ("max(value), count(*)", true)]
             {
                 let sql = format!(
                     "SELECT time_bucket(INTERVAL '{width}', time) AS b, 1 AS one, {aggregates} FROM iot.r
@@ -336,7 +337,7 @@ async fn a_key_that_a_filter_fixes_counts_as_grouped_by() {
                 assert_eq!(answer(&s, &sql).await, answer(&unrouted, &sql).await, "{sql}");
             }
         }
-        // Without buckets.
+        // Without buckets, the rollup's rows of several series aren't merged.
         let sql = format!("SELECT max(value), count(*) FROM iot.r WHERE {filter}");
         assert_eq!(reads_rollup(&s, &sql).await, fixed, "{sql}");
         assert_eq!(answer(&s, &sql).await, answer(&unrouted, &sql).await, "{sql}");

@@ -22,15 +22,18 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
-use datafusion::prelude::{DataFrame, SessionConfig};
+use datafusion::prelude::{DataFrame, SessionConfig, lit};
 use futures::StreamExt;
 use tokio::time::Instant;
 
+use super::BUCKET;
+use super::clock::ClockBuckets;
 use super::dedup::time_span;
 use super::provider::{Kind, TimelakeProvider, scan_under};
-use super::rollup::{bucket, unalias};
+use super::rollup::{bucket, is_time, unalias};
 use super::route::time_bounds;
 use super::settings::session;
+use super::time_bucket::{ClockCall, constant};
 use crate::error::{Error, Result};
 use crate::property;
 
@@ -307,11 +310,12 @@ pub(super) async fn check_time_buckets(plan: &LogicalPlan, options: &ConfigOptio
     for b in bucketed {
         let n = b.count(max).await?;
         if n > max {
+            let count = if matches!(b.buckets, Buckets::Fixed { .. }) { format!("up to {n} ") } else { String::new() };
             return Err(Error::LimitExceeded(format!(
-                "the query groups {} into up to {n} time buckets of {:?}, more than timelake.max_time_buckets, {max}. \
+                "the query groups {} into {count}time buckets of {}, more than timelake.max_time_buckets, {max}. \
                  Use wider buckets or a shorter time range, or raise the setting (0, the default: no cap)",
                 b.provider.table().name(),
-                Duration::from_micros(b.width.unsigned_abs())
+                b.buckets
             )));
         }
     }
@@ -321,17 +325,67 @@ pub(super) async fn check_time_buckets(plan: &LogicalPlan, options: &ConfigOptio
 /// An aggregation of a table's rows by time bucket.
 struct Bucketed {
     provider: TimelakeProvider,
-    /// The width of the buckets and where one of them starts, and the inclusive bounds the query's filters put on the
-    /// time, in microseconds.
-    width: i64,
-    origin: i64,
+    buckets: Buckets,
+    /// The inclusive bounds the query's filters put on the time, in microseconds.
     from: i64,
     to: i64,
 }
 
+enum Buckets {
+    /// Their width and where one of them starts, in microseconds.
+    Fixed {
+        width: i64,
+        origin: i64,
+    },
+    Clock(ClockBuckets),
+}
+
+impl Buckets {
+    /// Grouped by several widths, a query has at least as many groups as the narrowest one has buckets.
+    fn narrowest(groups: &[Expr], time: &str) -> Option<Self> {
+        let groups = || groups.iter().filter(|e| !is_of_rollup(e));
+        if let Some((width, origin)) = groups().filter_map(|e| bucket(e, time)).min_by_key(|(width, _)| *width) {
+            let origin = i64::try_from(origin.div_euclid(1000)).unwrap_or(0);
+            return Some(Self::Fixed { width, origin });
+        }
+        let clocks = groups().filter_map(ClockCall::of).filter(|c| is_time(c.time, time));
+        // Clocks that differ from row to row have about as many buckets each as UTC has.
+        let clocks = clocks.filter_map(|c| constant(c.width, c.clock).or_else(|| constant(c.width, &[lit("UTC")])));
+        clocks.min_by_key(|c| c.width).map(Self::Clock)
+    }
+
+    /// How many have a time in `from..=to`. On a clock they are counted one by one, and not further than to one more than
+    /// `enough`: without a filter, the time ends in the year 294247.
+    fn within(&self, from: i64, to: i64, enough: u64) -> u64 {
+        if to < from {
+            return 0;
+        }
+        match self {
+            Self::Fixed { width, origin } => {
+                let bucket = |t: i64| t.saturating_sub(*origin).div_euclid(*width);
+                bucket(to).abs_diff(bucket(from)).saturating_add(1)
+            }
+            // `None` is for times that no clock shows, as without a filter.
+            Self::Clock(clock) => {
+                let enough = usize::try_from(enough).unwrap_or(usize::MAX);
+                let starts = clock.starts(from, to.saturating_add(1), enough);
+                starts.map_or(u64::MAX, |starts| u64::try_from(starts.len()).unwrap_or(u64::MAX))
+            }
+        }
+    }
+}
+
+impl fmt::Display for Buckets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fixed { width, .. } => write!(f, "{:?}", Duration::from_micros(width.unsigned_abs())),
+            Self::Clock(clock) => write!(f, "{}", clock.width),
+        }
+    }
+}
+
 impl Bucketed {
-    /// The buckets of `a`, unless it can't have more than `max`. Grouped by several widths, it has at least as many
-    /// groups as the narrowest one has buckets.
+    /// The buckets of `a`, unless it can't have more than `max`.
     fn read(a: &Aggregate, max: u64) -> DfResult<Option<Self>> {
         let mut groups: Vec<Expr> = grouping_set_to_exprlist(&a.group_expr)?.into_iter().cloned().collect();
         let mut filters = vec![];
@@ -357,18 +411,17 @@ impl Bucketed {
             Kind::Newest(_) | Kind::Data => {}
         }
         let Some(time) = &provider.table().contract().time_column else { return Ok(None) };
-        let narrowest = groups.iter().filter_map(|e| bucket(e, time)).min_by_key(|(width, _)| *width);
-        let Some((width, origin)) = narrowest else { return Ok(None) };
-        let origin = i64::try_from(origin.div_euclid(1000)).unwrap_or(0);
+        let Some(buckets) = Buckets::narrowest(&groups, time) else { return Ok(None) };
         let bounds = filters.iter().chain(&scan.filters).filter_map(|f| time_bounds(f, time));
         let (from, to) = bounds.fold((i64::MIN, i64::MAX), |(from, to), (lo, hi)| (from.max(lo), to.min(hi)));
-        Ok(Some(Self { provider: provider.clone(), width, origin, from, to }))
+        Ok(Some(Self { provider: provider.clone(), buckets, from, to }))
     }
 
     /// At most how many buckets there are: those of the time the files read span, and no more than their rows. Stops
-    /// at an estimate of `enough` or less, before looking at the files if it can.
+    /// at an estimate of `enough` or less, before looking at the files if it can. If there are more, those on a clock
+    /// aren't all counted.
     async fn count(&self, enough: u64) -> Result<u64> {
-        let filtered = self.buckets(self.from, self.to);
+        let filtered = self.buckets.within(self.from, self.to, enough);
         if filtered <= enough {
             return Ok(filtered);
         }
@@ -382,14 +435,13 @@ impl Bucketed {
             (first, last) = (first.min(lo), last.max(hi));
             rows += file.data_file.record_count();
         }
-        Ok(self.buckets(first.max(self.from), last.min(self.to)).min(rows))
+        Ok(self.buckets.within(first.max(self.from), last.min(self.to), enough).min(rows))
     }
+}
 
-    /// The buckets with a time in `from..=to`.
-    fn buckets(&self, from: i64, to: i64) -> u64 {
-        let bucket = |t: i64| t.saturating_sub(self.origin).div_euclid(self.width);
-        if to < from { 0 } else { bucket(to).abs_diff(bucket(from)).saturating_add(1) }
-    }
+/// Whether `e` is a rollup's bucket, which routing added: the query's own buckets are wider.
+fn is_of_rollup(e: &Expr) -> bool {
+    matches!(e, Expr::Alias(alias) if alias.name == BUCKET)
 }
 
 /// `e`, which is over the output of `p`, over the input of `p` instead.
@@ -406,8 +458,10 @@ fn below(e: &Expr, p: &Projection) -> Option<Expr> {
 
 #[cfg(test)]
 mod tests {
+    use datafusion::common::ScalarValue;
     use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
+    use super::super::clock::Width;
     use super::*;
     use crate::testing::{
         T0, answer, assert_rows_once, batch, faulty_lake, in_partitions, no_maintenance, opts, readings, reopen, schema,
@@ -427,6 +481,19 @@ mod tests {
             Err(Error::LimitExceeded(m)) => m,
             other => panic!("not stopped by a limit: {other:?}"),
         }
+    }
+
+    /// A query for the last days has no upper bound, and isn't counted up to the year 9999.
+    #[test]
+    fn buckets_on_a_clock_are_counted_as_far_as_needed() {
+        let width = Width::of(&ScalarValue::new_interval_mdn(0, 0, 900_000_000_000)).unwrap();
+        let clock = constant(width, &[lit("America/Chicago"), lit(360i64)]).unwrap();
+        let buckets = Buckets::Clock(clock);
+        assert_eq!(buckets.within(T0, i64::MAX, 1000), 1001);
+        assert_eq!(buckets.within(T0, T0 + 3_600_000_000 - 1, 1000), 4);
+        assert_eq!(buckets.within(i64::MIN, T0, 1000), u64::MAX);
+        let fixed = Buckets::Fixed { width: 900_000_000, origin: 0 };
+        assert_eq!(fixed.within(0, 86_400_000_000 - 1, 10), 96);
     }
 
     #[tokio::test]
