@@ -2,6 +2,7 @@
 #   compat  every case of `timebench compat`: this version and the last release on the same tables (bench/README.md,
 #           "Beside the last release"). CI runs a few of them for each pull request.
 #   wheel   how large the published Linux wheels would be, before publish.yml refuses one in the middle of a release.
+#   histories  made-up histories of processes that read a Kinesis stream. CI runs the first ones for each pull request.
 name: Weekly checks
 
 # Not on the full hour, when GitHub starts scheduled workflows late or skips them.
@@ -79,3 +80,22 @@ jobs:
       - name: Size when installed, and the code by crate
         shell: bash # with pipefail
         run: python scripts/wheel_size.py dist/*.whl | tee -a "$GITHUB_STEP_SUMMARY"
+
+  histories:
+    name: Histories of a Kinesis input
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: 2 # there is much to run, and debug assertions stay on
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install   # from rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked -p timelake-ingest --lib --no-run
+      # Others each week. The last one that a failed test prints is the one that failed: FIRST=<n> HISTORIES=1.
+      - name: Made-up histories of processes that end, shards that split, and records that expire
+        run: |
+          seq 0 3 | xargs -P 4 -I{} sh -c 'FIRST=$(( (GITHUB_RUN_NUMBER * 4 + {}) * 2500 )) HISTORIES=2500 \
+            cargo test --locked -p timelake-ingest --lib whatever_'
