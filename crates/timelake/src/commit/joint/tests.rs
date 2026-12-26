@@ -544,9 +544,8 @@ async fn a_table_that_cannot_be_written_any_more() {
         metadata["default-spec-id"] = json!(1);
         metadata["last-partition-id"] = json!(1001);
     };
-    let changes: [(&str, fn(&mut Value)); 2] =
-        [("upgrade Timelake", newer_format), ("it is partitioned by", other_partitions)];
-    for (says, change) in changes {
+    for (says, newer) in [("upgrade Timelake", true), ("it is partitioned by", false)] {
+        let change = |metadata: &mut Value| if newer { newer_format(metadata) } else { other_partitions(metadata) };
         for race in [false, true] {
             let mut line = Line::new(opts()).await;
             for device in 1..4 {
@@ -563,7 +562,7 @@ async fn a_table_that_cannot_be_written_any_more() {
                 change_metadata(&line.table, change).await;
                 // This process sees it, so the commit begins there. Before 1.0, a newer format can't be read either.
                 let seen = line.table.lake().table("iot.r").await.map(|table| table.version());
-                assert_eq!(seen.is_ok(), says != "upgrade Timelake", "{seen:?}");
+                assert_eq!(seen.is_ok(), !newer, "{seen:?}");
             }
             let (store, done) = line.go().await;
             for done in &done {
