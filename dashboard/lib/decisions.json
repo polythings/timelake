@@ -457,13 +457,13 @@
   {
     "number": 47,
     "slug": "0047-footers-in-turns",
-    "title": "A scan reads 32 footers at a time, and has a share of the block cache",
+    "title": "The queries of a lake read 32 footers at a time",
     "status": "accepted",
     "supersededBy": null,
     "decided": "2026-12-26",
     "confidence": "medium",
     "rawData": "all",
-    "summary": "The queries of a lake read at most 32 footers at the same time, and each scan has half of the block cache's budget. Together that takes the export from 0.86 to 0.64 s, its slowest run from 5.2 to 0.7 s, its memory from 467 to 245 MiB, and its requests from 846 to 596. 32 has the same median as 48 to 96 and the smallest spread. More files at once than partitions gains nothing once the footers are limited, so that isn't built. Ranges are still merged up to 1 MiB apart: the time is the same, and in the same region requests cost money and bytes don't.",
+    "summary": "The queries of a lake read at most 32 footers at the same time (`timelake_footer_reads`). 32 has about the same median as 48 to 96, the smallest spread, and is at least as good with 1 and 2 processors. One limit for all queries and one for each scan differ by less than the spread, so there is one for all, which also holds with many queries.",
     "specs": [22],
     "issues": [636, 671]
   },

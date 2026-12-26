@@ -132,7 +132,7 @@ adapter opened the table anew for each commit, which no writer would do.
 
 Why Timelake stores more than DuckLake on TSBS IoT: [stored-bytes.md](stored-bytes.md).
 
-## Footers in turns, and a share of the cache for each scan (#671, #636)
+## Footers in turns (#671)
 
 An export of one customer from 365 files on S3. The setup and the conclusions are in
 [record 47](../../../../spec/decisions/0047-footers-in-turns.md). "First byte" is the time until a request was answered, "segments sent again" and
@@ -143,5 +143,9 @@ An export of one customer from 365 files on S3. The setup and the conclusions ar
   limit.
 - [`distance.txt`](runs/footers/distance.txt): ranges up to 16 KiB, 64 KiB, 256 KiB, or 1 MiB apart in one request ("gap"), with 8, 32, and 64
   partitions, 7 runs, medians.
+- [`one-processor.txt`](runs/footers/one-processor.txt), [`two-processors.txt`](runs/footers/two-processors.txt): the same export with fewer
+  processors, 12 runs.
+- [`four-queries.txt`](runs/footers/four-queries.txt), [`four-queries-2-processors.txt`](runs/footers/four-queries-2-processors.txt): four such exports
+  at once in one process, 20 and 8 runs. "for all" is one limit for the lake, "for each scan" one for each.
 - [`partitions.txt`](runs/footers/partitions.txt): with 64 partitions instead of 32, 60 runs. This build didn't log requests, so its "errors 0"
   says nothing.

@@ -3,9 +3,10 @@
 Measurements for the steps of the performance plan ([the milestone "Fast first queries on object storage"](../../spec/milestones/fast-first-queries.md)), newest first. Each step is
 measured from a laptop (M1 Pro) over the internet, against the numbers before it.
 
-## Footers in turns, and a share of the cache for each scan (2026-12-26, #671, #636)
+## Footers in turns (2026-12-26, #671)
 
-Decision: in ([record 47](../../spec/decisions/0047-footers-in-turns.md) has the setup, the other ways, and what is open). An export of one
+Decision: a limit of 32 is in, and a share of the block cache for each scan isn't: it slowed down four equal queries ([record
+47](../../spec/decisions/0047-footers-in-turns.md) has the setup, that case, and the other ways). An export of one
 customer from 365 files on S3 (c8gd.2xlarge in the same region, 40 new processes for each case, in turns):
 
 | Case | p50, s | p95 | Max | CPU, s | Peak, MiB | GETs | Segments sent again, all runs |
