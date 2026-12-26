@@ -293,11 +293,13 @@ struct Slow {
     waits: std::sync::atomic::AtomicBool,
     held: tokio::sync::Notify,
     go_on: tokio::sync::Notify,
+    appends: AtomicUsize,
 }
 
 #[async_trait]
 impl EventLog for Slow {
     async fn append(&self, id: &str, rows: &[RecordBatch]) -> Result<bool, AppendError> {
+        self.appends.fetch_add(1, Ordering::SeqCst);
         if self.waits.swap(false, Ordering::SeqCst) {
             self.held.notify_one();
             self.go_on.notified().await;
@@ -307,6 +309,7 @@ impl EventLog for Slow {
 }
 
 /// The clock's look has read the state, and writes the events of before. Meanwhile, rows come with which a wait begins.
+/// They wait for that look, and don't write the same events once more.
 #[tokio::test]
 async fn a_look_that_takes_long_forgets_no_deadline() {
     let mut kind = Kind::new(&format!("{HIGH}, {{name: r, {ANSWER}}}")).await;
@@ -321,12 +324,15 @@ async fn a_look_that_takes_long_forgets_no_deadline() {
     let two = kind.batch(&[row(2, "a", 90.0)]);
     let rows = async {
         slow.held.notified().await;
-        rules.look(&rules.journal, WHOLE, &two, &[], now).await.unwrap();
+        let mut look = std::pin::pin!(rules.look(&rules.journal, WHOLE, &two, &[], now));
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut look).await.is_err());
         slow.go_on.notify_one();
+        look.await.unwrap();
     };
     let (clock, ()) = futures::join!(rules.look(&rules.journal, WHOLE, &[], &[], now), rows);
     clock.unwrap();
     assert!(!slow.waits.load(Ordering::SeqCst));
+    assert_eq!(slow.appends.load(Ordering::SeqCst), 1);
     assert!(lock(&rules.due).contains_key(WHOLE));
 }
 

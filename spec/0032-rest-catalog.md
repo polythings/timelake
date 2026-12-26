@@ -204,11 +204,48 @@ as after any other commit.
   again. So requirements always hold for the version that the new one is built on.
 - **An unknown outcome is never 409**, since engines delete their files after that. If the store's answer is lost, the
   version is read back. If that fails too, the answer is 500 `CommitStateUnknownException`. Every other error means that
-  nothing was committed: 503 if object storage doesn't answer.
+  nothing was committed.
+- **If object storage doesn't answer**, that is 503, but 500 `CommitStateUnknownException` for a commit with snapshots,
+  since the same commit can be on its way in a request that the client gave up before. No client is worse off:
+
+  | | After 409 | After 500 | After 503 |
+  |---|---|---|---|
+  | Iceberg for Java 1.12 | tries again on the newest version, up to 4 times, then deletes its files | looks for its snapshot, else `CommitStateUnknownException`; keeps its files | the same as after 500; sends the request again only if there is a `Retry-After`, which the catalog doesn't send |
+  | Iceberg for Java 1.10, creating a table | `AlreadyExistsException`; keeps its files | `ServiceFailureException`; keeps its files | `ServiceUnavailableException`; deletes its files |
+  | PyIceberg 0.12 | tries again on the newest version, up to 4 times, then deletes its manifests | `CommitStateUnknownException`; keeps its files | `ServiceUnavailableError`; keeps its files |
+  | DuckDB 2.0 | tries again on the newest version, up to 4 times, then deletes its files | an error; keeps its files | the same as after 500 |
 - **A repeated commit** of a client whose answer was lost is answered as done if its snapshots, with the same files, are
   in the table.
+- **If the snapshots aren't there any more,** their rows can be: later snapshots have the files, or the table was dropped
+  since without its files. After a 404 the client would delete them, and after a 409 it would add them once more. So as
+  with a commit that creates a table, every error of a commit with snapshots goes through one place, which first finds
+  out whether they ever were in the table. If they may have been, the answer is 500 `CommitStateUnknownException`.
+- **How that can be told:** a table gives each sequence number to one snapshot only. If another snapshot has the number,
+  or the table hasn't got that far, the commit was never in the table. That is so in an ordinary lost race, for which the
+  version that the commit failed on is enough: no request more.
+- **If the snapshot with that number has expired**, times that the store gave tell: those of the client's manifest list
+  and manifest, and that of the newest metadata file that is older than both, by more than 10 seconds. If that version
+  already had the number, somebody else had got it before the client wrote its files, so the commit was never there. This
+  is an engine that has had the table open for longer than its snapshots are kept (`snapshot-retention`,
+  `max-snapshots`). It gets 409, as for any lost race. Iceberg for Java then appends to the newest version. PyIceberg
+  can't try again without the snapshot that it began with, and says so. It costs five requests, only in this case.
+- **Where the metadata files don't go back that far**, the answer is 500. Its text says to load the table again, look for
+  the rows, and write them again if they aren't there. An expiry leaves the 20 metadata files before the newest
+  (`write.metadata.previous-versions-max`), which are 20 seconds of a table that gets a commit each second. So the 10
+  seconds can't be a minute.
+- **This relies on the store's clocks.** If those of a store of one's own are further apart than 10 seconds, a commit that
+  was there can be answered with 409. The client then adds its rows once more, or deletes files that the table needs.
+- **A table that was dropped** without its files is looked up in its last version
+  ([spec 3](0003-object-store-catalog.md)). A commit with snapshots that doesn't say which table it is for
+  (`assert-table-uuid`) is held to that before it is committed, too: it could be of the dropped table, and no other one
+  may have its files.
 - **Moving `main`** takes `assert-ref-snapshot-id`, or new snapshots that go on from the current one. Without either, a
   careless client could drop another writer's commit: 400 or 409.
+- **Replacing all rows**, with a snapshot that has no parent (`CREATE OR REPLACE TABLE … AS SELECT` in some engines), takes
+  `assert-ref-snapshot-id` as well, and is 400 without it, since trying again can't help. The old rows are out of the
+  table then, as after a rollback to before its first snapshot: batches that brought them are written if they are sent
+  again, by their IDs and by their numbers, `latest` has the new rows, and rollups start over. The layout has to stay, as
+  in any other commit.
 - **The table was dropped** meanwhile: 404. If there is another one under its name, that one isn't touched: 409.
 - A commit runs to its end when the client hangs up.
 
@@ -314,7 +351,6 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
 - [#129](https://github.com/polythings/timelake/issues/129) timelake-catalog: an Iceberg REST catalog service
 - [#502](https://github.com/polythings/timelake/issues/502) Compare a commit's manifest list with its parent's: what it
   leaves out, and manifests of other snapshots, aren't noticed
-- [#503](https://github.com/polythings/timelake/issues/503) A repeated commit whose snapshot has expired gets 409
 - [#500](https://github.com/polythings/timelake/issues/500) Taking back a table that was dropped without its files
 - [#481](https://github.com/polythings/timelake/issues/481) Maintenance: build the last-value index again after another
   engine's commit
@@ -334,3 +370,8 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
   would then keep everybody from creating it. Also considered: checking at the commit that the files are there. A drop
   that has listed them, and is slow, deletes them after that.
 - 2026-12-25: an engine's expiry keeps the IDs of batches, and its rollback the state of ingestions (#558).
+- 2026-12-25: a repeated commit is never told that it failed if its rows may be in the table (#503). Considered: looking
+  for its data files in the table's snapshots. That costs reading their manifests, and once a compaction has replaced
+  the files, a 409 would make the engine add them again, so that the rows are there twice. Also considered: a record of
+  the expired snapshots and their numbers, beside that of batch IDs. Every expiry would write one, and every writer would
+  have to know of it. The times of the files are there anyway.

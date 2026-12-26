@@ -587,6 +587,7 @@ impl Rules {
     pub(crate) async fn prepare(&self, part: &str) -> Result<(), AppendError> {
         let mut refused = 0;
         loop {
+            let held = self.journal.hold(part).await;
             let mut known = self.journal.read(part).await?;
             if known.state != State::default() {
                 self.journal.keep(part, known);
@@ -599,7 +600,9 @@ impl Rules {
             Box::pin(self.look_at_newest(&in_force, &gated, (part, &[], false), state, now, &mut found)).await?;
             drop(gated);
             let events = self.finish(&in_force, part, &mut known.state, &mut found).map_err(timelake::Error::from)?;
-            if self.journal.write(part, known, events).await? {
+            let is_stored = self.journal.write(part, known, events).await?;
+            drop(held);
+            if is_stored {
                 self.publish(part).await?;
                 break;
             }
@@ -688,6 +691,7 @@ impl Rules {
 
     /// Goes on from the state that `journal` has of `part`.
     async fn look_from(&self, journal: &Journal, part: &str, look: Look<'_>) -> Result<Looked, AppendError> {
+        let _held = journal.hold(part).await;
         let Read { mut known, mut in_force, before, found: mut changes } =
             self.read(journal, part, look.rows, look.now).await?;
         let old_files = before.files();
@@ -989,6 +993,7 @@ impl Rules {
             }
         }
         for (part, mut names) in left {
+            let _held = self.journal.hold(&part).await;
             let is_known = self.journal.number(&part) > 0;
             let known = self.journal.read(&part).await?;
             let files = known.state.whole.files();
@@ -1039,6 +1044,7 @@ impl Rules {
     pub(crate) async fn sweep(&self, from: i64) -> Result<Option<Table>, AppendError> {
         let mut refused = 0;
         loop {
+            let held = self.journal.hold(MISSING).await;
             let now = Utc::now().timestamp_micros();
             let Read { mut known, in_force, before, mut found } = self.read(&self.journal, MISSING, &[], now).await?;
             // After the state, which would be about a newer version of the table otherwise. A query takes one that
@@ -1058,7 +1064,9 @@ impl Rules {
                     return Ok(None);
                 }
                 let events = self.finish(&in_force, MISSING, &mut known.state, &mut found);
-                if self.journal.write(MISSING, known, events.map_err(timelake::Error::from)?).await? {
+                let is_stored = self.journal.write(MISSING, known, events.map_err(timelake::Error::from)?).await?;
+                drop(held);
+                if is_stored {
                     self.count_dropped(found.dropped);
                     self.publish(MISSING).await?;
                     return Ok(None);
@@ -1085,9 +1093,11 @@ impl Rules {
             if events.is_empty() && is_same && (&known.state.series, &known.state.groups) == (&state.0, &state.1) {
                 self.journal.keep(MISSING, known);
             } else if self.journal.write(MISSING, known, events).await? {
+                drop(held);
                 self.count_dropped(found.dropped);
                 self.publish(MISSING).await?;
             } else {
+                drop(held);
                 again(MISSING, &mut refused).await?;
                 continue;
             }

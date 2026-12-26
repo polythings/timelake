@@ -158,7 +158,7 @@ struct Process {
 impl Process {
     async fn start(served: &Served, config: Config, decoder: Option<Counts>) -> Self {
         let inputs = config.inputs.clone();
-        let pipeline = Pipeline::open(config).await.unwrap();
+        let pipeline = Box::pin(Pipeline::open(config)).await.unwrap();
         let [InputConfig::Kinesis(kinesis), ..] = &inputs[..] else { panic!("{inputs:?}") };
         let mut reader = KinesisReader::new(&pipeline, kinesis.clone()).unwrap();
         let api = Api::new("plant", Some("eu-west-1"), kinesis.endpoint.as_deref()).unwrap();
@@ -310,12 +310,12 @@ async fn a_rollback_does_not_read_the_stream_again() {
         let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
         lake.table("iot.r").await.unwrap()
     };
-    let first = Box::pin(read(1, 1)).await;
-    let second = Box::pin(read(2, 2)).await;
+    let first = read(1, 1).await;
+    let second = read(2, 2).await;
     assert_eq!([&first, &second].map(|table| table.batch_number("p/plant")), [Some(1), Some(2)]);
     let back = second.rollback(first.current_snapshot().unwrap().snapshot_id()).await.unwrap();
     assert_eq!(back.batch_number("p/plant"), Some(1));
-    let third = Box::pin(read(3, 3)).await;
+    let third = read(3, 3).await;
     assert_eq!(third.batch_number("p/plant"), Some(3));
     assert_eq!(rows(&dir, "SELECT CAST(value AS INT) FROM iot.r ORDER BY 1").await, ["1", "3"]);
 }
