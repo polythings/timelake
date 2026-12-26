@@ -5,6 +5,7 @@
 //! everything that arrived before it is committed. So it is read once, and only one at a time is so large.
 //! Those behind it keep their shares meanwhile.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError, mpsc};
 
 use tokio::sync::oneshot;
@@ -20,6 +21,7 @@ pub(crate) struct Room {
     /// What it may take before its turn.
     share: usize,
     state: Mutex<State>,
+    exceeded: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -33,8 +35,21 @@ impl Room {
     /// Room for one of `batches` that are read at the same time, and who gives it its turn.
     pub(crate) fn one_of(batches: usize, limit: usize) -> (Self, Turn) {
         let (ask, asks) = oneshot::channel();
-        let room = Self { limit, share: limit / batches.max(1), state: Mutex::new(State::Shared(ask)) };
+        let state = Mutex::new(State::Shared(ask));
+        let room = Self { limit, share: limit / batches.max(1), state, exceeded: AtomicBool::new(false) };
         (room, Turn { asks: Some(asks), waits: None })
+    }
+
+    /// Whether the batch may take `bytes`, whenever it has its turn.
+    pub(crate) fn allows(&self, bytes: usize) -> bool {
+        let allows = bytes <= self.limit;
+        self.exceeded.fetch_or(!allows, Ordering::Relaxed);
+        allows
+    }
+
+    /// Whether the batch wanted more than it may take.
+    pub(crate) fn exceeded(&self) -> bool {
+        self.exceeded.load(Ordering::Relaxed)
     }
 
     /// Returns once the batch may take `bytes`, which are no more than the limit. This can hold up the

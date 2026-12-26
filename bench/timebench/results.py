@@ -22,6 +22,13 @@ INGESTED = "ingested"
 MAINTAINED = "maintained"
 """The checkpoint after each system's maintenance: the last one."""
 
+CLOCK = 2
+"""What the time of a query covers, as a run's header says it, so that older runs stay apart.
+
+1 (until 2026-12-25): also the check of the answer, and importing what that needs, for every reader but Timelake's
+command line (#560). 2: from sending the query until its whole answer is in the client's memory, for all.
+"""
+
 
 class SystemMeta(TypedDict):
     """A system as a run describes it: its title, and its readers, its own first (``System.title``, ``readers``)."""
@@ -79,6 +86,8 @@ class RunRecord(TypedDict, total=False):
     concurrency: list[int]
     """Client counts of the concurrency phase (absent: none)."""
     concurrency_seconds: float
+    clock: int
+    """What the time of a query covers (``CLOCK``); absent in runs before 2026-12-26, which count as 1."""
     imported: str
     """For runs converted from the older result files: where they came from."""
 
@@ -93,6 +102,8 @@ class EndRecord(TypedDict, total=False):
     """Queries whose row counts differ between readers (should be none)."""
     wrong: list[str]
     """Answers that differ from the reference system's (``checkpoint/query: system+reader``)."""
+    loaded_while_timed: list[str]
+    """Times that include loading a Python module (``checkpoint/query: system+reader``), so they are too high."""
 
 
 class QueryRecord(TypedDict, total=False):
@@ -115,10 +126,16 @@ class QueryRecord(TypedDict, total=False):
     status: str
     """``ok``, ``error``, ``timeout``, or ``skipped`` (it timed out at an earlier checkpoint)."""
     error: str
+    server: str
+    """For a query that ran into the time limit: what its server said of it, before its client was stopped."""
     times: list[float]
     """Seconds per run: the first run, then the repeats."""
     rows: int | None
     setup_s: float
+    """Opening the reader before the first run, not part of its time: connecting, and what the reader does to know its
+    tables."""
+    setup_requests: int
+    """S3 requests of the process outside its runs: what opening the reader took."""
     requests: list[int]
     """S3 requests per run (through the counting proxy)."""
     bytes: list[int]
@@ -137,6 +154,8 @@ class QueryRecord(TypedDict, total=False):
     """The first value of the result, for probes (the newest timestamp a reader sees, in epoch seconds)."""
     sums: list[float | None]
     """Per result column, the sum of its values (timestamps in epoch seconds; None for text): the answer's check."""
+    loaded_while_timed: list[str]
+    """Python modules that a run loaded inside its time (absent: none, as it should be): the times are too high."""
     correct: bool
     """Whether the answer matches the reference system's (absent when the run has no reference)."""
     usd: float

@@ -91,6 +91,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timelake-ingest` reads records that are inside a JSON message: in an envelope (`decode.envelope`), as AWS IoT Core
   rules make them, also as base64 and compressed, and in an array next to the fields they share (`decode.records`). A
   rejected one is a dead letter by itself, with what was around it.
+- `timelake-ingest` reads Amazon Kinesis data streams ([docs](https://timelake.dev/docs/ingestion/kinesis)): all shards,
+  also while they are split and merged, with the records of a partition key in order. How far it has read is in files
+  next to the table, so it needs no other service. After a crash it goes on with the batch that was on its way, however
+  long that takes, and a second process can take over. As long as the stream still has the records, nothing is lost, and
+  rows are written twice only in [two cases](https://timelake.dev/docs/ingestion/kinesis#when-rows-are-written-twice).
+  Records that the stream had deleted before they were read are reported.
 - `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
   told to stop, it commits what it holds and answers the requests that wait for it.
 - Rules in `timelake-ingest` ([docs](https://timelake.dev/docs/ingestion#rules)): a value over or under a limit with
@@ -108,10 +114,14 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog.
   It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
   Engines list, load, create, and drop namespaces and tables through it, and commit to tables, while Timelake's own
-  writers commit to the same bucket. A commit after which Timelake couldn't read or write the table is refused with the
-  reason, such as one with row-level deletes. The program listens on this machine only unless told otherwise, and needs
-  a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines reach it. In the
-  repository, not on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+  writers commit to the same bucket. A client that has a table's newest version isn't sent it again (`If-None-Match`,
+  which DuckDB uses), and `--max-age` saves the look for a newer version. A commit after which Timelake couldn't read or
+  write the table is refused with the reason, such as one with row-level deletes. An engine is told that its commit
+  failed only if no table needs the files that it wrote, also when a proxy sends the commit twice. If an engine expires
+  snapshots, the table still knows their batches, so one that is sent again isn't written twice. The program listens on
+  this machine only unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or
+  `--allow-anonymous` where other machines reach it. In the repository, not on crates.io yet ([spec
+  32](https://timelake.dev/spec/0032-rest-catalog)).
 - A table can be dropped without its files, as `DROP TABLE` in most engines does, and they ask the REST catalog for it:
   `timelake drop --keep-files`, `drop_table(…, keep_files=True)` in Python, and `Lake::drop_table_keeping_files` in Rust.
   A new table under the name has nothing to do with the files, and `timelake drop` deletes them, before or after
@@ -121,7 +131,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `Lake::time_series_metadata` makes the first metadata of a table out of an Iceberg schema and properties, and
   `Lake::create_table_from_metadata` creates a table with it, also with a first snapshot. `Lake::reserve_table`
   reserves its place before its files are written, so that a drop beside it is noticed, and `Lake::check_reservation`
-  says whether a missing file is one that such a drop has deleted.
+  says whether a missing file is one that such a drop has deleted. `Table::gave_number_before` says whether a snapshot
+  can't have been in the table, also if the one with its number has expired, and `Lake::kept_tables` returns the tables
+  that were dropped under a name without their files.
   `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.
 - `timelake import` and `append` say how many rows the table's `retention` dropped after their commits, and how to keep
   them ([#477](https://github.com/polythings/timelake/issues/477)). A load of old data into a table with a retention
@@ -198,6 +210,24 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- Rollups: 0.7.0 could give the first or last value of the wrong series for a query over several, such as
+  `last_value(temp ORDER BY time)` grouped by `time_bucket` alone, if the rollup is per series: it doesn't tell which of
+  them read last within a bucket. Such queries read the raw rows now, which takes longer. A query for one series (`WHERE
+  device = 3`) reads the rollup, now also if it doesn't group by the device, and with any aggregate. In the small
+  industrial benchmark, a 30-day trend of one tag reads 1.1 MB in 5 requests that way, and 4.3 MB in 8 before. A rollup
+  of first or last values that groups by fewer columns than another rollup of the same table can have wrong values
+  stored. Drop all such rollups of the table first, then create them again: a rollup is computed from a narrower one if
+  it can be.
+- The version hint of a slow writer could replace that of a newer commit by another process, until the table's next
+  commit ([#588](https://github.com/polythings/timelake/issues/588)). Timelake's readers noticed, but DuckDB read the
+  older version, without the newest rows. The hint is now written only if it hasn't changed since this process wrote or
+  read it, which takes one more GET for a commit after one of another process. The WebAssembly writer still has this fault
+  ([#589](https://github.com/polythings/timelake/issues/589)).
+- A `decimal` column compared with a number such as `1234567.89` missed equal rows without an error, with `=`, `IN`, and
+  `BETWEEN`, and `>` found a row that is equal ([#541](https://github.com/polythings/timelake/issues/541)). Such a number
+  is a `double` for DataFusion, whose cast to a decimal has other last digits. It's now compared as it's written, up to
+  15 digits. Computed numbers, and columns that are `double`, still need a `CAST`
+  ([docs](https://timelake.dev/docs/querying#decimals)).
 - If another program deleted the last-value index and the head, which Iceberg's metadata doesn't name, every append failed
   from then on, and so did queries for the newest rows. Both go on now. The append says so (`index_deleted`, in
   TypeScript `indexDeleted`), and the queries read the data files until `timelake maintain` has built an index
@@ -679,6 +709,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Benchmarks: concurrent dashboard clients start together once all have opened their readers, so queries per second
   counts clients that overlap. A/B reader settings apply to probes and dashboard clients too, not only the measured
   queries.
+- Benchmarks: every query was timed too long but those of Timelake's command line, which favoured Timelake: the time
+  included a check of the answer, and in many first runs the loading of a Python library. The clock now covers sending a
+  query and taking its whole answer, for every reader, and the published times up to then are marked (#560).
+- Benchmarks: InfluxDB is asked over Arrow Flight. Over HTTP, some of its queries now and then got no answer. The
+  published runs in which that may have made a query run into the time limit are marked (#560).
+- Benchmarks: if a query runs into the time limit, the run records what InfluxDB's server says of it: still running, or
+  ended after how long. A client that hangs no longer looks like a slow server. The other servers follow (#581).
 - Benchmarks: ClickHouse's answer to TSBS IoT `avg-daily-driving-session` is right; the query relied on `lead` giving
   NULL at a series' edge, which ClickHouse doesn't. QuestDB commits reuse one client instead of connecting each time.
   S3 Tables maintenance that never compacted is an error, not ok. Lance's maintenance on the local S3 target goes
@@ -835,6 +872,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   seconds instead of 12. The median rises if there are more commits than the table takes, since each waits for its turn: from
   0.1 seconds to 0.7 with those 8, and from 0.9 to 2.7 with 32 writers that each append once a second. Nothing changes
   with one writer per process. The new storage option `timelake_commit_queue=off` turns the queue off.
+- The newest rows of some series come from the last-value index, as those of all series do, and no longer from a scan:
+  `ROW_NUMBER() OVER (PARTITION BY <series key> ORDER BY time DESC) = 1` over a table with filters on the series key, a
+  join with a list of series, or a lower bound for the time (`time >= now() - INTERVAL '2 hours'`). The same for
+  `ORDER BY time DESC LIMIT 1` with a join or a lower bound (#618).
 - With several writers on a table, one append does the maintenance that is due. Before, each writer merged the same files
   at the same time, and one of the merges could be committed. If the append whose turn it is fails or its process ends,
   another one takes over after 16 appends or 10 minutes. Nothing changes with one writer. On S3 with 8 writers that
@@ -883,11 +924,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Compaction no longer rewrites partitions past the retention.
 - `REFRESH MATERIALIZED ROLLUP` returns `rows_skipped`, and maintenance reports `rollup_rows_skipped`: rows a rollup will
   never have, because retention dropped them, or the rest of their bucket, first.
-- The Python wheels no longer contain symbol names, so the installed package is about 55 MB smaller (Linux on arm64: 188 →
-  133 MB), and the backtrace of a crash has no function names; its message still says where it happened. Creating
-  tables, appending, and maintenance work without pyarrow, which is now tested and documented: with `pip install
-  --no-deps timelake arro3-core arro3-io` a function that writes takes about 162 MB and fits in a zip-deployed AWS Lambda
-  function (250 MB) (#98).
+- The installed Python package takes 109 MB on Linux for x86_64, and 96 MB for arm64; 0.7.0's took 199 and 188 MB. The
+  wheels no longer contain symbol names, so the backtrace of a crash has no function names (its message still says where
+  it happened), and releases no longer have several copies of a generic function (#552). Creating tables, appending, and
+  maintenance work without pyarrow, which is now tested and documented: with `pip install --no-deps timelake arro3-core
+  arro3-io` a function that writes takes about 144 MB on x86_64 and 126 MB on arm64, and fits in a zip-deployed AWS
+  Lambda function (250 MB) (#98).
 - The WASM reader and the writer for JavaScript runtimes read and write Iceberg manifests, manifest lists and table
   metadata through [lakekit](https://github.com/polythings/lakekit), a separate project for table formats without I/O of
   their own, and both writers, the engine's included, take a data file's Iceberg statistics from it. The files they

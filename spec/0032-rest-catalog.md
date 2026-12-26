@@ -5,22 +5,22 @@ area: Integrations
 status: in-progress
 updated: 2026-12-25
 versions: [unreleased]
-related: [2, 3, 27, 34, 35]
+related: [2, 3, 7, 27, 34, 35]
 issues: [129]
 ---
 
 # 32. REST catalog
 
 **In progress** · updated 2026-12-25 · versions unreleased · milestones: [Any engine can attach](milestones/any-engine.md), [Technical preview](milestones/technical-preview.md)
-· related: [spec 2](0002-commits.md), [spec 3](0003-object-store-catalog.md), [spec 27](0027-rollups.md), [spec 34](0034-snowflake.md), [spec 35](0035-multitenancy.md)
+· related: [spec 2](0002-commits.md), [spec 3](0003-object-store-catalog.md), [spec 7](0007-table-head.md), [spec 27](0027-rollups.md), [spec 34](0034-snowflake.md), [spec 35](0035-multitenancy.md)
 
 ## Summary
 
 `timelake-catalog`, an Iceberg REST catalog that is optional and can scale to zero, so Snowflake, Trino, Athena and
 Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans
 with Timelake's indexes. Built: the part of the API for reading and changing tables, as a library and a program over the
-object-store catalog ([spec 3](0003-object-store-catalog.md)). To come: a metadata cache, commit queueing, scan
-planning, and commit events.
+object-store catalog ([spec 3](0003-object-store-catalog.md)), with the metadata of tables cached. To come: commit
+queueing, scan planning, and commit events.
 
 ## Design
 
@@ -91,15 +91,15 @@ Timelake's tables can be registered there, with the reduced capabilities in the 
 ### The REST API
 
 The crate `timelake-catalog` has `Catalog`, a method per operation over a `Lake`, `router`, the API as an `axum` router to
-call in-process or to put into another server, and `serve`, which serves it (below). It keeps no state, so any number of
-them can serve one warehouse, next to writers that commit to the bucket directly: every request looks at the bucket, as
-any other Timelake process does.
+call in-process or to put into another server, and `serve`, which serves it (below). It keeps no state but copies in
+memory, so any number of them can serve one warehouse, next to writers that commit to the bucket directly: every request
+looks at the bucket, as any other Timelake process does, unless it is told not to (below).
 
 | Served | Not served, and what a client is told |
 |---|---|
 | The configuration, with the list of endpoints and no settings. A `warehouse` other than the catalog's is 400 | |
 | Namespaces: list, load, exists, create with properties, drop | A namespace inside one: 404, and 400 when it is created. Changing the properties: 406 |
-| Tables: list, load, exists. `snapshots=refs` leaves out snapshots that no branch or tag names | `If-None-Match`: ignored, the whole table is sent |
+| Tables: list, load, exists. `snapshots=refs` leaves out snapshots that no branch or tag names. A client that has the newest version is told so (`If-None-Match`) | |
 | | Paging of lists: `pageToken` is ignored, and the answer is always complete, as the API allows |
 | Commits to a table, also as a transaction over one | A transaction over several tables: 406. It would take one place that has every table's version |
 | | Idempotency keys: not offered. A repeated commit is recognized by its snapshots |
@@ -116,6 +116,24 @@ any other Timelake process does.
   key and the signature. Only its error code is kept.
 - **Names from a path are checked** against what a table's name can be before they become a path in the bucket. A name
   that no table can have is 404.
+
+### Loading a table again
+
+A table's metadata is loaded more often than anything else, by some engines for every query, and it grows with the
+number of snapshots. There are three copies of it that a load can use:
+
+- **The engine's, in the catalog's memory.** A load asks the bucket whether there is a newer version, and reads metadata
+  only if there is, from the head if it can ([spec 7](0007-table-head.md)).
+- **The client's.** The answers that have a table (load, create, commit) name it in the `ETag` header, by its UUID,
+  version, and time, and by whether it has all snapshots. A client that sends the name back (`If-None-Match`) gets 304
+  without a body as long as it is the newest version. The name is the same from every catalog of a warehouse. DuckDB does
+  so; PyIceberg 0.12 doesn't.
+- **The catalog's, without a look at the bucket,** for as long as `--max-age` says (`Catalog::with_max_age`). It is 0 by
+  default, so what is committed or dropped is there at the next request. With `10s`, a load or an existence check within
+  10 seconds of the last look costs no request to the bucket, and others' commits and drops are seen up to 10 seconds
+  later. With more than one catalog behind an address, that holds for what a client did through another one, too.
+  Commits, creates, and drops always start from the newest version, and what this catalog saw or did is there at once: a
+  client whose commit was refused finds the version that it has to build on.
 
 ### Namespaces
 
@@ -173,11 +191,22 @@ for `CREATE TABLE … AS SELECT`, and PyIceberg for `create_table_transaction`.
   400. Properties that Timelake would have set, and that the client leaves out, are added.
 - **If there is a table by then**, the commit is 409 `CommitFailedException`. If it is the client's own, from the same
   request before (it has the UUID that the client assigned), the answer is that table. If that no longer has the snapshot,
-  it is 500 `CommitStateUnknownException`, as newer snapshots can have the files. If it was dropped since, 404.
+  it is 500 `CommitStateUnknownException`, as newer snapshots can have the files. If it was dropped with its files, 404.
+  If another table was in the way and is gone by the time of the answer, the catalog tries again from the start.
 - **A client that is told that its commit failed deletes its files.** So if its own table was there and was dropped
   without its files, the answer is 500 `CommitStateUnknownException`, to the first request and to a repeated one, also
   if there is another table under the name by then. An answer of 404 or 409 is right only if no version of any table
   refers to the files, but for those that a drop is deleting.
+- **Whatever the error is**, the catalog looks for the client's table before it passes the error on, since the client may
+  have sent the commit twice at once, as a proxy does that repeats a request. The other request can create the table at
+  any moment, and somebody can drop it then, or the namespace, too. If object storage doesn't say, the answer is 500
+  `CommitStateUnknownException` and not 503.
+- **What this doesn't cover:** one of the two requests is told that there is another table, or that the namespace isn't
+  there, so the client deletes its files. That table is dropped without its files, or somebody creates the namespace
+  again. Then the other request, which is still under way, creates the client's table without them. Reading it is an
+  error, not wrong rows, and nobody else's files are lost. The first request can't take back the reservation: a marker
+  above the other client's table would drop that. Ending requests that take longer than a client waits would make it
+  rarer.
 
 ### Commits
 
@@ -193,11 +222,48 @@ as after any other commit.
   again. So requirements always hold for the version that the new one is built on.
 - **An unknown outcome is never 409**, since engines delete their files after that. If the store's answer is lost, the
   version is read back. If that fails too, the answer is 500 `CommitStateUnknownException`. Every other error means that
-  nothing was committed: 503 if object storage doesn't answer.
+  nothing was committed.
+- **If object storage doesn't answer**, that is 503, but 500 `CommitStateUnknownException` for a commit with snapshots,
+  since the same commit can be on its way in a request that the client gave up before. No client is worse off:
+
+  | | After 409 | After 500 | After 503 |
+  |---|---|---|---|
+  | Iceberg for Java 1.12 | tries again on the newest version, up to 4 times, then deletes its files | looks for its snapshot, else `CommitStateUnknownException`; keeps its files | the same as after 500; sends the request again only if there is a `Retry-After`, which the catalog doesn't send |
+  | Iceberg for Java 1.10, creating a table | `AlreadyExistsException`; keeps its files | `ServiceFailureException`; keeps its files | `ServiceUnavailableException`; deletes its files |
+  | PyIceberg 0.12 | tries again on the newest version, up to 4 times, then deletes its manifests | `CommitStateUnknownException`; keeps its files | `ServiceUnavailableError`; keeps its files |
+  | DuckDB 2.0 | tries again on the newest version, up to 4 times, then deletes its files | an error; keeps its files | the same as after 500 |
 - **A repeated commit** of a client whose answer was lost is answered as done if its snapshots, with the same files, are
   in the table.
+- **If the snapshots aren't there any more,** their rows can be: later snapshots have the files, or the table was dropped
+  since without its files. After a 404 the client would delete them, and after a 409 it would add them once more. So as
+  with a commit that creates a table, every error of a commit with snapshots goes through one place, which first finds
+  out whether they ever were in the table. If they may have been, the answer is 500 `CommitStateUnknownException`.
+- **How that can be told:** a table gives each sequence number to one snapshot only. If another snapshot has the number,
+  or the table hasn't got that far, the commit was never in the table. That is so in an ordinary lost race, for which the
+  version that the commit failed on is enough: no request more.
+- **If the snapshot with that number has expired**, times that the store gave tell: those of the client's manifest list
+  and manifest, and that of the newest metadata file that is older than both, by more than 10 seconds. If that version
+  already had the number, somebody else had got it before the client wrote its files, so the commit was never there. This
+  is an engine that has had the table open for longer than its snapshots are kept (`snapshot-retention`,
+  `max-snapshots`). It gets 409, as for any lost race. Iceberg for Java then appends to the newest version. PyIceberg
+  can't try again without the snapshot that it began with, and says so. It costs five requests, only in this case.
+- **Where the metadata files don't go back that far**, the answer is 500. Its text says to load the table again, look for
+  the rows, and write them again if they aren't there. An expiry leaves the 20 metadata files before the newest
+  (`write.metadata.previous-versions-max`), which are 20 seconds of a table that gets a commit each second. So the 10
+  seconds can't be a minute.
+- **This relies on the store's clocks.** If those of a store of one's own are further apart than 10 seconds, a commit that
+  was there can be answered with 409. The client then adds its rows once more, or deletes files that the table needs.
+- **A table that was dropped** without its files is looked up in its last version
+  ([spec 3](0003-object-store-catalog.md)). A commit with snapshots that doesn't say which table it is for
+  (`assert-table-uuid`) is held to that before it is committed, too: it could be of the dropped table, and no other one
+  may have its files.
 - **Moving `main`** takes `assert-ref-snapshot-id`, or new snapshots that go on from the current one. Without either, a
   careless client could drop another writer's commit: 400 or 409.
+- **Replacing all rows**, with a snapshot that has no parent (`CREATE OR REPLACE TABLE … AS SELECT` in some engines), takes
+  `assert-ref-snapshot-id` as well, and is 400 without it, since trying again can't help. The old rows are out of the
+  table then, as after a rollback to before its first snapshot: batches that brought them are written if they are sent
+  again, by their IDs and by their numbers, `latest` has the new rows, and rollups start over. The layout has to stay, as
+  in any other commit.
 - **The table was dropped** meanwhile: 404. If there is another one under its name, that one isn't touched: 409.
 - A commit runs to its end when the client hangs up.
 
@@ -234,6 +300,18 @@ counts, not the latest commit.
 snapshot has no last-value index ([spec 6](0006-last-value-index.md)), and Timelake's appends start none, since it would
 lack the engine's rows. So queries for the newest row of each series stay right, and read the data files for it, which is
 slower. `timelake maintain` builds an index again.
+
+**After an engine's expiry or rollback** the table knows its batches as after Timelake's own
+([spec 2](0002-commits.md)): a batch that is sent again isn't written twice, and one whose rows a rollback took out is
+written. An engine doesn't know the properties that say so, so the catalog adds them to its commit:
+
+- which snapshots are out of the history (`timelake.rolled-back`), if snapshots go or `main` goes back;
+- the state of the ingestions that the version had to which `main` goes back (`timelake.ingest-state`);
+- the record of batch IDs (`timelake.batch-id-record`), with the IDs of the snapshots that go.
+
+Files of batch IDs and last-value indexes that only those snapshots had are put on the list of a later expiry by
+Timelake, since the engine doesn't know them. Data files and manifests are the engine's to delete. Spark does it in the
+same command. PyIceberg doesn't, and Timelake doesn't look for them.
 
 ### Dropping tables
 
@@ -291,9 +369,7 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
 - [#129](https://github.com/polythings/timelake/issues/129) timelake-catalog: an Iceberg REST catalog service
 - [#502](https://github.com/polythings/timelake/issues/502) Compare a commit's manifest list with its parent's: what it
   leaves out, and manifests of other snapshots, aren't noticed
-- [#503](https://github.com/polythings/timelake/issues/503) A repeated commit whose snapshot has expired gets 409
 - [#500](https://github.com/polythings/timelake/issues/500) Taking back a table that was dropped without its files
-- [#558](https://github.com/polythings/timelake/issues/558) An expiry by another engine forgets batch IDs
 - [#481](https://github.com/polythings/timelake/issues/481) Maintenance: build the last-value index again after another
   engine's commit
 
@@ -311,3 +387,11 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
   commit names for the table's own. Those of a second client that is about to create the table, or of one that gave up,
   would then keep everybody from creating it. Also considered: checking at the commit that the files are there. A drop
   that has listed them, and is slow, deletes them after that.
+- 2026-12-25: an engine's expiry keeps the IDs of batches, and its rollback the state of ingestions (#558).
+- 2026-12-25: a repeated commit is never told that it failed if its rows may be in the table (#503). Considered: looking
+  for its data files in the table's snapshots. That costs reading their manifests, and once a compaction has replaced
+  the files, a 409 would make the engine add them again, so that the rows are there twice. Also considered: a record of
+  the expired snapshots and their numbers, beside that of batch IDs. Every expiry would write one, and every writer would
+  have to know of it. The times of the files are there anyway.
+- 2026-12-25: `ETag` and `If-None-Match`, and `--max-age`. Considered: a cache of the catalog's own. The engine has one,
+  which its commits keep up to date.

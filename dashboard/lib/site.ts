@@ -11,3 +11,7 @@ export const LICENSE_URL = `${REPO_URL}/blob/main/LICENSE`
 
 /** Where the timebench page says which first runs its harness measured too long, and why. */
 export const TOO_LONG_HREF = "/benchmarks/timebench#too-long"
+/** Where it says what a time covers for each reader. */
+export const WHAT_IS_TIMED_HREF = "/benchmarks/timebench#clock"
+/** Where it says what the change of the clock alone does to the times. */
+export const CLOCK_EFFECT_HREF = "/benchmarks/timebench#clock-effect"

@@ -6,22 +6,29 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use chrono::TimeDelta;
 use futures::future::BoxFuture;
 use iceberg::spec::{
-    NestedFieldRef, NullOrder, PartitionField, PrimitiveType, Schema, SortDirection, TableMetadata,
+    NestedFieldRef, NullOrder, PartitionField, PrimitiveType, Schema, Snapshot, SortDirection, TableMetadata,
     TableMetadataBuilder, Transform, Type,
 };
 use object_store::ObjectStore;
+use timelake_format::layout::{metadata_prefix, metadata_uri, metadata_version};
 use timelake_format::settings::{self, Level};
 use timelake_format::{Contract, FormatError, INGEST_TIME_COLUMN};
 
 use crate::commit::publish_retrying;
 use crate::error::{Error, Result};
 use crate::lake::{Lake, metadata_of, with_key_ids};
+use crate::maintain::with_own_records;
 use crate::storage::{Storage, base_of};
 use crate::table::{Table, column_history};
 use crate::warehouse::Warehouse;
 use crate::{TableName, TableOptions, property, rollup};
+
+/// How far the clocks can be apart by which a store gives two files their times. S3 gives whole seconds. Of a table that
+/// gets a commit each second, an expiry leaves about 20 seconds of versions, and the oldest has to be older than this.
+const CLOCKS_AGREE: TimeDelta = TimeDelta::seconds(10);
 
 impl Lake {
     /// Opens (or initializes) a warehouse at `location`, a URL such as `memory://name/warehouse`, on a store that the
@@ -228,6 +235,35 @@ impl Table {
         self.next_metadata()
     }
 
+    /// Whether the table had given the sequence number of `snapshot` to another one before the files of `snapshot` were
+    /// written. Then `snapshot` was never in the table, also if the one with its number has expired. `false` if nothing
+    /// tells any more.
+    ///
+    /// It goes by the times that the store gave the files: those of `snapshot`, and the metadata file of a version. A
+    /// version with `snapshot` is written after both its manifest list and its manifest. So a version that is older than
+    /// both doesn't have it, and one that is older than only one of them may: a client can send a file again.
+    pub async fn gave_number_before(&self, snapshot: &Snapshot) -> Result<bool> {
+        let (storage, number) = (self.lake().storage(), snapshot.sequence_number());
+        let list = match self.lake().manifest_list(snapshot.manifest_list(), self.metadata().format_version()).await {
+            Err(Error::NotFound(_)) => return Ok(false),
+            list => list?,
+        };
+        let own = list.iter().find(|m| m.added_snapshot_id == snapshot.snapshot_id());
+        let Some(own) = own else { return Ok(false) };
+        let files = [snapshot.manifest_list(), &own.manifest_path].map(|uri| storage.last_modified(uri));
+        let written = futures::future::try_join_all(files).await?;
+        let Some(written) = written.into_iter().collect::<Option<Vec<_>>>() else { return Ok(false) };
+        let Some(written) = written.into_iter().min() else { return Ok(false) };
+        let versions = storage.list_prefix_all(&metadata_prefix(self.location())).await?.into_iter();
+        let older = versions.filter(|file| written - file.last_modified > CLOCKS_AGREE);
+        // The newest one that is older has the highest number.
+        let Some(version) = older.filter_map(|file| metadata_version(&file.uri)).max() else { return Ok(false) };
+        let file = storage.read_opt(&metadata_uri(self.location(), version)).await?;
+        // The marker of a table that was dropped before this one isn't metadata.
+        let metadata = file.and_then(|file| serde_json::from_slice::<TableMetadata>(&file).ok());
+        Ok(metadata.is_some_and(|m| m.uuid() == self.metadata().uuid() && m.last_sequence_number() >= number))
+    }
+
     /// Commits the metadata that `next` makes of the table's newest version, for example with a snapshot whose files
     /// another engine wrote. `next` is asked again, about a newer version, each time another writer commits first.
     /// [`ControlFlow::Break`] commits nothing, and its reason is returned with the version that `next` looked at.
@@ -235,6 +271,9 @@ impl Table {
     /// Settings are held to the rules of [`Table::set_properties`], and the key columns must still be there. If they
     /// aren't, this is an error, and nothing is written. Whether the snapshots have files that Timelake can read is for
     /// the caller to check.
+    ///
+    /// If it has fewer snapshots than before, or goes back to an earlier one, the table gets the same records as after an
+    /// expiry and a rollback of Timelake's own: it still knows which batches it has.
     ///
     /// [`Error::CommitUnknown`] means that the metadata may be in the table, so nothing it references may be deleted.
     /// After any other error it isn't there.
@@ -253,6 +292,7 @@ impl Table {
                     }
                     ControlFlow::Continue(metadata) => {
                         check(base, &metadata).await?;
+                        let metadata = with_own_records(base, metadata).await?;
                         let same_rows = metadata.current_snapshot_id() == base.metadata().current_snapshot_id();
                         let files = base.known_files().filter(|_| same_rows).cloned();
                         Ok(Some((metadata, files, ())))

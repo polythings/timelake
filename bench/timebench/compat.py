@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 from timebench import BENCH, DATA, compat_changes, compat_retention, meta
 from timebench.compat_changes import SEQUENCE, Change, Columns, Readings
 from timebench.compat_retention import History
-from timebench.process import CheckError, Process, python, side_by_side
+from timebench.process import CheckError, Process, UnfinishedError, python, side_by_side
 from timebench.s3_memory import BUCKET, Bucket, Gate, Server
 
 if TYPE_CHECKING:
@@ -1478,6 +1478,7 @@ class Case:
         """Does what the order says, until a write fails."""
         began = time.monotonic()
         self.cases.bucket.restore({})
+        self.cases.gate.reset()  # it keeps every request with its body until then
         self.cases.use(self.result.head)
         for line in ORDERS[self.result.order]:
             who, steps = line.split(": ")
@@ -1991,17 +1992,23 @@ def main(options: Options, out: Path | None = None) -> bool:
     print(f"main {meta.build(meta.library(options.engine))}")
     if options.release:
         print(f"release {options.version} {meta.build(meta.library(options.release / 'python'))}")
-    for kind, done in run(options):
-        results += done
-        wrong = sum(bool(r.wrong) for r in done)
-        checks, seconds = sum(r.checks for r in done), sum(r.seconds for r in done)
-        print(f"{kind:16} {len(done):3} cases, {checks:5} answers, {wrong} wrong, in {seconds:.0f} s", flush=True)
+    unfinished: dict[str, str] = {}
+    try:
+        for kind, done in run(options):
+            results += done
+            wrong = sum(bool(r.wrong) for r in done)
+            checks, seconds = sum(r.checks for r in done), sum(r.seconds for r in done)
+            print(f"{kind:16} {len(done):3} cases, {checks:5} answers, {wrong} wrong, in {seconds:.0f} s", flush=True)
+    except UnfinishedError as e:
+        unfinished = e.groups
     if out:
         out.write_text("".join(json.dumps(asdict(r)) + "\n" for r in results))
     wrong, known = sum(bool(r.wrong) for r in results), sum(len(r.problems) > len(r.wrong) for r in results)
     ran = f"{len(results)} cases, {wrong} wrong, {known} with a known issue, in {time.monotonic() - began:.0f} s"
     print(f"\n{summary(results)}\n\n{ran}")
-    fixed = gone(results) if options.complete else []
+    for kind, why in unfinished.items():
+        print(f"NOT FINISHED {kind}: {why}")
+    fixed = gone(results) if options.complete and not unfinished else []
     for k in fixed:
         print(f"#{k.issue} ({k.about}) no longer shows: if it is fixed, take it out of KNOWN, or give it a release")
-    return bool(results) and not wrong and not fixed
+    return bool(results) and not (wrong or fixed or unfinished)

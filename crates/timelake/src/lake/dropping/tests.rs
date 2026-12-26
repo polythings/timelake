@@ -324,6 +324,45 @@ async fn kept_files_are_enough_to_take_the_table_back() {
     }
 }
 
+/// The tables that were dropped without their files, in the last version that each had, until a drop deletes the files. A
+/// table that is there isn't one of them, nor is a place that is only reserved.
+#[tokio::test]
+async fn which_tables_are_kept() {
+    let (lake, store) = faulty_lake();
+    let kept = async || -> Vec<(String, Option<i64>)> {
+        let kept = reopen(&store).kept_tables(&"iot.r".try_into().unwrap()).await.unwrap();
+        kept.into_iter().map(|m| (m.uuid().to_string(), m.current_snapshot_id())).collect()
+    };
+    let last = |table: &Table| (uuid(table), table.metadata().current_snapshot_id());
+    assert_eq!(kept().await, []);
+    let first = table_with(&lake, opts(), 0..4).await;
+    assert_eq!(kept().await, []);
+    lake.drop_table_keeping_files("iot.r").await.unwrap();
+    assert_eq!(kept().await, [last(&first)]);
+    lake.reserve_table(&"iot.r".try_into().unwrap(), uuid::Uuid::new_v4()).await.unwrap();
+    assert_eq!(kept().await, [last(&first)]);
+    let second = table_with(&lake, opts(), 10..12).await;
+    assert_eq!(kept().await, [last(&first)]);
+    lake.drop_table_keeping_files("iot.r").await.unwrap();
+    assert_eq!(kept().await, [last(&first), last(&second)]);
+    let third = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    lake.drop_table_keeping_files("iot.r").await.unwrap();
+    assert_eq!(kept().await, [last(&first), last(&second), last(&third)]);
+
+    // Somebody has deleted what a table can't be without: it isn't passed over.
+    let without = store.fork();
+    let uri = metadata_uri(LOCATION, second.version());
+    reopen(&without).storage().delete(&uri).await.unwrap();
+    for version in (first.version() + 3)..second.version() {
+        reopen(&without).storage().delete(&metadata_uri(LOCATION, version)).await.unwrap();
+    }
+    let found = reopen(&without).kept_tables(&"iot.r".try_into().unwrap()).await;
+    assert!(matches!(found, Err(Error::Invalid(_))), "{found:?}");
+
+    lake.drop_table("iot.r").await.unwrap();
+    assert_eq!(kept().await, []);
+}
+
 /// A drop that keeps the files is cut short at any of its requests: the table is there, or it is dropped, and every file
 /// is there in either case.
 #[tokio::test]
@@ -743,7 +782,8 @@ async fn files_of_another_program_are_not_dropped() {
 #[tokio::test]
 async fn the_files_of_a_pipeline_are_dropped_with_the_table() {
     let folder = "ingest/gateways/rules/0b8f1c9e-6d1c-4c52-8f43-0d5c1f4a7e21/_all";
-    let kept = [format!("{folder}/v7.parquet"), format!("{folder}/v8.parquet")];
+    let rows = "rows/5b3f0a52-6a53-4d0b-b0f4-1f3b1a0c2d9e.arrows";
+    let kept = [format!("{folder}/{rows}"), format!("{folder}/v7.parquet"), format!("{folder}/v8.parquet")];
     let kept = kept.each_ref().map(String::as_str);
     let (lake, store) = faulty_lake();
     table_with(&lake, opts(), 0..2).await;
@@ -759,6 +799,16 @@ async fn the_files_of_a_pipeline_are_dropped_with_the_table() {
     put_files(&store, &kept).await;
     lake.drop_table("iot.r").await.unwrap();
     assert_eq!(files(&store).await, [""; 0]);
+
+    // What isn't a pipeline's stays, and what is stays with it.
+    for foreign in ["rows/readings.arrows", "5b3f0a52-6a53-4d0b-b0f4-1f3b1a0c2d9e.arrows"] {
+        let (lake, store) = faulty_lake();
+        let foreign = format!("{folder}/{foreign}");
+        let before = put_files(&store, &[kept[0], &foreign]).await;
+        let why = lake.drop_table("iot.r").await.unwrap_err().to_string();
+        assert!(why.contains("files of another program") && why.ends_with(&foreign), "{why}");
+        assert_eq!(files(&store).await, before);
+    }
 }
 
 /// Another engine is about to create the table, and writes its files first. There is no table yet, and the files aren't

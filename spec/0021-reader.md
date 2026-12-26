@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-25
 versions: [0.1.0, unreleased]
 related: [1, 6, 12, 22, 27, 33]
-issues: [17, 32, 36, 56, 62, 285, 286, 291]
+issues: [17, 32, 36, 56, 62, 285, 286, 291, 541]
 ---
 
 # 21. Timelake reader
@@ -63,6 +63,16 @@ index can be wrong, and queries find the newest rows in the data files (`Contrac
 6](0006-last-value-index.md)). All of this also holds if the metadata has lost a schema and can't tell, and if the
 settings of the key named other columns until `alter` set them back ([spec 4](0004-table-contract.md), #342). Not yet:
 the default value of an added column for older rows, which are null instead (#291).
+
+**Decimals and numbers in a query (#541):** DataFusion reads `1234567.89` as a `double`, and casts that and the decimal
+that it's compared with to `decimal(30, 15)`. A `double` has 15 to 17 digits, so the last ones are noise, and an equal
+row is missed. Before types are matched, a rule (`query/decimal_literals.rs`) makes such a literal the decimal with the
+fewest digits that is read as the same `double`, which is what was written if that has up to 15. The literal keeps its
+digits (`price > 1.005`), and both sides are compared with as many as both have, in 256 bits if 38 digits aren't enough.
+What has more than 76 stays a `double`. Only a literal that is compared with a decimal changes. DataFusion's
+`parse_float_as_decimal` would make every literal a decimal, and then a filter such as `value > 9.5` on a `double`
+column fails on a NaN and takes almost twice as long. The rule can go once DataFusion has a fix
+([#28053](https://github.com/apache/datafusion/issues/28053)).
 
 **Copies in two partitions:** two copies of a reading have the same time, so in a table that only Timelake 0.8.0 and
 newer write they are in the same partition. They needn't be if a name of the time column has moved (#344), or if another
@@ -206,3 +216,4 @@ Structs, also in lists and maps, get the fields the table has now, a missing one
 - 2026-12-25: copies are found in other partitions if another program partitioned the table in another way (#528).
 - 2026-12-25: copies with a null in the series key are found whatever the other series of their files are.
 - 2026-12-25: a limit on the depth of a query (#559).
+- 2026-12-25: decimals are compared with the numbers in a query as they are written (#541).

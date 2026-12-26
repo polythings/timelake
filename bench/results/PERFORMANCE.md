@@ -3,6 +3,76 @@
 Measurements for the steps of the performance plan ([the milestone "Fast first queries on object storage"](../../spec/milestones/fast-first-queries.md)), newest first. Each step is
 measured from a laptop (M1 Pro) over the internet, against the numbers before it.
 
+## The newest row of some series from the index (2026-12-26, #618)
+
+Decision: in. A query for the newest rows of some series reads the last-value index if every condition keeps a series'
+newest row or drops the whole series ([spec 6](../../spec/0006-last-value-index.md) has the rule).
+
+17.28 million rows (1,000 devices, two days, a reading every 10 s) in local files, on a c8gd.2xlarge; main at `4518afadc`
+against the branch at `2b6c30fae`. `SELECT * FROM (SELECT *, row_number() OVER (PARTITION BY device ORDER BY time DESC) AS
+rn FROM iot.r WHERE device IN (…)) WHERE rn = 1`, once with `time >=` the start of the second day. `timelake sql
+--bench-runs 10` in four rounds, the two builds in turns, each run a new process. Medians in ms, main → branch; both gave
+the same number of rows ([all cases](experiments/2026-12-26/runs/newest-of-some-series.txt)):
+
+| Series | First | Repeated | First, with a lower bound | Repeated, with a lower bound |
+|--:|--:|--:|--:|--:|
+| 1 | 12.3 → 2.8 | 9.2 → 1.0 | 10.3 → 3.0 | 7.9 → 1.2 |
+| 10 | 26.5 → 3.0 | 21.2 → 1.2 | 19.8 → 3.1 | 15.5 → 1.2 |
+| 100 | 107.6 → 3.5 | 99.9 → 1.8 | 72.6 → 3.7 | 64.5 → 2.0 |
+| 750 | 660.4 → 7.9 | 622.7 → 6.0 | 441.4 → 8.0 | 414.8 → 6.2 |
+
+Forms that didn't change are as fast as before: all series without a filter 0.8 ms, and with `value > 0`, which still
+scans, 100 → 98 ms. Not measured: S3, where a scan also needs requests that the index doesn't, and joins with a list. What
+would change the decision: a query that gets another row than a scan gives. Conditions on other columns, an upper bound
+for the time, `last_value`, and `LATERAL … LIMIT 1` (which DataFusion can't run yet) aren't in it (#618).
+
+## A stream of small reads on S3, and what each cache does for it (2026-12-26, #81)
+
+`timebench reads iiot --scale small --target aws-s3`: 1,000 reads one after another (84% the latest value of a series, 9%
+its last hour, 5% the latest value of all series, 1% a longer range, 1% alarms; a few series are asked for most often).
+IIoT small after maintenance: 370.9 million rows, 30 data files, on S3 in us-east-2, read from a c8gd.2xlarge in the same
+region with main at `61e7bf1d`. Each setting ran twice, in turns. The table has both runs.
+
+**One process for the whole stream**, all reads together:
+
+| Setting | p50, ms | p90, ms | p99, ms | Requests per read | KB per read |
+|---|--:|--:|--:|--:|--:|
+| Defaults | 1.5 / 1.1 | 4.4 / 4.0 | 54 / 60 | 0.50 / 0.49 | 489 / 489 |
+| `timelake_cache=off` | 1.2 / 1.3 | 29.6 / 29.5 | 85 / 64 | 0.78 / 0.79 | 383 / 380 |
+| `timelake_cache=disk`, empty at first | 1.3 / 1.0 | 4.1 / 3.8 | 60 / 56 | 0.43 / 0.42 | 419 / 419 |
+| `timelake_cache=disk`, filled | 1.3 / 1.0 | 3.9 / 3.8 | 33 / 22 | 0.01 / 0.01 | 0.5 / 0.5 |
+| `version-check-interval=0s` | 12.7 / 11.7 | 17.6 / 15.7 | 64 / 72 | 2.49 / 2.49 | 489 / 489 |
+| `version-check-interval=1h` | 1.1 / 1.5 | 3.9 / 4.3 | 56 / 51 | 0.48 / 0.48 | 489 / 489 |
+| `filter-pushdown=true` | 1.2 / 1.3 | 4.0 / 4.0 | 67 / 66 | 0.50 / 0.50 | 495 / 491 |
+| Iceberg with DuckDB, for comparison | 33.8 / 32.9 | 37.2 / 36.3 | 872 / 862 | 1.14 / 1.14 | 1,693 / 1,693 |
+
+**A new process for each read** (the first 100 of the stream), p50 in ms:
+
+| Setting | All | Latest value of a series | Its last hour | Requests per read |
+|---|--:|--:|--:|--:|
+| Defaults | 48.5 / 46.8 | 47.8 / 45.2 | 96.4 / 90.6 | 2.35 / 2.35 |
+| `timelake_cache=off` | 47.2 / 48.3 | 45.9 / 47.6 | 81.2 / 84.0 | 2.20 / 2.20 |
+| `timelake_cache=disk`, filled | 47.2 / 47.7 | 47.3 / 47.9 | 49.1 / 51.0 | 2.00 / 2.00 |
+| Iceberg with DuckDB, for comparison | 499 / 505 | 503 / 510 | 313 / 313 | 147 / 147 |
+
+- **Block cache (P5): worth it in a process that stays.** 87% of the blocks for the last hour of a series come from
+  memory, and its p50 goes from 33 to 4–5 ms. The latest value doesn't use it: the index of last values answers that. In a
+  new process, the cache in memory has nothing yet, and reading whole blocks (3.2 instead of 0.9 MB) makes the last hour 7
+  to 15 ms slower than without it. With the cache on disk it takes about half the time, and all that is left on S3 are the
+  2 requests that find the table's current version.
+- **Version check (P6): worth it at its default of 1 second.** Checking at each read takes 2 more requests and about 11 ms.
+  An hour instead of a second is no faster here: the whole stream takes some seconds, so it has only a few checks.
+- **Read-ahead: still nothing to add** ([#84](#read-ahead-nothing-to-add-2026-12-23-84)). 97% of the reads need no request.
+  Of the 34 that do, 17 are for the last hour of a series that the process hasn't read yet, which nothing could have
+  foreseen, and 11 for long ranges and alarms. The cache on disk helps those: long ranges go from a p50 of 54–59 to 15 ms.
+- **Filter pushdown stays off.** All reads together take as long with it. The 9 long ranges have a lower p90 (149–190
+  instead of 262–330 ms), but the 7 reads of alarms a higher one (380–386 instead of 311–312 ms), and the last hour takes
+  16 to 22 ms more in a new process.
+- The Iceberg table has 1.6% more rows, since it keeps those that a gateway sent twice. Its answers differ in 72 of the 1,000
+  reads because of that. A new process gets the location of its metadata for free, as `bench/README.md` says.
+
+Results: `reads/20261226*-iiot-small-aws-s3.jsonl`.
+
 ## Exact values in loads and in appends from JavaScript (2026-12-25, #463, #464)
 
 A load takes the types of the table and checks that every value stays as it is. That costs 11% for CSV (5 million rows

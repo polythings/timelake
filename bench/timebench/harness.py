@@ -27,6 +27,7 @@ from timebench.concurrency import dashboards
 from timebench.cost import phase_cost, query_cost, storage_month
 from timebench.live import Prober
 from timebench.results import (
+    CLOCK,
     MAINTAINED,
     CommitRecord,
     ConcurrencyRecord,
@@ -41,7 +42,7 @@ from timebench.results import (
     best_time,
     first_time,
 )
-from timebench.systems import System, systems
+from timebench.systems import System, load_libraries, systems
 from timebench.systems.reference import Reference
 from timebench.targets import Place, Tuning
 from timebench.worker import WorkerError, command, failure, job_for, measurements, request_kinds
@@ -92,7 +93,7 @@ class RunSpec:
     """Only these queries (by name)."""
     runs: int = 2
     """Repeat runs per query after the first run."""
-    timeout: int = 600
+    timeout: float = 600
     """Seconds per query process (all its runs)."""
     reference_timeout: int = 1800
     """``timeout`` for the reference system, whose answers the checks need."""
@@ -189,8 +190,14 @@ def end_record(started: dt.datetime, results: list[QueryRecord]) -> EndRecord:
         f"{r['checkpoint']}/{r['query']}: {r['system']}+{r['reader']}" for r in results if r.get("correct") is False
     ]:
         end["wrong"] = wrong
+    if loaded := [
+        f"{r['checkpoint']}/{r['query']}: {r['system']}+{r['reader']}" for r in results if r.get("loaded_while_timed")
+    ]:
+        end["loaded_while_timed"] = loaded
     for m in end["mismatches"]:
         print(f"ROW COUNT MISMATCH {m}", flush=True)
+    for m in loaded:
+        print(f"MODULES LOADED WHILE TIMED {m}", flush=True)
     return end
 
 
@@ -287,6 +294,7 @@ def run_header(spec: RunSpec, started: dt.datetime) -> RunRecord:
         "versions": versions,
         "runs": spec.runs,
         "tuning": spec.tuning,
+        "clock": CLOCK,
     }
     if target.s3:
         header.update(ttfb_ms=spec.ttfb_ms, mibps=spec.mibps)
@@ -428,6 +436,7 @@ def ingest(
     requests = Requests(system)
     writer = Writer(spec, system, requests)
     try:
+        load_libraries(type(system))
         system.reset()  # not timed: its cost depends on what the last run left
         setup = create_tables(spec.workload, system, requests)
         stages: dict[str, StageRecord] = {}
@@ -627,7 +636,7 @@ def maintain(system: System) -> IngestRecord:
         start = time.perf_counter()
         with requests.counting():
             system.maintain()
-        seconds = time.perf_counter() - start
+            seconds = time.perf_counter() - start
         state = {**system.place.load_state(), **system.state(), "phase": MAINTAINED}
         system.place.save_state(state)
         out.update(status="ok", seconds=round(seconds, 2))
@@ -671,9 +680,14 @@ def priced(r: IngestRecord, system: System) -> IngestRecord:
 
 
 class Requests:
-    """The S3 requests of one phase through the counting proxy, where the system's traffic is counted."""
+    """The S3 requests of one phase through the counting proxy, where the system's traffic is counted.
+
+    Whenever counting stops, it waits for the requests that commits have left to the background, which count too. How
+    many of them had been made by then would depend on the machine.
+    """
 
     def __init__(self, system: System) -> None:
+        self.system = system
         self.proxy = system.place.config.proxy if counted(system) else None
         self.spent: list[IngestRecord] = []
         self._since: ProxyStats | None = None
@@ -720,6 +734,7 @@ class Requests:
 
     def _close(self) -> None:
         if self.proxy and self._since is not None:
+            self.system.finish_requests()
             after = self.proxy.stats()
             spent: IngestRecord = {
                 "requests": after["requests"] - self._since["requests"],
@@ -743,6 +758,31 @@ def query_record(system: str, reader: str, query: Query, at: At) -> QueryRecord:
     }
 
 
+def answered(
+    cmd: list[str], sql: str, timeout: float, env: dict[str, str], unanswered: Callable[[], None]
+) -> subprocess.CompletedProcess[str]:
+    """Runs a reader's process on a query. ``unanswered`` is called when its time is over, before it is stopped."""
+    pipe = subprocess.PIPE
+    with subprocess.Popen(cmd, stdin=pipe, stdout=pipe, stderr=pipe, text=True, env=env) as proc:
+        try:
+            stdout, stderr = proc.communicate(sql, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            unanswered()
+            raise
+        finally:
+            proc.kill()  # nothing, if it has ended
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+def server_says(system: System, sql: str) -> QueryRecord:
+    """What a system's server knows of a query without an answer: a client that hangs isn't a slow server."""
+    try:
+        said = system.unanswered(sql)
+    except Exception as e:  # noqa: BLE001 (that the server doesn't answer this either is what the record should say)
+        said = f"no answer: {e}"[:300]
+    return {"server": said} if said else {}
+
+
 def measure(spec: RunSpec, system: System, reader: str, query: Query, at: At) -> QueryRecord:
     """Runs one query in a fresh process: its record, with ``status`` ok, error or timeout."""
     out = query_record(system.name, reader, query, at)
@@ -758,16 +798,15 @@ def measure(spec: RunSpec, system: System, reader: str, query: Query, at: At) ->
     before = proxy.stats() if proxy else None
     timeout = spec.reference_timeout if system.name == REFERENCE else spec.timeout
     try:
-        # A failing query is a result to record, not a reason to stop: no check=True.
-        proc = subprocess.run(
-            cmd, input=sql, capture_output=True, text=True, timeout=timeout, check=False, env=spec.config.environ()
-        )
+        proc = answered(cmd, sql, timeout, spec.config.environ(), lambda: out.update(server_says(system, sql)))
     except subprocess.TimeoutExpired:
         return {**out, "status": "timeout"}
     try:
         out.update(cast("QueryRecord", measurements(proc.returncode, proc.stdout, proc.stderr)), status="ok")
     except WorkerError as e:
         return {**out, "status": "error", "error": str(e)[:300]}
+    if proxy and before and "requests" in out:
+        out["setup_requests"] = proxy.stats()["requests"] - before["requests"] - sum(out["requests"])
     # Requests by kind over all runs, for readers that don't report them per run (the Timelake CLI).
     if proxy and before and "kinds" not in out and (total := request_kinds(before, proxy.stats())):
         out["kinds_total"] = total
