@@ -251,13 +251,17 @@ enum Expires {
 /// them are written again.
 ///
 /// If Timelake expires them, it writes down that they are out of the history. If the program does, nothing tells any more
-/// why the rows are gone. A retention can have dropped them, so the rollup keeps their buckets, and the refresh says so.
-/// Once the snapshot that replaced them is gone too, the record of batch ids tells of a table that still has them.
+/// why the rows are gone. If the day has fewer rows than the rollup counted, a retention can have dropped it before the
+/// others came, so its buckets stay, and the refresh says so. With as many rows, all buckets are computed again.
+///
+/// A limitation, not the wanted answer: once the snapshot that replaced the rows is gone too, the batches that were in the
+/// record of ids before count as sent, though their rows are gone. The table looks as after any expiry then.
 #[tokio::test]
 async fn rows_that_were_replaced_and_expired_are_gone() {
+    let as_many = [(120, 3, 7.0), (240, 1, 7.0)];
     let cases = [Expires::Timelake, Expires::Program].into_iter().flat_map(|e| [(e, false), (e, true)]);
-    for (expires, twice) in cases {
-        let case = format!("{expires:?}, twice: {twice}");
+    for ((expires, twice), new) in cases.flat_map(|case| [(case, &as_many[..1]), (case, &as_many[..])]) {
+        let case = format!("{expires:?}, twice: {twice}, new rows: {}", new.len());
         let settings = [(property::SNAPSHOT_RETENTION, "0s"), (property::MIN_SNAPSHOTS, "1")];
         let (table, store, client) = table_with(&settings).await;
         let (table, _) = send(&table, &["a", "n1"], 1).await;
@@ -268,7 +272,7 @@ async fn rows_that_were_replaced_and_expired_are_gone() {
                       bucket, count(*) AS n FROM iot.r GROUP BY device, bucket";
         query(&store, rollup).await;
         timelake::flush().await;
-        let replace = foreign::replace(&client, &store.lake(), &[(120, 3, 7.0)]).await;
+        let replace = foreign::replace(&client, &store.lake(), new).await;
         foreign::commit_past_the_catalog(&store.lake(), &replace).await;
 
         let expire = async || match expires {
@@ -283,7 +287,7 @@ async fn rows_that_were_replaced_and_expired_are_gone() {
             }
         };
         expire().await;
-        let mut want = "|3|2|1|".to_string();
+        let mut want = if new.len() == 1 { "|3|2|1|" } else { "|1|4|1|\n|3|2|1|" }.to_string();
         if twice {
             send(&store.lake().table("iot.r").await.unwrap(), &["c"], 180).await;
             expire().await;
@@ -300,19 +304,18 @@ async fn rows_that_were_replaced_and_expired_are_gone() {
         let newest = store.lake().table("iot.r").await.unwrap();
         let (_, report) = newest.maintain(MaintainOptions::default()).await.unwrap();
         assert_eq!(query(&store, &counts).await, want, "{case}, after the refresh");
-        let is_known = matches!(expires, Expires::Timelake);
-        assert_eq!(report.partitions_taken_for_dropped.is_empty(), is_known, "{case}: {report:?}");
-        if is_known {
-            let stored = query(&store, &format!("{minutes} FROM iot.r_1m ORDER BY 1, 2")).await;
-            assert_eq!(stored, want, "{case}, in the rollup");
-        }
+        let by_program = matches!(expires, Expires::Program);
+        let kept = by_program && !twice && new.len() == 1;
+        assert_eq!(report.partitions_taken_for_dropped.len(), usize::from(kept), "{case}: {report:?}");
+        let stored = query(&store, &format!("{minutes} FROM iot.r_1m ORDER BY 1, 2")).await;
+        assert_eq!(stored, if kept { "|1|0|1|\n|2|0|1|" } else { &want }, "{case}, in the rollup");
 
         let table = store.lake().table("iot.r").await.unwrap();
-        if is_known || !twice {
-            assert_eq!(table.batch_number("n"), None, "{case}");
-        }
-        for (id, device) in [("a", 1), ("b", 2), ("n1", 4), ("n2", 5)] {
-            assert_eq!(send(&table, &[id], device).await.1, !is_known && twice, "{case}: {id}");
+        assert_eq!(table.batch_number("n"), None, "{case}");
+        // The snapshot of "a" and "n1" had expired before the rows were replaced. That they count as sent is the
+        // limitation.
+        for (id, device, in_record) in [("a", 1, true), ("b", 2, false), ("n1", 4, true), ("n2", 5, false)] {
+            assert_eq!(send(&table, &[id], device).await.1, by_program && twice && in_record, "{case}: {id}");
         }
     }
 }
