@@ -14,6 +14,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
 use timelake_format::layout;
 
+use super::meanwhile::without_field_ids;
 use super::taken::tests::refreshed_rollups;
 use super::tests::{
     DAY, WIDTHS, before_retention, check_answers, completes_after_any, create_rollup, day_number, days, days_ago,
@@ -794,6 +795,56 @@ async fn a_rollup_takes_no_deleted_rows_from_another() {
     assert_eq!(created, created_now(&alone, "r_day").await);
     assert!(!created.contains(&format!("| {}T00:00:00Z | 1 ", crate::Chunk::Day.label(day_number(11)))), "{created}");
     assert!(created.contains(&format!("| {}T00:00:00Z | 2 ", crate::Chunk::Day.label(day_number(11)))), "{created}");
+}
+
+/// The upgrade guide's way to get rows out of rollups without `count(*)` that were deleted before the upgrade: drop all
+/// of them, and create them again, the finest first. If one stays, the next one would get the rows from it.
+#[tokio::test]
+async fn rollups_created_again_after_an_upgrade_have_no_deleted_rows() {
+    let store = refreshed(&[first_of_a_week(), 12, 11, 0]).await;
+    let run = async |sql: &str| {
+        let answer = answer(&Session::new(reopen(&store)), sql).await.unwrap();
+        crate::flush().await;
+        answer
+    };
+    for (name, _) in WIDTHS {
+        run(&format!("DROP MATERIALIZED ROLLUP iot.{name}")).await;
+    }
+    let uncounted = [("r_hour", "1 hour"), ("r_day", "1 day")];
+    let create = async |(name, width): (&str, &str)| {
+        run(&format!(
+            "CREATE MATERIALIZED ROLLUP iot.{name} AS SELECT time_bucket(INTERVAL '{width}', time) AS bucket, device,
+             sum(value) AS total FROM iot.r GROUP BY 1, device"
+        ))
+        .await;
+    };
+    for rollup in uncounted {
+        create(rollup).await;
+        without_field_ids(&reopen(&store).table(format!("iot.{}", rollup.0).as_str()).await.unwrap()).await;
+    }
+    without_record(&store).await;
+    change_rows(&store, |t, d| d == 1 && t == days_ago(11) + 5 * HOUR, &[]).await;
+    append_one(&store).await;
+    expired_by_others(&store, Parent::Named).await;
+    maintain(&store).await.unwrap();
+
+    let day = crate::Chunk::Day.label(day_number(11));
+    let of_day = format!("SELECT sum(total) AS total FROM iot.r_day WHERE device = 1 AND bucket = TIMESTAMP '{day}'");
+    let before = run(&of_day).await;
+    assert!(before.contains("24.0"), "nothing tells the first maintenance: {before}");
+    for (name, _) in uncounted {
+        run(&format!("DROP MATERIALIZED ROLLUP iot.{name}")).await;
+    }
+    for rollup in uncounted {
+        create(rollup).await;
+    }
+    let after = run(&of_day).await;
+    assert!(after.contains("23.0"), "{after}");
+    let of_hours = format!(
+        "SELECT sum(total) AS total FROM iot.r_hour WHERE device = 1 AND bucket >= TIMESTAMP '{day}'
+         AND bucket < TIMESTAMP '{day}' + INTERVAL '1 day'"
+    );
+    assert_eq!(run(&of_hours).await, after);
 }
 
 /// Retention keeps the partitions that a rollup has to be computed again from, until a refresh has done it. After five

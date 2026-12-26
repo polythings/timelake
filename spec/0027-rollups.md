@@ -324,7 +324,8 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
     partition, or a bucket if that is wider. If neither divides the other, it is the shortest time that both divide, such
     as three days for buckets of 36 hours in partitions of a day. With partitions of a month and buckets that don't
     divide a day, there is none, and all buckets are computed again. That finds deleted rows, but not overwritten ones,
-    and nothing if the rollup has no `count(*)`. Rows that were written twice and not merged yet cost a computation
+    and nothing if the rollup has no `count(*)`. Such a rollup keeps the rows, and one that is created from it gets them,
+    so all of them have to be dropped before the first is created again, as the upgrade guide says. Rows that were written twice and not merged yet cost a computation
     without need. As long as 0.7.0 goes on writing to the rollup, each refresh looks again.
 - If the recorded raw snapshot is no longer in the history of the raw table's current snapshot (a rollback past it),
   the rollup may hold rows the raw table no longer has. Routing skips it, and the next refresh replaces its buckets, in the
