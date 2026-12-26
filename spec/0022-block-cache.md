@@ -3,16 +3,16 @@ number: 22
 title: Block cache
 area: Reading
 status: done
-updated: 2026-12-23
+updated: 2026-12-25
 versions: [0.5.0, 0.7.0, unreleased]
-related: [7, 21, 23]
-issues: [42, 71, 85, 88, 278]
+related: [3, 7, 21, 23]
+issues: [42, 71, 85, 88, 278, 469]
 ---
 
 # 22. Block cache
 
-**Done** · updated 2026-12-23 · versions 0.5.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
-· related: [spec 7](0007-table-head.md), [spec 21](0021-reader.md), [spec 23](0023-filter-pushdown.md)
+**Done** · updated 2026-12-25 · versions 0.5.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
+· related: [spec 3](0003-object-store-catalog.md), [spec 7](0007-table-head.md), [spec 21](0021-reader.md), [spec 23](0023-filter-pushdown.md)
 · decision records: [The block cache is in memory, with blocks and requests of 1 MiB](decisions/0024-block-cache-one-mebibyte.md), [Queries don't read ahead](decisions/0027-no-read-ahead.md)
 
 ## Summary
@@ -65,7 +65,9 @@ for a newer table version, which P6 addresses.
 - Request rate (`timelake_request_rate = adaptive | <requests a second> | off`): when the store answers 429 or 503, the
   rate of all requests to it halves, then grows by 5% of the throttled rate a second, and the limit is lifted at twice
   that rate. `object_store` retries each throttled request by itself, which leaves the rate of the others as it was. A
-  throttled answer to a request sent before the rate was last lowered doesn't lower it again. The limit sits where
+  throttled answer to a request sent before the rate was last lowered doesn't lower it again. Nor does a 429 to a write
+  of a version hint, a head, or a new version's metadata file: some stores take one write a second to the same object
+  ([spec 3](0003-object-store-catalog.md)). The limit sits where
   `object_store` sends HTTP, so it covers listings, writes and retries. Requests that wait are let go one after another,
   each when it's due, those for a table's metadata first. Otherwise a commit, which is a few such requests in a row,
   would wait behind every read of a large scan each time, and lose to other writers. After 4 of them in a row, one for
@@ -92,3 +94,4 @@ for a newer table version, which P6 addresses.
 - 2026-12-23: read-ahead (#84) measured and dropped.
 - 2026-12-23: metadata caches bounded by bytes, one copy of each footer (#43).
 - 2026-12-23: request rate lowered when the store throttles (#42).
+- 2026-12-25: a 429 to a write of a version hint, a head, or a new version doesn't lower the request rate (#469).

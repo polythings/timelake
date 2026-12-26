@@ -1,0 +1,36 @@
+R2 rows 45 of 45, 0 appends with an error: right
+R2 main: 1 writers, 9 appends in 16.3 s, 0.55 a second, p50 2113 p95 4259 max 4259 ms after 1 attempts, 0 gave up; 9 throttled of 110 requests, 78 PUT; flush 987 ms; version 11, hint 11
+R2 rows 50 of 50, 0 appends with an error: right
+R2 main: 4 writers, 10 appends in 26.2 s, 0.38 a second, p50 9425 p95 16488 max 16488 ms after 6 attempts, 0 gave up; 43 throttled of 480 requests, 203 PUT; flush 994 ms; version 13, hint 13
+R2 rows 675 of 675, 0 appends with an error: right
+R2 overwrites: 1 writers, 135 appends in 15.1 s, 8.93 a second, p50 86 p95 214 max 827 ms after 1 attempts, 0 gave up; 139 throttled of 1425 requests, 958 PUT; flush 1873 ms; version 157, hint 157
+R2 rows 630 of 630, 0 appends with an error: right
+R2 overwrites: 4 writers, 126 appends in 16.2 s, 7.78 a second, p50 96 p95 274 max 16169 ms after 28 attempts, 0 gave up; 235 throttled of 3454 requests, 1299 PUT; flush 2813 ms; version 155, hint 155
+R2 rows 700 of 700, 0 appends with an error: right
+R2 none: 1 writers, 140 appends in 15.1 s, 9.28 a second, p50 85 p95 192 max 710 ms after 1 attempts, 0 gave up; 141 throttled of 1462 requests, 984 PUT; flush 1645 ms; version 162, hint 162
+R2 rows 530 of 530, 0 appends with an error: right
+R2 none: 4 writers, 106 appends in 18.8 s, 5.63 a second, p50 101 p95 491 max 18793 ms after 24 attempts, 0 gave up; 215 throttled of 2860 requests, 1072 PUT; flush 3508 ms; version 122, hint 122
+R2 rows 40 of 40, 0 appends with an error: right
+R2 main: 1 writers, 8 appends in 16.4 s, 0.49 a second, p50 2705 p95 3523 max 3523 ms after 1 attempts, 0 gave up; 11 throttled of 113 requests, 76 PUT; flush 830 ms; version 10, hint 10
+R2 rows 50 of 50, 0 appends with an error: right
+R2 main: 4 writers, 10 appends in 25.9 s, 0.39 a second, p50 9245 p95 16158 max 16158 ms after 6 attempts, 0 gave up; 42 throttled of 477 requests, 201 PUT; flush 985 ms; version 13, hint 13
+R2 rows 495 of 495, 0 appends with an error: right
+R2 overwrites: 1 writers, 99 appends in 15.1 s, 6.58 a second, p50 132 p95 396 max 662 ms after 1 attempts, 0 gave up; 127 throttled of 987 requests, 732 PUT; flush 2339 ms; version 114, hint 114
+R2 rows 690 of 690, 0 appends with an error: right
+R2 overwrites: 4 writers, 138 appends in 16.3 s, 8.48 a second, p50 83 p95 237 max 15310 ms after 27 attempts, 0 gave up; 251 throttled of 3840 requests, 1416 PUT; flush 3608 ms; version 170, hint 170
+R2 rows 735 of 735, 0 appends with an error: right
+R2 none: 1 writers, 147 appends in 15.0 s, 9.77 a second, p50 80 p95 167 max 648 ms after 1 attempts, 0 gave up; 136 throttled of 1542 requests, 1022 PUT; flush 1651 ms; version 171, hint 171
+R2 rows 620 of 620, 0 appends with an error: right
+R2 none: 4 writers, 124 appends in 17.0 s, 7.31 a second, p50 84 p95 623 max 16929 ms after 29 attempts, 0 gave up; 219 throttled of 3279 requests, 1219 PUT; flush 3416 ms; version 145, hint 145
+R2 rows 40 of 40, 0 appends with an error: right
+R2 main: 1 writers, 8 appends in 16.4 s, 0.49 a second, p50 2705 p95 3531 max 3531 ms after 1 attempts, 0 gave up; 11 throttled of 113 requests, 76 PUT; flush 819 ms; version 10, hint 10
+R2 rows 55 of 55, 0 appends with an error: right
+R2 main: 4 writers, 11 appends in 30.0 s, 0.37 a second, p50 10021 p95 19794 max 19794 ms after 4 attempts, 0 gave up; 43 throttled of 580 requests, 239 PUT; flush 2584 ms; version 16, hint 16
+R2 rows 730 of 730, 0 appends with an error: right
+R2 overwrites: 1 writers, 146 appends in 15.0 s, 9.72 a second, p50 79 p95 167 max 656 ms after 1 attempts, 0 gave up; 136 throttled of 1535 requests, 1016 PUT; flush 1545 ms; version 170, hint 170
+R2 rows 660 of 660, 0 appends with an error: right
+R2 overwrites: 4 writers, 132 appends in 16.1 s, 8.20 a second, p50 94 p95 246 max 16062 ms after 31 attempts, 0 gave up; 244 throttled of 3567 requests, 1346 PUT; flush 5042 ms; version 159, hint 158
+R2 rows 705 of 705, 0 appends with an error: right
+R2 none: 1 writers, 141 appends in 15.2 s, 9.30 a second, p50 85 p95 176 max 709 ms after 1 attempts, 0 gave up; 128 throttled of 1464 requests, 982 PUT; flush 2028 ms; version 164, hint 164
+R2 rows 695 of 695, 0 appends with an error: right
+R2 none: 4 writers, 139 appends in 16.1 s, 8.64 a second, p50 84 p95 946 max 12976 ms after 24 attempts, 0 gave up; 261 throttled of 3848 requests, 1442 PUT; flush 7727 ms; version 173, hint 173

@@ -21,7 +21,6 @@ use iceberg::spec::TableMetadata;
 
 pub(crate) use self::codec::Codecs;
 use crate::TableName;
-use crate::background;
 use crate::error::Result;
 use crate::lake::Lake;
 use crate::maintain::is_not_found;
@@ -35,7 +34,6 @@ use timelake_format::head::{Header, MAX_HEADER};
 use timelake_format::iceberg::Entry;
 use timelake_format::layout::{head_uri, metadata_uri};
 use timelake_format::maintain::Owner;
-use tokio::task::JoinHandle;
 
 /// Attempts to replace a head that other writers keep changing. Each time, one of them has written its own, which can be
 /// older than this one, but is newer than the one before. So a writer is only late as often as others write at that time.
@@ -43,20 +41,13 @@ const WRITE_ATTEMPTS: usize = 20;
 /// Footers read from the store at once while writing a head.
 const FOOTER_READS: usize = 16;
 
-/// Writes `table`'s head in the background. A failure isn't one of the commit: readers fall back to the
-/// metadata chain, and the next commit writes a new head.
-pub(crate) fn update(table: &Table) -> JoinHandle<()> {
-    let table = table.clone();
-    background::spawn(head_uri(table.location()), async move { write(&table).await })
-}
-
 /// The table version the stored head describes, if there is a head this process can parse.
 pub(crate) async fn stored_version(table: &Table) -> Result<Option<u64>> {
     let prefix = table.lake().storage().read_prefix_versioned(&head_uri(table.location()), MAX_HEADER).await?;
     Ok(prefix.and_then(|(bytes, _)| Header::parse(&bytes).map(|h| h.version)))
 }
 
-/// Writes `table`'s head now (see [`update`] for the background version).
+/// Writes `table`'s head now (commits have it written by [`crate::pointers`], in the background).
 pub(crate) async fn write(table: &Table) -> Result<()> {
     let lake = table.lake();
     if lake.has_newer(table.name(), table.version()) {
@@ -157,6 +148,11 @@ async fn write_if_newer(table: &Table, uri: &str, bytes: Bytes) -> Result<()> {
         if storage.write_versioned(uri, bytes.clone(), expected).await? != VersionedWrite::Changed {
             break;
         }
+        // Another writer's came first. By the time the store takes the next one, this process can have a newer one.
+        tokio::time::sleep(storage.overwrite_interval()).await;
+        if table.lake().has_newer(table.name(), table.version()) {
+            break;
+        }
     }
     Ok(())
 }
@@ -168,8 +164,8 @@ async fn is_head_of(table: &Table) -> Result<bool> {
     Ok(head.is_some_and(|head| head.same_table(table)))
 }
 
-/// Whether the stored head (or version hint), of a version above `table`'s, was left by a table that was dropped without a marker, and is
-/// not of a commit after `table`'s.
+/// Whether the stored head (or version hint), of a version above `table`'s, was left by a table that was dropped without
+/// a marker, and is not of a commit after `table`'s.
 ///
 /// Usually that version's metadata file is this table's. If it isn't there, it can have expired: expiry deletes many
 /// versions with one request, in no order that is known, so an older one can still be there. A listing tells, since

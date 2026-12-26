@@ -37,6 +37,7 @@ Timelake’s own options work with every backend:
 | `timelake_list_prefix` | What a LIST of a table’s versions asks for: `name` (the files whose names start with `metadata/v`) or `directory` (all of `metadata/`, from which Timelake picks the versions). Default `directory` in [S3 directory buckets](#s3-directory-buckets), `name` otherwise. With `directory`, `timelake_freshness_check` can’t be `list`. |
 | `timelake_warm_connections` | How many connections a table’s first load opens ahead of the data reads, with small HEAD requests. Default `0`. |
 | `timelake_request_rate` | How many requests a second go to the store: `adaptive` (no limit until the store throttles), a number (a cap), or `off`. Default `adaptive`. See [trade-offs](#request-options-trade-offs). |
+| `timelake_overwrite_interval` | How long to wait between two writes of a table’s version hint, and between two of its head, which every commit overwrites: a duration such as `1s`. Default `1s` on Cloudflare R2 and Google Cloud Storage, `0s` elsewhere. See [trade-offs](#request-options-trade-offs). |
 | `timelake_cache` | The [block cache](#block-cache): `off`, `memory`, or `disk` (memory and a directory shared by every process on the machine). Default `memory` for object stores and HTTPS, `off` for local disk. |
 | `timelake_cache_dir` | The disk cache's directory. Default `timelake` in the OS cache directory (`~/Library/Caches`, `$XDG_CACHE_HOME` or `~/.cache`, `%LOCALAPPDATA%`). |
 | `timelake_cache_memory_bytes`, `timelake_cache_disk_bytes` | The caches' budgets. Default 268435456 (256 MiB) and 4294967296 (4 GiB). |
@@ -139,6 +140,15 @@ Then each query reads its data: one GET per run of missing blocks, a few per fil
 - **Why `adaptive` is the default:** it costs nothing until a store throttles, and then most requests succeed the first time. In a simulation of 64 clients on a store that takes 500 requests a second, throttled requests went from more than 2,500 a second to fewer than 25. The price is speed: right after a throttled request, fewer requests go out than the store would take.
 
 `Lake.request_stats()` in Python and `timelake sql --stats` count throttled requests.
+
+**`timelake_overwrite_interval`: a duration.** Each commit creates its metadata file, and then overwrites the table’s version hint and its head in the background. Both only save readers requests. Cloudflare R2 and Google Cloud Storage take about one write a second to the same object, and answer more with 429.
+
+- With `1s`, a process writes each of the two at most once a second, always for its newest commit. What was committed in between is skipped. The first commit after a pause is written at once, so a table with less than a commit a second notices nothing. Commits don’t wait.
+- The price: with several commits a second, the hint and the head can be about a second old. Timelake’s readers still find the newest version, with a few more requests. A program that goes by the hint alone, such as DuckDB on the table’s directory over HTTPS, sees the table as it was then. And a program that ends right after a commit can wait up to a second for these two writes (`timelake::flush()` in Rust; the CLI and the Python package call it).
+- With `0s`, each of the two is written again as soon as the write before is done.
+- With `timelake_background_writes=off`, a commit returns after both are written. So with `1s` it waits for up to a second if the process has just written them, and one thread makes about one commit a second.
+- **Why the default is per store:** S3 has no such limit, and a current head saves readers requests there. A longer interval than `0s` saves two PUTs for each commit that is skipped.
+- Each process has an interval of its own, so with several writers the store can still answer with 429. Such an answer to one of these two writes, or to a new version’s metadata file that another writer has just created, doesn’t lower the rate of the lake’s other requests (`timelake_request_rate`). It is counted, and the write is sent again.
 
 **`timelake.head-format=none`** (a table property, for writers). No head: 1 PUT and 2 GETs fewer per commit, and first queries fall back to the metadata chain (3 round trips instead of 1 for `latest`).
 

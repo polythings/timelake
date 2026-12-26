@@ -5,14 +5,15 @@ area: Tables and storage
 status: done
 updated: 2026-12-25
 versions: [0.1.0, unreleased]
-related: [2, 7, 32]
+related: [2, 7, 22, 32]
+issues: [469]
 ---
 
 # 3. Object-store catalog
 
 **Done** · updated 2026-12-25 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
-· related: [spec 2](0002-commits.md), [spec 7](0007-table-head.md), [spec 32](0032-rest-catalog.md)
-· decision records: [A dropped table leaves a last version as its marker](decisions/0015-drop-leaves-a-version.md), [The version hint only goes up](decisions/0037-hint-only-goes-up.md)
+· related: [spec 2](0002-commits.md), [spec 7](0007-table-head.md), [spec 22](0022-block-cache.md), [spec 32](0032-rest-catalog.md)
+· decision records: [A dropped table leaves a last version as its marker](decisions/0015-drop-leaves-a-version.md), [The version hint only goes up](decisions/0037-hint-only-goes-up.md), [On R2 and Google Cloud Storage, a process overwrites the hint and the head at most once a second](decisions/0039-one-overwrite-a-second.md)
 
 ## Summary
 
@@ -133,6 +134,27 @@ concurrent writers need nothing but the bucket.
   `metadata/` has about 4 per commit of the last hour, so a commit with 10,000 of them takes 10 LISTs, in sequence.
   Nothing relies on the order of a listing, on any store: `v10` comes before `v9` in every one. A HEAD for `vN+1` can't
   replace the listing after a commit ([spec 2](0002-commits.md)).
+- **Writes of the same object (2026-12-25, #469):** every commit overwrites the hint and the head. Cloudflare R2 and
+  Google Cloud Storage take about one write a second to the same object, and answer more with 429. Such an answer
+  halved the rate of all requests of the lake ([spec 22](0022-block-cache.md)), though both are only shortcuts for
+  readers.
+  - One task per process and object writes them, always for the newest commit, and waits
+    `timelake_overwrite_interval` after a write: 1 second on those two stores (R2 is known by its endpoint), none on
+    others. `flush` waits for the last one. A head that another writer's got ahead of waits as well before it is
+    tried again.
+  - A 429 for one of these two objects is counted and sent again, but doesn't lower the rate. Nor does one for a new
+    version's metadata file, which several writers can try to create within a second: each lost race lowered the
+    loser's rate, down to a few requests a second. A 503 lowers it: S3 answers with it when a prefix gets too many
+    requests.
+  - With several commits a second, the hint and the head can be a second old. Timelake's readers probe or list for newer
+    versions. A reader that goes by the hint alone sees the older version until then.
+  - With several processes, the write of an older commit can still be on its way when a newer one is done. Both writes are
+    conditional, so it doesn't replace that one ([decision 37](decisions/0037-hint-only-goes-up.md)).
+  - Considered: the same interval on every store. On S3, it would save two PUTs for each commit that is skipped, and
+    cost each first query of a process the requests from the older head to the newest version.
+  - The shared writer writes both before an append returns, as there may be nothing that runs afterwards. In a Worker,
+    each append can be a process of its own. A 429 for one of them is ignored there, as any failure is, and the next
+    append writes both again.
 - **Testing the store:** before an opened lake creates its first table in object storage, it writes an object of its
   own (`<namespace>/<uuid>.probe`) twice and deletes it. If the store takes the second write, or answers that it has no
   conditional writes, the create fails and names the store. The object isn't one of the table's files, and lies beside
@@ -182,6 +204,7 @@ concurrent writers need nothing but the bucket.
   create whose hint can't be written says that its outcome is unknown, since the table is there.
 - 2026-12-25: tables in S3 directory buckets, which list whole directories only (#451). Tested by hand in a real one,
   with one writer and with six: 280 appends, none failed, no rows missing.
+- 2026-12-25: the hint and the head are written at most once a second where the store takes no more (#469).
 - 2026-12-25: a warehouse is in the folder that was named, whatever characters its path has (#323). Considered: refusing
   such paths for new warehouses, and moving old ones, whose metadata has the paths of all files. PyIceberg 0.12 and
   DuckDB 2.0 read tables in such folders, except for `#` and `?` (PyIceberg), and `"` (DuckDB).

@@ -34,7 +34,7 @@ use timelake_format::commit::{
     manifest_plan, others_first, rewrite_manifests, snapshot_summary,
 };
 use timelake_format::ingest_state::IngestState;
-use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
+use timelake_format::layout::{manifest_list_uri, manifest_uri, metadata_uri};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 
@@ -43,7 +43,7 @@ use crate::cache::MetadataFile;
 use crate::error::{Error, Result};
 use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
-use crate::{background, head, lvi};
+use crate::{head, lvi, pointers};
 
 pub(crate) mod batch_ids;
 #[cfg(test)]
@@ -430,23 +430,9 @@ async fn publish(
     base.lake().remember(&table, asked);
     // Where newer versions exist, their writers update both, and this one may have expired.
     if newest == version {
-        written(&table, [update_hint(&table), head::update(&table)]).await;
+        written(&table, pointers::update(&table)).await;
     }
     Ok(Published::Committed(Box::new(table)))
-}
-
-/// Points the version hint at `table`'s version, in the background. The commit is done: readers
-/// probe past a stale hint, so a failed update doesn't turn a committed snapshot into an error (the
-/// caller would delete files the snapshot uses).
-fn update_hint(table: &Table) -> JoinHandle<()> {
-    let table = table.clone();
-    background::spawn(hint_uri(table.location()), async move {
-        // A newer commit from this process writes its own hint. One of another process may have done so already.
-        if table.lake().has_newer(table.name(), table.version()) {
-            return Ok(());
-        }
-        table.lake().raise_hint_to(&table).await
-    })
 }
 
 /// Waits for `writes` after a commit that made `table`, if its lake leaves nothing to the background
