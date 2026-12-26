@@ -234,6 +234,9 @@ knows which row belongs to which batch.
   empty file under the same name, since the summary of a snapshot can't be changed. They look at the newest version
   after that, as an expiry may have taken the file out of use. The maintenance after an append doesn't
   look.
+- **Another engine's expiry, through the REST catalog** ([spec 32](0032-rest-catalog.md)), moves the IDs to the record,
+  too, as the catalog commits with the same code. A rollback through it leaves the record of rollbacks and the state of
+  the ingestion (below). Without the catalog, another engine's expiry forgets the IDs.
 - **Mixed versions.** Timelake 0.7.0 doesn't know the record or the files: its expiry forgets the IDs of the snapshots
   that it removes, and its appends don't find those in files.
 - Considered: IDs in table properties, or in the summary of each snapshot, carried on. Both are in the metadata file that
@@ -251,7 +254,8 @@ snapshots before it: appends, compaction, and retention, of both writers.
   remembers, as for the record of IDs.
 - A rollback by Timelake writes the property as well, with the state of the snapshot that it goes back to.
 - What is left: a rollback to a snapshot of another engine, or one by another engine, once the snapshots below have
-  expired. Nothing says then what the version that is left had, so it has no state.
+  expired. Nothing says then what the version that is left had, so it has no state. If the engine rolls back through the
+  REST catalog, only the first of the two is left.
 
 **The number of a batch.** An ID is known for a limited time. A sender that numbers its batches can pass the number with
 the name of its input (`BatchId::number`, Python's `batch_number`; the writer for JavaScript runtimes keeps the numbers
@@ -283,16 +287,14 @@ makes the one conditional write of `vN+1.metadata.json`. The version hint is upd
 another process committed in the meantime, the late one put the older number back, until the table's next commit.
 Timelake's readers noticed. DuckDB counted 1 row of 2, and failed once that version's file was gone. Now the hint is
 read first, and replaced only if it is unchanged (`If-Match`), as the head is, with up to five tries. One that names a
-later version stays, unless a table that was dropped without a marker left it. That is 1 GET more for each commit, in
-the background.
+later version stays, unless a table that was dropped without a marker left it. A lake object remembers the `ETag` of the
+hint that it wrote last, and tries with that first. So a single writer reads its table's hint once, and each commit after
+one of another process takes a GET more, in the background. Nobody waits for it.
 
 A host that stops a process between calls, as AWS Lambda does, stops these writes too. With the storage option
 `timelake_background_writes=off`, a commit waits for them, at most for `commit-timeout`, and succeeds in any case:
 `Table::unwritten` names what isn't written, and Python warns. `flush` waits for all that a process still writes, and
 returns the same. `on` stays the default, since `off` costs time in each commit and gives readers of Timelake nothing.
-
-- Considered: remembering the `ETag` of this process's last hint, and trying with it first. That saves a single writer
-  the GET, about 0.6% of what an append costs on S3, for more code.
 - The shared writer has no such write (#589).
 
 ### How long a writer keeps trying (2026-12-25)
@@ -479,5 +481,6 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   (#48). The state of an ingestion is carried on by every commit (#47). A batch can have a number, which a table knows
   without a time limit (#48).
 - 2026-12-25: commits of one lake object to the same table wait in a queue instead of racing (`timelake_commit_queue`).
+- 2026-12-25: both also hold after another engine's expiry or rollback, if it goes through the REST catalog (#558).
 - 2026-12-26: the version hint is written only if it is unchanged, so it never goes back to an older version (#588).
 - 2026-12-26: a commit can wait for its version hint and head (`timelake_background_writes=off`), for AWS Lambda.

@@ -550,9 +550,25 @@ impl Lake {
     }
 
     /// Points the version hint at `version`, unless it names a later one. With the `table` of that version, a later one
-    /// that a dropped table left doesn't count. If the hint changes after it was read, it is read again.
+    /// that a dropped table left doesn't count. If the hint changes after it was read, it is read again. A hint that this
+    /// process wrote isn't read, as long as nobody else has written it since.
     async fn raise_hint_of(&self, location: &str, version: u64, table: Option<&Table>) -> Result<()> {
-        let uri = hint_uri(location);
+        let (uri, hint) = (hint_uri(location), Bytes::from(version.to_string()));
+        let write = async |stored| {
+            let written = self.storage().write_versioned(&uri, hint.clone(), stored).await?;
+            if let VersionedWrite::Written(stored) = &written
+                && stored.e_tag.is_some()
+            {
+                self.caches().hints.insert(uri.clone(), (version, stored.clone()));
+            }
+            Ok::<_, Error>(written != VersionedWrite::Changed)
+        };
+        if let Some((named, stored)) = self.caches().hints.get(&uri)
+            && named < version
+            && write(Some(stored)).await?
+        {
+            return Ok(());
+        }
         for _ in 0..HINT_ATTEMPTS {
             let stored = self.storage().read_prefix_versioned(&uri, MAX_HINT_BYTES).await?;
             if let Some(named) = stored.as_ref().and_then(|(hint, _)| super::parse_hint(hint))
@@ -566,9 +582,7 @@ impl Lake {
                     return Ok(());
                 }
             }
-            let hint = Bytes::from(version.to_string());
-            let written = self.storage().write_versioned(&uri, hint, stored.map(|(_, version)| version)).await?;
-            if written == VersionedWrite::Written {
+            if write(stored.map(|(_, version)| version)).await? {
                 break;
             }
         }

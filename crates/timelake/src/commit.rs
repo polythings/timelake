@@ -881,6 +881,57 @@ mod tests {
         assert!(t.unwritten().is_empty());
     }
 
+    /// A writer reads the hint only if it isn't as it wrote it.
+    #[tokio::test]
+    async fn a_writer_does_not_read_its_own_hint() {
+        let (lake, store) = faulty_lake();
+        let mut t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        crate::flush().await;
+        let reads = async |table: &crate::Table| {
+            let mut read = store.hold(Op::Get, "version-hint");
+            let (t, _) = table.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+            let flushed = tokio::spawn(crate::flush());
+            let was_read = tokio::time::timeout(Duration::from_millis(100), read.arrived()).await.is_ok();
+            read.release();
+            flushed.await.unwrap();
+            let hint = lake.storage().read(&hint_uri(t.location())).await.unwrap();
+            assert_eq!(hint, t.version().to_string());
+            (t, was_read)
+        };
+        for _ in 0..2 {
+            let was_read;
+            (t, was_read) = reads(&t).await;
+            assert!(!was_read);
+        }
+        // Another process writes it, or deletes it.
+        let other = reopen(&store).table("iot.r").await.unwrap();
+        other.append(&[batch(&[(T0, 2, 1.0)])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        let was_read;
+        (t, was_read) = reads(&t).await;
+        assert!(was_read);
+        lake.storage().delete(&hint_uri(t.location())).await.unwrap();
+        assert!(reads(&t).await.1);
+    }
+
+    /// Two lake objects commit in turn, so neither finds the hint as it wrote it.
+    #[tokio::test]
+    async fn writers_in_turn_raise_the_hint() {
+        let (lake, store) = faulty_lake();
+        lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        crate::flush().await;
+        let lakes = [lake, reopen(&store)];
+        for version in 2..10 {
+            let writer = &lakes[usize::from(version % 2 == 1)];
+            let t = writer.table("iot.r").await.unwrap().refresh().await.unwrap();
+            let t = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+            crate::flush().await;
+            assert_eq!(t.version(), version);
+            let hint = lakes[0].storage().read(&hint_uri(t.location())).await.unwrap();
+            assert_eq!(hint, version.to_string().as_bytes());
+        }
+    }
+
     /// The commit doesn't wait for the version hint; it is written in the background.
     #[tokio::test]
     async fn hint_is_updated_in_the_background() {

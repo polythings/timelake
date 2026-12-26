@@ -1,0 +1,81 @@
+# Checks of main that take too long for each pull request, once a week. They need no secrets.
+#   compat  every case of `timebench compat`: this version and the last release on the same tables (bench/README.md,
+#           "Beside the last release"). CI runs a few of them for each pull request.
+#   wheel   how large the published Linux wheels would be, before publish.yml refuses one in the middle of a release.
+name: Weekly checks
+
+# Not on the full hour, when GitHub starts scheduled workflows late or skips them.
+on:
+  schedule:
+    - cron: "23 4 * * 0" # Sundays 04:23 UTC
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/checks-weekly.yml, scripts/wheel_size.py]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-weekly-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  compat:
+    name: Beside the last release
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: rustup toolchain install   # from rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: uv sync --locked
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - run: bun install --frozen-lockfile
+      # No list of tables here: one that is added later runs, too.
+      - name: This version and the last release on the same tables
+        shell: bash # with pipefail
+        # They wait for the store more than they compute: 8 at once take a quarter less time on 4 cores than 4. 16 save
+        # little more, for twice the processes.
+        run: uv run --no-sync timebench compat --jobs 8 | tee compat.txt
+      - name: What was wrong
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '**Wrong, without an issue:**'; echo '```'; grep -A 1 '^WRONG' compat.txt || echo none; echo '```'
+            echo '**Not finished:**'; echo '```'; grep '^NOT FINISHED' compat.txt || echo none; echo '```'
+            echo '<details><summary>Everything</summary>'; echo; echo '```'; cat compat.txt; echo '```'; echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  wheel:
+    name: Size of the wheel (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-latest }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      # As in publish.yml, but with symbol names, which say whose code it is. The script leaves them out of the size.
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.target }}
+          manylinux: "2_28"
+          args: --profile dist --locked --out dist -m crates/timelake-py/Cargo.toml
+      - name: Size when installed, and the code by crate
+        shell: bash # with pipefail
+        run: python scripts/wheel_size.py dist/*.whl | tee -a "$GITHUB_STEP_SUMMARY"

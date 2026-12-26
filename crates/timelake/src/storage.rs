@@ -29,8 +29,8 @@ use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, RetryConfig,
-    UpdateVersion,
+    GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, PutResult,
+    RetryConfig, UpdateVersion,
 };
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
@@ -502,11 +502,18 @@ fn configured<B, K: FromStr>(
 static COMPARING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// What [`Storage::write_versioned`] did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VersionedWrite {
-    Written,
+    /// The object is there, at this version. It has none on stores without `ETag`s.
+    Written(UpdateVersion),
     /// The object changed (or appeared) since it was read: read it again.
     Changed,
+}
+
+impl VersionedWrite {
+    fn written(put: PutResult) -> Self {
+        Self::Written(UpdateVersion { e_tag: put.e_tag, version: put.version })
+    }
 }
 
 impl Storage {
@@ -915,7 +922,9 @@ impl Storage {
         };
         let opts = PutOptions { mode, ..Default::default() };
         match self.store.put_opts(&path, PutPayload::from_bytes(bytes.clone()), opts).await {
-            Ok(_) => Ok(VersionedWrite::Written),
+            Ok(put) => Ok(VersionedWrite::written(put)),
+            // S3 says this if the object to replace is gone.
+            Err(object_store::Error::NotFound { .. }) if version.is_some() => Ok(VersionedWrite::Changed),
             Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => {
                 Ok(VersionedWrite::Changed)
             }
@@ -941,8 +950,7 @@ impl Storage {
         if there != expected {
             return Ok(VersionedWrite::Changed);
         }
-        self.store.put(path, PutPayload::from_bytes(bytes)).await?;
-        Ok(VersionedWrite::Written)
+        Ok(VersionedWrite::written(self.store.put(path, PutPayload::from_bytes(bytes)).await?))
     }
 
     /// Writes (or overwrites) an object.

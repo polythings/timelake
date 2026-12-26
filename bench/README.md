@@ -118,7 +118,8 @@ uv run timebench history --workload tsbs-iot                  # one line per run
 - On S3 targets every request goes through the proxy, which counts requests (by kind, in AWS mode) and bytes for
   ingest, maintenance and each query run. With `--ttfb-ms` it adds a fixed delay per request (local stores).
 - A failing system or query is recorded and the run goes on. `--timeout` (600 s; the reference gets
-  `--reference-timeout`, 1800 s) caps each query process, first run and repeats together. A query that timed out on a
+  `--reference-timeout`, 1800 s) caps each query process, first run and repeats together. The record of a query that
+  timed out has what its server says of it just then (`server`, so far only for InfluxDB). A query that timed out on a
   system's reader is recorded as `skipped` at that system's later checkpoints instead of running again
   (`--no-skip-after-timeout` runs it anyway). Profiles set the same as `timeout`, `reference_timeout` and
   `skip_after_timeout`.
@@ -456,8 +457,8 @@ with `release=` that version, and the line in `SHOWN` then shows the problem wit
 in CI, fails while an entry about this version no longer shows. An entry is called lasting if it's about damage that the
 last release does to a table, which this version can't repair: that's not an open bug.
 
-All cases run every Sunday in the workflow "Beside the last release", which can also be started by hand. Its summary
-names what was wrong without an issue.
+All cases run every Sunday in the workflow "Weekly checks", which can also be started by hand. Its summary names what was
+wrong without an issue.
 
 ## Local S3 (RustFS + 20 ms per request)
 On macOS, run RustFS natively (the `rustfs-macos-aarch64` build from its GitHub releases): behind Docker Desktop's
