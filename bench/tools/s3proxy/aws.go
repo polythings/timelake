@@ -146,6 +146,19 @@ func (p *awsProxy) rewrite(pr *httputil.ProxyRequest) {
 	u.RawQuery = query
 	pr.Out.URL = u
 	pr.Out.Host = host
+	if from := pr.Out.Header.Get("X-Amz-Copy-Source"); from != "" {
+		pr.Out.Header.Set("X-Amz-Copy-Source", p.copySource(from))
+	}
+}
+
+// copySource maps the client bucket to the real one in the header that names the object to copy.
+func (p *awsProxy) copySource(from string) string {
+	if key, ok := strings.CutPrefix(strings.TrimPrefix(from, "/"), p.clientBucket); ok {
+		if strings.HasPrefix(key, "/") || strings.HasPrefix(key, "%2F") {
+			return p.bucket + key
+		}
+	}
+	return from
 }
 
 func classify(r *http.Request) string {

@@ -269,3 +269,18 @@ func TestAnEmptyObjectIsSentWithItsLength(t *testing.T) {
 		}
 	}
 }
+
+func TestTheSourceOfACopyIsInTheRealBucket(t *testing.T) {
+	proxy := &awsProxy{clientBucket: "bench", bucket: "real"}
+	for from, want := range map[string]string{
+		"bench/a/b":      "real/a/b",
+		"/bench/a/b":     "real/a/b",
+		"bench%2Fa%2Fb":  "real%2Fa%2Fb",
+		"benchmark/a":    "benchmark/a",
+		"/other/bench/a": "/other/bench/a",
+	} {
+		if got := proxy.copySource(from); got != want {
+			t.Errorf("copySource(%q) = %q, want %q", from, got, want)
+		}
+	}
+}
