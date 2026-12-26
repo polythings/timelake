@@ -278,8 +278,7 @@ class System(ABC):
 
     def live_bytes(self) -> int:
         """The size of the data that the tables' current versions have."""
-        stats = self.stats()
-        return stats["data_bytes"] - (stats.get("expiring_bytes") or 0)
+        return self.stats()["data_bytes"]
 
     @classmethod
     @abstractmethod
