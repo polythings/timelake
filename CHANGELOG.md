@@ -183,6 +183,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A `decimal` column compared with a number such as `1234567.89` missed equal rows without an error, with `=`, `IN`, and
+  `BETWEEN`, and `>` found a row that is equal ([#541](https://github.com/polythings/timelake/issues/541)). Such a number
+  is a `double` for DataFusion, whose cast to a decimal has other last digits. It's now compared as it's written, up to
+  15 digits. Computed numbers, and columns that are `double`, still need a `CAST`
+  ([docs](https://timelake.dev/docs/querying#decimals)).
 - A batch that is sent again counts as written only if the newest version of the table has it. A process that had the
   table open answered from its own version: also after another one had dropped the table, or taken the batch out with a
   rollback.

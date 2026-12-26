@@ -8,6 +8,7 @@ use datafusion::common::TableReference;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::{AggregateUDF, ExprFunctionExt};
+use datafusion::optimizer::Analyzer;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext, ident, lit};
 use datafusion::sql::sqlparser::dialect::dialect_from_str;
 
@@ -80,9 +81,13 @@ impl Session {
     pub fn with_config(lake: Lake, config: SessionConfig) -> Self {
         let config = session_config(&lake, config);
         let routes = RouteMap::default();
+        // Types are matched by the last of DataFusion's rules.
+        let mut analyzer_rules = Analyzer::new().rules;
+        analyzer_rules.insert(0, Arc::new(super::decimal_literals::DecimalLiterals));
         let state = SessionStateBuilder::new()
             .with_config(config)
             .with_default_features()
+            .with_analyzer_rules(analyzer_rules)
             .with_optimizer_rule(Arc::new(LatestRewrite))
             .with_optimizer_rule(Arc::new(super::newest::NewestFirst))
             // Before the rule that sorts readings: rollups answer aggregates of a scan, not of rows that are sorted.
