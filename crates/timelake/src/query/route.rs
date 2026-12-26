@@ -40,7 +40,9 @@ use super::time;
 use crate::TableName;
 use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge, subtract};
-use crate::rollup::{Definition, Reflects, RollupFunction, changed, cut_buckets, layout, partitions, problem};
+use crate::rollup::{
+    Definition, Reflects, RollupFunction, changed, cut_buckets, layout, partitions, problem, since_refresh,
+};
 use crate::table::{LiveEntry, Table};
 
 /// The rollups that may answer queries on one version of a raw table.
@@ -123,6 +125,11 @@ async fn routes_for(
             Ok(candidate) => rollups.push(candidate),
             Err(problem) => unused.push(problem),
         }
+    }
+    if except.is_some() {
+        // A rollup keeps what it takes from another one. So that one can't have rows from before the record of changes,
+        // which its own next refresh looks for.
+        rollups.retain(|c| !since_refresh(raw, &c.rollup).unrecorded);
     }
     // The widest first: fewer rows to read and merge for the queries it answers.
     rollups.sort_by_key(|c| std::cmp::Reverse(c.def.width));

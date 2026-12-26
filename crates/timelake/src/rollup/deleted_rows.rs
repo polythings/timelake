@@ -771,6 +771,31 @@ async fn the_index_keeps_the_newest_bucket_of_each_series() {
     }
 }
 
+/// How many days ago a week began, a few weeks back. Without a record, a rollup whose first bucket begins before the
+/// first day of the table counts as one that days were dropped of. If that day begins a week, none does.
+fn first_of_a_week() -> i64 {
+    days_ago(0).div_euclid(DAY).rem_euclid(7) + 21
+}
+
+/// A rollup isn't computed from a finer one that can have rows from before the record of changes: nothing would take
+/// them out of it again.
+#[tokio::test]
+async fn a_rollup_takes_no_deleted_rows_from_another() {
+    let store = refreshed(&[first_of_a_week(), 12, 11, 0]).await;
+    without_record(&store).await;
+    change_rows(&store, |t, d| d == 1 && of_day(t, 11), &[]).await;
+    append_one(&store).await;
+    expired_by_others(&store, Parent::Named).await;
+    let alone = store.fork();
+    for (name, _) in WIDTHS.iter().filter(|(name, _)| *name != "r_day") {
+        answer(&Session::new(reopen(&alone)), &format!("DROP MATERIALIZED ROLLUP iot.{name}")).await.unwrap();
+    }
+    let created = created_now(&store, "r_day").await;
+    assert_eq!(created, created_now(&alone, "r_day").await);
+    assert!(!created.contains(&format!("| {}T00:00:00Z | 1 ", crate::Chunk::Day.label(day_number(11)))), "{created}");
+    assert!(created.contains(&format!("| {}T00:00:00Z | 2 ", crate::Chunk::Day.label(day_number(11)))), "{created}");
+}
+
 /// Retention keeps the partitions that a rollup has to be computed again from, until a refresh has done it. After five
 /// hours of readings are gone, a new file has the rest of them. After all 24 are, the day only has an old file. If
 /// 0.7.0 has expired the snapshot that tells of it, only the numbers of readings do. Maintenance after an append

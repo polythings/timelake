@@ -471,7 +471,8 @@ to floating-point rounding (relative difference at most 9 × 10⁻¹³).
 (a `GROUP BY time_bucket` over the changed buckets) is routed like any query to the table's other rollups, leaving out
 the one being refreshed. Refreshes go from the narrowest bucket to the widest, so a daily rollup is computed from an
 up-to-date hourly or minute one. IIoT small: creating a daily rollup 5.2 s from the raw table, 1.8 s with a 1-minute
-rollup.
+rollup. A rollup isn't computed from one that can have rows from before the record of changed rows (above), as after an
+upgrade from 0.7.0: it would keep them, since only the other one's next refresh looks for them.
 
 #### Time ranges without a bucket, and which rollup (built 2026-10-19)
 
