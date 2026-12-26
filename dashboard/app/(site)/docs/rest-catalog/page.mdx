@@ -25,6 +25,7 @@ It takes the same [storage options](/docs/storage) as the command line, with `-o
 | `--listen` | Address and port. By default `127.0.0.1:8181`, which only programs on the same machine reach. |
 | `--token-file` | A file with the token that clients have to send. It can also be in the environment variable `TIMELAKE_CATALOG_TOKEN`. |
 | `--allow-anonymous` | Start without a token on an address that other machines reach, for example behind a proxy that checks who calls. |
+| `--max-age` | Load a table from memory for this long after a look at the bucket, for example `10s`. By default 0: every load asks the bucket for a newer version. See [below](#how-fresh-a-table-is). |
 | `--max-connections` | How many connections can be open at a time: 1024 by default. More wait. |
 | `--client-timeout` | How long a client may take to send a request, or to take the next part of an answer: 30 s by default. |
 | `--stop-timeout` | How long requests under way may take once the program is told to stop: 10 s by default. |
@@ -98,6 +99,12 @@ catalog.create_table("iot.readings", schema, properties=settings)
 - DuckDB needs to be told the partitions if the rows come with the table, as in the second statement: `day(time)`, or what [`chunk-interval`](/docs/settings) says. Without them, DuckDB 2.0 stops with an internal error.
 - The table has insertion times only if you give it a column `_ingest_ts` (a timestamp with a time zone). Without one, the row that was committed last counts.
 - Without settings, it is a plain Iceberg table. Timelake can read it, and append to it if it has no partitions. It has no last-value index, dedup, retention, or rollups, and settings can’t make a Timelake table of it later. `timelake info` says which kind a table is.
+
+## How fresh a table is
+
+A client that loads a table gets its newest version, whoever committed it. The catalog keeps the table’s metadata in memory and asks the bucket only whether there is a newer version. DuckDB does the same with the catalog: it sends the version that it has, and gets an answer without the metadata if nothing has changed.
+
+`--max-age 10s` leaves out the question to the bucket if the last one was less than 10 seconds ago. That saves requests if many clients load the same tables. What others commit or drop is then seen up to 10 seconds later, and with several catalogs behind one address, also what a client itself committed through another one. Commits always go on top of the newest version, so nothing is lost by it.
 
 ## What other engines can change
 

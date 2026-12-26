@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use axum::http::Method;
+use axum::Json;
+use axum::http::{Method, header};
+use axum::response::{IntoResponse, Response};
 use iceberg::spec::{Schema, SortOrder, TableMetadata, UnboundPartitionSpec};
 use iceberg::{TableRequirement, TableUpdate};
 use serde::de::Error as _;
@@ -156,6 +158,17 @@ pub(super) struct LoadQuery {
     snapshots: Snapshots,
 }
 
+impl LoadQuery {
+    /// Names the answer for this version of a table (`ETag`). Another one is another version, also of another table that
+    /// had the name.
+    pub(super) fn tag(self, table: &Table) -> String {
+        let (metadata, version) = (table.metadata(), table.version());
+        let which = if matches!(self.snapshots, Snapshots::Refs) { "-refs" } else { "" };
+        // Weak: the fields of an object are in no order.
+        format!("W/\"{}-{version}-{}{which}\"", metadata.uuid(), metadata.last_updated_ms())
+    }
+}
+
 /// The answer to loading a table.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -165,6 +178,15 @@ pub(super) struct LoadTable {
     metadata_location: Option<String>,
     metadata: Value,
     config: BTreeMap<String, String>,
+    #[serde(skip)]
+    tag: Option<String>,
+}
+
+impl IntoResponse for LoadTable {
+    fn into_response(mut self) -> Response {
+        let tag = self.tag.take().map(|tag| [(header::ETAG, tag)]);
+        (tag, Json(self)).into_response()
+    }
 }
 
 impl LoadTable {
@@ -178,12 +200,12 @@ impl LoadTable {
             snapshots.sort_by_key(|s| s["sequence-number"].as_i64());
         }
         let metadata_location = Some(metadata_uri(table.location(), table.version()));
-        Ok(Self { metadata_location, metadata, config: BTreeMap::new() })
+        Ok(Self { metadata_location, metadata, config: BTreeMap::new(), tag: Some(query.tag(table)) })
     }
 
     /// One that the client creates with its first commit.
     pub(super) fn staged(metadata: &TableMetadata) -> Result<Self> {
-        Ok(Self { metadata_location: None, metadata: to_json(metadata)?, config: BTreeMap::new() })
+        Ok(Self { metadata_location: None, metadata: to_json(metadata)?, config: BTreeMap::new(), tag: None })
     }
 }
 

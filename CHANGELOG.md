@@ -114,12 +114,14 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog.
   It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
   Engines list, load, create, and drop namespaces and tables through it, and commit to tables, while Timelake's own
-  writers commit to the same bucket. A commit after which Timelake couldn't read or write the table is refused with the
-  reason, such as one with row-level deletes. An engine is told that its commit failed only if no table needs the files
-  that it wrote, also when a proxy sends the commit twice. If an engine expires snapshots, the table still knows their
-  batches, so one that is sent again isn't written twice. The program listens on this machine only unless told
-  otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines
-  reach it. In the repository, not on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+  writers commit to the same bucket. A client that has a table's newest version isn't sent it again (`If-None-Match`,
+  which DuckDB uses), and `--max-age` saves the look for a newer version. A commit after which Timelake couldn't read or
+  write the table is refused with the reason, such as one with row-level deletes. An engine is told that its commit
+  failed only if no table needs the files that it wrote, also when a proxy sends the commit twice. If an engine expires
+  snapshots, the table still knows their batches, so one that is sent again isn't written twice. The program listens on
+  this machine only unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or
+  `--allow-anonymous` where other machines reach it. In the repository, not on crates.io yet ([spec
+  32](https://timelake.dev/spec/0032-rest-catalog)).
 - A table can be dropped without its files, as `DROP TABLE` in most engines does, and they ask the REST catalog for it:
   `timelake drop --keep-files`, `drop_table(…, keep_files=True)` in Python, and `Lake::drop_table_keeping_files` in Rust.
   A new table under the name has nothing to do with the files, and `timelake drop` deletes them, before or after
