@@ -107,6 +107,16 @@ impl Target {
     }
 }
 
+/// `rows` that fit an earlier schema of the table, without the columns that it has dropped since then and that have no
+/// value in them. One with a value stays, so the rows don't fit `schema`.
+pub(crate) fn without_dropped(rows: &RecordBatch, schema: &Schema) -> Result<RecordBatch, ArrowError> {
+    let is_needed = |(i, field): (usize, &FieldRef)| {
+        let is_empty = rows.column(i).logical_null_count() == rows.num_rows();
+        (schema.column_with_name(field.name()).is_some() || !is_empty).then_some(i)
+    };
+    rows.project(&rows.schema().fields().iter().enumerate().filter_map(is_needed).collect::<Vec<_>>())
+}
+
 #[cfg(test)]
 mod tests {
     use timelake::arrow::array::TimestampNanosecondArray;

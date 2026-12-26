@@ -11,7 +11,7 @@ use timelake::{AppendOptions, BatchId, BatchNumber, INDEX_DELETED, Table};
 use crate::config::WhenReplaced;
 use crate::error::Error;
 use crate::maintenance::{Maintenance, Newest};
-use crate::target::{Inserted, Target};
+use crate::target::{Inserted, Target, without_dropped};
 
 /// The rows of one client batch, or of all the batches without an id in a flush.
 #[derive(Clone, Debug)]
@@ -133,10 +133,14 @@ impl LakeTable {
                 WhenReplaced::Continue => tracing::warn!(table = %name, "going on with the table created again"),
             }
         }
-        let target = Target::new(&found);
+        let (target, schema) = (Target::new(&found), found.schema());
         self.table.set(found);
-        // The time they arrived doesn't matter for whether they fit.
-        match parts.iter().flat_map(|p| &p.rows).try_for_each(|rows| target.fit(rows, Inserted::At(0)).map(drop)) {
+        let fits = |rows: &RecordBatch| {
+            let rows = without_dropped(rows, &schema).map_err(|e| e.to_string())?;
+            // The time they arrived doesn't matter for that.
+            target.fit(&rows, Inserted::At(0)).map(drop)
+        };
+        match parts.iter().flat_map(|part| &part.rows).try_for_each(fits) {
             Ok(()) => AppendError::Retry(error),
             Err(why) => {
                 AppendError::Never(format!("the schema of {name} changed, and buffered rows don't fit it: {why}"))
@@ -159,7 +163,9 @@ impl Destination for LakeTable {
         let table = self.table.get();
         let batch_ids = parts.iter().map(|part| part.id.clone()).collect();
         let options = AppendOptions { batch_ids, maintain_later: true, ..AppendOptions::default() };
-        let rows: Vec<RecordBatch> = parts.iter().flat_map(|part| part.rows.iter().cloned()).collect();
+        let schema = table.schema();
+        let rows = parts.iter().flat_map(|part| &part.rows).map(|rows| without_dropped(rows, &schema));
+        let rows = rows.collect::<Result<Vec<_>, _>>().map_err(|e| AppendError::Never(e.to_string()))?;
         let (table, result) = match table.append(&rows, options).await {
             Ok(done) => done,
             Err(timelake::Error::BatchesKnown(ids)) => return Ok(Appended::SomeKnown(ids)),

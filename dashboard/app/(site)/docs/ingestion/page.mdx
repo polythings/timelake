@@ -279,7 +279,7 @@ Another program can change the table while the pipeline runs. The pipeline sees 
 
 The pipeline stops, instead of trying again, when what it holds can’t be committed any more:
 
-- **Rows it has read already don’t fit the new schema**, because a column they have was dropped or changed its type.
+- **Rows it has read already don’t fit the new schema**, because a column they have a value for was dropped, or a column changed its type.
 - **The configuration doesn’t work with the new schema**, for example because a processor makes a column that is gone. What was committed before is still acknowledged.
 - **The table was dropped, or dropped and created again.** A new table of the same name can be meant for other data, and it doesn’t know the ids of earlier batches.
 

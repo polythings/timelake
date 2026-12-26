@@ -160,6 +160,28 @@ async fn a_dropped_column_stops_the_pipeline_instead_of_stalling_it() {
     assert_eq!((done.rows, done.rejected), (1, 1), "{done:?}");
 }
 
+/// Rows that were read before a column was dropped are committed if they have no value for it.
+#[tokio::test]
+async fn a_dropped_column_without_values_stops_nothing() {
+    let dir = TempDir::new().unwrap();
+    // One batch in each commit.
+    let config = with_columns(&dir, "", "time:timestamptz, device:string, value:double, extra:double", "device");
+    let table = open_table(&lake(&dir), &config.outputs.table).await.unwrap();
+    let (destination, counters) =
+        (Arc::new(Watched::new(&table)), Arc::new(Counters::new(&config.name, config.limits.max_commits_behind)));
+    let pipeline = Pipeline::start(&lake(&dir), config, &table, destination, counters).await.unwrap();
+    commit(&pipeline, ndjson(&[record("a", 1)])).await;
+    alter_fields(&dir, |fields| fields.retain(|f| f["name"] != "extra")).await;
+    // The first commit learns of the new schema, and all rows were read into the old one.
+    let receipts = [2, 3, 4].map(|s| pipeline.push(ndjson(&[record("a", s)]).with_id(s.to_string())).unwrap());
+    tokio::time::timeout(SOON, pipeline.flush()).await.expect("the pipeline stalls").unwrap();
+    for receipt in receipts {
+        assert_eq!(receipt.committed().await.unwrap().rows, 1);
+    }
+    let stats = pipeline.stats();
+    assert_eq!((stored(&dir).await, stats.failures, stats.failing), (4, 0, None));
+}
+
 /// Rows for a table that is gone have nowhere to go, and one created again under its name may be for
 /// other data. Trying again would fail the same way each time.
 #[tokio::test]

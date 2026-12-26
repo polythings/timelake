@@ -894,3 +894,5 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-25: a process that can't read a stream any more lets another one take over (#554)
 - 2026-12-26: one look at a time holds a part's state. Two at once appended its events a second time, which wrote nothing,
   but failed if the events table had been created again in between (found by a test on a busy machine)
+- 2026-12-26: rows that were read before a column was dropped stop the pipeline only if they have a value for it
+  ([#701](https://github.com/polythings/timelake/issues/701))
