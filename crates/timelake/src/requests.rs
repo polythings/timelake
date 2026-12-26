@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use object_store::ClientOptions;
 use object_store::client::{HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService};
 use serde::Serialize;
+use timelake_format::layout::{head_uri, hint_uri, metadata_version};
 
 use crate::rate_limit::{Lane, RateLimit, RequestRate};
 
@@ -149,6 +150,16 @@ fn lane(request: &HttpRequest) -> Lane {
     if path.rsplit('/').nth(1) == Some("metadata") { Lane::Metadata } else { Lane::Data }
 }
 
+/// Whether the request writes one of the objects of a table that several writes a second can be for: the version hint
+/// and the head, which every commit overwrites, and the next version, which several writers try to create at once. Some
+/// stores take about one write a second to the same object and answer more with 429, however few requests they get in
+/// all.
+fn is_contended(request: &HttpRequest) -> bool {
+    let path = request.uri().path().replace("%2F", "/");
+    let pointer = || [hint_uri(""), head_uri("")].iter().any(|name| path.ends_with(name));
+    request.method().as_str() == "PUT" && (pointer() || metadata_version(&path).is_some())
+}
+
 /// Writes the query of a listing as S3 signs it: only the names in it, a prefix above all, can have such characters.
 ///
 /// `object_store` writes queries as HTML forms do, a space as `+`, but signs them with `%20` (0.13.2, and still 0.14.3). A
@@ -248,11 +259,16 @@ impl HttpService for Counted {
         if kind == RequestKind::Put {
             add(&counters.bytes_written, request.body().content_length() as u64);
         }
+        let contended = is_contended(&request);
         let sent = limit.acquire(lane(&request)).await;
         let response = self.inner.execute(request).await?;
-        if matches!(response.status().as_u16(), 429 | 503) {
+        let status = response.status().as_u16();
+        if matches!(status, 429 | 503) {
             add(&counters.throttled, 1);
-            limit.throttled(sent);
+            // A 429 to one of these is about the object, and lowering the rate of all requests wouldn't help.
+            if !(contended && status == 429) {
+                limit.throttled(sent);
+            }
         }
         if kind == RequestKind::Get && response.status().is_success() {
             let length = response.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
@@ -382,6 +398,38 @@ pub(crate) mod tests {
         assert_eq!(expected.total(), 6);
         assert!(requests.limit.is_lowered(), "the throttled request lowers the rate");
         assert_eq!(requests.stats().since(&expected), RequestStats::default());
+    }
+
+    /// #469: a store that refuses a second write of the version hint, the head, or a new version within a second doesn't
+    /// ask for fewer requests. One that refuses another object does.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_of_a_contended_object_refused_with_429_leaves_the_rate_alone() {
+        for (name, status, lowers) in [
+            ("version-hint.text", 429, false),
+            ("timelake-head", 429, false),
+            ("timelake-head", 503, true),
+            ("v2.metadata.json", 429, false),
+            ("v2.metadata.json", 503, true),
+            ("snap-2.avro", 429, true),
+        ] {
+            let refuse = std::sync::atomic::AtomicBool::new(true);
+            let server =
+                FakeServer::new(move |_| respond(if refuse.swap(false, Ordering::Relaxed) { status } else { 200 }, ""));
+            let requests = Arc::new(Requests::default());
+            let s3 = AmazonS3Builder::new()
+                .with_bucket_name("bench")
+                .with_region("us-east-2")
+                .with_access_key_id("k")
+                .with_secret_access_key("s")
+                .with_http_connector(RequestConnector::new(server, requests.clone()))
+                .build()
+                .unwrap();
+            let path = Path::from(format!("iot/r/metadata/{name}"));
+            s3.put(&path, PutPayload::from_static(b"2")).await.unwrap();
+            let stats = requests.stats();
+            assert_eq!((stats.put, stats.throttled), (2, 1), "{name}: counted, and sent again");
+            assert_eq!(requests.limit.is_lowered(), lowers, "{name}, {status}");
+        }
     }
 
     /// Whether the signature of `request` is right for what was sent: its path and query as they are, without decoding.

@@ -7,7 +7,7 @@ use arrow::compute::concat_batches;
 use arrow::datatypes::Float64Type;
 use serde_json::{Value, json};
 use timelake_format::batch_ids::BatchNumber;
-use timelake_format::layout::head_uri;
+use timelake_format::layout::{head_uri, hint_uri};
 use timelake_format::rows::with_ingest_time;
 use timelake_format::{property, summary};
 use tokio::runtime::Runtime;
@@ -15,12 +15,13 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::*;
+use crate::storage::Storage;
 use crate::testing::commits::{devices, table_with};
 use crate::testing::{
     Cut, FaultyStore, Op, T0, batch, builder_of, change_fields, change_metadata, faulty_lake, new_files,
     no_maintenance, opts, reopen, reopen_with_queue, schema,
 };
-use crate::{AppendOptions, AppendResult, MaintainOptions, Session, TableOptions, lvi};
+use crate::{AppendOptions, AppendResult, Lake, MaintainOptions, Session, TableOptions, lvi};
 
 mod random;
 
@@ -579,17 +580,20 @@ async fn those_that_leave_keep_their_places() {
     }
 }
 
-/// The same with a commit that moves once more after it has lost its turn. The turn comes to one after the other then,
-/// before each has seen for 5 seconds that the commit stands still.
+/// The same with a commit that moves until shortly before it loses its turn, which is after 10 seconds here: those behind
+/// have waited since before it had the turn. The turn comes to one after the other then, before each has seen for 5 seconds
+/// that the commit stands still.
 #[tokio::test(start_paused = true)]
 async fn those_that_leave_a_commit_that_moved_keep_their_places() {
-    let Stopped { line, runtime, first, held } = Stopped::after("/snap-", &["3", "x"], Duration::ZERO).await;
-    tokio::time::sleep(STUCK_AFTER + BEAT).await;
-    let moved = thread::spawn(move || {
-        runtime.block_on(async { tokio::time::sleep(BEAT + BEAT / 5).await });
-        runtime
-    });
-    let runtime = moved.join().unwrap();
+    let Stopped { line, mut runtime, first, held } = Stopped::after("/snap-", &["3", "x"], Duration::ZERO).await;
+    for wait in [3, 5].map(Duration::from_secs) {
+        tokio::time::sleep(wait).await;
+        let moves = thread::spawn(move || {
+            runtime.block_on(async { tokio::time::sleep(BEAT + BEAT / 5).await });
+            runtime
+        });
+        runtime = moves.join().unwrap();
+    }
     let (store, done) = line.go().await;
     let duplicates: Vec<_> = done.iter().map(|d| d.as_ref().unwrap().1.commit.duplicate).collect();
     assert_eq!(duplicates, [false, false, true, false]);
@@ -653,6 +657,31 @@ async fn the_runtime_with_the_commit_ends() {
     }
 }
 
+/// With `timelake_background_writes=off`, none of them returns before the version hint and the head are written.
+#[tokio::test]
+async fn each_waits_for_the_hint_and_the_head() {
+    for at in ["version-hint", "timelake-head"] {
+        let (_, store) = faulty_lake();
+        let storage = Storage::from_store(store.clone(), "memory://test").without_background_writes();
+        let lake = Lake::with_storage(storage, "memory://test/each-waits");
+        let mut line = Line::of(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), store).await;
+        for device in 1..4 {
+            line.row(device, no_maintenance()).await;
+        }
+        let mut held = line.store.hold(Op::Put, at);
+        line.turn = None;
+        held.arrived().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(line.appends.iter().all(|append| !append.is_finished()), "{at}");
+        held.release();
+        let (_, done) = line.go().await;
+        assert_eq!(versions(&done), [2; 3]);
+        let table = &done[2].as_ref().unwrap().0;
+        assert_eq!(lake.storage().read(&hint_uri(table.location())).await.unwrap().as_ref(), b"2");
+        assert_eq!(crate::head::stored_version(table).await.unwrap(), Some(2));
+    }
+}
+
 /// A commit that is slow, but goes on, keeps its appends: they wait for it as they would for a commit of their own. One
 /// that comes later waits once until that is clear, and not once for each of them.
 #[tokio::test(start_paused = true)]
@@ -684,6 +713,58 @@ async fn the_others_stay_with_a_commit_that_is_slow() {
             assert_eq!(versions(&done), if overtaken { vec![3, 3, 3, 2] } else { vec![2; 3] }, "{at}");
             let rows = if overtaken { 1..5 } else { 1..4 };
             assert_eq!(devices(&store).await, rows.collect::<Vec<_>>());
+        }
+    }
+}
+
+/// Another append that overtakes a slow commit is in the table before the appends of that one, whether that one succeeds
+/// or fails and they go on alone. A batch that both have is there once.
+#[tokio::test(start_paused = true)]
+async fn a_slow_commit_that_was_overtaken() {
+    for fails in [false, true] {
+        let mut line = Line::new(opts()).await;
+        for device in 1..4 {
+            line.row(device, batch_id(&device.to_string())).await;
+        }
+        let mut held = line.store.hold(Op::Put, "/snap-");
+        line.turn = None;
+        let (_, path) = held.arrived().await;
+        if fails {
+            line.store.fail(Op::Put, &path);
+        }
+        let (table, began) = (line.table.clone(), Instant::now());
+        let (_, later) = table.append(&[batch(&[row(4)])], batch_id("2")).await.unwrap();
+        assert_eq!((later.commit.version, began.elapsed().as_secs()), (2, (STUCK_AFTER + 2 * BEAT).as_secs()));
+        held.release();
+        let (store, done) = line.go().await;
+        let commits: Vec<_> = done.iter().map(|done| &done.as_ref().unwrap().1.commit).collect();
+        assert_eq!(commits.iter().map(|commit| commit.duplicate).collect::<Vec<_>>(), [false, true, false], "{fails}");
+        assert!(commits[0].version > 2 && commits[2].version > 2, "{fails} {commits:?}");
+        assert_eq!(devices(&store).await, [1, 3, 4], "{fails}");
+    }
+}
+
+/// The turn comes to an append whose commit another one has found slow. If that commit stands still from then on, the
+/// append still finds out, by its own look at the commit.
+#[tokio::test(start_paused = true)]
+async fn a_slow_commit_that_stops_for_good() {
+    for (sent, most) in [(false, STUCK_AFTER), (true, STUCK_AFTER * GIVE_UP_AFTER)] {
+        for moved in [0, 1_000, 4_999].map(Duration::from_millis) {
+            let (lake, _store) = faulty_lake();
+            let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+            let turn = lake.commit_queues().turn_of(&table);
+            let joint = Arc::new(Joint { is_slow: true.into(), ..Joint::default() });
+            joint.state().sent = sent;
+            let (_task, answer) = oneshot::channel();
+            let mut seat = Seat { joint: joint.clone(), number: 0, answer, place: Some(turn.next_place()) };
+            let waits = tokio::spawn(async move { seat.answer().await });
+            tokio::time::sleep(moved).await;
+            joint.beats.fetch_add(1, Ordering::Relaxed);
+            let stopped = Instant::now();
+            drop(turn);
+            let answer = waits.await.unwrap();
+            assert!(matches!((sent, &answer), (true, Answer::Unknown(_)) | (false, Answer::Alone)), "{answer:?}");
+            assert!(stopped.elapsed() <= most + STUCK_AFTER, "{sent} {moved:?}: {:?}", stopped.elapsed());
         }
     }
 }

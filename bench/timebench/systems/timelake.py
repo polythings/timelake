@@ -124,11 +124,11 @@ class Timelake(System):
     @override
     def finish_requests(self) -> float:
         """A commit returns before its version hint and head are written."""
-        from timelake import _timelake
+        import timelake
 
         start = time.perf_counter()
         # Versions up to 0.7.0 have no such function.
-        if flush := getattr(_timelake, "flush_background_writes", None):
+        if flush := getattr(timelake, "flush", None):
             flush()
         return time.perf_counter() - start
 

@@ -93,6 +93,7 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0008-list-after-each-commit": () => import("@spec/decisions/0008-list-after-each-commit.md"),
   "0009-commit-queue": () => import("@spec/decisions/0009-commit-queue.md"),
   "0010-no-turns-between-processes": () => import("@spec/decisions/0010-no-turns-between-processes.md"),
+  "0011-one-commit-for-waiting-appends": () => import("@spec/decisions/0011-one-commit-for-waiting-appends.md"),
   "0012-commit-timeout": () => import("@spec/decisions/0012-commit-timeout.md"),
   "0013-own-commit-layer": () => import("@spec/decisions/0013-own-commit-layer.md"),
   "0014-batch-ids-in-files": () => import("@spec/decisions/0014-batch-ids-in-files.md"),
@@ -115,5 +116,6 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0031-newest-first": () => import("@spec/decisions/0031-newest-first.md"),
   "0032-own-table-provider": () => import("@spec/decisions/0032-own-table-provider.md"),
   "0037-hint-only-goes-up": () => import("@spec/decisions/0037-hint-only-goes-up.md"),
+  "0039-one-overwrite-a-second": () => import("@spec/decisions/0039-one-overwrite-a-second.md"),
   "0043-customer-first-in-the-key": () => import("@spec/decisions/0043-customer-first-in-the-key.md"),
 }

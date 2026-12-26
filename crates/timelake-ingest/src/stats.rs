@@ -5,10 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use crate::maintenance::Maintenance;
 
 /// The wait before the first retry; it doubles up to the longest.
-const FIRST_RETRY: Duration = Duration::from_millis(200);
+pub(crate) const FIRST_RETRY: Duration = Duration::from_millis(200);
 pub(crate) const LONGEST_RETRY: Duration = Duration::from_secs(30);
 
 /// Counts since the pipeline was opened, and what it holds now.
@@ -31,6 +33,11 @@ pub struct Stats {
     pub duplicates: u64,
     /// Commits of rows to the output table.
     pub commits: u64,
+    /// Attempts to make them: more than there are commits if other writers committed first. Those of an append that
+    /// failed aren't counted, also if it turns out later that its commit was made.
+    pub attempts: u64,
+    /// Where the time went.
+    pub spent: Spent,
     /// Attempts to write to a table, or to read one for a processor or a rule, that failed.
     pub failures: u64,
     /// Events written: each says that an incident began or ended.
@@ -80,6 +87,27 @@ pub struct Stats {
     pub connected: BTreeMap<String, bool>,
     /// Those of them that read a stream.
     pub streams: BTreeMap<String, StreamStats>,
+}
+
+/// The time that the batches took in each step since the pipeline was opened. Steps of several batches can run at the
+/// same time, so all of it together can be more than the time since then.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Spent {
+    /// Making rows of the records, which includes a decoder of your own.
+    pub decoding: Duration,
+    /// Writing the rows to files of the output table. An append that found some of its batches in the table is here as a
+    /// whole, with its wait for a turn to commit.
+    pub writing: Duration,
+    /// Committing them, with all attempts.
+    pub committing: Duration,
+    /// Waiting before a commit for maintenance that is too far behind.
+    pub waiting: Duration,
+    /// Maintenance of all tables after their commits, beside the other steps.
+    pub maintaining: Duration,
+    /// Attempts that count as [`Stats::failures`], and the waits after them. An append that failed is here, and not in
+    /// `writing` or `committing`. A processor's reads of a table are in `decoding` as well.
+    pub failing: Duration,
 }
 
 /// How far an input is with its stream.
@@ -145,6 +173,12 @@ pub(crate) struct Counters {
     pub ignored: AtomicU64,
     pub duplicates: AtomicU64,
     pub commits: AtomicU64,
+    pub attempts: AtomicU64,
+    pub decoding: Timer,
+    pub writing: Timer,
+    pub committing: Timer,
+    pub waiting: Timer,
+    pub failing_for: Timer,
     pub panics: AtomicU64,
     pub events: AtomicU64,
     pub rule_skips: AtomicU64,
@@ -173,6 +207,20 @@ pub(crate) struct SkippedCommits {
     pub failing: BTreeMap<String, String>,
 }
 
+/// Time spent on something, in µs.
+#[derive(Debug, Default)]
+pub(crate) struct Timer(AtomicU64);
+
+impl Timer {
+    pub(crate) fn add(&self, time: Duration) {
+        self.0.fetch_add(u64::try_from(time.as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    pub(crate) fn total(&self) -> Duration {
+        Duration::from_micros(self.0.load(Ordering::Relaxed))
+    }
+}
+
 /// Adds `n` to a counter.
 pub(crate) fn add(counter: &AtomicU64, n: usize) {
     counter.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
@@ -187,7 +235,8 @@ impl Counters {
 
     /// Something to be tried until it works; `what` completes "can't …".
     pub(crate) fn retry<'c>(&'c self, what: &'c str) -> Retry<'c> {
-        Retry { counters: self, what, id: self.retries.fetch_add(1, Ordering::Relaxed), backoff: Backoff::default() }
+        let id = self.retries.fetch_add(1, Ordering::Relaxed);
+        Retry { counters: self, what, id, backoff: Backoff::default(), began: Instant::now() }
     }
 
     /// An attempt failed.
@@ -228,6 +277,15 @@ impl Counters {
             ignored: get(&self.ignored),
             duplicates: get(&self.duplicates),
             commits: get(&self.commits),
+            attempts: get(&self.attempts),
+            spent: Spent {
+                decoding: self.decoding.total(),
+                writing: self.writing.total(),
+                committing: self.committing.total(),
+                waiting: self.waiting.total(),
+                maintaining: self.maintenance.spent.total(),
+                failing: self.failing_for.total(),
+            },
             failures: get(&self.failures),
             panics: get(&self.panics),
             events: get(&self.events),
@@ -376,6 +434,8 @@ pub(crate) struct Retry<'c> {
     what: &'c str,
     id: u64,
     backoff: Backoff,
+    /// When the present attempt began.
+    began: Instant,
 }
 
 impl Retry<'_> {
@@ -387,6 +447,8 @@ impl Retry<'_> {
         self.counters.failed();
         self.counters.failing().insert(self.id, failure);
         tokio::time::sleep(wait).await;
+        self.counters.failing_for.add(self.began.elapsed());
+        self.began = Instant::now();
     }
 }
 
