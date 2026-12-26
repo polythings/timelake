@@ -226,11 +226,11 @@
     "title": "GDPR erasure",
     "area": "Writing",
     "status": "planned",
-    "updated": "2026-10-11",
+    "updated": "2026-12-26",
     "versions": [],
     "summary": "Erasure of a data subject: an immediate logical delete across every table, then a batched physical purge (daily by default, `--now` on demand, alerts past 7 days) that reaches every copy, verified and certified without logging personal data.",
     "related": [17, 35],
-    "issues": [],
+    "issues": [353],
     "milestones": ["data-lifecycle", "technical-preview"]
   },
   {
