@@ -66,6 +66,11 @@ class Warehouse:
         layout = ["--time-column", "time", "--series-key", "device", "--no-ingest-time"]
         self.timelake("create", "iot.readings", "--schema", "time:timestamptz,device:long,value:double", *layout)
 
+    def expire(self) -> None:
+        """Expires every snapshot of `iot.readings` but the current one."""
+        self.timelake("alter", "iot.readings", "--set", "snapshot-retention=0s", "--set", "min-snapshots=1")
+        self.timelake("maintain", "iot.readings", "--no-compact")
+
     def files(self) -> set[str]:
         """The files of `iot.readings`, but for the two that every table there has under the same names."""
         directory = self.path / "iot" / "readings"

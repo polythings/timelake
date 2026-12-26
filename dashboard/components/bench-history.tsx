@@ -1,10 +1,12 @@
 "use client"
 
 import { useState } from "react"
-import { CartesianGrid, Line, LineChart, XAxis, YAxis, type TooltipContentProps } from "recharts"
+import { CartesianGrid, Line, LineChart, ReferenceLine, XAxis, YAxis, type TooltipContentProps } from "recharts"
 
 import { ChartTooltipCard } from "@/components/chart-tooltip-card"
+import { clockChanged } from "@/components/too-long"
 import { ChartContainer, ChartTooltip, type ChartConfig } from "@/components/ui/chart"
+import type { HistoryPoint } from "@/lib/benchmarks"
 import { formatTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
@@ -13,7 +15,6 @@ import { cn } from "@/lib/utils"
  * system's other readers are dashed.
  */
 export type HistoryLine = { engine: string; label: string; color: string; dashed?: boolean }
-export type HistoryRow = { date: string; commit: string; run?: string } & Record<string, number | string | undefined>
 
 type Point = { date: string; commit: string; tooltip: [string, string][] }
 
@@ -24,15 +25,16 @@ function HistoryTooltip({ active, payload }: TooltipContentProps) {
 }
 
 /** A run's label on the axis: its date, with the time where two runs share a date ("2026-10-18 06:39"). */
-function runLabels(rows: HistoryRow[]): string[] {
+function runLabels(rows: HistoryPoint[]): string[] {
   const dates = rows.map((r) => r.date)
   return rows.map((r) => {
-    const time = typeof r.run === "string" ? /T(\d{2})(\d{2})/.exec(r.run) : null
+    const time = /T(\d{2})(\d{2})/.exec(r.run)
     return dates.filter((d) => d === r.date).length > 1 && time ? `${r.date} ${time[1]}:${time[2]}` : r.date
   })
 }
 
-export function BenchHistory({ lines, rows }: { lines: HistoryLine[]; rows: HistoryRow[] }) {
+/** The runs' times as lines; a dashed vertical line where the benchmark's clock changed. */
+export function BenchHistory({ lines, rows }: { lines: HistoryLine[]; rows: HistoryPoint[] }) {
   // A line picked in the legend (hover, focus, or tap) stands out; the others fade.
   const [picked, setPicked] = useState<number | null>(null)
   // Engine names contain "+", which CSS variable names can't: the chart keys lines by position.
@@ -41,12 +43,13 @@ export function BenchHistory({ lines, rows }: { lines: HistoryLine[]; rows: Hist
     lines.map((l, i) => [keys[i], { label: l.label, color: l.color }]),
   ) satisfies ChartConfig
   const labels = runLabels(rows)
+  const changed = clockChanged(rows)
   const data = rows.map((r, at) => ({
     date: labels[at],
     commit: r.commit.slice(0, 7),
-    ...Object.fromEntries(lines.map((l, i) => [keys[i], r[l.engine]])),
+    ...Object.fromEntries(lines.map((l, i) => [keys[i], r.times[l.engine]])),
     tooltip: lines.flatMap((l) => {
-      const v = r[l.engine]
+      const v = r.times[l.engine]
       return typeof v === "number" ? [[l.label, formatTime(v)] as [string, string]] : []
     }),
   }))
@@ -67,6 +70,14 @@ export function BenchHistory({ lines, rows }: { lines: HistoryLine[]; rows: Hist
             width={64}
           />
           <ChartTooltip content={HistoryTooltip} />
+          {changed && (
+            <ReferenceLine
+              x={labels[rows.indexOf(changed)]}
+              stroke="var(--muted-foreground)"
+              strokeDasharray="5 4"
+              strokeOpacity={0.9}
+            />
+          )}
           {keys.map((k, i) => (
             <Line
               key={k}

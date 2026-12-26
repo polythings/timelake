@@ -89,8 +89,13 @@ impl Destination for Watched {
         self.table.append(parts).await
     }
 
-    async fn known(&self, ids: &[String]) -> Result<Vec<bool>, AppendError> {
+    async fn known(&self, ids: &[BatchId]) -> Result<Vec<bool>, AppendError> {
         self.table.known(ids).await
+    }
+
+    #[cfg(feature = "kinesis")]
+    async fn last_number(&self, of: &str) -> Result<u64, AppendError> {
+        self.table.last_number(of).await
     }
 
     async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {

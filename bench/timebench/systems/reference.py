@@ -29,6 +29,7 @@ class Reference(System):
     name = "reference"
     title = "Reference"
     readers = ("duckdb",)
+    libraries = ("duckdb",)
     tunings = tuple(Tuning)  # the answers every tuning is checked against
     local = True
     s3_storage_prices = False

@@ -324,6 +324,45 @@ async fn kept_files_are_enough_to_take_the_table_back() {
     }
 }
 
+/// The tables that were dropped without their files, in the last version that each had, until a drop deletes the files. A
+/// table that is there isn't one of them, nor is a place that is only reserved.
+#[tokio::test]
+async fn which_tables_are_kept() {
+    let (lake, store) = faulty_lake();
+    let kept = async || -> Vec<(String, Option<i64>)> {
+        let kept = reopen(&store).kept_tables(&"iot.r".try_into().unwrap()).await.unwrap();
+        kept.into_iter().map(|m| (m.uuid().to_string(), m.current_snapshot_id())).collect()
+    };
+    let last = |table: &Table| (uuid(table), table.metadata().current_snapshot_id());
+    assert_eq!(kept().await, []);
+    let first = table_with(&lake, opts(), 0..4).await;
+    assert_eq!(kept().await, []);
+    lake.drop_table_keeping_files("iot.r").await.unwrap();
+    assert_eq!(kept().await, [last(&first)]);
+    lake.reserve_table(&"iot.r".try_into().unwrap(), uuid::Uuid::new_v4()).await.unwrap();
+    assert_eq!(kept().await, [last(&first)]);
+    let second = table_with(&lake, opts(), 10..12).await;
+    assert_eq!(kept().await, [last(&first)]);
+    lake.drop_table_keeping_files("iot.r").await.unwrap();
+    assert_eq!(kept().await, [last(&first), last(&second)]);
+    let third = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    lake.drop_table_keeping_files("iot.r").await.unwrap();
+    assert_eq!(kept().await, [last(&first), last(&second), last(&third)]);
+
+    // Somebody has deleted what a table can't be without: it isn't passed over.
+    let without = store.fork();
+    let uri = metadata_uri(LOCATION, second.version());
+    reopen(&without).storage().delete(&uri).await.unwrap();
+    for version in (first.version() + 3)..second.version() {
+        reopen(&without).storage().delete(&metadata_uri(LOCATION, version)).await.unwrap();
+    }
+    let found = reopen(&without).kept_tables(&"iot.r".try_into().unwrap()).await;
+    assert!(matches!(found, Err(Error::Invalid(_))), "{found:?}");
+
+    lake.drop_table("iot.r").await.unwrap();
+    assert_eq!(kept().await, []);
+}
+
 /// A drop that keeps the files is cut short at any of its requests: the table is there, or it is dropped, and every file
 /// is there in either case.
 #[tokio::test]

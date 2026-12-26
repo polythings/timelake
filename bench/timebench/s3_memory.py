@@ -15,10 +15,13 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from functools import cached_property
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, override
 from urllib.parse import parse_qs, unquote, urlsplit
 from xml.sax.saxutils import escape, unescape
+
+from pyiceberg.io.pyarrow import PyArrowFileIO
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -235,6 +238,8 @@ class Bucket:
 
 LIMIT = 5
 """Seconds to wait for a process at most."""
+CLIENT_LIMIT = 60
+"""Seconds that PyArrow waits for the server. Its own 3 are too few where more processes run than there are cores."""
 
 Rule = Callable[[Request], Fate]
 
@@ -412,6 +417,27 @@ class Server:
             "aws_region": "us-east-1",
             "aws_allow_http": "true",
         }
+
+    def pyiceberg_properties(self) -> dict[str, str]:
+        """The same for PyIceberg, which reads and writes through PyArrow."""
+        options = self.options()
+        return {
+            "s3.endpoint": options["aws_endpoint"],
+            "s3.access-key-id": options["aws_access_key_id"],
+            "s3.secret-access-key": options["aws_secret_access_key"],
+            "s3.region": options["aws_region"],
+            "s3.connect-timeout": str(CLIENT_LIMIT),
+            "s3.request-timeout": str(CLIENT_LIMIT),
+        }
+
+    @cached_property
+    def file_io(self) -> PyArrowFileIO:
+        """PyIceberg's way to the files, one for the whole server.
+
+        Each has an S3 client with connections of its own, which stay open until it's collected, and each connection has
+        a thread here. With one for every read, a process had up to 4,500 threads.
+        """
+        return PyArrowFileIO(self.pyiceberg_properties())
 
     def close(self) -> None:
         """Stops listening."""

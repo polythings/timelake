@@ -1,7 +1,9 @@
 //! A pipeline as a service: its inputs, a health check, and metrics, until it is told to stop.
 
-use std::fmt::Write as _;
+use std::any::Any;
+use std::fmt::{self, Write as _};
 use std::net::SocketAddr;
+use std::panic::AssertUnwindSafe;
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -9,14 +11,18 @@ use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use timelake_service::Limits;
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
-use crate::config::{Config, InputConfig, ServiceConfig};
-use crate::error::{Error, Result};
+use crate::config::{Config, InputConfig, KinesisConfig, ServiceConfig};
+use crate::error::{Error, Result, panic_message};
 use crate::http::HttpServer;
+#[cfg(feature = "kinesis")]
+use crate::kinesis::KinesisReader;
 use crate::pipeline::Pipeline;
 use crate::stats::Stats;
 
@@ -28,13 +34,24 @@ const LAST_ANSWERS: Duration = Duration::from_secs(1);
 const STATUS_LIMITS: Limits =
     Limits { client_timeout: Duration::from_secs(10), max_connections: 64, stop_timeout: ANSWERS };
 
+/// Reads from another service until the future it gets resolves.
+type Reader = Box<dyn FnOnce(BoxFuture<'static, ()>) -> BoxFuture<'static, Result<()>> + Send>;
+
 /// A pipeline with its inputs listening.
-#[derive(Debug)]
 pub struct Service {
     pipeline: Pipeline,
     config: ServiceConfig,
-    inputs: Vec<HttpServer>,
+    servers: Vec<HttpServer>,
+    readers: Vec<Reader>,
     status: TcpListener,
+}
+
+impl fmt::Debug for Service {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { pipeline, config, servers, .. } = self;
+        let mut service = f.debug_struct("Service");
+        service.field("pipeline", pipeline).field("config", config).field("servers", servers).finish_non_exhaustive()
+    }
 }
 
 impl Service {
@@ -48,13 +65,15 @@ impl Service {
             .await
             .map_err(|source| Error::Listen { address: service.listen, source })?;
         let pipeline = Pipeline::open(config).await?;
-        let mut servers = vec![];
+        let (mut servers, mut readers) = (vec![], vec![]);
         for input in inputs {
-            if let InputConfig::Http(http) = input {
-                servers.push(HttpServer::bind(&pipeline, http).await?);
+            match input {
+                InputConfig::Push(_) => {}
+                InputConfig::Http(http) => servers.push(HttpServer::bind(&pipeline, http).await?),
+                InputConfig::Kinesis(kinesis) => readers.push(kinesis_reader(&pipeline, kinesis)?),
             }
         }
-        Ok(Self { pipeline, config: service, inputs: servers, status })
+        Ok(Self { pipeline, config: service, servers, readers, status })
     }
 
     /// The pipeline, to push batches to or to look at.
@@ -64,7 +83,7 @@ impl Service {
 
     /// Where the HTTP input `name` listens.
     pub fn input_addr(&self, name: &str) -> Option<SocketAddr> {
-        self.inputs.iter().find(|s| s.name() == name)?.local_addr().ok()
+        self.servers.iter().find(|s| s.name() == name)?.local_addr().ok()
     }
 
     /// Where the health check and the metrics are.
@@ -76,14 +95,28 @@ impl Service {
     /// pipeline holds is committed, and the requests that wait for it are answered. All of that takes
     /// [`ServiceConfig::shutdown_timeout`] and a second at most, and errs if batches were left.
     ///
-    /// Also returns if the pipeline stops by itself, with the reason ([`Error::Stopped`]): whoever
-    /// runs the service can start it again, which reads the table as it is by then.
+    /// Also returns if the pipeline or an input stops by itself, with the reason ([`Error::Stopped`]):
+    /// whoever runs the service can start it again, which reads the table as it is by then.
     pub async fn run(self, stop: impl Future<Output = ()>) -> Result<()> {
-        let Self { pipeline, config, inputs, status } = self;
+        let Self { pipeline, config, servers, readers, status } = self;
         let (stopping, stopped) = watch::channel(false);
-        let mut servers = JoinSet::new();
-        for server in inputs {
-            servers.spawn(server.serve(until(stopped.clone())));
+        let mut inputs = JoinSet::new();
+        for server in servers {
+            inputs.spawn(server.serve(until(stopped.clone())));
+        }
+        let (failed, mut failures) = mpsc::unbounded_channel();
+        for read in readers {
+            let (read, failed) = (read(until(stopped.clone()).boxed()), failed.clone());
+            inputs.spawn(async move {
+                let ended = AssertUnwindSafe(read).catch_unwind().await;
+                let panicked = |panic: Box<dyn Any + Send>| {
+                    Err(Error::Stopped(format!("an input panicked: {}", panic_message(&*panic))))
+                };
+                if let Err(why) = ended.unwrap_or_else(panicked) {
+                    // Nobody listens once the service stops.
+                    let _ = failed.send(why);
+                }
+            });
         }
         let routes = Router::new()
             .route("/health", get(|| async { "ok\n" }))
@@ -92,25 +125,37 @@ impl Service {
             .with_state((pipeline.clone(), stopped));
         // Answers until everything is committed.
         let (until_closed, closing) = oneshot::channel::<()>();
-        servers.spawn(timelake_service::serve(status, routes, STATUS_LIMITS, async {
+        inputs.spawn(timelake_service::serve(status, routes, STATUS_LIMITS, async {
             let _ = closing.await;
         }));
-        tokio::select! {
-            () = stop => {}
-            () = pipeline.ended() => {}
-        }
+        let input_ended = tokio::select! {
+            () = stop => Ok(()),
+            () = pipeline.ended() => Ok(()),
+            Some(why) = failures.recv() => Err(why),
+        };
         let began = Instant::now();
         stopping.send_replace(true);
         let closed = pipeline.close(config.shutdown_timeout).await;
         drop(until_closed);
         // The commits are done, or won't be, so what is left is writing the answers.
-        let answered = async { while servers.join_next().await.is_some() {} };
+        let answered = async { while inputs.join_next().await.is_some() {} };
         let left = config.shutdown_timeout.saturating_sub(began.elapsed()).clamp(LAST_ANSWERS, ANSWERS);
         if tokio::time::timeout(left, answered).await.is_err() {
-            tracing::warn!("some requests weren't answered before stopping");
+            tracing::warn!("some requests weren't answered, or some inputs weren't done, before stopping");
         }
-        closed
+        closed.and(input_ended)
     }
+}
+
+#[cfg(feature = "kinesis")]
+fn kinesis_reader(pipeline: &Pipeline, config: KinesisConfig) -> Result<Reader> {
+    let reader = KinesisReader::new(pipeline, config)?;
+    Ok(Box::new(|stop| reader.run(stop).boxed()))
+}
+
+#[cfg(not(feature = "kinesis"))]
+fn kinesis_reader(_: &Pipeline, KinesisConfig { name, .. }: KinesisConfig) -> Result<Reader> {
+    Err(Error::Config(format!("input {name:?}: this build has no Kinesis (feature kinesis)")))
 }
 
 async fn until(mut stopped: watch::Receiver<bool>) {
@@ -120,14 +165,14 @@ async fn until(mut stopped: watch::Receiver<bool>) {
 
 type Status = State<(Pipeline, watch::Receiver<bool>)>;
 
-/// Whether the service should get requests: not while it stops, nor while writes fail.
+/// Whether the service should get requests: not while it stops, nor while a table or a stream fails.
 async fn ready(State((pipeline, stopped)): Status) -> impl IntoResponse {
     if *stopped.borrow() {
         return (StatusCode::SERVICE_UNAVAILABLE, "stopping\n");
     }
     match pipeline.stats().failing {
         // The reason is in the log: it can name addresses that callers of this needn't know.
-        Some(_) => (StatusCode::SERVICE_UNAVAILABLE, "writing to the lake fails; see the log\n"),
+        Some(_) => (StatusCode::SERVICE_UNAVAILABLE, "a table or a stream can't be read or written; see the log\n"),
         None => (StatusCode::OK, "ready\n"),
     }
 }
@@ -161,6 +206,12 @@ fn render(stats: &Stats) -> String {
             "Rows that the rules left out: sent again without a time, and their first one can't be told any more.",
             stats.rule_unknown_times,
         ),
+        (
+            "rule_unknown_batches_total",
+            "counter",
+            "Batches that the rules left out: sent again, and neither they nor their rows in the table can be read.",
+            stats.rule_unknown_batches,
+        ),
         ("rule_errors_total", "counter", "Rows on which a rule's condition failed.", stats.rule_errors),
         (
             "rule_series_forgotten_total",
@@ -188,7 +239,18 @@ fn render(stats: &Stats) -> String {
         ),
         ("failures_total", "counter", "Reads and writes of tables that failed and were tried again.", stats.failures),
         ("panics_total", "counter", "Batches whose records made the pipeline panic.", stats.panics),
-        ("failing", "gauge", "1 while a table can't be read or written.", u64::from(stats.failing.is_some())),
+        (
+            "failing",
+            "gauge",
+            "1 while a table or a stream can't be read or written.",
+            u64::from(stats.failing.is_some()),
+        ),
+        (
+            "batch_ids_lost",
+            "gauge",
+            "1 while batches with an id wait for `timelake maintain`: a file of the table's batch ids was deleted.",
+            u64::from(stats.batch_ids_lost),
+        ),
         ("held_batches", "gauge", "Batches accepted and not committed yet.", gauge(stats.held_batches)),
         ("held_bytes", "gauge", "Bytes of the batches not committed yet.", gauge(stats.held_bytes)),
     ];
@@ -198,5 +260,75 @@ fn render(stats: &Stats) -> String {
         // Writing to a string can't fail.
         let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n");
     }
+    of_inputs(stats, &mut out);
     out
+}
+
+/// The values of a metric, each with its labels.
+type Values = Vec<(String, f64)>;
+
+/// The metrics that each input has for itself.
+fn of_inputs(stats: &Stats, out: &mut String) {
+    // Names have no character that would need an escape.
+    let of = |input: &str| format!("input=\"{input}\"");
+    let whole = |n: u64| Duration::from_secs(n).as_secs_f64();
+    let connected = stats.connected.iter().map(|(input, connected)| (of(input), whole(u64::from(*connected))));
+    let reading = stats.streams.iter().map(|(input, stream)| (of(input), whole(u64::from(stream.reads))));
+    let gaps = stats.streams.iter().map(|(input, stream)| (of(input), whole(stream.gaps)));
+    let stalled = stats.streams.iter().map(|(input, stream)| (of(input), whole(stream.stalled as u64)));
+    let behind = stats.streams.iter().flat_map(|(input, stream)| {
+        stream
+            .behind
+            .iter()
+            .map(move |(shard, behind)| (format!("{},shard=\"{shard}\"", of(input)), behind.as_secs_f64()))
+    });
+    let metrics: [(&str, &str, &str, Values); 5] = [
+        ("connected", "gauge", "1 while the service that the input reads from answers.", connected.collect()),
+        ("stream_reading", "gauge", "1 while this process reads the stream, and not another.", reading.collect()),
+        (
+            "stream_gaps_total",
+            "counter",
+            "Times that the stream had deleted records before they were read.",
+            gaps.collect(),
+        ),
+        ("stream_behind_seconds", "gauge", "How far the table is behind the shard.", behind.collect()),
+        (
+            "stream_stalled_shards",
+            "gauge",
+            "Shards of which nothing gets into the table, although this process reads them.",
+            stalled.collect(),
+        ),
+    ];
+    for (name, kind, help, values) in metrics {
+        if values.is_empty() {
+            continue;
+        }
+        let name = format!("timelake_ingest_{name}");
+        let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n");
+        for (labels, value) in values {
+            let _ = writeln!(out, "{name}{{{labels}}} {value}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nothing would be read any more, and nobody would know.
+    #[tokio::test]
+    async fn an_input_that_panics_ends_the_service_with_the_reason() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let yaml = format!(
+            "name: p\nwarehouse: {}\nservice: {{listen: '127.0.0.1:0', shutdown_timeout: 1s}}\noutputs:\n  table:\n    \
+             name: iot.r\n    create: {{schema: 'time:timestamptz, value:double', time_column: time}}\n",
+            dir.path().display()
+        );
+        let config = Config::from_yaml_with(&yaml, |_| None).unwrap();
+        let mut service = Service::open(config).await.unwrap();
+        service.readers.push(Box::new(|_| async { panic!("a mistake") }.boxed()));
+        let ended = tokio::time::timeout(Duration::from_secs(20), service.run(std::future::pending())).await.unwrap();
+        let why = ended.unwrap_err().to_string();
+        assert!(why.ends_with("an input panicked: a mistake"), "{why}");
+    }
 }

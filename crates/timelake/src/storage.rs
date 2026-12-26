@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use futures::future::{BoxFuture, ready};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -29,8 +30,8 @@ use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, RetryConfig,
-    UpdateVersion,
+    GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, PutResult,
+    RetryConfig, UpdateVersion,
 };
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
@@ -161,6 +162,8 @@ pub(crate) struct Listed {
     /// Its size in bytes.
     pub size: u64,
     pub e_tag: ETag,
+    /// When it was written, by the store's clock.
+    pub last_modified: DateTime<Utc>,
 }
 
 /// Storage option choosing whether the commits that a lake makes to the same table at the same time wait in a
@@ -495,11 +498,18 @@ fn configured<B, K: FromStr>(
 static COMPARING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// What [`Storage::write_versioned`] did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VersionedWrite {
-    Written,
+    /// The object is there, at this version. It has none on stores without `ETag`s.
+    Written(UpdateVersion),
     /// The object changed (or appeared) since it was read: read it again.
     Changed,
+}
+
+impl VersionedWrite {
+    fn written(put: PutResult) -> Self {
+        Self::Written(UpdateVersion { e_tag: put.e_tag, version: put.version })
+    }
 }
 
 impl Storage {
@@ -747,6 +757,15 @@ impl Storage {
         }
     }
 
+    /// When an object was written, by the store's clock; `None` if the object doesn't exist.
+    pub(crate) async fn last_modified(&self, uri: &str) -> Result<Option<DateTime<Utc>>> {
+        match self.store.head(&self.path(uri)?).await {
+            Ok(meta) => Ok(Some(meta.last_modified)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Whether an object exists.
     pub async fn exists(&self, uri: &str) -> Result<bool> {
         match self.store.head(&self.path(uri)?).await {
@@ -794,6 +813,7 @@ impl Storage {
             uri: format!("{}/{}", self.base, o.location),
             size: o.size,
             e_tag: ETag::new(o.e_tag.clone()),
+            last_modified: o.last_modified,
         };
         let (dir, name) = key_prefix.rsplit_once('/').unwrap_or(("", key_prefix));
         let named = |o: &&ObjectMeta| o.location.as_ref().starts_with(key_prefix);
@@ -889,7 +909,9 @@ impl Storage {
         };
         let opts = PutOptions { mode, ..Default::default() };
         match self.store.put_opts(&path, PutPayload::from_bytes(bytes.clone()), opts).await {
-            Ok(_) => Ok(VersionedWrite::Written),
+            Ok(put) => Ok(VersionedWrite::written(put)),
+            // S3 says this if the object to replace is gone.
+            Err(object_store::Error::NotFound { .. }) if version.is_some() => Ok(VersionedWrite::Changed),
             Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => {
                 Ok(VersionedWrite::Changed)
             }
@@ -915,8 +937,7 @@ impl Storage {
         if there != expected {
             return Ok(VersionedWrite::Changed);
         }
-        self.store.put(path, PutPayload::from_bytes(bytes)).await?;
-        Ok(VersionedWrite::Written)
+        Ok(VersionedWrite::written(self.store.put(path, PutPayload::from_bytes(bytes)).await?))
     }
 
     /// Writes (or overwrites) an object.
@@ -1129,7 +1150,7 @@ pub struct ListedObject {
     /// Size in bytes.
     pub size: u64,
     /// Last modification time.
-    pub last_modified: chrono::DateTime<chrono::Utc>,
+    pub last_modified: DateTime<Utc>,
 }
 
 /// Uploads prepared now and sent later, all at once. A commit encodes its data files, manifests,

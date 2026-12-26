@@ -3,11 +3,47 @@
 
 use std::sync::Arc;
 
-use timelake::arrow::array::{Array, RecordBatch, TimestampMicrosecondArray};
-use timelake::arrow::compute::{max, min};
-use timelake::arrow::datatypes::{FieldRef, Schema, SchemaRef};
+use timelake::arrow::array::{Array, ArrayRef, RecordBatch, TimestampMicrosecondArray};
+use timelake::arrow::compute::kernels::zip::zip;
+use timelake::arrow::compute::{is_not_null, max, min};
+use timelake::arrow::datatypes::{Field, FieldRef, Schema, SchemaRef};
+use timelake::arrow::error::ArrowError;
 use timelake::{Contract, Table, align_batch};
-use timelake_format::rows::{newest_time, with_ingest_time};
+use timelake_format::rows::{convert, newest_time, with_ingest_time};
+
+/// When rows were inserted (µs). Of two copies of a row, the one that was inserted later counts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Inserted<'a> {
+    /// All of them when their batch arrived.
+    At(i64),
+    /// Each when the source of its message got that, whoever reads it from there and whenever.
+    Each(&'a [i64]),
+}
+
+impl Inserted<'_> {
+    /// `batch` with these times where it brings none in `column`.
+    fn fill(self, batch: &RecordBatch, column: &str) -> Result<RecordBatch, ArrowError> {
+        let times = match self {
+            Self::At(time) => {
+                return with_ingest_time(batch, column, time).map_err(|e| ArrowError::from_external_error(e.into()));
+            }
+            Self::Each(times) => TimestampMicrosecondArray::from(times.to_vec()).with_timezone("UTC"),
+        };
+        let mut times: ArrayRef = Arc::new(times);
+        let (mut fields, mut columns) = (batch.schema().fields().to_vec(), batch.columns().to_vec());
+        let field = |times: &ArrayRef| Arc::new(Field::new(column, times.data_type().clone(), false));
+        if let Ok(i) = batch.schema().index_of(column) {
+            // Strict, or a value that can't be read would be one that is missing.
+            let given = convert(&columns[i], &field(&times)).map_err(|e| ArrowError::from_external_error(e.into()))?;
+            times = zip(&is_not_null(&given)?, &given, &times)?;
+            (fields[i], columns[i]) = (field(&times), times);
+        } else {
+            fields.push(field(&times));
+            columns.push(times);
+        }
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+    }
+}
 
 /// What the output table takes.
 #[derive(Clone, Debug)]
@@ -45,21 +81,31 @@ impl Target {
         self.contract.time_column.as_ref().filter(|_| self.contract.chunk.is_some())
     }
 
-    /// [`fit`](Self::fit) for rows that were just read, which refuses those that are too far ahead of the time they
-    /// arrived (`max-time-ahead`). Nothing checks that again: the answer is the same whenever they are committed.
-    pub(crate) fn take(&self, batch: &RecordBatch, received_at: i64) -> Result<RecordBatch, String> {
-        let rows = self.fit(batch, received_at)?;
-        if let Some(newest) = newest_time(&self.contract, Some(&rows)).map_err(|e| e.to_string())? {
-            self.contract.check_ahead(newest, received_at).map_err(|e| e.to_string())?;
+    /// [`fit`](Self::fit) for rows that were just read, which refuses those that are too far ahead of the time they were
+    /// inserted (`max-time-ahead`). Nothing checks that again: the answer is the same whenever they are read or committed.
+    pub(crate) fn take(&self, batch: &RecordBatch, inserted: Inserted<'_>) -> Result<RecordBatch, String> {
+        let rows = self.fit(batch, inserted)?;
+        let check = |rows: &RecordBatch, at: i64| {
+            let newest = newest_time(&self.contract, Some(rows)).map_err(|e| e.to_string())?;
+            newest.map_or(Ok(()), |time| self.contract.check_ahead(time, at).map_err(|e| e.to_string()))
+        };
+        match inserted {
+            Inserted::At(time) => check(&rows, time)?,
+            // One by one only if there can be such a row.
+            Inserted::Each(times) => {
+                if times.iter().min().is_some_and(|&first| check(&rows, first).is_err()) {
+                    times.iter().enumerate().try_for_each(|(row, &time)| check(&rows.slice(row, 1), time))?;
+                }
+            }
         }
         Ok(rows)
     }
 
-    /// `batch` in the table's schema, its insertion time `received_at` (µs) where it brings none.
-    /// The time a batch arrived orders copies of a row, however its commit is delayed.
-    pub(crate) fn fit(&self, batch: &RecordBatch, received_at: i64) -> Result<RecordBatch, String> {
+    /// `batch` in the table's schema, with the insertion times `inserted` where it brings none. They order
+    /// copies of a row, however its commit is delayed.
+    pub(crate) fn fit(&self, batch: &RecordBatch, inserted: Inserted<'_>) -> Result<RecordBatch, String> {
         let stamped = match &self.contract.ingest_time_column {
-            Some(column) => &with_ingest_time(batch, column, received_at).map_err(|e| e.to_string())?,
+            Some(column) => &inserted.fill(batch, column).map_err(|e| e.to_string())?,
             None => batch,
         };
         let rows = align_batch(stamped, &self.schema).map_err(|e| e.to_string())?;
@@ -79,5 +125,56 @@ impl Target {
             chunk.value(time).map_err(|e| format!("column {name:?}: {e}"))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use timelake::arrow::array::TimestampNanosecondArray;
+
+    use super::*;
+
+    /// A message can bring the insertion time itself, for some of its rows and as exactly as it likes. The others get
+    /// the time at which the source got it. One that the table can't hold is refused, and not cut off.
+    #[test]
+    fn a_given_insertion_time_is_stored_as_it_is_or_refused() {
+        let fill = |given: Vec<Option<i64>>, inserted: Inserted<'_>| {
+            let times: ArrayRef = Arc::new(TimestampNanosecondArray::from(given).with_timezone("UTC"));
+            let schema = Schema::new(vec![Field::new("at", times.data_type().clone(), true)]);
+            let batch = RecordBatch::try_new(Arc::new(schema), vec![times]).unwrap();
+            let filled = inserted.fill(&batch, "at").map_err(|e| e.to_string())?;
+            let filled = filled.column(0).as_any().downcast_ref::<TimestampMicrosecondArray>().cloned();
+            Ok::<_, String>(filled.unwrap().values().to_vec())
+        };
+        assert_eq!(fill(vec![Some(3_000), None], Inserted::Each(&[7, 8])).unwrap(), [3, 8]);
+        for inserted in [Inserted::Each(&[7, 8]), Inserted::At(7)] {
+            let refused = fill(vec![Some(3_001), None], inserted).unwrap_err();
+            assert!(refused.contains("at"), "{refused}");
+        }
+    }
+
+    /// A stream's record can be read again days later, by another process. It is too far ahead of the clock or not by the
+    /// time at which the stream got it, so the answer is the same each time, and it is one about each row.
+    #[tokio::test]
+    async fn a_row_is_ahead_of_the_time_its_source_got_it() {
+        const HOUR: i64 = 3_600_000_000;
+        let dir = tempfile::TempDir::new().unwrap();
+        let lake = timelake::Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
+        let schema = timelake::parse_schema("time:timestamptz").unwrap();
+        let mut options = timelake::TableOptions { time_column: Some("time".into()), ..Default::default() };
+        options.properties.insert("timelake.max-time-ahead".into(), "1h".into());
+        let target = Target::new(&lake.create_table("iot.r", &schema, options).await.unwrap());
+        let take = |times: [i64; 2], inserted: Inserted<'_>| {
+            let times: ArrayRef = Arc::new(TimestampMicrosecondArray::from(times.to_vec()).with_timezone("UTC"));
+            target.take(&RecordBatch::try_from_iter([("time", times)]).unwrap(), inserted).map(|rows| rows.num_rows())
+        };
+        assert_eq!(take([HOUR, 5 * HOUR], Inserted::Each(&[0, 4 * HOUR])), Ok(2));
+        assert_eq!(take([0, HOUR], Inserted::At(0)), Ok(2));
+        for inserted in [Inserted::Each(&[4 * HOUR, 0]), Inserted::Each(&[0, 0]), Inserted::At(0)] {
+            let refused = take([HOUR, HOUR + 1], inserted).unwrap_err();
+            assert!(refused.contains("max-time-ahead"), "{refused}");
+        }
     }
 }

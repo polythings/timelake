@@ -39,6 +39,7 @@ class ParquetFiles(System):
     name = "parquet"
     title = "Parquet files"
     readers = ("duckdb", "datafusion")
+    libraries = ("duckdb", "datafusion")
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
 
     @property

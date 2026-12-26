@@ -68,7 +68,7 @@ async fn publish_left(steps: &Steps, counters: &Counters) {
     while let Some(rules) = steps.current().rules.clone() {
         match on_blocking_thread(async move { rules.publish_left().await }).await {
             Some(Err(AppendError::Retry(e))) => retry.after(e).await,
-            None => retry.after("it panicked").await,
+            None => retry.after("it panicked".to_string()).await,
             Some(Ok(()) | Err(AppendError::Never(_))) => return,
         }
     }

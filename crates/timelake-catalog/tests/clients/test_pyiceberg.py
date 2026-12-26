@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pyarrow as pa
@@ -14,15 +16,20 @@ from pyiceberg.catalog.rest import RestCatalog
 from pyiceberg.exceptions import (
     BadRequestError,
     CommitFailedException,
+    CommitStateUnknownException,
     NamespaceNotEmptyError,
     NoSuchTableError,
     TableAlreadyExistsError,
     UnauthorizedError,
+    ValidationException,
 )
 from pyiceberg.types import StringType
+from requests.adapters import HTTPAdapter
 
 if TYPE_CHECKING:
     from conftest import Warehouse
+    from requests import PreparedRequest, Response
+    from urllib3 import BaseHTTPResponse
 
 COUNTS = "SELECT device, count(*) AS n, sum(value) AS total FROM iot.readings GROUP BY device ORDER BY device"
 SCHEMA = pa.schema(
@@ -115,9 +122,59 @@ def test_a_lost_race_is_made_again(client: RestCatalog, warehouse: Warehouse) ->
     with stale.transaction() as change:
         change.set_properties({"commit.retry.num-retries": "0"})
     warehouse.append("iot.readings", "time,device,value\n2026-01-01T00:00:00Z,6,1.0\n")
+    before = warehouse.files()
     with pytest.raises(CommitFailedException):
         stale.append(readings((0, 7, 1.0)))
     assert warehouse.rows("SELECT max(device) AS last FROM iot.readings") == [("6",)]
+    # It deletes the manifests that it wrote, so the answer must never be wrong.
+    assert [Path(file).suffix for file in warehouse.files() - before] == [".parquet"]
+
+
+def test_a_late_append_is_refused(client: RestCatalog, warehouse: Warehouse) -> None:
+    """The table is open for longer than its snapshots are kept."""
+    late = client.load_table("iot.readings")
+    for device in (4, 5, 6):
+        warehouse.append("iot.readings", f"time,device,value\n2026-01-01T00:00:00Z,{device},1.0\n")
+    warehouse.expire()
+    # All of that was a while ago.
+    for version in (warehouse.path / "iot" / "readings" / "metadata").glob("v*.metadata.json"):
+        os.utime(version, (0, 0))
+    before = warehouse.files()
+    # The answer is that of a lost race. PyIceberg can't try again without the snapshot that it began with, and deletes
+    # its manifests.
+    with pytest.raises(ValidationException, match="Cannot find starting snapshot"):
+        late.append(readings((0, 7, 1.0)))
+    assert [Path(file).suffix for file in warehouse.files() - before] == [".parquet"]
+    assert warehouse.rows("SELECT max(device) AS last FROM iot.readings") == [("6",)]
+    late.refresh().append(readings((0, 7, 1.0)))
+    expected = [("4",), ("5",), ("6",), ("7",)]
+    assert warehouse.rows("SELECT device FROM iot.readings WHERE device > 3 ORDER BY device") == expected
+
+
+def test_an_append_whose_answer_got_lost(
+    client: RestCatalog, warehouse: Warehouse, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A proxy sends the commit again. By then its snapshot has expired, so nobody can tell that the rows are there."""
+    build_response = HTTPAdapter.build_response
+    before: list[set[str]] = []
+
+    def send_again(adapter: HTTPAdapter, request: PreparedRequest, answer: BaseHTTPResponse) -> Response:
+        response = build_response(adapter, request, answer)
+        if request.method != "POST" or before:
+            return response
+        assert response.ok
+        warehouse.append("iot.readings", "time,device,value\n2026-01-01T00:00:00Z,4,1.0\n")
+        warehouse.expire()
+        before.append(warehouse.files())
+        return adapter.send(request)
+
+    table = client.load_table("iot.readings")
+    monkeypatch.setattr(HTTPAdapter, "build_response", send_again)
+    with pytest.raises(CommitStateUnknownException, match=r"Load the table again and look for the rows\."):
+        table.append(readings((0, 5, 1.0)))
+    # It neither tries again nor deletes a file, and the rows are there once.
+    assert [warehouse.files()] == before
+    assert warehouse.rows("SELECT device FROM iot.readings WHERE device > 3 ORDER BY device") == [("4",), ("5",)]
 
 
 def test_appends_while_timelake_appends_and_maintains(client: RestCatalog, warehouse: Warehouse) -> None:

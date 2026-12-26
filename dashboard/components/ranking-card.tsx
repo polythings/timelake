@@ -6,7 +6,7 @@ import { useState } from "react"
 import { DotGrid } from "@/components/dots"
 import { EntryLabel } from "@/components/entry-label"
 import { Segmented } from "@/components/segmented"
-import { TooLongMark, TooLongNote } from "@/components/too-long"
+import { MorePythonMark, TooLongMark, TooLongNote } from "@/components/too-long"
 import { shownRatio } from "@/lib/bench-faults"
 import { type Rank, type Ranking, entryAnchor, entryDescription, systemColor } from "@/lib/bench-systems"
 import { formatBytes, formatCompact, formatNumber, formatTime, formatUsd } from "@/lib/format"
@@ -132,6 +132,7 @@ export function RankingBars({
               />
               {ratio && <span className="font-mono text-[11px] text-muted-foreground tabular-nums">{ratio}</span>}
               <TooLongMark row={r} queries={queries} />
+              <MorePythonMark row={r} />
               {(r.wrong ?? 0) > 0 && queries > 1 && (
                 <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                   {r.wrong} of {queries} wrong
@@ -210,8 +211,8 @@ export function byMetric(ranking: Ranking, metric: Metric): Ranking {
   const of = (r: Rank) => (metric === "usd" ? (r.usd ?? NaN) : metric === "requests" ? r.requests : r.bytes)
   const rows = ranking.rows
     .filter((r) => Number.isFinite(of(r)))
-    // What made times too high doesn't concern the other metrics.
-    .map(({ low: _, tooLong: __, ...r }) => ({ ...r, value: of(r) ?? 0 }))
+    // How the times were measured doesn't concern the other metrics.
+    .map(({ low: _, tooLong: __, morePython: ___, ...r }) => ({ ...r, value: of(r) ?? 0 }))
     .sort((a, b) => a.value - b.value)
   const note = METRICS.find((m) => m.key === metric)?.note ?? ""
   return { ...ranking, rows, unit: UNITS[metric], higherIsBetter: false, note }

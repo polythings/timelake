@@ -63,6 +63,11 @@ impl Gauge {
         Ok(Share { gauge: self.clone(), bytes: taken })
     }
 
+    /// The most bytes that one batch may have.
+    pub(crate) fn max_batch_bytes(&self) -> usize {
+        self.limits.max_batch_bytes()
+    }
+
     /// Waits until something was released since `waiter` was made.
     pub(crate) fn released(&self) -> tokio::sync::futures::Notified<'_> {
         self.freed.notified()

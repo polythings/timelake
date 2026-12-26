@@ -39,7 +39,7 @@ def duck() -> Iterator[duckdb.DuckDBPyConnection]:
 
 def attach(duck: duckdb.DuckDBPyConnection, catalog: str, options: str = "") -> None:
     """Attaches the warehouse as `lake`."""
-    duck.execute(f"ATTACH '' AS lake (TYPE iceberg, ENDPOINT '{catalog}', AUTHORIZATION_TYPE 'none'{options})")
+    duck.execute(f"ATTACH '' AS lake (TYPE iceberg, URI '{catalog}', AUTHORIZATION_TYPE 'none'{options})")
 
 
 def text(rows: list[tuple[object, ...]]) -> list[tuple[str, ...]]:
@@ -59,7 +59,7 @@ def test_reads_what_timelake_reads(duck: duckdb.DuckDBPyConnection, catalog: str
 
 def test_sends_the_token(duck: duckdb.DuckDBPyConnection, guarded: str) -> None:
     duck.execute(f"CREATE SECRET catalog (TYPE iceberg, TOKEN '{TOKEN}')")
-    duck.execute(f"ATTACH '' AS lake (TYPE iceberg, ENDPOINT '{guarded}', SECRET catalog)")
+    duck.execute(f"ATTACH '' AS lake (TYPE iceberg, URI '{guarded}', SECRET catalog)")
     assert duck.execute("SELECT count(*) FROM lake.iot.readings").fetchone() == (4,)
 
 

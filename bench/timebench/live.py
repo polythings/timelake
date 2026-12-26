@@ -118,6 +118,8 @@ class Prober:
         except WorkerError as e:
             self.errors.append(f"{query.name}: {e}"[:200])
             return
+        if loaded := out.get("loaded_while_timed"):
+            self.errors.append(f"{query.name}: loaded while timed: {', '.join(loaded)}")
         if query is self.freshness:
             value = out.get("value")
             self.lags.append(lag(commits, started, int(value) if value is not None else None))

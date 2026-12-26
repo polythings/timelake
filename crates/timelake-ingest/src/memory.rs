@@ -48,7 +48,7 @@ impl Budget {
     /// than its share.
     pub(crate) fn take(&mut self, bytes: usize) -> Result<(), String> {
         let used = self.used.saturating_add(bytes);
-        if used > self.room.limit {
+        if !self.room.allows(used) {
             let others = if self.held > 0 { " together with other messages of its batch" } else { "" };
             return Err(format!(
                 "it takes more than {} bytes in memory{others} (limits.max_held_bytes); send smaller batches",
