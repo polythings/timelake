@@ -305,7 +305,7 @@ The same few designs appear on every platform, under different service names:
 - **For storage Timelake has been tested on,** use AWS S3 or local disk. On Tigris, create the lake bucket single-region or multi-region: on the default global type, conditional writes are checked within one region only.
 - **For a web app or HTTPS devices without a cloud provider,** use Fly.io (an app that stays running) or Vercel (functions and cron), both with Tigris as the store.
 
-Every design uses the same Timelake pieces: one commit per append, a batch id where the input has a stable name, deduplication for the rest, a few concurrent writers at most, and an hourly `maintain`.
+Every design uses the same Timelake pieces: appends that are stored whole or not at all, a batch id where the input has a stable name, deduplication for the rest, a few concurrent writers at most, and an hourly `maintain`.
 
 ## Next steps
 

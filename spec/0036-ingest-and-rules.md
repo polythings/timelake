@@ -3,7 +3,7 @@ number: 36
 title: Ingestion and rules
 area: Services
 status: in-progress
-updated: 2026-12-25
+updated: 2026-12-26
 versions: [unreleased]
 related: [2, 11, 14, 37, 42]
 issues: [48, 109, 110, 113, 270, 426, 482, 483, 484, 485, 486, 488, 490, 492, 493]
@@ -11,8 +11,9 @@ issues: [48, 109, 110, 113, 270, 426, 482, 483, 484, 485, 486, 488, 490, 492, 49
 
 # 36. Ingestion and rules
 
-**In progress** · updated 2026-12-25 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-26 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 11](0011-appends.md), [spec 14](0014-hot-tier.md), [spec 37](0037-data-to-events.md), [spec 42](0042-edge-gateway.md)
+· decision records: [A batch that doesn't fit a changed table is read again](decisions/0052-batches-read-again.md)
 
 ## Summary
 
@@ -88,11 +89,17 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   append and report it as committed, until the engine checked every commit after its write (#256,
   [spec 2](0002-commits.md)). The test is `a_flush_after_many_commits_by_another_writer_loses_nothing`.
 - **When the table changes** under the pipeline, it reads later batches into the new schema: all of those that are sent
-  after the first commit to the changed table was acknowledged. If the rows it holds don't fit it, or the table was
-  dropped or replaced, it stops with the reason. A replaced table can be for other data and doesn't know the earlier
-  ids, and the senders still have what wasn't acknowledged, so stopping loses nothing.
-  `outputs.table.when_replaced: continue` goes on with it, if the rows fit and the configuration works with the new
-  table (#296).
+  after the first commit to the changed table was acknowledged. A batch that it holds, and whose rows don't fit the new
+  schema, is read again (#701): the reader of a stream has the records until they are in the table, and every other
+  sender gets `WaitError::SchemaChanged`, or 503 over HTTP. So a value for a dropped column is what `unknown_fields`
+  says, whenever the column was dropped. A dropped column without a value is only left out, and rows still fit after a
+  new column or a wider type. Only the batches that don't fit are left out of a commit, also if they share an id with
+  others. The pipeline looks in the table for such a batch before it gives it back, since an attempt with an unknown
+  outcome can have landed, and it has the new schema by then: so a batch comes again only after another change. It stops
+  with the reason if its configuration doesn't work with the new schema, or if the table was dropped or replaced. A
+  replaced table can be for other data and doesn't know the earlier ids, and the senders still have what wasn't
+  acknowledged, so stopping loses nothing. `outputs.table.when_replaced: continue` goes on with it, if the configuration
+  works with the new table (#296). [Why the pipeline doesn't stop or keep the records](decisions/0052-batches-read-again.md)
 - **Redelivery:** a client's batch id, with the names of the pipeline and the input, is committed with the batch's rows
   ([spec 2](0002-commits.md)), looked up on every commit attempt, and known for `batch-id-retention` after that (#48).
   The batches of a flush are one append with all their ids, 1,000 at most. Those without one share a new id, which makes
@@ -299,7 +306,9 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   those sent this time come before the first later one of their series.
   - They come from the files that the commit wrote, not from the table as it is now. Those are there as long as the
     commit's snapshot, also after a compaction. If the rules look at rows, or would if the table had their columns, each
-    batch with an id is an append of its own, so these files have no rows of other batches.
+    batch with an id is an append of its own, so these files have no rows of other batches. The exception is a commit
+    with appends of other pipelines that share the lake object ([spec 2](0002-commits.md)): it counts as an append with
+    other batches (below).
   - A process without such rules appends many batches at once: before the pipeline got its first one, or while others
     run with it already. If one of those batches comes again, its rows aren't read, since the table doesn't tell the
     rows of one append apart. The rules would see rows of other batches with it, and in the state of its part of the
@@ -892,3 +901,7 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-25: a process that can't read a stream any more lets another one take over (#554)
 - 2026-12-26: one look at a time holds a part's state. Two at once appended its events a second time, which wrote nothing,
   but failed if the events table had been created again in between (found by a test on a busy machine)
+- 2026-12-26: metrics of the time that a batch takes in each step, that failed attempts cost, and of the attempts that
+  its commit needed ([#615](https://github.com/polythings/timelake/issues/615))
+- 2026-12-26: rows that were read before a column was dropped, or changed its type, don't stop the pipeline any more:
+  their batch is read again ([#701](https://github.com/polythings/timelake/issues/701))

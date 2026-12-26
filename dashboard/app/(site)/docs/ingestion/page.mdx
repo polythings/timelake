@@ -198,6 +198,7 @@ The content type says how the body is read: `application/json`, `application/x-n
 | 413 | The body is over `max_body` or `limits.max_held_bytes` | In smaller parts |
 | 429 | The pipeline is full. Nothing was kept | Yes, later |
 | 503 | Not committed within `ack_timeout`, or the pipeline is stopping. The batch may still be committed | Yes, with the same key |
+| 503 | Another program [changed the table](#when-the-table-changes), and the batch doesn’t fit it any more. None of its rows are stored | Yes, with the same key |
 | None | The client’s own timeout was shorter, or the connection was closed. The batch may still be committed | Yes, with the same key |
 
 The token is checked first. The pipeline’s limits are checked next, before the body is read, and again while it is read and decompressed. The rest of a refused body is thrown away.
@@ -265,6 +266,17 @@ At `service.listen`, `127.0.0.1:9464` by default, it answers:
 - **`/ready`** with 200 while the pipeline can commit, and with 503 while a table or a stream can’t be read or written, or the service is stopping
 - **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, events of [rules](#rules), rules that lack a column, failures, what the pipeline holds, and [for each stream](/docs/ingestion/kinesis#metrics) how far the table is behind it
 
+To see what limits a pipeline, compare how fast `timelake_ingest_seconds_total` rises for each `step`:
+
+- **`decode`**: making rows of the records, a decoder of your own included
+- **`write`**: writing the rows to files. An append that found some of its batches in the table is here as a whole, before the others are written anew
+- **`commit`**: committing them, with all tries. `timelake_ingest_commit_attempts_total` minus `timelake_ingest_commits_total` is how often another writer committed first. The tries of an append that failed aren’t counted, not even if its commit was made and only the answer got lost
+- **`wait`**: waiting before a commit because [maintenance is behind](#compaction-after-a-commit)
+- **`maintain`**: maintenance of all tables, which runs beside the other steps
+- **`failed`**: reads and writes of tables that failed, and the waits before they were tried again. An append that failed is only here, and not in `write` or `commit`, so look at this step before you compare two runs
+
+A step that takes close to a second per second is the limit, unless several batches go through it at once, as can happen with `decode`. A library has the same numbers in `stats().spent` and `stats().attempts`.
+
 These paths need no token, and show no data and nothing of the configuration.
 
 **Stopping:** on SIGTERM or Ctrl-C the service takes no new requests, commits what it holds, and answers the requests that wait for it. That takes `shutdown_timeout` at most, and a second more for the last answers. If batches are left then, they weren’t acknowledged, and the service exits with an error. Keep the timeout below the time that the platform waits before it kills the process, 30 s by default in Kubernetes and 10 s for `docker stop`. A second signal ends the service at once, and so does a signal while it is still opening the table.
@@ -275,17 +287,24 @@ If the pipeline or an input can’t go on, for example because [the table was dr
 
 ## When the table changes
 
-Another program can change the table while the pipeline runs. The pipeline sees a new schema with its next commit. The batches that are sent after that commit was acknowledged are read into it, and those before may be. A record with a field that has no column any more is then a dead letter, as at any other time.
+Another program can change the table while the pipeline runs. The pipeline sees a new schema with its next commit. The batches that are sent after that commit was acknowledged are read into it, and those before may be. A field that has no column any more is then what [`unknown_fields`](#decoding) says, as at any other time: the record is a dead letter, or the field is left out.
 
-The pipeline stops, instead of trying again, when what it holds can’t be committed any more:
+A batch that was read before may not fit the new schema, because it has a value for a column that was dropped or renamed, or for one that got another type. A new column, or a wider type such as `long` instead of `int`, is no reason. None of the rows of such a batch are stored, and the other batches of the same commit are. It has to be read again, so that its records are judged by the new schema:
 
-- **Rows it has read already don’t fit the new schema**, because a column they have was dropped or changed its type.
+- **[A Kinesis input](/docs/ingestion/kinesis)** still has the records, and does that by itself.
+- **A client of the [HTTP input](#http)** gets the answer 503, and sends the batch again.
+- **In a library**, `Receipt::committed` returns `WaitError::SchemaChanged`. Push the batch again, with the same id if it has one. The pipeline goes on, but has no copy of the batch, only the rows that it made of it.
+
+A record that doesn’t fit the new schema either is a dead letter then, so a batch comes again only if the table has been changed once more. If some of its records were rejected the first time, they can be in the dead-letter table twice, as after a crash. `timelake_ingest_returned_batches_total` and `stats().returned` count the batches that were given back.
+
+The pipeline stops, instead of trying again, when it can’t store anything any more:
+
 - **The configuration doesn’t work with the new schema**, for example because a processor makes a column that is gone. What was committed before is still acknowledged.
 - **The table was dropped, or dropped and created again.** A new table of the same name can be meant for other data, and it doesn’t know the ids of earlier batches.
 
 A pipeline that stopped refuses new batches, `committed` and `close` return an error, and `stats().failing` has the reason. The batches it held aren’t acknowledged, so their senders send them again. One of them can be in the table all the same, if the answer to its commit was lost. Opened again, it reads the table as it is then, and creates it if it is missing and `outputs.table.create` is set.
 
-With `when_replaced: continue` under `outputs.table`, the pipeline goes on when its table was dropped and created again: the rows it holds and all later ones go into the new table, if they fit it and the configuration works with it. The default is `stop`, because somebody made the new table, perhaps for other data. With `continue`, nothing that is in the new table is lost, but it also gets the rows that were meant for the old one. It isn’t possible with a [Kinesis input](/docs/ingestion/kinesis#how-far-it-has-read). A batch that was written to the old table and is sent again is written to the new one too. While there is no table at all, the pipeline still stops.
+With `when_replaced: continue` under `outputs.table`, the pipeline goes on when its table was dropped and created again: the rows it holds and all later ones go into the new table, if the configuration works with it. A batch whose rows don’t fit it has to be sent again, as above. The default is `stop`, because somebody made the new table, perhaps for other data. With `continue`, nothing that is in the new table is lost, but it also gets the rows that were meant for the old one. It isn’t possible with a [Kinesis input](/docs/ingestion/kinesis#how-far-it-has-read). A batch that was written to the old table and is sent again is written to the new one too. While there is no table at all, the pipeline still stops.
 
 [Rules](#rules) don’t stop the pipeline:
 
@@ -582,7 +601,7 @@ Only rows of the same series make a row late. So what a device that was offline 
 
 A batch that is sent again is looked at as the table has it, since the process that stored it may have ended before the rules got to it. For example, a record without a time keeps the time at which it first arrived. If a processor makes other rows of the batch this time, or none, because it goes by the clock or by a table that has changed, the rows of the first time count. Rows that the rules have already looked at are late, so they change nothing.
 
-Its rows can’t always be told from others. Without rules that look at rows, a pipeline commits many batches together, and the table doesn’t say which rows came with which batch. So this is about a batch that was stored before the pipeline had its first such rule, or by a process that still runs without it. The same is true once the commit is no longer in [the table’s history](#where-the-guarantee-ends). The rules then look at the records that have a time of their own. Those without one are left out, because nobody can tell which time they have in the table. If the rules hadn’t seen them the first time, an event is missing. So they have a count of their own, `stats().rule_unknown_times`, and a warning in the log. If nothing is left of such a batch, because the processors make no rows of it any more or because it is over `limits.max_held_bytes` by now, `stats().rule_unknown_batches` counts it, and a warning names it. If the processors leave out only some of its rows this time, those aren’t looked at, and nothing counts them.
+Its rows can’t always be told from others. Without rules that look at rows, a pipeline commits many batches together, and the table doesn’t say which rows came with which batch. So this is about a batch that was stored before the pipeline had its first such rule, or by a process that still runs without it. It’s also the case if several pipelines of a Rust program share a lake object (`Pipeline::open_in`), since their appends can [go into one commit](/docs/architecture#several-writers-in-one-process). The same is true once the commit is no longer in [the table’s history](#where-the-guarantee-ends). The rules then look at the records that have a time of their own. Those without one are left out, because nobody can tell which time they have in the table. If the rules hadn’t seen them the first time, an event is missing. So they have a count of their own, `stats().rule_unknown_times`, and a warning in the log. If nothing is left of such a batch, because the processors make no rows of it any more or because it is over `limits.max_held_bytes` by now, `stats().rule_unknown_batches` counts it, and a warning names it. If the processors leave out only some of its rows this time, those aren’t looked at, and nothing counts them.
 
 ### The events table
 

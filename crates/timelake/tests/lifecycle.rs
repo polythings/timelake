@@ -183,7 +183,12 @@ async fn auto_maintain_retention_idempotency_concurrency() {
     let t3 = lake.table("m").await.unwrap();
     let s = session(lake.clone());
     assert_eq!(scalar_i64(&s, "SELECT count(*) FROM m").await, 45 + 5 + 40);
-    assert_eq!(t3.version(), t2.version() + 8);
+    // Those that waited for each other can share a version.
+    let before = t2.metadata().last_sequence_number();
+    let new = t3.metadata().snapshots().filter(|snapshot| snapshot.sequence_number() > before);
+    let appends = new.map(|snapshot| snapshot.summary().additional_properties.get("timelake.appends"));
+    let appends: Vec<usize> = appends.map(|n| n.map_or(1, |n| n.parse().unwrap())).collect();
+    assert_eq!((appends.iter().sum::<usize>(), t3.version()), (8, t2.version() + appends.len() as u64));
 
     // Retention drops partitions older than the window.
     let (t4, _) = t3.append(&[batch(T0 - 4000 * DAY, 2, 1, 5, |_, _| 9.0)], no_maintenance()).await.unwrap();

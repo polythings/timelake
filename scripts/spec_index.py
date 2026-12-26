@@ -246,12 +246,17 @@ def decisions(specs_: list[Spec]) -> list[Decision]:
             }
         )
     found.sort(key=lambda d: d["number"])
-    taken = [d["number"] for d in found]
-    if len(set(taken)) != len(taken):
-        fail("spec/decisions: two records have the same number; the one that isn't on main yet takes the next free one")
+    slugs: dict[int, str] = {}
+    for d in found:
+        if d["number"] in slugs:
+            fail(
+                f"spec/decisions: {slugs[d['number']]}.md and {d['slug']}.md have the same number; "
+                "the one that isn't on main yet takes the next free one"
+            )
+        slugs[d["number"]] = d["slug"]
     for d in found:
         by = d["supersededBy"]
-        if by is not None and (by not in taken or by <= d["number"]):
+        if by is not None and (by not in slugs or by <= d["number"]):
             fail(f"{d['slug']}.md: superseded-by must be the number of a later record, not {by}")
     return found
 
