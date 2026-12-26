@@ -1,12 +1,14 @@
 //! An in-memory object store whose requests can be held back, and whose conditional writes of table metadata can go wrong.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::StreamExt;
+use chrono::{DateTime, TimeDelta, Utc};
 use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -70,12 +72,17 @@ pub(crate) struct FaultyStore {
     inner: Arc<InMemory>,
     fault: Mutex<Fault>,
     broken: Mutex<bool>,
+    /// How many requests arrive before one that fails.
+    fails: Mutex<Option<usize>>,
     gate: Mutex<Option<Gate>>,
     /// How many requests go on before the one that waits at this gate.
     request_gate: Mutex<Option<(usize, Gate)>>,
     /// How long each request takes to arrive, if that is random.
     latency: Mutex<Option<StdRng>>,
     commits: AtomicUsize,
+    /// Of all processes.
+    requests: Arc<AtomicUsize>,
+    written: Written,
     /// Whose requests these are.
     process: &'static str,
     /// What arrived so far, from all processes.
@@ -92,6 +99,22 @@ fn versions(objects: &[Result<ObjectMeta>]) -> Vec<u64> {
     versions
 }
 
+/// When each object was written, by the store's clock. A minute passes with each request.
+#[derive(Clone, Default)]
+struct Written(Arc<Mutex<HashMap<Path, DateTime<Utc>>>>);
+
+impl Written {
+    fn now(&self, path: &Path, requests: usize) {
+        let at = DateTime::UNIX_EPOCH + TimeDelta::minutes(i64::try_from(requests).unwrap());
+        self.0.lock().unwrap().insert(path.clone(), at);
+    }
+
+    fn date(&self, object: ObjectMeta) -> ObjectMeta {
+        let last_modified = self.0.lock().unwrap()[&object.location];
+        ObjectMeta { last_modified, ..object }
+    }
+}
+
 fn gate() -> (Gate, Held) {
     let ((arrived, has_arrived), (go, go_on)) = (oneshot::channel(), oneshot::channel());
     (Gate { arrived, go_on }, Held { arrived: has_arrived, go_on: go })
@@ -105,12 +128,25 @@ impl FaultyStore {
 
     /// Another store with what is in this one.
     pub(crate) fn fork(&self) -> Arc<Self> {
-        Arc::new(Self { inner: Arc::new(self.inner.fork()), ..Self::default() })
+        let written = Written(Arc::new(self.written.0.lock().unwrap().clone().into()));
+        Arc::new(Self {
+            inner: Arc::new(self.inner.fork()),
+            requests: Arc::new(self.requests().into()),
+            written,
+            ..Self::default()
+        })
     }
 
     /// This store as `process` uses it, whose name its requests have in the [`order`](Self::order).
     pub(crate) fn used_by(&self, process: &'static str) -> Arc<Self> {
-        Arc::new(Self { inner: self.inner.clone(), order: self.order.clone(), process, ..Self::default() })
+        Arc::new(Self {
+            inner: self.inner.clone(),
+            requests: self.requests.clone(),
+            written: self.written.clone(),
+            order: self.order.clone(),
+            process,
+            ..Self::default()
+        })
     }
 
     /// The requests so far, a line each, in the order in which they arrived.
@@ -132,6 +168,22 @@ impl FaultyStore {
     pub(crate) fn set(&self, fault: Fault) {
         *self.fault.lock().unwrap() = fault;
         *self.broken.lock().unwrap() = false;
+    }
+
+    /// Lets the store say that it wrote the object at `uri` at another time.
+    pub(crate) fn set_written(&self, uri: &str, at: DateTime<Utc>) {
+        let path = Path::from(uri.strip_prefix("memory://test/").unwrap());
+        assert!(self.written.0.lock().unwrap().insert(path, at).is_some(), "{uri}");
+    }
+
+    /// Lets the request after the next `requests` fail before it does anything, and only that one.
+    pub(crate) fn fail_after(&self, requests: usize) {
+        *self.fails.lock().unwrap() = Some(requests);
+    }
+
+    /// Takes that back. Whether the request has failed.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.fails.lock().unwrap().take().is_none()
     }
 
     /// Holds the next conditional write of table metadata, and only that one.
@@ -158,6 +210,7 @@ impl FaultyStore {
 
     /// What the request that is sent now has to wait for before it arrives.
     fn on_its_way(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.requests.fetch_add(1, Ordering::SeqCst);
         let mut next = self.request_gate.lock().unwrap();
         let gate = match next.as_mut() {
             Some((before @ 1.., _)) => {
@@ -187,9 +240,13 @@ impl FaultyStore {
         self.commits.load(Ordering::SeqCst)
     }
 
+    /// Requests so far, but for deletes, of all processes.
+    pub(crate) fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+
     /// Every object's path, sorted.
     pub(crate) async fn paths(&self) -> Vec<String> {
-        use futures::TryStreamExt;
         let objects: Vec<ObjectMeta> = self.inner.list(None).try_collect().await.unwrap();
         let mut paths: Vec<String> = objects.into_iter().map(|o| o.location.to_string()).collect();
         paths.sort();
@@ -206,8 +263,17 @@ impl FaultyStore {
         Some(self.inner.get(&Path::from(path)).await.ok()?.bytes().await.unwrap().to_vec())
     }
 
+    async fn write(&self, path: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        let put = self.inner.put_opts(path, payload, opts).await?;
+        self.written.now(path, self.requests());
+        Ok(put)
+    }
+
     fn check(&self) -> Result<()> {
-        if *self.broken.lock().unwrap() { Err(lost()) } else { Ok(()) }
+        let mut fails = self.fails.lock().unwrap();
+        let fails_now = *fails == Some(0);
+        *fails = fails.and_then(|before| before.checked_sub(1));
+        if fails_now || *self.broken.lock().unwrap() { Err(lost()) } else { Ok(()) }
     }
 }
 
@@ -232,7 +298,7 @@ impl ObjectStore for FaultyStore {
     async fn put_opts(&self, path: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
         self.arrive().await?;
         if opts.mode != PutMode::Create || !path.as_ref().ends_with(".metadata.json") {
-            return self.inner.put_opts(path, payload, opts).await;
+            return self.write(path, payload, opts).await;
         }
         self.commits.fetch_add(1, Ordering::SeqCst);
         let gate = self.gate.lock().unwrap().take();
@@ -243,19 +309,18 @@ impl ObjectStore for FaultyStore {
         *self.broken.lock().unwrap() = matches!(fault, Fault::LandThenBreak | Fault::Break);
         match fault {
             Fault::None => {
-                let put = self.inner.put_opts(path, payload, opts).await;
+                let put = self.write(path, payload, opts).await;
                 self.note(&format!("PUT {path}: {}", if put.is_ok() { "done" } else { "refused" }));
                 put
             }
-            Fault::LandThenFail | Fault::LandThenBreak => {
-                self.inner.put_opts(path, payload, opts).await.and(Err(lost()))
-            }
+            Fault::LandThenFail | Fault::LandThenBreak => self.write(path, payload, opts).await.and(Err(lost())),
             Fault::Fail | Fault::Break => Err(lost()),
         }
     }
 
     async fn put_multipart_opts(&self, path: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
         self.arrive().await?;
+        self.written.now(path, self.requests());
         self.inner.put_multipart_opts(path, opts).await
     }
 
@@ -272,7 +337,7 @@ impl ObjectStore for FaultyStore {
             }
             (None, _) => {}
         }
-        got
+        got.map(|got| GetResult { meta: self.written.date(got.meta), ..got })
     }
 
     fn delete_stream(&self, paths: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
@@ -286,9 +351,10 @@ impl ObjectStore for FaultyStore {
         // What is there when the request arrives.
         let (on_its_way, inner, prefix) = (self.on_its_way(), self.inner.clone(), prefix.cloned());
         let (process, order, newest_seen) = (self.process, self.order.clone(), self.newest_seen.clone());
+        let written = self.written.clone();
         let listed = async move {
             on_its_way.await;
-            let there: Vec<_> = inner.list(prefix.as_ref()).collect().await;
+            let there: Vec<_> = inner.list(prefix.as_ref()).map_ok(move |object| written.date(object)).collect().await;
             let versions = versions(&there);
             order.lock().unwrap().push(format!("{process} LIST: versions {versions:?}"));
             newest_seen.store(versions.last().copied().unwrap_or(0), Ordering::SeqCst);
@@ -299,10 +365,14 @@ impl ObjectStore for FaultyStore {
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
         self.arrive().await?;
-        self.inner.list_with_delimiter(prefix).await
+        let listed = self.inner.list_with_delimiter(prefix).await?;
+        let objects = listed.objects.into_iter().map(|object| self.written.date(object)).collect();
+        Ok(ListResult { objects, ..listed })
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
-        self.inner.copy_opts(from, to, options).await
+        self.inner.copy_opts(from, to, options).await?;
+        self.written.now(to, self.requests());
+        Ok(())
     }
 }
