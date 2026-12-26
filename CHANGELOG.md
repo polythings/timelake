@@ -91,6 +91,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timelake-ingest` reads records that are inside a JSON message: in an envelope (`decode.envelope`), as AWS IoT Core
   rules make them, also as base64 and compressed, and in an array next to the fields they share (`decode.records`). A
   rejected one is a dead letter by itself, with what was around it.
+- `timelake-ingest` reads Amazon Kinesis data streams ([docs](https://timelake.dev/docs/ingestion/kinesis)): all shards,
+  also while they are split and merged, with the records of a partition key in order. How far it has read is in files
+  next to the table, so it needs no other service. After a crash it goes on with the batch that was on its way, however
+  long that takes, and a second process can take over. As long as the stream still has the records, nothing is lost, and
+  rows are written twice only in [two cases](https://timelake.dev/docs/ingestion/kinesis#when-rows-are-written-twice).
+  Records that the stream had deleted before they were read are reported.
 - `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
   told to stop, it commits what it holds and answers the requests that wait for it.
 - Rules in `timelake-ingest` ([docs](https://timelake.dev/docs/ingestion#rules)): a value over or under a limit with

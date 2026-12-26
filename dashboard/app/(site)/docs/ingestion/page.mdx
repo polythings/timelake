@@ -7,10 +7,10 @@ export const metadata = { title: "Ingestion" }
 The library is in the repository and not on crates.io yet:
 
 ```bash
-cargo add timelake-ingest --git https://github.com/polythings/timelake --no-default-features --features http
+cargo add timelake-ingest --git https://github.com/polythings/timelake --no-default-features --features http,kinesis
 ```
 
-It takes batches from the program it runs in, and by [HTTP](#http). It can also run [as a service](#as-a-service) of its own. Inputs that read from MQTT, Kafka, or Kinesis are [planned](/spec/0036-ingest-and-rules).
+It takes batches from the program it runs in, by [HTTP](#http), and from an [Amazon Kinesis data stream](/docs/ingestion/kinesis). It can also run [as a service](#as-a-service) of its own. Inputs that read from MQTT or Kafka are [planned](/spec/0036-ingest-and-rules).
 
 ## A pipeline
 
@@ -99,12 +99,14 @@ If several instances share the work, and a batch can be sent again to another in
 
 ### Where the guarantee ends
 
-A table knows an id for 7 days after its commit (`batch-id-retention`). It keeps 100,000 ids at most (`max-batch-ids`), and 4 MB of them, with the names of the pipeline and the input. The oldest go first, so with 10 batches a second an id is known for less than 3 hours. This holds for the pipeline’s own retry too: if a commit reached the store, its answer was lost, and the pipeline stood still until the id was forgotten, it writes the batch a second time. Give an id to batches of many records rather than to single ones if senders can be away for long.
+A table knows an id for 7 days after its commit (`batch-id-retention`). It keeps 100,000 ids at most (`max-batch-ids`), and 4 MB of them, with the names of the pipeline and the input. The oldest go first, so with 10 batches a second an id is known for less than 3 hours. This holds for the pipeline’s own retry too: if a commit reached the store, its answer was lost, and the pipeline stood still until the id was forgotten, it writes the batch a second time. Give an id to batches of many records rather than to single ones if senders can be away for long. The [Kinesis input](/docs/ingestion/kinesis) numbers its batches, and a table knows those without a limit.
 
 A batch sent again after that is written again. What queries then return depends on the table:
 
 - With `dedup` on, the default for a table with a series key, both copies have the same `(series key, time)` and Timelake’s queries return the one that arrived last. If a correction of the row was written in between, the old value replaces it. The TypeScript client and other Iceberg readers can see both copies until compaction removes one.
 - With `dedup` off, both copies stay.
+
+If another program deletes one of the table’s [files of batch ids](/docs/architecture#batch-ids), the pipeline can’t tell whether a batch with an id is new. It holds such a batch, and what came after it, and acknowledges nothing until `timelake maintain` has run on that table. The log and `stats().failing` name the file, `/ready` answers with 503, and `timelake_ingest_batch_ids_lost` in `/metrics` is 1. The batches of a Kinesis input aren’t held, except for its first one, since they are numbered.
 
 Batches without an id aren’t checked at all. Sent twice, they are written twice, and the same applies. A batch sent again while the first is still in the pipeline shares its outcome if both have the same id.
 
@@ -234,7 +236,7 @@ This differs from InfluxDB:
 
 ## As a service
 
-The program `timelake-ingest` runs one pipeline with its HTTP inputs:
+The program `timelake-ingest` runs one pipeline with its inputs, HTTP and [Kinesis](/docs/ingestion/kinesis):
 
 ```bash
 cargo install --git https://github.com/polythings/timelake timelake-ingest
@@ -252,8 +254,8 @@ service:
 At `service.listen`, `127.0.0.1:9464` by default, it answers:
 
 - **`/health`** with 200 while the process runs
-- **`/ready`** with 200 while the pipeline can commit, and with 503 while a table can’t be read or written, or the service is stopping
-- **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, events of [rules](#rules), rules that lack a column, failures, and what the pipeline holds
+- **`/ready`** with 200 while the pipeline can commit, and with 503 while a table or a stream can’t be read or written, or the service is stopping
+- **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, events of [rules](#rules), rules that lack a column, failures, what the pipeline holds, and [for each stream](/docs/ingestion/kinesis#metrics) how far the table is behind it
 
 These paths need no token, and show no data and nothing of the configuration.
 
@@ -261,7 +263,7 @@ These paths need no token, and show no data and nothing of the configuration.
 
 The service closes its ports as soon as it is told to stop, but a load balancer can go on sending requests there for a few seconds. With several replicas in Kubernetes, give the container a `preStop` pause of about 5 s, and lower `shutdown_timeout` by as much, since the pause counts towards the 30 s.
 
-If the pipeline can’t go on, for example because [the table was dropped](#when-the-table-changes), the service exits with the reason. Let the platform start it again.
+If the pipeline or an input can’t go on, for example because [the table was dropped](#when-the-table-changes), the service exits with the reason. Let the platform start it again.
 
 ## When the table changes
 
@@ -275,7 +277,7 @@ The pipeline stops, instead of trying again, when what it holds can’t be commi
 
 A pipeline that stopped refuses new batches, `committed` and `close` return an error, and `stats().failing` has the reason. The batches it held aren’t acknowledged, so their senders send them again. One of them can be in the table all the same, if the answer to its commit was lost. Opened again, it reads the table as it is then, and creates it if it is missing and `outputs.table.create` is set.
 
-With `when_replaced: continue` under `outputs.table`, the pipeline goes on when its table was dropped and created again: the rows it holds and all later ones go into the new table, if they fit it and the configuration works with it. The default is `stop`, because somebody made the new table, perhaps for other data. With `continue`, nothing that is in the new table is lost, but it also gets the rows that were meant for the old one. A batch that was written to the old table and is sent again is written to the new one too. While there is no table at all, the pipeline still stops.
+With `when_replaced: continue` under `outputs.table`, the pipeline goes on when its table was dropped and created again: the rows it holds and all later ones go into the new table, if they fit it and the configuration works with it. The default is `stop`, because somebody made the new table, perhaps for other data. With `continue`, nothing that is in the new table is lost, but it also gets the rows that were meant for the old one. It isn’t possible with a [Kinesis input](/docs/ingestion/kinesis#how-far-it-has-read). A batch that was written to the old table and is sent again is written to the new one too. While there is no table at all, the pipeline still stops.
 
 [Rules](#rules) don’t stop the pipeline:
 
@@ -571,7 +573,7 @@ Only rows of the same series make a row late. So what a device that was offline 
 
 A batch that is sent again is looked at as the table has it, since the process that stored it may have ended before the rules got to it. For example, a record without a time keeps the time at which it first arrived. If a processor makes other rows of the batch this time, or none, because it goes by the clock or by a table that has changed, the rows of the first time count. Rows that the rules have already looked at are late, so they change nothing.
 
-Its rows can’t always be told from others. Without rules that look at rows, a pipeline commits many batches together, and the table doesn’t say which rows came with which batch. So this is about a batch that was stored before the pipeline had its first such rule, or by a process that still runs without it. The same is true once the commit is no longer in [the table’s history](#where-the-guarantee-ends). The rules then look at the records that have a time of their own. Those without one are left out, because nobody can tell which time they have in the table. If the rules hadn’t seen them the first time, an event is missing. So they have a count of their own, `stats().rule_unknown_times`, and a warning in the log. Rows of such a batch that the processors leave out this time aren’t looked at, and nothing counts them, also if they leave out only some of the batch.
+Its rows can’t always be told from others. Without rules that look at rows, a pipeline commits many batches together, and the table doesn’t say which rows came with which batch. So this is about a batch that was stored before the pipeline had its first such rule, or by a process that still runs without it. The same is true once the commit is no longer in [the table’s history](#where-the-guarantee-ends). The rules then look at the records that have a time of their own. Those without one are left out, because nobody can tell which time they have in the table. If the rules hadn’t seen them the first time, an event is missing. So they have a count of their own, `stats().rule_unknown_times`, and a warning in the log. If nothing is left of such a batch, because the processors make no rows of it any more or because it is over `limits.max_held_bytes` by now, `stats().rule_unknown_batches` counts it, and a warning names it. If the processors leave out only some of its rows this time, those aren’t looked at, and nothing counts them.
 
 ### The events table
 
