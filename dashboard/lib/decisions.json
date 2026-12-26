@@ -453,5 +453,18 @@
     "summary": "Both. Leaving the rate alone lets one writer append more than ten times as often, and the interval saves the refused requests, about 130 in 15 seconds. The price is that the hint and the head can be a second old while commits go on. Timelake's readers find the newest version anyway.",
     "specs": [2, 3],
     "issues": [469]
+  },
+  {
+    "number": 60,
+    "slug": "0060-files-of-a-batch",
+    "title": "The file with a commit's batch ids says which data files are whose",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "none",
+    "summary": "The places go into the file with the batch ids. The metadata file, which every commit writes anew and every open reads, doesn't grow, and all that is known of a commit's batches is in one place. Reading the rows of one batch takes one small request more, only if its commit was shared, and only when somebody asks for them. A single id is in the summary as well, since Timelake 0.7.0 and older look only there.",
+    "specs": [2, 36],
+    "issues": [714]
   }
 ]

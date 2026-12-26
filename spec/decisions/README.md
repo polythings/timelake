@@ -101,6 +101,7 @@ missing.
 | 37 | [The version hint only goes up](0037-hint-only-goes-up.md) | Accepted | 2026-12-26 | High | None |
 | 38 | [Within a process, one look at a time holds what the rules remember](0038-one-look-at-a-part.md) | Accepted | 2026-12-26 | High | None |
 | 39 | [On R2 and Google Cloud Storage, a process overwrites the hint and the head at most once a second](0039-one-overwrite-a-second.md) | Accepted | 2026-12-26 | Medium | In the repository |
+| 60 | [The file with a commit's batch ids says which data files are whose](0060-files-of-a-batch.md) | Accepted | 2026-12-26 | Medium | None |
 
 <!-- decisions:end -->
 

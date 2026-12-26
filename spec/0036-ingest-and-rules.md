@@ -13,7 +13,7 @@ issues: [48, 109, 110, 113, 270, 426, 482, 483, 484, 485, 486, 488, 490, 492, 49
 
 **In progress** · updated 2026-12-26 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 11](0011-appends.md), [spec 14](0014-hot-tier.md), [spec 37](0037-data-to-events.md), [spec 42](0042-edge-gateway.md)
-· decision records: [Within a process, one look at a time holds what the rules remember](decisions/0038-one-look-at-a-part.md)
+· decision records: [Within a process, one look at a time holds what the rules remember](decisions/0038-one-look-at-a-part.md), [The file with a commit's batch ids says which data files are whose](decisions/0060-files-of-a-batch.md)
 
 ## Summary
 
