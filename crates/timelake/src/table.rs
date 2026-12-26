@@ -460,6 +460,16 @@ impl Table {
         self.version.number
     }
 
+    /// The version hint and the head of this table that a commit should have waited for, because
+    /// [`BACKGROUND_WRITES_OPTION`](crate::storage::BACKGROUND_WRITES_OPTION) is off, and that aren't written: their URIs, with the
+    /// reason. The commit is safe, and readers find its version without them. Empty if the option is on.
+    pub fn unwritten(&self) -> BTreeMap<String, String> {
+        if self.lake().storage().background_writes() {
+            return BTreeMap::new();
+        }
+        crate::background::unwritten(self.location())
+    }
+
     /// The Iceberg metadata of this version.
     pub fn metadata(&self) -> &TableMetadata {
         &self.version.metadata

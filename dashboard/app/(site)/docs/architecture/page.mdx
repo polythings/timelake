@@ -57,7 +57,7 @@ This is Iceberg’s Hadoop-catalog convention, which is why DuckDB’s `iceberg_
    Every commit is checked this way (appends, compaction, retention, expiry, settings, and rollups), before anything else is written or deleted on the strength of it. While it uploads, the writer also looks whether version N is still there, so one that has been idle for long goes straight to the newest version. A retry uses the data files again, and a commit that fails deletes all its files, unless its outcome is unknown.
 
    A writer that crashes between steps 3 and 4 can leave a metadata file that isn’t a version of the table. It is below the newest version, so nobody reads it, and expiry deletes it.
-5. Overwrite `version-hint.text` with `N+1` and write the new head, in the background, each only if the one that is there isn’t newer. The commit doesn’t wait for them; the CLI and the Python package wait for them before the process exits (`timelake::flush` in Rust). The WebAssembly writer writes both at once and waits for them before it returns, since a Worker may stop when its request ends.
+5. Overwrite `version-hint.text` with `N+1` and write the new head, in the background, each only if the one that is there isn’t newer. The commit doesn’t wait for them; the CLI and the Python package wait for them before the process exits (`timelake::flush` in Rust). With [`timelake_background_writes=off`](/docs/storage#aws-lambda-and-hosts-like-it), each commit does. The WebAssembly writer writes both at once and waits for them before it returns, since a Worker may stop when its request ends.
 
 So a commit waits for three round trips to the store: the uploads, the conditional write, and the listing.
 
@@ -108,7 +108,7 @@ The id of one batch is in the summary of its snapshot. Several are in a small Pa
 
 A batch can have a number beside its id: the name of its input, and the batch’s place among those of the input. The table keeps the last number of each input. A batch with that number or a lower one is known, whatever its id, and **without a time limit**: also when its id is forgotten and every snapshot from back then has expired, and for a process that stood still for days between its check and its commit.
 
-- **An input appends its batches in the order of their numbers,** one after the other. A batch that comes after one with a higher number counts as a duplicate, also if the table never had it. Numbers can be left out. After a duplicate, the writer has the newest version of the table, and [`batch_number`](/docs/python) says the last number in it: if that is higher than expected, the input is out of order, or another process has gone on with it.
+- **An input appends its batches in the order of their numbers,** one after the other: the next one only when the append of the one before has succeeded. If that one failed while the next one is committed, the table takes it for a duplicate when it is sent again, and its rows are left out. A batch that comes after one with a higher number counts as a duplicate, also if the table never had it. Numbers can be left out. After a duplicate, the writer has the newest version of the table, and [`batch_number`](/docs/python) says the last number in it: if that is higher than expected, the input is out of order, or another process has gone on with it.
 - **A rollback lowers the number,** as it takes the rows out, so they can be appended again. A table that is dropped and created again has none.
 - **Size:** about 40 bytes and the name for each input, in every snapshot that the table keeps, and once more in its properties. Every reader loads them, so a number is for each input, not for each device. 100 inputs with names of 20 characters take about 600 KB with the 100 snapshots that a table keeps at most by default. With many inputs, lower [`max-snapshots`](/docs/settings), or give their batches ids alone, which readers don’t load. The number of an input stays when the input is no longer used: an append of it can still be on its way.
 
@@ -124,22 +124,41 @@ Timelake writes its own commits rather than using iceberg-rust’s transaction A
 
 Commits that one lake object makes to the same table don’t race. They wait in a queue, first come, first served, and each starts from the version that the one before it made, so none of them loses an attempt to another. So open one lake for all threads or tasks of a process: if a program opens the same warehouse twice, the commits of the two lake objects race, as those of two processes do. Commits to different tables never wait for each other.
 
+- **Appends that wait go into one commit.** An append whose turn it is also commits those that wait right behind it. Each keeps its own data files, and gets its own answer: the number of its rows, files, and bytes, whether it’s a duplicate, or its own error. The version is the same for all of them.
 - Only the commit itself waits: reading, sorting, and encoding the rows, uploading files of 1 MiB and more, and the maintenance after an append go on beside it. Smaller data files are uploaded while the commit waits.
 - The wait counts for [`commit-timeout`](/docs/settings). When that time is up, the commit makes one attempt outside the queue. If that loses to another process, the error says how long it waited.
-- A commit that fails or is cancelled leaves the queue. If the queue doesn’t move for 5 seconds, because a commit is slow or keeps losing to other processes, the ones behind it go on without it.
+- An append that fails or is cancelled leaves the queue. If the queue doesn’t move for 5 seconds, because a commit is slow or keeps losing to other processes, the next one has its turn, and the slow one races with it. Behind a slow commit of several appends, that takes 7 seconds.
 - Expiry, and changes of settings and columns, don’t wait in the queue. They race as before.
-- [`timelake_commit_queue=off`](/docs/storage) turns the queue off. The commits then race, and the ones that lose try again.
+- With [`timelake_commit_queue=one-by-one`](/docs/storage), each append in the queue has a commit of its own. With `off`, there is no queue: the commits race, and the ones that lose try again.
 
-What the queue does was measured on S3 with a table of 1,000 files, for one process (times in ms, without the queue → with it):
+Appends go into one commit up to the first one that doesn’t fit, which has the next turn. An append doesn’t fit if:
 
-| Writers | Half of the appends took more than | One in twenty | One in a hundred | Requests per append |
-|---|---|---|---|---|
-| 1 | 79 → 78 | 244 → 220 | 618 → 612 | 14 → 14 |
-| 8, one append a second each | 391 → 264 | 2,391 → 719 | 3,919 → 1,340 | 36 → 14 |
-| 8, without a pause | 85 → 676 | 2,420 → 1,588 | 12,195 → 2,630 | 34 → 15 |
-| 32, one append a second each | 923 → 2,700 | 11,316 → 5,595 | 21,696 → 7,952 | 114 → 15 |
+- it has a batch that is in the commit already, or a numbered batch of the same input;
+- it sets a snapshot property to another value than one before it, such as the state of the same ingestion;
+- it was made with another version of the table’s schema;
+- it wrote to the same time partitions as one before it, and the table has no insertion time (`ingest_time=False`), or some of its rows have the same one: nothing would say which of two rows with the same series and time is the later one. By default, each append has a time of its own, to the microsecond;
+- its rows brought more than 1,000 different insertion times, and it wrote to the same time partitions as one before it;
+- the commit would get more than 1,000 batches or more than 1,000 data files.
 
-So the slowest appends are faster, and **with more commits than the table takes, about 9 a second here, the median is higher**: each append then waits for its turn, while without the queue some get through at once and others wait far longer. If a process has that many appends, put the rows of several into one with the [ids](#batch-ids) of all of their batches.
+If the commit fails, each append tries again alone, in the same order and before the appends that came after them, unless one of these has overtaken a slow commit by then. An append that has to come after another one is safe only if it begins when the other has returned. If its outcome isn’t known, each gets that error (“commit outcome unknown”), and each can be sent again with its [batch ids](#batch-ids). One of the appends does the maintenance that is due, and only that one’s result reports it. The snapshot’s summary has the ids of all batches, and the number of appends (`timelake.appends`). It doesn’t say which rows came with which append. A [rollback](/docs/cli#rollback) to the snapshot before it takes out all of them.
+
+The commit runs on the [Tokio](https://tokio.rs) runtime of the append whose turn it was. If a Rust program has several runtimes, and that one stops or stands still, the others go on without it after 5 seconds, or, if the new version is already on its way to the store, get the unknown outcome after 30. The Python package has one runtime for all threads.
+
+All of this is about threads and tasks that append through one lake object. The service [`timelake-ingest`](/docs/ingestion) runs one pipeline, which puts the batches that wait into one append and makes one append at a time, so it has nothing to join.
+
+**Several processes** race for the next version, each with its own queue. A table on S3 takes about 8 commits a second from them, however many they are, and a process that has just committed often wins again, so a few appends wait long. With 8 processes that append without a pause, half of the appends took less than 0.1 seconds, but one in twenty more than 6, and the longest took 26. So let few processes write to a table, with many tasks or threads each: 8 writers in one process made 28 appends a second, and one in twenty took more than 0.5 seconds. Where the writers have to be processes of their own, collect more rows for each append, and append less often.
+
+Measured on S3 with a table of 1,000 files and appends of 100 rows, for one process (times in ms, `off` → `on`):
+
+| Writers | Half of the appends took more than | One in twenty | One in a hundred | Requests per append | Appends a second |
+|---|---|---|---|---|---|
+| 1 | 77 → 78 | 499 → 503 | 605 → 614 | 13 → 13 | 8.5 → 8.5 |
+| 8, one append a second each | 362 → 158 | 2,318 → 520 | 4,012 → 1,005 | 35 → 11 | 6.4 → 7.9 |
+| 8, without a pause | 80 → 189 | 3,549 → 452 | 11,026 → 628 | 35 → 5 | 9.4 → 28.5 |
+| 32, one append a second each | 912 → 163 | 10,849 → 338 | 20,006 → 404 | 115 → 3 | 8.0 → 30.9 |
+| 32, without a pause | 102 → 321 | 14,221 → 390 | 29,395 → 488 | 95 → 2 | 9.2 → 90.5 |
+
+A single writer has nothing to wait for, so nothing changes. **Without a pause, the median is higher**: each append waits for the commit before it, while without the queue some get through at once and others wait far longer. With `one-by-one`, the table takes about 9 appends a second however many writers there are, so with 32 of them half of the appends took more than 2.6 seconds.
 
 ## Head object
 

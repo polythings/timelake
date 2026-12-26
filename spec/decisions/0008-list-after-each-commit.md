@@ -66,10 +66,11 @@ Other changes are in there, too. Measured right before and after the check alone
 | 25 ms | 39.9 ms | 43.7 ms | 57% |
 | 30 ms | 44.8 ms | 48.7 ms | 7% |
 
-**Raw results:** two other runs, with 5,000 rows for each append, show the loss as well:
+**Raw results:** `runs/writers-py/` beside [`writers.md`](../../bench/results/experiments/2026-12-26/writers.md) for what is lost and what it costs. Two other
+runs, with 5,000 rows for each append, show the loss as well:
 [`20261224T053058Z`](../../bench/results/writers/20261224T053058Z-aws-s3.jsonl) (0.7.0) and
-[`20261224T053505Z`](../../bench/results/writers/20261224T053505Z-aws-s3.jsonl) (with the check). None in the repository for the tables
-above: their numbers are from the issues.
+[`20261224T053505Z`](../../bench/results/writers/20261224T053505Z-aws-s3.jsonl) (with the check). None in the repository for the price,
+the check alone, and the LIST that starts early: their numbers are from the issues.
 
 **To repeat it:** `uv run timebench writers` ([`bench/README.md`](../../bench/README.md)), once with each version. For the early LIST, a
 script would have to be written.

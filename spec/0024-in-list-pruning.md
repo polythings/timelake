@@ -13,7 +13,7 @@ issues: [103, 121]
 
 **Done** · updated 2026-10-18 · versions 0.7.0 · milestones: [Fast first queries on object storage](milestones/fast-first-queries.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 4](0004-table-contract.md), [spec 21](0021-reader.md)
-· decision records: [No hidden column with an id of the series](decisions/0004-no-hidden-series-id.md)
+· decision records: [No hidden column with an id of the series](decisions/0004-no-hidden-series-id.md), [Long lists of series skip pages, and those from joins do so only on object storage](decisions/0025-long-in-lists.md)
 
 ## Summary
 

@@ -2,10 +2,11 @@
 //!
 //! Every call that does I/O runs on one shared Tokio runtime with the GIL released.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use arrow_array::ffi_stream::ArrowArrayStreamReader;
 use arrow_pyarrow::{FromPyArrow, IntoPyArrow};
@@ -274,6 +275,7 @@ impl Lake {
         };
         let lake = self.inner.clone();
         let table = run(py, async move { lake.create_table(&name, &schema, options).await })?;
+        warn_unwritten(py, &table);
         Ok(Table::new(table))
     }
 
@@ -404,6 +406,9 @@ impl Table {
                 Err(err) => (from, Err(err)),
             })
         })?;
+        if done.is_ok() {
+            warn_unwritten(py, &table);
+        }
         self.advance(&table.clone(), table);
         Ok(done)
     }
@@ -454,7 +459,7 @@ impl Table {
         lock(&self.inner).batch_number(input)
     }
 
-    /// Appends Arrow data as one commit and returns commit statistics.
+    /// Appends Arrow data in one commit and returns commit statistics.
     #[pyo3(signature = (data, batch_id=None, maintain=None, batch_ids=None, batch_number=None))]
     fn append<'py>(
         &self,
@@ -612,10 +617,46 @@ struct UpgradeSummary {
     keep_snapshots_until_ms: Option<i64>,
 }
 
+/// Warns about a version hint or a head that a commit should have waited for. The commit is done: a program that turns
+/// warnings into errors must not take it for one that failed, and send its rows again.
+fn warn_unwritten(py: Python<'_>, table: &timelake::Table) {
+    let unwritten = table.unwritten();
+    if unwritten.is_empty() {
+        return;
+    }
+    let what: Vec<_> = unwritten.iter().map(|(uri, why)| format!("{uri} ({why})")).collect();
+    let message = format!("the commit is done, but this isn't written: {}", what.join(", ")).replace('\0', "");
+    let warned = CString::new(message)
+        .map_err(PyErr::from)
+        .and_then(|message| PyErr::warn(py, &py.get_type::<PyUserWarning>(), &message, 1));
+    if let Err(err) = warned {
+        err.write_unraisable(py, None);
+    }
+}
+
+/// `timelake.flush` result.
+#[derive(IntoPyObject)]
+struct FlushSummary {
+    complete: bool,
+    unfinished: Vec<String>,
+    failed: BTreeMap<String, String>,
+}
+
 /// Waits for the version hints and heads that this process's commits still write in the background. Also runs at exit.
 #[pyfunction]
-fn flush_background_writes(py: Python<'_>) {
-    py.detach(|| runtime().block_on(timelake::flush()));
+#[pyo3(signature = (timeout=None))]
+fn flush(py: Python<'_>, timeout: Option<f64>) -> PyResult<FlushSummary> {
+    let limit = timeout.map(Duration::try_from_secs_f64).transpose();
+    let limit = limit.map_err(|e| PyValueError::new_err(format!("timeout: {e}")))?;
+    let flushed = py.detach(|| {
+        runtime().block_on(async {
+            match limit {
+                Some(limit) => timelake::flush_within(limit).await,
+                None => timelake::flush().await,
+            }
+        })
+    });
+    Ok(FlushSummary { complete: flushed.complete(), unfinished: flushed.unfinished, failed: flushed.failed })
 }
 
 #[pymodule]
@@ -626,7 +667,7 @@ fn timelake_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("BatchesKnownError", m.py().get_type::<BatchesKnownError>())?;
     m.add("ConflictError", m.py().get_type::<ConflictError>())?;
     m.add("RollupError", m.py().get_type::<RollupError>())?;
-    let flush = wrap_pyfunction!(flush_background_writes, m)?;
+    let flush = wrap_pyfunction!(flush, m)?;
     m.py().import("atexit")?.call_method1("register", (&flush,))?;
     m.add_function(flush)?;
     Ok(())

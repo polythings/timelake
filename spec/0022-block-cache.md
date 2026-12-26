@@ -13,6 +13,7 @@ issues: [42, 71, 85, 88, 278]
 
 **Done** · updated 2026-12-23 · versions 0.5.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 7](0007-table-head.md), [spec 21](0021-reader.md), [spec 23](0023-filter-pushdown.md)
+· decision records: [The block cache is in memory, with blocks and requests of 1 MiB](decisions/0024-block-cache-one-mebibyte.md), [Queries don't read ahead](decisions/0027-no-read-ahead.md)
 
 ## Summary
 

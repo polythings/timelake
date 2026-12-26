@@ -11,6 +11,7 @@ from timelake._types import (
     ArrowSchemaExportable,
     ArrowStreamExportable,
     CacheStats,
+    FlushReport,
     HasArrowSchema,
     MaintainReport,
     QueryStats,
@@ -19,7 +20,7 @@ from timelake._types import (
     UpgradeReport,
 )
 
-__all__ = ["BatchesKnownError", "ConflictError", "Lake", "RollupError", "Table", "flush_background_writes"]
+__all__ = ["BatchesKnownError", "ConflictError", "Lake", "RollupError", "Table", "flush"]
 
 class BatchesKnownError(RuntimeError):
     """The table has some of an append's batches already, and others not. Nothing was written: append the others."""
@@ -211,7 +212,10 @@ class Table:
         batch_ids: Sequence[str] | None = None,
         batch_number: tuple[str, int] | None = None,
     ) -> AppendResult:
-        """Appends Arrow data as one commit.
+        """Appends Arrow data in one commit, all of it or nothing.
+
+        Appends that other threads make to the table through the same ``Lake`` while they wait can go into the same
+        commit (the storage option ``timelake_commit_queue``).
 
         Columns are matched by name and cast to the table's types; missing nullable columns become nulls.
 
@@ -225,7 +229,9 @@ class Table:
                 them all, the append is a duplicate.
             batch_number: The name of an input and the number of the batch ``batch_id`` there, for an input that numbers
                 its batches and appends them in that order. The table knows the last number of each input without a
-                time limit. A batch with that number or a lower one is a duplicate, also if the table never had it.
+                time limit. A batch with that number or a lower one is a duplicate, also if the table never had it. So
+                send the next number only after the append of the one before has succeeded: if that one fails while the
+                next one is committed, its rows are left out when it is sent again.
 
         Raises:
             ValueError: The data doesn't fit the table schema, or there is a ``batch_number`` without a ``batch_id``.
@@ -314,8 +320,19 @@ class Table:
     def info(self) -> TableInfo:
         """Contract, size and layout of the current version: the fields of ``timelake info --json``."""
 
-def flush_background_writes() -> None:
-    """Waits for the version hints and heads that this process's commits still write in the background.
+def flush(timeout: float | None = None) -> FlushReport:
+    """Waits until the version hints and heads of this process's commits so far are written.
 
-    Not part of the package's API: it runs at exit by itself. The benchmarks call it to count every request.
+    A commit returns before they are, since readers find its rows without them, with more requests. Call it before
+    something stops the process, such as at the end of an AWS Lambda handler. At a normal exit it runs by itself. To
+    have each commit wait instead, open the lake with the storage option ``timelake_background_writes`` set to ``off``.
+
+    It covers all lakes of the process. A write that failed raises nothing, since the commit is safe: the report says
+    so.
+
+    Args:
+        timeout: The longest wait in seconds. Writes that aren't finished by then go on. ``None``: no limit.
+
+    Raises:
+        ValueError: ``timeout`` is negative or not a finite number.
     """

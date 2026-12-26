@@ -1,12 +1,13 @@
 //! Test support: an in-memory object store that fails chosen operations or adds latency, and table
 //! fixtures.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::ready;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -30,6 +31,7 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use iceberg::spec::{DataFile, DataFileBuilder};
 use parquet::file::properties::WriterProperties;
@@ -41,7 +43,7 @@ use timelake_format::layout::{metadata_uri, metadata_version};
 use timelake_format::rows::{align_batch, sort_and_split, with_ingest_time};
 
 use crate::commit::{Change, commit};
-use crate::storage::{Storage, Uploads};
+use crate::storage::{CommitQueue, Storage, Uploads};
 use crate::write::{write_partition, writer_properties};
 use crate::{AppendOptions, Contract, Lake, Result, Session, Table, TableOptions};
 
@@ -152,6 +154,7 @@ fn injected(what: &str) -> object_store::Error {
 pub(crate) struct Held {
     arrived: Option<oneshot::Receiver<(Op, String)>>,
     release: oneshot::Sender<()>,
+    in_background: Arc<AtomicBool>,
 }
 
 impl Held {
@@ -160,6 +163,11 @@ impl Held {
         let arrived = self.arrived.take().expect("asked for once");
         let arrived = tokio::time::timeout(Duration::from_secs(60), arrived).await;
         arrived.expect("the request comes").expect("the store keeps the gate until then")
+    }
+
+    /// Whether the request that has arrived is of a background write, which holds up nobody.
+    pub(crate) fn is_in_background(&self) -> bool {
+        self.in_background.load(Ordering::SeqCst)
     }
 
     /// Lets the request through.
@@ -175,11 +183,15 @@ struct Gate {
     pattern: String,
     arrived: oneshot::Sender<(Op, String)>,
     release: oneshot::Receiver<()>,
+    in_background: Arc<AtomicBool>,
 }
 
 impl Gate {
     async fn pass(self, op: Op, path: &str) {
-        let _open = waits::Open::held(op, path);
+        let in_background = crate::background::is_current();
+        self.in_background.store(in_background, Ordering::SeqCst);
+        // A flush waits for no other request.
+        let _open = in_background.then(|| waits::Open::held(op, path));
         let _ = self.arrived.send((op, path.to_string()));
         let _ = self.release.await;
     }
@@ -188,8 +200,15 @@ impl Gate {
 /// A gate for `op` on a path containing `pattern`, and the test's side of it.
 fn gate(op: Op, pattern: &str) -> (Held, Gate) {
     let ((arrived, on_arrival), (release, on_release)) = (oneshot::channel(), oneshot::channel());
-    let gate = Gate { op, pattern: pattern.to_string(), arrived, release: on_release };
-    (Held { arrived: Some(on_arrival), release }, gate)
+    let in_background = Arc::<AtomicBool>::default();
+    let gate = Gate {
+        op,
+        pattern: pattern.to_string(),
+        arrived,
+        release: on_release,
+        in_background: Arc::clone(&in_background),
+    };
+    (Held { arrived: Some(on_arrival), release, in_background }, gate)
 }
 
 /// Waits at the gate for `op` on `path`, if there is one. A gate stops one request.
@@ -202,6 +221,31 @@ async fn pass(gates: &Mutex<Vec<Gate>>, op: Op, path: &str) {
     if let Some(gate) = gate {
         gate.pass(op, path).await;
     }
+}
+
+/// What the engine gets by chance, in a test where the seed of a store's latency decides it.
+struct Chance {
+    random: StdRng,
+    /// When this began, by Tokio's clock and in milliseconds since 1970.
+    began: (Instant, i64),
+}
+
+thread_local! {
+    static CHANCE: RefCell<Option<Chance>> = const { RefCell::new(None) };
+}
+
+/// The next number that the engine draws in this test, if a seed decides it.
+pub(crate) fn random() -> Option<u64> {
+    CHANCE.with_borrow_mut(|chance| chance.as_mut().map(|chance| chance.random.random()))
+}
+
+/// The time in milliseconds since 1970 for this test, if a seed decides the order of its requests: by the clock that
+/// they go by. By the real one, it would be chance whether two of them are in the same millisecond.
+pub(crate) fn now_ms() -> Option<i64> {
+    CHANCE.with_borrow(|chance| {
+        let (began, began_ms) = chance.as_ref()?.began;
+        i64::try_from(began.elapsed().as_millis()).ok()?.checked_add(began_ms)
+    })
 }
 
 /// Which paths a listing leaves out.
@@ -223,6 +267,7 @@ pub(crate) struct FaultyStore {
     /// What the next listings leave out, one for each.
     hidden: Arc<Mutex<VecDeque<Hidden>>>,
     no_e_tags: Arc<AtomicBool>,
+    states: Arc<States>,
 }
 
 impl fmt::Debug for FaultyStore {
@@ -252,12 +297,39 @@ impl FaultyStore {
             read: Arc::default(),
             hidden: Arc::default(),
             no_e_tags: Arc::default(),
+            states: Arc::default(),
         }
     }
 
     fn in_memory(objects: InMemory) -> Self {
         let objects = Arc::new(objects);
         Self { memory: Some(objects.clone()), ..Self::on(objects) }
+    }
+
+    /// Remembers from now on what is in the store, each time that a version of a table comes or goes. Only of one in
+    /// memory.
+    pub(crate) fn remember_states(&self) {
+        let memory = self.memory.clone().expect("the objects are in memory");
+        let now = (Instant::now(), 0, memory.fork());
+        *self.states.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((memory, vec![now]));
+    }
+
+    /// When a version of a table came or went since [`Self::remember_states`], and which.
+    pub(crate) fn changes(&self) -> Vec<(Instant, u64)> {
+        let states = self.states.0.lock().unwrap_or_else(PoisonError::into_inner);
+        states.iter().flat_map(|(_, states)| states).skip(1).map(|&(at, version, _)| (at, version)).collect()
+    }
+
+    /// What was in the store at some time in `during`, one store for each state, the oldest first.
+    pub(crate) fn states(&self, during: &RangeInclusive<Instant>) -> Vec<Arc<Self>> {
+        let states = self.states.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((_, states)) = &*states else { return vec![] };
+        let ends = states.iter().skip(1).map(|(next, ..)| Some(*next)).chain([None]);
+        let was_there = |since: &Instant, end: Option<Instant>| {
+            since <= during.end() && end.is_none_or(|end| end >= *during.start())
+        };
+        let then = states.iter().zip(ends).filter(|((since, ..), end)| was_there(since, *end));
+        then.map(|((.., objects), _)| Arc::new(Self::in_memory(objects.fork()))).collect()
     }
 
     /// Every path a delete was asked for, in order (whether it existed or not).
@@ -290,6 +362,7 @@ impl FaultyStore {
     pub(crate) fn set_latency(&self, latency: Duration) {
         *self.latency.each.lock().unwrap_or_else(PoisonError::into_inner) = latency;
         *self.latency.random.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        CHANCE.set(None);
     }
 
     /// Like [`Self::set_latency`], with between half and one and a half times `latency` for each request, and
@@ -300,9 +373,12 @@ impl FaultyStore {
     }
 
     /// Delays every request by a time of its own below `most`, and one in ten by up to ten times as much: with Tokio's
-    /// clock paused, requests made at once get through in an order that `seed` decides.
+    /// clock paused, requests made at once get through in an order that `seed` decides. It also decides how long the
+    /// engine waits before it tries again.
     pub(crate) fn set_random_latency(&self, most: Duration, seed: u64) {
         self.set_latency(most);
+        let began = (Instant::now(), chrono::Utc::now().timestamp_millis());
+        CHANCE.set(Some(Chance { random: StdRng::seed_from_u64(seed), began }));
         let random = Some(StdRng::seed_from_u64(seed));
         *self.latency.random.lock().unwrap_or_else(PoisonError::into_inner) = random;
     }
@@ -393,6 +469,7 @@ impl FaultyStore {
             read: self.read.clone(),
             hidden: self.hidden.clone(),
             no_e_tags: self.no_e_tags.clone(),
+            states: self.states.clone(),
         })
     }
 
@@ -422,6 +499,23 @@ impl FaultyStore {
     }
 }
 
+/// Since when something was in a store in memory, the version of a table that came or went then, and what it was.
+type State = (Instant, u64, InMemory);
+
+/// What was in a store after each change of a version, if a test wants to know ([`FaultyStore::remember_states`]).
+#[derive(Debug, Default)]
+struct States(Mutex<Option<(Arc<InMemory>, Vec<State>)>>);
+
+impl States {
+    /// The object at `path` has come or gone.
+    fn add(&self, path: &str) {
+        let mut states = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let (Some((now, states)), Some(version)) = (&mut *states, metadata_version(path)) {
+            states.push((Instant::now(), version, now.fork()));
+        }
+    }
+}
+
 /// How long requests take.
 #[derive(Debug, Default)]
 struct Latency {
@@ -445,7 +539,7 @@ impl Latency {
         let latency = *self.each.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(random) = &mut *self.random.lock().unwrap_or_else(PoisonError::into_inner) {
             let most = if random.random_bool(0.1) { latency * 10 } else { latency };
-            return random.random_range(Duration::ZERO..most);
+            return random.random_range(Duration::ZERO..=most);
         }
         if self.uneven.load(Ordering::SeqCst) { latency.mul_f64(0.5 + rand::random::<f64>()) } else { latency }
     }
@@ -459,10 +553,13 @@ impl Latency {
 
     /// The time of a delete in a batch. With a random latency, each takes its own, so that others can come between them.
     async fn delete(&self) {
-        let is_random = self.random.lock().unwrap_or_else(PoisonError::into_inner).is_some();
-        if is_random {
+        if self.is_random() {
             self.round_trip().await;
         }
+    }
+
+    fn is_random(&self) -> bool {
+        self.random.lock().unwrap_or_else(PoisonError::into_inner).is_some()
     }
 }
 
@@ -574,6 +671,7 @@ impl ObjectStore for FaultyStore {
             }
         }
         let put = self.inner.put_opts(location, payload, opts).await?;
+        self.states.add(location.as_ref());
         Ok(PutResult { e_tag: self.e_tag(put.e_tag), ..put })
     }
 
@@ -625,9 +723,10 @@ impl ObjectStore for FaultyStore {
     ) -> BoxStream<'static, object_store::Result<Path>> {
         let (deleted, faults) = (Arc::clone(&self.deleted), Arc::clone(&self.faults));
         let (requests, inner) = (Arc::clone(&self.requests), Arc::clone(&self.inner));
-        let (gates, latency) = (Arc::clone(&self.gates), Arc::clone(&self.latency));
+        let (gates, latency, states) = (Arc::clone(&self.gates), Arc::clone(&self.latency), Arc::clone(&self.states));
         let delete = move |path: object_store::Result<Path>| {
             let (deleted, faults, latency) = (Arc::clone(&deleted), Arc::clone(&faults), Arc::clone(&latency));
+            let states = Arc::clone(&states);
             let (requests, inner, gates) = (Arc::clone(&requests), Arc::clone(&inner), Arc::clone(&gates));
             async move {
                 let path = path?;
@@ -638,6 +737,7 @@ impl ObjectStore for FaultyStore {
                 check(&faults, Op::Delete, &path)?;
                 if fate != Fate::Fails {
                     inner.delete(&path).await?;
+                    states.add(path.as_ref());
                 }
                 if fate == Fate::Works { Ok(path) } else { Err(injected(path.as_ref())) }
             }
@@ -665,7 +765,11 @@ impl ObjectStore for FaultyStore {
                 Ok(()) => {
                     let hidden = hidden.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
                     let shown = move |o: &ObjectMeta| hidden.as_ref().is_none_or(|h| !h(o.location.as_ref()));
-                    let listed: Vec<_> = inner.list(Some(&prefix)).try_filter(|o| ready(shown(o))).collect().await;
+                    let mut listed: Vec<_> = inner.list(Some(&prefix)).try_filter(|o| ready(shown(o))).collect().await;
+                    if latency.is_random() {
+                        // A drop deletes in this order, and the names have a UUID, which the seed doesn't decide.
+                        listed.sort_by_key(|o| o.as_ref().ok().map(|o| o.last_modified));
+                    }
                     let no_e_tags = no_e_tags.load(Ordering::SeqCst);
                     let e_tag = move |o: ObjectMeta| ObjectMeta { e_tag: o.e_tag.filter(|_| !no_e_tags), ..o };
                     futures::stream::iter(listed).map_ok(e_tag).boxed()
@@ -1007,9 +1111,9 @@ pub(crate) fn reopen_remote(store: &Arc<FaultyStore>) -> Lake {
     Lake::with_storage(Storage::from_store(store.clone(), "memory://test").into_remote(), "memory://test/wh")
 }
 
-/// Like [`reopen`], with `timelake_commit_queue=off`.
-pub(crate) fn reopen_without_queue(store: &Arc<FaultyStore>) -> Lake {
-    let storage = Storage::from_store(store.clone(), "memory://test").without_commit_queue();
+/// Like [`reopen`], with `timelake_commit_queue=<queue>`.
+pub(crate) fn reopen_with_queue(store: &Arc<FaultyStore>, queue: CommitQueue) -> Lake {
+    let storage = Storage::from_store(store.clone(), "memory://test").queue_commits(queue);
     Lake::with_storage(storage, "memory://test/wh")
 }
 
