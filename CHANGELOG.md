@@ -51,6 +51,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   they plan a condition, plan a query, and go down a plan, each with the stack that it needs.
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
   compares every row with what was sent. One case lets a writer wait while another commits 150 times.
+- Benchmarks: `timebench backfill` measures loading history into a live table and bringing its rollups up to date: time,
+  requests, bytes, and memory of each phase, the latency of live appends meanwhile, and why rows were written again (#679).
 - Storage option `timelake_request_rate`: when the store throttles (429 or 503), all requests of the lake slow down, and
   speed up again once it stops. Those for the metadata of tables go first, so commits don't wait behind the
   reads of a scan. `adaptive` by default; a number is a cap, `off` turns it off.
