@@ -540,12 +540,7 @@ impl Rules {
         }
         let before = known.state.whole.clone();
         let mut found = Found::default();
-        // The rows of parts say themselves where they belong, and only the next ones do.
-        let has_seen = || self.has_seen.each_ref().map(|seen| seen.load(Ordering::SeqCst)) == [true, false];
-        let begins = part == WHOLE
-            && self.has_begun.load(Ordering::SeqCst)
-            && has_seen()
-            && !in_force.readings.iter().any(|rule| before.made.contains_key(&*rule.name));
+        let begins = self.begins(part, &in_force, &before);
         if in_force.differs_from(&before) {
             if known.state == State::default() {
                 // Nobody has looked at anything. That alone is no reason to store something.
@@ -576,6 +571,15 @@ impl Rules {
         Ok(Read { known, in_force, before, found })
     }
 
+    /// Whether nobody has looked at rows of `part` before `in_force` does, which came while this process ran: the newest
+    /// row of each series is judged then. The rows of parts say themselves where they belong, and only the next ones do.
+    fn begins(&self, part: &str, in_force: &InForce, before: &Whole) -> bool {
+        part == WHOLE
+            && self.has_begun.load(Ordering::SeqCst)
+            && self.has_seen.each_ref().map(|seen| seen.load(Ordering::SeqCst)) == [true, false]
+            && !in_force.readings.iter().any(|rule| before.made.contains_key(&*rule.name))
+    }
+
     /// Whether [`Self::prepare`] has something to do for `part`.
     pub(crate) fn is_unprepared(&self, part: &str) -> bool {
         self.in_force().readings.iter().any(|rule| rule.only_while.is_some()) && !lock(&self.prepared).contains(part)
@@ -585,8 +589,11 @@ impl Rules {
     /// table: if it ended after it had added them, nobody could tell them from what was there before, and the
     /// conditions of `while` are about that.
     pub(crate) async fn prepare(&self, part: &str) -> Result<(), AppendError> {
+        self.has_seen[usize::from(part != WHOLE)].store(true, Ordering::SeqCst);
         let mut refused = 0;
         loop {
+            // The look at the clock would read the same file and do the same work. Only that: a state's file is created
+            // once, and events with a known batch id aren't written again.
             let held = self.journal.hold(part).await;
             let mut known = self.journal.read(part).await?;
             if known.state != State::default() {
@@ -594,11 +601,13 @@ impl Rules {
                 break;
             }
             let (in_force, mut found) = (self.in_force(), Found::default());
+            // Nobody else judges the newest rows once this state is there.
+            let begins = self.begins(part, &in_force, &known.state.whole);
             in_force.sign(&mut known.state, false);
-            let gated: Vec<_> = in_force.readings.iter().filter(|rule| rule.only_while.is_some()).collect();
+            let first: Vec<_> = in_force.readings.iter().filter(|rule| begins || rule.only_while.is_some()).collect();
             let (now, state) = (Utc::now().timestamp_micros(), &mut known.state);
-            Box::pin(self.look_at_newest(&in_force, &gated, (part, &[], false), state, now, &mut found)).await?;
-            drop(gated);
+            Box::pin(self.look_at_newest(&in_force, &first, (part, &[], begins), state, now, &mut found)).await?;
+            drop(first);
             let events = self.finish(&in_force, part, &mut known.state, &mut found).map_err(timelake::Error::from)?;
             let is_stored = self.journal.write(part, known, events).await?;
             drop(held);

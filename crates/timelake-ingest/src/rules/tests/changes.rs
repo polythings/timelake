@@ -910,6 +910,49 @@ async fn the_first_rule_that_looks_at_rows_judges_the_newest_ones() {
     }
 }
 
+/// Whoever gets to the first rules about rows first, the newest row of a series that sends nothing more is judged: the
+/// clock, a commit without a row of it, or the clock between the append of such a commit and the rules' look at it.
+#[tokio::test]
+async fn the_first_rules_judge_the_newest_rows_whoever_comes_first() {
+    let on = json!({"per": ["site"], "where": "device = 'switch'", "when": "value = 1"});
+    let not_the_switch = "device <> 'switch'";
+    let low = json!({"name": "low", "where": not_the_switch, "range": {"column": "value", "min": 50}});
+    let gated = json!({"name": "gated", "where": not_the_switch, "range": {"column": "value", "min": 50}, "while": on});
+    for rules in [json!([low]), json!([gated]), json!([low, gated])] {
+        for first in ["the clock", "a commit", "the clock within a commit"] {
+            let mut one = Alone::new("{name: silent, missing_data: {after: 100000d}}").await;
+            one.commit(&[row(1, "switch", 1.0), row(2, "a", 10.0), row(2, "b", 90.0)]).await;
+            one.kind.set(&json!({"rules": rules}).to_string()).await;
+            let next = [row(3, "b", 10.0), row(5, "b", 90.0), row(5, "c", 90.0)];
+            if first == "the clock within a commit" {
+                let process = &one.kind.rules;
+                if process.is_unprepared(WHOLE) {
+                    process.prepare(WHOLE).await.unwrap();
+                }
+                let rows = one.kind.rows(&next);
+                let options = AppendOptions { batch_id: Some("next".into()), ..AppendOptions::default() };
+                one.kind.table.append(&rows, options).await.unwrap();
+                process.look_around(false).await.unwrap();
+                process.watch(WHOLE, &rows, &["next".into()]).await.unwrap();
+                process.publish(WHOLE).await.unwrap();
+            } else {
+                if first == "the clock" {
+                    one.settle().await;
+                }
+                one.commit(&next).await;
+            }
+            one.settle().await;
+            let events = one.new_events();
+            for rule in rules.as_array().unwrap() {
+                let expected = format!("{} x/a raised change", rule["name"].as_str().unwrap());
+                let found = events.iter().filter(|event| **event == expected).count();
+                assert_eq!(found, 1, "{first} first: {events:?}");
+            }
+            assert!(!events.iter().any(|event| event.contains("x/a cleared")), "{first} first: {events:?}");
+        }
+    }
+}
+
 /// Whoever can't read a rule set, or a setting, doesn't know what it says. So nothing ends by it, and nobody goes by
 /// other limits instead.
 #[tokio::test]
@@ -1050,6 +1093,8 @@ async fn a_change_needs_no_index() {
 
 /// Somebody else gets to the state at every step of whoever stores the first one, also between the state and its events:
 /// the clock of the same process, or another process with rows. The first state is stored once, and never over a newer one.
+/// That is so without the lock, too, since the store creates each file once. The lock saves the clock's work: it adds no
+/// request as long as the first one isn't done.
 #[tokio::test]
 async fn the_first_state_is_stored_once_and_replaces_none() {
     for is_other in [false, true] {
@@ -1094,9 +1139,11 @@ async fn the_first_state_is_stored_once_and_replaces_none() {
                 work.await.unwrap();
                 other.publish(WHOLE).await.unwrap();
             } else {
-                // It gets as far as the first one lets it.
+                // It doesn't get to the store before the first one is done, and then comes before the events are told.
+                let waiting = gate.waiting.load(Ordering::SeqCst);
                 let mut clock = std::pin::pin!(rules.look_at_clock(WHOLE, i64::MIN));
                 assert!(tokio::time::timeout(Duration::from_millis(5), &mut clock).await.is_err());
+                assert_eq!(gate.waiting.load(Ordering::SeqCst), waiting, "at step {steps}");
                 gate.permits.store(1_000, Ordering::SeqCst);
                 let (work, clock) = tokio::join!(work, clock);
                 work.and(clock).unwrap();

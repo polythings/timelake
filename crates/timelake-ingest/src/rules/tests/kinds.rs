@@ -115,6 +115,9 @@ impl Kind {
     pub(super) async fn commit(&self, id: &str, rows: &[Row]) {
         let options = AppendOptions { batch_id: Some(id.into()), ..AppendOptions::default() };
         let rows = self.rows(rows);
+        if self.rules.is_unprepared(WHOLE) {
+            self.rules.prepare(WHOLE).await.unwrap();
+        }
         self.table.append(&rows, options).await.unwrap();
         self.rules.watch(WHOLE, &rows, &[id.into()]).await.unwrap();
         self.rules.publish(WHOLE).await.unwrap();
