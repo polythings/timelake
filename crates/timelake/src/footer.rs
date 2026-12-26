@@ -13,6 +13,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use object_store::ObjectStore;
 use parquet::basic::Type;
 use parquet::errors::Result as ParquetResult;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
@@ -104,8 +105,14 @@ impl DecodedFooter {
 }
 
 /// The footer of `file`, a data file of `table`, as a scan may use it, from the lake's cache or the store: first the file's
-/// last `prefetch` bytes ([`PREFETCH`] unless given), then the rest of a larger footer.
-pub(crate) async fn read(table: &Table, file: &LiveEntry, prefetch: Option<usize>) -> Result<DecodedFooter> {
+/// last `prefetch` bytes ([`PREFETCH`] unless given), then the rest of a larger footer. A scan gives the `store` that it
+/// reads through.
+pub(crate) async fn read(
+    table: &Table,
+    file: &LiveEntry,
+    prefetch: Option<usize>,
+    store: Option<Arc<dyn ObjectStore>>,
+) -> Result<DecodedFooter> {
     let (cache, columns) = (&table.lake().caches().metadata, table.file_columns());
     let (uri, size) = (file.data_file.file_path(), file.data_file.file_size_in_bytes());
     let encoded = match cache.get(uri) {
@@ -119,7 +126,7 @@ pub(crate) async fn read(table: &Table, file: &LiveEntry, prefetch: Option<usize
     let decoded = encoded.and_then(|bytes| Some((footer::decode(&bytes, PageIndexPolicy::Optional).ok()?, bytes)));
     let footer = match decoded {
         Some((metadata, bytes)) => DecodedFooter::new(metadata, Some(bytes), file, columns)?,
-        None => DecodedFooter::new(fetch_once(table.lake(), uri, size, prefetch).await?, None, file, columns)?,
+        None => DecodedFooter::new(fetch_once(table.lake(), uri, size, prefetch, store).await?, None, file, columns)?,
     };
     cache.insert(uri.to_string(), MetadataFile::Footer(footer.clone()));
     Ok(footer)
@@ -131,7 +138,7 @@ pub(crate) async fn encoded(lake: &Lake, uri: &str, size: u64) -> Result<Bytes> 
         Some(MetadataFile::EncodedFooter(bytes)) => Ok(bytes),
         Some(MetadataFile::Footer(footer)) => footer.encoded(),
         _ => {
-            let bytes = encode(&fetch_once(lake, uri, size, None).await?)?;
+            let bytes = encode(&fetch_once(lake, uri, size, None, None).await?)?;
             keep_encoded(lake, uri.to_string(), bytes.clone());
             Ok(bytes)
         }
@@ -199,17 +206,33 @@ fn encode(metadata: &ParquetMetaData) -> Result<Bytes> {
 }
 
 /// Like [`fetch`], once for all who need the footer at the same time.
-async fn fetch_once(lake: &Lake, uri: &str, size: u64, prefetch: Option<usize>) -> Result<ParquetMetaData> {
+async fn fetch_once(
+    lake: &Lake,
+    uri: &str,
+    size: u64,
+    prefetch: Option<usize>,
+    store: Option<Arc<dyn ObjectStore>>,
+) -> Result<ParquetMetaData> {
     let load = || {
-        let (lake, uri) = (lake.clone(), uri.to_string());
-        async move { Ok(Arc::new(fetch(&lake, &uri, size, prefetch).await?)) }
+        let (lake, uri, store) = (lake.clone(), uri.to_string(), store.clone());
+        async move { Ok(Arc::new(fetch(&lake, &uri, size, prefetch, store).await?)) }
     };
     let (_, footer) = lake.caches().loading.footers.load(&uri.to_string(), load).await?;
     Ok(Arc::unwrap_or_clone(footer))
 }
 
-async fn fetch(lake: &Lake, uri: &str, size: u64, prefetch: Option<usize>) -> Result<ParquetMetaData> {
-    let mut reader = lake.storage().parquet_file(uri, size)?;
+async fn fetch(
+    lake: &Lake,
+    uri: &str,
+    size: u64,
+    prefetch: Option<usize>,
+    store: Option<Arc<dyn ObjectStore>>,
+) -> Result<ParquetMetaData> {
+    let storage = lake.storage();
+    let mut reader = match store {
+        Some(store) => storage.parquet_file_in(store, uri, size)?,
+        None => storage.parquet_file(uri, size)?,
+    };
     let prefetch = prefetch.unwrap_or(usize::try_from(PREFETCH).expect("64 KiB fits a usize"));
     let metadata = ParquetMetaDataReader::new()
         .with_page_index_policy(PageIndexPolicy::Optional)
@@ -286,7 +309,7 @@ mod tests {
                 footer::decode(&carried.clone().into(), PageIndexPolicy::Optional).unwrap();
                 assert_eq!(
                     carried,
-                    encode(&fetch(&fresh, uri, size, None).await.unwrap()).unwrap(),
+                    encode(&fetch(&fresh, uri, size, None, None).await.unwrap()).unwrap(),
                     "nested: {nested}, renamed: {renamed}"
                 );
             }

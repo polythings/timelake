@@ -35,6 +35,7 @@ pub(super) const FILES_OPENED: &str = "data_files_opened";
 #[derive(Debug)]
 pub(super) struct ScanFiles {
     files: DefaultParquetFileReaderFactory,
+    store: Arc<dyn ObjectStore>,
     /// The columns that the scan uses, by name.
     used: HashSet<String>,
     footers: Mutex<HashMap<Path, Arc<ParquetMetaData>>>,
@@ -44,8 +45,8 @@ pub(super) struct ScanFiles {
 impl ScanFiles {
     /// For a scan that uses the columns `used`, those of its filters and of the table's key included.
     pub(super) fn new(store: Arc<dyn ObjectStore>, used: HashSet<String>) -> Self {
-        let files = DefaultParquetFileReaderFactory::new(store);
-        Self { files, used, footers: Mutex::default(), opened: Arc::default() }
+        let files = DefaultParquetFileReaderFactory::new(store.clone());
+        Self { files, store, used, footers: Mutex::default(), opened: Arc::default() }
     }
 
     /// Gets the footers of `files`, data files of `table`, all at once: before planning, which prunes with them, and
@@ -62,7 +63,7 @@ impl ScanFiles {
         let mut missing = paths.collect::<Result<Vec<_>>>()?;
         missing.retain(|(path, _)| self.footer(path).is_none());
         let reads = missing.into_iter().map(|(path, file)| async move {
-            let footer = footer::read(table, file, prefetch).await?;
+            let footer = footer::read(table, file, prefetch, Some(self.store.clone())).await?;
             footer.check_known(&self.used, file.data_file.file_path())?;
             Ok::<_, Error>((path, Arc::clone(footer.metadata())))
         });

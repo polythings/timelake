@@ -310,7 +310,7 @@ pub(crate) async fn sure_readings(
     }
     let footers = files.iter().map(|f| async move {
         let named = contract.names_key_order(f.data_file.sort_order_id());
-        if named { footer::read(table, f, None).await.map(Some) } else { Ok(None) }
+        if named { footer::read(table, f, None, None).await.map(Some) } else { Ok(None) }
     });
     let footers = futures::future::try_join_all(footers).await?;
     for ((rows, f), footer) in rows.iter_mut().zip(files).zip(footers) {

@@ -41,7 +41,7 @@ use tokio::io::AsyncWriteExt;
 use url::Url;
 
 pub use crate::block_cache::CacheStats;
-use crate::block_cache::{CacheConfig, Cached, CachedStore};
+use crate::block_cache::{CacheConfig, Cached, CachedForScan, CachedStore};
 use crate::error::{Error, Result};
 use crate::rate_limit::RequestRate;
 pub use crate::requests::RequestStats;
@@ -209,6 +209,8 @@ pub const CACHE_OPTION: &str = "timelake_cache";
 pub const CACHE_DIR_OPTION: &str = "timelake_cache_dir";
 /// Storage option: the memory cache's budget in bytes (default 256 MiB).
 pub const CACHE_MEMORY_BYTES_OPTION: &str = "timelake_cache_memory_bytes";
+/// Storage option: the most that one scan uses through the cache, in bytes (default: half of the larger budget).
+pub const CACHE_SCAN_BYTES_OPTION: &str = "timelake_cache_scan_bytes";
 /// Storage option: the disk cache's budget in bytes (default 4 GiB).
 pub const CACHE_DISK_BYTES_OPTION: &str = "timelake_cache_disk_bytes";
 /// Storage option: the cache's block size in bytes (default 1 MiB, at least 4 KiB).
@@ -719,7 +721,20 @@ impl Storage {
 
     /// The Parquet file at `uri`, of `size` bytes, for parquet's async reader.
     pub(crate) fn parquet_file(&self, uri: &str, size: u64) -> Result<ParquetFile> {
-        Ok(ParquetFile { store: self.store.clone(), path: self.path(uri)?, size })
+        self.parquet_file_in(self.store.clone(), uri, size)
+    }
+
+    /// The same, read through `store`, one of [`Self::for_scan`].
+    pub(crate) fn parquet_file_in(&self, store: Arc<dyn ObjectStore>, uri: &str, size: u64) -> Result<ParquetFile> {
+        Ok(ParquetFile { store, path: self.path(uri)?, size })
+    }
+
+    /// The store as one scan reads it, which may put no more than its share into the block cache.
+    pub(crate) fn for_scan(&self) -> Arc<dyn ObjectStore> {
+        match &self.cache {
+            Some(cache) => Arc::new(CachedForScan::new(cache.clone())),
+            None => self.store.clone(),
+        }
     }
 
     /// Reads a whole object.
@@ -1544,6 +1559,9 @@ fn cache_config(options: &mut HashMap<String, String>, scheme: &str) -> Result<O
         return Err(Error::config(format!("{CACHE_BLOCK_BYTES_OPTION} must be at least {MIN_CACHE_BLOCK_BYTES}")));
     }
     let request = take_bytes(options, CACHE_REQUEST_BYTES_OPTION, DEFAULT_CACHE_REQUEST_BYTES)?;
+    let limited = options.contains_key(CACHE_SCAN_BYTES_OPTION);
+    let scan = take_bytes(options, CACHE_SCAN_BYTES_OPTION, 0)?;
+    let gap = take_bytes(options, "timelake_cache_gap_bytes", 1 << 20)?;
     let dir = options.remove(CACHE_DIR_OPTION).map(PathBuf::from);
     // On by default where each request is a round trip.
     let remote = !matches!(scheme, "file" | "memory");
@@ -1561,7 +1579,8 @@ fn cache_config(options: &mut HashMap<String, String>, scheme: &str) -> Result<O
     } else {
         None
     };
-    Ok(Some(CacheConfig { block, request, memory, disk }))
+    let budget = disk.as_ref().map_or(memory, |(_, disk)| memory.max(*disk));
+    Ok(Some(CacheConfig { block, request, memory, scan: if limited { scan } else { budget / 2 }, gap, disk }))
 }
 
 /// The names in the directory `dir` that start with `prefix`; none if there is no such directory.

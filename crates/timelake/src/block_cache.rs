@@ -25,6 +25,9 @@ use object_store::{
 };
 use serde::{Deserialize, Serialize};
 
+mod scan;
+pub(crate) use scan::CachedForScan;
+
 /// What the cache holds and where.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CacheConfig {
@@ -34,6 +37,10 @@ pub(crate) struct CacheConfig {
     pub request: u64,
     /// Memory budget in bytes.
     pub memory: u64,
+    /// The most that one scan uses through the cache, in bytes (see [`CachedForScan`]).
+    pub scan: u64,
+    /// Ranges that a scan reads past the cache go into one request if they are at most this many bytes apart.
+    pub gap: u64,
     /// The disk cache: its directory and budget in bytes.
     pub disk: Option<(PathBuf, u64)>,
 }
@@ -171,6 +178,13 @@ impl CachedStore {
         size.saturating_sub(index * self.config.block).min(self.config.block)
     }
 
+    /// The last block of an object of `size` bytes if it has at most half a block: fetched along with the one before, as a
+    /// request of its own costs more than so few bytes.
+    fn short_end(&self, size: u64) -> Option<u64> {
+        let last = size.checked_sub(1)? / self.config.block;
+        (self.block_len(last, size) <= self.config.block / 2).then_some(last)
+    }
+
     /// Stores `bytes`, which start at block `first` of the object, as blocks: whole ones, and the
     /// last one when it ends the object.
     fn store_blocks(&self, location: &Path, info: &ObjectInfo, first: u64, bytes: &Bytes) {
@@ -246,10 +260,7 @@ impl CachedStore {
     ) -> object_store::Result<(Option<ObjectInfo>, Vec<Bytes>)> {
         let block = self.config.block;
         let mut info = self.info(location).await;
-        let mut indices: Vec<u64> =
-            ranges.iter().filter(|r| r.end > r.start).flat_map(|r| r.start / block..=(r.end - 1) / block).collect();
-        indices.sort_unstable();
-        indices.dedup();
+        let mut indices = self.blocks_of(ranges);
         if let Some(i) = &info {
             let last = i.size.div_ceil(block);
             indices.retain(|&b| b < last);
@@ -257,7 +268,7 @@ impl CachedStore {
         let mut blocks: BTreeMap<u64, Bytes> = BTreeMap::new();
         let on_disk = self.read_memory(location, &indices, &mut blocks);
         let missing = self.read_disk(location, info.as_ref(), on_disk, &mut blocks).await;
-        let waits = self.fetches(location, missing);
+        let waits = self.fetches(location, missing, info.as_ref().and_then(|info| self.short_end(info.size)));
         // The runs are fetched at the same time, not one after another.
         let fetched = futures::future::try_join_all(waits.into_iter().map(|(b, f)| f.map(move |r| r.map(|v| (b, v)))))
             .await
@@ -273,7 +284,7 @@ impl CachedStore {
 
     /// The fetches that bring blocks `missing` of an object: those another read already started,
     /// so a block isn't fetched twice, and a GET of each run of the others.
-    fn fetches(self: &Arc<Self>, location: &Path, mut missing: Vec<u64>) -> Vec<(u64, Fetch)> {
+    fn fetches(self: &Arc<Self>, location: &Path, mut missing: Vec<u64>, short_end: Option<u64>) -> Vec<(u64, Fetch)> {
         let mut waits: Vec<(u64, Fetch)> = vec![];
         let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
         missing.retain(|&b| match inflight.get(&(location.clone(), b)) {
@@ -285,7 +296,7 @@ impl CachedStore {
         });
         let block = self.config.block;
         let max_blocks = if self.config.request == 0 { u64::MAX } else { (self.config.request / block).max(1) };
-        for run in runs(&missing, max_blocks) {
+        for run in runs(&missing, max_blocks, short_end) {
             // A task of its own, so the GET runs to its end and its blocks are stored even if
             // every read waiting for it is dropped (a LIMIT, a timeout).
             let task = tokio::spawn(self.clone().fetch_run(location.clone(), run.clone()));
@@ -389,12 +400,12 @@ impl CachedStore {
     }
 }
 
-/// Runs of consecutive block numbers, each at most `max_blocks` long.
-fn runs(sorted: &[u64], max_blocks: u64) -> Vec<Range<u64>> {
+/// Runs of consecutive block numbers, each at most `max_blocks` long, but for `short_end`, which goes with the one before.
+fn runs(sorted: &[u64], max_blocks: u64, short_end: Option<u64>) -> Vec<Range<u64>> {
     let mut out: Vec<Range<u64>> = vec![];
     for &b in sorted {
         match out.last_mut() {
-            Some(r) if r.end == b && r.end - r.start < max_blocks => r.end += 1,
+            Some(r) if r.end == b && (r.end - r.start < max_blocks || short_end == Some(b)) => r.end += 1,
             _ => out.push(b..b + 1),
         }
     }
@@ -628,6 +639,11 @@ impl MemoryBlocks {
         Some(bytes)
     }
 
+    /// Whether a block is there, without counting that as a use of it.
+    fn contains(&self, location: &Path, index: u64) -> bool {
+        self.objects.get(location).is_some_and(|blocks| blocks.contains_key(&index))
+    }
+
     fn insert(&mut self, location: &Path, index: u64, bytes: Bytes) {
         let len = bytes.len() as u64;
         if len > self.budget {
@@ -844,8 +860,14 @@ mod tests {
 
     /// A cache over `store`, with blocks of 4 KiB, and a disk cache in `dir` if given.
     fn cached(store: &Arc<FaultyStore>, dir: Option<&std::path::Path>) -> Cached {
-        let config =
-            CacheConfig { block: BLOCK, request: 0, memory: 1 << 20, disk: dir.map(|d| (d.to_path_buf(), 1 << 20)) };
+        let config = CacheConfig {
+            block: BLOCK,
+            request: 0,
+            memory: 1 << 20,
+            scan: 1 << 19,
+            gap: 1 << 20,
+            disk: dir.map(|d| (d.to_path_buf(), 1 << 20)),
+        };
         Cached(Arc::new(CachedStore::new(store.clone(), "memory://".into(), config)))
     }
 
@@ -1058,8 +1080,10 @@ mod tests {
 
     #[test]
     fn runs_and_slices() {
-        assert_eq!(runs(&[1, 2, 3, 5, 7, 8], u64::MAX), vec![1..4, 5..6, 7..9]);
-        assert_eq!(runs(&[1, 2, 3, 4, 5, 7], 2), vec![1..3, 3..5, 5..6, 7..8], "split at two blocks");
+        assert_eq!(runs(&[1, 2, 3, 5, 7, 8], u64::MAX, None), vec![1..4, 5..6, 7..9]);
+        assert_eq!(runs(&[1, 2, 3, 4, 5, 7], 2, None), vec![1..3, 3..5, 5..6, 7..8], "split at two blocks");
+        assert_eq!(runs(&[1, 2, 3, 4], 1, Some(4)), vec![1..2, 2..3, 3..5], "a short end goes with the one before");
+        assert_eq!(runs(&[1, 2, 4], 1, Some(4)), vec![1..2, 2..3, 4..5]);
         let blocks: BTreeMap<u64, Bytes> =
             [(0, Bytes::from_static(b"abcd")), (1, Bytes::from_static(b"efgh")), (2, Bytes::from_static(b"ij"))].into();
         assert_eq!(slice(&blocks, 4, 2..9), "cdefghi");

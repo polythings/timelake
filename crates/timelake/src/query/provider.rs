@@ -274,7 +274,7 @@ impl<'a> Scan<'a> {
     ) -> DfResult<Self> {
         let url = ObjectStoreUrl::parse(table.lake().storage().url())?;
         let used = used_columns(table, state, projection, filters);
-        let opened = Arc::new(ScanFiles::new(state.runtime_env().object_store(&url)?, used));
+        let opened = Arc::new(ScanFiles::new(table.lake().storage().for_scan(), used));
         Ok(Self { table, state, projection, filters, url, opened, counters: PlanCounters::default() })
     }
 
