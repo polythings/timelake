@@ -290,7 +290,7 @@ A device with a wrong clock can send a time that is years ahead. If such a row w
 
 **If the [processors need every record of a batch](#processors), this limit doesn’t apply**, since one wrong clock would reject the records of all other devices in the batch. The log says so when the pipeline opens. A limit that you set for the table applies there, too, and then the whole batch is one dead letter. To leave out only such rows, filter them in the first processor: `SELECT * FROM batch WHERE time < now() + INTERVAL '1 day'`.
 
-**If your data is ahead of the clock, as forecasts are, change the limit.** It is a setting of the output table, and the pipeline follows it from its next commit on. What the table says counts instead of the day, whether it is less, more, or `off` for no limit:
+**If your data is ahead of the clock, as forecasts are, change the limit.** It is a setting of the output table, and the pipeline follows it from its next commit on. If it refuses every record of its batches, it looks at the table again after each of them. What the table says counts instead of the day, whether it is less, more, or `off` for no limit:
 
 ```bash
 timelake alter iot.forecasts --set max-time-ahead=30d

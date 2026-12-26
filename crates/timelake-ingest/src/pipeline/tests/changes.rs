@@ -298,7 +298,7 @@ async fn a_pipeline_has_a_limit_for_times_unless_the_table_says_another() {
         let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
         if setting.is_some() {
             set_max_time_ahead(&dir, setting).await;
-            commit(&pipeline, ndjson(&[bad.clone()])).await;
+            commit(&pipeline, ndjson(&[record("a", 0)])).await;
         }
         let before = pipeline.stats();
         let records = [record("a", 1), ahead(23), ahead(25), from_the_future("b"), bad.clone()];
@@ -311,6 +311,19 @@ async fn a_pipeline_has_a_limit_for_times_unless_the_table_says_another() {
         assert_eq!(counted, (all, all - 1), "{setting:?}");
         pipeline.close(LONG).await.unwrap();
     }
+}
+
+/// A pipeline of which every record is refused commits nothing to the table, and still sees that the limit has changed.
+#[tokio::test]
+async fn a_new_limit_for_times_counts_also_if_no_record_was_stored_before() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
+    let mut stored = async || commit(&pipeline, ndjson(&[from_the_future("a")])).await.rows;
+    assert_eq!(stored().await, 0);
+    set_max_time_ahead(&dir, Some("off")).await;
+    // The first one is read before the pipeline looks at the table again.
+    assert_eq!([stored().await, stored().await], [0, 1]);
+    pipeline.close(LONG).await.unwrap();
 }
 
 /// If the processors need every record of a batch, one that is too far ahead would take the others with it. So only a limit

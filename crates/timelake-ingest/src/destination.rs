@@ -80,7 +80,10 @@ pub(crate) trait Destination: fmt::Debug + Send + Sync {
     /// others: its append had other parts, too, or the table's history doesn't have that commit any more.
     async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError>;
 
-    /// The table as the last append left it, if this is one.
+    /// Finds out what others have changed in the table since the last append. If that fails, the next append does.
+    async fn look_again(&self) {}
+
+    /// The table as this was last seen, if it is one.
     fn table(&self) -> Option<Table>;
 }
 
@@ -217,6 +220,10 @@ impl Destination for LakeTable {
             // The snapshot may have expired since, with its files.
             Err(e) => Err(self.judge(e, &[]).await),
         }
+    }
+
+    async fn look_again(&self) {
+        let _ = self.newest().await;
     }
 
     fn table(&self) -> Option<Table> {
