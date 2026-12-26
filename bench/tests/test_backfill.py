@@ -49,6 +49,9 @@ def test_latencies_are_those_of_the_span() -> None:
     assert (during["appends"], during["p50_s"], during["max_s"]) == (2, 0.2, 0.3)
     assert (during["rows_rewritten"], during["rollup_rows"], during["seconds"]) == (7, 4, [0.1, 0.3])
     assert during["slowest"] == appends[2]._asdict()
+    assert during["maintenance_failed"] == 0
+    failed = backfill.latencies([Appended(1, 60, error="lost"), Appended(2, 60, error="lost")], 1.0, 3.0)
+    assert (failed["maintenance_failed"], failed["maintenance_errors"]) == (2, ["lost"])
     assert backfill.latencies(appends, 4.0, 5.0) == {"appends": 0}
 
 

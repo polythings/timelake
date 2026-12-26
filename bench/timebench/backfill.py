@@ -492,6 +492,8 @@ class Appended(NamedTuple):
     rollup_rows: int = 0
     commit_s: float = 0
     maintain_s: float = 0
+    error: str = ""
+    """Why its maintenance failed, if it did."""
 
 
 @dataclass
@@ -513,7 +515,12 @@ class Live:
     def finish(self) -> list[Appended]:
         """Stops it, and returns its appends."""
         self.stop.set()
-        out = self.results.get(timeout=300)
+        while self.process.is_alive() and self.results.empty():
+            self.process.join(0.05)
+        if self.results.empty() and self.process.exitcode:
+            msg = f"the live appends ended with {self.process.exitcode}"
+            raise RuntimeError(msg)
+        out = self.results.get(timeout=10)
         self.process.join()
         return out
 
@@ -530,13 +537,12 @@ def append_live(setup: Setup, stop: Event, results: Queue[Any]) -> None:
         began, started = time.time(), time.monotonic()
         done = table.append(day.slice(len(out) % shape.per_day * series, series), maintain=maintain)
         took, commit = time.monotonic() - started, round(done["commit_ms"] / 1000, 4)
-        if "maintenance_error" in done:
-            raise RuntimeError(done["maintenance_error"])
         did = done.get("maintenance")
         counts = (
-            (did["rows_rewritten"], did["rollup_rows"], commit, round(did["seconds"], 4)) if did else (0, 0, commit)
+            (did["rows_rewritten"], did["rollup_rows"], commit, round(did["seconds"], 4)) if did else (0, 0, commit, 0)
         )
-        out.append(Appended(began, round(took, 4), *counts))
+        # The rows are in the table also if the maintenance after them failed.
+        out.append(Appended(began, round(took, 4), *counts, done.get("maintenance_error", "")))
         stop.wait(max(0.0, setup.pace - took))
     results.put(out)
 
@@ -561,6 +567,8 @@ def latencies(appends: Sequence[Appended], begin: float, end: float) -> dict[str
         "rows_rewritten": sum(a.rows_rewritten for a in chosen),
         "rollup_rows": sum(a.rollup_rows for a in chosen),
         "slowest": max(chosen, key=lambda a: a.seconds)._asdict(),
+        "maintenance_errors": sorted({a.error for a in chosen if a.error}),
+        "maintenance_failed": sum(bool(a.error) for a in chosen),
         "seconds": took,
     }
 
