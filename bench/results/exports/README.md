@@ -15,7 +15,8 @@ Each run has a file, and `-load` the run that made its tables. All are kept, als
 - 13:39: QuestDB. 14:39: TimescaleDB.
 - 15:38, 16:46, and 17:43: InfluxDB. With its defaults it ran out of memory twice while loading, after 57 of 73 commits. With `--wal-files-per-snapshot 100` it loaded
   the year, but the benchmark's own question for the newest row of the year was over its memory limit for queries, so no export began.
-  The benchmark asks only for the last reading now; the exports follow.
+  The benchmark asks only for the last reading now. 18:58: loaded and exported.
+  19:15: the same tables again with `--exec-mem-pool-size 50%`; the table below has this run.
 - 18:31 to 18:48: Timelake with other footer reads, a larger head, and other blocks, engine from main 9dc3d632b.
 
 **Timelake's three layouts** (c8gd.2xlarge, S3, 105.12 million rows; medians of three exports, every file right)
@@ -67,6 +68,7 @@ The requests per day and the price are calculated from the 24 measured appends. 
 | Parquet files, read by DuckDB | S3 | 0.71 / 0.97 s | 0.97 / 0.97 s | 1.86 / 2.63 s | 1,271 / 1,774 MB | 470 MB |
 | **Timelake** | S3 | 1.00 / 2.00 s | 1.03 / 1.12 s | 1.51 / 2.75 s | 728 / 982 MB | 448 MB |
 | TimescaleDB | its own, local disk | 1.11 / 1.10 s | 1.43 / 1.30 s | 31.20 / 23.50 s | 199 / 160 MB, without the server | 3,193 MB |
+| InfluxDB 3 Core | its own, local disk | 8.14 / 7.78 s | 7.76 / 7.85 s | 9.30 / 44.08 s | 226 / 186 MB, without the server | 1,154 MB |
 | Plain Iceberg, read by DuckDB | S3 | 2.28 / 2.24 s | 2.03 / 2.41 s | 3.03 / 3.89 s | 1,641 / 2,189 MB | 447 MB |
 | Lance, read by DuckDB | S3 | 2.42 / 2.57 s | 2.46 / 2.51 s | 11.80 / 12.87 s | 8,252 / 8,389 MB | 3,743 MB |
 
@@ -74,7 +76,9 @@ The requests per day and the price are calculated from the 24 measured appends. 
 - For the small customer, the lakes read as much as their whole table and more: DuckDB 448 MB of Timelake's, 450 MB of plain Iceberg, 470 MB of Parquet, and 2,744 MB of Lance; Timelake itself 582 to 585 MB. What the servers read isn't measured.
 - Lance's table takes about eight times the space of Timelake's.
 - TimescaleDB's table took 15,817 MB before its maintenance compressed it, and 3,193 MB afterwards.
-- InfluxDB 3 Core isn't in the table yet. With its defaults it ran out of memory on this machine of 16 GB; with `--wal-files-per-snapshot 100` it loaded the data.
+- InfluxDB 3 Core ran out of memory with its defaults on this machine of 16 GB; with `--wal-files-per-snapshot 100` it loaded the data.
+- Its row is from the run that also had `--exec-mem-pool-size 50%`. Without it, the export of the small customer to Parquet ended with an error, as did the queries beside the exports.
+  The other five exports were quicker then: 5.4 to 5.6 s for the small and the middle customer, 6.8 / 20.1 s for the largest. Whether that's the setting, or that the failed queries took no time from them, isn't known.
 - The time that loading and maintenance took is in the raw files. Plain Iceberg's maintenance by PyIceberg took 757 s.
 
 ## Why a small customer's export reads the whole table
