@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import http.server
+import socketserver
 import subprocess
 import sys
+import threading
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -12,13 +15,13 @@ import pyarrow as pa
 import pyarrow.dataset as pads
 import pyarrow.parquet as pq
 import pytest
-from stand_ins import ANSWERS, SQL, Influx
+from stand_ins import ANSWERS, SQL, Files, Influx, Postgres
 
 from timebench import export, harness
 from timebench.config import BenchConfig
 from timebench.exporters import Pieces, csv_batches, write_batches
 from timebench.results import MAINTAINED, read_jsonl
-from timebench.systems.influxdb3 import InfluxDB3
+from timebench.systems import systems
 from timebench.systems.timelake import Timelake
 from timebench.targets import Place, Target
 from timebench.worker import peak_mb
@@ -26,6 +29,7 @@ from timebench.workloads import tenants
 from timebench.workloads.tenants import CUSTOMERS, STEPS_PER_DAY, VALUES, Tenants
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 
@@ -154,14 +158,46 @@ def test_rows_that_a_server_sends_as_csv_become_parquet(config: BenchConfig, tmp
     assert pq.read_table(tmp_path / "rows.parquet").to_pydict() == {"device": ["d1", "", None], "value": [1.5, None, 2]}
 
 
+@pytest.fixture
+def servers(config: BenchConfig) -> Iterator[BenchConfig]:
+    """Settings that name stand-ins for the database servers."""
+    influx = Influx("grpc+tcp://127.0.0.1:0")
+    postgres = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Postgres)
+    files = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Files)
+    postgres.daemon_threads = True  # it doesn't wait for a client that is still connected
+    for server in (postgres, files):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield replace(
+        config,
+        timescaledb_dsn=f"postgresql://u@127.0.0.1:{postgres.server_address[1]}/d?sslmode=disable",
+        clickhouse_url=f"http://127.0.0.1:{files.server_address[1]}",
+        questdb_http=f"127.0.0.1:{files.server_address[1]}",
+        influxdb_url=f"http://127.0.0.1:{influx.port}",
+    )
+    influx.shutdown()
+    for server in (postgres, files):
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("kind", ["time", "text", "number"])
 @pytest.mark.parametrize("file_format", export.FORMATS)
-def test_exports_out_of_influxdb(config: BenchConfig, tmp_path: Path, file_format: str) -> None:
-    server = Influx("grpc+tcp://localhost:0")
-    state = {"url": f"http://localhost:{server.port}", "database": "bench"}
-    place = Place(Target("local"), "tenants", "influxdb3", config=config)
-    write = InfluxDB3.open_exporter("influxdb3", place, state)
+@pytest.mark.parametrize("name", ["clickhouse", "timescaledb", "questdb", "influxdb3"])
+def test_exports_out_of_servers(servers: BenchConfig, tmp_path: Path, name: str, file_format: str, kind: str) -> None:
+    """Against stand-ins: that the rows arrive whole, not that a real server takes the request."""
+    place = Place(Target("local"), "tenants", name, config=servers)
+    state = {"url": servers.influxdb_url, "database": "bench", "schema": "bench"}
+    system = systems()[name]
+    write = system.open_exporter(system.exporters[0], place, state)
     path = tmp_path / "rows"
-    write(SQL["time"], str(path), file_format)
-    server.shutdown()
-    kind = pads.CsvFileFormat() if file_format == "csv" else pads.ParquetFileFormat()
-    assert pads.dataset(path, ANSWERS["time"].schema, kind).to_table() == ANSWERS["time"]
+    write(SQL[kind], str(path), file_format)
+    file = pads.CsvFileFormat() if file_format == "csv" else pads.ParquetFileFormat()
+    assert pads.dataset(path, ANSWERS[kind].schema, file).to_table() == ANSWERS[kind]
+
+
+def test_the_servers_are_asked_for_zstd(servers: BenchConfig, tmp_path: Path) -> None:
+    for name in ("clickhouse", "questdb"):
+        place = Place(Target("local"), "tenants", name, config=servers)
+        write = systems()[name].open_exporter(name, place, {"database": "bench"})
+        write(SQL["text"], str(tmp_path / name), "parquet")
+        assert "zstd" in {v.lower() for v in Files.asked[-1].values()}

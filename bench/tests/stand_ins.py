@@ -1,18 +1,24 @@
-"""Stand-ins for the database servers, for ``test_clock.py``: they answer its queries, and nothing else.
+"""Stand-ins for the database servers: they answer the queries of ``SQL``, and nothing else.
 
-``python stand_ins.py`` serves PostgreSQL's protocol and InfluxDB's Arrow Flight, and prints their ports.
+``python stand_ins.py`` serves PostgreSQL's protocol and InfluxDB's Arrow Flight, and prints their ports. The files
+that ClickHouse and QuestDB make over HTTP are only for ``test_export.py``.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import http.server
+import io
 import json
 import socketserver
 import struct
 import threading
+import urllib.parse
 from typing import ClassVar, override
 
 import pyarrow as pa
+import pyarrow.csv as pacsv
+import pyarrow.parquet as pq
 from pyarrow import flight
 
 TIMES = [dt.datetime(2026, 1, 1, minute=m, tzinfo=dt.timezone.utc) for m in range(3)]
@@ -41,6 +47,16 @@ def answer_to(sql: str) -> pa.Table | None:
     return next((ANSWERS[kind] for kind, query in SQL.items() if query == sql), None)
 
 
+def file_of(answer: pa.Table, file_format: str) -> bytes:
+    """An answer as a file: ``parquet``, or ``csv`` with a header."""
+    out = io.BytesIO()
+    if file_format == "parquet":
+        pq.write_table(answer, out)
+    else:
+        pacsv.write_csv(answer, out)
+    return out.getvalue()
+
+
 class Postgres(socketserver.StreamRequestHandler):
     """As much of PostgreSQL's protocol as psycopg needs for a statement, with answers in the binary format."""
 
@@ -63,14 +79,34 @@ class Postgres(socketserver.StreamRequestHandler):
             body = self.rfile.read(self.number() - 4)
             if kind == b"P":
                 sql = body.split(b"\0")[1].decode()
-            self.reply(kind, answer_to(sql))
+            if kind == b"Q":
+                sql = body.rstrip(b"\0").decode()
+            if kind in {b"E", b"Q"} and sql.startswith("COPY ("):
+                self.copy(sql)
+                if kind == b"Q":
+                    self.send(b"Z", b"I")
+                continue
+            nothing = sql.endswith(" LIMIT 0")
+            answer = answer_to(sql.removesuffix(" LIMIT 0"))
+            self.reply(kind, answer.slice(0, 0) if answer and nothing else answer)
+
+    def copy(self, sql: str) -> None:
+        """Sends an answer as CSV, a few bytes at a time: a piece needn't end where a row does."""
+        answer = answer_to(sql.removeprefix("COPY (").removesuffix(") TO STDOUT (FORMAT csv, HEADER)"))
+        assert answer is not None, sql
+        rows = file_of(answer, "csv")
+        self.send(b"H", struct.pack("!bh", 0, answer.num_columns) + b"\0\0" * answer.num_columns)
+        for start in range(0, len(rows), 7):
+            self.send(b"d", rows[start : start + 7])
+        self.send(b"c")
+        self.send(b"C", f"COPY {answer.num_rows}\0".encode())
 
     def number(self) -> int:
         """Reads a message's length."""
         return struct.unpack("!i", self.rfile.read(4))[0]
 
     def reply(self, kind: bytes, answer: pa.Table | None) -> None:
-        """Answers one message; a statement sent by itself (``Q``) is a setting."""
+        """Answers one message; a statement sent by itself (``Q``) is a setting, or asks only for the columns."""
         match kind:
             case b"P":
                 self.send(b"1")
@@ -86,6 +122,9 @@ class Postgres(socketserver.StreamRequestHandler):
                     fields = b"".join(struct.pack("!i", len(v)) + v for v in values)
                     self.send(b"D", struct.pack("!h", len(values)) + fields)
                 self.send(b"C", f"SELECT {answer.num_rows}\0".encode())
+            case b"Q" if answer is not None:
+                self.describe(answer)
+                self.send(b"C", b"SELECT 0\0")
             case b"E" | b"Q":
                 self.send(b"C", b"SET\0")
         if kind in {b"S", b"Q"}:
@@ -124,6 +163,58 @@ class Influx(flight.FlightServerBase):
     @override
     def do_get(self, context: flight.ServerCallContext, ticket: flight.Ticket) -> flight.RecordBatchStream:
         return flight.RecordBatchStream(answer_to(json.loads(ticket.ticket)["sql_query"]))
+
+
+class Files(http.server.BaseHTTPRequestHandler):
+    """The files that ClickHouse and QuestDB make of a query, sent in chunks as they send them."""
+
+    protocol_version = "HTTP/1.1"
+    asked: ClassVar[list[dict[str, str]]] = []
+    """The parameters of every request for a file."""
+
+    @override
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+    @property
+    def parameters(self) -> dict[str, str]:
+        """What the address asks for."""
+        return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+
+    def do_GET(self) -> None:
+        """QuestDB's ``/exp``."""
+        assert self.path.startswith("/exp?")
+        self.file(self.parameters["query"], self.parameters["fmt"])
+
+    def do_POST(self) -> None:
+        """A statement to ClickHouse: what its client asks when it connects, or a query for a file."""
+        sql = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        if "version()" in sql:
+            self.chunks(b"26.8.28.14\tUTC\n")
+        elif "system.settings" in sql:
+            self.chunks(b"")
+        elif " AS check" in sql:
+            self.chunks(b"\x01\x01\x05check\x05UInt8\x01")
+        else:
+            query, _, file_format = sql.rpartition("\n FORMAT ")
+            self.file(query, {"Parquet": "parquet", "CSVWithNames": "csv"}[file_format])
+
+    def file(self, sql: str, file_format: str) -> None:
+        """Answers with the rows of a query."""
+        self.asked.append(self.parameters)
+        answer = answer_to(sql)
+        assert answer is not None, sql
+        self.chunks(file_of(answer, file_format))
+
+    def chunks(self, body: bytes) -> None:
+        """Sends a body whose length isn't said before."""
+        self.send_response(200)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        for start in range(0, len(body), 100):
+            piece = body[start : start + 100]
+            self.wfile.write(f"{len(piece):x}\r\n".encode() + piece + b"\r\n")
+        self.wfile.write(b"0\r\n\r\n")
 
 
 def main() -> None:

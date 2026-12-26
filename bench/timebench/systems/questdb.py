@@ -223,7 +223,7 @@ class QuestDB(System):
         def write(select: str, destination: str, file_format: str) -> None:
             asked = {"query": select, "fmt": file_format}
             if file_format == "parquet":
-                asked |= {"compression_codec": "zstd", "compression_level": "3"}
+                asked |= {"compression_codec": "ZSTD", "compression_level": "3"}
             url = f"http://{place.config.questdb_http}/exp?{urllib.parse.urlencode(asked)}"
             with urllib.request.urlopen(url) as answer:
                 write_bytes(place, destination, pieces_of(answer))

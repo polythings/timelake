@@ -320,7 +320,10 @@ The layout matters most, so it's a parameter:
 
 **Export:** `timebench export` writes all rows of the smallest, the 50th, and the largest customer to one Parquet file
 (zstd) and one CSV file on the target, each in a new process, three times (`--runs`). Timelake writes them with its own
-engine (`COPY (SELECT …) TO …`), and DuckDB from the same Iceberg tables. The time goes from the command until the file is
+engine (`COPY (SELECT …) TO …`), and DuckDB from the same Iceberg tables. DuckDB also exports out of plain Iceberg tables,
+Parquet files, and Lance. The database servers send the rows to a process on the same machine, which writes them on as they
+come: ClickHouse and QuestDB make the file themselves, TimescaleDB sends CSV, and InfluxDB Arrow batches. Peak memory is
+that of the process, so for a server it leaves the server's own out, and only lakes have requests to count. The time goes from the command until the file is
 there. The reader has been opened before. Beside the exports, the next reading of every device is appended every 5
 seconds (`--pace`), and one open reader asks for a device's latest value and a customer's last week. Both are also timed for a
 minute before the first export, so the results say how much slower they get.
