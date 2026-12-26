@@ -131,6 +131,12 @@ def test_a_server_is_started_again_only_if_its_options_changed(tmp_path: Path) -
     assert (runs(), runs()) == (2, 2)
 
 
+def test_influxdb_takes_more_options_for_one_run(tmp_path: Path) -> None:
+    env = {**servers(tmp_path), "INFLUXDB_OPTIONS": "--wal-files-per-snapshot 100"}
+    subprocess.run(["bash", INFRA / "servers.sh", "up", "influxdb3"], cwd=tmp_path, env=env, check=True)
+    assert "--wal-files-per-snapshot 100" in (tmp_path / "options").read_text()
+
+
 ALL = re.findall(r"^ALL=\((.*)\)", (INFRA / "servers.sh").read_text(), re.MULTILINE)[0].split()
 
 
