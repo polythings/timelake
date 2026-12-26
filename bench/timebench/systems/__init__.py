@@ -254,6 +254,13 @@ class System(ABC):
         """
         return 0.0
 
+    def finish_requests(self) -> float:
+        """Waits for the requests that commits have left to the background, for systems that do so.
+
+        Returns the seconds it waited.
+        """
+        return 0.0
+
     def partition_files(self) -> int | None:
         """The most live files of one time partition, for systems that can tell."""
         return None
