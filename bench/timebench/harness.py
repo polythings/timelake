@@ -636,7 +636,7 @@ def maintain(system: System) -> IngestRecord:
         start = time.perf_counter()
         with requests.counting():
             system.maintain()
-        seconds = time.perf_counter() - start
+            seconds = time.perf_counter() - start
         state = {**system.place.load_state(), **system.state(), "phase": MAINTAINED}
         system.place.save_state(state)
         out.update(status="ok", seconds=round(seconds, 2))
@@ -680,9 +680,14 @@ def priced(r: IngestRecord, system: System) -> IngestRecord:
 
 
 class Requests:
-    """The S3 requests of one phase through the counting proxy, where the system's traffic is counted."""
+    """The S3 requests of one phase through the counting proxy, where the system's traffic is counted.
+
+    Whenever counting stops, it waits for the requests that commits have left to the background, which count too. How
+    many of them had been made by then would depend on the machine.
+    """
 
     def __init__(self, system: System) -> None:
+        self.system = system
         self.proxy = system.place.config.proxy if counted(system) else None
         self.spent: list[IngestRecord] = []
         self._since: ProxyStats | None = None
@@ -729,6 +734,7 @@ class Requests:
 
     def _close(self) -> None:
         if self.proxy and self._since is not None:
+            self.system.finish_requests()
             after = self.proxy.stats()
             spent: IngestRecord = {
                 "requests": after["requests"] - self._since["requests"],

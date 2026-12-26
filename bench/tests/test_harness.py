@@ -27,6 +27,7 @@ from timebench.queries import apply_dialect
 from timebench.report import Run, markdown
 from timebench.results import QueryRecord, append_jsonl, read_jsonl
 from timebench.s3 import PROBE_PROXY, PROXY, ProxyStats, S3Endpoint
+from timebench.s3_memory import BUCKET, Bucket, Fate, Gate, Request, Server, file_kind
 from timebench.systems import DIALECTS, System, look
 from timebench.systems.iceberg import Iceberg
 from timebench.systems.timescaledb import csv_chunks, pg_type
@@ -600,6 +601,80 @@ def test_ingest_requests_leave_out_the_checkpoint_queries(monkeypatch: pytest.Mo
     assert done["requests"] == 1 + 48  # the devices, then each arrival
     assert done["kinds"] == {"GET": 49}
     assert done["uploaded_bytes"] == 490
+
+
+def test_requests_in_the_background_count(monkeypatch: pytest.MonkeyPatch, config: BenchConfig) -> None:
+    """A commit's requests in the background count wherever counting stops, also if none was through by then."""
+    proxy = FakeProxy("fake")
+    config = dataclasses.replace(config, proxy=proxy)
+    monkeypatch.setattr(harness, "counted", lambda _: True)
+    spec = harness.RunSpec(config=config, workload=Tiny(), target=Target("local"), systems=["parquet"])
+    system = spec.system("parquet")
+    append, maintain, waiting = system.append, system.maintain, [0]
+
+    def later(table: str, data: pa.Table) -> None:
+        append(table, data)
+        waiting[0] += 2
+
+    def maintain_later() -> None:
+        maintain()
+        waiting[0] += 2
+
+    def finish_requests() -> float:
+        proxy.bump(waiting[0])
+        waiting[0] = 0
+        return 0.0
+
+    def partition_files() -> int:
+        proxy.bump(1000)  # the harness's own
+        return 1
+
+    for name, replacement in (
+        ("append", later),
+        ("maintain", maintain_later),
+        ("finish_requests", finish_requests),
+        ("partition_files", partition_files),
+    ):
+        monkeypatch.setattr(system, name, replacement)
+    done, _ = harness.ingest(spec, system, lambda _: None)
+    assert done["status"] == "ok", done
+    assert done["requests"] == 2 * (1 + 48)
+    assert harness.maintain(system)["requests"] == 2
+
+
+class SlowInTheBackground(Gate):
+    """Takes its time with the requests that a commit of Timelake leaves to the background."""
+
+    @override
+    def admit(self, method: str, key: str, body: bytes, *, listing: bool) -> tuple[Request, Fate]:
+        if file_kind(key) in {"hint", "head"}:
+            time.sleep(0.2)
+        return super().admit(method, key, body, listing=listing)
+
+
+def test_timelake_finishes_the_requests_of_its_commits(config: BenchConfig) -> None:
+    """A commit returns before its version hint and head are there. After ``finish_requests``, both are."""
+    import timelake
+
+    spec = harness.RunSpec(config=config, workload=Tiny(), target=Target("local"), systems=["timelake"])
+    server = Server(bucket := Bucket(), SlowInTheBackground())
+
+    def newest_hint() -> str:
+        return next((body.decode() for key, body in bucket.objects.items() if file_kind(key) == "hint"), "")
+
+    try:
+        lake = timelake.Lake(f"s3://{BUCKET}/lake", storage_options=server.options())
+        table = lake.create_table("tiny.readings", SCHEMA, time_column="time", series_key=["device"])
+        for value in range(3):
+            table.append(pa.table({"time": [START], "device": [1], "value": [float(value)]}, schema=SCHEMA))
+        assert newest_hint() != str(table.version)
+        spec.system("timelake").finish_requests()
+        assert newest_hint() == str(table.version)
+        written = [(request.kind, status) for request, status in server.gate.served if request.method == "PUT"]
+        assert written.count(("PUT v", 200)) == table.version
+        assert ("PUT head", 200) in written
+    finally:
+        server.close()
 
 
 def test_a_query_notes_the_requests_made_before_its_first_run(
