@@ -17,6 +17,7 @@ use super::CATALOG;
 use super::catalog::{INFORMATION_SCHEMA, LakeCatalog};
 use super::decimal_literals::decimal_literals;
 use super::depth::{self, MaxDepth};
+use super::join_keys::keeping_join_keys;
 use super::limits::{QueryLimits, SessionMemory, check_time_buckets, query_timeout, within};
 use super::map_entries::split_map_entries;
 use super::provider::{TimelakeProvider, keys_known};
@@ -89,7 +90,8 @@ impl Session {
             .with_config(config)
             .with_default_features()
             .with_analyzer_rules(depth::analyzer_rules())
-            .with_optimizer_rules(depth::optimizer_rules())
+            .with_optimizer_rules(keeping_join_keys(depth::optimizer_rules()))
+            .with_physical_optimizer_rules(super::same_names::physical_optimizer_rules())
             .with_optimizer_rule(Arc::new(LatestRewrite))
             .with_optimizer_rule(Arc::new(super::newest::NewestFirst))
             // Before the rule that sorts readings: rollups answer aggregates of a scan, not of rows that are sorted.

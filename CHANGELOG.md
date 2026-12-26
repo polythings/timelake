@@ -239,6 +239,18 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- Some joins gave a wrong answer, without an error. 0.7.0 is affected; older versions weren't tested. All four come from
+  DataFusion:
+  - On local disk, joins of three tables or more could lose rows if two of the tables have a column of the same name,
+    such as `machines m JOIN (readings r JOIN picked p ON r.id = p.id) ON r.machine = m.id`
+    ([#731](https://github.com/polythings/timelake/issues/731)).
+  - A condition in `ON` with columns of three tables, such as `t JOIN (r JOIN s …) ON t.k = r.k AND t.y = r.x + s.plus`,
+    could be left out, which gave too many rows ([#716](https://github.com/polythings/timelake/issues/716)).
+  - `=` could find NULL next to a join by `IS NOT DISTINCT FROM`, or that join could miss it.
+  - `IS NOT DISTINCT FROM` and `INTERSECT` didn't find NULL in tables of the lake.
+
+  Of 4,500 random joins of small tables on local disk, 0.7.0 got 148 wrong, and 49 with `filter-pushdown = false`, which
+  is the default on object storage. That avoids the first, and most cases of the last.
 - The TypeScript writer stored `NaN` and `Infinity` as null, without an error, since JSON has no such numbers, and an
   invalid `Date`, too. A `float` or `double` column keeps these numbers now, other columns of numbers refuse them, and an
   invalid `Date` is an error. `append` with an Arrow IPC stream was never affected.
