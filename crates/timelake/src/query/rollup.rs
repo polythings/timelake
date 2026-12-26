@@ -37,10 +37,10 @@ pub(crate) fn bucket_width(e: &Expr, time: &str) -> Option<i64> {
     bucket(e, time).filter(|&(_, origin)| origin == 0).map(|(width, _)| width)
 }
 
-/// The width (µs) and the origin (ns) of `date_bin(width, <time>[, origin])`, if both are fixed.
+/// The width (µs) and the origin (ns) of `date_bin(width, <time>[, origin])` or `time_bucket`, if both are fixed.
 pub(crate) fn bucket(e: &Expr, time: &str) -> Option<(i64, i128)> {
     let Expr::ScalarFunction(f) = unalias(e) else { return None };
-    if f.func.name() != "date_bin" {
+    if !matches!(f.func.name(), "date_bin" | "time_bucket") {
         return None;
     }
     let (stride, column, origin) = match f.args.as_slice() {

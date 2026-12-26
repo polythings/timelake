@@ -50,6 +50,7 @@ export const SPEC_PAGES: Record<string, () => Promise<{ default: MDXContent }>> 
   "0045-iiot-benchmark": () => import("@spec/0045-iiot-benchmark.md"),
   "0046-agent-benchmark": () => import("@spec/0046-agent-benchmark.md"),
   "0047-format-boundaries": () => import("@spec/0047-format-boundaries.md"),
+  "0048-local-days": () => import("@spec/0048-local-days.md"),
   architecture: () => import("@spec/architecture.md"),
   "deployment-and-cost": () => import("@spec/deployment-and-cost.md"),
   engine: () => import("@spec/engine.md"),

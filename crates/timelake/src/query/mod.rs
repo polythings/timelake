@@ -5,6 +5,7 @@
 mod asof;
 mod catalog;
 mod changes;
+mod clock;
 mod decimal_literals;
 mod dedup;
 mod depth;
@@ -48,6 +49,7 @@ mod signal;
 mod statement;
 mod stats;
 pub(crate) mod time;
+mod time_bucket;
 
 pub use depth::with_stack_for;
 pub use query_stats::{QueryResult, QueryStats, ScanStats};
@@ -61,6 +63,9 @@ pub use statement::{RollupStatement, Statement};
 
 /// Name of the lake's catalog in SQL.
 const CATALOG: &str = "timelake";
+
+/// The start of a rollup's bucket in the plans that merge its rows.
+const BUCKET: &str = "__bucket";
 
 /// How long a table version the first lookup of a query found is reused by the rest of its
 /// planning, whatever `version-check-interval` says, so a query checks each table once.

@@ -90,6 +90,36 @@ $ timelake sql "EXPLAIN SELECT device_id, time_bucket(INTERVAL '1 hour', time) A
 
 Here the half hour from 00:30 comes from the raw table, and every whole hour after it from the rollup.
 
+### Days in a time zone
+
+A rollup's buckets are aligned to UTC. Days that start at 6:00 in Chicago ([how to ask for them](/docs/querying#days-in-a-time-zone)) are read from an hourly rollup all the same, because every one of them starts on a full hour in UTC, also in summer. So one rollup serves sites with different zones and starts of the day, and a site can change its start without a new rollup.
+
+A rollup fits if its width divides the time from midnight UTC to the start of each day, week, or shift of the query:
+
+| Days that start at | Widest rollup that fits |
+| --- | --- |
+| 6:00 in Chicago (UTC−6 and −5) | 1 hour |
+| 6:30 in Chicago | 30 minutes |
+| 8:00 in Kolkata (UTC+5:30) | 30 minutes |
+| 6:15 in Chicago, or 6:00 in Kathmandu (UTC+5:45) | 15 minutes |
+| 6:10 in Chicago | 10 minutes |
+
+**A rollup of 15 minutes fits every time zone of today with starts on the quarter hour.** With several rollups, the widest that fits is read. If none fits, the query reads the raw rows, so its answer is the same, only slower.
+
+If the zone and the start are columns of another table, each of its rows gets the widest rollup that fits it. For that:
+
+- The query joins that table with an inner join (`JOIN`), on series-key columns of the readings.
+- Conditions on the readings are on their time, compared with constants, or on series-key columns.
+- `first_value`, `last_value`, `first`, and `last` also need `GROUP BY` to have the series: every series-key column that the query uses, unless a condition holds it to one value.
+
+`EXPLAIN` then shows a `Union` with a part for each rollup, and one for the rows of sites that no rollup fits:
+
+```text
+Filter: fitting_rollup(s.zone, s.day_start) = Int64(3600000000)
+```
+
+Buckets with an [origin](/docs/querying#time-buckets) come from a rollup in the same way, if its width divides the bucket's and the origin's.
+
 ### Time ranges without a bucket
 
 A query grouped by some of the rollup's columns but by no `time_bucket`, such as each tag's average over the last day,

@@ -1,0 +1,151 @@
+import { Until } from "@/components/docs/release"
+
+export const metadata = { title: "Recipe: sites with their own day" }
+
+# Sites with their own day
+
+<Until version="0.8.0">
+
+This page needs 0.8.0, which isn’t released yet.
+
+</Until>
+
+Reports go by the day of the factory: from the first shift at 6:00 in Chicago and at 8:00 in Kolkata, from midnight in Berlin. Each has its time zone, and most change their clocks twice a year. One query answers for all of them, from one rollup.
+
+## Tables
+
+```bash
+export TIMELAKE_WAREHOUSE=./warehouse
+
+timelake sql --format csv "
+  SELECT time, 'machine-' || n AS machine,
+         round(100 * n + date_part('epoch', time - TIMESTAMP '2026-03-05 00:00:00') / 3600, 2) AS kwh
+  FROM generate_series(TIMESTAMP '2026-03-05 00:00:00', TIMESTAMP '2026-03-12 00:00:00', INTERVAL '10 minutes') AS t(time)
+  CROSS JOIN generate_series(1, 3) AS m(n)" > energy.csv
+
+cat > sites.csv <<'EOF'
+machine,site,zone,day_start
+machine-1,Chicago,America/Chicago,360
+machine-2,Kolkata,Asia/Kolkata,480
+machine-3,Berlin,Europe/Berlin,0
+EOF
+
+timelake import factory.energy energy.csv --time-column time --series-key machine --chunk month
+timelake import factory.sites sites.csv
+
+timelake sql "
+  CREATE MATERIALIZED ROLLUP factory.energy_30m AS
+  SELECT machine, time_bucket(INTERVAL '30 minutes', time) AS bucket,
+         count(*) AS n, first(time, kwh) AS opening, last(time, kwh) AS closing
+  FROM factory.energy GROUP BY machine, bucket"
+```
+
+The energy meters count one kWh an hour, so the answers are easy to check. `day_start` is in minutes after midnight: 360 is 6:00.
+
+A rollup of 30 minutes fits all three sites: Kolkata is 5:30 ahead of UTC. [Which width fits](/docs/rollups#days-in-a-time-zone) depends on the zones and the starts, and 15 minutes fits every zone of today.
+
+## A report per site and day
+
+```sql
+SELECT s.site, local_date(r.time, s.zone, s.day_start) AS day,
+       time_bucket(INTERVAL '1 day', r.time, s.zone, s.day_start) AS starts,
+       count(*) AS n, first(r.time, r.kwh) AS opening, last(r.time, r.kwh) AS closing
+FROM factory.energy r JOIN factory.sites s ON r.machine = s.machine
+WHERE r.time >= '2026-03-06 00:00:00' AND r.time < '2026-03-10 00:00:00'
+GROUP BY s.site, s.machine, day, starts
+HAVING local_date(r.time, s.zone, s.day_start) BETWEEN '2026-03-07' AND '2026-03-08'
+ORDER BY s.site, day;
+```
+
+```text
++---------+------------+---------------------+-----+---------+---------+
+| site    | day        | starts              | n   | opening | closing |
++---------+------------+---------------------+-----+---------+---------+
+| Berlin  | 2026-03-07 | 2026-03-06T23:00:00 | 144 | 347.0   | 370.83  |
+| Berlin  | 2026-03-08 | 2026-03-07T23:00:00 | 144 | 371.0   | 394.83  |
+| Chicago | 2026-03-07 | 2026-03-07T12:00:00 | 138 | 160.0   | 182.83  |
+| Chicago | 2026-03-08 | 2026-03-08T11:00:00 | 144 | 183.0   | 206.83  |
+| Kolkata | 2026-03-07 | 2026-03-07T02:30:00 | 144 | 250.5   | 274.33  |
+| Kolkata | 2026-03-08 | 2026-03-08T02:30:00 | 144 | 274.5   | 298.33  |
++---------+------------+---------------------+-----+---------+---------+
+```
+
+The clocks go forward in Chicago in the night to 8 March, so the day that started on 7 March at 6:00 has 23 hours, and 138 readings instead of 144. The others don’t change their clocks in that week.
+
+The time range is a day wider on each side than the two dates, since the days of the sites don’t start at the same time. `HAVING` keeps the two dates.
+
+`local_date` gives the date for the report, and `time_bucket` with the same zone and start the instant at which the day starts.
+
+## The value at the start of the day
+
+The first reading of a day can come long after its start, or not at all. Many reports want the value that was there when the day started: the last one before it. That is the closing value of the day before:
+
+```sql
+WITH days AS (
+  SELECT s.machine, s.site, local_date(r.time, s.zone, s.day_start) AS day,
+         last(r.time, r.kwh) AS closing
+  FROM factory.energy r JOIN factory.sites s ON r.machine = s.machine
+  WHERE r.time >= '2026-03-05 00:00:00' AND r.time < '2026-03-11 00:00:00'
+  GROUP BY s.machine, s.site, day
+), report AS (
+  SELECT site, day, lag(closing) OVER (PARTITION BY machine ORDER BY day) AS at_start, closing AS at_end FROM days
+)
+SELECT site, day, at_start, at_end, round(at_end - at_start, 2) AS change
+FROM report WHERE day BETWEEN '2026-03-07' AND '2026-03-08' ORDER BY site, day;
+```
+
+```text
++---------+------------+----------+--------+--------+
+| site    | day        | at_start | at_end | change |
++---------+------------+----------+--------+--------+
+| Berlin  | 2026-03-07 | 346.83   | 370.83 | 24.0   |
+| Berlin  | 2026-03-08 | 370.83   | 394.83 | 24.0   |
+| Chicago | 2026-03-07 | 159.83   | 182.83 | 23.0   |
+| Chicago | 2026-03-08 | 182.83   | 206.83 | 24.0   |
+| Kolkata | 2026-03-07 | 250.33   | 274.33 | 24.0   |
+| Kolkata | 2026-03-08 | 274.33   | 298.33 | 24.0   |
++---------+------------+----------+--------+--------+
+```
+
+Ask for a day more than the report has, as here, and leave it out at the end. If a machine can be silent for longer, take as many more days as that can last, and leave the days without a reading to `lag`: it goes to the last day that has one.
+
+## Days without readings
+
+`time_buckets` with a site’s zone and start makes the list of its days. With `unnest`, that is a table to join the report with:
+
+```sql
+WITH days AS (
+  SELECT s.site, s.machine, unnest(time_buckets(INTERVAL '1 day', TIMESTAMP '2026-03-11 12:00:00',
+         TIMESTAMP '2026-03-13 12:00:00', s.zone, s.day_start)) AS starts
+  FROM factory.sites s
+), report AS (
+  SELECT s.machine, time_bucket(INTERVAL '1 day', r.time, s.zone, s.day_start) AS starts, count(*) AS n
+  FROM factory.energy r JOIN factory.sites s ON r.machine = s.machine
+  WHERE r.time >= '2026-03-10 00:00:00' GROUP BY s.machine, starts
+)
+SELECT d.site, d.starts, coalesce(r.n, 0) AS n
+FROM days d LEFT JOIN report r ON r.machine = d.machine AND r.starts = d.starts ORDER BY d.site, d.starts;
+```
+
+```text
++---------+----------------------+-----+
+| site    | starts               | n   |
++---------+----------------------+-----+
+| Berlin  | 2026-03-10T23:00:00Z | 144 |
+| Berlin  | 2026-03-11T23:00:00Z | 7   |
+| Berlin  | 2026-03-12T23:00:00Z | 0   |
+| Chicago | 2026-03-11T11:00:00Z | 79  |
+| Chicago | 2026-03-12T11:00:00Z | 0   |
+| Chicago | 2026-03-13T11:00:00Z | 0   |
+| Kolkata | 2026-03-11T02:30:00Z | 130 |
+| Kolkata | 2026-03-12T02:30:00Z | 0   |
+| Kolkata | 2026-03-13T02:30:00Z | 0   |
++---------+----------------------+-----+
+```
+
+## What to watch
+
+- **A site can change the start of its day.** Change its row. From then on, all days are read with the new start, also those of the past. The rollup stays as it is.
+- **An unknown zone is an error,** and a site without one has a null day.
+- **Another reader than Timelake’s** has no `local_date`. In DuckDB, the date from the rollup is `(bucket AT TIME ZONE zone - INTERVAL '6 hours')::DATE`, for a `bucket` with a time zone. That is right unless the day starts within some hours of the time at which the clock changes.
+- **The TypeScript client** has buckets of fixed widths only: read the hours, and add them up by day.

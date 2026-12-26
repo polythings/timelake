@@ -5,14 +5,14 @@ area: Reading
 status: done
 updated: 2026-12-26
 versions: [0.5.0, 0.7.0, unreleased]
-related: [12, 28, 30, 31]
+related: [12, 28, 30, 31, 48]
 issues: [15, 136, 616]
 ---
 
 # 27. Materialized rollups
 
 **Done** · updated 2026-12-26 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
-· related: [spec 12](0012-late-data-and-dedup.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md)
+· related: [spec 12](0012-late-data-and-dedup.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md), [spec 48](0048-local-days.md)
 · decision records: [A rollup that another program rewrote is out of use until it is created again](decisions/0021-rollup-out-of-use.md)
 
 ## Summary
@@ -379,6 +379,9 @@ counts as one that the query groups by.
 bucket, and nothing tells which series read first or last in it. `m4` has the times of its points, so it merges over
 series, too. A rollup that stored the time of its first and last reading could answer them (#616).
 
+**Days in a time zone** and buckets with an origin come from rollups whose buckets they don't cut, also over a join with a
+table of sites ([spec 48](0048-local-days.md)).
+
 **Rollups of rollups** come from the same routing: every rollup is defined on the raw table, and its refresh query
 (a `GROUP BY time_bucket` over the changed buckets) is routed like any query to the table's other rollups, leaving out
 the one being refreshed. Refreshes go from the narrowest bucket to the widest, so a daily rollup is computed from an
@@ -443,3 +446,4 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 - 2026-12-25: a refresh gives a rollup's columns the wider types that the raw table's got (#522).
 - 2026-12-26: `first_value` and `last_value` are only answered with all of the rollup's keys. In 0.7.0, over several
   series, they could come from the wrong one.
+- 2026-12-26: days in a time zone and buckets with an origin are answered from rollups (spec 48).

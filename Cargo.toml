@@ -55,6 +55,9 @@ arrow-pyarrow = "59.3"
 arrow-array = { version = "59.3", features = ["ffi"] }
 thiserror = "2"
 chrono = "0.4"
+# The rules of time zones, from the copy of the IANA database in jiff-tzdb, never from the machine's.
+jiff = { version = "1.0.3", default-features = false, features = ["std"] }
+jiff-tzdb = "1.0.0"
 rand = "0.10"
 tempfile = "3"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }

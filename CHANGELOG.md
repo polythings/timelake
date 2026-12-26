@@ -10,6 +10,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- Days that start at another time than midnight UTC, in a time zone: `time_bucket(INTERVAL '1 day', time,
+  'America/Chicago', 360)` for days from 6:00, with 23 or 25 hours when the clock changes, and `local_date` for their
+  date ([#596](https://github.com/polythings/timelake/issues/596)). The zone and the start can be columns, so one query
+  covers sites that differ. Weeks, months, and shifts work the same way, and `time_buckets` lists them. An hourly rollup,
+  or a narrower one, answers these queries if no day starts within one of its buckets. So it does now for `time_bucket`
+  with an origin, too. A third argument that is a string was an origin; it is a time zone now if there is one of
+  that name.
 - An append can carry the ids of several batches: `append(…, batch_ids=[…])` in Python, `batchIds` in JavaScript,
   `AppendOptions::batch_ids` in Rust. They are committed with the rows, all or none, in one commit. If the table has them
   all, the append is a duplicate. If it has some, nothing is written, and the error names those (`BatchesKnownError`,

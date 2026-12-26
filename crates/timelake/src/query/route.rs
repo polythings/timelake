@@ -29,7 +29,7 @@ use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion::prelude::{cast, coalesce, ident, lit};
 use timelake_format::rollup::FunctionFamily;
 
-use super::PLANNING_REUSE;
+use super::dedup::time_span;
 use super::gaps;
 use super::outside::outside;
 use super::provider::{Kind, TimelakeProvider, scan_under};
@@ -37,6 +37,7 @@ use super::rollup::{aggregate_of, bucket_width, is_time, unalias};
 use super::settings::{READ_DEDUP, ROLLUP_ROUTING, VERSION_CHECK_INTERVAL};
 use super::signal::{Method, Output, state_type, udaf};
 use super::time;
+use super::{BUCKET, PLANNING_REUSE};
 use crate::TableName;
 use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge, subtract};
@@ -45,10 +46,14 @@ use crate::rollup::{
 };
 use crate::table::{LiveEntry, Table};
 
+mod on_clock;
+
 /// The rollups that may answer queries on one version of a raw table.
 #[derive(Debug)]
 pub(super) struct Routes {
     version: u64,
+    /// The time that the raw table's files span.
+    span: Range<i64>,
     rollups: Vec<Candidate>,
 }
 
@@ -120,7 +125,10 @@ async fn routes_for(
     let mut rollups: Vec<Candidate> = futures::future::join_all(candidates).await.into_iter().flatten().collect();
     // The widest first: fewer rows to read and merge for the queries it answers.
     rollups.sort_by_key(|c| std::cmp::Reverse(c.def.width));
-    (!rollups.is_empty()).then_some(Routes { version: raw.version(), rollups })
+    let spans = files.iter().map(|f| time_span(raw, f));
+    let span = spans.reduce(|(from, to), (lo, hi)| (from.min(lo), to.max(hi)));
+    let span = span.map_or(0..0, |(from, to)| from..to.saturating_add(1));
+    (!rollups.is_empty()).then_some(Routes { version: raw.version(), span, rollups })
 }
 
 /// Rollup `name` of `raw` (whose live files are `files`) as a candidate for its queries: what it
@@ -202,7 +210,11 @@ impl OptimizerRule for RollupRewrite {
         let options = config.options();
         plan.transform_down(|node| {
             let LogicalPlan::Aggregate(a) = &node else { return Ok(Transformed::no(node)) };
-            match self.route(a, &options)? {
+            let routed = match self.route(a, &options)? {
+                None => self.route_on_clock(a, &options)?,
+                routed => routed,
+            };
+            match routed {
                 Some(routed) => Ok(Transformed::yes(routed)),
                 None => Ok(Transformed::no(node)),
             }
@@ -276,28 +288,17 @@ impl RollupRewrite {
         let input = Arc::new(with_column(a.input.as_ref().clone(), &q.time)?);
         let (qualifier, _) = input.schema().qualified_field_with_unqualified_name(&q.time)?;
         let time = Expr::Column(Column::new(qualifier.cloned(), &q.time));
-        let inputs: Vec<Expr> = parts
-            .iter()
-            .flat_map(|(exprs, _)| exprs.iter().cloned())
-            .enumerate()
-            .map(|(i, e)| e.alias(format!("__part{i}")))
-            .collect();
+        let inputs = part_columns(&parts);
         for width in widths {
             let stride = lit(time::micros_interval(width));
-            let bucket = date_bin().call(vec![stride, time.clone()]).alias("__bucket");
+            let bucket = date_bin().call(vec![stride, time.clone()]).alias(BUCKET);
             let groups = a.group_expr.iter().cloned().chain([bucket]).collect();
             let inner = Aggregate::try_new(input.clone(), groups, inputs.clone())?;
             let Some(routed) = self.route(&inner, options)? else { continue };
             // Merged by the query's keys: the inner query's grouping columns, then the merges.
             let schema = routed.schema().clone();
             let keys = (0..a.group_expr.len()).map(|i| Expr::Column(Column::from(schema.qualified_field(i))));
-            let mut next = 0;
-            let merges = parts.iter().map(|(exprs, merge)| {
-                let columns: Vec<Expr> = (next..next + exprs.len()).map(|i| ident(format!("__part{i}"))).collect();
-                next += exprs.len();
-                merge.finish(&columns)
-            });
-            let merged = LogicalPlanBuilder::from(routed).aggregate(keys, merges)?.build()?;
+            let merged = LogicalPlanBuilder::from(routed).aggregate(keys, merges(&parts))?.build()?;
             let merged_schema = merged.schema().clone();
             let columns = merged_schema.columns().into_iter().map(Expr::Column);
             let exprs = as_schema(columns, &merged_schema, &a.schema)?;
@@ -306,6 +307,18 @@ impl RollupRewrite {
         }
         Ok(None)
     }
+}
+
+/// The parts of aggregates as columns `__part0`, `__part1`, and so on.
+fn part_columns(parts: &[(Vec<Expr>, Merge)]) -> Vec<Expr> {
+    let parts = parts.iter().flat_map(|(parts, _)| parts);
+    parts.enumerate().map(|(i, part)| part.clone().alias(format!("__part{i}"))).collect()
+}
+
+/// The aggregates from their [`part_columns`].
+fn merges(parts: &[(Vec<Expr>, Merge)]) -> Vec<Expr> {
+    let mut columns = (0..).map(|i| ident(format!("__part{i}")));
+    parts.iter().map(|(parts, merge)| merge.finish(&columns.by_ref().take(parts.len()).collect::<Vec<_>>())).collect()
 }
 
 /// `plan` rewritten bottom-up by `f`, as `transform_up` does, but for the right side of semi-joins:
@@ -369,6 +382,9 @@ enum Merge {
     Max,
     /// From each bucket's sum and count: exact, where averages times counts would round.
     Avg,
+    /// The first and the last value, by when the readings of each part end.
+    First,
+    Last,
     /// Points, or a signal's or the gaps' runs, merged by the aggregate.
     State(Box<dyn Fn(Expr) -> Expr>),
 }
@@ -385,6 +401,8 @@ impl Merge {
                 let sum = |p: &Expr| cast(agg::sum(p.clone()), DataType::Float64);
                 sum(&parts[0]) / sum(&parts[1])
             }
+            Self::First => agg::first_value(part(), vec![ident(on_clock::UNTIL).sort(true, false)]),
+            Self::Last => agg::last_value(part(), vec![ident(on_clock::UNTIL).sort(true, false)]),
             Self::State(merge) => merge(part()),
         }
     }
