@@ -41,9 +41,10 @@ use tokio::time::{Instant, timeout};
 use crate::TableName;
 use crate::cache::MetadataFile;
 use crate::error::{Error, Result};
+use crate::rollup::Reflects;
 use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
-use crate::{head, lvi, pointers};
+use crate::{head, lvi, pointers, summary};
 
 pub(crate) mod batch_ids;
 #[cfg(test)]
@@ -81,6 +82,7 @@ fn operation(change: &Change) -> Operation {
         timelake_format::commit::Operation::Append => Operation::Append,
         timelake_format::commit::Operation::Replace => Operation::Replace,
         timelake_format::commit::Operation::Delete => Operation::Delete,
+        timelake_format::commit::Operation::Overwrite => Operation::Overwrite,
     }
 }
 
@@ -93,13 +95,7 @@ pub(crate) async fn commit(
     props: HashMap<String, String>,
     data: Uploads,
 ) -> Result<(Table, CommitInfo)> {
-    let mut attempts = Attempts::new(table);
-    let result = async {
-        let bytes = change.added().iter().map(DataFile::file_size_in_bytes).sum();
-        let (_turn, base) = queue::take(table, bytes, &data, &mut attempts, queue::Wait::Turn).await?;
-        commit_with(base, attempts, &change, &props, &data).await
-    }
-    .await;
+    let result = Box::pin(commit_if_it_holds(table, &change, &props, &data)).await;
     data.abort().await;
     result?.committed()
 }
@@ -107,7 +103,7 @@ pub(crate) async fn commit(
 /// How a commit ended.
 pub(crate) enum Outcome {
     Committed(Table, CommitInfo),
-    /// Not at all: this is the newest version, with other rows than the one that the change was made for.
+    /// Not at all: this is the newest version, and the change isn't right on top of it.
     Outdated(Table),
 }
 
@@ -116,7 +112,9 @@ impl Outcome {
     fn committed(self) -> Result<(Table, CommitInfo)> {
         match self {
             Self::Committed(table, info) => Ok((table, info)),
-            Self::Outdated(newest) => Err(Error::Conflict(format!("{}: its rows have changed", newest.name()))),
+            Self::Outdated(newest) => {
+                Err(Error::Conflict(format!("{}: others have changed what this change was made from", newest.name())))
+            }
         }
     }
 }
@@ -128,7 +126,7 @@ pub(crate) async fn commit_index(table: &Table, latest: RecordBatch, wanted: &Wa
     // It takes no turn: after a wait, the rows would be others, and the index of no use.
     let attempts = Attempts { wanted: wanted.clone(), ..Attempts::new(table) };
     let change = Change::Index { latest };
-    commit_with(table.clone(), attempts, &change, &HashMap::new(), &Uploads::default()).await
+    commit_with(table, table.clone(), attempts, &change, &HashMap::new(), &Uploads::default()).await
 }
 
 /// The current snapshot and those that led to it, newest first: not the ones that a rollback left behind.
@@ -164,14 +162,52 @@ fn same_rows(before: &Table, now: &Table) -> bool {
     operations_since(before, now).is_some_and(|since| since.iter().all(|o| *o == Operation::Replace))
 }
 
+/// Whether `change` with `props`, which was made from `before`, is right on top of `now`, a newer version, too. One that
+/// says what its table has afterwards, the newest rows or what a rollup reflects, needs the same rows, as they are after
+/// a compaction, and the files that it removes. A refresh needs the record that it began at, too.
+async fn holds(change: &Change, props: &HashMap<String, String>, before: &Table, now: &Table) -> Result<bool> {
+    let refreshes = props.contains_key(summary::ROLLUP_SOURCE_SNAPSHOT);
+    if !refreshes && !matches!(change, Change::Index { .. } | Change::Overwrite { .. }) {
+        return Ok(true);
+    }
+    if !same_rows(before, now) || refreshes && !Reflects::same(before, now) {
+        return Ok(false);
+    }
+    if change.removed().is_empty() {
+        return Ok(true);
+    }
+    let files = now.files().await?;
+    let there: HashSet<&str> = files.iter().map(|f| f.data_file.file_path()).collect();
+    Ok(change.removed().iter().all(|f| there.contains(f.data_file.file_path())))
+}
+
+/// [`commit`], for a `change` that the caller can make again if what others commit first takes away what it was made
+/// from. It was made from `table`. The caller aborts the uploads in `data`.
+pub(crate) async fn commit_if_it_holds(
+    table: &Table,
+    change: &Change,
+    props: &HashMap<String, String>,
+    data: &Uploads,
+) -> Result<Outcome> {
+    let mut attempts = Attempts::new(table);
+    let bytes = change.added().iter().map(DataFile::file_size_in_bytes).sum();
+    let (_turn, base) = queue::take(table, bytes, data, &mut attempts, queue::Wait::Turn).await?;
+    if base.version() != table.version() && !holds(change, props, table, &base).await? {
+        return Ok(Outcome::Outdated(base));
+    }
+    commit_with(table, base, attempts, change, props, data).await
+}
+
+/// Commits `change`, which was made from `table`, on top of `base`, or of a newer version if it holds there.
 async fn commit_with(
-    table: Table,
+    table: &Table,
+    mut base: Table,
     mut attempts: Attempts,
     change: &Change,
     props: &HashMap<String, String>,
     data: &Uploads,
 ) -> Result<Outcome> {
-    let (mut base, mut looked) = (table.clone(), false);
+    let mut looked = false;
     loop {
         let known = match before_attempt(&base, change.batch_ids()).await {
             Ok(known) => known,
@@ -221,7 +257,7 @@ async fn commit_with(
             Ok(Attempt::Lost(newest)) => {
                 writer.discard().await;
                 base = attempts.lost(&base, newest).await?;
-                if matches!(change, Change::Index { .. }) && !same_rows(&table, &base) {
+                if !holds(change, props, table, &base).await? {
                     return Ok(Outcome::Outdated(base));
                 }
             }

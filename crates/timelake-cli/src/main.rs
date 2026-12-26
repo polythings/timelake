@@ -185,7 +185,7 @@ fn parse_kv(s: &str) -> Result<(String, String), String> {
 
 #[tokio::main]
 async fn main() {
-    let result = run(Cli::parse()).await;
+    let result = Box::pin(run(Cli::parse())).await;
     // Version hints are updated in the background: let them land before exiting.
     timelake::flush().await;
     if let Err(e) = result {
@@ -384,8 +384,13 @@ async fn upgrade(lake: &Lake, tables: Vec<String>, opts: &UpgradeOptions) -> Res
 fn list(r: &MaintainReport) {
     for partition in &r.partitions_taken_for_dropped {
         println!(
-            "  took partition {partition} for dropped: rollups count more rows there than the table has. Their buckets \
+            "  took partition {partition} for dropped: rollups can have rows of it that the table hasn't. Their buckets \
              stay as they are"
+        );
+    }
+    if !r.partitions_taken_for_dropped.is_empty() {
+        println!(
+            "  if the table has all rows of that time again, or if they were deleted: drop the rollup, and create it again"
         );
     }
     for file in r.files_unmatched.iter().take(LISTED_FILES) {

@@ -1,8 +1,8 @@
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
-use arrow::array::{RecordBatch, StringArray, UInt64Array};
+use arrow::array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::tree_node::TransformedResult;
 use datafusion::common::{DFSchema, TableReference};
@@ -227,7 +227,32 @@ impl Session {
             plan => plan?,
         };
         self.max_depth().check_plan(&plan)?;
-        Ok(self.ctx.execute_logical_plan(plan).await?)
+        let frame = self.ctx.execute_logical_plan(plan).await?;
+        let is_explain = matches!(statement, datafusion::sql::parser::Statement::Explain(e) if !e.options.analyze);
+        if !is_explain || !statement::aggregates(statement, self.ctx.state().aggregate_functions()) {
+            return Ok(frame);
+        }
+        self.with_unused_rollups(frame, &tables).await
+    }
+
+    /// The rows of an `EXPLAIN`, and one more with the rollups of `tables` that no query uses for now, and why, by the
+    /// last [`prepare`].
+    async fn with_unused_rollups(&self, explained: DataFrame, tables: &[Table]) -> Result<DataFrame> {
+        let unused: Vec<_> = {
+            let routes = self.routes.read().unwrap_or_else(PoisonError::into_inner);
+            let of = tables.iter().filter_map(|t| routes.get(t.name()));
+            of.flat_map(|r| r.unused.iter().map(|(name, problem)| format!("{name}: {problem}"))).collect()
+        };
+        if unused.is_empty() {
+            return Ok(explained);
+        }
+        // An `EXPLAIN` has to be the whole plan, so it can't be joined with other rows before it runs.
+        let schema = Arc::new(explained.schema().as_arrow().clone());
+        let mut rows = explained.collect().await?;
+        let row: [ArrayRef; 2] = [vec!["unused_rollups".to_string()], vec![unused.join("\n")]]
+            .map(|of| Arc::new(StringArray::from(of)) as _);
+        rows.push(RecordBatch::try_new(schema, row.to_vec())?);
+        Ok(self.ctx.read_batches(rows)?)
     }
 
     /// Loads what planning `statement` needs into the lake's caches, and returns the tables it reads.
@@ -263,7 +288,7 @@ impl Session {
     /// `CREATE`, `DROP` or `REFRESH MATERIALIZED ROLLUP`: one row with the rollup, the rows
     /// it took, and the rows of the raw table it will never have ([`Refresh`]).
     async fn execute_rollup(&self, statement: RollupStatement) -> Result<DataFrame> {
-        let (name, Refresh { rows, skipped }) = match statement {
+        let (name, Refresh { rows, skipped, .. }) = match statement {
             RollupStatement::Create { name, query, options, if_not_exists } => {
                 let name = self.table_name(&name)?;
                 match self.lake.table(&name).await {
@@ -271,7 +296,7 @@ impl Session {
                     Ok(_) => return Err(Error::AlreadyExists(name.to_string())),
                     Err(Error::NotFound(_)) => {
                         let rows = self.create_rollup(&name, &query, options).await?;
-                        (name, Refresh { rows, skipped: 0 })
+                        (name, Refresh { rows, ..Refresh::default() })
                     }
                     Err(e) => return Err(e),
                 }
