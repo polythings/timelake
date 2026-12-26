@@ -440,5 +440,18 @@
     "summary": "Both. Leaving the rate alone lets one writer append more than ten times as often, and the interval saves the refused requests, about 130 in 15 seconds. The price is that the hint and the head can be a second old while commits go on. Timelake's readers find the newest version anyway.",
     "specs": [2, 3],
     "issues": [469]
+  },
+  {
+    "number": 43,
+    "slug": "0043-customer-first-in-the-key",
+    "title": "Customers share a table, with the customer first in the series key",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "Customers share a table, and the customer comes first in the series key. Appends then cost the same for one customer as for a hundred, while a table for each multiplies commits, and with them requests, by the number of customers. The customer as an ordinary column gains little when loading, and reading one device's latest value takes far longer. A table per customer is right where customers are exported or deleted often, or have to be apart: with their own retention, access, or region. Its names then mustn't tell who the customer is, since they stay in the bucket after a drop ([spec 18](../0018-gdpr-erasure.md)).",
+    "specs": [5, 18, 35],
+    "issues": [612]
   }
 ]

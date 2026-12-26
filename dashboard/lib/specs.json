@@ -226,11 +226,11 @@
     "title": "GDPR erasure",
     "area": "Writing",
     "status": "planned",
-    "updated": "2026-10-11",
+    "updated": "2026-12-26",
     "versions": [],
     "summary": "Erasure of a data subject: an immediate logical delete across every table, then a batched physical purge (daily by default, `--now` on demand, alerts past 7 days) that reaches every copy, verified and certified without logging personal data.",
     "related": [17, 35],
-    "issues": [],
+    "issues": [353],
     "milestones": ["data-lifecycle", "technical-preview"]
   },
   {
@@ -447,7 +447,7 @@
     "title": "Multitenancy",
     "area": "Integrations",
     "status": "planned",
-    "updated": "2026-12-25",
+    "updated": "2026-12-26",
     "versions": [],
     "summary": "Documented patterns for many tenants: a shared table with a tenant column, a namespace per tenant, or a bucket per tenant, with their isolation and cost, plus credential vending and per-tenant retention, rollups and quotas.",
     "related": [18, 32, 40],
@@ -568,7 +568,7 @@
     "versions": [],
     "summary": "One reproducible suite run against Timelake and every alternative with each system's own tooling: TSBS IoT and DevOps plus lake-specific workloads (streaming ingest, late data, maintenance, cost), local and on object storage, every run kept with its commit, and a weekly regression run.",
     "related": [8, 45, 46],
-    "issues": [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 581],
+    "issues": [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 581, 612],
     "milestones": ["v0", "benchmarks"]
   },
   {

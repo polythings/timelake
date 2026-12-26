@@ -130,6 +130,8 @@ class S3Endpoint:
             endpoint_override=self.url,
             scheme="http",
             request_timeout=60,  # its default, 3 s, is too short for a busy local store
+            # S3 asks for fewer requests while the tens of thousands of files of an earlier run are deleted.
+            retry_strategy=pafs.AwsStandardS3RetryStrategy(max_attempts=10),
         )
 
     def stats(self) -> ProxyStats:

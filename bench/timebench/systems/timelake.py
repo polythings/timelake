@@ -9,8 +9,10 @@ from typing import TYPE_CHECKING, Any, override
 
 from timebench.s3 import S3Endpoint
 from timebench.systems import (
+    Exporter,
     Runner,
     System,
+    duckdb_iceberg_exporter,
     duckdb_iceberg_runner,
     package_versions,
     store_options,
@@ -54,6 +56,7 @@ class Timelake(System):
     title = "Timelake"
     readers = ("timelake", "duckdb")
     libraries = ("timelake", "duckdb")
+    exporters = ("timelake", "duckdb")
     commands = frozenset({"timelake"})
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
 
@@ -80,7 +83,12 @@ class Timelake(System):
         name = f"{self.namespace}.{spec.name}"
         if spec.time_column:
             table = self.lake.create_table(
-                name, schema, time_column=spec.time_column, series_key=list(spec.series_key), dedup=spec.dedup
+                name,
+                schema,
+                time_column=spec.time_column,
+                series_key=list(spec.series_key),
+                chunk=spec.chunk,
+                dedup=spec.dedup,
             )
         else:
             table = self.lake.create_table(name, schema)
@@ -92,6 +100,8 @@ class Timelake(System):
 
     @override
     def append(self, table: str, data: pa.Table) -> dict[str, float]:
+        if table not in self.tables:  # an earlier process created it
+            self.tables[table] = self.lake.table(f"{self.namespace}.{table}")
         done = self.tables[table].append(data)
         self.written["written_rows"] += done["rows"]
         self.written["written_bytes"] += done["bytes"]
@@ -133,6 +143,16 @@ class Timelake(System):
         return {name: {"files": info["files"], "rows": info["rows"]} for name, info in infos.items()}
 
     @override
+    def drop(self, table: str) -> None:
+        if self.tuned:  # its rollup (tunings/tenants/timelake.sql)
+            self.lake.drop_table(f"{self.namespace}.{table}_1d")
+        self.lake.drop_table(f"{self.namespace}.{table}")
+
+    @override
+    def live_bytes(self) -> int:
+        return sum(self.lake.table(f"{self.namespace}.{name}").info()["bytes"] for name in self.specs)
+
+    @override
     def maintain(self) -> None:
         self.maintained: IngestRecord = {"rewritten_rows": 0, "rewritten_bytes": 0}
         for name in self.lake.tables():
@@ -164,14 +184,34 @@ class Timelake(System):
     @classmethod
     def open_reader(cls, reader: str, place: Place, state: dict[str, Any]) -> Runner:
         if reader == "timelake":
-            # Timelake's reader in this process, for probes and long-lived clients; single queries run the CLI.
-            import timelake
-
-            config = place.config
-            options = {**store_options(place, S3Endpoint.object_store_options), **config.timelake_options}
-            lake = timelake.Lake(state["root"], storage_options=options, settings=dict(config.timelake_settings))
-            return LakeReader(lake, state["namespace"])
+            return cls.lake_reader(place, state)
         return duckdb_iceberg_runner(place, cls.metadata_files(place, state))  # plain DuckDB over the Iceberg tables
+
+    @classmethod
+    def lake_reader(cls, place: Place, state: dict[str, Any]) -> LakeReader:
+        """Timelake's reader in this process, for probes and long-lived clients; single queries run the CLI."""
+        import timelake
+
+        config = place.config
+        options = {**store_options(place, S3Endpoint.object_store_options), **config.timelake_options}
+        lake = timelake.Lake(state["root"], storage_options=options, settings=dict(config.timelake_settings))
+        return LakeReader(lake, state["namespace"])
+
+    @override
+    @classmethod
+    def open_exporter(cls, reader: str, place: Place, state: dict[str, Any]) -> Exporter:
+        if reader != "timelake":
+            return duckdb_iceberg_exporter(place, cls.metadata_files(place, state))
+        run = cls.lake_reader(place, state)
+        options = {
+            "parquet": "STORED AS PARQUET OPTIONS ('format.compression' 'zstd(3)')",
+            "csv": "STORED AS CSV OPTIONS ('format.has_header' 'true')",
+        }
+
+        def write(select: str, destination: str, file_format: str) -> None:
+            run(f"COPY ({select}) TO '{destination}' {options[file_format]}")
+
+        return write
 
     @classmethod
     def metadata_files(cls, place: Place, state: dict[str, Any]) -> dict[str, str]:
