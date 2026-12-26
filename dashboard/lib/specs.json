@@ -70,11 +70,11 @@
     "title": "Last-value index",
     "area": "Tables and storage",
     "status": "in-progress",
-    "updated": "2026-12-25",
+    "updated": "2026-12-26",
     "versions": ["0.1.0", "0.5.0", "unreleased"],
     "summary": "The latest row of every series, kept in a small Parquet file per snapshot, so \"the current state of every device\" is answered in a few requests instead of a scan. Latest-row queries are rewritten onto it automatically. It works at hundreds of thousands of series; making its cost per commit independent of the series count is open.",
     "related": [4, 7, 12, 19, 21],
-    "issues": [19, 57, 119, 120, 288, 290, 361, 366, 481, 555],
+    "issues": [19, 57, 119, 120, 288, 290, 361, 366, 481, 555, 618],
     "milestones": ["v0", "millions-of-series"]
   },
   {
@@ -161,7 +161,7 @@
     "title": "Writes from WebAssembly",
     "area": "Writing",
     "status": "done",
-    "updated": "2026-12-25",
+    "updated": "2026-12-26",
     "versions": ["0.6.0", "unreleased"],
     "summary": "Append to and maintain tables from Cloudflare Workers and other JavaScript runtimes: the shared write path (rows, file writer, Iceberg manifests, commits, maintenance) in `timelake-format`, driven by `@timelake/client` through a store. Built and measured in workerd.",
     "related": [2, 7, 19],
@@ -464,7 +464,7 @@
     "versions": ["unreleased"],
     "summary": "A library-first pipeline for ingestion with in-stream rules (thresholds, flatlines, heartbeats, anomalies), deployable embedded, on Lambda, as a container or at the edge, writing alarms to an events table and real-time sinks.",
     "related": [2, 11, 14, 37, 42],
-    "issues": [48, 109, 110, 113, 270, 426, 446, 482, 483, 484, 485, 486, 488, 490, 492, 493],
+    "issues": [48, 109, 110, 113, 270, 426, 482, 483, 484, 485, 486, 488, 490, 492, 493],
     "milestones": ["fresh-data", "technical-preview"]
   },
   {

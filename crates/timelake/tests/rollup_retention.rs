@@ -121,7 +121,8 @@ fn newest_metadata(folder: &Path) -> std::path::PathBuf {
 }
 
 /// Takes what 0.7.0 and older don't write out of the newest metadata: up to where retention dropped.
-fn without_record(dir: &Path) {
+async fn without_record(dir: &Path) {
+    timelake::flush().await;
     let newest = newest_metadata(&dir.join("iot/r"));
     let mut metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&newest).unwrap()).unwrap();
     let removed = metadata["properties"].as_object_mut().unwrap().remove(property::DROPPED_BEFORE);
@@ -492,7 +493,7 @@ async fn what_an_earlier_release_dropped_is_found_in_the_files() {
         let t = append(dir, today() - 2 * DAY, 60, 2.0).await;
         set_retention(&t, Some("50d")).await;
         assert!(maintain(dir).await.partitions_dropped > 0);
-        without_record(dir);
+        without_record(dir).await;
         let t = set_retention(&raw(dir).await, Some("3650d")).await;
         assert_eq!(t.contract().dropped_before, None);
         let before = stored(dir, "1h").await;
@@ -533,7 +534,7 @@ async fn a_rollback_of_the_raw_table_leaves_rollups_their_history() {
             }
         }
         if !recorded {
-            without_record(dir);
+            without_record(dir).await;
         }
         let good = raw(dir).await;
         let mut want = vec![];
@@ -571,7 +572,7 @@ async fn a_rollback_takes_old_readings_out_of_rollups() {
     append(dir, today() - 50 * DAY, 60, 100.0).await;
     refresh(dir, "1h").await;
     assert_ne!(stored(dir, "1h").await, want);
-    without_record(dir);
+    without_record(dir).await;
     raw(dir).await.rollback(good.metadata().current_snapshot_id().unwrap()).await.unwrap();
     refresh(dir, "1h").await;
     assert_eq!(stored(dir, "1h").await, want);
@@ -630,7 +631,7 @@ async fn a_late_reading_of_one_device_leaves_what_an_earlier_release_dropped() {
         let t = append(dir, today() - 2 * DAY, 60, 2.0).await;
         set_retention(&t, Some("57d")).await;
         assert_eq!(maintain(dir).await.partitions_dropped, 3);
-        without_record(dir);
+        without_record(dir).await;
         set_retention(&raw(dir).await, longer).await;
         let case = format!("retention {longer:?}, recorded: {recorded}");
         if recorded {
@@ -658,7 +659,7 @@ async fn a_first_drop_records_what_an_earlier_release_dropped_after_it() {
     let t = append(dir, today() - 2 * DAY, 60, 2.0).await;
     set_retention(&t, Some("57d")).await;
     assert_eq!(maintain(dir).await.partitions_dropped, 3);
-    without_record(dir);
+    without_record(dir).await;
     set_retention(&raw(dir).await, Some("90d")).await;
     append(dir, today() - 100 * DAY, 60, 3.0).await;
     assert_eq!(maintain(dir).await.partitions_dropped, 1);

@@ -13,6 +13,7 @@ issues: [189, 190, 191, 193]
 
 **Planned** · updated 2026-10-21 · milestone: [Any table format, any file format](milestones/formats.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 2](0002-commits.md), [spec 7](0007-table-head.md), [spec 9](0009-settings.md), [spec 12](0012-late-data-and-dedup.md), [spec 13](0013-wasm-writes.md), [spec 21](0021-reader.md), [spec 24](0024-in-list-pruning.md)
+· decision records: [Data files stay Parquet, and Vortex waits until Iceberg has it](decisions/0001-vortex-waits-for-iceberg.md), [Timelake has a commit layer of its own on iceberg-rust's types](decisions/0013-own-commit-layer.md)
 
 ## Summary
 
@@ -95,7 +96,7 @@ Iceberg reader.
 | ID | Decision | Status |
 |---|---|---|
 | D26 | The engine, the WASM reader and writer, and maintenance reach tables and data files only through lakekit's common table view and `FileFormat`; iceberg-rust remains only as the reference in interop tests (supersedes D13 once built) | Accepted |
-| D27 | Iceberg and Parquet stay the defaults, and the last-value index stays Parquet whatever the data format, so other engines keep reading every table that doesn't opt in (D1 holds) | Accepted |
+| D27 | Iceberg and Parquet stay the defaults, and the last-value index stays Parquet whatever the data format, so other engines keep reading every table that doesn't opt in (D1 holds) | Accepted ([why](decisions/0001-vortex-waits-for-iceberg.md)) |
 | D28 | A table's data format is a setting (`data-format`) that applies to new files; existing files keep theirs until compaction rewrites them, so a table may hold files of several formats | Proposed |
 
 ## Open questions and issues

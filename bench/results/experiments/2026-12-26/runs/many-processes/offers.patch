@@ -1,0 +1,216 @@
+diff --git a/crates/timelake/src/cache.rs b/crates/timelake/src/cache.rs
+index fc8449ca8..3ce46c0ec 100644
+--- a/crates/timelake/src/cache.rs
++++ b/crates/timelake/src/cache.rs
+@@ -29,6 +29,7 @@ pub(crate) struct Caches {
+     /// Heads (by URI) this process deleted and hasn't written since: not deleted again.
+     pub(crate) deleted_heads: LruCache<String, ()>,
+     pub(crate) loading: Loading,
++    pub(crate) offers: crate::commit::joint::across::Seen,
+ }
+ 
+ /// A table version that this process loaded or committed.
+@@ -63,6 +64,7 @@ impl Caches {
+             tables: LruCache::new(TABLES),
+             deleted_heads: LruCache::new(TABLES),
+             loading: Loading::default(),
++            offers: Default::default(),
+         }
+     }
+ }
+diff --git a/crates/timelake/src/commit.rs b/crates/timelake/src/commit.rs
+index d1331ebe7..1e1eeb7a7 100644
+--- a/crates/timelake/src/commit.rs
++++ b/crates/timelake/src/commit.rs
+@@ -49,7 +49,7 @@ pub(crate) mod batch_ids;
+ mod contention;
+ #[cfg(test)]
+ mod crash;
+-mod joint;
++pub(crate) mod joint;
+ mod put;
+ pub(crate) mod queue;
+ mod verify;
+diff --git a/crates/timelake/src/commit/contention.rs b/crates/timelake/src/commit/contention.rs
+index 0cc1281a7..2f6a0599a 100644
+--- a/crates/timelake/src/commit/contention.rs
++++ b/crates/timelake/src/commit/contention.rs
+@@ -131,9 +131,9 @@ async fn measure() {
+     let (run, rounds) = (Duration::from_secs(set("TL_SECONDS").unwrap_or(20)), set("TL_ROUNDS").unwrap_or(3));
+     let cases =
+         [(1, 1, 0), (1, 4, 0), (1, 8, 0), (1, 32, 0), (1, 8, 1000), (1, 32, 1000), (2, 4, 0), (4, 8, 0), (8, 1, 0)];
+-    for maintain in [false, true] {
++    for maintain in [true] {
+         for (processes, each, period) in cases {
+-            for queue in [CommitQueue::OneByOne, CommitQueue::On] {
++            for queue in [CommitQueue::On] {
+                 let writers = Writers { processes, each, period: Duration::from_millis(period), queue, maintain };
+                 for round in 1..=rounds {
+                     let line = contend(&writers, run).await.line();
+diff --git a/crates/timelake/src/commit/joint.rs b/crates/timelake/src/commit/joint.rs
+index e08fdc4f0..14ede1d21 100644
+--- a/crates/timelake/src/commit/joint.rs
++++ b/crates/timelake/src/commit/joint.rs
+@@ -36,6 +36,7 @@ use crate::error::{Error, Result};
+ use crate::storage::{CommitQueue, Uploads};
+ use crate::table::Table;
+ 
++pub(crate) mod across;
+ #[cfg(test)]
+ mod tests;
+ 
+@@ -109,6 +110,9 @@ pub(crate) async fn append(table: &Table, append: Append, data: &Uploads) -> Res
+         };
+         let mut seat = match seat {
+             Ok(seat) => seat,
++            Err(turn) if across::var("TL_OFFER", 0) > 0 => {
++                return Box::pin(across::commit(base, turn, attempts, &offer, data)).await;
++            }
+             Err(turn) => return Box::pin(alone(base, turn, attempts, &offer.append, data)).await,
+         };
+         match seat.answer().await {
+diff --git a/crates/timelake/src/commit/joint/across.rs b/crates/timelake/src/commit/joint/across.rs
+new file mode 100644
+index 000000000..fb2f4e6d6
+--- /dev/null
++++ b/crates/timelake/src/commit/joint/across.rs
+@@ -0,0 +1,123 @@
++//! PROTOTYPE (#592): a commit that lost leaves its append as an object that the listing of the versions shows. Whoever
++//! commits next takes it along. What is in the object is in OFFERS here: only its requests are real.
++use std::collections::HashMap;
++use std::sync::{LazyLock, Mutex};
++
++use bytes::Bytes;
++
++use super::*;
++use crate::commit::history;
++
++static START: LazyLock<Instant> = LazyLock::new(Instant::now);
++static OFFERS: LazyLock<Mutex<HashMap<String, Arc<Offer>>>> = LazyLock::new(Mutex::default);
++const TAKEN: &str = "timelake.taken";
++
++pub(crate) fn var(name: &str, or: u64) -> u64 {
++    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or)
++}
++
++/// By location: the offers that this lake's last listing had.
++#[derive(Debug, Default)]
++pub(crate) struct Seen(Mutex<HashMap<String, Vec<String>>>);
++impl Seen {
++    pub(crate) fn listed(&self, location: &str, mut names: Vec<String>) {
++        names.sort();
++        self.0.lock().unwrap().insert(location.to_string(), names);
++    }
++    fn of(&self, location: &str) -> Vec<String> {
++        self.0.lock().unwrap().get(location).cloned().unwrap_or_default()
++    }
++}
++
++fn is_in(base: &Table, name: &str) -> bool {
++    history(base).any(|s| s.summary().additional_properties.get(TAKEN).is_some_and(|t| t.split(',').any(|t| t == name)))
++}
++
++fn uri(base: &Table, name: &str) -> String {
++    format!("{}/metadata/{name}", base.location())
++}
++
++pub(super) async fn commit(mut base: Table, _turn: Option<Turn>, mut attempts: Attempts, own: &Arc<Offer>, data: &Uploads) -> Result<Appended> {
++    let lake = base.lake().clone();
++    let (mut name, mut waited) = (None::<String>, 0);
++    let done = |table: Table, id: i64, attempts: &Attempts, maintains| {
++        let info = CommitInfo { snapshot_id: id, version: table.version(), attempts: attempts.made, duration: attempts.started.elapsed(), duplicate: false, index_deleted: false };
++        Ok(Appended { table, info, maintains })
++    };
++    let forget = |name: &Option<String>| {
++        if let Some(name) = name.clone() {
++            OFFERS.lock().unwrap().remove(&name);
++            let (lake, uri) = (lake.clone(), uri(&base.clone(), &name));
++            crate::background::spawn(async move { let _ = lake.storage().delete(&uri).await; });
++        }
++    };
++    let forget = &forget;
++    let mut current = base.clone();
++    loop {
++        if name.as_ref().is_some_and(|name| is_in(&current, name)) {
++            forget(&name);
++            let id = current.metadata().current_snapshot_id().unwrap();
++            return done(current, id, &attempts, None);
++        }
++        let mut offers = lake.caches().offers.of(current.location());
++        offers.retain(|other| Some(other) != name.as_ref() && !is_in(&current, other));
++        // One of those that lost goes on; the others wait for it, or for whoever is first.
++        let first = name.as_ref().is_none_or(|name| offers.iter().all(|other| other > name));
++        if !first && waited < var("TL_WAITS", 10) {
++            waited += 1;
++            tokio::time::sleep(Duration::from_millis(var("TL_STEP", 60))).await;
++            if let Some(newest) = crate::commit::newer(&current).await? {
++                current = newest;
++            } else if waited % 3 == 0 {
++                lake.listed_versions(current.location()).await?;
++            }
++            continue;
++        }
++        waited = 0;
++        before_attempt(&current, &own.append.batch_ids).await?;
++        let mut group = Group::new(own);
++        let mut taken = vec![];
++        let read = offers.iter().take(64).map(|other| async {
++            let there = lake.storage().read_opt(&uri(&current, other)).await.ok().flatten().is_some();
++            there.then(|| OFFERS.lock().unwrap().get(other).cloned().map(|offer| (other.clone(), offer))).flatten()
++        });
++        for (other, offer) in futures::future::join_all(read).await.into_iter().flatten() {
++            if group.takes(&offer) {
++                taken.push((other, offer));
++            }
++        }
++        let all: Vec<&Offer> = std::iter::once(own.as_ref()).chain(taken.iter().map(|(_, offer)| offer.as_ref())).collect();
++        let union = join(&current, &all)?;
++        let mut new = NewSnapshot::of(&current, &union, all.len(), data)?;
++        let names: Vec<_> = taken.iter().map(|(other, _)| other.clone()).chain(name.clone()).collect();
++        if !names.is_empty() {
++            new.properties.insert(TAKEN.into(), names.join(","));
++        }
++        let writer = SnapshotWriter::new(&current, &new.change);
++        match writer.commit(&new.properties, data).await {
++            Ok(Attempt::Committed(table)) => {
++                forget(&name);
++                let maintains = own.append.maintains.then(|| union.partitions.clone());
++                return done(*table, writer.snapshot_id, &attempts, maintains);
++            }
++            Ok(Attempt::Lost(newest)) => {
++                writer.discard().await;
++                attempts.made += 1;
++                let asks = async {
++                    if name.is_none() && attempts.made > usize::try_from(var("TL_OFFER", 1)).unwrap() {
++                        let new = format!("v-waits-{:013}-{:016x}", START.elapsed().as_millis(), rand::random::<u64>());
++                        own.set_uploaded();
++                        OFFERS.lock().unwrap().insert(new.clone(), own.clone());
++                        lake.storage().write(&uri(&current, &new), Bytes::from_static(b"{}")).await?;
++                        return Ok::<_, Error>(Some(new));
++                    }
++                    Ok(None)
++                };
++                let (new, newest) = tokio::join!(asks, crate::commit::rebase(&current, newest));
++                name = name.or(new?);
++                current = newest?;
++            }
++            Err(e) => return Err(e),
++        }
++    }
++}
+diff --git a/crates/timelake/src/lake.rs b/crates/timelake/src/lake.rs
+index 3d88e6393..514d75924 100644
+--- a/crates/timelake/src/lake.rs
++++ b/crates/timelake/src/lake.rs
+@@ -444,7 +444,10 @@ impl Lake {
+ 
+     /// Every version whose metadata file is there. An error on stores that can't list.
+     pub(crate) async fn listed_versions(&self, location: &str) -> Result<Versions> {
+-        Ok(versions(self.storage().list_prefix_all(&metadata_prefix(location)).await?))
++        let listed = self.storage().list_prefix_all(&metadata_prefix(location)).await?;
++        let offers = listed.iter().filter_map(|o| o.uri.rsplit('/').next().filter(|n| n.starts_with("v-waits-")));
++        self.caches().offers.listed(location, offers.map(str::to_string).collect());
++        Ok(versions(listed))
+     }
+ 
+     /// The newest version of the table at `location` by a listing. An error on stores that can't list.

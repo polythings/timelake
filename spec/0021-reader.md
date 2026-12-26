@@ -13,6 +13,7 @@ issues: [17, 32, 36, 56, 62, 285, 286, 291, 541]
 
 **In progress** · updated 2026-12-25 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 6](0006-last-value-index.md), [spec 12](0012-late-data-and-dedup.md), [spec 22](0022-block-cache.md), [spec 27](0027-rollups.md), [spec 33](0033-duckdb-extension.md)
+· decision records: [DataFusion is the engine inside Timelake, not DuckDB](decisions/0002-datafusion-inside.md)
 
 ## Summary
 

@@ -31,7 +31,12 @@ export default function RoadmapPage() {
           <Link className="underline underline-offset-4" href="/spec">
             specs
           </Link>
-          , one per feature. Each square on a milestone is one of its specs. Updated {UPDATED}.
+          , one per feature. Each square on a milestone is one of its specs. Why ideas were accepted or rejected is in
+          the{" "}
+          <Link className="underline underline-offset-4" href="/spec/decisions">
+            decision records
+          </Link>
+          . Updated {UPDATED}.
         </p>
         <StatusLegend />
       </header>

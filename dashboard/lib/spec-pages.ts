@@ -80,3 +80,29 @@ export const MILESTONE_PAGES: Record<string, () => Promise<{ default: MDXContent
   "server-mode": () => import("@spec/milestones/server-mode.md"),
   formats: () => import("@spec/milestones/formats.md"),
 }
+
+/** Decision records, at /spec/decisions/<slug>. */
+export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent }>> = {
+  "0001-vortex-waits-for-iceberg": () => import("@spec/decisions/0001-vortex-waits-for-iceberg.md"),
+  "0002-datafusion-inside": () => import("@spec/decisions/0002-datafusion-inside.md"),
+  "0003-last-value-index-per-append": () => import("@spec/decisions/0003-last-value-index-per-append.md"),
+  "0004-no-hidden-series-id": () => import("@spec/decisions/0004-no-hidden-series-id.md"),
+  "0005-zstd-level-3": () => import("@spec/decisions/0005-zstd-level-3.md"),
+  "0006-floats-in-dictionaries": () => import("@spec/decisions/0006-floats-in-dictionaries.md"),
+  "0007-day-partitions": () => import("@spec/decisions/0007-day-partitions.md"),
+  "0008-list-after-each-commit": () => import("@spec/decisions/0008-list-after-each-commit.md"),
+  "0009-commit-queue": () => import("@spec/decisions/0009-commit-queue.md"),
+  "0010-no-turns-between-processes": () => import("@spec/decisions/0010-no-turns-between-processes.md"),
+  "0012-commit-timeout": () => import("@spec/decisions/0012-commit-timeout.md"),
+  "0013-own-commit-layer": () => import("@spec/decisions/0013-own-commit-layer.md"),
+  "0014-batch-ids-in-files": () => import("@spec/decisions/0014-batch-ids-in-files.md"),
+  "0015-drop-leaves-a-version": () => import("@spec/decisions/0015-drop-leaves-a-version.md"),
+  "0016-maintenance-in-turns": () => import("@spec/decisions/0016-maintenance-in-turns.md"),
+  "0017-size-tiered-compaction": () => import("@spec/decisions/0017-size-tiered-compaction.md"),
+  "0018-streaming-merge": () => import("@spec/decisions/0018-streaming-merge.md"),
+  "0019-exact-values": () => import("@spec/decisions/0019-exact-values.md"),
+  "0020-numbered-series-sort": () => import("@spec/decisions/0020-numbered-series-sort.md"),
+  "0021-rollup-out-of-use": () => import("@spec/decisions/0021-rollup-out-of-use.md"),
+  "0022-own-rest-catalog": () => import("@spec/decisions/0022-own-rest-catalog.md"),
+  "0037-hint-only-goes-up": () => import("@spec/decisions/0037-hint-only-goes-up.md"),
+}

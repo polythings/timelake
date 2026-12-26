@@ -13,6 +13,7 @@ issues: [12, 49, 52, 61, 66, 68, 69, 70, 77, 135, 291]
 
 **Done** · updated 2026-12-24 · versions 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Exact answers before compaction](milestones/exact-before-compaction.md), [Writes from JavaScript](milestones/javascript-writes.md)
 · related: [spec 5](0005-file-layout.md), [spec 12](0012-late-data-and-dedup.md), [spec 13](0013-wasm-writes.md), [spec 20](0020-maintenance.md)
+· decision records: [Tables are partitioned by day unless told otherwise](decisions/0007-day-partitions.md), [Appends merge files of similar size](decisions/0017-size-tiered-compaction.md), [Compaction merges sorted files as a stream](decisions/0018-streaming-merge.md)
 
 ## Summary
 
@@ -140,7 +141,7 @@ them ignore them):
 
 | ID | Decision | Status |
 |---|---|---|
-| D19 | Inline maintenance uses **size-tiered compaction** (merge ≥ N files of similar size within a partition) to keep write amplification logarithmic under micro-batches. Explicit `maintain` rewrites each partition into one sorted, deduplicated file. | Accepted |
+| D19 | Inline maintenance uses **size-tiered compaction** (merge ≥ N files of similar size within a partition) to keep write amplification logarithmic under micro-batches. Explicit `maintain` rewrites each partition into one sorted, deduplicated file. | Accepted ([why](decisions/0017-size-tiered-compaction.md)) |
 
 ## Open questions and issues
 
