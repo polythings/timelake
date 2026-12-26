@@ -383,15 +383,21 @@ impl Seat {
 }
 
 /// Ends when the turn comes to the `place` of an append in the commit `joint`, or if the place is gone. Those behind have
-/// taken the turn from that commit then. Returns whether it stands still. Otherwise it is only slow.
+/// taken the turn from that commit then. Returns whether it stands still. Otherwise it is only slow, and the turn is for
+/// those behind: the first append that finds that says so to the others, or each would hold the turn for as long.
 async fn has_lost_its_turn(place: &mut Option<Place>, joint: &Joint) -> bool {
     let Some(place) = place else { return std::future::pending().await };
     if !place.has_turn().await {
         return false;
     }
     let beats = joint.beats();
+    if joint.is_slow.load(Ordering::Relaxed) {
+        return false;
+    }
     sleep(2 * BEAT).await;
-    beats == joint.beats()
+    let moves = beats != joint.beats();
+    joint.is_slow.fetch_or(moves, Ordering::Relaxed);
+    !moves
 }
 
 impl Drop for Seat {
@@ -405,12 +411,14 @@ impl Drop for Seat {
 }
 
 /// A commit of several appends, as its task and those appends see it.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Joint {
     /// The table's name.
     table: String,
     /// Goes up as long as the task runs.
     beats: AtomicU64,
+    /// Whether it has lost its turn and goes on.
+    is_slow: AtomicBool,
     /// How many attempts it has made.
     attempts: AtomicUsize,
     state: Mutex<State>,
@@ -465,8 +473,7 @@ impl Joint {
         if behind.is_empty() {
             return Err(turn);
         }
-        let (table, state) = (base.name().to_string(), Mutex::default());
-        let joint = Arc::new(Self { table, beats: AtomicU64::new(0), attempts: AtomicUsize::new(0), state });
+        let joint = Arc::new(Self { table: base.name().to_string(), ..Self::default() });
         let member = |number, offer, place: Place| {
             let (answer, answered) = oneshot::channel();
             let member = Member { offer, answer: Some(answer), place: place.number() };

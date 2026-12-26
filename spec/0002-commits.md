@@ -395,7 +395,8 @@ each starts from the newest version that the lake object has seen.
   no commit fails that wouldn't have failed without the queue. The error of one that loses then says how long it waited.
 - **A commit that ends** in any way (an error, a panic, or cancelled by its caller) gives its turn back.
 - **A queue that doesn't move for 5 seconds:** the next one gets the turn, and the others keep their places. The commit
-  that held them up races with them then. A commit loses its place if its runtime hasn't run for 6 seconds, or each of
+  that held them up races with them then. Behind a commit of several appends that is slow it takes 7 seconds: the turn
+  comes to the first of them, who looks for 2 more whether the commit still moves. That counts for all of them. A commit loses its place if its runtime hasn't run for 6 seconds, or each of
   those would hold up the queue once more. The commit with the turn may be slow, keep losing to other processes, or
   belong to a runtime that nobody drives any more, as with several runtimes in one process.
 - **Not in the queue:** expiry and changes of settings and columns, which build a new version from the newest metadata
@@ -487,8 +488,13 @@ bytes, and the version, snapshot, and attempts of the commit.
 - **If the commit fails** for a reason that isn't a lost race, nothing of it is in the table, and each append goes on
   alone, so that each gets the error that is its own. They keep their places in the queue: they go on in their old
   order, and before the appends that came after them. Otherwise the older of two rows with the same key could be
-  committed last, and count, or a numbered batch come after the next one of its input, and be left out. If the outcome isn't known, it isn't known for each, and nothing
-  is deleted.
+  committed last, and count, or a numbered batch come after the next one of its input, and be left out. If the outcome
+  isn't known, it isn't known for each, and nothing is deleted.
+- **A slow commit has no places to go back to.** If it was overtaken after 7 seconds and fails later, its appends go to
+  the end of the queue. Keeping the places wouldn't keep the order either: the append that overtook them is in the table
+  by then, as it is when the slow commit succeeds. So whoever needs an order waits for one append before making the next
+  ([#621](https://github.com/polythings/timelake/issues/621)). Rows have an insertion time by default, from before the
+  commit, so the later of two rows counts also then.
 - **After a lost race** the appends try again together, but for those whose `commit-timeout` is up: they get their error.
 - **The summary** has the ids of all batches (in one file, if they are several) and the properties of all, so
   `find_batches` finds each. `timelake.appends` is the number of appends, if they are several. Which rows came with which
