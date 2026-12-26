@@ -1043,6 +1043,7 @@ async fn batches_without_rows_are_acknowledged() {
 /// numbers or text in JSON, or in Arrow columns, and also after a processor.
 #[tokio::test]
 async fn numbers_are_rounded_to_the_decimals_of_their_column() {
+    let time = |s: usize| format!("2026-01-01T00:00:{s:02}Z");
     let cases = include_str!("../../../../fixtures/rounding.csv").lines().skip(1);
     let cases: Vec<[&str; 3]> = cases.map(|line| line.split(',').collect::<Vec<_>>().try_into().unwrap()).collect();
     let lines = |quote: &str| {
@@ -1051,9 +1052,6 @@ async fn numbers_are_rounded_to_the_decimals_of_their_column() {
         };
         ndjson(&cases.iter().enumerate().map(record).collect::<Vec<_>>())
     };
-    fn time(s: usize) -> String {
-        format!("2026-01-01T00:00:{s:02}Z")
-    }
     let arrow = || {
         let times: Vec<_> = (0..cases.len()).map(|s| i64::try_from(s).unwrap() * 1_000_000).collect();
         let mut columns = vec![(
@@ -1069,11 +1067,11 @@ async fn numbers_are_rounded_to_the_decimals_of_their_column() {
                 .unwrap(),
         ]))
     };
-    let as_doubles = "inputs: [{type: push, decode: {schema: 'time:timestamptz, d0:double, d1:double, d2:double, d3:double'}}]\n\
+    let as_doubles = "inputs: [{type: push, name: a, decode: {schema: 'time:timestamptz, d0:double, d1:double, d2:double, d3:double'}}]\n\
                       processors: [{sql: SELECT * FROM batch}]";
     let refused = cases.iter().filter(|[.., rounded]| rounded.is_empty()).count();
     let changed = |[number, _, rounded]: &&[&str; 3]| {
-        !rounded.is_empty() && number.parse::<f64>().unwrap() != rounded.parse::<f64>().unwrap()
+        !rounded.is_empty() && number.parse::<f64>().unwrap().to_bits() != rounded.parse::<f64>().unwrap().to_bits()
     };
     let changed = u64::try_from(cases.iter().filter(changed).count()).unwrap();
     for (more, batch) in [("", lines("\"")), ("", arrow()), (as_doubles, arrow())] {
@@ -1095,9 +1093,7 @@ async fn numbers_are_rounded_to_the_decimals_of_their_column() {
         let sql = "SELECT coalesce(CAST(d0 AS VARCHAR), CAST(d1 AS VARCHAR), CAST(d2 AS VARCHAR), CAST(d3 AS VARCHAR)) \
                    FROM iot.r ORDER BY time";
         let stored = Session::new(lake(&dir)).sql(sql).await.unwrap().collect().await.unwrap();
-        let stored = stored
-            .iter()
-            .flat_map(|b| timelake::arrow::array::cast::as_string_view_array(b.column(0)).iter().flatten());
+        let stored = stored.iter().flat_map(|b| b.column(0).as_string_view().iter().flatten());
         let expected = cases.iter().map(|[.., rounded]| *rounded).filter(|rounded| !rounded.is_empty());
         assert_eq!(stored.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
     }
