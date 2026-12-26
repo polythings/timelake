@@ -121,6 +121,7 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0042-no-shared-cache-service": () => import("@spec/decisions/0042-no-shared-cache-service.md"),
   "0043-customer-first-in-the-key": () => import("@spec/decisions/0043-customer-first-in-the-key.md"),
   "0047-open-reads": () => import("@spec/decisions/0047-open-reads.md"),
+  "0048-staged-loads": () => import("@spec/decisions/0048-staged-loads.md"),
   "0050-a-writer-asks-a-catalog-to-wait": () => import("@spec/decisions/0050-a-writer-asks-a-catalog-to-wait.md"),
   "0051-a-client-asks-for-its-appends-to-go-on-top": () =>
     import("@spec/decisions/0051-a-client-asks-for-its-appends-to-go-on-top.md"),

@@ -34,7 +34,7 @@ and ingestion). Its specs are theirs, so its progress is theirs.
 | 35 | [Multitenancy](../0035-multitenancy.md) | Planned | – |
 | 4 | [Time-series table contract](../0004-table-contract.md) | In progress | 0.1.0, 0.5.0, unreleased |
 | 10 | [Supplemental timestamps](../0010-supplemental-timestamps.md) | Planned | – |
-| 15 | [Backfill](../0015-backfill.md) | Planned | – |
+| 15 | [Backfill](../0015-backfill.md) | In progress | unreleased |
 | 16 | [Import and migration](../0016-import.md) | In progress | 0.1.0, unreleased |
 | 17 | [Deletes](../0017-deletes.md) | Planned | – |
 | 18 | [GDPR erasure](../0018-gdpr-erasure.md) | Planned | – |

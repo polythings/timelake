@@ -12,8 +12,8 @@ use timelake::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use timelake::datafusion::prelude::SessionContext;
 use timelake::text::{Misfit, is_read_as, parse};
 use timelake::{
-    AppendOptions, AppendResult, BatchId, Chunk, Contract, Error, INDEX_DELETED, Lake, MaintainReport, Table,
-    TableOptions, format_duration,
+    AppendOptions, AppendResult, BatchId, Chunk, Contract, Error, INDEX_DELETED, Lake, MaintainReport, OnConflict,
+    Table, TableOptions, format_duration,
 };
 
 use crate::ahead::{Ahead, Limits};
@@ -162,6 +162,151 @@ pub(crate) struct LoadArgs {
     batch_id: Option<String>,
 }
 
+/// How to load history.
+#[derive(clap::Args)]
+pub(crate) struct HistoryArgs {
+    /// The load's id. A load that was cut short goes on under its id, and one that is done isn't done again. Default: made
+    /// from the names, sizes, and times of the files, --on-conflict, and --rows-per-part.
+    #[arg(long)]
+    id: Option<String>,
+    /// Which row counts if the table has one with the same series and time: the `existing` one, or the `loaded` one, for
+    /// corrections.
+    #[arg(long, default_value_t)]
+    on_conflict: OnConflict,
+    /// Rows that are sorted and written at once: more need more memory, and fewer leave more to merge at the end.
+    #[arg(long, default_value_t = 10_000_000, value_parser = clap::value_parser!(u64).range(1..))]
+    rows_per_part: u64,
+    /// Only write the rows: `timelake load <table> --id <id>` publishes them. So several processes can load different files
+    /// under one id.
+    #[arg(long, requires = "id")]
+    no_publish: bool,
+}
+
+/// Loads history from files into a table: readers see nothing of it until all is there, and then everything at once.
+/// Without files, publishes what the load has.
+pub(crate) async fn load_history(table: Table, paths: &[String], args: &HistoryArgs) -> Result<()> {
+    let ctx = files::session();
+    let mut inputs = vec![];
+    for path in paths {
+        inputs.extend(files::find(&ctx, path).await?);
+    }
+    let id = match &args.id {
+        Some(id) => id.clone(),
+        None if paths.is_empty() => bail!("no input files, and no --id of a load to publish"),
+        None => id_of(&inputs, args),
+    };
+    let load = table.load(&id).await?.on_conflict(args.on_conflict);
+    if !load.is_published() {
+        if paths.is_empty() && load.parts().await?.is_empty() {
+            bail!("there is no load {id:?} into {}", table.name());
+        }
+        eprintln!("load {id}");
+        let append =
+            LoadArgs { rows_per_commit: usize::try_from(args.rows_per_part)?, no_maintain: true, batch_id: None };
+        let mut loader = Loader::new(Destination::Table(Box::new(table)), &append)?;
+        loader.load = Some(load.clone());
+        for file in &inputs {
+            loader.load(&ctx, file).await?;
+        }
+        loader.flush().await?;
+        if args.no_publish {
+            println!("{} rows are ready: publish them with {}", loader.rows, publish(&load, args));
+            return Ok(());
+        }
+        let others = load.parts().await?.difference(&loader.parts).count();
+        if others > 0 && !paths.is_empty() {
+            bail!(
+                "load {id:?} also has parts of other files ({others}), or of these before they changed. To publish all: \
+                 {}. To begin again: timelake loads {} --discard {id}",
+                publish(&load, args),
+                load.table().name()
+            );
+        }
+    }
+    let started = Instant::now();
+    let (table, published) = load.publish().await?;
+    if published.duplicate {
+        println!(
+            "{}: load {id} is in the table already; to load the same files again, give another --id",
+            table.name()
+        );
+        return Ok(());
+    }
+    let left_out = match published.rows_left_out {
+        0 => String::new(),
+        n => format!(", left out {n} rows whose series and time are there already"),
+    };
+    println!(
+        "{}: loaded {} rows in {} files, {:.1} MB{left_out}, published in {:.1}s, {} rollup rows → v{}",
+        table.name(),
+        published.rows,
+        published.files,
+        megabytes(published.bytes),
+        started.elapsed().as_secs_f64(),
+        published.rollups.rollup_rows,
+        table.version()
+    );
+    Ok(())
+}
+
+/// The command that publishes `load`.
+fn publish(load: &timelake::Load, args: &HistoryArgs) -> String {
+    let on_conflict = match args.on_conflict {
+        OnConflict::Existing => "",
+        OnConflict::Loaded => " --on-conflict loaded",
+    };
+    format!("timelake load {} --id {}{on_conflict}", load.table().name(), load.id())
+}
+
+/// The id of a load of `files`: the same if it is started again, and another one if a file has changed.
+fn id_of(files: &[Input], args: &HistoryArgs) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(format!("{} {}", args.on_conflict, args.rows_per_part).as_bytes());
+    for file in files {
+        hash.update(format!("\n{} {} {}", file.name, file.bytes, file.modified.timestamp_micros()).as_bytes());
+    }
+    format!("files-{}", &hash.finalize().to_hex()[..16])
+}
+
+/// Prints the loads into a table that aren't published, after it discarded those that it was told to.
+pub(crate) async fn loads(table: &Table, discard: &[String], discard_idle: Option<Duration>, json: bool) -> Result<()> {
+    let mut discarded = vec![];
+    for id in discard {
+        if !table.loads().await?.iter().any(|load| load.id == *id) {
+            bail!("there is no load {id:?} into {}", table.name());
+        }
+        table.load(id).await?.discard().await?;
+        discarded.push(id.clone());
+    }
+    if let Some(idle) = discard_idle {
+        discarded.extend(table.discard_loads(idle).await?.into_iter().map(|load| load.id));
+    }
+    for id in discarded {
+        eprintln!("discarded {id}");
+    }
+    let loads = table.loads().await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&loads)?);
+        return Ok(());
+    }
+    for load in &loads {
+        println!(
+            "{}: {} parts, {} rows, {:.1} MB, begun {}, last part {}{}",
+            load.id,
+            load.parts,
+            load.rows,
+            megabytes(load.bytes),
+            load.begun_at.format("%Y-%m-%dT%H:%M:%SZ"),
+            load.added_at.format("%Y-%m-%dT%H:%M:%SZ"),
+            if load.publishing { ", publishing has begun: run it again to end it" } else { "" }
+        );
+    }
+    if loads.is_empty() {
+        println!("no open loads into {}", table.name());
+    }
+    Ok(())
+}
+
 /// Where the rows go.
 pub(crate) enum Destination<'a> {
     Table(Box<Table>),
@@ -305,6 +450,9 @@ struct Loader<'a> {
     rows: usize,
     /// Rows that the table's retention dropped after these commits.
     dropped: u64,
+    /// The load that gets the rows instead of the table, and the parts of it that they are.
+    load: Option<timelake::Load>,
+    parts: HashSet<String>,
 }
 
 impl<'a> Loader<'a> {
@@ -333,6 +481,8 @@ impl<'a> Loader<'a> {
             duplicates: 0,
             rows: 0,
             dropped: 0,
+            load: None,
+            parts: HashSet::new(),
         })
     }
 
@@ -415,6 +565,9 @@ impl<'a> Loader<'a> {
         if self.pending_rows == 0 {
             return Ok(());
         }
+        if let Some(load) = self.load.clone() {
+            return self.add_part(&load).await;
+        }
         let table = self.table().await?;
         let id = self.args.batch_id.as_ref().map(|b| format!("{b}-{}", self.appends));
         let part = self.part();
@@ -442,6 +595,19 @@ impl<'a> Loader<'a> {
             self.commits += 1;
             self.rows += r.rows;
         }
+        Ok(())
+    }
+
+    /// Writes the pending batches as a part of `load`.
+    async fn add_part(&mut self, load: &timelake::Load) -> Result<()> {
+        let part = self.part();
+        let added = load.add(&part, &std::mem::take(&mut self.pending)).await?;
+        let there = if added.duplicate { " (there already)" } else { "" };
+        eprintln!("  {part}{there} [{:.1}s]", self.started.elapsed().as_secs_f64());
+        self.parts.insert(part);
+        self.earlier_rows += self.pending_rows;
+        self.rows += self.pending_rows;
+        self.pending_rows = 0;
         Ok(())
     }
 

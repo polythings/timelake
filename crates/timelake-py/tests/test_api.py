@@ -6,6 +6,7 @@ import sys
 import warnings
 from pathlib import Path
 from types import MappingProxyType
+from typing import Literal
 from urllib.parse import quote, urlparse
 
 import duckdb
@@ -737,3 +738,39 @@ def test_commits_can_wait_for_their_hint(tmp_path: Path) -> None:
         assert hint_of(table).read_text() == str(table.version)
     with pytest.raises(ValueError, match="timelake_background_writes must be on or off"):
         timelake.Lake(str(tmp_path / "other"), storage_options={"timelake_background_writes": "no"})
+
+
+@pytest.mark.parametrize(("on_conflict", "value"), [("existing", 0.0), ("loaded", -1.0)])
+def test_a_load_is_published_at_once(
+    lake: timelake.Lake, on_conflict: Literal["existing", "loaded"], value: float
+) -> None:
+    table = lake.create_table("iot.history", SCHEMA, time_column="time", series_key=["device"])
+    rows = readings()
+    values = pa.array([-1.0] * len(rows), rows.schema.field("value").type)
+    corrected = rows.set_column(rows.schema.get_field_index("value"), "value", values)
+    first = rows.slice(0, 1).set_column(rows.schema.get_field_index("value"), "value", pa.array([0.0], values.type))
+    table.append(first)
+    load = table.load("history", on_conflict)
+    assert load.add("0", corrected.slice(0, 200))["rows"] == 200
+    assert load.add("1", corrected.slice(200))["rows"] == len(rows) - 200
+    assert load.add("1", corrected.slice(200))["duplicate"]
+    assert load.parts() == ["0", "1"]
+    assert [(entry["id"], entry["rows"]) for entry in table.loads()] == [("history", len(rows))]
+    count = "SELECT count(*) AS n, max(value) AS t FROM iot.history"
+    assert lake.sql(count).to_pylist() == [{"n": 1, "t": 0.0}]
+    published = load.publish()
+    assert published["rows_left_out"] == (1 if on_conflict == "existing" else 0)
+    assert lake.sql(count).to_pylist() == [{"n": len(rows), "t": value}]
+    assert table.loads() == []
+    assert table.load("history").published
+
+
+def test_a_load_that_nobody_ends_is_discarded(table: timelake.Table) -> None:
+    load = table.load("abandoned")
+    load.add("0", readings())
+    assert table.discard_loads("1h") == []
+    assert [entry["id"] for entry in table.discard_loads("0s")] == ["abandoned"]
+    with pytest.raises(timelake.ConflictError, match="lacks 1 of the parts"):
+        load.publish()
+    with pytest.raises(ValueError, match="on-conflict"):
+        table.load("x", "newest")  # ty: ignore[invalid-argument-type]

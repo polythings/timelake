@@ -363,7 +363,7 @@ def cmd_backfill(args: argparse.Namespace, config: BenchConfig) -> None:
     root = f"{args.root.rstrip('/')}/{name}" if args.root else str(config.lakes / "local" / name)
     settings = dict(pair.split("=", 1) for pair in args.set)
     live = not args.live_no_maintain
-    setup = backfill.Setup(root, shape, args.way, args.pace, settings, args.rollup_refresh, live)
+    setup = backfill.Setup(root, shape, args.way, args.pace, settings, args.rollup_refresh, live, args.on_conflict)
     path = backfill.run(setup, {name: known[name] for name in chosen}, config)
     print(f"{path}\nThe tables are still at {root}")
     if failed := [r.get("case", "values") for r in read_jsonl(path) if not r.get("ok", "error" not in r)]:
@@ -374,7 +374,12 @@ def add_backfill(commands: argparse._SubParsersAction[argparse.ArgumentParser]) 
     """The ``backfill`` command's options."""
     b = commands.add_parser("backfill", help="load history into a live table with rollups")
     b.add_argument("--root", default="", help="where the lake goes, e.g. s3://bucket/prefix (default: the local disk)")
-    b.add_argument("--way", default="inline", choices=["inline", "deferred", "once"], help="when appends are compacted")
+    b.add_argument(
+        "--way", default="inline", choices=["inline", "deferred", "once", "staged"], help="how the rows are loaded"
+    )
+    b.add_argument(
+        "--on-conflict", default="existing", choices=["existing", "loaded"], help="which row counts, with --way staged"
+    )
     b.add_argument("--cases", default="", help="comma-separated (default: all)")
     b.add_argument("--machines", type=int, default=40, help="machines that the table has, of 50 sensors each")
     b.add_argument("--days", type=int, default=365, help="days that the table has, and a new machine's history")

@@ -494,6 +494,19 @@
     "issues": [636, 671, 713]
   },
   {
+    "number": 48,
+    "slug": "0048-staged-loads",
+    "title": "History is written beside the table and published at once",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "`timelake load` and `Table.load` write history beside the table and publish it at once. It took a fifth of the time of appends with their maintenance and two thirds of that of appends without. Without maintenance, the appends also kept the live writer from committing, and in four of five runs one of its appends failed. For some batches in the order of time, plain appends stay the simpler way, and one append is the fastest where all rows fit into memory. If the table has a row with the same series and time as a loaded one, the table's counts by default, since history mustn't replace a value that arrived live or was corrected. Whoever loads corrections says so. Publishing reads rows of the table only where files overlap and the series isn't new: that made the rows visible about 5.5 s later in the table above, and the whole load no slower.",
+    "specs": [15],
+    "issues": [679, 707, 715]
+  },
+  {
     "number": 50,
     "slug": "0050-a-writer-asks-a-catalog-to-wait",
     "title": "A writer that comes too late asks the catalog to wait",
@@ -514,8 +527,8 @@
     "supersededBy": null,
     "decided": "2026-12-26",
     "confidence": "high",
-    "rawData": "some",
-    "summary": "A client has to ask for it. Whether an append may go on top of others depends on what the client did before it, and a commit doesn't say that: PyIceberg's `overwrite` and Spark's `MERGE` send the same as an `INSERT` if they find no rows to replace. After a 409 they look again. If the catalog had put them on top, two programs that load the same day at once would both have their rows in the table, without an error. A header is something that PyIceberg, DuckDB, and all that uses Iceberg for Java can send by configuration alone. The catalog never hands it out itself. `all` is there for warehouses whose clients only add rows and can't send a header, and the docs name the statements that it breaks. With 16 writers that ask for it, there are 11 times as many appends as without, and nobody gives up. What it means for those that write without the catalog is [decision 50](0050-a-writer-asks-a-catalog-to-wait.md).",
+    "rawData": "all",
+    "summary": "A client has to ask for it. Whether an append may go on top of others depends on what the client did before it, and a commit doesn't say that: PyIceberg's `overwrite` and Spark's `MERGE` send the same as an `INSERT` if they find no rows to replace. After a 409 they look again. If the catalog had put them on top, two programs that load the same day at once would both have their rows in the table, without an error. A header is something that PyIceberg, DuckDB, and all that uses Iceberg for Java can send by configuration alone. The catalog never hands it out itself. `all` is there for warehouses whose clients only add rows and can't send a header, and the docs name the statements that it breaks. With 16 writers that ask for it, there are 11 times as many appends a second as without, and nobody gives up. What it means for those that write without the catalog, and for deletes, is [decision 50](0050-a-writer-asks-a-catalog-to-wait.md).",
     "specs": [32],
     "issues": [129]
   },

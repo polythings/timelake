@@ -186,12 +186,12 @@
     "slug": "0015-backfill",
     "title": "Backfill",
     "area": "Writing",
-    "status": "planned",
-    "updated": "2026-10-11",
-    "versions": [],
-    "summary": "Load months or years of history into a live table with one command: written in the final layout, staged on an Iceberg branch, validated, published atomically, resumable, with rollups refreshed afterwards. Existing rows win on conflict by default.",
-    "related": [14, 16, 19],
-    "issues": [],
+    "status": "in-progress",
+    "updated": "2026-12-26",
+    "versions": ["unreleased"],
+    "summary": "Load months or years of history into a table that is in use: written in the final layout beside the table, published in one commit, resumable, with rollups refreshed afterwards. Existing rows win on conflict by default. What it costs should depend on the rows that are loaded, not on the size of the table.",
+    "related": [2, 14, 16, 19, 27],
+    "issues": [679, 680],
     "milestones": ["data-lifecycle", "technical-preview"]
   },
   {
