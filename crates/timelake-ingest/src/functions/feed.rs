@@ -4,8 +4,8 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use timelake::Table;
 use timelake::arrow::array::RecordBatch;
+use timelake::{SnapshotInfo, Table};
 use tokio::sync::watch;
 
 use super::engine::text;
@@ -43,11 +43,15 @@ impl Commits {
         self.last.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `rows` were committed as `snapshot`, and this is the table then.
+    /// `rows` were committed as `snapshot`, and this is the table then. If the commit has the rows of other appends, too,
+    /// it isn't kept: its files have all of them.
     pub(crate) fn add(&self, snapshot: i64, rows: Vec<RecordBatch>, table: Table) {
+        let info = table.metadata().snapshot_by_id(snapshot).map(|snapshot| SnapshotInfo::from(snapshot.as_ref()));
         let mut last = self.lock();
-        last.bytes += bytes(&rows);
-        last.commits.push_back((snapshot, rows.into()));
+        if info.is_some_and(|info| info.appends == 1) {
+            last.bytes += bytes(&rows);
+            last.commits.push_back((snapshot, rows.into()));
+        }
         while last.bytes > MOST_BYTES
             && let Some((_, rows)) = last.commits.pop_front()
         {
@@ -95,7 +99,7 @@ pub(super) async fn after(
         let rows = if let Some(rows) = commits.rows(id) {
             rows.to_vec()
         } else {
-            let Some(rows) = table.rows_of_append(id).await.map_err(text)? else { return Ok(None) };
+            let Some(rows) = table.rows_of_commit(id).await.map_err(text)? else { return Ok(None) };
             new.from_files += rows.iter().map(RecordBatch::num_rows).sum::<usize>();
             rows
         };
@@ -127,4 +131,54 @@ fn since(table: &Table, known: Option<i64>) -> Option<Vec<i64>> {
         next = snapshot.parent_snapshot_id();
     }
     Some(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use tempfile::TempDir;
+    use timelake::arrow::array::{AsArray, Int64Array};
+    use timelake::arrow::datatypes::Int64Type;
+    use timelake::{AppendOptions, Lake, TableOptions};
+
+    use super::*;
+
+    /// Appends that wait for each other in one process share a commit. This pipeline knows its own rows of it, and the
+    /// function has to get the others, too.
+    #[tokio::test]
+    async fn a_commit_with_rows_of_others_is_read_from_its_files() {
+        let dir = TempDir::new().unwrap();
+        let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
+        let schema = timelake::parse_schema("n:long").unwrap();
+        let mut table = lake.create_table("iot.r", &schema, TableOptions::default()).await.unwrap();
+        let commits = Commits::default();
+        let rows = |n: i64| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![n]))]).unwrap();
+        let (mut sent, mut joint) = (0, 0);
+        while joint < 3 {
+            // The first one commits, and the others wait for it.
+            let appends = (sent..sent + 6).map(|n| {
+                let (table, commits, rows) = (&table, &commits, rows(n));
+                async move {
+                    let (after, done) =
+                        table.append(std::slice::from_ref(&rows), AppendOptions::default()).await.unwrap();
+                    // Half of them are of another writer.
+                    if n % 2 == 0 {
+                        commits.add(done.commit.snapshot_id, vec![rows], after.clone());
+                    }
+                    after
+                }
+            });
+            let done = futures::future::join_all(appends).await;
+            table = done.into_iter().max_by_key(Table::version).unwrap();
+            sent += 6;
+            joint = table.info().await.unwrap().snapshots.iter().filter(|snapshot| snapshot.appends > 1).count();
+            assert!(sent < 600, "{joint} commits with several appends");
+        }
+        let new = after(&table, &commits, &Position::default(), usize::MAX).await.unwrap().unwrap();
+        let numbers = new.rows.iter().flat_map(|rows| rows.column(0).as_primitive::<Int64Type>().values().to_vec());
+        let mut numbers: Vec<_> = numbers.collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, (0..sent).collect::<Vec<_>>());
+    }
 }

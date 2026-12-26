@@ -7,7 +7,7 @@ use std::sync::Arc;
 use arrow::array::{AsArray, RecordBatch};
 use arrow::datatypes::TimestampMicrosecondType;
 use futures::StreamExt;
-use iceberg::spec::{DataFile, ManifestStatus, Snapshot};
+use iceberg::spec::{DataFile, ManifestStatus, Snapshot, SnapshotRef};
 
 use crate::commit::{self, APPENDS, Append, CommitInfo, batch_ids, rebase, rows_writable};
 use crate::error::{Error, Result};
@@ -206,12 +206,19 @@ impl Table {
     /// particular order: also those that were replaced by later ones, or dropped since. They come from the files that
     /// it wrote, which the table keeps as long as the snapshot, also after a compaction. `None` if the table doesn't
     /// have the snapshot, or it has expired and its files are gone. Also `None` if several appends went into the commit
-    /// ([`Table::append`]): the table doesn't tell their rows apart.
+    /// ([`Table::append`]): the table doesn't tell their rows apart. [`Table::rows_of_commit`] has the rows of all.
     pub async fn rows_of_append(&self, snapshot_id: i64) -> Result<Option<Vec<RecordBatch>>> {
-        let Some(snapshot) = self.metadata().snapshot_by_id(snapshot_id) else { return Ok(None) };
-        if snapshot.summary().additional_properties.contains_key(APPENDS) {
+        let is_joint = |snapshot: &SnapshotRef| snapshot.summary().additional_properties.contains_key(APPENDS);
+        if self.metadata().snapshot_by_id(snapshot_id).is_some_and(is_joint) {
             return Ok(None);
         }
+        self.rows_of_commit(snapshot_id).await
+    }
+
+    /// The rows that the commit with the snapshot `snapshot_id` added, whether one append went into it or several, as
+    /// [`Table::rows_of_append`] returns them. For whoever follows a table: no row is left out.
+    pub async fn rows_of_commit(&self, snapshot_id: i64) -> Result<Option<Vec<RecordBatch>>> {
+        let Some(snapshot) = self.metadata().snapshot_by_id(snapshot_id) else { return Ok(None) };
         match self.rows_added_by(snapshot).await {
             // This version of the table can be from before the snapshot expired.
             Err(e) if is_about_a_missing_file(&e) => Ok(None),

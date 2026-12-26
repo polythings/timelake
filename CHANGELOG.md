@@ -132,7 +132,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `Table::find_batches` in Rust says which of several batch ids a table has, and in which append each came.
   `Table::rows_of_append` returns the rows that an append wrote, as long as the table has its snapshot, and
   `Table::rows_of_batch` those of one batch, or nothing if the snapshot is gone or the append has rows of other batches.
-  Neither returns the rows of a commit that several appends share.
+  Neither returns the rows of a commit that several appends share: `Table::rows_of_commit` returns all of them.
 - `Table::earlier_schemas` in Rust returns the schemas that the table had before the one it has now.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog.
   It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.

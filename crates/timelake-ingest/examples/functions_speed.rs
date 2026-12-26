@@ -93,7 +93,7 @@ async fn ages(lake: &Lake, name: &str, after: i64) -> Result<Vec<(f64, usize)>, 
             continue;
         }
         let committed = snapshot.timestamp_ms() * 1000;
-        for batch in table.rows_of_append(snapshot.snapshot_id()).await?.unwrap_or_default() {
+        for batch in table.rows_of_commit(snapshot.snapshot_id()).await?.unwrap_or_default() {
             let times = batch.column_by_name("time").ok_or("no time")?.as_primitive::<TimestampMicrosecondType>();
             let mut by_time = HashMap::new();
             times

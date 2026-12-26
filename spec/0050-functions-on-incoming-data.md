@@ -49,7 +49,8 @@ A complete example with a metric, a detector, and a control loop with a set poin
   So storing never waits for a function, one that is slow or fails holds up nothing but itself, and how far it is behind
   is a number of commits. It sees rows of other writers, too.
 - **The rows come from memory** if this process has committed them just now, up to 128 MiB of them, and otherwise from
-  the files of the commit. The position is the last snapshot and the time at which its newest row arrived. If the
+  the files of the commit. Those of a commit that several appends share are always read from its files, since nobody
+  has all of them in memory. The position is the last snapshot and the time at which its newest row arrived. If the
   table's history doesn't go back to the snapshot any more, the function goes on with the rows that arrived after that
   time, and a warning says so.
 - **Carrying out an action stays with the application.** A function only asks for one.
