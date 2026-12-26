@@ -219,11 +219,6 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
-- A table with several commits a second slowed down all requests of its lake on Cloudflare R2 and Google Cloud Storage.
-  They take about one write a second to the same object, and every commit overwrites the version hint and the head. Now a
-  process writes each of the two at most once a second there (new storage option `timelake_overwrite_interval`), and a
-  429 for one of them, or for a new version that another writer has just created, no longer lowers the request rate
-  ([#469](https://github.com/polythings/timelake/issues/469)).
 - The TypeScript writer stored `NaN` and `Infinity` as null, without an error, since JSON has no such numbers, and an
   invalid `Date`, too. A `float` or `double` column keeps these numbers now, other columns of numbers refuse them, and an
   invalid `Date` is an error. `append` with an Arrow IPC stream was never affected.
@@ -240,6 +235,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   older version, without the newest rows. The hint is now written only if it hasn't changed since this process wrote or
   read it, which takes one more GET for a commit after one of another process. The WebAssembly writer still has this fault
   ([#589](https://github.com/polythings/timelake/issues/589)).
+- A table with several commits a second slowed down all requests of its lake on Cloudflare R2 and Google Cloud Storage.
+  They take about one write a second to the same object, and every commit overwrites the version hint and the head. Now a
+  process writes each of the two at most once a second there (new storage option `timelake_overwrite_interval`), and a
+  429 for one of them, or for a new version that another writer has just created, no longer lowers the request rate
+  ([#469](https://github.com/polythings/timelake/issues/469)).
 - A `decimal` column compared with a number such as `1234567.89` missed equal rows without an error, with `=`, `IN`, and
   `BETWEEN`, and `>` found a row that is equal ([#541](https://github.com/polythings/timelake/issues/541)). Such a number
   is a `double` for DataFusion, whose cast to a decimal has other last digits. It's now compared as it's written, up to
