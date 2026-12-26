@@ -587,7 +587,7 @@ async fn those_that_leave_a_commit_that_moved_keep_their_places() {
     let Stopped { line, runtime, first, held } = Stopped::after("/snap-", &["3", "x"], Duration::ZERO).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     let moved = thread::spawn(move || {
-        runtime.block_on(tokio::time::sleep(BEAT + BEAT / 5));
+        runtime.block_on(async { tokio::time::sleep(BEAT + BEAT / 5).await });
         runtime
     });
     let runtime = moved.join().unwrap();
