@@ -10,6 +10,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- `timelake load` loads history from files into a table that is in use: queries see all of it at once at the end, live
+  appends aren't held up, a load that was cut short goes on where it stopped, and nothing is loaded twice. In Python,
+  `table.load(id)` takes parts with `add` and shows them with `publish`; in Rust, `Table::load`. If the table has a row
+  with the same series and time, that one counts, or the loaded one with `--on-conflict loaded`
+  (`on_conflict="loaded"`). `timelake loads` lists the loads that aren't published and discards them. A load is known by
+  its id for as long as batch ids are ([#679](https://github.com/polythings/timelake/issues/679)).
 - For AWS Lambda and other hosts that stop a process between calls: with the storage option
   `timelake_background_writes=off`, a commit returns after its version hint and head are written. `timelake.flush()` in
   Python waits for those of earlier commits, with an optional `timeout`, and says what isn't written. Before, they could
@@ -45,6 +51,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Benchmarks: Delta Lake as a system, written by delta-rs and read by DuckDB. The lakehouse profile runs it.
 - Benchmarks: Paimon as a system, written through its Java API and read by DuckDB. The time its JVM takes to start is
   recorded by itself. The lakehouse profile runs it.
+- Benchmarks: Hudi as a system, written with its Java client and read by DuckDB. The lakehouse profile runs it.
 - Benchmarks: DuckLake as a system, with its catalog in a DuckDB file, in SQLite, or in PostgreSQL, and with or without
   small inserts kept in the catalog. Results have the size of the catalog and the CPU time of the whole machine, and the
   cost counts the catalog's disk. `bench/profiles/lakehouse.toml` runs it beside Timelake and Iceberg.

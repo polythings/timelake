@@ -3,15 +3,16 @@ number: 14
 title: Hot tier and seconds-fresh reads
 area: Writing
 status: planned
-updated: 2026-10-12
+updated: 2026-12-26
 related: [11, 21, 36]
-issues: [40, 53, 86, 107]
+issues: [40, 53, 86, 107, 611]
 ---
 
 # 14. Hot tier and seconds-fresh reads
 
-**Planned** · updated 2026-10-12 · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
+**Planned** · updated 2026-12-26 · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 11](0011-appends.md), [spec 21](0021-reader.md), [spec 36](0036-ingest-and-rules.md)
+· decision records: [New rows can land in objects before they are committed, off by default](decisions/0041-landing-objects.md)
 
 ## Summary
 
@@ -32,6 +33,12 @@ managed hot store (sub-second); the reader merges the hot tier after each commit
 \*Plain DuckDB can see hot data via a generated view that unions the Iceberg scan with the hot store (e.g. DuckDB's
 Postgres scanner), or via the DuckDB extension ([spec 33](0033-duckdb-extension.md)).
 
+### Mode B: what was measured
+A prototype outside the engine ([decision record](decisions/0041-landing-objects.md)) wrote one Parquet object every 5 s and moved
+them into the table every 15 minutes. Each object holds the batches of its minute so far and the newest row of every
+series, so a new reader gets the newest value with 4 requests. This costs an eighth of a commit every 5 s. It will be a setting per
+table, off by default: where rows may be a minute old, a commit per minute is cheaper still, and other engines see the rows.
+
 ### Lake/hot-tier consistency
 - Each lake commit records the **WAL high-water mark** (per ingest partition) in its snapshot summary.
 - A Timelake reader reads a snapshot and then reads from the hot tier only *after* that mark. This avoids gaps and
@@ -51,3 +58,4 @@ Postgres scanner), or via the DuckDB extension ([spec 33](0033-duckdb-extension.
 
 - 2026-10-11: freshness tiers and consistency (SPEC.md §8)
 - 2026-10-19: moved from SPEC.md into spec 9, then into this spec when the specs were regrouped one per feature.
+- 2026-12-26: mode B measured with a prototype, and its objects chosen (#611).

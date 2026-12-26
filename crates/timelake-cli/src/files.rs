@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use timelake::arrow::datatypes::SchemaRef;
 use timelake::datafusion::datasource::file_format::file_compression_type::FileCompressionType;
@@ -77,6 +78,8 @@ pub(crate) struct Input {
     /// Where it is, for messages.
     pub(crate) name: String,
     pub(crate) bytes: u64,
+    /// When it was written last.
+    pub(crate) modified: DateTime<Utc>,
     format: Format,
     url: String,
     suffix: String,
@@ -103,6 +106,7 @@ pub(crate) async fn find(ctx: &SessionContext, path: &str) -> Result<Vec<Input>>
     let input = |f: ObjectMeta| Input {
         name: format!("/{}", f.location),
         bytes: f.size,
+        modified: f.last_modified,
         format,
         url: format!("{}{}", url.object_store().as_str(), encoded(f.location.as_ref())),
         suffix: suffix.clone(),

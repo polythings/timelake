@@ -1,7 +1,8 @@
 # Experiments of 2026-12-26: many TypeScript writers on S3, requests that weren't counted (#585), DuckLake's checkpoints and repeated runs (#644)
 
 Also of this day: [writers from Python](writers.md), [many processes](many-processes.md), [one write a second to an
-object](overwrites.md), and [a version hint that only goes up](hint.md).
+object](overwrites.md), [a version hint that only goes up](hint.md), [a landing place for new rows and a cache that
+machines share](landing.md), and [history loaded into a live table](loading-history.md).
 
 ## Writers from TypeScript on one table
 
