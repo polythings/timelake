@@ -338,6 +338,32 @@ async fn two_processes_write_a_redelivered_batch_once() {
     assert_eq!(stored(&dir).await, 10);
 }
 
+/// Pipelines that share a lake object commit together, though each batch brings the time of its arrival as its insertion
+/// time. Each pipeline has its own answers, also for a batch that is sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_on_one_lake_share_commits() {
+    let (dir, mut pipelines) = (TempDir::new().unwrap(), vec![]);
+    let lake = lake(&dir);
+    for i in 0..8 {
+        let config = Config { name: format!("p{i}"), ..config(&dir, "") };
+        pipelines.push(Pipeline::open_in(&lake, config).await.unwrap());
+    }
+    for (round, new) in [0, 1, 2, 3, 4, 4].into_iter().zip([true, true, true, true, true, false]) {
+        let batch = |i: usize| ndjson(&[record(&format!("d{i}"), round)]).with_id(format!("{round}"));
+        let receipts: Vec<_> = pipelines.iter().enumerate().map(|(i, p)| p.push(batch(i)).unwrap()).collect();
+        future::try_join_all(pipelines.iter().map(Pipeline::flush)).await.unwrap();
+        for receipt in receipts {
+            let done = receipt.committed().await.unwrap();
+            assert_eq!((done.rows, done.duplicate), (usize::from(new), !new), "round {round}");
+        }
+    }
+    assert_eq!(stored(&dir).await, 40);
+    let table = lake.table("iot.r").await.unwrap();
+    let shared =
+        table.metadata().snapshots().any(|s| s.summary().additional_properties.contains_key("timelake.appends"));
+    assert!(shared, "no two appends waited for each other");
+}
+
 /// The other process sends the batch again after the snapshot that recorded its id expired.
 #[tokio::test]
 async fn two_processes_write_a_batch_redelivered_after_expiry_once() {

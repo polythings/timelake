@@ -91,7 +91,7 @@ SELECT * FROM iceberg_scan('s3://lake/wh/iot/readings');   -- reads metadata/ver
 | **Warehouse** | A root location. Tables live at `<warehouse>/<namespace>/<table>/`. |
 | **Time-series table** | Has a `time_column` (required, NOT NULL) and optionally a `series_key` (e.g. `device_id`). Partitioned by `chunk` (hour/day/month) and sorted by `(series_key…, time)`. |
 | **Plain table** | No time column: device metadata, dimensions. Unpartitioned. |
-| **Commit** | Every `append` is one atomic Iceberg snapshot. Commits use put-if-absent on `vN.metadata.json`, so concurrent writers are safe without a catalog service. |
+| **Commit** | Every `append` is atomic: all of its rows come with one Iceberg snapshot, or none do. Appends that wait for each other in one process can share it. Commits use put-if-absent on `vN.metadata.json`, so concurrent writers are safe without a catalog service. |
 | **Last-value index** | A small Parquet file per snapshot with the newest row per series. Used by `latest()` and by automatic query rewrites. |
 | **Maintenance** | Size-tiered compaction inline after appends; full re-sort/dedup, retention and snapshot expiry via `maintain`. |
 
