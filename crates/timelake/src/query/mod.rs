@@ -28,6 +28,7 @@ mod ohlc;
 mod outside;
 #[cfg(test)]
 mod partitionings;
+mod planning;
 mod provider;
 mod quantile;
 mod query_stats;

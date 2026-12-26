@@ -122,4 +122,6 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0051-a-client-asks-for-its-appends-to-go-on-top": () =>
     import("@spec/decisions/0051-a-client-asks-for-its-appends-to-go-on-top.md"),
   "0052-batches-read-again": () => import("@spec/decisions/0052-batches-read-again.md"),
+  "0060-the-catalog-plans-scans-if-asked": () => import("@spec/decisions/0060-the-catalog-plans-scans-if-asked.md"),
+  "0061-the-catalog-announces-no-commits": () => import("@spec/decisions/0061-the-catalog-announces-no-commits.md"),
 }

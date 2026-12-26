@@ -635,11 +635,26 @@ impl Table {
 
     /// The live data files of `snapshot`, one of this table.
     pub(crate) async fn files_at(&self, snapshot: &SnapshotRef) -> Result<Vec<LiveEntry>> {
-        let live = self.live_in(&self.manifests_at(snapshot).await?).await?;
-        match live.iter().find(|e| e.data_file.content_type() != DataContentType::Data) {
-            Some(e) => Err(self.has_deletes(e.data_file.file_path())),
-            None => Ok(live),
+        self.only_data(self.live_in(&self.manifests_at(snapshot).await?).await?)
+    }
+
+    /// The live data files of `snapshot`, one of this table, each with the id of the partition spec that it was written
+    /// with.
+    pub(crate) async fn files_with_specs(&self, snapshot: &SnapshotRef) -> Result<Vec<(i32, LiveEntry)>> {
+        let metadata = self.metadata();
+        if metadata.partition_specs_iter().len() == 1 {
+            let is_current = metadata.current_snapshot_id() == Some(snapshot.snapshot_id());
+            let files = if is_current { self.files().await? } else { Arc::new(self.files_at(snapshot).await?) };
+            let spec = metadata.default_partition_spec_id();
+            return Ok(files.iter().map(|file| (spec, file.clone())).collect());
         }
+        // A file's entry doesn't say it, and its manifest does.
+        let manifests = self.manifests_at(snapshot).await?;
+        let files = manifests.iter().map(|m| async {
+            let files = self.only_data(self.live_in(std::slice::from_ref(m)).await?)?;
+            Ok::<_, Error>(files.into_iter().map(|file| (m.partition_spec_id, file)))
+        });
+        Ok(futures::future::try_join_all(files).await?.into_iter().flatten().collect())
     }
 
     /// All live data files at `snapshot`, also if it has delete files: rows that those delete are still in the files.
@@ -653,6 +668,13 @@ impl Table {
     async fn live_in(&self, manifests: &[ManifestFile]) -> Result<Vec<LiveEntry>> {
         let loaded = futures::future::try_join_all(manifests.iter().map(|m| self.lake.manifest(m))).await?;
         Ok(loaded.iter().flat_map(|es| es.iter().filter(|e| e.status != ManifestStatus::Deleted).cloned()).collect())
+    }
+
+    fn only_data(&self, live: Vec<LiveEntry>) -> Result<Vec<LiveEntry>> {
+        match live.iter().find(|e| e.data_file.content_type() != DataContentType::Data) {
+            Some(e) => Err(self.has_deletes(e.data_file.file_path())),
+            None => Ok(live),
+        }
     }
 
     fn has_deletes(&self, path: &str) -> Error {

@@ -1,0 +1,24 @@
+{"commits": 20, "days": 30, "filter": "no filter", "who": "client", "state": "warm", "files": 600, "ms": [128.7, 145.7, 113.8, 110.6, 108.8], "requests": [14, 14, 14, 14, 14]}
+{"commits": 20, "days": 30, "filter": "no filter", "who": "server", "state": "warm", "files": 600, "ms": [38.7, 39.1, 39.7, 42.1, 38.9], "requests": [2, 2, 2, 2, 2]}
+{"commits": 20, "days": 30, "filter": "no filter", "who": "server", "state": "after a commit", "files": 605, "ms": [40.1, 42.1, 42.9, 43.1, 46.0], "requests": [2, 2, 2, 2, 2]}
+{"commits": 20, "days": 30, "filter": "no filter", "who": "server", "state": "cold", "files": 605, "ms": [49.9, 43.9, 94.2, 87.2, 44.7], "requests": [2, 2, 2, 2, 2]}
+{"commits": 20, "days": 30, "filter": "one day", "who": "client", "state": "warm", "files": 20, "ms": [111.2, 109.1, 123.6, 115.1, 106.5], "requests": [4, 4, 4, 4, 4]}
+{"commits": 20, "days": 30, "filter": "one day", "who": "server", "state": "warm", "files": 20, "ms": [30.9, 29.9, 47.7, 30.4, 34.6], "requests": [2, 2, 2, 2, 2]}
+{"commits": 20, "days": 30, "filter": "one day", "who": "server", "state": "after a commit", "files": 20, "ms": [35.9, 33.3, 45.1, 31.9, 49.2], "requests": [2, 2, 2, 2, 2]}
+{"commits": 20, "days": 30, "filter": "one day", "who": "server", "state": "cold", "files": 20, "ms": [32.0, 34.4, 39.6, 35.8, 31.2], "requests": [2, 2, 2, 2, 2]}
+{"commits": 20, "days": 30, "filter": "a series that isn't there", "who": "client", "state": "warm", "files": 0, "ms": [112.6, 137.6, 126.4, 113.3, 125.6], "requests": [6, 6, 6, 6, 6]}
+{"commits": 20, "days": 30, "filter": "a series that isn't there", "who": "server", "state": "warm", "files": 0, "ms": [30.6, 29.8, 28.7, 35.1, 28.8], "requests": [2, 2, 2, 2, 2]}
+{"commits": 20, "days": 30, "filter": "a series that isn't there", "who": "server", "state": "after a commit", "files": 0, "ms": [35.8, 29.2, 30.8, 35.7, 31.3], "requests": [2, 2, 2, 2, 2]}
+{"commits": 20, "days": 30, "filter": "a series that isn't there", "who": "server", "state": "cold", "files": 0, "ms": [30.4, 31.8, 28.6, 30.9, 39.4], "requests": [2, 2, 2, 2, 2]}
+{"commits": 100, "days": 30, "filter": "no filter", "who": "client", "state": "warm", "files": 3000, "ms": [289.8, 170.9, 205.3, 203.0, 289.4], "requests": [6, 6, 6, 6, 6]}
+{"commits": 100, "days": 30, "filter": "no filter", "who": "server", "state": "warm", "files": 3000, "ms": [115.1, 102.7, 158.5, 129.8, 101.8], "requests": [2, 2, 2, 2, 2]}
+{"commits": 100, "days": 30, "filter": "no filter", "who": "server", "state": "after a commit", "files": 3005, "ms": [131.0, 139.1, 98.5, 106.9, 105.9], "requests": [2, 2, 2, 2, 2]}
+{"commits": 100, "days": 30, "filter": "no filter", "who": "server", "state": "cold", "files": 3005, "ms": [125.2, 106.8, 110.4, 103.1, 110.0], "requests": [2, 2, 2, 2, 2]}
+{"commits": 100, "days": 30, "filter": "one day", "who": "client", "state": "warm", "files": 100, "ms": [268.3, 180.3, 159.3, 159.2, 155.2], "requests": [6, 6, 6, 6, 6]}
+{"commits": 100, "days": 30, "filter": "one day", "who": "server", "state": "warm", "files": 100, "ms": [51.8, 43.7, 50.8, 55.6, 54.4], "requests": [2, 2, 2, 2, 2]}
+{"commits": 100, "days": 30, "filter": "one day", "who": "server", "state": "after a commit", "files": 100, "ms": [47.1, 53.5, 49.8, 47.5, 54.2], "requests": [2, 2, 2, 2, 2]}
+{"commits": 100, "days": 30, "filter": "one day", "who": "server", "state": "cold", "files": 100, "ms": [51.1, 52.0, 73.9, 52.2, 57.5], "requests": [2, 2, 2, 2, 2]}
+{"commits": 100, "days": 30, "filter": "a series that isn't there", "who": "client", "state": "warm", "files": 0, "ms": [169.7, 203.7, 162.4, 163.4, 244.3], "requests": [12, 12, 12, 12, 12]}
+{"commits": 100, "days": 30, "filter": "a series that isn't there", "who": "server", "state": "warm", "files": 0, "ms": [44.4, 49.1, 39.8, 41.3, 37.9], "requests": [2, 2, 2, 2, 2]}
+{"commits": 100, "days": 30, "filter": "a series that isn't there", "who": "server", "state": "after a commit", "files": 0, "ms": [57.6, 52.2, 50.3, 47.4, 47.4], "requests": [2, 2, 2, 2, 2]}
+{"commits": 100, "days": 30, "filter": "a series that isn't there", "who": "server", "state": "cold", "files": 0, "ms": [46.6, 44.2, 53.8, 39.7, 50.0], "requests": [2, 2, 2, 2, 2]}
