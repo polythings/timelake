@@ -535,7 +535,9 @@ mod tests {
         let held = ["version-hint.text", "timelake-head"].map(|name| store.hold(crate::testing::Op::Put, name));
         let table = append(table, 0).await;
         tokio::time::sleep(5 * GONE_AFTER).await;
-        held.map(crate::testing::Held::release);
+        for held in held {
+            held.release();
+        }
         crate::flush().await;
         assert_eq!(named(&table).await, (2, 2));
         let after = ["version-hint.text", "timelake-head"].map(|name| store.written_at(name).len());
