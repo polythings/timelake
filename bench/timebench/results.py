@@ -64,6 +64,8 @@ class RunRecord(TypedDict, total=False):
     """A kind of run of the same workload and target (``bulk``: loaded in large commits); absent for the default."""
     reader_settings: dict[str, str]
     """Session settings of Timelake's reader (``TIMEBENCH_TIMELAKE_SETTINGS``), for comparing them; absent if unset."""
+    table_settings: dict[str, str]
+    """Settings of Timelake's tables (``TIMEBENCH_TIMELAKE_TABLE_SETTINGS``), for comparing them; absent if unset."""
     ducklake_checkpoint_commits: int
     """The commits between two checkpoints of a tuned DuckLake during ingest (``BENCH_DUCKLAKE_CHECKPOINT_COMMITS``)."""
     reader_options: dict[str, str]
@@ -291,6 +293,8 @@ class IngestRecord(TypedDict, total=False):
     bytes: int
     data_files: int
     data_bytes: int
+    current_data_bytes: int
+    """The data files of the tables' current versions after maintenance, where a system can tell (since 2026-12-26)."""
     expiring_bytes: int
     """How many of ``bytes``, at least, the system deletes by itself later (since 2026-12-25)."""
     catalog_bytes: int

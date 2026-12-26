@@ -86,6 +86,8 @@ const PhaseSchema = z.object({
   bytes: z.number().optional(),
   data_files: z.number().optional(),
   data_bytes: z.number().optional(),
+  /** The data files of the tables' current versions, where a system can tell (runs since 2026-12-26). */
+  current_data_bytes: z.number().optional(),
   /** How many of `bytes`, at least, the system deletes by itself later (runs since 2026-12-25). */
   expiring_bytes: z.number().optional(),
   /** How many of `bytes` are in the database of the system's catalog (DuckLake). */

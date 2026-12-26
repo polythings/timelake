@@ -104,7 +104,9 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   the concurrent dashboards if asked, without ingesting (servers start as in a full run). `TIMEBENCH_TIMELAKE_OPTIONS=key=value,...` adds storage
   options to Timelake's readers, to compare settings on the same tables (`timelake_cache=off`), and
   `TIMEBENCH_TIMELAKE_SETTINGS=key=value,...` session settings of the CLI reader
-  (`timelake.filter_pushdown=true`). The run file records both (`reader_settings`, `reader_options`). Such A/B runs go
+  (`timelake.filter_pushdown=true`). `TIMEBENCH_TIMELAKE_TABLE_SETTINGS=max-snapshots=1,...` creates the tables with
+  other settings, so it needs an ingest. The run file records all three (`reader_settings`, `reader_options`,
+  `table_settings`). Such A/B runs go
   in `results/experiments/<date>/` with an index of what each arm changed, not in `results/runs`.
 - **Adding a workload or system:** subclass `Workload` or `System` and register it in its package's `__init__.py`.
   Queries go in `queries/<suite>/queries.sql` with the dialect placeholders of `timebench/queries.py`.

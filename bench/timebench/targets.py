@@ -48,6 +48,8 @@ class TableStats(TypedDict):
     """Live data files: not those of older versions that nothing has deleted yet."""
     rows: int
     """Rows in them; a row sent twice counts twice until maintenance drops one."""
+    bytes: int
+    """Their size, without metadata."""
 
 
 @dataclass(frozen=True)

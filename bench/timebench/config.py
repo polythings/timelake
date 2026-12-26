@@ -42,6 +42,7 @@ S3TABLES_WAIT_ENV = "BENCH_S3TABLES_WAIT_S"
 TIMELAKE_CLI_ENV = "BENCH_TIMELAKE_CLI"
 TIMELAKE_OPTIONS_ENV = "TIMEBENCH_TIMELAKE_OPTIONS"
 TIMELAKE_SETTINGS_ENV = "TIMEBENCH_TIMELAKE_SETTINGS"
+TIMELAKE_TABLE_SETTINGS_ENV = "TIMEBENCH_TIMELAKE_TABLE_SETTINGS"
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,8 @@ class BenchConfig:
     """Extra storage options for Timelake's readers, for comparing settings such as ``timelake_cache=off``."""
     timelake_settings: Mapping[str, str] = field(default_factory=dict)
     """Session settings for Timelake's readers, for comparing settings such as ``timelake.filter_pushdown=true``."""
+    timelake_table_settings: Mapping[str, str] = field(default_factory=dict)
+    """Settings of Timelake's time-series tables, for comparing them, such as ``max-snapshots=1``."""
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> BenchConfig:
@@ -118,6 +121,7 @@ class BenchConfig:
             timelake_cli=Path(env.get(TIMELAKE_CLI_ENV) or default.timelake_cli),
             timelake_options=key_values(env.get(TIMELAKE_OPTIONS_ENV, "")),
             timelake_settings=key_values(env.get(TIMELAKE_SETTINGS_ENV, "")),
+            timelake_table_settings=key_values(env.get(TIMELAKE_TABLE_SETTINGS_ENV, "")),
         )
 
     def to_env(self) -> dict[str, str]:
@@ -144,6 +148,7 @@ class BenchConfig:
             TIMELAKE_CLI_ENV: str(self.timelake_cli),
             TIMELAKE_OPTIONS_ENV: ",".join(f"{k}={v}" for k, v in self.timelake_options.items()),
             TIMELAKE_SETTINGS_ENV: ",".join(f"{k}={v}" for k, v in self.timelake_settings.items()),
+            TIMELAKE_TABLE_SETTINGS_ENV: ",".join(f"{k}={v}" for k, v in self.timelake_table_settings.items()),
         }
         return {k: v for k, v in env.items() if v}
 

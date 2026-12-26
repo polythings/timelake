@@ -167,11 +167,11 @@ class DuckLake(System):
     @override
     def table_stats(self) -> dict[str, TableStats]:
         out: dict[str, TableStats] = {}
-        for table, files in self.con.execute(
-            "SELECT table_name, file_count FROM ducklake_table_info('lake')"
+        for table, files, size in self.con.execute(
+            "SELECT table_name, file_count, file_size_bytes FROM ducklake_table_info('lake')"
         ).fetchall():
             count = self.con.execute(f"SELECT count(*) FROM {table}").fetchone()
-            out[table] = {"files": files, "rows": count[0] if count else 0}
+            out[table] = {"files": files, "rows": count[0] if count else 0, "bytes": size}
         self.release()
         return out
 

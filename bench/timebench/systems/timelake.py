@@ -80,7 +80,12 @@ class Timelake(System):
         name = f"{self.namespace}.{spec.name}"
         if spec.time_column:
             table = self.lake.create_table(
-                name, schema, time_column=spec.time_column, series_key=list(spec.series_key), dedup=spec.dedup
+                name,
+                schema,
+                time_column=spec.time_column,
+                series_key=list(spec.series_key),
+                dedup=spec.dedup,
+                properties={f"timelake.{k}": v for k, v in self.place.config.timelake_table_settings.items()},
             )
         else:
             table = self.lake.create_table(name, schema)
@@ -130,7 +135,9 @@ class Timelake(System):
     def table_stats(self) -> dict[str, TableStats]:
         names = [name for name in self.lake.tables() if name.startswith(f"{self.namespace}.")]
         infos = {name.split(".", 1)[1]: self.lake.table(name).info() for name in names}
-        return {name: {"files": info["files"], "rows": info["rows"]} for name, info in infos.items()}
+        return {
+            name: {"files": info["files"], "rows": info["rows"], "bytes": info["bytes"]} for name, info in infos.items()
+        }
 
     @override
     def maintain(self) -> None:

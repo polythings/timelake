@@ -308,16 +308,25 @@ def run_header(spec: RunSpec, started: dt.datetime) -> RunRecord:
         header["variant"] = spec.variant
     if "timelake" in spec.systems:
         header["builds"] = meta.builds(config.timelake_cli)
-    # What an A/B arm changed: the reader's session settings and storage options, if set.
-    if config.timelake_settings:
-        header["reader_settings"] = dict(config.timelake_settings)
-    if any(name.startswith("ducklake") for name in spec.systems):
-        header["ducklake_checkpoint_commits"] = config.ducklake_checkpoint_commits
-    if config.timelake_options:
-        header["reader_options"] = dict(config.timelake_options)
+    header.update(compared_settings(spec))
     if spec.concurrency:
         header.update(concurrency=list(spec.concurrency), concurrency_seconds=spec.concurrency_seconds)
     return header
+
+
+def compared_settings(spec: RunSpec) -> RunRecord:
+    """What an A/B arm can change: the settings of Timelake's readers and tables, if set, and DuckLake's checkpoints."""
+    config = spec.config
+    out: RunRecord = {}
+    if config.timelake_settings:
+        out["reader_settings"] = dict(config.timelake_settings)
+    if config.timelake_options:
+        out["reader_options"] = dict(config.timelake_options)
+    if config.timelake_table_settings:
+        out["table_settings"] = dict(config.timelake_table_settings)
+    if any(name.startswith("ducklake") for name in spec.systems):
+        out["ducklake_checkpoint_commits"] = config.ducklake_checkpoint_commits
+    return out
 
 
 def ingest_and_query(
@@ -647,6 +656,8 @@ def maintain(system: System) -> IngestRecord:
         system.place.save_state(state)
         out.update(status="ok", seconds=round(seconds, 2))
         out.update(storage(system.stats()))
+        if tables := system.table_stats():
+            out["current_data_bytes"] = sum(table["bytes"] for table in tables.values())
         out.update(system.maintain_extras())
     except Exception as e:  # noqa: BLE001 (as in ingest)
         out.update(status="error", error=f"{type(e).__name__}: {e}"[:300])

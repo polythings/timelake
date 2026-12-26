@@ -48,6 +48,7 @@ def test_a_run_answers_as_the_reference_does(name: str, tuning: Tuning, config: 
     phases = [r for r in records if r["kind"] in {"ingest", "maintain"} and r["system"] == name]
     assert [r["status"] for r in phases] == ["ok", "ok"], phases
     assert all(0 < r["catalog_bytes"] < r["bytes"] for r in phases[1:])
+    assert all(0 < r["current_data_bytes"] <= r["data_bytes"] for r in phases[1:])
     queries = [r for r in records if r["kind"] == "query" and r["system"] == name]
     assert {q["checkpoint"] for q in queries} == {"ingested", "maintained"}
     assert all(q["status"] == "ok" and q["correct"] for q in queries), queries
