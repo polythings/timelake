@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use iceberg::TableUpdate;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, ManifestFile, ManifestList,
     ManifestListWriter, ManifestWriterBuilder, PartitionSpec, Struct, TableMetadata,
@@ -11,6 +12,7 @@ use iceberg::spec::{
 use parquet::arrow::ArrowWriter;
 use serde_json::{Value, json};
 use timelake::Lake;
+use timelake_format::layout::metadata_uri;
 
 use crate::{Client, T0, TABLE, batch, requirement_main};
 
@@ -194,6 +196,15 @@ async fn write_list(lake: &Lake, metadata: &TableMetadata, id: i64, sequence: i6
     writer.add_manifests(all.into_iter()).unwrap();
     writer.close().await.unwrap();
     uri
+}
+
+/// Commits `commit` as a program does that writes to the bucket itself: without the catalog, and what it checks.
+pub(crate) async fn commit_past_the_catalog(lake: &Lake, commit: &Value) {
+    let table = lake.table("iot.r").await.unwrap();
+    let updates: Vec<TableUpdate> = serde_json::from_value(commit["updates"].clone()).unwrap();
+    let next = updates.into_iter().fold(table.metadata_builder(), |builder, update| update.apply(builder).unwrap());
+    let next = serde_json::to_vec(&next.build().unwrap().metadata).unwrap();
+    lake.storage().write(&metadata_uri(table.location(), table.version() + 1), next.into()).await.unwrap();
 }
 
 /// A commit that replaces `old` by a file of `rows`, as an engine deletes rows by copy-on-write;

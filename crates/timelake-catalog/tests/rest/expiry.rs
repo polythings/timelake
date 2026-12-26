@@ -8,8 +8,9 @@ use futures::FutureExt;
 use serde_json::{Value, json};
 use timelake::{AppendOptions, BatchId, BatchNumber, MaintainOptions, Table, property};
 
+use crate::contract::oldest_file;
 use crate::store::FaultyStore;
-use crate::{Client, TABLE, batch, foreign, options, requirement_main, rows, schema};
+use crate::{Client, T0, TABLE, append, batch, foreign, options, query, requirement_main, rows, schema};
 
 /// A table with these settings, whose last-value index and files of batch ids go with their snapshots.
 async fn table_with(settings: &[(&str, &str)]) -> (Table, Arc<FaultyStore>, Client) {
@@ -142,6 +143,61 @@ async fn a_rollback_by_another_engine_takes_batches_out() {
             assert!(!send(&table, &[id], device).await.1, "at once: {at_once}, {id}");
         }
         assert_eq!(rows(&store).await.lines().count(), 6);
+    }
+}
+
+/// A program that writes to the bucket itself deletes rows of the oldest day, and before the rollup is refreshed, an
+/// engine expires all snapshots that say so. The files that are left are older than the rollup's last refresh, so only
+/// the record that the catalog adds to the expiry tells which buckets are wrong: those of that day.
+#[tokio::test]
+async fn a_rollup_is_computed_again_where_rows_were_deleted() {
+    const DAY: i64 = 86_400;
+    const NEXT_DAYS: &str = "|1|1|1|\n|2|1|1|\n|3|1|1|";
+    for (left, went_back) in [(vec![(0, 1, 1.0)], false), (vec![], false), (vec![(0, 1, 1.0)], true)] {
+        let case = format!("left: {left:?}, went back in the same commit: {went_back}");
+        let (table, store, client) = table_with(&[]).await;
+        let table = append(&table, &[(0, 1, 1.0), (60, 2, 2.0)]).await.unwrap();
+        let oldest = oldest_file(&table).await;
+        let table = append(&table, &[(DAY, 1, 1.0)]).await.unwrap();
+        append(&table, &[(2 * DAY, 1, 1.0)]).await.unwrap();
+        let rollup = "CREATE MATERIALIZED ROLLUP iot.r_1h AS SELECT device, time_bucket(INTERVAL '1 hour', time) AS \
+                      bucket, count(*) AS n FROM iot.r GROUP BY device, bucket";
+        query(&store, rollup).await;
+        let stored = "SELECT date_part('day', bucket) - 1 AS day, device, n FROM iot.r_1h ORDER BY 1, 2";
+        assert_eq!(query(&store, stored).await, "|0|1|1|\n|0|2|1|\n|1|1|1|\n|2|1|1|", "{case}");
+
+        let delete = foreign::rewrite(&client, &store.lake(), &oldest, &left).await;
+        // The catalog refuses that for a table with rollups.
+        foreign::commit_past_the_catalog(&store.lake(), &delete).await;
+        let table = append(&store.lake().table("iot.r").await.unwrap(), &[(3 * DAY, 1, 1.0)]).await.unwrap();
+        if went_back {
+            let back_to = table.metadata().current_snapshot_id();
+            let current = append(&table, &[(4 * DAY, 1, 1.0)]).await.unwrap().metadata().current_snapshot_id();
+            let mut gone = older_snapshots(&store).await;
+            gone.retain(|id| Some(*id) != back_to);
+            gone.extend(current);
+            let commit = json!({"requirements": [requirement_main(current)], "updates": [
+                {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": back_to},
+                {"action": "remove-snapshots", "snapshot-ids": gone},
+            ]});
+            let (status, answer) = client.post(TABLE, &commit).await;
+            assert_eq!(status, 200, "{case}: {answer}");
+        } else {
+            expire_all(&store, &client).await;
+        }
+
+        let table = store.lake().table("iot.r").await.unwrap();
+        assert_eq!(table.metadata().snapshots().count(), 1, "{case}");
+        table.maintain(MaintainOptions::default()).await.unwrap();
+        let first = if left.is_empty() { "" } else { "|0|1|1|\n" };
+        assert_eq!(query(&store, stored).await, format!("{first}{NEXT_DAYS}"), "{case}");
+        let record: Value = serde_json::from_str(&table.metadata().properties()[property::CHANGED_ROWS]).unwrap();
+        let changes = record["changes"].as_array().unwrap_or_else(|| panic!("{case}: {record}"));
+        let times: Vec<_> =
+            changes.iter().map(|c| [&c["time"]["start"], &c["time"]["end"]].map(Value::as_i64)).collect();
+        let first_day =
+            |time: &Option<i64>| time.is_some_and(|ms| (0..=DAY).contains(&(ms - T0 / 1000).div_euclid(1000)));
+        assert!(!times.is_empty() && times.iter().flatten().all(first_day), "{case}: {record}");
     }
 }
 

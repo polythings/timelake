@@ -20,8 +20,16 @@ use crate::{Chunk, property, summary};
 
 /// The current snapshot of `table` and those before it, newest first, and what each did to the rows that were there.
 fn past_commits(table: &Table) -> impl Iterator<Item = (Commit, OldRows)> {
+    past_commits_from(table, table.metadata().current_snapshot())
+}
+
+/// The same for `snapshot`, one of `table`, and those before it.
+fn past_commits_from<'a>(
+    table: &'a Table,
+    snapshot: Option<&'a SnapshotRef>,
+) -> impl Iterator<Item = (Commit, OldRows)> {
     let metadata = table.metadata();
-    crate::commit::history(table).map(|s| {
+    crate::commit::history_of(table, snapshot).map(|s| {
         let parent = s.parent_snapshot_id().and_then(|id| metadata.snapshot_by_id(id));
         let parent = parent.map(|p| &p.summary().additional_properties);
         let rows = OldRows::after(s.summary().operation.as_str(), &s.summary().additional_properties, parent);
@@ -48,9 +56,15 @@ pub(super) fn first_changes(table: &Table) -> Option<(String, String)> {
 }
 
 /// The property that records what the snapshots `expired` of `table` did to its rows, for the commit that removes them.
-/// Their manifests are read, as expiry does anyway.
-pub(crate) async fn record_of_changes(table: &Table, expired: &[i64]) -> Result<HashMap<String, String>> {
-    let (known, history) = (table.contract().changed_rows.as_ref(), past_commits(table).collect::<Vec<_>>());
+/// `newest` is the newest one that is still in the history then: the current one, unless that commit goes back to an
+/// earlier one, too. Their manifests are read, as expiry does anyway.
+pub(crate) async fn record_of_changes(
+    table: &Table,
+    newest: Option<&SnapshotRef>,
+    expired: &[i64],
+) -> Result<HashMap<String, String>> {
+    let known = table.contract().changed_rows.as_ref();
+    let history: Vec<_> = past_commits_from(table, newest).collect();
     let expired: HashSet<i64> = expired.iter().copied().collect();
     let mut times = HashMap::new();
     for (id, rows) in ChangedRows::needed(&history, &expired) {

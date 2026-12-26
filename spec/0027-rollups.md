@@ -267,11 +267,13 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
       has expired. Otherwise the first gap wouldn't show.
     - It is a property and no entry in the snapshot summary, which each commit would have to carry over: other programs
       and older releases keep properties they don't know, and appends cost nothing.
-    - If the oldest snapshot doesn't follow the record's end, another program expired some, and what they did isn't
-      known. That counts as a change of any time. The ids tell: the snapshot names the last recorded one as its parent.
-      One that names none can be the table's first, which its sequence number (1) says. PyIceberg's expiry takes the
-      parent's name out of the oldest snapshot that it leaves. Then there is a gap, unless the record began with that
-      snapshot. What was recorded before a gap stays in the record.
+    - An engine's expiry through the REST catalog ([spec 32](0032-rest-catalog.md)) gets the same record from the
+      catalog.
+    - If the oldest snapshot doesn't follow the record's end, another program expired some without the catalog, and what
+      they did isn't known. That counts as a change of any time. The ids tell: the snapshot names the last recorded one
+      as its parent. One that names none can be the table's first, which its sequence number (1) says. PyIceberg's
+      expiry takes the parent's name out of the oldest snapshot that it leaves. Then there is a gap, unless the record
+      began with that snapshot. What was recorded before a gap stays in the record.
     - The numbers of commits to branches, and of ones that were rolled back, are missing in the history. A rollup can
       reflect one of them, and the record then says that any time can have changed for it (`after`), but for no other.
     - After a rollback the record can name a commit that is no longer in the history. Its time is then computed again
@@ -309,12 +311,12 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
     - A record of a deletion doesn't explain why a whole partition is gone: rows of it can have been deleted, and the
       rest dropped later. So its buckets go only if all commits since the last refresh are known, and none of them can
       be such a retention.
-    - If another program deleted the rows of the oldest partitions, and expired the snapshots that say so, the buckets
-      stay with the deleted rows. The report names the last such partition (`partitions_taken_for_dropped`), once, with
-      the earlier ones that are there or that a record says rows were deleted from, and `info` on the rollup has the
-      time up to which buckets stay (`kept_before_ms`). To compute them again, create the rollup again
-      ([#575](https://github.com/polythings/timelake/issues/575): a way that keeps the buckets of other series). The
-      same goes for a dropped day whose rows are all written again.
+    - If another program deleted the rows of the oldest partitions, and expired the snapshots that say so without the
+      REST catalog, the buckets stay with the deleted rows. The report names the last such partition
+      (`partitions_taken_for_dropped`), once, with the earlier ones that are there or that a record says rows were
+      deleted from, and `info` on the rollup has the time up to which buckets stay (`kept_before_ms`). To compute them
+      again, create the rollup again ([#575](https://github.com/polythings/timelake/issues/575): a way that keeps the
+      buckets of other series). The same goes for a dropped day whose rows are all written again.
     - The same if it deleted whole files of the oldest partitions in a table without a last-value index, and newer files
       of them stay, also if the snapshots or the record tell of it: a retention of 0.7.0 can have done that.
   - **From an earlier release.** 0.7.0 and older refresh a rollup as if no row had been deleted. A rollup without field

@@ -704,7 +704,7 @@ async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option
     let due = &(&reachable(base, &due, Missing::Skip).await? - &kept) - &waiting;
     let (due, waiting) = (in_store(due), in_store(waiting));
     let record = batch_ids::after_expiry(base, &ids, now_ms).await?;
-    let changes = record_of_changes(base, &ids).await?;
+    let changes = record_of_changes(base, base.metadata().current_snapshot(), &ids).await?;
     kept.extend(if record.replaces() {
         record.uri().map(str::to_string)
     } else {
@@ -737,7 +737,7 @@ async fn write_down(base: &Table, lists: &Mutex<RunLists>, mut replaced: Replace
 
 /// `next`, a version that another program made of `base`, with what Timelake's own expiry and rollback leave in the
 /// table, if the program removed snapshots or went back to an earlier one: the ids of the batches, the state of the
-/// ingestions, and which snapshots are out of the history.
+/// ingestions, which snapshots are out of the history, and which rows the expired ones changed.
 ///
 /// Of the files that are out of use, only those are listed for a later expiry that the program doesn't know. The others
 /// are for the program to delete, or to keep.
@@ -772,7 +772,7 @@ pub(crate) async fn with_own_records(base: &Table, next: TableMetadata) -> Resul
         let lists = Mutex::new(RunLists::new(base.location(), &base.id().table_uuid));
         let replaced = Replaced { waiting, delete_after_ms, ..Replaced::default() };
         write_down(base, &lists, replaced, &record).await?;
-        builder = batch_ids::point_to(&record, builder)?;
+        builder = batch_ids::point_to(&record, builder)?.set_properties(record_of_changes(base, from, &ids).await?)?;
     }
     Ok(builder.build()?.metadata)
 }
