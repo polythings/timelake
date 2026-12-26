@@ -82,7 +82,12 @@ class Paimon(JvmSystem):
     def open_reader(cls, reader: str, place: Place, state: dict[str, Any]) -> Runner:
         con = connect(place)
         for table, location in state["tables"].items():
-            has_day = place.tuning == Tuning.TUNED and state["specs"][table]["time_column"]
-            columns = f"* EXCLUDE ({DAY})" if has_day else "*"
+            spec = state["specs"][table]
+            time = spec["time_column"]
+            columns = f"* EXCLUDE ({DAY})" if place.tuning == Tuning.TUNED and time else "*"
+            if spec.get("dedup"):
+                # The extension fails on a filter by a time that is in the primary key ("Convert literal from row not
+                # valid for schema"). An expression keeps the filter in DuckDB, which then reads all days.
+                columns += f" REPLACE ({time} + INTERVAL 0 SECOND AS {time})"
             con.execute(f"CREATE VIEW {table} AS SELECT {columns} FROM paimon_scan('{location}')")
         return duckdb_runner(con)
