@@ -59,6 +59,10 @@ jobs:
             cargo clippy -p timelake-ingest --all-targets --no-default-features --features "$features" -- -D warnings
           done
       - run: cargo test --workspace
+      - name: The Kafka input, which isn't in the default features
+        run: |
+          cargo clippy -p timelake-ingest --features kafka --all-targets -- -D warnings
+          cargo test -p timelake-ingest --features kafka --test kafka
       - name: Commits on an S3-compatible server
         env:
           AWS_ACCESS_KEY_ID: testkey

@@ -18,9 +18,11 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
-use crate::config::{Config, InputConfig, KinesisConfig, MqttConfig, ServiceConfig};
+use crate::config::{Config, InputConfig, KafkaConfig, KinesisConfig, MqttConfig, ServiceConfig};
 use crate::error::{Error, Result, panic_message};
 use crate::http::HttpServer;
+#[cfg(feature = "kafka")]
+use crate::kafka::KafkaReader;
 #[cfg(feature = "kinesis")]
 use crate::kinesis::KinesisReader;
 #[cfg(feature = "mqtt")]
@@ -74,6 +76,7 @@ impl Service {
                 InputConfig::Http(http) => servers.push(HttpServer::bind(&pipeline, http).await?),
                 InputConfig::Kinesis(kinesis) => readers.push(kinesis_reader(&pipeline, kinesis)?),
                 InputConfig::Mqtt(mqtt) => readers.push(mqtt_reader(&pipeline, mqtt)?),
+                InputConfig::Kafka(kafka) => readers.push(kafka_reader(&pipeline, kafka)?),
             }
         }
         Ok(Self { pipeline, config: service, servers, readers, status })
@@ -172,7 +175,18 @@ fn mqtt_reader(_: &Pipeline, MqttConfig { name, .. }: MqttConfig) -> Result<Read
     Err(not_built(&name, "MQTT", "mqtt"))
 }
 
-#[cfg(not(all(feature = "kinesis", feature = "mqtt")))]
+#[cfg(feature = "kafka")]
+fn kafka_reader(pipeline: &Pipeline, config: KafkaConfig) -> Result<Reader> {
+    let reader = KafkaReader::new(pipeline, config)?;
+    Ok(Box::new(|stop| reader.run(stop).boxed()))
+}
+
+#[cfg(not(feature = "kafka"))]
+fn kafka_reader(_: &Pipeline, KafkaConfig { name, .. }: KafkaConfig) -> Result<Reader> {
+    Err(not_built(&name, "Kafka", "kafka"))
+}
+
+#[cfg(not(all(feature = "kinesis", feature = "mqtt", feature = "kafka")))]
 fn not_built(input: &str, what: &str, feature: &str) -> Error {
     Error::Config(format!("input {input:?}: this build has no {what} (feature {feature})"))
 }

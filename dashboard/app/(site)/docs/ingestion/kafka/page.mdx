@@ -1,0 +1,95 @@
+export const metadata = { title: "Kafka input" }
+
+# Kafka input
+
+An input of type `kafka` reads topics of a Kafka cluster, or of one that speaks its protocol, such as Redpanda, into the table of a [pipeline](/docs/ingestion). A message counts as read once its rows are in the table. What a message holds, how it is decoded, and what becomes of records that don’t fit is the same as for other inputs ([Ingestion](/docs/ingestion#decoding)).
+
+```yaml
+name: plant-1
+warehouse: s3://my-bucket/lake
+
+inputs:
+  - type: kafka
+    name: readings
+    brokers: ["broker-1.example.com:9092", "broker-2.example.com:9092"]
+    topics: [plant.readings]
+    fields: { key: device }
+    options:
+      security.protocol: SASL_SSL
+      sasl.mechanism: SCRAM-SHA-512
+      sasl.username: ingest
+      sasl.password: ${KAFKA_PASSWORD}
+
+outputs:
+  table:
+    name: iot.readings
+    create:
+      schema: "device:string, time:timestamptz, value:double"
+      time_column: time
+      series_key: [device]
+```
+
+The client is librdkafka, which is built from its C source. So the input is behind the feature `kafka`, which isn’t on by default, and TLS and SASL are behind `kafka-tls`:
+
+```bash
+cargo install --git https://github.com/polythings/timelake timelake-ingest --features kafka-tls
+timelake-ingest pipeline.yaml
+```
+
+In a program of your own, `KafkaReader::new(&pipeline, config)?.run(stop)` reads until `stop` resolves.
+
+| Setting | Default | |
+|---|---|---|
+| `brokers` | | Some brokers of the cluster, as `host:port`. The client asks them for the others |
+| `topics` | | Names of topics, or regular expressions for them, which start with `^` |
+| `group` | `<pipeline>-<input>` | The consumer group. The cluster keeps for it how far each partition was read |
+| `start` | `earliest` | Where to begin in a partition that the group hasn’t read: with the `earliest` message, or with the `latest`, which leaves out what is there |
+| `on_gap` | `continue` | What to do when [messages were lost](#messages-that-were-lost): `continue`, or `stop` |
+| `format` | `json` | What a message holds: `json`, `ndjson`, `line_protocol`, `arrow_ipc`, or `raw` for [anything else](/docs/ingestion#other-formats). The times of line protocol are in `decode.time_unit`, or nanoseconds |
+| `fields` | | Fields for what is known of a message: `topic`, `partition`, `offset`, `key`, and `timestamp`, each with the name that the field gets |
+| `ack` | `committed` | When a message counts as read by the group: once it is `committed` to the table, or once it is `received` |
+| `options` | | [Settings of librdkafka](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md) under their own names. Those that a key above decides are refused here |
+| `decode` | | [As for other inputs](/docs/ingestion#decoding), such as `envelope` and `records` |
+
+A field of `fields` is as if the record had brought it, so it needs a column, or a processor that uses it. A record’s own field of that name comes first. The key is read as text. Headers aren’t read.
+
+Messages that arrive together, up to 1,000 or 1 MiB, are one batch: [processors](/docs/ingestion#processors) see them together. A record that is rejected is rejected alone, whichever message it came in. The dead-letter table’s column `source` has topic, partition, and offset, as in `plant.readings/3/1042`. A message without a value (a deletion in a compacted topic) or an empty one makes no row.
+
+## What can be lost, and what comes twice
+
+The group’s offsets are stored after the commit to the table:
+
+- **With `ack: committed`**, a crash loses nothing, and what was committed just before it is written again by the next reader. The same goes for messages whose partition moves to another reader of the group while they wait for their commit. Only a table with `dedup` on returns them once ([Where the guarantee ends](/docs/ingestion#where-the-guarantee-ends)).
+- **With `ack: received`**, a crash loses what isn’t committed yet, up to `buffer.max_age`.
+
+## Messages that were lost
+
+When the input gets a partition, it asks the cluster what it has of it, and compares that with what the group has read. The client never goes on somewhere else by itself. Two things are reported:
+
+- **The cluster has deleted messages before they were read**, since the pipeline was behind by more than the topic keeps. Reading goes on with the oldest message there is. The report has the offsets.
+- **The topic was deleted and created again**, or the cluster has lost its last messages. Then the messages that the group has read aren’t where they were. The input notices that by the last one it read, of which it keeps the timestamp and a hash of the key and the value, and reads the topic from its beginning. In a compacted topic that message can be gone although the topic is the same, so then nothing is read again.
+
+Each is an error in the log, a row in the dead-letter table with the partition as its `source`, and counts in the metric `timelake_ingest_gaps_total`. With `on_gap: stop`, the service exits with that reason instead, and does so again whenever it is started, until `on_gap` is `continue`.
+
+**That no gap was reported doesn’t mean that nothing was lost.** These aren’t noticed:
+
+- **A topic that is deleted while the input doesn’t run.** With the topic, the cluster forgets how far the group had read it. So a new topic of that name is read from `start`, like one that nobody has read, and what nobody had read of the old one is lost without a report.
+- **A new topic of the same name while the input reads**, if it has more messages than were read of the old one before the client hears of it. The client doesn’t tell the input a topic’s ID ([#578](https://github.com/polythings/timelake/issues/578)). To be sure, stop the input before you create a topic again. The same goes for a compacted topic whose last message was gone.
+- **A group that the cluster has forgotten**, which it does when nobody has read for a week (`offsets.retention.minutes`). Reading begins at `start` again. With `earliest` that writes messages a second time, and with `latest` it leaves out what came in between.
+- **Partitions that are added to a topic**, with `start: latest`: what is sent to them before the client has seen them, for up to five minutes (`topic.metadata.refresh.interval.ms`), isn’t read. With `earliest` it is.
+
+## Which of two values counts
+
+A later message for the same `(series key, time)` replaces the earlier one, in a table with `dedup` on. Later means later in the partition: the insertion time of a row is the message’s timestamp, and within a partition it is made to ascend with the offset. So it doesn’t matter when a message is read, or by which reader, and one that is written a second time replaces nothing.
+
+- For messages in different partitions, or from different inputs, the timestamps decide. A topic has the sender’s time in them, or the cluster’s with `message.timestamp.type=LogAppendTime`. Give a reading and its correction the same key, so that they are in one partition.
+- A sender whose clock is far ahead gives its values a time that later corrections from elsewhere don’t reach. The cluster can refuse such messages (`message.timestamp.after.max.ms`).
+- The last insertion time is kept in the metadata of the group’s offset, as `inserted=1767225600000000`, beside the timestamp and the hash of the last message. If the offsets are moved by hand, it begins again with the timestamps.
+
+## Several instances
+
+Instances with the same `group` share the partitions, so more instances than partitions don’t read faster. When one stops, the others take over its partitions. [Rules](/docs/ingestion#what-the-rules-remember) see the topics as a whole, whichever instance reads a partition, so with rules the instances wait for each other at each flush.
+
+**When the pipeline is full**, the input reads nothing until there is room again. After five minutes of that (`max.poll.interval.ms`), the cluster gives its partitions to another reader of the group. The client reads ahead of the pipeline, up to 16 MiB (`queued.max.messages.kbytes`), which `limits.max_held_bytes` doesn’t count.
+
+`/metrics` has `timelake_ingest_connected`, which is 1 while the input is in its group, and `timelake_ingest_gaps_total`. The client looks for lost brokers itself, and what it reports is in the log.

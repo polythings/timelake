@@ -74,6 +74,8 @@ serde_path_to_error = "0.1"
 flatbuffers = "25.2.10"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"] }
 md-5 = "0.11"
+# librdkafka, built from its bundled source with every compression that producers use.
+rdkafka = { version = "0.40", default-features = false, features = ["tokio", "libz-static", "zstd"] }
 # The maintained fork of rumqttc, whose last release needs rustls-webpki 0.102.
 rumqttc = { package = "rumqttc-v4-next", version = "0.35", default-features = false, features = ["use-rustls-ring"] }
 # Tests only: how much memory something takes, the signature of a request to S3 (with what object_store signs it), and

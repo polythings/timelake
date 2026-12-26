@@ -97,6 +97,8 @@ pub enum InputConfig {
     Kinesis(KinesisConfig),
     /// Topics of an MQTT broker (`MqttReader`, with the crate's feature `mqtt`).
     Mqtt(MqttConfig),
+    /// Topics of a Kafka cluster (`KafkaReader`, with the crate's feature `kafka`).
+    Kafka(KafkaConfig),
 }
 
 impl InputConfig {
@@ -107,6 +109,7 @@ impl InputConfig {
             Self::Http(c) => &c.name,
             Self::Kinesis(c) => &c.name,
             Self::Mqtt(c) => &c.name,
+            Self::Kafka(c) => &c.name,
         }
     }
 
@@ -117,6 +120,7 @@ impl InputConfig {
             Self::Http(c) => &c.decode,
             Self::Kinesis(c) => &c.decode,
             Self::Mqtt(c) => &c.decode,
+            Self::Kafka(c) => &c.decode,
         }
     }
 
@@ -124,7 +128,8 @@ impl InputConfig {
     pub(crate) fn fields(&self) -> impl Iterator<Item = &str> {
         let known = if let Self::Kinesis(c) = self { c.fields.names() } else { [None; 4] };
         let topics = if let Self::Mqtt(c) = self { &c.topics[..] } else { &[] };
-        known.into_iter().flatten().chain(topics.iter().flat_map(Topic::names))
+        let message = if let Self::Kafka(c) = self { c.fields.names() } else { [None; 5] };
+        known.into_iter().chain(message).flatten().chain(topics.iter().flat_map(Topic::names))
     }
 
     fn validate(&self, limits: &LimitsConfig) -> Result<()> {
@@ -133,6 +138,7 @@ impl InputConfig {
             Self::Http(c) => c.validate(),
             Self::Kinesis(c) => c.validate(limits),
             Self::Mqtt(c) => c.validate(),
+            Self::Kafka(c) => c.validate(),
         }
     }
 }
@@ -351,7 +357,7 @@ impl TryFrom<String> for StreamStart {
     }
 }
 
-/// What to do when the stream has deleted records before they were read.
+/// What to do when records were lost before they were read, since the stream or the cluster had deleted them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnGap {
@@ -471,6 +477,120 @@ impl MqttConfig {
         }
         if !(1..=u64::from(u16::MAX)).contains(&self.keep_alive.as_secs()) {
             return invalid("keep_alive: is from 1 to 65535 seconds");
+        }
+        Ok(())
+    }
+}
+
+/// Topics of a Kafka cluster.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KafkaConfig {
+    /// Names the input in dead letters and logs.
+    pub name: String,
+    /// Brokers of the cluster, as `host:port`. The client asks them for the others.
+    pub brokers: Vec<String>,
+    /// What to read: names of topics, or regular expressions for them, which start with `^`.
+    pub topics: Vec<String>,
+    /// The consumer group (default: the names of the pipeline and the input, as `plant-1-readings`).
+    /// The cluster keeps under it how far the topics were read. Inputs with the same group share the
+    /// partitions, and an input with another one reads everything again.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Where to begin in a partition that the group hasn't read yet (default `earliest`).
+    #[serde(default)]
+    pub start: Start,
+    /// What to do when the cluster has lost messages before they were read (default `continue`).
+    #[serde(default)]
+    pub on_gap: OnGap,
+    /// What a message holds (default `json`).
+    #[serde(default)]
+    pub format: MessageFormat,
+    /// When a message counts as read by the group (default `committed`).
+    #[serde(default)]
+    pub ack: Ack,
+    /// Settings of the client, [librdkafka](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md),
+    /// under its names, such as `security.protocol` or `sasl.password`.
+    #[serde(default, deserialize_with = "client_options")]
+    pub options: BTreeMap<String, Secret>,
+    /// Fields for what is known of a message besides what it holds.
+    #[serde(default)]
+    pub fields: KafkaFields,
+    /// How its records are read.
+    #[serde(default)]
+    pub decode: DecodeConfig,
+}
+
+/// Fields that the records of a Kafka message get for what is known of it. A record's own field of that name
+/// comes first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct KafkaFields {
+    /// The topic's name.
+    pub topic: Option<String>,
+    /// The partition's number.
+    pub partition: Option<String>,
+    /// The message's offset in its partition.
+    pub offset: Option<String>,
+    /// The message's key, as text.
+    pub key: Option<String>,
+    /// The message's time: when it was sent, or when the cluster got it, as the topic is set up.
+    pub timestamp: Option<String>,
+}
+
+impl KafkaFields {
+    fn names(&self) -> [Option<&str>; 5] {
+        [&self.topic, &self.partition, &self.offset, &self.key, &self.timestamp].map(Option::as_deref)
+    }
+}
+
+/// Where a consumer group begins to read a partition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Start {
+    /// With the oldest message the cluster has.
+    #[default]
+    Earliest,
+    /// With what comes after the input has got the partition for the first time.
+    Latest,
+}
+
+/// librdkafka's settings that the input makes itself, and the key that decides them if there is one.
+const OWN_OPTIONS: [(&str, Option<&str>); 9] = [
+    ("bootstrap.servers", Some("brokers")),
+    ("metadata.broker.list", Some("brokers")),
+    ("group.id", Some("group")),
+    ("auto.offset.reset", Some("start")),
+    ("enable.auto.commit", Some("ack")),
+    ("auto.commit.enable", Some("ack")),
+    ("enable.auto.offset.store", Some("ack")),
+    ("enable.partition.eof", None),
+    ("statistics.interval.ms", None),
+];
+
+impl KafkaConfig {
+    fn validate(&self) -> Result<()> {
+        let invalid = |why: &str| Err(Error::config(format!("input {:?}: {why}", self.name)));
+        // The client takes both as one text with commas.
+        let named = |names: &[String]| {
+            !names.is_empty() && names.iter().all(|n| !n.is_empty() && !n.contains([',', ' ', '\0']))
+        };
+        if !named(&self.brokers) {
+            return invalid("brokers: give at least one, each as host:port");
+        }
+        if !named(&self.topics) {
+            return invalid("topics: name at least one");
+        }
+        if self.group.as_ref().is_some_and(String::is_empty) {
+            return invalid("group: must not be empty, since the cluster keeps under it what was read");
+        }
+        for (option, key) in OWN_OPTIONS {
+            if self.options.contains_key(option) {
+                return invalid(&match key {
+                    Some(key) => format!("options: {option} is set by the key {key:?} of the input"),
+                    None => format!("options: {option} is set by the input itself"),
+                });
+            }
         }
         Ok(())
     }
@@ -1117,6 +1237,16 @@ fn duration_or_never<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>
     }
 }
 
+/// Values as a client takes them, which is as text. Which of them are secret isn't known here.
+fn client_options<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Secret>, D::Error> {
+    let text = |(key, value): (String, Value)| match value {
+        Value::String(text) => Ok((key, Secret(text))),
+        Value::Bool(_) | Value::Number(_) => Ok((key, Secret(value.to_string()))),
+        _ => Err(de::Error::custom(format!("{key}: has to be a text, a number, or true or false"))),
+    };
+    BTreeMap::<String, Value>::deserialize(d)?.into_iter().map(text).collect()
+}
+
 /// `10s`, `5m`, `90d`.
 fn duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
     timelake::parse_duration(&String::deserialize(d)?).map_err(de::Error::custom)
@@ -1345,6 +1475,35 @@ limits: {max_held_bytes: 134217728}
             let error = mqtt(&more).unwrap_err();
             let source = std::error::Error::source(&error).map_or_default(ToString::to_string);
             let message = format!("{error}: {source}");
+            assert!(message.contains(named) && !message.contains("s3cr3t"), "{more}: {message}");
+        }
+    }
+
+    #[test]
+    fn kafka_inputs_name_brokers_and_topics() {
+        let kafka = |more: &str| {
+            let input = format!("inputs: [{{type: kafka, name: readings, {more}}}]");
+            Config::from_yaml_with(&format!("name: p\noutputs: {{table: {{name: iot.r}}}}\n{input}"), vars)
+        };
+        let options = "options: {sasl.password: s3cr3t, session.timeout.ms: 9000, check.crcs: true}";
+        let config = kafka(&format!("brokers: ['a:9092', 'b:9092'], topics: ['^plant-.*'], {options}")).unwrap();
+        assert!(!format!("{config:?}").contains("s3cr3t"));
+        let InputConfig::Kafka(input) = &config.inputs[0] else { panic!("not a Kafka input") };
+        assert_eq!((input.start, input.ack, input.format), (Start::Earliest, Ack::Committed, MessageFormat::Json));
+        let options: Vec<_> = input.options.iter().map(|(k, v)| (k.as_str(), v.expose())).collect();
+        assert_eq!(options, [("check.crcs", "true"), ("sasl.password", "s3cr3t"), ("session.timeout.ms", "9000")]);
+        for (more, named) in [
+            ("brokers: [], topics: [t]", "brokers"),
+            ("brokers: ['a:9092,b:9092'], topics: [t]", "brokers"),
+            ("brokers: ['a:9092'], topics: []", "topics"),
+            ("brokers: ['a:9092'], topics: ['']", "topics"),
+            ("brokers: ['a:9092'], topics: [t], group: ''", "group"),
+            ("brokers: ['a:9092'], topics: [t], start: middle", "earliest"),
+            ("brokers: ['a:9092'], topics: [t], options: {group.id: s3cr3t}", "the key \"group\""),
+            ("brokers: ['a:9092'], topics: [t], options: {enable.partition.eof: true}", "itself"),
+            ("brokers: ['a:9092'], topics: [t], options: {sasl.password: [s3cr3t]}", "sasl.password"),
+        ] {
+            let message = kafka(more).unwrap_err().to_string();
             assert!(message.contains(named) && !message.contains("s3cr3t"), "{more}: {message}");
         }
     }

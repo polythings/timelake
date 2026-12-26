@@ -10,7 +10,7 @@ The library is in the repository and not on crates.io yet:
 cargo add timelake-ingest --git https://github.com/polythings/timelake --no-default-features --features http,kinesis,mqtt
 ```
 
-It takes batches from the program it runs in, by [HTTP](#http), from an [Amazon Kinesis data stream](/docs/ingestion/kinesis), and from an [MQTT broker](/docs/ingestion/mqtt). It can also run [as a service](#as-a-service) of its own. An input that reads from Kafka is [planned](/spec/0036-ingest-and-rules).
+It takes batches from the program it runs in, by [HTTP](#http), from an [Amazon Kinesis data stream](/docs/ingestion/kinesis), an [MQTT broker](/docs/ingestion/mqtt), or a [Kafka cluster](/docs/ingestion/kafka). It can also run [as a service](#as-a-service) of its own.
 
 ## A pipeline
 
@@ -236,7 +236,7 @@ This differs from InfluxDB:
 
 ## As a service
 
-The program `timelake-ingest` runs one pipeline with its inputs, HTTP, [Kinesis](/docs/ingestion/kinesis), and [MQTT](/docs/ingestion/mqtt):
+The program `timelake-ingest` runs one pipeline. Its inputs read from HTTP, [Kinesis](/docs/ingestion/kinesis), and [MQTT](/docs/ingestion/mqtt), and with the feature `kafka` also from [Kafka](/docs/ingestion/kafka):
 
 ```bash
 cargo install --git https://github.com/polythings/timelake timelake-ingest

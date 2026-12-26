@@ -268,6 +268,27 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   record is rejected alone with its message's source, and a message that can't be read doesn't touch the others. Lines
   of one point are joined within a message only, since which messages come together is a matter of time. They are
   acknowledged in the order they came, so none is acknowledged while an earlier one isn't committed.
+- **Kafka** (`kafka.rs`, feature `kafka`, not in the default since it builds librdkafka): the consumer group's offsets
+  are stored after the commit to the table, so a crash loses nothing. Messages that were committed just before, or whose
+  partition moved to another reader meanwhile, come again.
+  - **The insertion time comes from the topic**, as for Kinesis: the message's timestamp, made to ascend within a
+    partition with the offset. So a repeat has the rank it had. The last one is kept in the metadata of the group's
+    offset, which is written together with the offset, so no other place is needed.
+  - **One place decides where a partition is read on** (`kafka/place.rs`), when the input gets it. The client may not
+    jump by itself (`auto.offset.reset` is `error`), or messages that the cluster has deleted would be missing without a
+    word. A refused offset is looked up again, with waits that grow. A partition that isn't what was read before (a
+    topic that was created again under its name) is told by the last message that was read, since the client doesn't
+    give the topic's ID: its timestamp and a hash of its key and value are kept beside the offset. If the message is
+    gone, as can be in a compacted topic, the topic counts as the same, or a restart would read all of it again. A
+    cluster also deletes the group's offsets with a topic: the input takes that for a loss if it had an offset since it
+    began, and can't tell after a restart. What else isn't noticed is
+    [#578](https://github.com/polythings/timelake/issues/578).
+  - Losses are reported as for Kinesis, with `on_gap`. The group's offset moves past one only once its dead letter is
+    committed.
+  - A repeated message is written again, and `dedup` decides, as for MQTT. Numbered batches as for Kinesis would need a
+    place for the offsets that the table's commit can check ([#47](https://github.com/polythings/timelake/issues/47)).
+  - The rules see the topics as a whole, not a part for each partition. A key can move to another partition when a topic
+    gets more of them, and the state would stay behind.
 - **As a service** (`service.rs`, `main.rs`, feature `service`): the program `timelake-ingest FILE` opens the inputs
   and answers `/health`, `/ready`, and `/metrics` at an address of its own, whose connections have limits too
   (`timelake-service`). On SIGTERM it takes no more requests, commits, answers those that wait, and exits. A second signal, or
@@ -871,3 +892,4 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-25: a stream of which no shard was found is lost from its creation on, and a batch that the rules can't look
   at is counted (second review of #544)
 - 2026-12-25: the MQTT input
+- 2026-12-25: the Kafka input
