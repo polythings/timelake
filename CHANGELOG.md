@@ -897,11 +897,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - A query reads less from the end of each data file to get its footer: about as much as a footer takes with the table's
   columns, row groups, and pages, and at least 64 KiB, instead of always 512 KiB (#636).
   `datafusion.execution.parquet.metadata_size_hint` still sets the size, if it is another than DataFusion's default.
-- Queries on object storage read at most 32 footers at the same time, instead of all that a query needs, and one scan puts
-  at most half of the block cache's budget into the cache. Past that, it reads what the cache has, and fetches the rest
-  without keeping it. An export of one customer from 365 files on S3 took 0.64 seconds instead of 0.86 (medians of 40),
-  its slowest run 0.7 instead of 5.2, with 596 requests instead of 846, and 245 MiB of memory instead of 467. The new
-  storage options `timelake_footer_reads` and `timelake_cache_scan_bytes` change both (#671, #636).
+- The queries of a lake on object storage read at most 32 footers at the same time, instead of all that a query needs
+  (#671). On S3, an export of one customer from 365 files took up to 5.2 seconds before, and less than a second with
+  such a limit. The new storage option `timelake_footer_reads` changes it.
 - Rust and Python: commits that one lake object makes to the same table wait in a queue, first come, first served, and
   appends that wait there go into one commit (#563). So the threads and tasks of one process no longer race for the next
   version, and a table takes more appends a second than commits. On S3 with 8 writers in one process, each with an append

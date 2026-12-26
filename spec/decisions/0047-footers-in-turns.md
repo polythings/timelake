@@ -1,6 +1,6 @@
 ---
 number: 47
-title: A scan reads 32 footers at a time, and has a share of the block cache
+title: The queries of a lake read 32 footers at a time
 status: accepted
 decided: 2026-12-26
 confidence: medium
@@ -9,7 +9,7 @@ specs: [22]
 issues: [636, 671]
 ---
 
-# 47. A scan reads 32 footers at a time, and has a share of the block cache
+# 47. The queries of a lake read 32 footers at a time
 
 **Accepted** · decided 2026-12-26 · confidence: medium · raw data: in the repository · specs: [22](../0022-block-cache.md)
 
@@ -23,15 +23,16 @@ block cache than without it ([#636](https://github.com/polythings/timelake/issue
 
 - **A limit on the footers that the queries of a lake read at the same time** (`timelake_footer_reads`), of 16 to 96. Before, a query read
   the footers of all its files at once.
-- **A share of the block cache for each scan** (`timelake_cache_scan_bytes`, half of the budget). Past it, the scan reads what the cache has,
-  and fetches the rest from the store without keeping it.
+- **A limit for each scan,** instead of one for all queries of a lake.
+- **A share of the block cache for each scan,** half of the budget. Past it, the scan reads what the cache has, and fetches the rest from the
+  store without keeping it.
 - **More files at once than the query has partitions:** the scan reads 64, 128, or 256 files, and hands them on as 32 partitions.
 - **Smaller requests past the cache:** ranges are put into one request if they are at most 16 KiB, 64 KiB, or 256 KiB apart, instead of
   1 MiB.
 
 ## Measurements
 
-**Setup:** 26 December 2026, S3 from a c8gd.2xlarge (8 cores) in the same region, `d5f36be69` with the change. The table has 105.12 million
+**Setup:** 26 December 2026, S3 directly, without a proxy, from a c8gd.2xlarge (8 cores) in the same region, `d5f36be69` with the change. The table has 105.12 million
 rows of 2,000 devices, one file of about 1.1 MB for each of 365 days. `COPY (SELECT * … WHERE customer = …) TO` a Parquet file, 420,480 rows,
 with 32 partitions. Each run is a new process, and the cases took turns. "Before" is the changed build with both options set as it was before
 (`timelake_footer_reads=0`, and no limit for a scan).
@@ -68,32 +69,59 @@ for more than 4 s ([#708](https://github.com/polythings/timelake/issues/708)).
 | GETs | 595 | 1,325 | 2,055 | 2,420 |
 | MB received | 502 | 302 | 147 | 134 |
 
-**Raw results:** [the limit](../../bench/results/experiments/2026-12-26/runs/footers/limit.txt),
-[the files at once](../../bench/results/experiments/2026-12-26/runs/footers/limit-and-files.txt), and
-[the distance](../../bench/results/experiments/2026-12-26/runs/footers/distance.txt).
+**Raw results,** all in [`runs/footers`](../../bench/results/experiments/2026-12-26/runs/footers): `limit.txt`, `limit-and-files.txt`,
+`distance.txt`, `one-processor.txt`, `two-processors.txt`, `four-queries.txt`, and `four-queries-2-processors.txt`.
 
 **To repeat it:** `timelake -o timelake_footer_reads=32 -o timelake_cache_scan_bytes=134217728 sql "COPY … TO …" --stats`, with other numbers.
 Reading more files at once and the distance were experiments in the code, which isn't in the repository.
 
+**Small machines:** the same export with fewer processors, 12 runs of each case, medians in seconds. All but the first column with the share.
+
+| Processors | Before | No limit | 64 | **32** | 16 |
+|---|---:|---:|---:|---:|---:|
+| 1 | 1.30 | 1.08 | 0.94 | 0.88 | 1.01 |
+| 2 | 0.92 | 0.77 | 0.72 | 0.71 | 0.83 |
+
+**The share, where it went wrong:** four exports of the same customer at the same time in one process.
+
+| | 8 processors, 20 runs: p50, s | 2 processors, 8 runs: p50, s | GETs |
+|---|---:|---:|---:|
+| Before | 0.93 | 1.41 | 842 to 876 |
+| Share, no limit on footers | 1.18 | 1.63 | 1,414 |
+| Share, 32 footers for all queries | 1.15 | 1.67 | 1,413 |
+| Share, 32 footers for each scan | 1.09 | 1.63 | 1,369 to 1,378 |
+| Share, 64 footers for all queries | 1.14 | 1.60 | 1,414 |
+| Share, 64 footers for each scan | 1.10 | 1.59 | 1,336 to 1,367 |
+
+Before, the four queries shared the blocks that they fetched. A scan's share also counted blocks that were cached already or on their way for
+another query. So each ran out of its share and fetched the rest for itself.
+
 ## Decision
 
-The queries of a lake read at most 32 footers at the same time, and each scan has half of the block cache's budget. Together that takes the
-export from 0.86 to 0.64 s, its slowest run from 5.2 to 0.7 s, its memory from 467 to 245 MiB, and its requests from 846 to 596. 32 has the same
-median as 48 to 96 and the smallest spread. More files at once than partitions gains nothing once the footers are limited, so that
-isn't built. Ranges are still merged up to 1 MiB apart: the time is the same, and in the same region requests cost money and bytes don't.
+The queries of a lake read at most 32 footers at the same time (`timelake_footer_reads`). 32 has about the same median as 48 to 96, the smallest
+spread, and is at least as good with 1 and 2 processors. One limit for all queries and one for each scan differ by less than the spread, so there is
+one for all, which also holds with many queries.
+
+- **The share of the cache isn't in.** It saves requests and memory for one large scan (596 GETs instead of 825, and 250 MiB instead of 434 with
+  64 footers), but it slowed down four equal queries. Counting only the blocks that a scan itself brings in should fix that. It stays open in
+  [#636](https://github.com/polythings/timelake/issues/636).
+- **More files at once than partitions** gains nothing once the footers are limited, so it isn't built.
+- **Ranges are still merged up to 1 MiB apart.** The time is the same, and in the same region requests cost money and bytes don't.
 
 ## How sure we are
 
-Medium. The effect is far above the noise and shows in several jobs, but it is one query on one table and one kind of machine. Why so many
-footers at once are slow isn't proven. Each needs a connection of its own (about 450 in all), and far more TCP segments had to be sent again.
+Medium. The effect of a limit is far above the noise and shows in several jobs, but it is one query on one table and one kind of machine. Without
+the share, only 64 footers were compared with no limit (0.70 against 0.86 s). Why many footers at once are slow isn't proven: each needs a
+connection of its own (about 450 in all), and far more TCP segments had to be sent again.
 
 ## What the measurements can't show
 
 - A client far from the store, for which more requests at once count for more.
-- Machines with 1 or 2 processors, several large queries at the same time in one process, and scans of large files. These runs are open.
-- DuckDB's time in the same job. #671 has its times from another one.
+- The benchmarks of `timebench` read through a proxy on the same machine. Their clients never look up the store's name, so their times can't be
+  compared with these.
 
 ## What would change our mind
 
 - A store or a network on which a table with many files is faster with more footers at once.
-- One of the open runs that is slower with 32 than with another number.
+- One limit on all reads of data that does as well for footers. Then a second one isn't needed
+  ([#713](https://github.com/polythings/timelake/issues/713)).

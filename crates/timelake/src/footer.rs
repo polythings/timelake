@@ -248,6 +248,7 @@ async fn fetch(lake: &Lake, uri: &str, size: u64, prefetch: Option<usize>) -> Re
 mod tests {
     use arrow::array::{Array, ArrayRef, Float64Array, RecordBatch, StringArray, StructArray};
     use arrow::datatypes::{DataType, Field, Schema};
+    use parquet::file::metadata::ColumnChunkMetaData;
     use timelake_format::head::content::Contents;
     use timelake_format::layout::head_uri;
 
@@ -320,7 +321,8 @@ mod tests {
             assert_eq!(store.gets() - gets, 1, "{shape}");
 
             let groups = footer.metadata().row_groups().iter();
-            let end_of_data = groups.flat_map(RowGroupMetaData::columns).map(|c| c.byte_range()).map(|(at, n)| at + n);
+            let end_of_data =
+                groups.flat_map(RowGroupMetaData::columns).map(ColumnChunkMetaData::byte_range).map(|(at, n)| at + n);
             let end = files[0].data_file.file_size_in_bytes() - end_of_data.max().unwrap();
             let read = end_bytes(&table, &files[0]) as u64;
             assert!(read <= (3 * end).max(PREFETCH), "{shape}: read {read} bytes for {end}");
