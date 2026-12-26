@@ -243,6 +243,8 @@ async fn write_hint(table: &Table) -> Result<()> {
 mod tests {
     use std::sync::Arc;
 
+    use tokio::runtime::Runtime;
+
     use super::*;
     use crate::AppendOptions;
     use crate::background::OtherProcess;
@@ -430,6 +432,27 @@ mod tests {
         });
     }
 
+    /// A runtime that nobody drives any more. An append of version 2 on it is done, and its task has begun to write the
+    /// head. Its writes stay open, which a flush of another test isn't to wait for.
+    fn idle_writer(store: &FaultyStore, table: &Table) -> Runtime {
+        let mut held = store.hold(crate::testing::Op::Put, "timelake-head");
+        let table = table.clone();
+        let appends = move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.spawn(OtherProcess::new().run(append(table, 0)));
+            runtime.block_on(held.arrived());
+            held.release();
+            runtime
+        };
+        std::thread::spawn(appends).join().unwrap()
+    }
+
+    /// Drives `runtime` for long enough to do all it can.
+    fn go_on(runtime: Runtime) {
+        let wait = async { tokio::time::sleep(Duration::from_millis(50)).await };
+        std::thread::spawn(move || runtime.block_on(wait)).join().unwrap();
+    }
+
     /// A program can have two runtimes, one of which nobody drives any more. If the task that writes the hint or the head
     /// is on that one, commits on the other don't leave their states to it for good.
     #[tokio::test(start_paused = true)]
@@ -441,40 +464,65 @@ mod tests {
             let lake = Lake::with_storage(storage, "memory://test/wh");
             let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
             crate::flush().await;
-            let idle = {
-                let mut held = store.hold(crate::testing::Op::Put, "timelake-head");
-                let own = table.clone();
-                std::thread::spawn(move || {
-                    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-                    // Its writes stay open, which a flush of another test isn't to wait for.
-                    runtime.spawn(OtherProcess::new().run(append(own, 0)));
-                    runtime.block_on(held.arrived());
-                    held.release();
-                    runtime
-                })
-            };
-            let idle = idle.join().unwrap();
+            let idle = idle_writer(&store, &table);
             // A flush would also wait for the writes of the runtime that stands still.
-            OtherProcess::new()
-                .run(async {
-                    let mut table = lake.table("iot.r").await.unwrap();
-                    assert_eq!(table.version(), 2);
-                    for i in 1..4 {
-                        let started = Instant::now();
-                        table = append(table, i).await;
-                        crate::flush().await;
-                        assert_eq!(named(&table).await, (table.version(), table.version()));
-                        let limit = if i == 1 { GONE_AFTER + 2 * BEAT } else { SECOND };
-                        assert!(started.elapsed() <= limit, "commit {i}: {:?}", started.elapsed());
-                    }
-                })
-                .await;
-            // Once it runs again, it leaves the newer states alone.
-            std::thread::spawn(move || idle.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await }))
-                .join()
-                .unwrap();
+            let commits = async {
+                let mut table = lake.table("iot.r").await.unwrap();
+                assert_eq!(table.version(), 2);
+                for i in 1..4 {
+                    let started = Instant::now();
+                    table = append(table, i).await;
+                    crate::flush().await;
+                    assert_eq!(named(&table).await, (table.version(), table.version()));
+                    let limit = if i == 1 { GONE_AFTER + 2 * BEAT } else { SECOND };
+                    assert!(started.elapsed() <= limit, "commit {i}: {:?}", started.elapsed());
+                }
+            };
+            OtherProcess::new().run(commits).await;
+            go_on(idle);
             assert_eq!(named(&table).await, (5, 5), "waits: {waits}");
         }
+    }
+
+    /// A task that was replaced while its runtime stood still takes nothing that the new one is to write.
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_that_was_replaced_ends() {
+        let store = Arc::new(FaultyStore::default());
+        let table = reopen(&store).create_table("iot.r", &schema(), opts()).await.unwrap();
+        crate::flush().await;
+        let idle = idle_writer(&store, &table);
+        let commits = async {
+            let table = append(table.lake().table("iot.r").await.unwrap(), 1).await;
+            crate::flush().await;
+            let mut held = store.hold(crate::testing::Op::Put, "timelake-head");
+            let table = append(table, 2).await;
+            held.arrived().await;
+            let table = append(table, 3).await;
+            go_on(idle);
+            assert_eq!(named(&table).await.1, 3, "the new task still writes version 4");
+            held.release();
+            crate::flush().await;
+            assert_eq!(named(&table).await, (5, 5));
+        };
+        OtherProcess::new().run(commits).await;
+    }
+
+    /// If the runtime of the task ends, commits on another one that wait for it start a new one at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_writer_whose_runtime_ends_is_replaced_for_those_who_wait() {
+        let store = Arc::new(FaultyStore::default());
+        let table = reopen(&store).create_table("iot.r", &schema(), opts()).await.unwrap();
+        crate::flush().await;
+        let idle = idle_writer(&store, &table);
+        let commits = async {
+            let table = append(table.lake().table("iot.r").await.unwrap(), 1).await;
+            let started = Instant::now();
+            idle.shutdown_background();
+            assert_eq!(crate::flush().await, crate::Flushed::default());
+            assert!(started.elapsed() < GONE_AFTER, "{:?}", started.elapsed());
+            assert_eq!(named(&table).await, (3, 3));
+        };
+        OtherProcess::new().run(commits).await;
     }
 
     /// A write that takes long isn't a runtime that stands still: nobody writes the same beside it.
