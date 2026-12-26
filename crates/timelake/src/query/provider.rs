@@ -34,7 +34,7 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
 use futures::{StreamExt, TryStreamExt};
 use parquet::arrow::RowNumber;
-use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
+use parquet::file::metadata::ParquetMetaData;
 use timelake_format::rows::ASCENDING;
 use timelake_format::{Contract, ReadDedupStrategy};
 
@@ -461,17 +461,12 @@ impl<'a> Scan<'a> {
         let Scan { table, state, projection, filters, .. } = *self;
         let schema = table.schema();
         let target = state.config().target_partitions().max(1);
-        let split = spread == Spread::BySize
-            && files.len() < target
-            && table.lake().storage().is_remote()
-            && state.config().options().optimizer.repartition_file_scans;
         let n_groups = files.len().min(target);
         let total_rows: u64 = files.iter().map(|f| f.data_file.record_count()).sum();
         // Another engine's files may be unsorted.
         let sorted = files.iter().all(|f| self.in_key_order(f));
         let groups = self.file_groups(files, n_groups, spread)?;
         let one_file_per_group = groups.iter().all(|g| g.len() == 1);
-        let groups = if split { self.by_row_groups(groups, target) } else { groups };
         let mut groups: Vec<FileGroup> = groups.into_iter().map(FileGroup::new).collect();
         if spread == Spread::InTime {
             // With fewer partitions than cores, DataFusion would deal the batches out to all of them in turns, and each
@@ -508,34 +503,6 @@ impl<'a> Scan<'a> {
             builder = builder.with_expr_adapter(with_nested_casts(&schema, Some(split)));
         }
         Ok(DataSourceExec::from_data_source(builder.build()))
-    }
-
-    /// `groups`, fewer than `target` of one file each, with the files split where a row group begins, into about `target`
-    /// pieces. On object storage each row group costs a round trip, and a partition reads its row groups one after
-    /// another. DataFusion splits files too, but only from a size on, and at any byte: a range in which no row group
-    /// begins reads nothing.
-    fn by_row_groups(&self, groups: Vec<Vec<PartitionedFile>>, target: usize) -> Vec<Vec<PartitionedFile>> {
-        let starts = |file: &PartitionedFile| -> Vec<i64> {
-            let footer = self.opened.footer(&file.object_meta.location);
-            let start = |group: &RowGroupMetaData| {
-                let column = group.column(0);
-                column.dictionary_page_offset().unwrap_or_else(|| column.data_page_offset())
-            };
-            footer.map_or_default(|footer| footer.row_groups().iter().map(start).collect())
-        };
-        let files: Vec<_> = groups.into_iter().flatten().map(|file| (starts(&file), file)).collect();
-        let all: usize = files.iter().map(|(starts, _)| starts.len()).sum();
-        let mut pieces = vec![];
-        for (starts, file) in files {
-            let n = (target * starts.len()).div_ceil(all.max(1)).min(starts.len());
-            if n < 2 || file.range.is_some() || !starts.is_sorted() {
-                pieces.push(vec![file]);
-                continue;
-            }
-            let bound = |piece: usize| starts.get(piece * starts.len() / n).copied().unwrap_or(i64::MAX);
-            pieces.extend((0..n).map(|i| vec![file.clone().with_range(bound(i), bound(i + 1))]));
-        }
-        pieces
     }
 
     /// A scan of the table's store by `source` with `options`, which opens files with the footers read for it.
@@ -999,45 +966,15 @@ impl TableProvider for TimelakeProvider {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use arrow::array::{AsArray, RecordBatch};
     use arrow::datatypes::Float64Type;
-    use datafusion::physical_plan::ExecutionPlanProperties;
     use datafusion::prelude::SessionConfig;
     use timelake_format::rows::sort_and_split;
 
-    use crate::storage::Storage;
-    use crate::testing::{FaultyStore, T0, append_unsorted, batch, faulty_lake, opts, schema};
-    use crate::{Lake, property};
+    use crate::testing::{T0, append_unsorted, batch, faulty_lake, opts, schema};
 
     fn values(out: &[RecordBatch]) -> Vec<f64> {
         out.iter().flat_map(|b| b.column(0).as_primitive::<Float64Type>().values().to_vec()).collect()
-    }
-
-    /// On object storage, a few files are read by as many partitions as they have row groups, each of those once.
-    #[tokio::test]
-    async fn row_groups_of_a_small_remote_file_are_read_at_once() {
-        let rows: Vec<_> = (0..1000).map(|i| (T0 + i64::from(i), i % 4, f64::from(i))).collect();
-        for (url, split, partitions) in [("s3://test", true, 5), ("s3://test", false, 1), ("memory://test", true, 1)] {
-            let storage = Storage::from_store(Arc::new(FaultyStore::default()), url);
-            let lake = Lake::with_storage(storage, &format!("{url}/wh"));
-            let mut o = opts();
-            o.properties.insert(property::ROW_GROUP_ROWS.into(), "200".into());
-            let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
-            t.append(&[batch(&rows)], crate::AppendOptions::default()).await.unwrap();
-            let mut config = crate::Session::config().with_target_partitions(8);
-            config.options_mut().optimizer.repartition_file_scans = split;
-            let session = crate::Session::with_config(lake, config);
-            let frame = session.sql("SELECT value FROM iot.r").await.unwrap();
-            let plan = frame.clone().create_physical_plan().await.unwrap();
-            assert_eq!(plan.output_partitioning().partition_count(), partitions, "{url}, split: {split}");
-            let mut read = values(&frame.collect().await.unwrap());
-            read.sort_by(f64::total_cmp);
-            assert_eq!(read, rows.iter().map(|row| row.2).collect::<Vec<_>>());
-            let one = session.sql("SELECT value FROM iot.r WHERE device = 3 AND value > 500").await.unwrap();
-            assert_eq!(values(&one.collect().await.unwrap()).len(), 125);
-        }
     }
 
     /// A file another engine wrote unsorted isn't declared sorted, so `ORDER BY` still sorts it (in

@@ -884,6 +884,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- Queries on object storage read at most 32 footers at the same time, instead of all that a query needs, and one scan puts
+  at most half of the block cache's budget into the cache. Past that, it reads what the cache has, and fetches the rest
+  without keeping it. An export of one customer from 365 files on S3 took 0.64 seconds instead of 0.86 (medians of 40),
+  its slowest run 0.7 instead of 5.2, with 596 requests instead of 846, and 245 MiB of memory instead of 467. The new
+  storage options `timelake_footer_reads` and `timelake_cache_scan_bytes` change both (#671, #636).
 - Rust and Python: commits that one lake object makes to the same table wait in a queue, first come, first served, and
   appends that wait there go into one commit (#563). So the threads and tasks of one process no longer race for the next
   version, and a table takes more appends a second than commits. On S3 with 8 writers in one process, each with an append

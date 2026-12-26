@@ -118,4 +118,6 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0037-hint-only-goes-up": () => import("@spec/decisions/0037-hint-only-goes-up.md"),
   "0039-one-overwrite-a-second": () => import("@spec/decisions/0039-one-overwrite-a-second.md"),
   "0043-customer-first-in-the-key": () => import("@spec/decisions/0043-customer-first-in-the-key.md"),
+  "0047-footers-in-turns": () => import("@spec/decisions/0047-footers-in-turns.md"),
+  "0048-newest-row-from-the-index": () => import("@spec/decisions/0048-newest-row-from-the-index.md"),
 }

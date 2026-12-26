@@ -221,7 +221,7 @@ pub const LIST_PREFIX_OPTION: &str = "timelake_list_prefix";
 /// about 20 ms on cold scans and nothing on point queries.
 pub const WARM_CONNECTIONS_OPTION: &str = "timelake_warm_connections";
 
-/// Storage option: how many footers of data files the queries of a lake read at the same time (default 64; 0: no limit).
+/// Storage option: how many footers of data files the queries of a lake read at the same time (default 32; 0: no limit).
 /// Each read needs a connection, and a new one costs a look-up of the store's name and a handshake. On S3, a query that
 /// read the footers of 365 files all at once was slower than with this limit (spec 22).
 ///
@@ -271,7 +271,7 @@ pub const METADATA_CACHE_BYTES_OPTION: &str = "timelake_metadata_cache_bytes";
 /// the same version and one loses its rows.
 pub const CONDITIONAL_WRITE_CHECK_OPTION: &str = "timelake_conditional_write_check";
 
-const DEFAULT_FOOTER_READS: usize = 64;
+const DEFAULT_FOOTER_READS: usize = 32;
 const DEFAULT_CACHE_MEMORY_BYTES: u64 = 256 << 20;
 const DEFAULT_CACHE_DISK_BYTES: u64 = 4 << 30;
 const DEFAULT_CACHE_BLOCK_BYTES: u64 = 1 << 20;

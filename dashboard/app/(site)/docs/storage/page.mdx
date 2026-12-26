@@ -36,7 +36,7 @@ Timelake’s own options work with every backend:
 | `timelake_freshness_check` | How a reader that already has a table version checks for a newer one: `head` (a HEAD of the next metadata file) or `list` (a LIST of that exact name). Default `head`; `list` on Tigris. `list` needs S3, GCS, or Azure. |
 | `timelake_list_prefix` | What a LIST of a table’s versions asks for: `name` (the files whose names start with `metadata/v`) or `directory` (all of `metadata/`, from which Timelake picks the versions). Default `directory` in [S3 directory buckets](#s3-directory-buckets), `name` otherwise. With `directory`, `timelake_freshness_check` can’t be `list`. |
 | `timelake_warm_connections` | How many connections a table’s first load opens ahead of the data reads, with small HEAD requests. Default `0`. |
-| `timelake_footer_reads` | How many Parquet footers the queries of a lake object read at the same time. Default `64`; `0` for no limit. See [trade-offs](#request-options-trade-offs). |
+| `timelake_footer_reads` | How many Parquet footers the queries of a lake object read at the same time. Default `32`; `0` for no limit. See [trade-offs](#request-options-trade-offs). |
 | `timelake_request_rate` | How many requests a second go to the store: `adaptive` (no limit until the store throttles), a number (a cap), or `off`. Default `adaptive`. See [trade-offs](#request-options-trade-offs). |
 | `timelake_overwrite_interval` | How long to wait between two writes of a table’s version hint, and between two of its head, which every commit overwrites: a duration such as `1s`. Default `1s` on Cloudflare R2 and Google Cloud Storage, `0s` elsewhere. See [trade-offs](#request-options-trade-offs). |
 | `timelake_cache` | The [block cache](#block-cache): `off`, `memory`, or `disk` (memory and a directory shared by every process on the machine). Default `memory` for object stores and HTTPS, `off` for local disk. |
@@ -131,6 +131,12 @@ Then each query reads its data: one GET per run of missing blocks, a few per fil
 **`timelake_warm_connections`.** Opens connections early so data reads don’t wait for TCP and TLS setup.
 
 - **Why it is off:** measured on S3 and Tigris, it saved at most about 20 ms on first scans and nothing on point queries, and each connection costs a HEAD request. Try it if your client is far from the store.
+
+**`timelake_footer_reads`.** A query reads the footers of its files before it plans the scan, except those that the table’s head has.
+
+- More at once need more connections, and a new one takes a look-up of the store’s name and a handshake. On S3, an export from 365 files took 0.75 seconds with all footers at once, 0.64 with 32, and 0.82 with 16 (medians of 40).
+- **Why the default is 32:** it was as fast as 48 to 96, with the smallest differences between runs. All queries of a lake object share the limit. Try more if your client is far from the store.
+- Writers read footers for a table’s head in the background, 16 at a time. This option doesn’t change that.
 
 **`timelake_request_rate`: `adaptive`, a number, or `off`.** A store answers 429 or 503 when it gets more requests than it takes. S3 starts at 5,500 reads and 3,500 writes a second per prefix, and raises that over minutes.
 
