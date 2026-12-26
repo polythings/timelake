@@ -61,6 +61,23 @@ pub(crate) async fn commit(
     })
 }
 
+/// A commit that puts `rows` in place of all that the table has, as `CREATE OR REPLACE TABLE … AS SELECT` does: its
+/// snapshot has no parent, and only adds. It says which snapshot it replaces.
+pub(crate) async fn replace(client: &Client, lake: &Lake, rows: &[(i64, i32, f64)]) -> Value {
+    let mut metadata = client.get(TABLE).await.1["metadata"].clone();
+    let uuid = json!({"type": "assert-table-uuid", "uuid": metadata["table-uuid"]});
+    let replaced = requirement_main(metadata["current-snapshot-id"].as_i64());
+    for of_a_snapshot in ["current-snapshot-id", "snapshots", "snapshot-log", "refs"] {
+        metadata.as_object_mut().unwrap().remove(of_a_snapshot);
+    }
+    let metadata = serde_json::from_value(metadata).unwrap();
+    let snapshot = snapshot(lake, &metadata, rows, "append", Writes::Data).await;
+    let main = json!({
+        "action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": snapshot["snapshot-id"],
+    });
+    json!({"requirements": [uuid, replaced], "updates": [{"action": "add-snapshot", "snapshot": snapshot}, main]})
+}
+
 /// Writes the files of a snapshot that adds `rows` to `metadata`'s table, and describes it.
 pub(crate) async fn snapshot(
     lake: &Lake,

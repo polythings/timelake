@@ -142,3 +142,38 @@ async fn the_later_record_of_a_batch_counts() {
     commit(&pipeline, Payload::Arrow(arrow).into()).await;
     assert_eq!(value(&dir).await, 1);
 }
+
+/// Of messages whose source says when it got them, the one that it got last counts, wherever that is in the batch: also
+/// if a record can't be stored, for which the pipeline takes the batch apart, and if a processor sorts the rows.
+#[tokio::test]
+async fn the_message_that_the_source_got_last_counts() {
+    let cast = "inputs:\n  - type: push\n    name: a\n    \
+                decode: {schema: 'time:timestamptz, device:string, text:string'}\n\
+                processors:\n  - sql: SELECT time, device, CAST(text AS DOUBLE) AS value FROM batch\n";
+    let sorted = "processors:\n  - sql: SELECT * FROM batch ORDER BY value DESC\n  \
+                  - sql: SELECT * FROM batch WHERE value <> 2\n";
+    let message = |(text, inserted): (String, i64)| Message {
+        inserted: Some(inserted),
+        ..Message::new(Payload::Json(text.into()))
+    };
+    let number = |(value, inserted)| message((reading(value), inserted));
+    let text = |(value, inserted): (&str, i64)| {
+        let record = format!(r#"{{"time": "2026-01-01T00:00:00Z", "device": "a", "text": "{value}"}}"#);
+        message((record, inserted))
+    };
+    let numbers = || [(4, 100), (9, 500), (1, 200), (2, 300), (3, 400)].map(number);
+    let texts = [("4", 100), ("9", 500), ("?", 600), ("1", 200), ("2", 300), ("3", 400)].map(text);
+    let cases: [(&str, Vec<Message>); 3] = [("", numbers().into()), (sorted, numbers().into()), (cast, texts.into())];
+    for (more, messages) in cases {
+        let dir = lake_with(true).await;
+        let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
+        let sent = messages.len();
+        let done = commit(&pipeline, Batch::from_iter(messages)).await;
+        assert_eq!(
+            (done.rows + done.rejected, done.rejected),
+            (if more == sorted { 4 } else { sent }, sent - 5),
+            "{done:?}"
+        );
+        assert_eq!(value(&dir).await, 9, "{more}");
+    }
+}

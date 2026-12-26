@@ -118,7 +118,8 @@ uv run timebench history --workload tsbs-iot                  # one line per run
 - On S3 targets every request goes through the proxy, which counts requests (by kind, in AWS mode) and bytes for
   ingest, maintenance and each query run. With `--ttfb-ms` it adds a fixed delay per request (local stores).
 - A failing system or query is recorded and the run goes on. `--timeout` (600 s; the reference gets
-  `--reference-timeout`, 1800 s) caps each query process, first run and repeats together. A query that timed out on a
+  `--reference-timeout`, 1800 s) caps each query process, first run and repeats together. The record of a query that
+  timed out has what its server says of it just then (`server`, so far only for InfluxDB). A query that timed out on a
   system's reader is recorded as `skipped` at that system's later checkpoints instead of running again
   (`--no-skip-after-timeout` runs it anyway). Profiles set the same as `timeout`, `reference_timeout` and
   `skip_after_timeout`.
@@ -210,9 +211,12 @@ uv run timebench gate latest             # fails if a count differs; --update ma
 ```
 The setting makes that true for a query's second run, too: if the first one took longer than `version-check-interval`
 (1 s by default), the second one would look for a newer version of each table.
+A commit of Timelake returns before its version hint and head are written. Before the harness stops counting, to look at
+the table's files after every tenth commit, or at the end of a stage, it waits for those requests, so that they count
+wherever they fall.
 Queries must take exactly the baseline's requests; other counts may be 2% off, or 3 requests or 4 KB where that is more.
-In four CI runs of one commit, the requests of ingest differed by 0.3%. Fewer than that fails too: commit the new baseline with the change that explains it. The run
-file and the counts are in the CI job's log and artifact, so a baseline can be updated without running it here.
+Fewer than that fails too: commit the new baseline with the change that explains it. The run file and the counts are in
+the CI job's log and artifact, so a baseline can be updated without running it here.
 
 ### Results
 `results/runs/<started>-<workload>-<scale>-<target>.jsonl`, one per run: a `run` record (commit, uncommitted changes,
