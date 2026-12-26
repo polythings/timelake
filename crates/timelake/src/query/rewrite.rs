@@ -589,6 +589,8 @@ mod tests {
             (by_device("memory.t.list l JOIN iot.r ON r.device = l.device AND r.time >= l.time"), true),
             (by_device("iot.devices l JOIN iot.r ON r.device = l.device"), true),
             (by_device("iot.r JOIN iot.devices l ON r.device = l.device AND r.time > l.time"), true),
+            (by_device("memory.t.list l RIGHT SEMI JOIN iot.r ON r.device = l.device"), true),
+            (by_device("memory.t.list l RIGHT ANTI JOIN iot.r ON r.device = l.device"), true),
             (numbered(joined, "l.device", "r.time DESC"), true),
             (numbered(joined, "l.device, l.value", "r.time DESC"), true),
             (numbered("iot.r WHERE device < 4", "r.device", "r.time DESC, r._ingest_ts DESC, r.value"), true),
@@ -598,8 +600,12 @@ mod tests {
             (by_device(&format!("iot.r WHERE time < {ago}")), false),
             (by_device(&format!("iot.r WHERE time >= {ago} AND time < now()")), false),
             (by_device(&format!("iot.r WHERE time >= {ago} OR device = 1")), false),
+            (by_device("iot.r WHERE time >= to_timestamp_micros(CAST(value AS BIGINT))"), false),
+            (by_device("iot.r WHERE random() < 2"), false),
+            (by_device("iot.r JOIN iot.devices l ON r.device = l.device AND l.time > r.time"), false),
             (by_device("iot.r WHERE device = 1 OR value < 700"), false),
             (by_device("iot.r JOIN memory.t.list l ON r.device = l.device AND r.value < l.value * 300"), false),
+            (by_device("iot.r JOIN memory.t.list l ON r.device = l.device AND r.value = l.value * 100"), false),
             (by_device("iot.r JOIN memory.t.list l ON r.device = CAST(l.value AS INT) AND r.value > 700"), false),
             (
                 by_device(&format!(
@@ -618,6 +624,31 @@ mod tests {
             let by_scan = sql.replace("@N", "rn < 2");
             assert!(!reads_index(&s, &by_scan).await, "{by_scan}");
             assert_eq!(answer(&s, &by_index).await.unwrap(), answer(&s, &by_scan).await.unwrap(), "{by_index}");
+        }
+        // Copies of a reading are then rows of their own, and the index has only one of them.
+        let further = numbered("iot.r WHERE device < 4", "r.device", "r.time DESC, r.value").replace("@N", "rn = 1");
+        assert!(reads_index(&s, &further).await);
+        s.sql("SET timelake.read_dedup = false").await.unwrap().collect().await.unwrap();
+        assert!(!reads_index(&s, &further).await);
+    }
+
+    /// A series is told by its whole key, in any order.
+    #[tokio::test]
+    async fn part_of_the_key_is_not_a_series() {
+        let (lake, _store) = faulty_lake();
+        let by_two = crate::TableOptions { series_key: vec!["device".into(), "value".into()], ..opts() };
+        let table = lake.create_table("iot.two", &schema(), by_two).await.unwrap();
+        let rows = [(T0, 1, 1.0), (T0 + 1, 1, 1.0), (T0 + 2, 1, 2.0), (T0, 2, 1.0)];
+        table.append(&[batch(&rows)], no_maintenance()).await.unwrap();
+        let s = Session::new(lake);
+        for (by, from_index, expected) in [("device", false, 2), ("value, device", true, 3), ("value", false, 2)] {
+            let sql = format!(
+                "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY {by} ORDER BY time DESC) AS rn FROM iot.two \
+                 WHERE device < 5) WHERE rn = 1"
+            );
+            assert_eq!(reads_index(&s, &sql).await, from_index, "{by}");
+            let rows: usize = s.sql(&sql).await.unwrap().collect().await.unwrap().iter().map(|b| b.num_rows()).sum();
+            assert_eq!(rows, expected, "{by}");
         }
     }
 

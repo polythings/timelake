@@ -97,7 +97,8 @@ hundreds of thousands of series; making its cost per commit independent of the s
   (`query/rewrite.rs`) follows each column from the scan up through projections, aliases, and joins, and gives up at
   anything else. The filters are then applied to the rows of the index, a scan in memory. If a join can have a row more
   than once, the window stays above it, to pick one. Before, any filter in the subquery led to a scan that grows with the
-  table.
+  table: for 100 of 1,000 series in 17 million rows, 100 ms instead of 1.8
+  ([measured](../bench/results/PERFORMANCE.md#the-newest-row-of-some-series-from-the-index-2026-12-26-618)).
   Aggregates with the same meaning (`last_value`, `last`, or `max(time)` per series, `DISTINCT ON`) still scan. They read
   the data files so far, and must not lose the series that an older Timelake left out of an index, so they wait for the mark that says that it is complete (#57,
   #290). An upper bound for the time needs older rows (#72).
