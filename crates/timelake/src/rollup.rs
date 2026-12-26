@@ -1374,7 +1374,7 @@ mod tests {
 
     use arrow::array::{Array, AsArray};
     use arrow::compute::cast;
-    use arrow::datatypes::{DataType, Float64Type, Int32Type, Int64Type, Schema};
+    use arrow::datatypes::{DataType, Float64Type, Int32Type, Int64Type, Schema, TimeUnit};
     use futures::StreamExt;
 
     use super::*;
@@ -1626,7 +1626,11 @@ mod tests {
 
     /// Column `i` of `rows`, with times in microseconds.
     fn integers(rows: &RecordBatch, i: usize) -> Vec<i64> {
-        let column = cast(rows.column(i), &DataType::Int64).unwrap();
+        let mut column = Arc::clone(rows.column(i));
+        if let DataType::Timestamp(_, zone) = column.data_type() {
+            column = cast(&column, &DataType::Timestamp(TimeUnit::Microsecond, zone.clone())).unwrap();
+        }
+        let column = cast(&column, &DataType::Int64).unwrap();
         assert_eq!(column.null_count(), 0);
         column.as_primitive::<Int64Type>().values().to_vec()
     }
@@ -1678,7 +1682,8 @@ mod tests {
         }
     }
 
-    /// Any of the requests of the next maintenance of `healthy` can fail, in [`each_way`]. Returns the report of a run in which none does.
+    /// Any of the requests of the next maintenance of `healthy` can fail, in [`each_way`]. Returns the report of
+    /// a run in which none does.
     pub(super) async fn completes_after_any(healthy: &Arc<FaultyStore>, want: Vec<String>) -> MaintainReport {
         let (whole, want) = (healthy.fork(), Arc::new(want));
         whole.cut(None);
