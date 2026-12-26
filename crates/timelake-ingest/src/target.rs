@@ -69,7 +69,8 @@ impl From<String> for Refusal {
 /// also `off`.
 fn contract_of(table: &Table) -> Contract {
     let mut contract = table.contract().clone();
-    if !table.metadata().properties().contains_key(property::MAX_TIME_AHEAD) {
+    // A blank value counts as none.
+    if table.metadata().properties().get(property::MAX_TIME_AHEAD).is_none_or(|limit| limit.trim().is_empty()) {
         contract.max_time_ahead = Some(MAX_TIME_AHEAD);
     }
     contract
