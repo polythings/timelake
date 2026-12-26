@@ -31,6 +31,13 @@ struct Kind {
 const DEEP: &[Kind] = &[
     Kind { name: "and", sql: |n| filtered(&join(n, " AND ", |i| format!("device <> {}", i + 9))) },
     Kind { name: "plus", sql: |n| format!("SELECT max({}) FROM iot.r", join(n, " + ", |_| "value".into())) },
+    Kind {
+        name: "plus after parentheses",
+        sql: |n| {
+            let terms = |level: usize| " + value".repeat((n + level) / 20);
+            format!("SELECT max({}) FROM iot.r", (0..20).fold("value".into(), |sum, i| format!("({sum}{})", terms(i))))
+        },
+    },
     Kind { name: "concat", sql: |n| format!("SELECT {} FROM iot.r", join(n, " || ", |_| "'x'".into())) },
     Kind { name: "cast", sql: |n| format!("SELECT device{} FROM iot.r", "::INT".repeat(n)) },
     Kind { name: "is null", sql: |n| format!("SELECT device{} FROM iot.r", " IS NULL".repeat(n)) },
@@ -110,10 +117,12 @@ const LONG: &[Kind] = &[
     },
 ];
 
-/// What the parser has to give up on, or reads by recursion that it doesn't count.
+/// What the parser has to give up on, or reads by recursion that it doesn't count, and what only the planner refuses.
 const WRONG: &[Kind] = &[
     Kind { name: "chain that doesn't end", sql: |n| format!("SELECT 1 {} +", " + 1".repeat(n)) },
     Kind { name: "unions that don't end", sql: |n| format!("SELECT 1 {} UNION", " UNION SELECT 1".repeat(n)) },
+    Kind { name: "subscripts", sql: |n| format!("SELECT device{} FROM iot.r", "[1]".repeat(n)) },
+    Kind { name: "fields", sql: |n| format!("SELECT device{} FROM iot.r", ".a".repeat(n)) },
     Kind { name: "explain", sql: |n| format!("{} SELECT 1", "EXPLAIN ".repeat(n)) },
     Kind { name: "arrays of arrays", sql: |n| format!("SELECT NULL::{}INT{}", "ARRAY<".repeat(n), ">".repeat(n)) },
     Kind { name: "type with suffixes", sql: |n| format!("SELECT NULL::INT{}", "[]".repeat(n)) },
@@ -205,8 +214,13 @@ fn long_queries_have_an_answer() {
 #[test]
 fn what_the_parser_gives_up_on_is_an_error() {
     for_each(WRONG, |kind| {
-        let outcome = in_a_process(kind.name, Length::Steps(100_000), STACK)?;
-        if outcome.starts_with("error") { Ok(()) } else { Err(outcome) }
+        for n in [3_000, 100_000] {
+            let outcome = in_a_process(kind.name, Length::Steps(n), STACK)?;
+            if !outcome.starts_with("error") {
+                return Err(outcome);
+            }
+        }
+        Ok(())
     });
 }
 
@@ -308,7 +322,8 @@ fn one_query() {
             for n in [n + 1, 3 * n, 20_000] {
                 for before in ["", "EXPLAIN ", "EXPLAIN ANALYZE "] {
                     let refused = refusal(&session, &format!("{before}{}", kind(n))).unwrap();
-                    assert!(refused.contains("more than timelake.max_query_depth"), "{refused}");
+                    let by_the_setting = refused.contains("more than timelake.max_query_depth");
+                    assert!(by_the_setting || refused.contains("are parsed"), "{refused}");
                 }
             }
         });
