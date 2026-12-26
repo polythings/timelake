@@ -16,14 +16,25 @@ static FINISHED: Notify = Notify::const_new();
 
 struct Writes {
     started: u64,
-    /// The objects of those that haven't finished, and weren't dropped, by number.
-    open: BTreeMap<u64, String>,
-    /// The objects whose last write failed, with the number of that write and its error.
-    failed: BTreeMap<String, (u64, String)>,
+    /// The objects of those that haven't finished, and weren't dropped, by [`process`] and number.
+    open: BTreeMap<(u32, u64), String>,
+    /// The objects whose last write failed, by [`process`], with the number of that write and its error.
+    failed: BTreeMap<(u32, String), (u64, String)>,
 }
 
 fn writes() -> MutexGuard<'static, Writes> {
     WRITES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The process that runs this: always this one, except in tests, which can have [others](OtherProcess).
+#[cfg(not(test))]
+const fn process() -> u32 {
+    0
+}
+
+#[cfg(test)]
+pub(crate) fn process() -> u32 {
+    PROCESS.try_get().unwrap_or(0)
 }
 
 /// What [`flush`] has found.
@@ -46,44 +57,89 @@ impl Flushed {
 
 /// A write that is open until it completes or is dropped with its runtime.
 struct Open {
+    process: u32,
     number: u64,
     /// For the message of a test's flush that waits for this one too long.
     #[cfg(test)]
-    _open: crate::testing::waits::Open,
+    _entry: crate::testing::waits::Open,
 }
 
 impl Open {
     #[track_caller]
     fn start(uri: String) -> Self {
         let mut writes = writes();
-        let number = writes.started;
+        let (process, number) = (process(), writes.started);
         writes.started += 1;
-        writes.open.insert(number, uri);
+        writes.open.insert((process, number), uri);
         Self {
+            process,
             number,
             #[cfg(test)]
-            _open: crate::testing::waits::Open::write(std::panic::Location::caller()),
+            _entry: crate::testing::waits::Open::write(std::panic::Location::caller()),
         }
     }
 
     /// Notes how the write of `uri` ended, unless a later one of it has failed.
     fn end<E: ToString>(self, uri: String, result: Result<(), E>) {
-        let failed = &mut writes().failed;
-        if failed.get(&uri).is_some_and(|(later, _)| *later > self.number) {
+        let (failed, object) = (&mut writes().failed, (self.process, uri));
+        if failed.get(&object).is_some_and(|(later, _)| *later > self.number) {
             return;
         }
         match result {
-            Ok(()) => failed.remove(&uri),
-            Err(e) => failed.insert(uri, (self.number, e.to_string())),
+            Ok(()) => failed.remove(&object),
+            Err(e) => failed.insert(object, (self.number, e.to_string())),
         };
     }
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
-        writes().open.remove(&self.number);
+        writes().open.remove(&(self.process, self.number));
         FINISHED.notify_waiters();
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static PROCESS: u32;
+    /// Set in a background write.
+    static IN_BACKGROUND: ();
+}
+
+/// Work of another process, as far as a test goes. A [`flush`] in one process doesn't wait for the background writes of
+/// another. They can wait for a request that the test holds.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OtherProcess(u32);
+
+#[cfg(test)]
+impl OtherProcess {
+    pub(crate) fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub(crate) async fn run<T>(self, work: impl Future<Output = T>) -> T {
+        PROCESS.scope(self.0, work).await
+    }
+}
+
+/// Whether a background write runs this.
+#[cfg(test)]
+pub(crate) fn is_current() -> bool {
+    IN_BACKGROUND.try_with(|()| ()).is_ok()
+}
+
+/// `work` of background writes that a task of its own does: tests see it as part of them.
+#[cfg(not(test))]
+pub(crate) fn part_of_writes<F: Future>(work: F) -> F {
+    work
+}
+
+/// `work` of background writes that a task of its own does: tests see it as part of them.
+#[cfg(test)]
+pub(crate) fn part_of_writes<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    IN_BACKGROUND.scope((), PROCESS.scope(process(), work))
 }
 
 /// Runs `write`, which writes the object `uri`, on the current Tokio runtime, without waiting for it. A caller that does
@@ -94,6 +150,7 @@ pub(crate) fn spawn<E: ToString + Send + 'static>(
     write: impl Future<Output = Result<(), E>> + Send + 'static,
 ) -> JoinHandle<()> {
     let open = Open::start(uri.clone());
+    let write = part_of_writes(write);
     tokio::spawn(async move {
         let result = write.await;
         open.end(uri, result);
@@ -121,20 +178,22 @@ pub async fn flush_within(limit: Duration) -> Flushed {
 
 /// What there is to say about the writes with a number below `started`.
 fn found(started: u64) -> Flushed {
-    let writes = writes();
+    let (process, writes) = (process(), writes());
+    let failed = writes.failed.iter().filter(|((of, _), _)| *of == process);
     Flushed {
-        unfinished: writes.open.range(..started).map(|(_, uri)| uri.clone()).collect(),
-        failed: writes.failed.iter().map(|(uri, (_, error))| (uri.clone(), error.clone())).collect(),
+        unfinished: writes.open.range((process, 0)..(process, started)).map(|(_, uri)| uri.clone()).collect(),
+        failed: failed.map(|((_, uri), (_, error))| (uri.clone(), error.clone())).collect(),
     }
 }
 
 /// Waits until no write with a number below `started` is open.
 async fn finished(started: u64) {
+    let process = process();
     #[cfg(test)]
     let watch = crate::testing::waits::Watch::new(|| FINISHED.notify_waiters());
     loop {
         let finished = FINISHED.notified();
-        if writes().open.first_key_value().is_none_or(|(&oldest, _)| oldest >= started) {
+        if writes().open.range((process, 0)..(process, started)).next().is_none() {
             return;
         }
         #[cfg(test)]
@@ -145,9 +204,11 @@ async fn finished(started: u64) {
 
 /// What isn't written below `location`, by URI, with the reason: a write that failed, or one that still goes on.
 pub(crate) fn unwritten(location: &str) -> BTreeMap<String, String> {
-    let writes = writes();
-    let failed = writes.failed.iter().map(|(uri, (_, error))| (uri.clone(), error.clone()));
-    let open = writes.open.values().map(|uri| (uri.clone(), "not finished yet".to_string()));
+    let (process, writes) = (process(), writes());
+    let failed = writes.failed.iter().filter(|((of, _), _)| *of == process);
+    let failed = failed.map(|((_, uri), (_, error))| (uri.clone(), error.clone()));
+    let open = writes.open.iter().filter(|((of, _), _)| *of == process);
+    let open = open.map(|(_, uri)| (uri.clone(), "not finished yet".to_string()));
     failed.chain(open).filter(|(uri, _)| is_below(uri, location)).collect()
 }
 
@@ -157,7 +218,8 @@ fn is_below(uri: &str, location: &str) -> bool {
 
 /// Leaves out what is known of failed writes below `location`, whose table is being dropped.
 pub(crate) fn forget(location: &str) {
-    writes().failed.retain(|uri, _| !is_below(uri, location));
+    let process = process();
+    writes().failed.retain(|(of, uri), _| *of != process || !is_below(uri, location));
 }
 
 #[cfg(test)]
@@ -192,6 +254,18 @@ mod tests {
         drop(after);
     }
 
+    #[tokio::test]
+    async fn a_flush_waits_for_no_other_process() {
+        let (own, other) = (OtherProcess::new(), OtherProcess::new());
+        let write = other.run(async { held() }).await;
+        let limit = Duration::from_secs(60);
+        tokio::time::timeout(limit, own.run(flush())).await.expect("the flush waits for another process's write");
+        let early = tokio::time::timeout(Duration::from_millis(50), other.run(flush())).await;
+        assert!(early.is_err(), "its own write is open");
+        write.send(()).unwrap();
+        tokio::time::timeout(limit, other.run(flush())).await.unwrap();
+    }
+
     /// When the time is up, a flush names the writes before it that are still open.
     #[tokio::test]
     async fn a_flush_ends_when_its_time_is_up() {
@@ -213,7 +287,7 @@ mod tests {
             });
             (go, done)
         };
-        let failed = || writes().failed.contains_key("mem://last/object");
+        let failed = || writes().failed.contains_key(&(process(), "mem://last/object".to_string()));
         let ((first, first_done), (second, second_done)) = (write(true), write(false));
         second.send(()).unwrap();
         second_done.await.unwrap();

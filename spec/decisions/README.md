@@ -88,6 +88,16 @@ missing.
 | 20 | [Appends sort rows by numbered series](0020-numbered-series-sort.md) | Accepted | 2026-12-25 | High | In the repository |
 | 21 | [A rollup that another program rewrote is out of use until it is created again](0021-rollup-out-of-use.md) | Accepted | 2026-12-24 | High | None |
 | 22 | [The REST catalog is a crate of its own, not an extension of another one](0022-own-rest-catalog.md) | Accepted | 2026-12-23 | High | None |
+| 23 | [Filters are applied while decoding on local disk, and not on object storage](0023-filter-pushdown-by-store.md) | Accepted | 2026-10-17 | High | Partly |
+| 24 | [The block cache is in memory, with blocks and requests of 1 MiB](0024-block-cache-one-mebibyte.md) | Accepted | 2026-10-18 | Medium | In the repository |
+| 25 | [Long lists of series skip pages, and those from joins do so only on object storage](0025-long-in-lists.md) | Accepted | 2026-10-18 | High | Partly |
+| 26 | [Connections aren't opened early](0026-no-early-connections.md) | Rejected | 2026-10-14 | Medium | None |
+| 27 | [Queries don't read ahead](0027-no-read-ahead.md) | Rejected | 2026-12-23 | Medium | None |
+| 28 | [The threshold for giving up partial aggregation stays](0028-partial-aggregation-threshold.md) | Rejected | 2026-12-23 | Medium | None |
+| 29 | [Windows over each series read in series order only within one partition](0029-windows-in-series-order.md) | Accepted | 2026-10-19 | Medium | Partly |
+| 30 | [Files are split among cores only from 10 MiB on](0030-file-splits-ten-mebibytes.md) | Accepted | 2026-10-21 | Medium | Partly |
+| 31 | [Queries for the newest rows read the newest partitions first, more of them at a time](0031-newest-first.md) | Accepted | 2026-12-24 | High | None |
+| 32 | [The reader has a table provider of its own, not iceberg-datafusion](0032-own-table-provider.md) | Accepted | 2026-10-20 | Medium | None |
 | 37 | [The version hint only goes up](0037-hint-only-goes-up.md) | Accepted | 2026-12-26 | High | None |
 | 39 | [On R2 and Google Cloud Storage, a process overwrites the hint and the head at most once a second](0039-one-overwrite-a-second.md) | Accepted | 2026-12-26 | Medium | In the repository |
 

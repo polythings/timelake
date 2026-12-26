@@ -318,7 +318,16 @@ pub(crate) async fn rebase(base: &Table, newest: Option<VersionId>) -> Result<Ta
 
 /// Waits before attempt `attempt` (from 2), as [`backoff_millis`] says.
 pub(crate) async fn back_off(attempt: usize) {
-    tokio::time::sleep(Duration::from_millis(backoff_millis(attempt, rand::random()))).await;
+    tokio::time::sleep(Duration::from_millis(backoff_millis(attempt, random()))).await;
+}
+
+/// A number at random. In a test with a seed, the seed decides it.
+fn random() -> u64 {
+    #[cfg(test)]
+    if let Some(number) = crate::testing::random() {
+        return number;
+    }
+    rand::random()
 }
 
 pub(crate) fn gave_up(name: &TableName) -> Error {

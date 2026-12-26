@@ -89,14 +89,14 @@ fn update_one(table: &Table, pointer: Pointer) -> JoinHandle<()> {
     let (needs_writer, written) = lake.pointers().put(&key, table, lake.storage().overwrite_interval());
     if needs_writer {
         let mut writer = Writer { lake: lake.clone(), key, done: false };
-        tokio::spawn(async move {
+        tokio::spawn(background::part_of_writes(async move {
             while let Some((table, waiting)) = writer.next().await {
                 let written = writer.write(&table).await;
                 for commit in waiting {
                     let _ = commit.send(written.clone());
                 }
             }
-        });
+        }));
     }
     let uri = match pointer {
         Pointer::Hint => hint_uri(table.location()),
