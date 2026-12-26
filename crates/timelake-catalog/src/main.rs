@@ -36,6 +36,10 @@ struct Args {
     /// Serve anyone who reaches the address, for example behind a proxy that checks requests.
     #[arg(long)]
     allow_anonymous: bool,
+    /// Load tables from memory for this long after a look at the storage, without another one. It saves requests, and
+    /// clients see what others commit or drop that much later. Commits always start from the newest version.
+    #[arg(long, value_name = "DURATION", default_value = "0s", value_parser = parse_duration)]
+    max_age: Duration,
     /// Connections open at a time. More wait until one ends.
     #[arg(long, value_name = "NUMBER", default_value_t = 1024)]
     max_connections: usize,
@@ -111,7 +115,7 @@ async fn main() -> Result<()> {
         let signal = signals.next().await;
         tracing::info!("{signal}: finishing the requests under way");
     };
-    Ok(serve(listener, Catalog::new(lake), access, limits, stop).await?)
+    Ok(serve(listener, Catalog::new(lake).with_max_age(args.max_age), access, limits, stop).await?)
 }
 
 #[cfg(test)]

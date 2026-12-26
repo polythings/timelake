@@ -3,7 +3,7 @@
 _2026-10-12. Same TSBS IoT data (23.3M rows) and the same 17 queries as [V0.md](V0.md). Script: [`v0/tsdb_cloud.py`](../v0/tsdb_cloud.py). Raw records: `tsdb_cloud.jsonl`. Every completed query returned the same row count as Timelake._
 
 ## Setup
-- **Service:** a disposable Tiger Cloud service ("oleks-tiered-storage-test", us-east-1, DEV, **shared CPU and memory**, TimescaleDB 2.30.2, PostgreSQL 18.6). This is the smallest tier, far below a sized production service, so its numbers are a floor for TimescaleDB, not its ceiling.
+- **Service:** a disposable Tiger Cloud service (us-east-1, DEV, **shared CPU and memory**, TimescaleDB 2.30.2, PostgreSQL 18.6). This is the smallest tier, far below a sized production service, so its numbers are a floor for TimescaleDB, not its ceiling.
 - **Schema:** TSBS's TimescaleDB layout: hypertables chunked every 12 hours, an index on `(tags_id, time DESC)`, and a normalized `tags` table.
 - **States:**
   - `hypertable`: row store plus index, 2.95 GB.

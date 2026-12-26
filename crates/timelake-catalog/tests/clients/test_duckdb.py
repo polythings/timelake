@@ -39,7 +39,7 @@ def duck() -> Iterator[duckdb.DuckDBPyConnection]:
 
 def attach(duck: duckdb.DuckDBPyConnection, catalog: str, options: str = "") -> None:
     """Attaches the warehouse as `lake`."""
-    duck.execute(f"ATTACH '' AS lake (TYPE iceberg, ENDPOINT '{catalog}', AUTHORIZATION_TYPE 'none'{options})")
+    duck.execute(f"ATTACH '' AS lake (TYPE iceberg, URI '{catalog}', AUTHORIZATION_TYPE 'none'{options})")
 
 
 def text(rows: list[tuple[object, ...]]) -> list[tuple[str, ...]]:
@@ -57,9 +57,30 @@ def test_reads_what_timelake_reads(duck: duckdb.DuckDBPyConnection, catalog: str
     assert text(duck.execute(query).fetchall()) == warehouse.rows(COUNTS)
 
 
+def test_asks_for_a_table_again_only_if_it_changed(
+    duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Warehouse
+) -> None:
+    attach(duck, catalog)
+    query = COUNTS.replace("iot.", "lake.iot.")
+    before = warehouse.rows(COUNTS)
+    assert text(duck.execute(query).fetchall()) == before
+    duck.execute("CALL enable_logging('HTTP')")
+    assert text(duck.execute(query).fetchall()) == before
+    warehouse.append("iot.readings", "time,device,value\n2026-01-01T00:00:00Z,4,1.0\n")
+    after = warehouse.rows(COUNTS)
+    assert after != before
+    assert text(duck.execute(query).fetchall()) == after
+    duck.execute("CALL disable_logging()")
+    loads = duck.execute(
+        "SELECT response.status::VARCHAR FROM duckdb_logs_parsed('HTTP')"
+        " WHERE request.type = 'GET' AND request.url LIKE '%/tables/readings' ORDER BY timestamp"
+    ).fetchall()
+    assert [status for (status,) in loads] == ["NotModified_304", "OK_200"]
+
+
 def test_sends_the_token(duck: duckdb.DuckDBPyConnection, guarded: str) -> None:
     duck.execute(f"CREATE SECRET catalog (TYPE iceberg, TOKEN '{TOKEN}')")
-    duck.execute(f"ATTACH '' AS lake (TYPE iceberg, ENDPOINT '{guarded}', SECRET catalog)")
+    duck.execute(f"ATTACH '' AS lake (TYPE iceberg, URI '{guarded}', SECRET catalog)")
     assert duck.execute("SELECT count(*) FROM lake.iot.readings").fetchone() == (4,)
 
 

@@ -13,6 +13,7 @@ issues: [103, 121]
 
 **Done** · updated 2026-10-18 · versions 0.7.0 · milestones: [Fast first queries on object storage](milestones/fast-first-queries.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 4](0004-table-contract.md), [spec 21](0021-reader.md)
+· decision records: [No hidden column with an id of the series](decisions/0004-no-hidden-series-id.md)
 
 ## Summary
 
@@ -26,9 +27,8 @@ over a list of devices reads only their pages.
   object storage a join's runtime filter, prune row groups and pages by their bounds (#103).
 - **Measured** (2026-10-18, IIoT, compacted, local disk): a 100-tag list 54 → 31 ms, a 21-tag list 53 → 26 ms. IIoT
   `energy` on local S3 (20 ms per request): 54 → 26 ms repeated, 204 → 183 ms first run.
-- **Alternative decided against (Q4):** a hidden `_series_id` column holding the series hash, so lists of series
-  prune on one integer column. Pruning by the key columns' own bounds did as well without changing the table
-  ([spec 4](0004-table-contract.md)).
+- **No hidden `_series_id` column** with the hash of the series, so that lists prune on one integer (Q4):
+  [decision 4](decisions/0004-no-hidden-series-id.md).
 - **Limit:** DataFusion builds a join's runtime filter list for at most 150 keys
   (`hash_join_inlist_pushdown_max_distinct_values`); past that, a dashboard over thousands of devices prunes by bounds
   only (#121, [the milestone "Millions of series"](milestones/millions-of-series.md)).

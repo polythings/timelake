@@ -5,6 +5,7 @@ updates the actions in release.yml like in any other workflow, so its pull reque
 in dist-workspace.toml too. Run this on the pull request's branch and commit the result:
 
     uv run python scripts/sync_dist_pins.py
+    git commit -am "build(deps): pin the actions of the release workflow"
 
 Needs git and dist (https://opensource.axo.dev/cargo-dist/) on the PATH.
 """

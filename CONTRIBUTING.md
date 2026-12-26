@@ -6,7 +6,8 @@ read.
 
 New here? Read [How it works](https://timelake.dev/docs/how-it-works) and the
 [Codebase tour](https://timelake.dev/docs/codebase) first. The [specs](spec/README.md) hold the design, one numbered spec per feature, with its status;
-milestones made of specs are the [roadmap](spec/milestones/README.md).
+milestones made of specs are the [roadmap](spec/milestones/README.md). Why ideas were accepted, rejected, or put off is in the
+[decision records](spec/decisions/README.md).
 
 Found a security problem? Don't open an issue: report it privately as [SECURITY.md](SECURITY.md) describes.
 
@@ -24,13 +25,32 @@ Found a security problem? Don't open an issue: report it privately as [SECURITY.
    ([dashboard/app/(site)/docs](dashboard/app/(site)/docs)), adds or updates tests, and adds a line to
    [CHANGELOG.md](CHANGELOG.md).
 
+## Decisions
+
+An idea that was measured or seriously considered, and then accepted, rejected, or put off, gets a record in
+[`spec/decisions/`](spec/decisions/README.md): in the pull request that builds it, or in one of its own if nothing else
+changes. It has the options, the numbers with a link to the raw results and the command that repeats them, the reason, how sure
+we are, and what would change our mind. A record without raw results says so.
+
+**A record explains, it doesn't bind.** Read it before you try the same idea again. If you have a reason to doubt it, measure
+again and write a new record that supersedes the old one. Old records aren't rewritten, only marked.
+
+## Generic examples
+
+Everything public stays generic: code, docs, specs, decision records, commits, issues, and pull requests.
+
+- **No names** of a company, product, or customer of anyone who tries Timelake.
+- **Nothing from a private deployment:** no data, rates, record shapes, timings, or designs. If one showed a problem, build a
+  made-up stream that shows it too, and use that.
+- **Numbers** come from this repository's benchmarks and from made-up streams.
+
 ## Comments and docs
 
 - **Public items get a short doc comment**: what it does, and anything a caller must know (errors, units, invariants).
   One to three lines is usually enough.
 - **Comments explain why, not what.** Don't restate the code. Do explain a non-obvious choice, a workaround, or a
   number that came from a measurement.
-- **No long comments.** If an explanation needs a page, it belongs in a spec or the docs. Link to it from the code.
+- **No long comments.** If an explanation needs a page, it belongs in a spec, a decision record, or the docs. Link to it from the code.
 - **The docs describe `main`,** and say so above every page. A sentence that is only true until the next release goes
   into `<Until version="0.8.0">` (`dashboard/components/docs/release.tsx`), and disappears with that release.
 - **The recipes run in a test** (`crates/timelake-cli/tests/recipes.rs`): it runs the `bash` and `console` blocks of a
@@ -138,7 +158,8 @@ ideas we took and the projects we're studying.
 ## Checks
 
 Install once: `uv sync && bun install && uv tool install prek && prek install`. Then hooks run on commit (formatters,
-fast lints) and on push (clippy, ty, tsc). Before you push, or before calling work done:
+fast lints, the commit message) and on push (clippy, ty, tsc). `prek install` again adds the check of the message to a
+clone from before 26 December 2026. Before you push, or before calling work done:
 
 ```bash
 prek run --all-files --hook-stage pre-push                                  # every formatter, linter and type checker
@@ -182,9 +203,61 @@ pulled within days. Merge its pull requests once CI passes, fixing the code on t
 
 ## Commits
 
-- **Subject:** a short imperative sentence with the area first, for example `Engine: …`, `CLI: …`, `Python: …`,
-  `Client: …`, `Site: …`, `Docs: …`, `bench: …` or `Spec: …`. Add a body when the why isn't obvious.
-- **Scope:** one logical change per commit. Formatting-only commits go in `.git-blame-ignore-revs`.
+Commits follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/):
+`type(scope): description`. A pull request is squashed into one commit on `main`: its subject is the **pull request's
+title**, and its body is empty. So the title is what counts. A hook checks the messages of commits, and CI checks the
+title, again whenever it is edited (`scripts/commit-message.mjs`). The history of `main` before 26 December 2026 has
+another form (`Engine: …`) and stays as it is.
+
+| Type | For |
+|---|---|
+| `feat` | something new that a user can do |
+| `fix` | a bug fix |
+| `perf` | the same results with less time, memory, or requests |
+| `refactor` | other code, the same behaviour |
+| `docs` | the docs, the specs, comments |
+| `test` | tests only |
+| `build` | dependencies, the toolchain, packaging |
+| `ci` | the workflows and hooks; it needs no scope |
+| `chore` | the rest: releases, collected benchmark runs |
+| `revert` | takes back an earlier commit; the body of the pull request names it |
+
+The scope is the part that changes. Leave it out if there are several, or none fits:
+
+| Scope | Part |
+|---|---|
+| `engine` | `crates/timelake` |
+| `format` | `crates/timelake-format`, the files that a table consists of |
+| `cli` | `crates/timelake-cli` |
+| `python` | `crates/timelake-py` |
+| `wasm` | `crates/timelake-wasm` |
+| `client` | `packages/timelake-client` |
+| `ingest` | `crates/timelake-ingest`, the rules included |
+| `catalog` | `crates/timelake-catalog`, the REST catalog |
+| `service` | `crates/timelake-service` |
+| `site` | `dashboard/`, also the look of the docs |
+| `bench` | `bench/`: `feat(bench)` for a new benchmark, `chore(bench)` for new results |
+| `spec` | `spec/` |
+| `deps` | dependencies: `build(deps)` |
+| `release` | releases: `chore(release)` |
+
+```text
+fix(engine): a late version hint doesn't replace a newer one
+feat(ingest): read Amazon Kinesis data streams
+perf(client): one request fewer for the newest rows
+feat(cli)!: a flag has another name
+docs(spec): why rollups refresh in one commit
+```
+
+- **Description:** a short sentence, in lower case unless it starts with a name, without a full stop.
+- **Breaking changes** have a `!` before the colon, **in the title of the pull request**. The specification also allows a
+  `BREAKING CHANGE: …` footer. In a commit on a branch it is optional, and it never reaches `main`, where the body is
+  empty. Before 1.0, too, everything that makes a user change something gets the `!`: an API, a flag, a setting, a
+  result, or tables that older versions can't use. It then needs a minor release, and its changelog entry says what to
+  do.
+- **What git writes by itself** (merges, `Revert "…"`, `fixup!`) passes the hook, but not as a title: `revert: …` is the
+  title of a pull request that GitHub's button opened.
+- **Size:** one logical change per commit. Formatting-only commits go in `.git-blame-ignore-revs`.
 - **Secrets:** never commit credentials or `.env*` files (`.env.example` is the exception).
 
 ## Changelog
@@ -197,7 +270,10 @@ pulled within days. Merge its pull requests once CI passes, fixing the code on t
 - **Where:** under `## Unreleased`, in `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` or `Security`, in the same
   commit as the change.
 - **How:** one line, written for someone using Timelake. Say what changed for them and, for a breaking change, what to
-  do. For example, "Commits make one round trip fewer and take about half as long", not "Engine: parallel uploads".
+  do. For example, "Commits make one round trip fewer and take about half as long", not "perf(engine): parallel uploads".
+- **Written by hand,** not generated from commits: a title is for those who work on the code. Mostly, `feat`, `fix`,
+  `perf`, and everything with a `!` need a line, unless users can't notice them (`feat(bench)`, a fix of something
+  unreleased), and the other types don't.
 
 ## Versions and releases
 

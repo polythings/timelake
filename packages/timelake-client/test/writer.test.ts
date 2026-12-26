@@ -130,6 +130,20 @@ test("values are written as they are, or not at all", async () => {
   expect(rows).toEqual([{ time, price: "1.23", n: 2, name: "5" }])
 })
 
+test("NaN, infinity, and invalid Dates never become null", async () => {
+  const schema = "time:timestamptz,value:double,n:long,price:decimal(10,2),seen:timestamptz"
+  fx.cli("create", "iot.nan", "--schema", schema, "--time-column", "time")
+  const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.nan")
+  await writer.append([Number.NaN, Infinity, -Infinity, null].map((value, time) => ({ time, value })))
+  const rows = fx.sql("SELECT CAST(value AS VARCHAR) AS value FROM iot.nan ORDER BY time")
+  expect(rows.map((r) => r.value ?? null)).toEqual(["NaN", "inf", "-inf", null])
+  for (const value of [Number.NaN, Infinity, -Infinity])
+    for (const column of ["n", "price"])
+      await expect(writer.append([{ time: 9, [column]: value }])).rejects.toThrow(/can't be stored/)
+  await expect(writer.append([{ time: 9, seen: new Date("no date") }])).rejects.toThrow(/seen: invalid Date/)
+  expect(count("iot.nan")).toBe(4)
+})
+
 test("bad rows are rejected before anything is written", async () => {
   const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.readings")
   await expect(writer.append([{ time: Date.now(), tags_id: 1, nope: 1 }])).rejects.toThrow(/don't fit the table.*nope/)

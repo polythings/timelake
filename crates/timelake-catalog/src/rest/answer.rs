@@ -4,8 +4,8 @@ use std::error::Error as StdError;
 
 use axum::Json;
 use axum::extract::{FromRequest, FromRequestParts, Request};
-use axum::http::StatusCode;
 use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
@@ -55,6 +55,19 @@ impl IntoResponse for Failure {
 #[expect(clippy::unnecessary_wraps, reason = "handlers return it as their result")]
 pub(super) fn json<T>(value: T) -> Answer<T> {
     Ok(Json(value))
+}
+
+/// Whether the client has the answer with `tag` (`If-None-Match`).
+pub(super) fn has_tag(headers: &HeaderMap, tag: &str) -> bool {
+    // Weak or not makes no difference here (RFC 9110, 13.1.2).
+    let opaque = |tag: &str| tag.trim().trim_start_matches("W/").to_string();
+    let tags = headers.get_all(header::IF_NONE_MATCH).iter().filter_map(|tags| tags.to_str().ok());
+    tags.flat_map(|tags| tags.split(',')).any(|given| given.trim() == "*" || opaque(given) == opaque(tag))
+}
+
+/// The answer to a client that has the one with `tag`.
+pub(super) fn not_modified(tag: &str) -> Response {
+    (StatusCode::NOT_MODIFIED, [(header::ETAG, tag)]).into_response()
 }
 
 /// axum's extractor `E`, whose own refusals are plain text.

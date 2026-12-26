@@ -7,11 +7,12 @@ mod types;
 use axum::Json;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{Method, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use timelake::{Lake, TableName};
 
-use self::answer::{Answer, NoContent, Read, json};
+use self::answer::{Answer, Failure, NoContent, Read, has_tag, json, not_modified};
 use self::types::{
     CommitTable, CommitTransaction, Config, ConfigQuery, CreateNamespace, CreateTable, DropQuery, ErrorBody,
     ListNamespaces, ListTables, LoadQuery, LoadTable, Namespace, NamespaceProperties, NamespacesQuery, table_name,
@@ -125,9 +126,9 @@ async fn create_table(
     State(catalog): State<Catalog>,
     Read(Path(namespace)): Read<Path<String>>,
     Read(Json(new)): Read<Json<CreateTable>>,
-) -> Answer<LoadTable> {
+) -> Result<LoadTable, Failure> {
     let (name, new, stage) = new.in_namespace(&namespace)?;
-    json(if stage {
+    Ok(if stage {
         LoadTable::staged(&catalog.stage_table(&name, new).await?)?
     } else {
         LoadTable::of(&catalog.create_table(&name, new).await?, LoadQuery::default())?
@@ -145,8 +146,11 @@ async fn load_table(
     State(catalog): State<Catalog>,
     path: InPath,
     Read(Query(query)): Read<Query<LoadQuery>>,
-) -> Answer<LoadTable> {
-    json(LoadTable::of(&catalog.table(&in_path(path)?).await?, query)?)
+    headers: HeaderMap,
+) -> Result<Response, Failure> {
+    let table = catalog.table(&in_path(path)?).await?;
+    let tag = query.tag(&table);
+    Ok(if has_tag(&headers, &tag) { not_modified(&tag) } else { LoadTable::of(&table, query)?.into_response() })
 }
 
 async fn table_exists(State(catalog): State<Catalog>, path: InPath) -> NoContent {
@@ -167,9 +171,9 @@ async fn commit(
     State(catalog): State<Catalog>,
     path: InPath,
     Read(Json(change)): Read<Json<CommitTable>>,
-) -> Answer<LoadTable> {
+) -> Result<LoadTable, Failure> {
     let name = in_path(path)?;
-    json(LoadTable::of(&catalog.commit(&name, change.commit()).await?, LoadQuery::default())?)
+    Ok(LoadTable::of(&catalog.commit(&name, change.commit()).await?, LoadQuery::default())?)
 }
 
 async fn commit_transaction(

@@ -4,7 +4,7 @@ export const metadata = { title: "Limitations" }
 
 ## Known limitations in v0
 
-- **No REST catalog.** Tables are found by path (Hadoop-catalog layout). Engines that only speak the Iceberg REST protocol can’t attach yet. A program that serves it is in the repository ([spec 32](/spec/0032-rest-catalog)), for reading tables and committing to them so far, but no release has it.
+- **No REST catalog in a release.** Tables are found by path (Hadoop-catalog layout), so engines that only speak the Iceberg REST protocol can’t attach. A program that serves it is [in the repository](/docs/rest-catalog).
 - **Freshness is per commit.** Data is visible when its append commits; there is no hot tier or write-ahead log for sub-commit freshness.
 - **No deletes.** Row-level deletes, the delete audit trail, and GDPR erasure are designed but not built. Retention drops whole partitions only. A table with delete files another engine (Spark, Trino) wrote is refused, for reads and writes, by the engine, the CLI, Python and the TypeScript client: they don't apply them, so the deleted rows would come back. Compact the deletes away with that engine first.
 - **`DROP TABLE` in another engine leaves the data in the bucket.** DuckDB, Spark, and PyIceberg ask for that. It costs storage, and can be read, until you [delete it for good](/docs/architecture#drops-that-leave-the-files).
