@@ -3,15 +3,15 @@ number: 27
 title: Materialized rollups
 area: Reading
 status: done
-updated: 2026-12-25
+updated: 2026-12-26
 versions: [0.5.0, 0.7.0, unreleased]
 related: [12, 28, 30, 31]
-issues: [15, 136]
+issues: [15, 136, 616]
 ---
 
 # 27. Materialized rollups
 
-**Done** · updated 2026-12-25 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
+**Done** · updated 2026-12-26 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 12](0012-late-data-and-dedup.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md)
 
 ## Summary
@@ -374,6 +374,10 @@ they are. Measured on IIoT small (30 days, 1,000 tags, 1-minute rollup of 30 M r
 0.25 s, 6-hourly totals over all tags 1.10 → 0.11 s, hourly for 20 tags 144 → 66 ms; answers equal the raw table's
 to floating-point rounding (relative difference at most 9 × 10⁻¹³).
 
+`first_value` and `last_value` need all of the rollup's keys in the query. With fewer, rows of several series share a
+bucket, and nothing tells which series read first or last in it. `m4` has the times of its points, so it merges over
+series, too. A rollup that stored the time of its first and last reading could answer them (#616).
+
 **Rollups of rollups** come from the same routing: every rollup is defined on the raw table, and its refresh query
 (a `GROUP BY time_bucket` over the changed buckets) is routed like any query to the table's other rollups, leaving out
 the one being refreshed. Refreshes go from the narrowest bucket to the widest, so a daily rollup is computed from an
@@ -411,6 +415,7 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 
 - [#15](https://github.com/polythings/timelake/issues/15) Rollups: refresh rules (overwrite buckets, ignore compaction and retention, check lag vs retention)
 - [#136](https://github.com/polythings/timelake/issues/136) Rollups: what the first versions leave out
+- [#616](https://github.com/polythings/timelake/issues/616) Rollups: store the time of a bucket's first and last value, to answer them over several series
 
 ## History
 
@@ -435,3 +440,5 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 - 2026-12-24: the first record sees partitions that were dropped and have late rows again, by what rollups count, and
   `timelake upgrade` writes it (#370).
 - 2026-12-25: a refresh gives a rollup's columns the wider types that the raw table's got (#522).
+- 2026-12-26: `first_value` and `last_value` are only answered with all of the rollup's keys. In 0.7.0, over several
+  series, they could come from the wrong one.

@@ -452,6 +452,11 @@ impl Candidate {
         if width % self.def.width != 0 || !q.keys.is_subset(&keys) || !self.enough_rows_per_row(q) {
             return None;
         }
+        // With fewer keys, several series' rows of one bucket merge, and nothing tells whose reading came first.
+        let first_or_last = |f| matches!(f, RollupFunction::FirstValue | RollupFunction::LastValue);
+        if keys != q.keys && q.aggregates.iter().any(|&(function, _)| first_or_last(function)) {
+            return None;
+        }
         // At the rollup's own buckets and keys, each row is a query row.
         if self.def.width == width
             && keys == q.keys
