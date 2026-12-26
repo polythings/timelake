@@ -164,8 +164,8 @@ async fn is_head_of(table: &Table) -> Result<bool> {
     Ok(head.is_some_and(|head| head.same_table(table)))
 }
 
-/// Whether the stored head (or version hint), of a version above `table`'s, was left by a table that was dropped without a marker, and is
-/// not of a commit after `table`'s.
+/// Whether the stored head (or version hint), of a version above `table`'s, was left by a table that was dropped without
+/// a marker, and is not of a commit after `table`'s.
 ///
 /// Usually that version's metadata file is this table's. If it isn't there, it can have expired: expiry deletes many
 /// versions with one request, in no order that is known, so an older one can still be there. A listing tells, since
