@@ -180,7 +180,7 @@ impl Pipeline {
         let table = open_table(lake, &config.outputs.table).await?;
         let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
         let when_replaced = config.outputs.table.when_replaced;
-        let destination = LakeTable::new(table.clone(), when_replaced, counters.maintenance.clone());
+        let destination = LakeTable::new(table.clone(), when_replaced, counters.clone());
         Self::start(lake, config, &table, Arc::new(destination), counters).await
     }
 
@@ -436,6 +436,12 @@ impl Input {
     #[cfg(feature = "kinesis")]
     pub(crate) async fn ended(&self) {
         self.pipeline.ended().await;
+    }
+
+    /// The time that a decoder of somebody's own took.
+    #[cfg(feature = "kinesis")]
+    pub(crate) fn decoded(&self, time: Duration) {
+        self.pipeline.shared.counters.decoding.add(time);
     }
 
     /// Where the input reports how far it is with its stream.
