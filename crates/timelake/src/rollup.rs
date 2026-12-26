@@ -38,7 +38,7 @@ use arrow::datatypes::DataType;
 use datafusion::prelude::SessionContext;
 use iceberg::spec::SnapshotRef;
 use timelake_format::commit::MAX_ATTEMPTS;
-use timelake_format::history::Commit;
+use timelake_format::history::{Commit, RolledBack};
 use timelake_format::maintain::{MaintainOptions, Turns};
 use timelake_format::rollup::RollupFieldIds;
 use timelake_format::{Chunk, Contract, duration_micros};
@@ -253,7 +253,7 @@ pub(crate) fn in_history(raw: &Table, rollup: &Table) -> bool {
         }
         snapshot = s.parent_snapshot_id().and_then(|parent| metadata.snapshot_by_id(parent));
     }
-    !raw.contract().rolled_back.contains(sequence)
+    !out_of_history(raw, &[], metadata.current_snapshot_id()).contains(sequence)
 }
 
 /// The property that records what rollbacks took out of the history of `table`, if that changes when `current` is the
@@ -265,6 +265,16 @@ pub(crate) fn rolled_back(table: &Table, current: Option<i64>) -> HashMap<String
 
 /// The same if `new` snapshots come with the next version, of which `current` can be one.
 pub(crate) fn rolled_back_with(table: &Table, new: &[&SnapshotRef], current: Option<i64>) -> HashMap<String, String> {
+    let new = out_of_history(table, new, current);
+    if new == table.contract().rolled_back {
+        return HashMap::new();
+    }
+    HashMap::from([(property::ROLLED_BACK.into(), new.to_string())])
+}
+
+/// What rollbacks took out of the history of `table`, by its record and by what its metadata shows, if `new` snapshots
+/// come with the next version, and `current` is the current one.
+fn out_of_history(table: &Table, new: &[&SnapshotRef], current: Option<i64>) -> RolledBack {
     let metadata = table.metadata();
     let commits: Vec<_> = metadata
         .snapshots()
@@ -275,8 +285,7 @@ pub(crate) fn rolled_back_with(table: &Table, new: &[&SnapshotRef], current: Opt
     let once_current: HashSet<i64> = log.chain(metadata.current_snapshot_id()).collect();
     let known = &table.contract().rolled_back;
     let last = commits.iter().map(|c| c.sequence).fold(metadata.last_sequence_number(), i64::max);
-    let new = known.updated(&commits, current, &once_current, last);
-    if new == *known { HashMap::new() } else { HashMap::from([(property::ROLLED_BACK.into(), new.to_string())]) }
+    known.updated(&commits, current, &once_current, last)
 }
 
 /// The buckets holding rows of the raw table's data files committed after sequence number

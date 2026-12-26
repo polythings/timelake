@@ -428,6 +428,12 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
     programs and older releases rolled back: numbers between a snapshot of the history and its parent, if one of those
     snapshots was the current one. Commits to branches were not, and don't count. The record of `rollback` is for expiry
     by a program that writes none.
+  - A program that replaces all rows can leave a current snapshot without a parent. An expiry by PyIceberg leaves the
+    same, since it takes away the name of a parent that has expired. If all snapshots since an earlier current one are
+    still there, none of them was the parent, so everything before is out of the history. If one is missing, nothing
+    tells which it was. For a rollup that is a gap in the record: everything is computed again, but for what retention can
+    have dropped. For batches it counts as a replacement: one that is sent again is written, since copies can be removed,
+    and lost rows can't come back.
   - A rollback to a snapshot that an earlier one took out brings that and its ancestors back, so their numbers go from
     the record. For ancestors that have expired this can't be told, and they stay: a rollup that reflects one is
     computed again without need, but for the buckets from before `timelake.dropped-before`.
