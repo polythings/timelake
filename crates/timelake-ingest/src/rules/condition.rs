@@ -106,7 +106,7 @@ fn changing_function(expr: &Expr) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use timelake::arrow::array::{Array, Int64Array, StringArray};
+    use timelake::arrow::array::{Array, Decimal128Array, Int64Array, StringArray};
 
     use super::*;
 
@@ -136,6 +136,26 @@ mod tests {
         assert_eq!(evaluate("8 / n > 2", &rows().slice(1, 1)), (vec![None], 1));
         assert_eq!(evaluate("8 / n > 2", &rows().slice(0, 0)), (vec![], 0));
         assert_eq!(evaluate("true", &rows()).0.len(), rows().column(0).len());
+    }
+
+    /// As in a query, and not as the `double` nearest to it (#541).
+    #[test]
+    fn a_decimal_is_compared_with_the_number_as_it_is_written() {
+        let schema = timelake::parse_schema("price: decimal(10,2)").unwrap();
+        let prices = Decimal128Array::from(vec![123_456_788, 123_456_789, 123_456_790]);
+        let prices = prices.with_precision_and_scale(10, 2).unwrap();
+        let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(prices)]).unwrap();
+        let schema = DFSchema::try_from(schema).unwrap();
+        for (sql, expected) in [
+            ("price = 1234567.89", [false, true, false]),
+            ("price > 1234567.89", [false, false, true]),
+            ("price <= 1234567.89", [true, true, false]),
+            ("price > 1234567.885", [false, true, true]),
+            ("1234567.89 NOT IN (price)", [true, false, true]),
+        ] {
+            let (found, failed) = Condition::alone(&schema, sql).unwrap().evaluate(&rows);
+            assert_eq!((found, failed), (BooleanArray::from(expected.to_vec()), 0), "{sql}");
+        }
     }
 
     #[test]

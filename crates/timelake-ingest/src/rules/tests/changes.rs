@@ -1010,3 +1010,103 @@ async fn whoever_cannot_read_a_newer_version_leaves_the_rules_to_others() {
     sees(&other, 40, 1.0).await;
     assert_eq!(log.story().len(), 3, "{:?}", log.story());
 }
+
+/// The newest rows come from the last-value index. Without its files, a change goes by the rows of the table.
+#[tokio::test]
+async fn a_change_needs_no_index() {
+    fn remove_index(folder: &std::path::Path) -> usize {
+        let files = std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path());
+        let remove = |path: std::path::PathBuf| {
+            if path.is_dir() {
+                return remove_index(&path);
+            }
+            let is_index = path.file_name().unwrap().to_string_lossy().contains("lvi-");
+            if is_index {
+                std::fs::remove_file(&path).unwrap();
+            }
+            usize::from(is_index)
+        };
+        files.map(remove).sum()
+    }
+    for appends in [false, true] {
+        let mut one = Alone::new(HIGH).await;
+        one.commit(&[row(1, "a", 90.0), row(1, "b", 97.0)]).await;
+        assert_eq!(one.new_events().len(), 2);
+        assert!(remove_index(&one.kind.folder("iot")) > 0);
+        let low = json!({"rules": [{"name": "low", "range": {"column": "value", "min": 95}}]});
+        one.kind.set(&low.to_string()).await;
+        if appends {
+            one.commit(&[row(2, "a", 91.0)]).await;
+        } else {
+            one.settle().await;
+        }
+        // The newest row of `a` is one that the commit brings.
+        let reason = if appends { "rows" } else { "change" };
+        assert_eq!(one.new_events(), [format!("low x/a raised {reason}")]);
+        one.commit(&[row(3, "a", 96.0)]).await;
+        assert_eq!(one.new_events(), ["low x/a cleared rows"], "{appends}");
+    }
+}
+
+/// Somebody else gets to the state at every step of whoever stores the first one, also between the state and its events:
+/// the clock of the same process, or another process with rows. The first state is stored once, and never over a newer one.
+#[tokio::test]
+async fn the_first_state_is_stored_once_and_replaces_none() {
+    for is_other in [false, true] {
+        let mut held_up = 0;
+        for steps in 0.. {
+            let kind = Kind::new(GATED).await;
+            let (gate, seen, log) = <(Arc<Gate>, Arc<Mutex<Seen>>, Arc<Log>)>::default();
+            let store = Arc::new(InMemory::new());
+            let id = kind.table.metadata().uuid().to_string();
+            let process = async |gate: &Arc<Gate>| {
+                let (gate, faults) = (gate.clone(), Faults::new(0, 0.0));
+                let objects = GatedStore {
+                    table: id.clone(),
+                    gate: gate.clone(),
+                    faults: faults.clone(),
+                    objects: store.clone(),
+                    seen: seen.clone(),
+                    doing: Arc::default(),
+                };
+                let log = GatedLog { gate, faults, log: log.clone(), seen: seen.clone() };
+                let folder = Path::from("rules");
+                let journal = Journal::new(Arc::new(objects), folder, id.clone(), Arc::new(log), Arc::default());
+                Rules { journal, ..kind.process(&store, &Arc::default()).await }
+            };
+            let rules = process(&gate).await;
+            let free = Arc::<Gate>::default();
+            free.permits.store(1_000, Ordering::SeqCst);
+            let other = process(&free).await;
+
+            gate.permits.store(steps, Ordering::SeqCst);
+            let mut work = std::pin::pin!(rules.prepare(WHOLE));
+            tokio::select! {
+                biased;
+                _ = &mut work => break,
+                () = gate.arrival() => {}
+            }
+            held_up += 1;
+            if is_other {
+                let rows = [row(1, "switch", 1.0), row(2, "a", 90.0)];
+                other.watch(WHOLE, &kind.rows(&rows), &["one".into()]).await.unwrap();
+                gate.permits.store(1_000, Ordering::SeqCst);
+                work.await.unwrap();
+                other.publish(WHOLE).await.unwrap();
+            } else {
+                // It gets as far as the first one lets it.
+                let mut clock = std::pin::pin!(rules.look_at_clock(WHOLE, i64::MIN));
+                assert!(tokio::time::timeout(Duration::from_millis(5), &mut clock).await.is_err());
+                gate.permits.store(1_000, Ordering::SeqCst);
+                let (work, clock) = tokio::join!(work, clock);
+                work.and(clock).unwrap();
+            }
+            let newest = rules.journal.read(WHOLE).await.unwrap();
+            assert_eq!(newest.number(), seen.lock().unwrap().states.len() as u64, "at step {steps}");
+            assert!(!newest.state.whole.made.is_empty());
+            assert_eq!(newest.state.series.len(), if is_other { 2 } else { 0 }, "at step {steps}");
+            assert_eq!(log.story(), if is_other { vec!["high x/a raised rows"] } else { vec![] }, "at step {steps}");
+        }
+        assert!(held_up > 2, "{held_up}");
+    }
+}

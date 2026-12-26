@@ -31,6 +31,7 @@ use datafusion::sql::sqlparser::ast::{Visit, VisitMut, Visitor, VisitorMut};
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan};
 
+use super::decimal_literals::DecimalLiterals;
 use super::settings::session;
 use super::statement::is_word;
 use crate::error::{Error, Result};
@@ -185,9 +186,10 @@ impl OptimizerRule for WithStack {
 }
 
 /// The rules that make a plan ready for the optimizer: first [`CheckDepth`], then DataFusion's, which can make it deeper.
+/// [`DecimalLiterals`] comes before the one of them that matches types.
 pub(super) fn analyzer_rules() -> Vec<Arc<dyn AnalyzerRule + Send + Sync>> {
-    let check: Arc<dyn AnalyzerRule + Send + Sync> = Arc::new(CheckDepth);
-    std::iter::once(check).chain(Analyzer::new().rules).collect()
+    let first: [Arc<dyn AnalyzerRule + Send + Sync>; 2] = [Arc::new(CheckDepth), Arc::new(DecimalLiterals)];
+    first.into_iter().chain(Analyzer::new().rules).collect()
 }
 
 /// Refuses plans that weren't made from SQL, too, before anything is done with them.

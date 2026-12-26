@@ -3,15 +3,15 @@ number: 6
 title: Last-value index
 area: Tables and storage
 status: in-progress
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [0.1.0, 0.5.0, unreleased]
 related: [4, 7, 12, 19, 21]
-issues: [19, 57, 119, 120, 288, 290, 361, 366]
+issues: [19, 57, 119, 120, 288, 290, 361, 366, 481, 555]
 ---
 
 # 6. Last-value index
 
-**In progress** · updated 2026-12-24 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
+**In progress** · updated 2026-12-25 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 4](0004-table-contract.md), [spec 7](0007-table-head.md), [spec 12](0012-late-data-and-dedup.md), [spec 19](0019-compaction.md), [spec 21](0021-reader.md)
 
 ## Summary
@@ -35,8 +35,8 @@ hundreds of thousands of series; making its cost per commit independent of the s
   on without it after a snapshot that lacks it, and PyIceberg and Timelake 0.7.0 can count on from 0. So if it isn't a
   number above 0, both writers add up the row counts of the manifest list, which a commit reads anyway. If that has files
   without a row count, the table counts as having rows, and the new snapshot has no total (#366).
-- **Built from the data** by `timelake upgrade` for a table that has none, and by a refresh for a rollup that starts over
-  with some of its buckets ([spec 27](0027-rollups.md)): the newest row of every series, from a scan, sorted as the
+- **Built from the data** by `timelake upgrade` and `timelake maintain` for a table that has none, and by a refresh for a
+  rollup that starts over with some of its buckets ([spec 27](0027-rollups.md)): the newest row of every series, from a scan, sorted as the
   merge needs it. Of a row written twice it has the later write, also if `read-dedup` or `dedup` is off (#308). An
   index is only right for the rows it was made from. If others commit first, the newest rows of the files appended since
   are added, or, after anything but appends and compactions, the table is scanned again. The commit goes on only on
@@ -44,6 +44,26 @@ hundreds of thousands of series; making its cost per commit independent of the s
   the appends after it could leave a series in it twice. So the merge looks whether an index is sorted, with the keys
   it has encoded anyway. If not, the index and the new rows are sorted together, and the newest row of each series is
   kept (#361). Until that append, `latest` can still give a series twice.
+- **A deleted index (#555).** Iceberg's metadata doesn't name the index file, so a program that removes orphan files takes
+  it, as Spark's `remove_orphan_files` does after three days, and the head with it. Up to 0.7.0 every append then failed.
+  - An append whose index file is gone goes on without one, and so does a retention. If the table has a newer version, the
+    file may only have expired: the append starts over from that version, and extends its index.
+  - Readers scan the data files, as for a table without an index. That holds for `latest`, the rewritten queries, and the
+    TypeScript client. If the head is still there and has the index inline, it's read from there. A session looks for the
+    index before it plans a query. A query on its DataFusion context (`Session::context`) fails once instead, and says to
+    run it again.
+  - It costs speed, not rows, so it's a warning and not an error: once per table and process in the log of the CLI and the
+    ingestion, `index_deleted` in what an append returns, and `warnings` in `timelake info`.
+  - A missing file of batch ids stays an error ([spec 11](0011-appends.md)), since going on could double rows.
+- **`maintain` builds a missing index** (#481), after compaction, so that it reads the merged files. To know whether the
+  index is there, each run sends one request more, also one that has nothing else to do. It has the bytes read in its
+  report (`index_built`, `index_bytes_read`), and is switched off by `--no-index`. It reads the keys and times of the
+  whole table, and then the newest rows, so the maintenance in an append leaves it alone. It does so too if the head
+  still has the index inline, from which the next append would write the file: that is slow, but right. Where another
+  engine commits often, each scheduled run does that again. If others commit before the index is there, or data files
+  expire before they are read, it goes on from the newest version, at most 10 times. Then the run ends with an error
+  once its expiry is done, and the table stays without an index. Going on from the last snapshot with an index, and
+  reading only the files added since, is open.
 - **Size.** The index has one row per series that has rows in the table. When retention drops partitions, the series
   whose newest row was in them leave the index in the same commit, so with a retention the index is bounded by the
   series seen within it, however many come and go. Without one it grows with every series ever seen, as the table does.
@@ -106,3 +126,5 @@ hundreds of thousands of series; making its cost per commit independent of the s
   is put right by the next append (#361).
 - 2026-12-24: not begun in a table whose newest snapshot has no `total-records`, or a wrong 0 (#366); before, the index
   had only the rows from then on.
+- 2026-12-25: appends and queries go on without an index that another program deleted (#555), and `maintain` builds one
+  that is missing (#481).

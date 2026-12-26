@@ -1868,7 +1868,7 @@ fn due_list(t: &Table, files: Vec<String>) -> timelake_format::maintain::Expired
 /// Runs expiry on `iot.r` as another process would, by the shared writer or the engine.
 async fn expire(dir: &tempfile::TempDir, shared: bool) -> Result<MaintainReport, String> {
     let lake = reopen(dir);
-    let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+    let expire_only = expire_only();
     let table = lake.table("iot.r").await.map_err(|e| e.to_string())?;
     let report = if shared {
         let host = EngineHost::new(&lake);
@@ -4186,7 +4186,7 @@ fn marker(dir: &Path) -> Option<u64> {
 }
 
 fn expire_only() -> MaintainOptions {
-    MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() }
+    MaintainOptions { compact: false, retention: false, index: false, ..MaintainOptions::default() }
 }
 
 /// Appends value `i` with the shared writer.
@@ -4209,6 +4209,43 @@ fn expected(values: impl Iterator<Item = i32>) -> Vec<f64> {
 
 fn has_version(dir: &Path, version: u64) -> bool {
     files_under(dir).iter().any(|p| p.ends_with(format!("metadata/v{version}.metadata.json")))
+}
+
+/// Iceberg's metadata doesn't name the last-value index, so a program that removes orphan files deletes it, with the
+/// head. Then an append commits a version without one, since one with its own rows would leave out the other series.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_appends_go_on_without_a_deleted_index() {
+    for head in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let lake = open(dir.path());
+        let t = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..3).await;
+        lake.storage().delete(&t.last_value_index().unwrap()).await.unwrap();
+        if !head {
+            lake.storage().delete(&timelake_format::layout::head_uri(t.location())).await.unwrap();
+        }
+        let host = EngineHost::new(&lake);
+        let mut state = TableState::load(&&host, t.location()).await.unwrap();
+        for i in 3..5 {
+            state = shared_append(&host, &state, i).await.unwrap();
+            assert_eq!(state.last_value_index().is_some(), head, "append {i}, with the head: {head}");
+        }
+        assert_eq!(values(dir.path()).await, expected(0..5), "with the head: {head}");
+    }
+}
+
+/// The index of a version that has expired is gone as well. The table has a newer one then, which the append extends.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_append_extends_the_newest_index_if_its_own_has_expired() {
+    let dir = tempfile::tempdir().unwrap();
+    let lake = open(dir.path());
+    let t = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..3).await;
+    lake.storage().delete(&timelake_format::layout::head_uri(t.location())).await.unwrap();
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    thirty_more(dir.path().to_path_buf()).await;
+    let appended = shared_append(&host, &state, 3).await.unwrap();
+    assert!(appended.last_value_index().is_some());
+    assert_eq!(values(dir.path()).await, expected((0..4).chain(100..130)));
 }
 
 /// A writer that stood still until the version after its own was deleted goes on from the newest
@@ -6575,7 +6612,7 @@ async fn each_writer_carries_the_numbers_of_the_other_on() {
         }
         // Whoever expires it, the snapshot with the number goes.
         for engine in [false, true] {
-            let options = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+            let options = expire_only();
             if engine {
                 newest().await.maintain(options).await.unwrap();
                 timelake::flush().await;
@@ -6613,7 +6650,7 @@ async fn both_writers_know_a_batch_by_its_number() {
         };
         assert!(!engine(1).await && !shared(2).await);
         append_as_another_engine(&dir, 10..12).await;
-        let expire = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+        let expire = expire_only();
         if engine_expires {
             open(dir.path()).table("iot.r").await.unwrap().maintain(expire).await.unwrap();
             timelake::flush().await;

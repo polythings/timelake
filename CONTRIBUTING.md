@@ -128,6 +128,9 @@ ideas we took and the projects we're studying.
 - **A change to commits, maintenance, or dropping a table** runs `uv run timebench orders`: every order of events around
   a commit, on an S3 server in memory. A change to `timelake-format` or the TypeScript client runs it with `--writer js`,
   too. `bench/tests` runs a small set of both.
+- **A change to how `timelake-ingest` reads a stream** runs more of its made-up histories than CI does, for example
+  2,000 with `HISTORIES=2000 cargo test -p timelake-ingest --lib whatever_`. One that fails is run again by its number,
+  the last that the test prints: `FIRST=<number> HISTORIES=1`. A weekly job runs 10,000 others each time.
 - **A change to what is written to a table**, the head included, runs `uv run timebench compat`: this version and the last
   release write to and read the same tables, because an upgrade doesn't reach every process at once. CI runs a part of
   it, with the release from PyPI and npm.

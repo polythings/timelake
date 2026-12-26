@@ -246,6 +246,16 @@ NaN is ordered by its bits, as in Arrow and in Iceberg's own sort order:
 - `value = 'NaN'` finds only NaN with the same bits as `'NaN'::double`, and `GROUP BY` and `DISTINCT` keep NaN with different bits apart. `isnan(value)` finds them all.
 - `-0.0` equals `0.0` in `=`, `<`, and the other comparisons, in joins, and in `GROUP BY` and `DISTINCT`. Their bits count in `ORDER BY`, which puts `-0.0` before `0.0`, and in an `IN` list of more than three values: `value IN (0, 2, 3, 4)` doesn't find `-0.0`.
 
+## Decimals
+
+A number in a query, such as `1234567.89`, is compared with a `decimal` column as it’s written if it has up to 15 digits: with `=`, `<`, `BETWEEN`, `IN`, and `CASE`, in `WHERE`, `ON`, and anywhere else. It isn’t rounded to the digits that the column has, so no `decimal(10, 2)` is equal to `1.005`, and `1.01` is greater.
+
+Every other number with a decimal point is a `double`, which has 15 to 17 digits, and an equal decimal can be missed. Cast these to the type of the column:
+
+- a number with more digits: `amount = CAST('12345678901234567.89' AS decimal(19, 2))`,
+- a number that the query computes, such as `2 * 617283.945`, and
+- a `double` column: `price = CAST(value AS decimal(10, 2))`.
+
 ## What the reader accelerates
 
 ### Time and series filters
@@ -297,7 +307,7 @@ SELECT * FROM iot.readings WHERE device_id = 'pump-7' ORDER BY time DESC LIMIT 1
 
 Rewritten to the index when the table has a series key, the filters (if any) reference only series key columns, and the limit is 1. Without a filter it returns the newest row of the whole table. A filter on any other column (for example `temp > 80`) keeps the normal scan, because the latest matching row may not be the latest row.
 
-Both rewrites need a last-value index, which every append maintains. After another engine commits to a table, it has none, and Timelake’s own appends don’t start one. These queries, and `latest`, stay right then, but read the data files, which takes longer, until `timelake upgrade` builds an index again ([#481](https://github.com/polythings/timelake/issues/481)). Check with `EXPLAIN`: a rewritten query reads an in-memory source instead of Parquet files:
+Both rewrites need a last-value index, which every append maintains. After another engine commits to a table or deletes the index, it has none, and Timelake’s own appends don’t start one. These queries, and `latest`, stay right then, but read the data files, which takes longer, until `timelake maintain` or `timelake upgrade` builds an index again. `timelake info` says if a table has none. Check with `EXPLAIN`: a rewritten query reads an in-memory source instead of Parquet files:
 
 ```console
 $ timelake sql "EXPLAIN SELECT * FROM iot.readings WHERE device_id = 'pump-1' ORDER BY time DESC LIMIT 1"
