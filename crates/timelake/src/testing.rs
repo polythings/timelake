@@ -9,7 +9,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::ops::{Range, RangeInclusive};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use arrow::array::{AsArray, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
@@ -33,7 +33,7 @@ use object_store::{
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use iceberg::spec::{DataFile, DataFileBuilder};
+use iceberg::spec::{DataFile, DataFileBuilder, Struct};
 use parquet::file::properties::WriterProperties;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -114,6 +114,8 @@ enum Fate {
 struct Requests {
     made: usize,
     cut: Option<Cut>,
+    /// Whether the last request that was cut writes or deletes.
+    cut_a_write: bool,
     gate: Option<(usize, Gate)>,
 }
 
@@ -122,7 +124,7 @@ impl Requests {
     async fn next(requests: &Mutex<Self>, op: Op, path: &str) -> Fate {
         let (fate, gate) = {
             let mut requests = requests.lock().unwrap_or_else(PoisonError::into_inner);
-            let fate = requests.count();
+            let fate = requests.count(op);
             let made = requests.made;
             (fate, requests.gate.take_if(|(n, _)| *n == made))
         };
@@ -132,9 +134,12 @@ impl Requests {
         fate
     }
 
-    fn count(&mut self) -> Fate {
+    fn count(&mut self, op: Op) -> Fate {
         self.made += 1;
         let requests = self;
+        if requests.cut.is_some_and(|cut| cut.request == requests.made) {
+            requests.cut_a_write = matches!(op, Op::Put | Op::Delete);
+        }
         match requests.cut {
             Some(cut) if requests.made == cut.request && cut.takes_effect => Fate::LosesAnswer,
             Some(cut) if requests.made == cut.request || (cut.stays_down && requests.made > cut.request) => Fate::Fails,
@@ -443,7 +448,9 @@ impl FaultyStore {
 
     /// Counts requests from here, and fails those `cut` says.
     pub(crate) fn cut(&self, cut: Option<Cut>) {
-        *self.requests.lock().unwrap_or_else(PoisonError::into_inner) = Requests { cut, ..Requests::default() };
+        let mut requests = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+        let cut_a_write = cut.is_none() && requests.cut_a_write;
+        *requests = Requests { cut, cut_a_write, ..Requests::default() };
     }
 
     /// Requests since [`Self::cut`].
@@ -960,6 +967,22 @@ pub(crate) async fn append_without_nan_counts(table: &Table, partition: Option<i
     append_as(table, partition, batch, Another { change, ..Another::like(table) }).await
 }
 
+/// Like [`append_unsorted`], and the manifest doesn't say from when to when the rows are, or the bounds of any column.
+pub(crate) async fn append_without_bounds(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    let change = |file: &mut DataFileBuilder, _: &Table| {
+        file.lower_bounds(HashMap::new()).upper_bounds(HashMap::new());
+    };
+    append_as(table, partition, batch, Another { change, ..Another::like(table) }).await
+}
+
+/// Like [`append_unsorted`], a file of `partition` that the manifest names no partition for.
+pub(crate) async fn append_to_no_partition(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    let change = |file: &mut DataFileBuilder, _: &Table| {
+        file.partition(Struct::from_iter([None]));
+    };
+    append_as(table, partition, batch, Another { change, ..Another::like(table) }).await
+}
+
 /// How another program writes a file.
 struct Another {
     props: WriterProperties,
@@ -1051,28 +1074,67 @@ pub(crate) async fn change_fields(table: &Table, change: impl FnOnce(&mut Vec<Va
     .await;
 }
 
+/// In microseconds.
+const DAY: i64 = 24 * 60 * 60 * 1_000_000;
+
+/// When today (UTC) began, in microseconds since the epoch: what tests count days back from. If the day ends soon, it
+/// waits for the next one first ([`away_from_midnight`]).
+pub(crate) fn today() -> i64 {
+    away_from_midnight();
+    chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY
+}
+
 /// Waits for the next day (UTC) if the tests of this process began less than ten minutes before it. A test that counts
 /// days back from today could see two of them otherwise, and so could the engine. All tests together take less than
-/// that. To be called before a test asks for the time.
-pub(crate) async fn away_from_midnight() {
-    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+/// that.
+///
+/// [`today`] calls it, so only a test that asks for the time in another way does as well. It blocks the thread, since a
+/// test asks for the day in many places, also where nothing is awaited.
+pub(crate) fn away_from_midnight() {
     static UNTIL: OnceLock<Option<i64>> = OnceLock::new();
-    let now = || chrono::Utc::now().timestamp_millis();
+    let now = || chrono::Utc::now().timestamp_micros();
     let until = UNTIL.get_or_init(|| {
-        let midnight = (now() / DAY_MS + 1) * DAY_MS;
-        let until = (midnight - now() < 10 * 60 * 1000).then_some(midnight)?;
+        let midnight = (now() / DAY + 1) * DAY;
+        let until = (midnight - now() < 10 * 60 * 1_000_000).then_some(midnight)?;
         // The test runner holds back what `eprintln!` prints.
         let _ = writeln!(std::io::stderr(), "tests that count days wait until 00:00 UTC, since the day ends soon");
         Some(until)
     });
     if let Some(left) = until.and_then(|until| u64::try_from(until - now()).ok()) {
-        tokio::time::sleep(Duration::from_millis(left + 1)).await;
+        std::thread::sleep(Duration::from_micros(left + 1));
     }
 }
 
 /// How many runs a test has at a time if it has many: others work on this machine, too.
 pub(crate) fn half_of_the_cores() -> usize {
     std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1))
+}
+
+/// Calls `run` with a fork of `healthy` for each way that `request` of a run can fail and that leaves something else.
+///
+/// A read has no effect, so it only fails and the run goes on. One that stops there leaves what one leaves that stopped
+/// after the write before it. A write can also take effect without an answer, and the run goes on or stops.
+pub(crate) async fn each_way<F: Future<Output = ()>>(
+    healthy: &Arc<FaultyStore>,
+    request: usize,
+    run: impl Fn(Arc<FaultyStore>, Cut) -> F,
+) {
+    let store = healthy.fork();
+    run(Arc::clone(&store), Cut { request, takes_effect: false, stays_down: false }).await;
+    if store.requests.lock().unwrap_or_else(PoisonError::into_inner).cut_a_write {
+        for stays_down in [true, false] {
+            run(healthy.fork(), Cut { request, takes_effect: true, stays_down }).await;
+        }
+    }
+}
+
+/// A table that `make` makes once in this process, for each `key`: each test gets the store as it was then, and has it
+/// alone. So `key` names all that `make` depends on, but for the day.
+pub(crate) async fn made_once(key: String, make: impl Future<Output = Arc<FaultyStore>>) -> Arc<FaultyStore> {
+    type Made = Arc<tokio::sync::OnceCell<Arc<FaultyStore>>>;
+    static MADE: LazyLock<Mutex<HashMap<String, Made>>> = LazyLock::new(Mutex::default);
+    let made = Arc::clone(MADE.lock().unwrap_or_else(PoisonError::into_inner).entry(key).or_default());
+    made.get_or_init(|| make).await.fork()
 }
 
 /// A lake on a [`FaultyStore`].

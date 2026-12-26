@@ -164,6 +164,16 @@ After status 500, look for the rows, and write them again if they aren’t there
 
 **`timelake maintain` and other Timelake writers** go to the bucket without the catalog. If the catalog commits all the time, they ask it to wait, with a small file in the table’s directory, and it lets them go first. This can be turned off with the storage option [`timelake_commit_requests`](/docs/storage).
 
+## Who finds the files to read
+
+For a query, an engine reads the table’s manifests from the bucket, and leaves out the files that can’t have rows for it. It can ask the catalog for that list instead. The catalog has the manifests in memory, so the engine needs one request, and gets the list sooner ([how much](/spec/decisions/0060-the-catalog-plans-scans-if-asked)). The files it leaves out are the same: those whose lowest and highest values say that no row fits.
+
+Engines do this only if you tell them to. In PyIceberg:
+
+```python
+catalog = RestCatalog("lake", uri="http://127.0.0.1:8181", **{"scan-planning-mode": "server"})
+```
+
 ## What other engines can change
 
 Rows that they add to a Timelake table are read and compacted as its own. A commit is an error, with the reason, and changes nothing if Timelake couldn’t read or write the table after it. That holds for:
@@ -199,6 +209,5 @@ To tell a late commit from one that is sent twice, the catalog compares times th
 - Rename a table (its name is where its files are), or commit to several tables in one transaction.
 - Namespaces inside others, views, and Iceberg’s format version 3.
 - Rights by user or table, and credentials for the bucket.
-- Plan scans for an engine. That is [planned](/spec/0032-rest-catalog).
 
 The API is also a Rust library, the crate `timelake-catalog`: an `axum` router that you can serve from a program of your own.

@@ -60,6 +60,13 @@ time of the insert, by which the latest version of a row is told.
 Another engine's commit has no last-value index, so queries for the newest row of each series read the data files after
 it, until `timelake maintain` builds an index again.
 
+## Planning scans
+
+An engine can ask the catalog which files it has to read for a query (`POST …/plan`), and doesn't need to read the table's
+manifests from the bucket for it. The catalog leaves out files by the lowest and highest values of their columns. The
+engine still filters the rows of the others. PyIceberg asks with `scan-planning-mode="server"` among the catalog's
+properties.
+
 ## Creating tables
 
 With Timelake's settings among its properties, a new table is a Timelake table, as `timelake create` makes one:

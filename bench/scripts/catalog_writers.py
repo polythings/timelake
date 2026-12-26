@@ -88,8 +88,8 @@ class Run:
         done.check_returncode()
         return list(csv.reader(io.StringIO(done.stdout)))[1:]
 
-    def client(self, number: int, told: collections.Counter[str]) -> RestCatalog:
-        """A client of one of the catalogs. Counts the answers to its commits in `told`."""
+    def client(self, number: int, told: collections.Counter[str], **more: str) -> RestCatalog:
+        """A client of one of the catalogs, with `more` properties. Counts the answers to its commits in `told`."""
         s3 = {
             "s3.endpoint": os.environ["AWS_ENDPOINT"],
             "s3.access-key-id": os.environ["AWS_ACCESS_KEY_ID"],
@@ -97,7 +97,7 @@ class Run:
             "s3.region": os.environ.get("AWS_REGION", "us-east-1"),
         }
         rebase = {"header.Timelake-Rebase-Appends": "true"}
-        catalog = RestCatalog("bench", uri=self.catalogs[number % len(self.catalogs)], **s3, **rebase)
+        catalog = RestCatalog("bench", uri=self.catalogs[number % len(self.catalogs)], **s3, **rebase, **more)
 
         def count(answer: object, **_: object) -> None:
             request = getattr(answer, "request", None)
