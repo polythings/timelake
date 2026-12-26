@@ -459,6 +459,7 @@ def systems() -> dict[str, type[System]]:
     from timebench.systems.iceberg import Iceberg, S3Tables
     from timebench.systems.influxdb3 import InfluxDB3
     from timebench.systems.lance import Lance
+    from timebench.systems.paimon import Paimon
     from timebench.systems.parquet import ParquetFiles
     from timebench.systems.questdb import QuestDB
     from timebench.systems.reference import Reference
@@ -478,6 +479,7 @@ def systems() -> dict[str, type[System]]:
             DuckLakeSqlite,
             DuckLakeSqliteFiles,
             DuckLakePostgres,
+            Paimon,
             DuckLakePostgresFiles,
             Lance,
             ParquetFiles,

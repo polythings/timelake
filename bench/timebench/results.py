@@ -310,6 +310,8 @@ class IngestRecord(TypedDict, total=False):
     written_rows: int
     """Rows in data files written by appends (Timelake)."""
     written_bytes: int
+    jvm_start_s: float
+    """How long the JVM of a system's writer took to start, before the phase: not in ``seconds``."""
     rewritten_rows: int
     """Rows merges read and wrote again during the phase (Timelake)."""
     rewritten_bytes: int
