@@ -317,13 +317,15 @@ impl Output for ToPipeline {
         };
         let decoded = self.decoder.as_ref().map(|_| messages.iter().filter_map(|message| message.source.clone()));
         let decoded: Vec<_> = decoded.into_iter().flatten().collect();
+        let arrived = taken.arrived();
         let this = self.clone();
         async move {
             // The rules see the stream as a whole. A shard has no part of its own there, since its keys move to
             // others when it is split or merged.
             let claim: Arc<dyn commit::Claim> = Arc::new(claim);
             let Name { id, number } = batch;
-            let batch = Batch { claim: Some(claim), number: Some(number), ..Batch::from_iter(messages).with_id(id) };
+            let batch = Batch::from_iter(messages).with_id(id.clone());
+            let batch = Batch { claim: Some(claim), number: Some(number), arrived, ..batch };
             let done = this.input.commit(batch, in_parts).await;
             if !matches!(done, Ok(Err(LeftAlone::TooLarge))) {
                 this.forget(&decoded);

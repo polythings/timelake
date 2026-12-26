@@ -5,6 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
@@ -120,6 +121,13 @@ pub(super) struct Taken {
 }
 
 impl Taken {
+    /// When the first of the records had arrived, and the last one.
+    pub(super) fn arrived(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        let times = || self.records.iter().map(|arrived| arrived.record.arrived_at);
+        let [first, last] = [times().min()?, times().max()?].map(DateTime::from_timestamp_millis);
+        first.zip(last)
+    }
+
     /// Two batches with all that this one has, which begins at `before`: the first half of its records, and the rest.
     pub(super) fn halves(&self, before: &Shards) -> (Self, Self) {
         let (first, rest) = self.records.split_at(self.records.len() / 2);
@@ -864,6 +872,20 @@ mod tests {
 
     fn data(taken: &Taken) -> Vec<&[u8]> {
         taken.records.iter().map(|arrived| &arrived.record.data[..]).collect()
+    }
+
+    /// Its records are in the order of the answers, and not of their times.
+    #[tokio::test(start_paused = true)]
+    async fn when_the_records_had_arrived() {
+        let (stream, clock) = stream(2, 24 * 3_600 * SECOND);
+        let now = clock.now();
+        for (key, ms) in [("a", 30), ("b", 10), ("c", 90), ("d", 50)] {
+            stream.put_at(key, "", now + ms);
+        }
+        let mut reading = reading(&stream, &clock, &Shards::new());
+        until(&mut reading, |reading| reading.taken.records.len() == 4).await;
+        let times = reading.take().arrived().map(|(first, last)| [first, last].map(|at| at.timestamp_millis() - now));
+        assert_eq!((times, Taken::default().arrived()), (Some([10, 90]), None));
     }
 
     /// The list of a stream that was just made can be older than its shards.

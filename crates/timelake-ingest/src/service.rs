@@ -206,6 +206,12 @@ fn render(stats: &Stats) -> String {
             "Rows that the rules left out: sent again without a time, and their first one can't be told any more.",
             stats.rule_unknown_times,
         ),
+        (
+            "rule_unknown_batches_total",
+            "counter",
+            "Batches that the rules left out: sent again, and neither they nor their rows in the table can be read.",
+            stats.rule_unknown_batches,
+        ),
         ("rule_errors_total", "counter", "Rows on which a rule's condition failed.", stats.rule_errors),
         (
             "rule_series_forgotten_total",

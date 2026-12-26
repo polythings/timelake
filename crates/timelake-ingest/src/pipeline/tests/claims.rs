@@ -26,6 +26,58 @@ async fn dead_letters(dir: &TempDir) -> i64 {
     count(dir, "SELECT count(*) FROM iot.r_dead_letter").await
 }
 
+/// A batch was committed before there were rules: alone, or together with another one. It comes again, and is too large
+/// to be read by now, or the processors leave nothing of it. The rules look at the rows that the table has, or count
+/// the batch if nobody can tell which these are, since it wasn't alone, or since its snapshot has expired.
+#[tokio::test]
+async fn a_batch_that_the_rules_can_not_look_at_is_counted() {
+    const RULES: &str = "rules:\n  - {name: hot, range: {column: value, max: 0}}\n";
+    const NOTHING: &str = "processors:\n  - sql: SELECT * FROM batch WHERE device = 'none'\n";
+    let long = || (0..10).map(|s| Message::new(Payload::Json(record(&"x".repeat(300 << 10), s).into())));
+    let limits = |more: &str, limit| {
+        let keeps = "buffer: {max_age: 1h, max_bytes: 1MiB}";
+        format!("{more}{keeps}\nlimits: {{max_held_bytes: {limit}}}")
+    };
+    let nothing = format!("{RULES}{NOTHING}");
+    let again = [limits(RULES, "16MiB"), limits(RULES, "2MiB"), limits(&nothing, "16MiB")];
+    for (shares, expires) in [(false, false), (true, false), (false, true)] {
+        for (n, again) in again.iter().enumerate() {
+            let dir = TempDir::new().unwrap();
+            let mut without = config(&dir, &limits("", "16MiB"));
+            for name in ["timelake.min-snapshots", "timelake.max-snapshots"] {
+                without.outputs.table.create.as_mut().unwrap().properties.insert(name.into(), "1".into());
+            }
+            let before = Pipeline::open(without).await.unwrap();
+            let input = before.input("push").unwrap();
+            let other = |s| Batch::from_iter([Message::new(Payload::Json(record("b", s).into()))]);
+            let receipt = shares.then(|| input.push(other(1)).unwrap());
+            assert_eq!(input.commit(claimed("known", usize::MAX, long()), true).await.unwrap().unwrap().rows, 10);
+            if let Some(receipt) = receipt {
+                receipt.committed().await.unwrap();
+            }
+            if expires {
+                input.commit(other(2), false).await.unwrap().unwrap();
+                lake(&dir).table("iot.r").await.unwrap().maintain(timelake::MaintainOptions::default()).await.unwrap();
+            }
+            before.close(LONG).await.unwrap();
+
+            let pipeline = Pipeline::open(config(&dir, again)).await.unwrap();
+            let input = pipeline.input("push").unwrap();
+            for _ in 0..2 {
+                let done = input.commit(claimed("known", usize::MAX, long()), true).await.unwrap().unwrap();
+                assert!(done.duplicate, "{done:?}");
+            }
+            let sql = "SELECT count(*) FROM iot.r_events WHERE rule = 'hot'";
+            let events = if lake(&dir).table("iot.r_events").await.is_ok() { count(&dir, sql).await } else { 0 };
+            let stats = pipeline.stats();
+            let (is_told, is_left) = (!shares && !expires, n == 0);
+            let seen = (events, stats.rule_unknown_batches, stats.rule_unknown_times);
+            let what = format!("shares: {shares}, expires: {expires}, {again}: {stats:?}");
+            assert_eq!(seen, (i64::from(is_told || is_left), u64::from(!is_told && !is_left), 0), "{what}");
+        }
+    }
+}
+
 /// The input is asked before anything of a batch is written, and once more right before the rows are.
 #[tokio::test]
 async fn nothing_is_written_of_a_batch_that_another_process_has() {

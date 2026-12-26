@@ -298,9 +298,11 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
     10,000 that it has shown to the rules. A source that sends thousands of batches again after a restart costs a few
     requests for each, eight batches at a time.
   - Of a batch without any rows this time, the table's newest version tells whether it has some of the first time. One
-    look is for all such batches of a flush. If the table has forgotten the batch's id, its snapshot has expired, or
-    its append had other batches, it is acknowledged like one that never had rows. The rules may have missed those that
-    the table has then, and no counter says so.
+    look is for all such batches of a flush. A Kinesis batch can also have none because it is over
+    `limits.max_held_bytes` by now. If its snapshot has expired, or its append had other batches, there is nothing that
+    the rules could look at. They may have missed its rows, so `stats().rule_unknown_batches` counts it, and a warning
+    names it, with the times at which its records arrived in the stream if the input knows them. If the table has
+    forgotten the batch's id, it is acknowledged like one that never had rows, since nothing tells them apart.
   - If the append had other batches, its snapshot has expired, or its files are gone, nobody can tell the batch's rows
     from others. The rules then look at the rows that were sent, without those that have the time of their arrival,
     because nobody can tell which time these have in the table. They have a counter of their own, since an event may
@@ -848,3 +850,5 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-25: after the review of #517: a rule that failed catches up in order, and a start gives rows time to come;
   D62 and D63 (D57 to D61 belong to #484)
 - 2026-12-25: a rule whose column is gone is left out, and the events table follows a wider series key (#522)
+- 2026-12-25: a stream of which no shard was found is lost from its creation on, and a batch that the rules can't look
+  at is counted (second review of #544)

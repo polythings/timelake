@@ -41,6 +41,10 @@ pub struct Stats {
     /// their own, and came again after their batch was committed together with others, or after the table's history had
     /// lost its commit. If the rules hadn't seen them the first time, an event is missing.
     pub rule_unknown_times: u64,
+    /// Batches that the rules left out, because nobody can tell which rows of the table are theirs, and nothing of them
+    /// is left to look at instead: they came again like the rows above, and by now they are too large, or no rows are
+    /// made of them any more. If the rules hadn't seen them the first time, events are missing.
+    pub rule_unknown_batches: u64,
     /// Rows on which a rule's condition failed, such as a division by zero. They don't count for it.
     pub rule_errors: u64,
     /// Series and groups that the rules have forgotten, since there are more than `limits.max_rule_series`.
@@ -139,6 +143,7 @@ pub(crate) struct Counters {
     pub events: AtomicU64,
     pub rule_skips: AtomicU64,
     pub rule_unknown_times: AtomicU64,
+    pub rule_unknown_batches: AtomicU64,
     pub rule_errors: AtomicU64,
     pub rule_series_forgotten: AtomicU64,
     pub rule_rows_forgotten: AtomicU64,
@@ -220,6 +225,7 @@ impl Counters {
             events: get(&self.events),
             rule_skips: get(&self.rule_skips),
             rule_unknown_times: get(&self.rule_unknown_times),
+            rule_unknown_batches: get(&self.rule_unknown_batches),
             rule_errors: get(&self.rule_errors),
             rule_series_forgotten: get(&self.rule_series_forgotten),
             rule_rows_forgotten: get(&self.rule_rows_forgotten),

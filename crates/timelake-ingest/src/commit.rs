@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use timelake::arrow::array::RecordBatch;
 use timelake::{BatchId, BatchNumber};
@@ -36,7 +37,7 @@ const READS: usize = 8;
 const SEEN: usize = 10_000;
 
 /// Where a batch came from.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Origin {
     pub input: Arc<str>,
     pub id: Option<String>,
@@ -44,9 +45,31 @@ pub(crate) struct Origin {
     pub partition: Option<String>,
     /// Which one of its input's batches it is, if that numbers them.
     pub number: Option<u64>,
+    /// When the source got its first record and its last one, if that is known.
+    pub arrived: Option<(DateTime<Utc>, DateTime<Utc>)>,
     /// When it arrived (µs).
     pub received_at: i64,
     pub claim: Option<Arc<dyn Claim>>,
+}
+
+impl Origin {
+    /// Why the rules don't look at anything of the batch: the table has rows of it, and no rows are left here.
+    fn unseen(&self, is_too_large: bool) -> String {
+        let Self { input, id, arrived, .. } = self;
+        let why = if is_too_large {
+            "it takes more memory by now than a batch may (limits.max_held_bytes)"
+        } else {
+            "no rows are made of it any more"
+        };
+        let arrived = arrived.map(|(first, last)| format!(", whose records arrived from {first:?} to {last:?}"));
+        format!(
+            "the rules don't look at batch {:?} of input {input:?}{}: it was sent again, {why}, and nobody can tell \
+             which rows of the table are its own: its commit had other batches, too, or isn't in the table's history \
+             any more. If the rules hadn't seen it the first time, events are missing",
+            id.as_deref().unwrap_or_default(),
+            arrived.unwrap_or_default()
+        )
+    }
 }
 
 /// Says whether a batch is still to be written. Its input can have lost it to another process, which
@@ -306,10 +329,15 @@ impl Committer {
             let (table, rules, id, sent) = (self.destination.clone(), rules.clone(), one.id.clone(), sent.clone());
             async move {
                 let stored = table.rows(&id).await?;
-                Ok(rules.as_stored(&sent, stored.as_deref(), received_at))
+                Ok((stored.is_some(), rules.as_stored(&sent, stored.as_deref(), received_at)))
             }
         });
-        Ok(read.await?.0)
+        let (is_known, rows) = read.await?.0;
+        if !is_known && one.batch.outcome.rows == 0 {
+            tracing::warn!(pipeline = %self.pipeline, "{}", one.batch.origin.unseen(one.batch.unread.is_some()));
+            add(&self.counters.rule_unknown_batches, 1);
+        }
+        Ok(rows)
     }
 
     /// What the table knows `batch` by, if it came with an id.
@@ -586,6 +614,17 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    #[test]
+    fn a_batch_that_the_rules_can_not_look_at_is_named() {
+        let batch = Origin { input: "events".into(), id: Some("7".into()), ..Origin::default() };
+        let why = batch.unseen(false);
+        assert!(why.starts_with(r#"the rules don't look at batch "7" of input "events": it was sent again, no rows"#));
+        let times = DateTime::from_timestamp_millis(0).zip(DateTime::from_timestamp_millis(1_500));
+        let why = Origin { arrived: times, ..batch }.unseen(true);
+        let arrived = "whose records arrived from 1970-01-01T00:00:00Z to 1970-01-01T00:00:01.500Z: it was sent again";
+        assert!(why.contains(arrived) && why.contains("limits.max_held_bytes"), "{why}");
+    }
 
     #[test]
     fn the_last_ids_are_kept() {

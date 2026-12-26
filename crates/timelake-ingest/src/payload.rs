@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use timelake::arrow::array::RecordBatch;
 
 use crate::commit::Claim;
@@ -104,6 +105,8 @@ pub struct Batch {
     /// Which one of its input's batches it is, if that numbers them. The table has those up to the last one that it was
     /// given, so an input commits them one at a time, in the order of their numbers.
     pub(crate) number: Option<u64>,
+    /// When the source got the first of its records and the last one, if the input knows.
+    pub(crate) arrived: Option<(DateTime<Utc>, DateTime<Utc>)>,
     /// Asked before the batch is written.
     pub(crate) claim: Option<Arc<dyn Claim>>,
     /// Set if nothing of the batch is written, since its messages take too much memory together. Without this, those
@@ -168,7 +171,7 @@ impl From<Message> for Batch {
 impl FromIterator<Message> for Batch {
     fn from_iter<I: IntoIterator<Item = Message>>(messages: I) -> Self {
         let messages = messages.into_iter().collect();
-        Self { messages, id: None, partition: None, number: None, claim: None, too_large: None }
+        Self { messages, id: None, partition: None, number: None, arrived: None, claim: None, too_large: None }
     }
 }
 
