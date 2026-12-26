@@ -11,8 +11,9 @@ from timebench.targets import Tuning
 if TYPE_CHECKING:
     import duckdb
     import pyarrow as pa
+    from deltalake import DeltaTable
 
-    from timebench.targets import Place
+    from timebench.targets import Place, TableStats
     from timebench.workloads import TableSpec
 
 DAY = "_day"
@@ -45,6 +46,15 @@ class Delta(System):
     def __init__(self, place: Place, namespace: str) -> None:
         super().__init__(place, namespace)
         self.options = store_options(place, S3Endpoint.object_store_options) or None
+        self._tables: dict[str, DeltaTable] = {}
+
+    def table(self, name: str) -> DeltaTable:
+        """A table, kept open as a writer of a stream does: a commit then reads only what is new in the log."""
+        from deltalake import DeltaTable
+
+        if name not in self._tables:
+            self._tables[name] = DeltaTable(self.uri(name), storage_options=self.options)
+        return self._tables[name]
 
     def uri(self, table: str) -> str:
         """Where a table lives."""
@@ -69,13 +79,11 @@ class Delta(System):
 
     @override
     def append(self, table: str, data: pa.Table) -> None:
-        from deltalake import DeltaTable, write_deltalake
+        from deltalake import write_deltalake
 
         spec = self.specs[table]
         if not spec.dedup:
-            write_deltalake(
-                self.uri(table), data, mode="append", storage_options=self.options, writer_properties=self.parquet()
-            )
+            write_deltalake(self.table(table), data, mode="append", writer_properties=self.parquet())
             return
         # A merge inserts a row that is twice in the batch twice.
         once = data.group_by(data.column_names, use_threads=False).aggregate([])
@@ -84,7 +92,7 @@ class Delta(System):
         if self.partitioned(spec):  # so that the merge reads only the days that the batch has
             same += f" AND kept.{DAY} = CAST(arrived.{spec.time_column} AS DATE)"
         (
-            DeltaTable(self.uri(table), storage_options=self.options)
+            self.table(table)
             .merge(once, same, "arrived", "kept", writer_properties=self.parquet())
             .when_not_matched_insert({c: f"arrived.{c}" for c in data.column_names})
             .execute()
@@ -98,12 +106,10 @@ class Delta(System):
 
     @override
     def maintain(self) -> None:
-        from deltalake import DeltaTable
-
         if not self.tuned:
             return
         for name, spec in self.saved_specs().items():
-            table = DeltaTable(self.uri(name), storage_options=self.options)
+            table = self.table(name)
             if spec["time_column"]:
                 keys = [*spec["series_key"], spec["time_column"]]
                 table.optimize.z_order(keys, writer_properties=self.parquet())
@@ -111,6 +117,17 @@ class Delta(System):
                 table.optimize.compact(writer_properties=self.parquet())
             table.vacuum(0, dry_run=False, enforce_retention_duration=False)
             table.create_checkpoint()
+
+    @override
+    def table_stats(self) -> dict[str, TableStats]:
+        import pyarrow as pa
+
+        out: dict[str, TableStats] = {}
+        for name in self.saved_specs():
+            files = pa.table(self.table(name).get_add_actions(flatten=True)).to_pydict()
+            size, rows = files["size_bytes"], files["num_records"]
+            out[name] = {"files": len(size), "rows": sum(rows), "bytes": sum(size)}
+        return out
 
     @override
     def state(self) -> dict[str, Any]:

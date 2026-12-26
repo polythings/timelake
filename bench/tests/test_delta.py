@@ -43,6 +43,7 @@ def test_a_run_answers_as_the_reference_does(tuning: Tuning, config: BenchConfig
     records = read_jsonl(harness.run(spec))
     phases = [r for r in records if r["kind"] in {"ingest", "maintain"} and r["system"] == "delta"]
     assert [r["status"] for r in phases] == ["ok", "ok"], phases
+    assert 0 < phases[1]["current_data_bytes"] <= phases[1]["data_bytes"]
     queries = [r for r in records if r["kind"] == "query" and r["system"] == "delta"]
     assert {q["checkpoint"] for q in queries} == {"ingested", "maintained"}
     assert all(q["status"] == "ok" and q["correct"] for q in queries), queries
