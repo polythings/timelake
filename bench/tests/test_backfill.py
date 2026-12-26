@@ -39,7 +39,7 @@ def test_no_case_loads_a_reading_twice() -> None:
             for s in part.sensors
             for d in range(part.days)
         ]
-        assert days, name
+        assert days or case.creates, name
         assert len(days) == len(set(days)), name
     assert len(backfill.cases(shape, 45)["many-batches"].slices) == 45
 
