@@ -803,8 +803,18 @@ export function fasterOnFreshData(run: Run): [least: number, most: number] | nul
 /** The query the request race runs: the latest position of every truck. */
 export const LAST_LOC = "last-loc"
 
-/** The engines in the request race: Timelake's own reader, then the others through DuckDB. */
-const RACE_ENGINES = [TIMELAKE_ENGINE, "lance+duckdb", "iceberg+duckdb", "parquet+duckdb"]
+/**
+ * The engines in the request race: Timelake's own reader, then the others through DuckDB. Where DuckLake's catalog is
+ * doesn't change its requests, so one form of each kind is enough.
+ */
+const RACE_ENGINES = [
+  TIMELAKE_ENGINE,
+  "ducklake+duckdb",
+  "ducklake-files+duckdb",
+  "lance+duckdb",
+  "iceberg+duckdb",
+  "parquet+duckdb",
+]
 
 /** The race engines' first answers to "last-loc" right after ingest, in race order. */
 export function lastLoc(run: Run): { engine: string; query: OkQuery }[] {

@@ -154,11 +154,11 @@ const duckLake = (catalog: string, inlining: boolean): SystemInfo => ({
     inlining ? "Small ones stay in the catalog until maintenance." : "Each writes Parquet files."
   }`,
   maintenance: "CHECKPOINT: rows from the catalog go to files, and small files are merged.",
-  when: "A separate step after ingest.",
+  when: "A step after ingest, and in the tuned form also every 100 commits.",
   maintains: "separate",
   tuned: `Partitions by day, a sort order on the series key and time, zstd,${
-    inlining ? " inserts of up to 100,000 rows kept in the catalog, a checkpoint every 100 commits," : ""
-  } and maintenance that also deletes old snapshots and files.${inlining ? " Default: up to 10 rows." : ""}`,
+    inlining ? " inserts of up to 100,000 rows kept in the catalog," : ""
+  } a checkpoint every 100 commits, and maintenance that also deletes old snapshots and files.${inlining ? " Default: up to 10 rows." : ""}`,
   readers: ["duckdb"],
 })
 

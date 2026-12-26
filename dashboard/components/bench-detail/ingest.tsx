@@ -45,7 +45,8 @@ function IngestPanel({ run }: { run: Run }) {
         <>
           Committing is the time spent in all commits together
           {staged ? "; commit times are the live day's, a 5-minute window per commit" : ""}. Storage is all files after
-          maintenance, counting replaced files still waiting for cleanup.
+          maintenance, counting replaced files still waiting for cleanup, and the files of old snapshots that a system
+          keeps.
           {expiring &&
             " Deleted later is how much of it, at least, the system deletes by itself, without another command. Timelake keeps replaced files for an hour for running queries, and deletes them with the next expiry after that. Files that stay until someone cleans up aren't counted. Runs before 2026-12-25 don't have this number, and leave such files out of ClickHouse's storage."}
           {catalogs && " In the catalog is how much of the storage is in the database that keeps a system's metadata."}
