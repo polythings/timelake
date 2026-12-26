@@ -457,6 +457,18 @@
   },
   {
     "default": {
+      "value": "dictionary-or-delta"
+    },
+    "description": "How data files encode integer, decimal (up to 18 digits), and timestamp columns other than the series key and the time column. `dictionary-or-delta`: each column chunk is encoded with a dictionary and as the differences between neighbours, and keeps the smaller one, which takes about 40% longer to encode than `dictionary`. Counters are far smaller as differences, ids and states with a dictionary. Applies to files written from then on.",
+    "kind": "dictionary-or-delta, dictionary, or delta",
+    "levels": ["table"],
+    "name": "integer-encoding",
+    "property": "timelake.integer-encoding",
+    "since": "0.8.0",
+    "sql": "timelake.integer_encoding"
+  },
+  {
+    "default": {
       "derived": "20,000; 8,192 when written from WebAssembly"
     },
     "description": "Rows per Parquet data page in the files written. Smaller pages make compaction from a Worker use less memory (it holds a page per column of each file it merges: 8,192 rows peaked at 77 MiB merging 24 TSBS files, 20,000 at 123 MiB) and page pruning finer, at a few percent more bytes (TSBS: +3.6%) and slower scans below about 8,000 rows.",

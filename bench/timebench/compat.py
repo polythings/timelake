@@ -98,6 +98,7 @@ def types(part: int) -> list[Row]:
         part,
         small=lambda s, i: None if s % 3 == 0 else s / 2 + i,
         count=lambda s, i: s * 10 + i,
+        signed=lambda s, i: None if s % 4 == 0 else i * 7 - s,
         on=lambda s, _: s % 2 == 0,
         note=lambda s, i: None if i == 1 else f"note {s}",
     )
@@ -298,12 +299,15 @@ KINDS = {
     "types": Kind(
         "other column types, with nulls",
         types,
-        READING | {"small": "real", "count": "long", "on": "bool", "note": "string"},
+        READING | {"small": "real", "count": "long", "signed": "int", "on": "bool", "note": "string"},
     ),
     "encodings": Kind(
-        "float columns without a dictionary, small pages, and another codec",
+        "floats without a dictionary, whole numbers as differences, small pages, and another codec",
+        types,
+        READING | {"small": "real", "count": "long", "signed": "int", "on": "bool", "note": "string"},
         properties={
             "timelake.float-encoding": "byte-stream-split",
+            "timelake.integer-encoding": "delta",
             "timelake.data-page-rows": "4",
             "write.parquet.compression-codec": "snappy",
         },

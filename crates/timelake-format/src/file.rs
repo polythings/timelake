@@ -19,13 +19,13 @@ use parquet::arrow::arrow_writer::{
 use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{KeyValue, ParquetMetaData, SortingColumn};
-use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesPtr};
+use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesBuilder, WriterPropertiesPtr};
 use parquet::file::writer::SerializedFileWriter;
-use parquet::schema::types::{BasicTypeInfo, ColumnPath, TypePtr};
+use parquet::schema::types::{BasicTypeInfo, ColumnPath, SchemaDescriptor, TypePtr};
 
 use crate::error::WriteResult;
 use crate::keys::KeyIds;
-use crate::value::{CompressionCodec, FloatEncoding};
+use crate::value::{CompressionCodec, FloatEncoding, IntegerEncoding};
 use crate::{Contract, FormatError};
 
 pub use crate::value::ZSTD_LEVEL;
@@ -73,9 +73,9 @@ pub fn created_by() -> String {
 const CREATED_BY: &str = "timelake ";
 
 /// Parquet settings for a table's data files: ZSTD, page statistics and page index (for row-group
-/// and page pruning), delta encoding for the time column, dictionary encoding for everything else
-/// (floats falling back to byte-stream-split, or byte-stream-split only, by `float-encoding`), and
-/// the sort order recorded.
+/// and page pruning), delta encoding for the time column, the smaller of dictionary and delta encoding for other whole
+/// numbers (or one of them, by `integer-encoding`), dictionary encoding for everything else (floats falling back to
+/// byte-stream-split, or byte-stream-split only, by `float-encoding`), and the sort order recorded.
 /// Pages hold the table's `data-page-rows`, else `default_page_rows`.
 /// Errors when the table's compression properties are invalid.
 pub fn writer_properties(
@@ -105,6 +105,15 @@ pub fn writer_properties(
                     .set_column_dictionary_enabled(path.clone(), false)
                     .set_column_encoding(path, Encoding::DELTA_BINARY_PACKED);
             }
+            // The rows are sorted by the series key, which repeats: a dictionary is always smaller.
+            _ if contract.series_key.contains(f.name()) => {}
+            ty if is_integer(ty) && contract.integer_encoding != IntegerEncoding::Dictionary => {
+                // With a dictionary as well, [`FileWriter`] encodes the column both ways.
+                let both = contract.integer_encoding == IntegerEncoding::DictionaryOrDelta;
+                b = b
+                    .set_column_dictionary_enabled(path.clone(), both)
+                    .set_column_encoding(path, Encoding::DELTA_BINARY_PACKED);
+            }
             _ => {}
         }
     }
@@ -119,6 +128,11 @@ pub fn writer_properties(
         }
     }
     Ok(b.build())
+}
+
+/// Whether Parquet stores a column of `ty` as whole numbers of 32 or 64 bits, for which it has delta encoding.
+fn is_integer(ty: &DataType) -> bool {
+    matches!(ty, DataType::Int32 | DataType::Int64 | DataType::Timestamp(..) | DataType::Decimal128(..=18, _))
 }
 
 /// `keys`, columns of `schema`, as a footer says that rows are sorted by them. It counts leaf columns: a struct before
@@ -205,6 +219,69 @@ impl Write for Buffer {
     }
 }
 
+/// Encodes one leaf column of a row group.
+struct Column {
+    writer: ArrowColumnWriter,
+    /// Encodes the same values as differences, if the smaller of the two is to be kept.
+    delta: Option<ArrowColumnWriter>,
+}
+
+impl Column {
+    fn write(&mut self, leaf: &ArrowLeafColumn) -> Result<(), ParquetError> {
+        self.writer.write(leaf)?;
+        self.delta.as_mut().map_or(Ok(()), |delta| delta.write(leaf))
+    }
+
+    /// The estimated size in the file.
+    fn size(&self) -> usize {
+        let size = self.writer.get_estimated_total_bytes();
+        self.delta.as_ref().map_or(size, |delta| size.min(delta.get_estimated_total_bytes()))
+    }
+
+    fn memory_size(&self) -> usize {
+        self.writer.memory_size() + self.delta.as_ref().map_or(0, ArrowColumnWriter::memory_size)
+    }
+
+    fn close(self) -> Result<ArrowColumnChunk, ParquetError> {
+        let chunk = self.writer.close()?;
+        let Some(delta) = self.delta else { return Ok(chunk) };
+        let delta = delta.close()?;
+        let size = |chunk: &ArrowColumnChunk| chunk.close().metadata.compressed_size();
+        Ok(if size(&delta) < size(&chunk) { delta } else { chunk })
+    }
+}
+
+/// Writes the columns of `props` that have a dictionary and fall back to delta encoding without the dictionary, if there
+/// are any: Parquet writes such a column with a dictionary, and [`FileWriter`] keeps the smaller of the two.
+struct DeltaWriters {
+    factory: ArrowRowGroupWriterFactory,
+    /// Whether to encode a leaf column with it.
+    leaves: Vec<bool>,
+}
+
+impl DeltaWriters {
+    fn new(
+        schema: &SchemaRef,
+        leaves: &SchemaDescriptor,
+        props: &WriterProperties,
+    ) -> Result<Option<Self>, ParquetError> {
+        let both = |path: &ColumnPath| {
+            props.dictionary_enabled(path) && props.encoding(path) == Some(Encoding::DELTA_BINARY_PACKED)
+        };
+        let paths: Vec<_> = leaves.columns().iter().map(|leaf| leaf.path().clone()).collect();
+        let leaves_with_both = paths.iter().map(both).collect::<Vec<_>>();
+        if !leaves_with_both.contains(&true) {
+            return Ok(None);
+        }
+        let without_dictionary = |b: WriterPropertiesBuilder, path| b.set_column_dictionary_enabled(path, false);
+        let props = paths.into_iter().fold(props.clone().into_builder(), without_dictionary).build();
+        // Only the factory is used: the chunks go to the other writer's file.
+        let writer = SerializedFileWriter::new(std::io::sink(), leaves.root_schema_ptr(), Arc::new(props))?;
+        let factory = ArrowRowGroupWriterFactory::new(&writer, schema.clone());
+        Ok(Some(Self { factory, leaves: leaves_with_both }))
+    }
+}
+
 /// Writes one Parquet file from sorted batches. Encoded row groups accumulate as bytes that the
 /// caller takes with [`FileWriter::take`] and uploads as parts; memory is the row group being
 /// encoded plus what wasn't taken.
@@ -213,8 +290,9 @@ pub struct FileWriter {
     writer: SerializedFileWriter<Buffer>,
     buffer: Buffer,
     factory: ArrowRowGroupWriterFactory,
-    /// The current row group's column writers, one per leaf column.
-    columns: Option<Vec<ArrowColumnWriter>>,
+    delta: Option<DeltaWriters>,
+    /// The current row group's columns, one per leaf column.
+    columns: Option<Vec<Column>>,
     rows_in_group: usize,
     row_group_rows: usize,
     /// Flush a row group once its encoded columns hold this many bytes, before `row_group_rows`.
@@ -249,6 +327,7 @@ impl FileWriter {
         let field_ids = parquet_schema.root_schema().get_fields().iter().map(id).collect();
         let row_group_rows = props.max_row_group_row_count().unwrap_or(usize::MAX).max(1);
         let buffer = Buffer::default();
+        let delta = DeltaWriters::new(&schema, &parquet_schema, &props)?;
         let writer = SerializedFileWriter::new(buffer.clone(), parquet_schema.root_schema_ptr(), props)?;
         let factory = ArrowRowGroupWriterFactory::new(&writer, schema.clone());
         Ok(Self {
@@ -256,6 +335,7 @@ impl FileWriter {
             writer,
             buffer,
             factory,
+            delta,
             columns: None,
             rows_in_group: 0,
             row_group_rows,
@@ -317,18 +397,17 @@ impl FileWriter {
 
     /// Bytes the file has so far, including the open row group's estimated size.
     pub fn size(&self) -> u64 {
-        let open: usize = self.columns.iter().flatten().map(ArrowColumnWriter::get_estimated_total_bytes).sum();
+        let open: usize = self.columns.iter().flatten().map(Column::size).sum();
         self.writer.bytes_written() as u64 + open as u64
     }
 
     fn group_memory(&self) -> usize {
-        self.columns.iter().flatten().map(ArrowColumnWriter::memory_size).sum()
+        self.columns.iter().flatten().map(Column::memory_size).sum()
     }
 
     /// Memory the writer holds: the open row group and bytes not yet taken.
     pub fn memory_size(&self) -> usize {
-        let open: usize = self.columns.iter().flatten().map(ArrowColumnWriter::memory_size).sum();
-        open + self.buffer.len()
+        self.group_memory() + self.buffer.len()
     }
 
     /// Finishes the file: the last bytes to upload, and the file's statistics.
@@ -351,7 +430,7 @@ impl FileWriter {
     fn encode(&mut self, batch: &RecordBatch) -> Result<(), ParquetError> {
         if self.columns.is_none() {
             let index = self.writer.flushed_row_groups().len();
-            self.columns = Some(self.factory.create_column_writers(index)?);
+            self.columns = Some(self.column_writers(index)?);
         }
         let Some(columns) = self.columns.as_mut() else { return Ok(()) };
         let mut leaves: Vec<ArrowLeafColumn> = Vec::with_capacity(columns.len());
@@ -375,6 +454,16 @@ impl FileWriter {
         Ok(())
     }
 
+    fn column_writers(&self, row_group: usize) -> Result<Vec<Column>, ParquetError> {
+        let writers = self.factory.create_column_writers(row_group)?;
+        let Some(both) = &self.delta else {
+            return Ok(writers.into_iter().map(|writer| Column { writer, delta: None }).collect());
+        };
+        let deltas = both.factory.create_column_writers(row_group)?.into_iter().zip(&both.leaves);
+        let deltas = deltas.map(|(delta, wanted)| wanted.then_some(delta));
+        Ok(writers.into_iter().zip(deltas).map(|(writer, delta)| Column { writer, delta }).collect())
+    }
+
     fn flush_row_group(&mut self) -> Result<(), ParquetError> {
         let Some(columns) = self.columns.take() else { return Ok(()) };
         let chunks = self.close_columns(columns)?;
@@ -387,7 +476,7 @@ impl FileWriter {
         Ok(())
     }
 
-    fn close_columns(&self, columns: Vec<ArrowColumnWriter>) -> Result<Vec<ArrowColumnChunk>, ParquetError> {
+    fn close_columns(&self, columns: Vec<Column>) -> Result<Vec<ArrowColumnChunk>, ParquetError> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.parallel && columns.len() > 1 {
             return std::thread::scope(|s| {
@@ -395,7 +484,7 @@ impl FileWriter {
                 handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(panicked()))).collect()
             });
         }
-        columns.into_iter().map(ArrowColumnWriter::close).collect()
+        columns.into_iter().map(Column::close).collect()
     }
 
     fn count_nans(&mut self, batch: &RecordBatch) {
@@ -451,12 +540,10 @@ impl FileStats {
 mod tests {
     use std::collections::HashMap;
 
-    use arrow_array::{Int32Array, StringArray, StructArray, TimestampMicrosecondArray};
+    use super::*;
+    use arrow_array::{Decimal128Array, Int32Array, Int64Array, StringArray, StructArray, TimestampMicrosecondArray};
     use arrow_schema::{Field, Schema, TimeUnit};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-    use parquet::file::properties::WriterPropertiesBuilder;
-
-    use super::*;
 
     fn field(name: &str, ty: DataType, id: i32) -> Field {
         Field::new(name, ty, true).with_metadata(HashMap::from([("PARQUET:field_id".to_string(), id.to_string())]))
@@ -657,8 +744,6 @@ mod tests {
     /// Wide decimals, stored as fixed-length bytes, get minimal bounds too.
     #[test]
     fn fixed_length_decimal_bounds_are_minimal() {
-        use arrow_array::Decimal128Array;
-
         let schema = Arc::new(Schema::new(vec![field("d", DataType::Decimal128(38, 2), 1)]));
         let values = Decimal128Array::from(vec![-129, 5, 1 << 40]).with_precision_and_scale(38, 2).unwrap();
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
@@ -718,6 +803,69 @@ mod tests {
             let props = writer_properties(&schema, &contract, DATA_PAGE_ROWS).unwrap();
             assert_eq!(props.dictionary_enabled(&path), dictionary, "{value:?}");
             assert_eq!(props.encoding(&path), Some(Encoding::BYTE_STREAM_SPLIT), "{value:?}");
+        }
+    }
+
+    /// Whole numbers in the same order: a counter, which is smaller as differences, and few values that repeat, smaller
+    /// with a dictionary. The series key always has a dictionary.
+    #[test]
+    fn integer_encodings() {
+        const ROWS: i64 = 100_000;
+        let types = [
+            DataType::Int32,
+            DataType::Int64,
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            DataType::Decimal128(18, 3),
+        ];
+        let mut fields = vec![field("series", DataType::Int64, 1)];
+        let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(0..ROWS))];
+        for (id, ty) in (2..).step_by(2).zip(&types) {
+            let counter = Int64Array::from_iter_values((0..ROWS).map(|i| i * 1000 + i % 3));
+            let repeats = Int64Array::from_iter_values(
+                (0..ROWS).map(|i| [0, 1 << 30, 7, 1 << 29][usize::try_from(i * i / 7 % 4).unwrap()]),
+            );
+            for (id, name, values) in [(id, "counter", counter), (id + 1, "repeats", repeats)] {
+                fields.push(field(&format!("{name} {ty}"), ty.clone(), id));
+                columns.push(match ty {
+                    DataType::Decimal128(p, s) => {
+                        let values = Decimal128Array::from_iter_values(values.values().iter().map(|&v| v.into()));
+                        Arc::new(values.with_precision_and_scale(*p, *s).unwrap())
+                    }
+                    ty => arrow_cast::cast(&values, ty).unwrap(),
+                });
+            }
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let rows = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        for encoding in [None, Some("dictionary"), Some("delta")] {
+            let key = Some((crate::property::SERIES_KEY.to_string(), "series".to_string()));
+            let encoding_property = encoding.map(|v| (crate::property::INTEGER_ENCODING.to_string(), v.to_string()));
+            let contract = Contract::from_properties(&key.into_iter().chain(encoding_property).collect()).unwrap();
+            let file = |parallel| {
+                let props = writer_properties(&schema, &contract, DATA_PAGE_ROWS).unwrap();
+                let mut writer = FileWriter::new(schema.clone(), props).unwrap();
+                writer.parallel = parallel;
+                writer.write(&rows).unwrap();
+                bytes::Bytes::from(writer.finish().unwrap().0)
+            };
+            assert_eq!(file(true), file(false), "{encoding:?}");
+            let reader = ParquetRecordBatchReaderBuilder::try_new(file(true)).unwrap().with_batch_size(rows.num_rows());
+            for column in reader.metadata().row_group(0).columns() {
+                let name = column.column_path().string();
+                let delta = match encoding {
+                    _ if name == "series" => false,
+                    None => name.starts_with("counter"),
+                    Some(encoding) => encoding == "delta",
+                };
+                let encodings: Vec<_> = column.encodings().collect();
+                assert_eq!(
+                    encodings.contains(&Encoding::DELTA_BINARY_PACKED),
+                    delta,
+                    "{encoding:?} {name}: {encodings:?}"
+                );
+                assert_eq!(column.dictionary_page_offset().is_none(), delta, "{encoding:?} {name}");
+            }
+            assert_eq!(reader.build().unwrap().next().unwrap().unwrap(), rows, "{encoding:?}");
         }
     }
 }
