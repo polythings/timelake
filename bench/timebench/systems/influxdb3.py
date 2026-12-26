@@ -1,4 +1,4 @@
-"""InfluxDB 3 Core: line protocol over HTTP (``/api/v3/write_lp``), SQL over HTTP (``/api/v3/query_sql``).
+"""InfluxDB 3 Core: line protocol over HTTP (``/api/v3/write_lp``), SQL over Arrow Flight, as its Python client asks.
 
 Any InfluxDB 3 Core server works (``infra/servers.sh`` starts two: ``BENCH_INFLUXDB_URL`` for tuned runs,
 ``BENCH_INFLUXDB_DEFAULTS_URL`` for default ones). Each dataset gets a database ``bench_<dataset>`` that a run
@@ -10,7 +10,6 @@ from __future__ import annotations
 import gzip
 import http
 import http.client
-import io
 import json
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -18,12 +17,13 @@ from typing import TYPE_CHECKING, Any, override
 
 import pyarrow as pa
 import pyarrow.compute as pc
-import pyarrow.parquet as pq
 
-from timebench.systems import UNKNOWN, Runner, System, arrow_result, database_name, server_versions
+from timebench.systems import UNKNOWN, Runner, System, database_name, server_versions
 from timebench.targets import Tuning
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from timebench.targets import Place, StorageStats
     from timebench.workloads import TableSpec
 
@@ -115,6 +115,7 @@ class InfluxDB3(System):
     readers = ("influxdb3",)
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
     server = True
+    libraries = ("pyarrow.flight",)
 
     def __init__(self, place: Place, namespace: str) -> None:
         super().__init__(place, namespace)
@@ -188,7 +189,7 @@ class InfluxDB3(System):
     @override
     def stats(self) -> StorageStats:
         sql = "SELECT count(*) AS files, sum(size_bytes) AS bytes FROM system.parquet_files"
-        files = query(self.url, self.database, sql)
+        files = sql_client(self.url, self.database)(sql)
         n = int(files["files"][0].as_py() or 0) if files.num_rows else 0
         size = int(files["bytes"][0].as_py() or 0) if files.num_rows else 0
         return {"objects": n, "bytes": size, "data_files": n, "data_bytes": size, "expiring_bytes": 0}
@@ -205,7 +206,7 @@ class InfluxDB3(System):
     @override
     @classmethod
     def open_reader(cls, reader: str, place: Place, state: dict[str, Any]) -> Runner:
-        return lambda sql: arrow_result(query(state["url"], state["database"], sql))
+        return sql_client(state["url"], state["database"])
 
 
 def influx_type(t: pa.DataType) -> str:
@@ -242,8 +243,16 @@ def request(
     return data
 
 
-def query(url: str, database: str, sql: str) -> pa.Table:
-    """Runs SQL on the server at ``url`` and returns the result, fetched as Parquet."""
-    body = json.dumps({"db": database, "q": sql, "format": "parquet"}).encode()
-    data = request(url, "POST", "/api/v3/query_sql", body, {"Content-Type": "application/json"})
-    return pq.read_table(io.BytesIO(data)) if data else pa.table({})
+def sql_client(url: str, database: str) -> Callable[[str], pa.Table]:
+    """Connects to the server at ``url``: a function that runs SQL there and takes the answer in Arrow batches."""
+    from pyarrow import flight
+
+    address = urllib.parse.urlsplit(url)
+    client = flight.FlightClient(f"grpc+tcp://{address.hostname}:{address.port}")
+    client.wait_for_available()
+
+    def query(sql: str) -> pa.Table:
+        ticket = json.dumps({"database": database, "sql_query": sql, "query_type": "sql"})
+        return client.do_get(flight.Ticket(ticket.encode())).read_all()
+
+    return query

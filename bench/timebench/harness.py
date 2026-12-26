@@ -27,6 +27,7 @@ from timebench.concurrency import dashboards
 from timebench.cost import phase_cost, query_cost, storage_month
 from timebench.live import Prober
 from timebench.results import (
+    CLOCK,
     MAINTAINED,
     CommitRecord,
     ConcurrencyRecord,
@@ -41,7 +42,7 @@ from timebench.results import (
     best_time,
     first_time,
 )
-from timebench.systems import System, systems
+from timebench.systems import System, load_libraries, systems
 from timebench.systems.reference import Reference
 from timebench.targets import Place, Tuning
 from timebench.worker import WorkerError, command, failure, job_for, measurements, request_kinds
@@ -189,8 +190,14 @@ def end_record(started: dt.datetime, results: list[QueryRecord]) -> EndRecord:
         f"{r['checkpoint']}/{r['query']}: {r['system']}+{r['reader']}" for r in results if r.get("correct") is False
     ]:
         end["wrong"] = wrong
+    if loaded := [
+        f"{r['checkpoint']}/{r['query']}: {r['system']}+{r['reader']}" for r in results if r.get("loaded_while_timed")
+    ]:
+        end["loaded_while_timed"] = loaded
     for m in end["mismatches"]:
         print(f"ROW COUNT MISMATCH {m}", flush=True)
+    for m in loaded:
+        print(f"MODULES LOADED WHILE TIMED {m}", flush=True)
     return end
 
 
@@ -287,6 +294,7 @@ def run_header(spec: RunSpec, started: dt.datetime) -> RunRecord:
         "versions": versions,
         "runs": spec.runs,
         "tuning": spec.tuning,
+        "clock": CLOCK,
     }
     if target.s3:
         header.update(ttfb_ms=spec.ttfb_ms, mibps=spec.mibps)
@@ -428,6 +436,7 @@ def ingest(
     requests = Requests(system)
     writer = Writer(spec, system, requests)
     try:
+        load_libraries(type(system))
         system.reset()  # not timed: its cost depends on what the last run left
         setup = create_tables(spec.workload, system, requests)
         stages: dict[str, StageRecord] = {}
@@ -774,6 +783,8 @@ def measure(spec: RunSpec, system: System, reader: str, query: Query, at: At) ->
         out.update(cast("QueryRecord", measurements(proc.returncode, proc.stdout, proc.stderr)), status="ok")
     except WorkerError as e:
         return {**out, "status": "error", "error": str(e)[:300]}
+    if proxy and before and "requests" in out:
+        out["setup_requests"] = proxy.stats()["requests"] - before["requests"] - sum(out["requests"])
     # Requests by kind over all runs, for readers that don't report them per run (the Timelake CLI).
     if proxy and before and "kinds" not in out and (total := request_kinds(before, proxy.stats())):
         out["kinds_total"] = total

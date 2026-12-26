@@ -28,7 +28,7 @@ from timebench.report import Run, markdown
 from timebench.results import QueryRecord, append_jsonl, read_jsonl
 from timebench.s3 import PROBE_PROXY, PROXY, ProxyStats, S3Endpoint
 from timebench.s3_memory import BUCKET, Bucket, Fate, Gate, Request, Server, file_kind
-from timebench.systems import DIALECTS, System
+from timebench.systems import DIALECTS, System, look
 from timebench.systems.iceberg import Iceberg
 from timebench.systems.timescaledb import csv_chunks, pg_type
 from timebench.targets import Place, Target, Tuning
@@ -677,6 +677,24 @@ def test_timelake_finishes_the_requests_of_its_commits(config: BenchConfig) -> N
         server.close()
 
 
+def test_a_query_notes_the_requests_made_before_its_first_run(
+    monkeypatch: pytest.MonkeyPatch, config: BenchConfig
+) -> None:
+    """Some readers list files or read metadata when they open, which isn't part of a query's time."""
+    proxy = FakeProxy("fake")
+    config = dataclasses.replace(config, proxy=proxy)
+    monkeypatch.setattr(harness, "counted", lambda _: True)
+    spec = harness.RunSpec(config=config, workload=Tiny(), target=Target("local"), systems=["parquet"])
+
+    def worker(*_: object, **__: object) -> subprocess.CompletedProcess[str]:
+        proxy.bump(12)
+        return subprocess.CompletedProcess([], 0, json.dumps({"times": [0.2, 0.1], "rows": 1, "requests": [5, 1]}), "")
+
+    monkeypatch.setattr(subprocess, "run", worker)
+    record = harness.measure(spec, spec.system("parquet"), "duckdb", Tiny().queries()[0], harness.At("ingested", None))
+    assert (record["status"], record["requests"], record["setup_requests"]) == ("ok", [5, 1], 6)
+
+
 def test_maintenance_requests_leave_out_reading_the_state_and_storage(
     monkeypatch: pytest.MonkeyPatch, config: BenchConfig
 ) -> None:
@@ -816,6 +834,8 @@ def test_a_client_counts_only_the_queries_that_finished_in_time(
     from timebench import worker
 
     class Fake:
+        libraries = ()
+
         @classmethod
         def open_reader(cls, *_: object) -> object:
             return lambda _sql: time.sleep(0.2)
@@ -847,6 +867,8 @@ def test_a_client_runs_its_queries_from_the_shared_start_for_the_given_seconds(
     ran: list[float] = []
 
     class Fake:
+        libraries = ()
+
         @classmethod
         def open_reader(cls, *_: object) -> object:
             return lambda _sql: (ran.append(time.time()), time.sleep(0.01))
@@ -931,9 +953,9 @@ def test_timelake_reader_settings_reach_the_python_reader(config: BenchConfig) -
     system.append("readings", batch)  # arrives twice
     place.save_state(system.state())
     count = "SELECT count(*) FROM readings"
-    assert Timelake.open_reader("timelake", place, place.load_state())(count).value == 120
+    assert look(Timelake.open_reader("timelake", place, place.load_state())(count)).value == 120
     ab = dataclasses.replace(place, config=dataclasses.replace(config, timelake_settings={"read_dedup": "false"}))
-    assert Timelake.open_reader("timelake", ab, place.load_state())(count).value == 240
+    assert look(Timelake.open_reader("timelake", ab, place.load_state())(count)).value == 240
 
 
 def test_timelake_deletes_by_itself_what_its_stats_say(config: BenchConfig) -> None:

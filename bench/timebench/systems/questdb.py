@@ -71,6 +71,7 @@ class QuestDB(System):
     name = "questdb"
     title = "QuestDB"
     readers = ("questdb",)
+    libraries = ("psycopg", "questdb")
     server = True
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
 

@@ -9,10 +9,8 @@ from typing import TYPE_CHECKING, Any, override
 
 from timebench.s3 import S3Endpoint
 from timebench.systems import (
-    Result,
     Runner,
     System,
-    arrow_result,
     duckdb_iceberg_runner,
     package_versions,
     store_options,
@@ -35,9 +33,9 @@ class LakeReader:
     lake: timelake.Lake
     namespace: str
 
-    def __call__(self, sql: str) -> Result:
+    def __call__(self, sql: str) -> pa.Table:
         """Runs one query."""
-        return arrow_result(self.lake.sql(sql, namespace=self.namespace))
+        return self.lake.sql(sql, namespace=self.namespace)
 
     def cache_blocks(self) -> tuple[int, int, int] | None:
         """Blocks the cache had in memory, had on disk, and fetched."""
@@ -55,6 +53,7 @@ class Timelake(System):
     name = "timelake"
     title = "Timelake"
     readers = ("timelake", "duckdb")
+    libraries = ("timelake", "duckdb")
     commands = frozenset({"timelake"})
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
 

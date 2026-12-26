@@ -4,17 +4,24 @@ A system writes a workload's tables (``create``, ``append`` per commit, ``mainta
 the query engines that read those tables. Each query runs in a fresh process: ``timebench.worker`` opens the reader
 with ``System.open_reader``, or a reader in ``System.commands`` is its own binary (``reader_command``).
 
+What is timed, for every system: the clock starts when a query is sent, and stops when the whole answer is in the
+client's memory. Nothing else belongs into that time. ``Runner`` is all that runs then, so it returns the answer as its
+client took it, and ``look`` reads what the harness notes about it later. What a reader imports is loaded before
+(``load_libraries``).
+
 Adding a system: subclass ``System`` in a module here and add it to ``systems()``.
 """
 
 from __future__ import annotations
 
+import importlib
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, LiteralString, Protocol, TypedDict, cast, runtime_checkable
+from typing import TYPE_CHECKING, Any, ClassVar, LiteralString, Protocol, TypeAlias, TypedDict, cast, runtime_checkable
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from timebench.config import ConfigError
 from timebench.meta import version
@@ -50,8 +57,20 @@ class Result:
     sums: list[float | None] | None = None
 
 
-Runner = Callable[[str], Result]
-"""Runs one query, fully materializing the result."""
+Answer: TypeAlias = "pa.Table | psycopg.Cursor[tuple[Any, ...]]"
+"""The whole answer of a query in this process's memory, in the form in which its client took it."""
+
+Runner = Callable[[str], Answer]
+"""Sends one query and takes its whole answer. This is what is timed, so it does nothing else."""
+
+LIBRARIES = ("pandas", "pyarrow.parquet")
+"""What PyArrow imports by itself at some answers (a time with a time zone, a Parquet file)."""
+
+
+def load_libraries(system: type[System]) -> None:
+    """Imports what a system's writer and readers use, before the clock starts: only some of them would pay for it."""
+    for name in (*LIBRARIES, *system.libraries):
+        importlib.import_module(name)
 
 
 @runtime_checkable
@@ -60,6 +79,11 @@ class Cached(Protocol):
 
     def cache_blocks(self) -> tuple[int, int, int] | None:
         """Blocks it had in memory, had on disk, and fetched since it was opened; None with the cache off."""
+
+
+def look(answer: Answer) -> Result:
+    """What the harness notes about an answer. Never while a query is timed: it reads every value."""
+    return arrow_result(answer) if isinstance(answer, pa.Table) else rows_result(answer.fetchall())
 
 
 def arrow_result(table: pa.Table) -> Result:
@@ -73,8 +97,6 @@ def column_sum(column: pa.ChunkedArray) -> float | None:
 
     The Timelake CLI computes the same (crates/timelake-cli/src/bench.rs).
     """
-    import pyarrow.compute as pc
-
     t = column.type
     if pa.types.is_timestamp(t):
         per_second = {"s": 1, "ms": 1e3, "us": 1e6, "ns": 1e9}[t.unit]
@@ -146,6 +168,8 @@ class System(ABC):
     """Its readers; the first is the system's own."""
     commands: ClassVar[frozenset[str]] = frozenset()
     """Readers that are their own binary (``reader_command``) instead of Python in the worker (``open_reader``)."""
+    libraries: ClassVar[tuple[str, ...]] = ()
+    """The packages that its writer and its Python readers import."""
     tunings: ClassVar[tuple[Tuning, ...]] = (Tuning.TUNED,)
     """The tunings it has built (D23); a run of another tuning leaves it out."""
     server: ClassVar[bool] = False
@@ -338,7 +362,7 @@ def duckdb_connection(s3: S3Endpoint | None) -> Any:  # noqa: ANN401 (duckdb is 
 
 def duckdb_runner(con: Any) -> Runner:  # noqa: ANN401
     """A runner over a DuckDB connection."""
-    return lambda sql: arrow_result(con.sql(sql).to_arrow_table())
+    return lambda sql: con.sql(sql).to_arrow_table()
 
 
 def duckdb_iceberg_runner(place: Place, tables: Mapping[str, str]) -> Runner:
@@ -352,7 +376,7 @@ def duckdb_iceberg_runner(place: Place, tables: Mapping[str, str]) -> Runner:
 
 def datafusion_runner(ctx: SessionContext) -> Runner:
     """A runner over a DataFusion session."""
-    return lambda sql: arrow_result(ctx.sql(sql).to_arrow_table())
+    return lambda sql: ctx.sql(sql).to_arrow_table()
 
 
 def pg_execute(conn: psycopg.Connection, sql: str, params: Params | None = None) -> list[tuple[Any, ...]]:
@@ -365,8 +389,8 @@ def pg_execute(conn: psycopg.Connection, sql: str, params: Params | None = None)
 
 
 def pg_runner(conn: psycopg.Connection) -> Runner:
-    """A runner over a PGWire connection."""
-    return lambda sql: rows_result(pg_execute(conn, sql))
+    """A runner over a PGWire connection: the whole answer in the driver's memory, not turned into Python objects."""
+    return lambda sql: conn.execute(cast("LiteralString", sql), binary=True)
 
 
 def systems() -> dict[str, type[System]]:
