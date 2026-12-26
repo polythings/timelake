@@ -13,6 +13,7 @@ issues: [72, 279, 419, 421]
 
 **Done** · updated 2026-12-24 · versions 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 21](0021-reader.md), [spec 27](0027-rollups.md)
+· decision records: [Queries for the newest rows read the newest partitions first, more of them at a time](decisions/0031-newest-first.md)
 
 ## Summary
 

@@ -211,7 +211,10 @@ class Table:
         batch_ids: Sequence[str] | None = None,
         batch_number: tuple[str, int] | None = None,
     ) -> AppendResult:
-        """Appends Arrow data as one commit.
+        """Appends Arrow data in one commit, all of it or nothing.
+
+        Appends that other threads make to the table through the same ``Lake`` while they wait can go into the same
+        commit (the storage option ``timelake_commit_queue``).
 
         Columns are matched by name and cast to the table's types; missing nullable columns become nulls.
 
@@ -225,7 +228,9 @@ class Table:
                 them all, the append is a duplicate.
             batch_number: The name of an input and the number of the batch ``batch_id`` there, for an input that numbers
                 its batches and appends them in that order. The table knows the last number of each input without a
-                time limit. A batch with that number or a lower one is a duplicate, also if the table never had it.
+                time limit. A batch with that number or a lower one is a duplicate, also if the table never had it. So
+                send the next number only after the append of the one before has succeeded: if that one fails while the
+                next one is committed, its rows are left out when it is sent again.
 
         Raises:
             ValueError: The data doesn't fit the table schema, or there is a ``batch_number`` without a ``batch_id``.

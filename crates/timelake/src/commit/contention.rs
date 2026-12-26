@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::testing::{T0, batch, faulty_lake, opts, reopen, reopen_without_queue, schema};
+use crate::storage::CommitQueue;
+use crate::testing::{T0, batch, faulty_lake, opts, reopen, reopen_with_queue, schema};
 use crate::{AppendOptions, Error, Lake};
 
 const RTT: Duration = Duration::from_millis(30);
@@ -20,8 +21,10 @@ struct Outcome {
     attempts: usize,
     /// Appends that gave up (and were sent again).
     gave_up: usize,
-    /// Commits per writer.
+    /// Appends per writer.
     per_writer: Vec<usize>,
+    /// Versions that the table got, those of maintenance included. Appends that wait can share one.
+    versions: u64,
     requests: usize,
 }
 
@@ -33,7 +36,8 @@ impl Outcome {
     fn line(&self) -> String {
         let n = self.latencies.len();
         format!(
-            "commits {n:4} p50 {:6} p95 {:6} p99 {:6} max {:6} ms attempts {:3} gave up {} least/most per writer {}/{} requests/commit {:.1}",
+            "appends {n:4} versions {:4} p50 {:6} p95 {:6} p99 {:6} max {:6} ms attempts {:3} gave up {} least/most per writer {}/{} requests/append {:.1}",
+            self.versions,
             self.percentile(50).as_millis(),
             self.percentile(95).as_millis(),
             self.percentile(99).as_millis(),
@@ -54,7 +58,7 @@ struct Writers {
     each: i32,
     period: Duration,
     /// `timelake_commit_queue`.
-    queue: bool,
+    queue: CommitQueue,
     maintain: bool,
 }
 
@@ -66,15 +70,14 @@ async fn contend(writers: &Writers, run: Duration) -> Outcome {
     crate::flush().await;
     store.set_uneven_latency(RTT);
     let before = store.round_trips();
-    let lakes: Vec<_> =
-        (0..processes).map(|_| if queue { reopen(&store) } else { reopen_without_queue(&store) }).collect();
+    let lakes: Vec<_> = (0..processes).map(|_| reopen_with_queue(&store, queue)).collect();
     let tasks: Vec<_> = (0..processes * each)
         .map(|w| {
             let lake = lakes[usize::try_from(w % processes).unwrap()].clone();
             tokio::spawn(writer(lake, w, *writers, run))
         })
         .collect();
-    let mut out = Outcome { latencies: vec![], attempts: 0, gave_up: 0, per_writer: vec![], requests: 0 };
+    let mut out = Outcome { latencies: vec![], attempts: 0, gave_up: 0, per_writer: vec![], versions: 0, requests: 0 };
     for t in tasks {
         let (latencies, attempts, gave_up) = t.await.unwrap();
         out.per_writer.push(latencies.len());
@@ -87,6 +90,7 @@ async fn contend(writers: &Writers, run: Duration) -> Outcome {
     out.latencies.sort();
     store.set_latency(Duration::ZERO);
     let table = reopen(&store).table("iot.r").await.unwrap();
+    out.versions = table.version() - 1;
     let rows: u64 = table.files().await.unwrap().iter().map(|f| f.data_file.record_count()).sum();
     assert_eq!(rows, out.latencies.len() as u64, "every batch once");
     out
@@ -125,15 +129,16 @@ async fn writer(lake: Lake, w: i32, writers: Writers, run: Duration) -> (Vec<Dur
 async fn measure() {
     let set = |name: &str| std::env::var(name).ok().and_then(|value| value.parse().ok());
     let (run, rounds) = (Duration::from_secs(set("TL_SECONDS").unwrap_or(20)), set("TL_ROUNDS").unwrap_or(3));
-    let cases = [(1, 1, 0), (1, 4, 0), (1, 8, 0), (1, 32, 0), (1, 8, 1000), (2, 4, 0), (4, 8, 0), (8, 1, 0)];
+    let cases =
+        [(1, 1, 0), (1, 4, 0), (1, 8, 0), (1, 32, 0), (1, 8, 1000), (1, 32, 1000), (2, 4, 0), (4, 8, 0), (8, 1, 0)];
     for maintain in [false, true] {
         for (processes, each, period) in cases {
-            for queue in [false, true] {
+            for queue in [CommitQueue::OneByOne, CommitQueue::On] {
                 let writers = Writers { processes, each, period: Duration::from_millis(period), queue, maintain };
                 for round in 1..=rounds {
                     let line = contend(&writers, run).await.line();
                     println!(
-                        "SIM queue {queue:5} maintenance {maintain:5} {processes} x {each} every {period:4} round {round}: {line}"
+                        "SIM queue {queue:?} maintenance {maintain:5} {processes} x {each} every {period:4} round {round}: {line}"
                     );
                 }
             }

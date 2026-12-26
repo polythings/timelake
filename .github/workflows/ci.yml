@@ -105,6 +105,8 @@ jobs:
       - run: uv run --no-sync ruff format --check .
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ty check
+      - name: Specs and decision records match their indexes, and no number is used twice
+        run: uv run --no-sync python scripts/spec_index.py --check
       - run: uv run --no-sync pytest crates/timelake-py/tests
       # PyIceberg and DuckDB on the REST catalog, compared with the CLI's reads. DuckDB's package has no extensions.
       # They are for one version of it: a download is kept until that changes, and tried a few times.
