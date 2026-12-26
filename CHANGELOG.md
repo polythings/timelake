@@ -86,6 +86,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `--writer js`, the writer is JavaScript. The tests run a small set, the release script all.
 - Benchmarks: runs report write amplification, files per partition, and requests, uploads, and dollars per GB of rows
   appended. The industrial workload can let a share of its rows arrive late (`--param late=20:6`).
+- Benchmarks: `python -m timebench.ranges` counts the requests and bytes of reading one customer's rows with several
+  settings of the block cache, against a store in memory.
 - Benchmarks: runs record how much of the storage a system deletes by itself later, which the monthly cost leaves out,
   and the five slowest commits, with what they did and what the machine waited for meanwhile.
 - `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a

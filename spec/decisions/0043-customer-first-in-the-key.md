@@ -51,6 +51,18 @@ Times of exports are medians of three, each in a new process, while appends and 
 **To repeat it:** `timebench run tenants` and then `timebench export --appends 24` (with `--drop` for `tables`), both with `--param layout=customer`, `device`, or
 `tables` ([how](../../bench/README.md#all-data-of-one-customer)).
 
+**What an export of the small customer reads** (added on 2026-12-26, engine at main 9dc3d632b, counted by a store in memory, no times):
+
+| Block cache | Customer first in the key | Customer an ordinary column |
+|---|---:|---:|
+| Blocks of 1 MiB, the default | 483 MB | 477 MB |
+| Blocks of 16 KiB | 189 MB | 463 MB |
+| Blocks of 16 KiB, footers read with 64 instead of 512 KiB | 102 MB | 449 MB |
+
+So the order in the files saves an export nothing with the default blocks, and 2.4 times the bytes with small ones. A gain in time isn't shown: on S3, exports that
+read 102 MB took as long as those that read 461 MB ([times](../../bench/results/exports/README.md)). Requests cost the same whatever they return, so within a region the
+order doesn't make exports cheaper either. The decision rests on the latest values and on appends, not on exports.
+
 ## Decision
 
 Customers share a table, and the customer comes first in the series key. Appends then cost the same for one customer as for a hundred, while a
