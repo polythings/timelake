@@ -1,0 +1,71 @@
+commit 31209e6da3e33a81531ae5f5df891e57a9b5323a, nothing uncommitted; processors and architecture:
+8
+aarch64
+Checked 56 packages in 15ms
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.61s
+== none --series 100000 --seconds 70
+none series 100000 max_age 1s: 7000000 rows
+  the sender was 2.475995ms late at most
+  row to its commit: 0.552 / 1.054 s; to the commit of its result: NaN / NaN s (p50 / p99)
+  last arrival to results, as the status says: NaN / NaN s
+  processor: 6.8 s in 60 s, 1.14 s per million rows
+  the program: 0.0 s, 0.00 s per million rows
+  results 0, events 0, calls 0, failures 0, failing None
+== smooth --series 100000 --seconds 70
+smooth series 100000 max_age 1s: 7000000 rows
+  the sender was 2.384171ms late at most
+  row to its commit: 0.545 / 1.046 s; to the commit of its result: 22.203 / 38.946 s (p50 / p99)
+  last arrival to results, as the status says: 13.325 / 26.716 s
+  processor: 19.0 s in 60 s, 3.17 s per million rows
+  the program: 74.0 s, 12.33 s per million rows
+  results 5855000, events 435422, calls 145, failures 0, failing None
+== detect --series 100000 --seconds 70
+detect series 100000 max_age 1s: 7000000 rows
+  the sender was 19.425019ms late at most
+  row to its commit: 0.546 / 1.048 s; to the commit of its result: NaN / NaN s (p50 / p99)
+  last arrival to results, as the status says: 4.912 / 12.113 s
+  processor: 21.9 s in 60 s, 3.66 s per million rows
+  the program: 62.0 s, 10.33 s per million rows
+  results 0, events 534166, calls 175, failures 0, failing None
+== mean --series 100000 --seconds 70
+mean series 100000 max_age 1s: 7000000 rows
+  the sender was 9.630876ms late at most
+  row to its commit: 0.546 / 1.047 s; to the commit of its result: 12.262 / 26.348 s (p50 / p99)
+  last arrival to results, as the status says: 7.298 / 17.088 s
+  processor: 17.1 s in 60 s, 2.84 s per million rows
+  the program: 68.8 s, 11.46 s per million rows
+  results 6785000, events 0, calls 4593, failures 0, failing None
+== job:10 --series 100000 --seconds 130
+job:10 series 100000 max_age 1s: 13000000 rows
+  the sender was 351.63564ms late at most
+  row to its commit: 0.594 / 1.131 s; to the commit of its result: 10.866 / 17.689 s (p50 / p99)
+  last arrival to results, as the status says: NaN / NaN s
+  processor: 413.3 s in 120 s, 34.44 s per million rows
+  the program: 0.0 s, 0.00 s per million rows
+  results 0, events 0, calls 0, failures 0, failing None
+  12 jobs: 4.987 s each, at most 7.953 s
+== job:60 --series 100000 --seconds 130
+job:60 series 100000 max_age 1s: 13000000 rows
+  the sender was 361.544625ms late at most
+  row to its commit: 0.565 / 1.126 s; to the commit of its result: 31.485 / 55.984 s (p50 / p99)
+  last arrival to results, as the status says: NaN / NaN s
+  processor: 125.5 s in 120 s, 10.46 s per million rows
+  the program: 0.0 s, 0.00 s per million rows
+  results 0, events 0, calls 0, failures 0, failing None
+  1 jobs: 6.445 s each, at most 6.445 s
+== smooth --series 10000 --seconds 70 --max-age 250ms
+smooth series 10000 max_age 250ms: 700000 rows
+  the sender was 1.588183ms late at most
+  row to its commit: 0.153 / 0.255 s; to the commit of its result: 0.224 / 0.334 s (p50 / p99)
+  last arrival to results, as the status says: 0.087 / 0.130 s
+  processor: 17.4 s in 60 s, 28.97 s per million rows
+  the program: 8.5 s, 14.17 s per million rows
+  results 700000, events 53612, calls 254, failures 0, failing None
+== mean --series 10000 --seconds 70 --max-age 250ms
+mean series 10000 max_age 250ms: 700000 rows
+  the sender was 1.506234ms late at most
+  row to its commit: 0.153 / 0.255 s; to the commit of its result: 0.196 / 0.305 s (p50 / p99)
+  last arrival to results, as the status says: 0.055 / 0.106 s
+  processor: 9.1 s in 60 s, 15.23 s per million rows
+  the program: 6.9 s, 11.58 s per million rows
+  results 700000, events 0, calls 622, failures 0, failing None

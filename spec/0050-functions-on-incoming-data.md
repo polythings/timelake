@@ -131,9 +131,23 @@ A complete example with a metric, a detector, and a control loop with a set poin
   messages as they came ([#643](https://github.com/polythings/timelake/issues/643)). This won't get a second one.
 
 ### What it costs
-Handing the rows to another process costs little beside the loop in Python. One process, an Apple M-series laptop,
-Python 3.14, NumPy 2.5.5, pyarrow 26.0.1, best of several runs, 2026-12-26; a measurement of the parts and not of the
-finished feature:
+From the arrival of a row to the commit of its result, with one row a second from each series and a commit every second
+(8 cores, arm64, one run of each case, 2026-12-26;
+[method and raw results](../bench/results/experiments/2026-12-26/functions.md)):
+
+| | 1,000 series, p50 / p99 | 10,000 | 100,000 | Processors at 10,000 rows/s |
+|---|---:|---:|---:|---:|
+| The rows themselves | 0.50 / 1.00 s | 0.51 / 1.01 s | 0.55 / 1.05 s | 0.02 |
+| Smoothing with a state, a row for each reading | 0.53 / 1.03 s | 0.69 / 1.19 s | falls behind | + 0.21 |
+| A mean over the last 5 minutes for each reading | 0.52 / 1.02 s | 0.66 / 1.16 s | falls behind | + 0.15 |
+| The same mean with SQL over the table every 10 s | 5.6 / 10.6 s | 6.3 / 11.5 s | 10.9 / 17.7 s | + 0.44 |
+| Every 60 s | 27.9 / 59.4 s | 28.6 / 60.2 s | 31.5 / 56.0 s | + 0.10 |
+
+**The loop over the series in Python is the limit:** 80,000 to 95,000 calls a second for one function. The rest takes a
+fifth of that. A function that gets all series at once as columns doesn't have this loop, see below.
+
+**The parts.** Handing the rows to another process costs little beside the loop in Python. One process, an Apple
+M-series laptop, Python 3.14, NumPy 2.5.5, pyarrow 26.0.1, best of several runs, 2026-12-26:
 
 | | 1,000 series, 1 row each | 10,000 | 100,000 | 100,000, 10 rows each |
 |---|---:|---:|---:|---:|
@@ -154,6 +168,7 @@ What is remembered of 100,000 groups in 6 columns, as a file:
 | JSON lines | 12.8 MB | 260 ms |
 
 ### Not built yet
+- Functions that get the rows of all groups that arrived together as columns, for tens of thousands of series.
 - Functions in Rust and SQL. A function gets a batch of groups and returns three batches, so another kind has only to
   implement that.
 - Before the commit: faster by the time of the commit, but the results are about rows that may never be stored. It has
