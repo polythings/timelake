@@ -637,6 +637,22 @@ def test_ingest_requests_leave_out_the_checkpoint_queries(monkeypatch: pytest.Mo
     assert done["uploaded_bytes"] == 490
 
 
+@pytest.mark.parametrize(
+    ("readings", "total"), [([1.0, 2.0, 5.0, 9.0], 5.0), ([1.0, 2.0, None, 9.0], None), ([1.0, None, 5.0, 9.0], None)]
+)
+def test_a_total_of_cpu_time_has_every_stretch(
+    readings: list[float | None], total: float | None, config: BenchConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    left = iter(readings)
+    monkeypatch.setattr(waits, "cpu_seconds", lambda: next(left, None))
+    spec = harness.RunSpec(config=config, workload=Tiny(), target=Target("local"), systems=["parquet"])
+    requests = harness.Requests(spec.system("parquet"))
+    for _ in range(2):
+        with requests.counting():
+            pass
+    assert requests.total().get("machine_cpu_s") == total
+
+
 def test_requests_in_the_background_count(monkeypatch: pytest.MonkeyPatch, config: BenchConfig) -> None:
     """A commit's requests in the background count wherever counting stops, also if none was through by then."""
     proxy = FakeProxy("fake")
@@ -1086,6 +1102,7 @@ def test_the_config_reaches_worker_processes_unchanged(tmp_path: Path) -> None:
         s3tables_wait_s=60,
         timelake_options={"timelake_cache": "off"},
         timelake_settings={"read_dedup": "false", "a": "b=c"},
+        timelake_table_settings={"max-snapshots": "1"},
     )
     back = BenchConfig.from_env(config.to_env())
     assert dataclasses.replace(back, proxy=PROBE_PROXY) == config

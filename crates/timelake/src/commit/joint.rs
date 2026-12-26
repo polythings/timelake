@@ -608,6 +608,7 @@ impl Joint {
             };
             match attempt {
                 Ok(Attempt::Committed(table)) => {
+                    attempts.wanted.done(&table).await;
                     let (snapshot_id, attempts, members) = (writer.snapshot_id, attempts.made, there.clone());
                     let (before, after) = (base.last_value_index(), table.last_value_index());
                     let index_deleted = new.change.lost_index(before.as_deref(), after.as_deref());

@@ -423,8 +423,8 @@
     "supersededBy": null,
     "decided": "2026-12-26",
     "confidence": "high",
-    "rawData": "none",
-    "summary": "The hint is replaced only if it is unchanged, and only by a later number ([#600](https://github.com/polythings/timelake/pull/600)). It costs a single writer nothing, and no commit waits for it. Other engines can't be sent back to an old version by a late request any more.",
+    "rawData": "all",
+    "summary": "The hint is replaced only if it is unchanged, and only by a later number ([#600](https://github.com/polythings/timelake/pull/600)). It costs a single writer no requests, appends take as long as before, and no commit waits for it. Other engines can't be sent back to an old version by a late request any more.",
     "specs": [2, 3],
     "issues": [588, 589]
   },
@@ -453,5 +453,44 @@
     "summary": "Customers share a table, and the customer comes first in the series key. Appends then cost the same for one customer as for a hundred, while a table for each multiplies commits, and with them requests, by the number of customers. The customer as an ordinary column gains little when loading, and reading one device's latest value takes far longer. A table per customer is right where customers are exported or deleted often, or have to be apart: with their own retention, access, or region. Its names then mustn't tell who the customer is, since they stay in the bucket after a drop ([spec 18](../0018-gdpr-erasure.md)).",
     "specs": [5, 18, 35],
     "issues": [612]
+  },
+  {
+    "number": 50,
+    "slug": "0050-a-writer-asks-a-catalog-to-wait",
+    "title": "A writer that comes too late asks the catalog to wait",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "some",
+    "summary": "Those who come too late ask. Without that, maintenance took 33 to 43 seconds for a run or failed, and another writer waited for up to 48 seconds. With it, a run of maintenance took 5.6 seconds at most, and an append of the other writer 4.9. It costs nothing while nobody asks, since the catalog finds the requests in a listing that it does anyway. A fixed pause slows down every version of every table, and 250 ms weren't enough for an expiry. Maintenance inside the catalog doesn't help other writers, and one of its runs failed as well.",
+    "specs": [2, 32],
+    "issues": [129]
+  },
+  {
+    "number": 51,
+    "slug": "0051-a-client-asks-for-its-appends-to-go-on-top",
+    "title": "The catalog puts an append on top of others only if its client asks for it",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "A client has to ask for it. Whether an append may go on top of others depends on what the client did before it, and a commit doesn't say that: PyIceberg's `overwrite` and Spark's `MERGE` send the same as an `INSERT` if they find no rows to replace. After a 409 they look again. If the catalog had put them on top, two programs that load the same day at once would both have their rows in the table, without an error. A header is something that PyIceberg, DuckDB, and all that uses Iceberg for Java can send by configuration alone. The catalog never hands it out itself. `all` is there for warehouses whose clients only add rows and can't send a header, and the docs name the statements that it breaks. With 16 writers that ask for it, there are 11 times as many appends as without, and nobody gives up. What it means for those that write without the catalog is [decision 50](0050-a-writer-asks-a-catalog-to-wait.md).",
+    "specs": [32],
+    "issues": [129]
+  },
+  {
+    "number": 52,
+    "slug": "0052-batches-read-again",
+    "title": "A batch that doesn't fit a changed table is read again",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "none",
+    "summary": "The batch is read again. Dropping a column is an ordinary change, and a pipeline that stands still is an outage, so it can't stop. Keeping the records would take three times the memory for every batch that waits, so a pipeline with the same limit would hold a third of the records, for something that happens a few times in a table's life. A dead letter that is made from a row has what the decoder and the processors made of the record, and not what was sent, so nobody could correct it and send it again.",
+    "specs": [36],
+    "issues": [701]
   }
 ]

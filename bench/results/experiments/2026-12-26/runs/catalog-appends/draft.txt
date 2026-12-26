@@ -1,0 +1,64 @@
+
+== 16 writers, delete, off
+  101 appends, 1.9/s, p50 4939 ms, p90 17419 ms, max 44098 ms; EACH ROW ONCE
+  told: {'200': 101, '409': 774, 'gave up': 106}
+  version 103, snapshots 1 to 102, 102 of them
+  the client that deletes: 0 times, -, {'append done': 1, 'append gave up': 4, 'delete gave up': 1, 'delete not done at the end': 1}
+
+== 16 writers, delete, no-requests
+  636 appends, 3.5/s, p50 939 ms, p90 1553 ms, max 5326 ms; EACH ROW ONCE
+  told: {'200': 636}
+  version 243, snapshots 1 to 638, 638 of them
+  the client that deletes: 1 times, p50 179791 ms, p90 179791 ms, max 179791 ms, {'append done': 1, 'delete done': 1}
+
+== 16 writers, delete, on
+  784 appends, 3.0/s, p50 941 ms, p90 1140 ms, max 1526 ms; EACH ROW ONCE
+  told: {'200': 784}
+  version 287, snapshots 1 to 786, 786 of them
+  the client that deletes: 1 times, p50 258875 ms, p90 258875 ms, max 258875 ms, {'append done': 1, 'delete done': 1}
+
+== 16 writers, maintain+writer, off
+  18 appends, 0.3/s, p50 49160 ms, p90 58403 ms, max 60089 ms; EACH ROW ONCE
+  told: {'200': 18, '409': 685, 'gave up': 130}
+  version 152, snapshots 37 to 147, 111 of them
+  the Timelake writer: 109 times, p50 349 ms, p90 606 ms, max 2654 ms, {'done': 109}
+  maintenance: 8 times, p50 944 ms, p90 3693 ms, max 3693 ms, {}
+
+== 16 writers, maintain+writer, no-requests
+  603 appends, 11.6/s, p50 1055 ms, p90 1363 ms, max 5449 ms; EACH ROW ONCE
+  told: {'200': 603}
+  version 250, snapshots 541 to 640, 100 of them
+  the Timelake writer: 27 times, p50 264 ms, p90 1084 ms, max 40470 ms, {'done': 27}
+  maintenance: 2 times, p50 21072 ms, p90 41115 ms, max 41115 ms, {}
+
+== 16 writers, maintain+writer, on
+  525 appends, 10.2/s, p50 1379 ms, p90 1920 ms, max 3899 ms; EACH ROW ONCE
+  told: {'200': 525}
+  version 150, snapshots 482 to 581, 100 of them
+  the Timelake writer: 28 times, p50 779 ms, p90 4375 ms, max 5840 ms, {'done': 28}
+  maintenance: 6 times, p50 3878 ms, p90 6222 ms, max 6222 ms, {}
+
+== 16 writers, maintain, no-requests
+  633 appends, 13.1/s, p50 1015 ms, p90 1801 ms, max 2507 ms; EACH ROW ONCE
+  told: {'200': 633}
+  version 236, snapshots 350 to 634, 284 of them
+  maintenance: 1 times, p50 43236 ms, p90 43236 ms, max 43236 ms, {'Error: commit conflict: iot.readings: gave up after 10 attempts\n': 1}
+
+== 16 writers, maintain, on
+  823 appends, 17.2/s, p50 833 ms, p90 1211 ms, max 1761 ms; EACH ROW ONCE
+  told: {'200': 823}
+  version 235, snapshots 721 to 833, 106 of them
+  maintenance: 5 times, p50 4791 ms, p90 5679 ms, max 5679 ms, {}
+
+== 16 writers, writer, no-requests
+  604 appends, 12.4/s, p50 1099 ms, p90 1508 ms, max 4550 ms; EACH ROW ONCE
+  told: {'200': 604}
+  version 243, snapshots 20 to 643, 623 of them
+  the Timelake writer: 32 times, p50 225 ms, p90 758 ms, max 38512 ms, {'done': 32}
+
+== 16 writers, writer, on
+  726 appends, 15.4/s, p50 937 ms, p90 1383 ms, max 2947 ms; EACH ROW ONCE
+  told: {'200': 726}
+  version 170, snapshots 658 to 774, 116 of them
+  the Timelake writer: 29 times, p50 1198 ms, p90 3255 ms, max 3644 ms, {'done': 29}
+ 15:44:50 up  1:47,  0 users,  load average: 84.54, 116.39, 152.05

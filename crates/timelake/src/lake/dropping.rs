@@ -37,6 +37,7 @@ use uuid::Uuid;
 
 use super::{Lake, Versions};
 use crate::TableName;
+use crate::commit::wanted::is_request;
 use crate::commit::{PutResult, back_off, dropped, gave_up, put_version, remove_own};
 use crate::error::{Error, Result};
 use crate::head;
@@ -568,7 +569,8 @@ impl Lake {
         let mut left: Vec<String> = listed.into_iter().map(|file| file.uri).collect();
         // If no version of the next table is among them, no other file of it is.
         let of_both = left.iter().any(|uri| is_newer(uri));
-        left.retain(|uri| !shared.contains(uri) && !is_newer(uri) && !is_marker(uri));
+        // Requests for a version are deleted by who made them.
+        left.retain(|uri| !shared.contains(uri) && !is_newer(uri) && !is_marker(uri) && !is_request(uri));
         let (old, unclear): (Vec<_>, Vec<_>) =
             left.into_iter().partition(|uri| !of_both || metadata_version(uri).is_some());
         // Another drop may have deleted them since.
@@ -717,6 +719,7 @@ fn is_own(location: &str, uri: &str) -> bool {
         id.is_some_and(|(uuid, id)| uuid.to_string() == id)
     });
     is_timelakes(location, uri)
+        || is_request(uri)
         || beside.is_some_and(|(folder, _)| is_timelakes(location, &format!("{folder}/v1.json")))
 }
 

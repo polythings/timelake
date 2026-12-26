@@ -4,6 +4,7 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+mod appends;
 mod cache;
 mod commits;
 mod contract;
@@ -44,6 +45,8 @@ const TABLE: &str = "/v1/namespaces/iot/tables/r";
 #[derive(Clone)]
 struct Client {
     app: Router,
+    /// What it sends with each change.
+    headers: HeaderMap,
 }
 
 impl Client {
@@ -52,7 +55,17 @@ impl Client {
     }
 
     fn of(catalog: Catalog) -> Self {
-        Self { app: router(catalog) }
+        Self { app: router(catalog), headers: HeaderMap::new() }
+    }
+
+    /// One that says that its appends can go on top of what came before them.
+    fn rebasing(lake: Lake) -> Self {
+        Self::new(lake).with_header("timelake-rebase-appends", "true")
+    }
+
+    fn with_header(mut self, name: &'static str, value: &str) -> Self {
+        self.headers.insert(name, value.parse().unwrap());
+        self
     }
 
     /// The status and JSON answer (`null` without one).
@@ -82,7 +95,9 @@ impl Client {
     }
 
     async fn post(&self, path: &str, body: &Value) -> (u16, Value) {
-        self.send(Method::POST, path, Body::from(body.to_string())).await
+        let (status, _, answer) =
+            self.send_with(Method::POST, path, self.headers.clone(), Body::from(body.to_string())).await;
+        (status, answer)
     }
 
     async fn delete(&self, path: &str) -> (u16, Value) {

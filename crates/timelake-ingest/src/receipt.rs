@@ -44,8 +44,7 @@ pub struct Rejection {
     pub reason: String,
 }
 
-/// `None` if the pipeline stopped before the batch was settled.
-type Outcome = Shared<BoxFuture<'static, Option<Arc<Committed>>>>;
+type Outcome = Shared<BoxFuture<'static, Result<Arc<Committed>, WaitError>>>;
 
 /// An accepted batch. It is only in memory until [`Receipt::committed`] says otherwise.
 #[derive(Clone, Debug)]
@@ -56,7 +55,7 @@ pub struct Receipt {
 impl Receipt {
     /// Waits until the batch is settled.
     pub async fn committed(&self) -> Result<Committed, WaitError> {
-        self.outcome.clone().await.map(|c| c.as_ref().clone()).ok_or(WaitError::Stopped)
+        self.outcome.clone().await.map(|c| c.as_ref().clone())
     }
 
     /// Waits at most `limit`. After [`WaitError::TimedOut`] the pipeline still has the batch.
@@ -85,7 +84,7 @@ impl InFlight {
     /// with the same key if one got in first: it is never in the pipeline twice.
     pub(crate) fn enter(self: &Arc<Self>, key: Option<Key>) -> Result<(Receipt, Reply), Receipt> {
         let (sender, receiver) = oneshot::channel();
-        let outcome = receiver.map(Result::ok).boxed().shared();
+        let outcome = receiver.map(|outcome| outcome.unwrap_or(Err(WaitError::Stopped))).boxed().shared();
         if let Some(key) = &key {
             match self.lock().entry(key.clone()) {
                 Entry::Occupied(first) => return Err(Receipt { outcome: first.get().clone() }),
@@ -100,28 +99,44 @@ impl InFlight {
     }
 }
 
-/// Settles a batch. Dropped without [`Reply::send`], its receipts say the pipeline stopped, and the
-/// id is free to be sent again.
+/// Settles a batch. Dropped without an answer, its receipts say the pipeline stopped, and the id is free to be sent
+/// again.
 #[derive(Debug)]
 pub(crate) struct Reply {
-    sender: Option<oneshot::Sender<Arc<Committed>>>,
+    sender: Option<oneshot::Sender<Result<Arc<Committed>, WaitError>>>,
     key: Option<Key>,
     in_flight: Arc<InFlight>,
 }
 
 impl Reply {
-    pub(crate) fn send(mut self, committed: Committed) {
+    pub(crate) fn send(self, committed: Committed) {
+        self.answer(Ok(Arc::new(committed)));
+    }
+
+    /// Says that the batch has to be sent again, since the table's schema changed.
+    pub(crate) fn give_back(mut self) {
+        // First, or a sender that is fast would get this answer once more.
+        self.leave();
+        self.answer(Err(WaitError::SchemaChanged));
+    }
+
+    fn answer(mut self, outcome: Result<Arc<Committed>, WaitError>) {
         if let Some(sender) = self.sender.take() {
             // The sender may have stopped waiting.
-            let _ = sender.send(Arc::new(committed));
+            let _ = sender.send(outcome);
+        }
+    }
+
+    /// The batch isn't in the pipeline any more.
+    fn leave(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.in_flight.lock().remove(&key);
         }
     }
 }
 
 impl Drop for Reply {
     fn drop(&mut self) {
-        if let Some(key) = &self.key {
-            self.in_flight.lock().remove(key);
-        }
+        self.leave();
     }
 }

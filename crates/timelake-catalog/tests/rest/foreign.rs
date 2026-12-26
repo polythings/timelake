@@ -3,15 +3,18 @@
 //! catalog.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use iceberg::TableUpdate;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, ManifestFile, ManifestList,
     ManifestListWriter, ManifestWriterBuilder, PartitionSpec, Struct, TableMetadata,
 };
-use parquet::arrow::ArrowWriter;
+use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use serde_json::{Value, json};
 use timelake::Lake;
+use timelake::arrow::array::RecordBatch;
+use timelake::arrow::datatypes::{Field, Schema};
 use timelake_format::layout::metadata_uri;
 
 use crate::{Client, T0, TABLE, batch, requirement_main};
@@ -135,8 +138,19 @@ fn now_ms() -> u64 {
     u64::try_from(now.as_millis()).unwrap()
 }
 
+/// `batch` with the ids that its columns have in the table, as engines write them into their files.
+fn with_field_ids(batch: &RecordBatch, metadata: &TableMetadata) -> RecordBatch {
+    let with_id = |field: &Arc<Field>| {
+        let id = metadata.current_schema().field_id_by_name(field.name()).unwrap();
+        let id = (PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string());
+        field.as_ref().clone().with_metadata(HashMap::from([id]))
+    };
+    let fields: Vec<_> = batch.schema().fields().iter().map(with_id).collect();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), batch.columns().to_vec()).unwrap()
+}
+
 async fn data_file(lake: &Lake, metadata: &TableMetadata, rows: &[(i64, i32, f64)], writes: Writes) -> DataFile {
-    let batch = batch(rows);
+    let batch = with_field_ids(&batch(rows), metadata);
     let mut writer = ArrowWriter::try_new(vec![], batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     let bytes = writer.into_inner().unwrap();

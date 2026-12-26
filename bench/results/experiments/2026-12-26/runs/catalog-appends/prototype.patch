@@ -1,0 +1,271 @@
+diff --git a/crates/timelake-catalog/src/append.rs b/crates/timelake-catalog/src/append.rs
+index b39d2f18e..7e0126139 100644
+--- a/crates/timelake-catalog/src/append.rs
++++ b/crates/timelake-catalog/src/append.rs
+@@ -181,13 +181,30 @@ impl Catalog {
+             let (catalog, name) = (self.clone(), name.clone());
+             tokio::spawn(async move {
+                 let mut turn = Turn { queue: catalog.queue(), name: &name, is_over: false };
++                let how = std::env::var("CATALOG_PAUSE").unwrap_or_default();
++                let mut before: Option<(Table, Duration)> = None;
+                 loop {
++                    let mut held = Duration::ZERO;
++                    if let Some((table, took)) = &before {
++                        let started = std::time::Instant::now();
++                        match how.as_str() {
++                            "turns" => drop(table.let_others_first().await),
++                            "last" => tokio::time::sleep(*took).await,
++                            "" => {}
++                            ms => tokio::time::sleep(Duration::from_millis(ms.parse().unwrap())).await,
++                        }
++                        held = started.elapsed();
++                    }
+                     let together = turn.queue.next(turn.name);
+                     turn.is_over = together.is_empty();
+                     if turn.is_over {
+                         break;
+                     }
+-                    commit_all(together).await;
++                    let (n, started) = (together.len(), std::time::Instant::now());
++                    let table = commit_all(together, held > Duration::from_millis(40)).await;
++                    let took = started.elapsed();
++                    eprintln!("VERSION {n} appends, {} ms, held {} ms", took.as_millis(), held.as_millis());
++                    before = table.map(|table| (table, took));
+                 }
+             });
+         }
+@@ -197,10 +214,12 @@ impl Catalog {
+ }
+ 
+ /// Commits appends to one table as its next version, and answers them.
+-async fn commit_all(together: Vec<Waiting>) {
+-    let Some(mut table) = together.first().map(|waiting| waiting.table.clone()) else { return };
++async fn commit_all(together: Vec<Waiting>, held: bool) -> Option<Table> {
++    let mut table = together.first().map(|waiting| waiting.table.clone())?;
++    let _turn = if std::env::var("CATALOG_MAINTAIN").is_ok() { Some(table.turn().await) } else { None };
+     // The newest version that this process knows, which is mostly that of the commit just before this one.
+-    if let Ok(newest) = table.lake().table_within(table.name().clone(), Duration::MAX).await
++    if let Ok(newest) =
++        table.lake().table_within(table.name().clone(), if held { Duration::ZERO } else { Duration::MAX }).await
+         && newest.metadata().uuid() == table.metadata().uuid()
+     {
+         table = newest;
+@@ -237,6 +256,7 @@ async fn commit_all(together: Vec<Waiting>) {
+         // A client that has hung up doesn't get it.
+         let _ = answer.send(told);
+     }
++    outcome.ok()
+ }
+ 
+ fn lock(last: &Mutex<Try>) -> MutexGuard<'_, Try> {
+diff --git a/crates/timelake-catalog/src/main.rs b/crates/timelake-catalog/src/main.rs
+index 9d784ddf3..6af3e6372 100644
+--- a/crates/timelake-catalog/src/main.rs
++++ b/crates/timelake-catalog/src/main.rs
+@@ -119,6 +119,20 @@ async fn main() -> Result<()> {
+         let signal = signals.next().await;
+         tracing::info!("{signal}: finishing the requests under way");
+     };
++    if let Ok(every) = std::env::var("CATALOG_MAINTAIN") {
++        let (lake, every) = (lake.clone(), Duration::from_secs(every.parse()?));
++        tokio::spawn(async move {
++            loop {
++                tokio::time::sleep(every).await;
++                let started = std::time::Instant::now();
++                let done = match lake.table("iot.readings").await {
++                    Ok(table) => table.maintain(timelake::MaintainOptions::default()).await.map(|_| ()),
++                    Err(e) => Err(e),
++                };
++                eprintln!("MAINTAINED {done:?} in {} ms", started.elapsed().as_millis());
++            }
++        });
++    }
+     let catalog = Catalog::new(lake).with_max_age(args.max_age).with_rebased_appends(args.rebase_appends);
+     Ok(serve(listener, catalog, access, limits, stop).await?)
+ }
+diff --git a/crates/timelake/src/commit.rs b/crates/timelake/src/commit.rs
+index 64917e7a8..3e5c1bfc4 100644
+--- a/crates/timelake/src/commit.rs
++++ b/crates/timelake/src/commit.rs
+@@ -52,6 +52,7 @@ mod crash;
+ mod joint;
+ mod put;
+ pub(crate) mod queue;
++pub(crate) mod turn;
+ mod verify;
+ 
+ pub(crate) use joint::{APPENDS, Append, Appended, append};
+@@ -253,6 +254,7 @@ struct Attempts {
+     before: usize,
+     /// How long the commit waited for its turn.
+     queued: Duration,
++    request: turn::Request,
+ }
+ 
+ impl Attempts {
+@@ -263,6 +265,7 @@ impl Attempts {
+             made: 1,
+             before: 0,
+             queued: Duration::ZERO,
++            request: turn::Request::default(),
+         }
+     }
+ 
+@@ -273,7 +276,7 @@ impl Attempts {
+             return Err(self.gave_up(base.name()));
+         }
+         self.made += 1;
+-        back_off(self.made).await;
++        tokio::join!(back_off(self.made), self.request.ask(base));
+         rebase(base, newest).await
+     }
+ 
+diff --git a/crates/timelake/src/commit/queue.rs b/crates/timelake/src/commit/queue.rs
+index 50f963777..5aacc0220 100644
+--- a/crates/timelake/src/commit/queue.rs
++++ b/crates/timelake/src/commit/queue.rs
+@@ -273,7 +273,7 @@ impl Queues {
+ 
+     /// Waits for the next turn of the table `key`, first come, first served, or for what else ends the `wait`. `None` if
+     /// there was neither for `limit`.
+-    async fn next(&self, key: &Key, limit: Duration, wait: Wait<'_>) -> Option<Call> {
++    pub(super) async fn next(&self, key: &Key, limit: Duration, wait: Wait<'_>) -> Option<Call> {
+         let started = Instant::now();
+         let (offer, mut kept) = match wait {
+             Wait::Turn => (None, None),
+diff --git a/crates/timelake/src/commit/turn.rs b/crates/timelake/src/commit/turn.rs
+new file mode 100644
+index 000000000..2a3c73803
+--- /dev/null
++++ b/crates/timelake/src/commit/turn.rs
+@@ -0,0 +1,83 @@
++//! A writer that keeps losing the race for the next version asks for a turn. PROTOTYPE.
++
++use std::time::Duration;
++
++use timelake_format::layout::metadata_dir;
++use tokio::time::Instant;
++
++use crate::background;
++use crate::error::Result;
++use crate::lake::Lake;
++use crate::table::Table;
++
++/// How the names of the requests start: as those of the versions do, so the listing that ends a commit has them.
++pub(crate) const PREFIX: &str = "version-wanted-";
++
++/// The longest that a catalog waits for those who asked.
++const AT_MOST: Duration = Duration::from_secs(5);
++const LOOK_EVERY: Duration = Duration::from_millis(50);
++
++/// In the summary of a snapshot that a catalog put on top of a newer one.
++pub const REBASED: &str = "timelake.rebased-manifest-list";
++
++/// A writer's request for a turn, which goes with the commit.
++#[derive(Debug, Default)]
++pub(crate) struct Request(Option<(Lake, String)>);
++
++impl Request {
++    /// Asks for a turn, if the version that `base` is of came from a catalog that gives any.
++    pub(crate) async fn ask(&mut self, base: &Table) {
++        if std::env::var("TIMELAKE_ASK").is_err() {
++            return;
++        }
++        let gives_turns =
++            base.metadata().current_snapshot().is_some_and(|s| s.summary().additional_properties.contains_key(REBASED));
++        if self.0.is_none() && !gives_turns {
++            return;
++        }
++        let (lake, uri) = self.0.get_or_insert_with(|| {
++            let uri = format!("{}/{PREFIX}{}", metadata_dir(base.location()), uuid::Uuid::new_v4());
++            (base.lake().clone(), uri)
++        });
++        let _ = lake.storage().write(uri, bytes::Bytes::from_static(b"1")).await;
++    }
++}
++
++impl Drop for Request {
++    fn drop(&mut self) {
++        if let Some((lake, uri)) = self.0.take() {
++            background::spawn(async move {
++                let _ = lake.storage().delete_many(vec![uri]).await;
++            });
++        }
++    }
++}
++
++impl Table {
++    /// Lets those writers go first that asked for a turn, as far as the last listing had their requests. Returns how
++    /// long that took, or `None` if nobody asked.
++    pub async fn let_others_first(&self) -> Result<Option<Duration>> {
++        let (lake, location) = (self.lake(), self.location());
++        let mut waiting = lake.asked_for_turns(location);
++        if waiting.is_empty() {
++            return Ok(None);
++        }
++        let started = Instant::now();
++        while !waiting.is_empty() && started.elapsed() < AT_MOST {
++            tokio::time::sleep(LOOK_EVERY).await;
++            lake.listed_versions(location).await?;
++            let there = lake.asked_for_turns(location);
++            waiting.retain(|uri| there.contains(uri));
++        }
++        if !waiting.is_empty() {
++            lake.storage().delete_many(waiting).await?;
++        }
++        Ok(Some(started.elapsed()))
++    }
++
++    /// The turn of the table's queue in this process.
++    pub async fn turn(&self) -> impl Send + 'static {
++        let key = (self.location().to_string(), self.metadata().uuid());
++        self.lake().commit_queues().next(&key, Duration::from_secs(60), super::queue::Wait::Turn).await
++    }
++}
+diff --git a/crates/timelake/src/lake.rs b/crates/timelake/src/lake.rs
+index 2fd167127..55abed0aa 100644
+--- a/crates/timelake/src/lake.rs
++++ b/crates/timelake/src/lake.rs
+@@ -106,6 +106,7 @@ struct LakeInner {
+     caches: Caches,
+     head_codecs: Codecs,
+     commit_queues: Queues,
++    asked: std::sync::Mutex<HashMap<String, Vec<String>>>,
+ }
+ 
+ impl Lake {
+@@ -132,6 +133,7 @@ impl Lake {
+                 warning,
+                 head_codecs: Codecs::default(),
+                 commit_queues: Queues::default(),
++                asked: std::sync::Mutex::default(),
+             }),
+         }
+     }
+@@ -465,7 +467,25 @@ impl Lake {
+ 
+     /// Every version whose metadata file is there. An error on stores that can't list.
+     pub(crate) async fn listed_versions(&self, location: &str) -> Result<Versions> {
+-        Ok(versions(self.storage().list_prefix_all(&metadata_prefix(location)).await?))
++        let listed = self.storage().list_prefix_all(&metadata_prefix(location)).await?;
++        let asked: Vec<String> = listed
++            .iter()
++            .filter(|o| o.uri.rsplit('/').next().is_some_and(|name| name.starts_with(crate::commit::turn::PREFIX)))
++            .map(|o| o.uri.clone())
++            .collect();
++        let mut all = self.inner.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++        if asked.is_empty() {
++            all.remove(location);
++        } else {
++            all.insert(location.to_string(), asked);
++        }
++        drop(all);
++        Ok(versions(listed))
++    }
++
++    pub(crate) fn asked_for_turns(&self, location: &str) -> Vec<String> {
++        let all = self.inner.asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++        all.get(location).cloned().unwrap_or_default()
+     }
+ 
+     /// The newest version of the table at `location` by a listing. An error on stores that can't list.
