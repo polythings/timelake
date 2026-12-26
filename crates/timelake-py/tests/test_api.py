@@ -676,7 +676,7 @@ def test_cache_stats(tmp_path: Path, table: timelake.Table) -> None:
 
 
 def hint_of(table: timelake.Table) -> Path:
-    return Path(table.location) / "metadata" / "version-hint.text"
+    return Path(urlparse(table.location).path) / "metadata" / "version-hint.text"
 
 
 def test_flush(table: timelake.Table) -> None:
