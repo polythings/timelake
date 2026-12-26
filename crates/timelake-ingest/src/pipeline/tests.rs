@@ -19,6 +19,7 @@ use crate::config::EpochUnit;
 use crate::destination::{AppendError, Appended, Part};
 use crate::payload::{Message, Payload};
 use crate::receipt::Committed;
+use crate::stats::FIRST_RETRY;
 
 mod changes;
 #[cfg(feature = "kinesis")]
@@ -538,7 +539,7 @@ async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) -> (Pipeline,
     let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
     let when_replaced = config.outputs.table.when_replaced;
     let destination = Arc::new(Faulty {
-        table: LakeTable::new(table.clone(), when_replaced, counters.maintenance.clone()),
+        table: LakeTable::new(table.clone(), when_replaced, counters.clone()),
         fault,
         attempts: AtomicUsize::new(0),
         reached: Semaphore::new(0),
@@ -670,6 +671,8 @@ async fn failed_commits_are_tried_again() {
     assert_eq!(receipt.committed().await.unwrap().rows, 1);
     let stats = pipeline.stats();
     assert_eq!((stats.failures, stats.failing, stats.commits, stats.rejected), (2, None, 1, 0));
+    // At least the shortest waits after both of them.
+    assert!((FIRST_RETRY * 3 / 2..SOON).contains(&stats.spent.failing), "{:?}", stats.spent);
     assert_eq!((table.attempts.load(Ordering::SeqCst), stored(&dir).await), (3, 1));
 }
 

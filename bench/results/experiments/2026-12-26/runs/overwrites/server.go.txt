@@ -1,0 +1,48 @@
+// A proxy that takes one write a second to the same key, as Cloudflare R2 documents, and answers more with 429.
+package main
+
+import (
+	"fmt"
+	"log"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+func main() {
+	upstream, _ := url.Parse("http://localhost:9000")
+	proxy := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) { r.SetURL(upstream); r.Out.Host = r.In.Host }}
+	var mu sync.Mutex
+	last, refused := map[string]time.Time{}, map[string]int{}
+	log.Fatal(http.ListenAndServe("127.0.0.1:59261", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/-/refused" {
+			mu.Lock()
+			fmt.Fprintln(w, refused)
+			refused = map[string]int{}
+			mu.Unlock()
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+		if r.Method == "PUT" && r.URL.RawQuery == "" {
+			mu.Lock()
+			now := time.Now()
+			over := now.Sub(last[r.URL.Path]) < time.Second
+			if over {
+				refused[r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]]++
+			} else {
+				last[r.URL.Path] = now
+			}
+			mu.Unlock()
+			if over {
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(429)
+				fmt.Fprint(w, "<Error><Code>TooManyRequests</Code><Message>Reduce your concurrent request rate for the same object.</Message></Error>")
+				return
+			}
+		}
+		proxy.ServeHTTP(w, r)
+	})))
+}
