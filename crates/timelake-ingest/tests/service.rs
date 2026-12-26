@@ -153,3 +153,58 @@ async fn a_port_in_use_is_an_error() {
     assert!(matches!(error, Error::Listen { address, .. } if address == taken.local_addr().unwrap()));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+/// Who sends data has another token, and what isn't right says so.
+#[tokio::test]
+async fn rule_sets_are_read_and_changed_by_http() {
+    let dir = TempDir::new().unwrap();
+    let mut config = config(&dir, "");
+    config.rule_engine = serde_json::from_value(serde_json::json!({
+        "look_every": "1h", "http": {"listen": "127.0.0.1:0", "token": "secret"}
+    }))
+    .unwrap();
+    let service = Service::open(config).await.unwrap();
+    let at = format!("http://{}/rule-sets", service.rules_addr().unwrap());
+    let pipeline = service.pipeline().clone();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let done = tokio::spawn(service.run(async move { drop(stopped.await) }));
+    let client = reqwest::Client::new();
+    let send = async |method: &str, path: &str, token: &str, body: &str| {
+        let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        let request = client.request(method, format!("{at}{path}")).header("authorization", format!("Bearer {token}"));
+        let answer = soon(request.body(body.to_owned()).send()).await.unwrap();
+        let status = answer.status().as_u16();
+        let answer: serde_json::Value = serde_json::from_str(&answer.text().await.unwrap()).unwrap();
+        (status, answer)
+    };
+    for (method, path) in [("GET", ""), ("GET", "/north"), ("PUT", "/north"), ("PATCH", "/north"), ("DELETE", "/north")]
+    {
+        assert_eq!(send(method, path, "wrong", "{}").await.0, 401, "{method}");
+    }
+    let rule = r#"{"rules": [{"name": "high", "range": {"column": "value", "max": 1}}]}"#;
+    let (status, answer) = send("PUT", "/north", "secret", rule).await;
+    assert_eq!((status, &answer["changed"], answer["left_out"].as_array().unwrap().len()), (200, &true.into(), 0));
+    // The pipeline goes by it at once, without looking for it.
+    pipeline.push(timelake_ingest::Batch::from(timelake_ingest::Payload::Ndjson(RECORD.into()))).unwrap();
+    soon(pipeline.flush()).await.unwrap();
+    assert_eq!(pipeline.stats().events, 1);
+    let unusable = r#"{"rules": [{"name": "odd", "range": {"column": "nothing", "max": 1}}]}"#;
+    let (status, answer) = send("PATCH", "/north", "secret", unusable).await;
+    assert_eq!((status, &answer["left_out"][0]["rule"]), (200, &"odd".into()), "{answer}");
+    assert!(pipeline.stats().failing_rules["odd"].contains("no column"), "{:?}", pipeline.stats());
+    let (_, answer) = send("GET", "", "secret", "").await;
+    assert_eq!((&answer["rule_sets"][0]["name"], &answer["rule_sets"][0]["version"]), (&"north".into(), &2.into()));
+    assert_eq!(send("GET", "/north", "secret", "").await.1["rules"].as_array().unwrap().len(), 2);
+    for (path, body, why) in [
+        ("/north", r#"{"rule": []}"#, "unknown field `rule`"),
+        ("/north", r#"{"retired": [{"device": "${HOME}"}]}"#, "has a variable"),
+        ("/_file", "{}", "a rule set's name"),
+    ] {
+        let (status, answer) = send("PUT", path, "secret", body).await;
+        assert!(status == 400 && answer["error"].as_str().unwrap().contains(why), "{status} {answer}");
+    }
+    assert_eq!(send("DELETE", "/north", "secret", "").await.1["changed"], true);
+    assert_eq!(send("GET", "", "secret", "").await.1["rule_sets"], serde_json::json!([]));
+    stop.send(()).unwrap();
+    soon(done).await.unwrap().unwrap();
+}

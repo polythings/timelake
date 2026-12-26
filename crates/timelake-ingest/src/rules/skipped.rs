@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use timelake::arrow::array::RecordBatch;
 
+use super::in_force::InForce;
 use super::journal::Journal;
 use super::readings::{Commit, Found};
 use super::state::{Skipped, State};
@@ -38,6 +39,7 @@ impl Rules {
     pub(super) async fn catch_up(
         &self,
         journal: &Journal,
+        in_force: &InForce,
         part: &str,
         state: &mut State,
         retry: Option<Otherwise>,
@@ -59,7 +61,7 @@ impl Rules {
             let rows = journal.rows(part, &skipped.file).await;
             let is_gone = matches!(rows, Ok(None));
             let looked = match rows {
-                Ok(Some(rows)) => self.look_at_one(&skipped, &rows, state),
+                Ok(Some(rows)) => in_force.look_at_one(&skipped, &rows, state),
                 Ok(None) => Err("somebody has removed the file with its rows".into()),
                 Err(e) => Err(format!("the file with its rows can't be read: {}", Error::from(e))),
             };
@@ -77,27 +79,36 @@ impl Rules {
                         state.never_looks(skipped.rule.as_ref());
                         state.whole.lose(&skipped);
                     } else {
+                        let (rule, has_waited) = (skipped.rule.clone(), skipped.waits());
                         state.whole.skip_again(skipped, reason, is_gone);
+                        if has_waited && state.whole.has_given_up(rule.as_ref()) {
+                            state.forget_while(rule.as_ref());
+                        }
                     }
                 }
             }
         }
         if retry == Some(Otherwise::Forget) {
-            self.forget_lost(state);
+            in_force.forget_lost(state);
         }
         state.tidy_behind();
         Ok(found)
     }
+}
 
+impl InForce {
     /// Forgets the commits that no rule can look at again, and with them the waits that a row in one of them could end:
     /// nobody could tell later why these say nothing.
     pub(super) fn forget_lost(&self, state: &mut State) {
         let State { series, groups, whole } = state;
         for rule in self.readings.iter().filter(|rule| whole.has_lost(&rule.name)) {
-            let memories = series.values_mut().chain(groups.values_mut());
-            for memory in memories.filter_map(|series| series.rules.get_mut(&rule.name)) {
-                if rule.has_lost_what_it_waits_for(memory, whole) {
-                    rule.check.go_on_after_missed_rows(memory);
+            for (name, series) in series.iter_mut().chain(groups.iter_mut()) {
+                for (which, memory) in series.of_rule(&rule.name) {
+                    let Some(variant) = rule.variants.find(name, which.key.as_deref()) else { continue };
+                    let check = rule.check_of(variant);
+                    if rule.has_lost_what_it_waits_for(check, memory, whole) {
+                        check.go_on_after_missed_rows(memory);
+                    }
                 }
             }
         }
@@ -133,6 +144,9 @@ impl Rules {
             reason: reason.into(),
             key: None,
         });
+        if !is_kept || state.whole.has_given_up(None) {
+            state.forget_while(None);
+        }
         if !is_kept {
             found.skipped += self.give_up("all rules", rows, reason);
         }

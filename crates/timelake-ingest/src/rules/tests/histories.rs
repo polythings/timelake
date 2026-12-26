@@ -10,9 +10,10 @@ use timelake::arrow::datatypes::Int64Type;
 use timelake::datafusion::common::DFSchema;
 
 use super::super::condition::Condition;
-use super::super::missing::{Missing, MissingData};
+use super::super::missing::{Awaited, Missing, MissingData};
+use super::super::select::Index;
 use super::super::state::State;
-use super::super::telling::Telling;
+use super::super::variant::{Variant, Variants};
 use super::kinds::{Kind, Row};
 use super::*;
 
@@ -149,7 +150,7 @@ async fn end(kind: &Kind, journal: &Journal, last: &Row) {
 }
 
 fn fail(kind: &Kind, mut times: impl FnMut() -> u32) {
-    kind.rules.readings.iter().for_each(|rule| rule.failures.store(times(), Ordering::SeqCst));
+    kind.rules.in_force().readings.iter().for_each(|rule| rule.failures.store(times(), Ordering::SeqCst));
 }
 
 /// What is forgotten comes back, and rules look again at commits that they failed on.
@@ -332,20 +333,23 @@ fn looks(rng: &mut StdRng, corrected: bool) -> Vec<(i64, Newest)> {
 fn look_for_silent(rules: &[&Silent], looks: &[(i64, Newest)]) -> Vec<Line> {
     let schema = timelake::parse_schema("time:timestamptz, site:string, device:string").unwrap();
     let columns = DFSchema::try_from(schema.clone()).unwrap();
-    let rule = |(index, (filter, per, interval, after, settle)): (usize, &&Silent)| MissingData {
-        index,
-        name: index.to_string().into(),
-        filter: filter.map(|filter| Condition::alone(&columns, filter).unwrap()),
-        after: after * HOUR,
-        per: per.clone(),
-        telling: Telling { interval: interval * HOUR },
-        settle: settle * HOUR,
+    let rule = |(place, (filter, per, interval, after, settle)): (usize, &&Silent)| {
+        let yaml = format!("{{name: '{place}', min_interval: {interval}h, missing_data: {{after: {after}h}}}}");
+        let own = Variant::new(&yaml_serde::from_str(&yaml).unwrap(), None, place, settle * HOUR).unwrap();
+        MissingData {
+            name: place.to_string().into(),
+            filter: filter.map(|filter| Condition::alone(&columns, filter).unwrap()),
+            per: per.clone(),
+            only_while: None,
+            variants: Variants::new(Some(Arc::new(own)), vec![], Index::default()),
+        }
     };
     let missing = Missing {
         rules: rules.iter().enumerate().map(rule).collect(),
         schema: schema.clone(),
         keys: vec![1, 2],
         time: 0,
+        awaited: Awaited::default(),
         most: 1_000,
         unclear: AtomicUsize::new(0),
         unwatched: AtomicUsize::new(0),
@@ -364,14 +368,14 @@ fn look_for_silent(rules: &[&Silent], looks: &[(i64, Newest)]) -> Vec<Line> {
         found.extend(silent.events.into_iter().map(|event| {
             let (told, change) = (event.told, event.told.change);
             Line {
-                rule: event.rule.to_string(),
+                rule: event.which.rule.to_string(),
                 group: event.name.to_string(),
                 raised: change.raised,
                 time: change.time,
                 since: change.since,
                 until: change.until,
                 rows: change.rows,
-                incident: format!("{} {} {}", event.rule, event.name, told.raised_at),
+                incident: format!("{} {} {}", event.which.rule, event.name, told.raised_at),
             }
         }));
     }

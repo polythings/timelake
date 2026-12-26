@@ -30,6 +30,10 @@ concurrent writers need nothing but the bucket.
 - **Lake:** a lake is a prefix in a bucket; `timelake-tables.json` lists its tables.
 - **Namespaces** are the lake's directories. `<namespace>/timelake-namespace.json` is there for one that was created or
   dropped through the REST catalog, which alone reads it ([spec 32](0032-rest-catalog.md)).
+- **Timelake's own namespaces (2026-12-25)** begin with `_`. `TableName` refuses them, so no table can be created or
+  opened in one, also through SQL and the REST catalog, and `namespaces()` leaves them out. `<warehouse>/_timelake/` is
+  the one folder for what isn't a table's: rule sets in `_timelake/ingest/` ([spec 36](0036-ingest-and-rules.md), D64),
+  and policies in `_timelake/policies/` ([spec 40](0040-agent-access.md)). A table's own name can begin with `_`.
 - **Locations (2026-12-25)** have the path as it is, not percent-encoded: `file:///data/a b`. PyIceberg 0.12 and DuckDB 2.0
   write them like that, and take an encoded one for a folder with `%20` in its name. So a local path, or a prefix in a
   bucket, goes into the metadata as it was given, and a `file://` or `http(s)://` URL without its encoding. Timelake 0.7.0
@@ -185,3 +189,5 @@ concurrent writers need nothing but the bucket.
 - 2026-12-25: a warehouse is in the folder that was named, whatever characters its path has (#323). Considered: refusing
   such paths for new warehouses, and moving old ones, whose metadata has the paths of all files. PyIceberg 0.12 and
   DuckDB 2.0 read tables in such folders, except for `#` and `?` (PyIceberg), and `"` (DuckDB).
+- 2026-12-25: namespaces that begin with `_` are Timelake's own (#484). Considered: only `_timelake`, which leaves no place
+  for a second one later without taking a name from somebody.

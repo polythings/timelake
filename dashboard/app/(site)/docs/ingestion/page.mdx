@@ -473,7 +473,7 @@ Each rule has a `name` and one of these keys, with its settings and their defaul
 - **`range`** (`column`, `min`, `max`, `hysteresis: 0`, `for: 0s`, `count: 1`) is raised when the value is over `max` or under `min`, of which one can be left out. It is cleared when the value is inside again by at least `hysteresis`.
 - **`rate_of_change`** (`column`, `max`, `per`) is raised when the value changes by more than `max` per `per`, up or down, from one row of the series to the next. It is cleared when the value changes by no more than that.
 - **`flatline`** (`column`, `for`, `tolerance: 0`) is raised when the value stays the same for as long as `for`, and cleared when it changes. `tolerance` is how far from the first value still counts as the same.
-- **`missing_data`** (`after`, `check_every: 1m`) is raised when the newest row of the series is older than `after`, and cleared when there is a newer row. If the newest row of a series is deleted from the table, or corrected to an older time, the rule can find a silence again that it has raised before. That is the same incident with the same `id`, so there is no second event for it.
+- **`missing_data`** (`after`, `check_every: 1m`, `never_sent: true`) is raised when the newest row of the series is older than `after`, and cleared when there is a newer row. If the newest row of a series is deleted from the table, or corrected to an older time, the rule can find a silence again that it has raised before. That is the same incident with the same `id`, so there is no second event for it.
 - **`sql`** (`when`, `clear_when`, `for: 0s`, `count: 1`, `column`) is raised when the condition `when` is true for a row. It is cleared when `clear_when` is true or, without one, when `when` is false. The events have the value of `column`, if there is one.
 - **`too_often`** (`when`, `count`, `within`) is raised when `count` rows have times within `within` of each other. [More below](#rows-that-come-too-often).
 - **`expected`** (`start`, `expect`, `abort`, `within`) is raised when a row with `start` isn’t followed by one with `expect` within `within`. [More below](#a-row-that-is-expected).
@@ -492,6 +492,11 @@ These settings go beside `name`, for each kind of rule:
 | `min_interval` | `0s` | [The least time between two events `raised`](#fewer-events) |
 | `late_rows` | `ignore` | With `count`, `too_often` and `expected` count [rows that arrive late](#rows-that-come-too-often), too |
 | `settle` | twice `buffer.max_age` | How long the clock [waits for rows that are on their way](#a-row-that-is-expected) |
+| `while` | | [A condition on another series](#only-while-another-series-allows-it), without which the rule doesn’t look |
+| `enabled` | `true` | `false` turns the rule off, and clears its open events |
+| `target`, `params` | | Text, and a map of values, that go into the events as they are: for the program that acts on them |
+| `settings_only` | `false` | The rule applies only where there is [a setting](#limits-for-some-of-the-series) for it |
+| `on_change` | `continue` | With `restart`, the rule begins anew [when its limits change](#rules-that-change-while-the-pipeline-runs) |
 
 ### Groups of series
 
@@ -571,6 +576,161 @@ rules:
 
 Nothing is left out. What is found within the hour is raised as one event when the hour is over, with `reason` `delay`. `periods` says how many incidents it stands for, and `since` and `until` when the first began and the last ended. If the last one has ended, a `cleared` follows at once. The `cleared` of an event that was raised never has to wait.
 
+### Only while another series allows it
+
+The pressure of a pump is low when it is off, and that is no reason for an event:
+
+```yaml
+rules:
+  - name: low-pressure
+    where: tag = 'pressure'
+    while:
+      per: [site, pump]
+      where: tag = 'running'
+      when: value = 1
+    range: { column: value, min: 2 }
+```
+
+`while` finds the newest row for which its own `where` is true, among the series with the same `site` and `pump`. If `when` is true for that row, the rule looks. If it isn’t, the rule leaves its own rows out, and the next one clears an open event, with `reason` `while`. As long as there is no such row, nothing is raised or cleared. `missing_data` compares both with the clock, and needs no row for that. For `expected`, only `start` needs the condition.
+
+Which row is the newest goes by the order in which rows arrive, like all of [what a rule looks at](#which-rows-are-looked-at). `per` can’t name a column that the rule’s own `per` leaves out.
+
+### Limits for some of the series
+
+`rule_engine.settings` gives a rule other limits for some of its series:
+
+```yaml
+rules:
+  - name: overheated
+    severity: warning
+    range: { column: value, max: 80 }
+
+rule_engine:
+  settings:
+    - rule: overheated
+      for: [{ device: p-17 }, { device: { like: 't-%' } }]
+      limits: { max: 95, for: 1m }
+    - rule: overheated
+      key: critical
+      for: [{ site: north }]
+      limits: { max: 120 }
+      severity: critical
+```
+
+- **`for`** lists series, or [groups](#groups-of-series), by columns of the series key: by the exact value, or with `like`, where `%` stands for any text and `_` for one character. An entry with several columns needs all of them to match. Each series has its own progress and its own events.
+- **`limits`** has the limits and times to replace, by the names that they have in the rule. The column and the conditions stay as they are.
+- `enabled`, `severity`, `target`, `params`, `min_interval`, and `settle` can be replaced, too.
+- **Without a `key`**, a setting takes the place of the rule’s own limits. **With one**, it applies beside them: a device in `north` with 130 degrees has two events, and the second one has `critical` in its column `setting`.
+- **If several settings with the same key match a series,** one with exact values comes before one with `like`, then the one that names more columns, then the one with the longest pattern, and then the one that comes first.
+
+A setting for a rule, a column, or a limit that doesn’t exist is an error when the pipeline opens.
+
+### Series that never sent anything
+
+`missing_data` knows a series from its rows. One that was installed and never sent any has to be named, with all columns of the series key:
+
+```yaml
+rule_engine:
+  series:
+    - { site: north, device: p-99 }
+  retired:
+    - { device: p-03 }
+```
+
+It is overdue when `after` has passed since a pipeline first saw it in the list. The event has the `reason` `never_sent`, and that time as `since`. A rule with `never_sent: false` leaves such series out.
+
+`retired` takes the same entries as [`for`](#limits-for-some-of-the-series). No rule looks at these series any more, and their open events are cleared. The event of a group is cleared once all of its series are retired.
+
+### Rules that change while the pipeline runs
+
+Rules, settings, `series`, and `retired` can also come from **rule sets**: JSON documents that a program stores in the lake. Every process that runs the pipeline goes by them, without a restart.
+
+```json
+{
+  "rules": [
+    { "name": "stuck", "flatline": { "column": "value", "for": "1h" } }
+  ],
+  "settings": [
+    { "rule": "overheated", "for": [{ "device": "p-21" }], "limits": { "max": 90 } }
+  ],
+  "series": [{ "site": "north", "device": "p-100" }],
+  "retired": []
+}
+```
+
+There are three ways to store it, here as `north`:
+
+```bash
+timelake-ingest rules replace pipeline.yaml north north.json
+```
+
+```rust
+let sets = pipeline.rule_sets();
+let done = sets.replace("north", serde_json::from_str(&json)?).await?;
+```
+
+```bash
+curl -X PUT http://127.0.0.1:9465/rule-sets/north \
+  -H "Authorization: Bearer $RULES_TOKEN" -d @north.json
+```
+
+HTTP needs an address and a token of its own, since whoever sends data shouldn’t be able to change rules. A blank token, or that of an input, is an error:
+
+```yaml
+rule_engine:
+  look_every: 5s
+  http:
+    listen: 127.0.0.1:9465
+    token: ${RULES_TOKEN}
+```
+
+- **`rules show`** lists the names and versions, and what can’t be used. With HTTP, it is `GET /rule-sets`, and `list` and `left_out` in the library. With a name behind the file it shows one rule set, as `GET /rule-sets/north` and `get` do.
+- **`rules replace`** (`PUT`, `replace`) stores all of a rule set. The same content again changes nothing.
+- **`rules change`** (`PATCH`, `change`) adds or replaces single rules and settings, and takes away what `remove` names.
+- **`rules remove`** (`DELETE`, `remove`) takes the rule set away.
+
+`change` is for one rule or one limit. Of two programs that change a rule set at the same time, neither loses anything:
+
+```json
+{
+  "remove": { "rules": ["stuck"], "retired": [{ "device": "p-03" }] },
+  "settings": [
+    { "rule": "overheated", "for": [{ "device": "p-21" }], "limits": { "max": 92 } }
+  ]
+}
+```
+
+**When it counts.** Processes look for changes every `look_every`, with one listing: 5 s by default if the pipeline has a rule or `http` when it opens, and never otherwise. A process that takes the change itself has it at once. One that finds that another process already went by a newer rule set reads it first, so no change is undone.
+
+**What a change does:**
+
+- A rule goes on with what it remembers when its limits change. The newest row of each series is judged at once with the new ones. So an event that is raised stays the same event if the row is still over the new limit, and is cleared if it isn’t, with `reason` `change`. With `on_change: restart`, the rule begins anew.
+- Another column, condition, `per`, `while`, or kind of rule always makes it begin anew.
+- A new rule judges the newest row of each series at once, too. With [`while`](#only-while-another-series-allows-it), it begins with the next row of the other series if the pipeline’s rules have never seen one. If no rule looked at rows before and the source has [parts](#what-the-rules-remember), it begins with the next row of each series.
+- If a rule or a setting goes away or is turned off, its open events are cleared.
+- `severity`, `target`, and `params` count from the next event on, and `min_interval` and `settle` at once.
+
+**The YAML file is a rule set, too,** with the name `_file`. It is stored each time a pipeline opens. So if processes have different files, the one that opened last decides for all of them. If two rule sets have a rule of one name, that in the file counts, and otherwise the one whose rule set comes first in the alphabet. Settings can be about rules of any rule set.
+
+**What can’t be used is left out**, and the rest counts: a rule for a column that the table doesn’t have, or a setting for a rule that isn’t there yet. The answer to the change lists it with the reason, and so do the log and `rules show`. `stats().failing_rules` has the rule until then. A mistake in the YAML file is an error when the pipeline opens, unless the rule works with columns that the table had before: then another program has changed the table, and rows matter more than one rule. Open events of such a rule stay open, and it looks at the rows that come once it can be used.
+
+**A setting that can’t be used** isn’t replaced by the rule’s own limits: the rule doesn’t look at its series until the setting is corrected, and open events stay open. **A rule set that can’t be read**, because its file is damaged or a newer Timelake wrote it, ends nothing either. A pipeline that runs goes on with the version it knows, and one that starts leaves the rule set out, as if its files were gone: its rules and settings don’t apply until it can be read.
+
+**Where they are:** in `_timelake/ingest/<namespace>.<table>/<pipeline>/rule-sets/`, at the top of the lake. The credentials of the pipeline, and of whoever changes rules, have to allow reading, writing, listing, and deleting there. Dropping the table leaves its rule sets, and they count for a table that is created again under its name. If the table is gone for good, delete the folder by hand.
+
+**If the files of a rule set are gone,** a pipeline that runs goes on with the rules it knows. One that starts leaves them out, but their open events stay open. `stats().failing_rules` has the rule set until its files are back, or until you store it again or `rules remove` it. To make a pipeline refuse to start without some rule sets, name them:
+
+```yaml
+rule_engine:
+  rule_sets: [north, south]
+```
+
+**Only give the token to programs you trust.** A condition can use every SQL function, also one that makes a very long text, such as `repeat('x', 2000000000)`, and that takes memory [outside of the limits](https://github.com/polythings/timelake/issues/595).
+
+**Rule sets have no secrets.** They are stored in the lake, and `params` go into every event. So `${NAME}` is an error in rules and settings, also in the YAML file.
+
+A change stores its whole rule set again. If a program manages many settings, several rule sets, such as one for each site, keep that small.
+
 ### Which rows are looked at
 
 A rule looks at the rows of a series in the order they arrive, and only at those that are newer than every row of the series before them. **A row that arrives late is stored, but raises and clears nothing,** unless the rule has [`late_rows: count`](#rows-that-come-too-often), and neither does a correction of a row that they have looked at. So send the rows of a series in the order of their times. Rows more than one hour ahead of the clock are left out too, or a device with a wrong clock could silence its rules until that time has come. `stats().rule_skips` counts both. Rows that another program writes to the table aren’t looked at, except by `missing_data`.
@@ -598,13 +758,15 @@ Events go to `<table>_events`, or to `outputs.events.table`. The table is create
 | `rows` | How many rows the rule counted. Null for `missing_data` and `expected` |
 | `periods` | How many incidents the event stands for: 1, or more with [`min_interval`](#fewer-events) |
 | `value` | The value in the rule’s `column` |
-| `reason` | `rows` if a row shows it, `overdue` if a time was over, `aborted` for a row with `abort`, `delay` after `min_interval`, and `forgotten` if the series [is forgotten](#what-the-rules-remember) |
-| `severity`, `message` | From the rule, and what happened in words |
+| `reason` | `rows` if a row shows it, `overdue` if a time was over, `aborted` for a row with `abort`, `delay` after `min_interval`, `never_sent` for a series [without any row](#series-that-never-sent-anything), `while` if [another series](#only-while-another-series-allows-it) ended it, `change` if [a change of the rules](#rules-that-change-while-the-pipeline-runs) did, and `forgotten` if the series [is forgotten](#what-the-rules-remember) |
+| `severity`, `target`, `params` | From the rule or the setting. `params` is JSON |
+| `setting` | The `key` of the [setting](#limits-for-some-of-the-series), if it has one |
+| `rule_version` | The rule set and version that the rule comes from, such as `north/v3`, and with a comma those of its setting. Null for the YAML file. If a change of the rules decides about older rows, it is the new version |
+| `message` | What happened in words |
 | `id` | A UUID that is different for each event |
 | `incident` | A UUID that `raised` and `cleared` have in common |
 | `pipeline`, `source` | The pipeline’s name, and the table that the rows are in |
 | `part`, `seq` | The [part of the source](#what-the-rules-remember), and a number that is higher for each later event of the part |
-| `target`, `params`, `setting` | Null, for what [comes later](https://github.com/polythings/timelake/issues/484) |
 
 The incidents that are open now:
 
@@ -647,7 +809,7 @@ For example, a pipeline that gets rows all the time and commits them every 10 se
 
 - **Several processes can take the rows of one source**, for example behind a load balancer. They share the files, and every incident is raised once and cleared once, also if one of them ends or is held up. Only one of them can store the next file. The others read it and look at their rows again, so each flush waits for those of the other processes: more processes make the service safer, not faster. If another process has already stored a newer row of a series, a row is late and [raises nothing](#rules).
 - **To share the work**, give each process a part of the source with files of its own: name it with `Batch::with_partition`, for example the Kafka partition, and send all rows of a series through one part. Without a name, the part is `_all`, also for every batch that comes by [HTTP](#http).
-- **A rule or a pipeline that is renamed begins anew**, and doesn’t clear what was raised under the old name. What a rule remembers is deleted when the rule is.
+- **A rule that is renamed begins anew**, and what was raised under the old name is cleared. A pipeline that is renamed begins anew too, and clears nothing.
 - **Dropping the table deletes what the pipelines keep for it.** A table that is created again under the name begins anew, also if whoever dropped the old one left its files there. A pipeline that still runs for the old table doesn’t change what is kept for the new one.
 - **Over `limits.max_rule_series`**, the series with the oldest rows are forgotten, those with an open event last. Such an event is cleared, with `reason` `forgotten`. A series that isn’t known counts from its first row that is later than all that was forgotten. `stats().rule_series_forgotten` counts them.
 - **If a rule fails on a commit**, for example because a computation needs too much memory, it is tried three times. Then the other rules go on, and the batches are acknowledged. The rule tries the commit again before it looks at later ones, with each of the next five commits or every 10 seconds, so its events come late and none is missing. After that, it goes on without the commit. A pipeline looks at such commits again once after it has started, and `timelake-ingest rules retry pipeline.yaml` does so at any time. Rows that are older than what the rule has seen of their series by then don’t count, unless it has `late_rows: count`. `stats().rule_skipped_commits` stays above 0 until then. The state remembers up to 100 such commits and keeps their rows, each in a file with all rows of the commit, so it can get as large as a commit. A rule that you have changed since looks at them as it is then. Meanwhile the rule is one of `stats().failing_rules`. `--forget` gives up those that the rule still fails on: their rows are deleted from what the rules keep, not from the table, and counted in `stats().rule_skips`. So are the rows of commits beyond 100. If you run it beside a pipeline, that one’s count follows within two minutes. While a rule goes on without a commit, it raises no event that a row in it could deny.

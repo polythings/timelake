@@ -159,7 +159,7 @@ struct Process {
 impl Process {
     async fn start(served: &Served, config: Config, decoder: Option<Counts>) -> Self {
         let inputs = config.inputs.clone();
-        let pipeline = Pipeline::open(config).await.unwrap();
+        let pipeline = Box::pin(Pipeline::open(config)).await.unwrap();
         let [InputConfig::Kinesis(kinesis), ..] = &inputs[..] else { panic!("{inputs:?}") };
         let mut reader = KinesisReader::new(&pipeline, kinesis.clone()).unwrap();
         let api = Api::new("plant", Some("eu-west-1"), kinesis.endpoint.as_deref()).unwrap();

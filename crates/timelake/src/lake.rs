@@ -22,6 +22,8 @@ use iceberg::spec::{
     UnboundPartitionSpec,
 };
 
+use timelake_format::name::is_reserved;
+
 use crate::TableName;
 use crate::alter::property_key;
 use crate::cache::{Caches, MetadataCacheStats, MetadataFile, Seen};
@@ -176,13 +178,14 @@ impl Lake {
         table_location(&self.inner.root, name)
     }
 
-    /// Namespaces in the warehouse, sorted.
+    /// Namespaces in the warehouse, sorted, without those that Timelake keeps for itself.
     pub async fn namespaces(&self) -> Result<Vec<String>> {
         let mut v = if self.storage().can_list() {
             self.storage().list_dirs(&self.inner.root).await?
         } else {
             self.indexed_tables().await?.into_iter().map(|t| t.namespace().to_string()).collect()
         };
+        v.retain(|namespace| !is_reserved(namespace));
         v.sort();
         v.dedup();
         Ok(v)

@@ -28,7 +28,7 @@ use timelake_format::layout::ingest_dir;
 use tokio::sync::OwnedMutexGuard;
 
 use super::events::batch_id;
-use super::state::State;
+use super::state::{State, Whole};
 use crate::destination::AppendError;
 use crate::numbered::{Numbered, Version, number};
 use crate::stats::{Counters, add};
@@ -44,6 +44,17 @@ const ROWS_EXTENSION: &str = ".arrows";
 pub(super) trait EventLog: std::fmt::Debug + Send + Sync {
     /// Appends `rows` as one commit. The same `id` again writes nothing, and returns `false`.
     async fn append(&self, id: &str, rows: &[RecordBatch]) -> Result<bool, AppendError>;
+}
+
+/// For whoever only reads.
+#[derive(Debug)]
+struct NoLog;
+
+#[async_trait]
+impl EventLog for NoLog {
+    async fn append(&self, _: &str, _: &[RecordBatch]) -> Result<bool, AppendError> {
+        Ok(false)
+    }
 }
 
 /// The state of one part, and the file it was read from or written to.
@@ -114,6 +125,16 @@ impl Journal {
     /// Whether this is the journal for `table`, and not for one that had its name before.
     pub(super) fn is_for(&self, table: &Table) -> bool {
         self.table == table.metadata().uuid().to_string()
+    }
+
+    /// What the states of all parts have that isn't about a series, without doing anything with their events.
+    pub(super) async fn wholes(table: &Table, pipeline: &str) -> Result<Vec<Whole>, AppendError> {
+        let journal = Self::of(table, pipeline, Arc::new(NoLog), Arc::default())?;
+        let mut wholes = vec![];
+        for part in journal.parts().await?.into_keys() {
+            wholes.push(journal.newest(&part).await?.state.whole);
+        }
+        Ok(wholes)
     }
 
     fn files(&self, part: &str) -> Numbered {

@@ -28,7 +28,7 @@ use crate::memory::{Budget, compact, held};
 use crate::payload::{Batch, Message};
 use crate::receipt::Reply;
 use crate::room::Room;
-use crate::rules::Rules;
+use crate::rules::{Opening, Rules};
 use crate::slices::Slices;
 use crate::stats::{Counters, add};
 use crate::target::{Inserted, Target};
@@ -58,7 +58,7 @@ pub(crate) struct Steps {
 
 impl Steps {
     pub(crate) async fn new(lake: Lake, config: Config, counters: Arc<Counters>, table: &Table) -> Result<Self> {
-        let current = Preparer::new(&lake, &config, &counters, table).await?;
+        let current = Preparer::new(&lake, &config, &counters, table, Opening::First).await?;
         Ok(Self { lake, config, counters, current: RwLock::new(Arc::new(current)) })
     }
 
@@ -68,7 +68,7 @@ impl Steps {
 
     /// The rules for the schema `table` has, while batches are still read into the one that it had.
     pub(crate) async fn rules_on(&self, table: &Table) -> Result<Option<Arc<Rules>>, AppendError> {
-        let rules = Rules::new(&self.lake, &self.config, &self.counters, table).await;
+        let rules = Rules::new(&self.lake, &self.config, &self.counters, table, Opening::Again).await;
         rules.map(|rules| rules.map(Arc::new)).map_err(|e| match e {
             Error::Engine(e) => AppendError::Retry(e),
             e => AppendError::Never(e.to_string()),
@@ -84,7 +84,7 @@ impl Steps {
         }
         let mut retry = self.counters.retry("read the lake for the table's new schema");
         let preparer = loop {
-            match Preparer::new(&self.lake, &self.config, &self.counters, table).await {
+            match Preparer::new(&self.lake, &self.config, &self.counters, table, Opening::Again).await {
                 Ok(preparer) => break preparer,
                 Err(Error::Config(why)) => return Err(format!("the schema of {} changed: {why}", table.name())),
                 Err(e) => retry.after(e.to_string()).await,
@@ -128,7 +128,13 @@ struct Prepared {
 impl Preparer {
     /// The steps for `table`, tried on no rows first: a missing column or a query that can't run is
     /// a mistake in the configuration ([`Error::Config`]), not in every record.
-    async fn new(lake: &Lake, config: &Config, counters: &Arc<Counters>, table: &Table) -> Result<Self> {
+    async fn new(
+        lake: &Lake,
+        config: &Config,
+        counters: &Arc<Counters>,
+        table: &Table,
+        opening: Opening,
+    ) -> Result<Self> {
         let push = [InputConfig::Push(PushConfig::default())];
         let inputs = if config.inputs.is_empty() { &push[..] } else { &config.inputs };
         let transform = (!config.processors.is_empty()).then(|| Transform::new(lake, &config.processors));
@@ -160,7 +166,7 @@ impl Preparer {
             sources,
             transform,
             target,
-            rules: Rules::new(lake, config, counters, table).await?.map(Arc::new),
+            rules: Rules::new(lake, config, counters, table, opening).await?.map(Arc::new),
             max_bad_records: config.limits.max_bad_records,
             counters: counters.clone(),
         })
@@ -401,7 +407,9 @@ mod tests {
         let table = lake.create_table("iot.r", &schema, TableOptions::default()).await.unwrap();
         let yaml = format!("name: p\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}");
         let counters = Arc::<Counters>::default();
-        let preparer = Preparer::new(&lake, &Config::from_yaml(&yaml).unwrap(), &counters, &table).await.unwrap();
+        let preparer =
+            Preparer::new(&lake, &Config::from_yaml(&yaml).unwrap(), &counters, &table, Opening::First).await;
+        let preparer = preparer.unwrap();
 
         let messages = [Message::new(Payload::Ndjson("{}\n{}".into()))];
         let origin = Origin { input: "push".into(), ..Origin::default() };

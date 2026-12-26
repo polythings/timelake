@@ -173,7 +173,7 @@ async fn look(kind: &Kind, journal: &Journal, rows: &[Row], second: i64) {
 }
 
 fn fail(kind: &Kind, rule: usize, times: u32) {
-    kind.rules.readings[rule].failures.store(times, Ordering::SeqCst);
+    kind.rules.in_force().readings[rule].failures.store(times, Ordering::SeqCst);
 }
 
 const HIGH: &str = "{name: high, range: {column: value, max: 80}}";
@@ -447,7 +447,8 @@ async fn passes(seeds: std::ops::Range<u64>) {
             let end = (done + rng.random_range(1..8)).min(rows.len());
             let from = if rng.random_bool(0.3) { rng.random_range(0..=done) } else { done };
             let at = usize::from(rng.random_bool(0.3));
-            let passed = |kind: &Kind| kind.rules.readings.iter().all(|r| r.failures.load(Ordering::SeqCst) == 0);
+            let passed =
+                |kind: &Kind| kind.rules.in_force().readings.iter().all(|r| r.failures.load(Ordering::SeqCst) == 0);
             if left(&journals[at]).await == 0 && kinds.iter().all(passed) && rng.random_bool(0.4) {
                 for rule in 0..KINDS.len() {
                     if rng.random_bool(0.3) {
@@ -489,17 +490,17 @@ async fn passes(seeds: std::ops::Range<u64>) {
 
 #[tokio::test]
 async fn failures_that_pass_change_nothing_a() {
-    passes(0..60).await;
+    Box::pin(passes(0..60)).await;
 }
 
 #[tokio::test]
 async fn failures_that_pass_change_nothing_b() {
-    passes(1_000..1_060).await;
+    Box::pin(passes(1_000..1_060)).await;
 }
 
 #[tokio::test]
 async fn failures_that_pass_change_nothing_c() {
-    passes(2_000..2_060).await;
+    Box::pin(passes(2_000..2_060)).await;
 }
 
 /// A rule never gets over one commit. The later ones are looked at once each: the events are those without that commit.
@@ -639,12 +640,12 @@ async fn both(seeds: std::ops::Range<u64>, again: bool) {
 
 #[tokio::test]
 async fn two_processes_at_once_change_nothing_a() {
-    both(0..60, false).await;
+    Box::pin(both(0..60, false)).await;
 }
 
 #[tokio::test]
 async fn two_processes_at_once_change_nothing_b() {
-    both(500..560, false).await;
+    Box::pin(both(500..560, false)).await;
 }
 
 /// Whatever is forgotten, late, or looked at again: no two events have one id, and those of an incident belong together.
@@ -803,7 +804,7 @@ async fn a_clock_that_was_ahead_leaves_time_to_arrive() {
 
 #[tokio::test]
 async fn two_processes_and_a_store_that_asks_twice_change_nothing() {
-    both(0..60, true).await;
+    Box::pin(both(0..60, true)).await;
 }
 
 /// 101 commits of another site that the rule failed on, and looked at again, but for the one there was no place for.

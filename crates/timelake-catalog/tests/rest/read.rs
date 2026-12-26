@@ -39,6 +39,8 @@ async fn namespaces_are_the_warehouses_directories() {
     let lake = warehouse.lake();
     lake.create_table("lab.s", &schema(), options()).await.unwrap();
     fs::create_dir(warehouse.dir.path().join("not a namespace")).unwrap();
+    // Timelake keeps there what isn't a table's.
+    fs::create_dir_all(warehouse.dir.path().join("_timelake/ingest/iot.r")).unwrap();
     let client = warehouse.client();
     assert_eq!(client.get("/v1/namespaces").await, (200, json!({"namespaces": [["iot"], ["lab"]]})));
     assert_eq!(client.get("/v1/namespaces/lab").await, (200, json!({"namespace": ["lab"], "properties": {}})));
@@ -56,7 +58,7 @@ async fn namespaces_are_the_warehouses_directories() {
 async fn names_no_table_can_have_are_not_found() {
     let (warehouse, _) = Warehouse::new().await;
     let client = warehouse.client();
-    for namespace in ["nope", "a%1Fb", "%2E%2E", "iot%2Fr", "..%2F..", "not%20a%20namespace"] {
+    for namespace in ["nope", "a%1Fb", "%2E%2E", "iot%2Fr", "..%2F..", "not%20a%20namespace", "_timelake"] {
         for path in [format!("/v1/namespaces/{namespace}"), format!("/v1/namespaces/{namespace}/tables")] {
             let (status, answer) = client.get(&path).await;
             assert_eq!((status, error(&answer)), (404, "NoSuchNamespaceException"), "{path}: {answer}");

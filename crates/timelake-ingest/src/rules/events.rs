@@ -17,9 +17,8 @@ use super::journal::EventLog;
 use super::located::{values_of, widest};
 use super::state::Whole;
 use super::telling::Told;
-use crate::config::{
-    ExpectedRule, FlatlineRule, MissingRule, RangeRule, RateRule, RuleConfig, RuleKind, SqlRule, TooOftenRule,
-};
+use super::variant::{Variant, Which};
+use crate::config::{ExpectedRule, FlatlineRule, MissingRule, RangeRule, RateRule, RuleKind, SqlRule, TooOftenRule};
 use crate::destination::AppendError;
 use crate::error::Result;
 use crate::side_table::{Needs, SideTable};
@@ -31,36 +30,42 @@ const FIRST: &str = "time:timestamptz, rule:string, state:string";
 /// The columns after the series key's. Those that nothing fills yet are here too, since a table can't get more of them.
 const LAST: &str = "since:timestamptz, until:timestamptz, rows:long, periods:long, value:double, reason:string, \
                     severity:string, message:string, target:string, params:string, id:string, incident:string, \
-                    pipeline:string, source:string, setting:string, part:string, seq:long";
+                    pipeline:string, source:string, setting:string, rule_version:string, part:string, seq:long";
 /// Those of them that an event can be without.
-const OPTIONAL: [&str; 6] = ["rows", "value", "severity", "target", "params", "setting"];
+const OPTIONAL: [&str; 7] = ["rows", "value", "severity", "target", "params", "setting", "rule_version"];
 
 /// What the ids of events are made in: a UUID of version 5 needs a namespace.
 pub(super) const NAMESPACE: Uuid = Uuid::from_u128(0x5f0c_8f0e_3b0d_5c39_9a55_6d2b_71c4_e8a1);
 
 /// What a rule says about a series or group.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(super) struct Event {
-    /// The rule's position in the configuration.
-    pub rule: usize,
+    pub which: Which,
+    /// The rule with the limits that it has for this series or group. `None` if it is gone.
+    pub variant: Option<Arc<Variant>>,
     /// The name of the series or group.
     pub name: Arc<str>,
     pub told: Told,
 }
 
+impl Event {
+    pub(super) fn of(variant: &Arc<Variant>, name: &Arc<str>, told: Told) -> Self {
+        Self { which: variant.which.clone(), variant: Some(variant.clone()), name: name.clone(), told }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Events {
     table: Arc<SideTable>,
-    schema: SchemaRef,
+    pub schema: SchemaRef,
     /// The columns of the series key with the names they have in the source, and the types they have here.
     keys: SchemaRef,
     pipeline: String,
     source: String,
-    rules: Vec<RuleConfig>,
 }
 
 impl Events {
-    /// The events of `rules` about `source`, whose series key has the columns `keys`, in the table
+    /// The events of rules about `source`, whose series key has the columns `keys`, in the table
     /// `name`.
     pub(super) fn new(
         lake: Lake,
@@ -68,7 +73,6 @@ impl Events {
         counters: &Counters,
         source: &TableName,
         keys: &[FieldRef],
-        rules: &[RuleConfig],
     ) -> Result<Self> {
         let (first, last) = (timelake::parse_schema(FIRST)?, timelake::parse_schema(LAST)?);
         let own: Vec<_> = first.fields().iter().chain(last.fields()).cloned().collect();
@@ -95,7 +99,7 @@ impl Events {
             optional: texts(&OPTIONAL).into_iter().chain(names()).collect(),
             options: TableOptions {
                 time_column: Some("time".into()),
-                series_key: texts(&["pipeline", "source", "rule", "setting"])
+                series_key: texts(&["pipeline", "source", "part", "rule", "setting"])
                     .into_iter()
                     .chain(names())
                     .chain(["state".into()])
@@ -109,14 +113,8 @@ impl Events {
             dedup: "an event written again would be in it twice, or would replace another one",
         };
         let table = Arc::new(SideTable::new(lake, name, needs, counters.maintenance.clone()));
-        Ok(Self {
-            table,
-            schema,
-            keys: of_source,
-            pipeline: counters.pipeline.clone(),
-            source: source.to_string(),
-            rules: rules.to_vec(),
-        })
+        let pipeline = counters.pipeline.clone();
+        Ok(Self { table, schema, keys: of_source, pipeline, source: source.to_string() })
     }
 
     /// Creates the table if it isn't there, and errs if it can't take the events. Not only when there is one:
@@ -131,14 +129,13 @@ impl Events {
     }
 
     /// The id of each event, and that of its incident. They depend only on what the event is about,
-    /// so one that is found again has the same ids.
-    fn ids(&self, events: &[Event]) -> Vec<(Uuid, Uuid)> {
-        let id = |Event { rule, name, told }: &Event| {
-            // Settings for a series don't exist yet.
-            let setting = None::<&str>;
+    /// so one that is found again has the same ids. The `part` is in them since each part has a state of its own, and
+    /// two can tell of one rule, group, and time.
+    fn ids(&self, part: &str, events: &[Event]) -> Vec<(Uuid, Uuid)> {
+        let id = |Event { which, name, told, .. }: &Event| {
             // Not `since`: rows of a group can have the same time, and more than one incident with it.
             let at = told.raised_at;
-            let about = serde_json::json!([self.pipeline, self.source, self.rules[*rule].name, setting, name, at]);
+            let about = serde_json::json!([self.pipeline, self.source, part, which.rule, which.key, name, at]);
             let incident = Uuid::new_v5(&NAMESPACE, about.to_string().as_bytes());
             (Uuid::new_v5(&incident, state(told).as_bytes()), incident)
         };
@@ -156,9 +153,12 @@ impl Events {
         if events.is_empty() {
             return Ok(vec![]);
         }
-        let place = |event: &Event| (event.told.change.time, event.rule, event.name.clone());
+        let place = |event: &Event| {
+            let rule = event.variant.as_ref().map_or(usize::MAX, |variant| variant.place);
+            (event.told.change.time, rule, event.which.clone(), event.name.clone())
+        };
         events.sort_by_cached_key(place);
-        let ids = self.ids(&events);
+        let ids = self.ids(part, &events);
         let timestamp = self.schema.field(0).data_type();
         let time = |f: fn(&Change) -> i64| -> ArrayRef {
             let times = TimestampMicrosecondArray::from_iter_values(events.iter().map(|e| f(&e.told.change)));
@@ -174,7 +174,7 @@ impl Events {
             |f: fn(&Event) -> Option<i64>| -> ArrayRef { Arc::new(events.iter().map(f).collect::<Int64Array>()) };
         let mut columns = vec![
             time(|change| change.time),
-            text(&|e| Some(self.rules[e.rule].name.clone())),
+            text(&|e| Some(e.which.rule.to_string())),
             text(&|e| Some(state(&e.told).into())),
         ];
         columns.extend(values_of(events.iter().map(|event| &*event.name), &self.keys)?);
@@ -186,15 +186,16 @@ impl Events {
             number(|e| Some(e.told.periods)),
             Arc::new(events.iter().map(|e| e.told.value).collect::<Float64Array>()),
             text(&|e| Some(e.told.change.reason.as_str().into())),
-            text(&|e| self.rules[e.rule].severity.clone()),
-            text(&|e| Some(message(&self.rules[e.rule].kind, &e.told))),
-            text(&|_| None),
-            text(&|_| None),
+            text(&|e| e.variant.as_ref()?.severity.clone()),
+            text(&|e| Some(message(e.variant.as_ref().map(|variant| &variant.kind), &e.told))),
+            text(&|e| e.variant.as_ref()?.target.clone()),
+            text(&|e| e.variant.as_ref()?.params.clone()),
             id(|(id, _)| *id),
             id(|(_, incident)| *incident),
             text(&|_| Some(self.pipeline.clone())),
             text(&|_| Some(self.source.clone())),
-            text(&|_| None),
+            text(&|e| e.which.key.as_ref().map(ToString::to_string)),
+            text(&|e| e.variant.as_ref()?.version.clone()),
             text(&|_| Some(part.into())),
             Arc::new(Int64Array::from_iter_values((first..).take(events.len()))),
         ]);
@@ -228,14 +229,17 @@ fn state(told: &Told) -> &'static str {
 }
 
 /// What happened, for people.
-fn message(kind: &RuleKind, told: &Told) -> String {
+fn message(kind: Option<&RuleKind>, told: &Told) -> String {
     let Told { change, value, periods, .. } = told;
     let message = match (change.reason, change.raised) {
         (Reason::Forgotten, _) => "forgotten: nothing is known of it any more".into(),
-        (_, true) => raised(kind, change.reason, value.unwrap_or(f64::NAN)),
+        (Reason::While, _) => "the rule doesn't look now: its condition `while` isn't true".into(),
+        (Reason::Change, false) => "over, since the rule or its setting has changed or is gone".into(),
+        (Reason::NeverSent, _) => "it has never sent a row".into(),
+        (_, true) => kind.map_or_else(String::new, |kind| raised(kind, change.reason, value.unwrap_or(f64::NAN))),
         // What cleared it isn't known any more.
         (Reason::Delay, false) => "over since".into(),
-        (_, false) => cleared(kind, value.unwrap_or(f64::NAN)),
+        (_, false) => kind.map_or_else(String::new, |kind| cleared(kind, value.unwrap_or(f64::NAN))),
     };
     if *periods > 1 { format!("{message}; {periods} times since the last event") } else { message }
 }
@@ -322,22 +326,23 @@ mod tests {
     fn events(pipeline: &str, keys: &str) -> Events {
         let dir = TempDir::new().unwrap();
         let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
-        let rules = "[{name: hot, range: {column: v, min: 0, max: 80}}, {name: hotter, range: {column: v, max: 90}}]";
-        let config = format!("name: p\noutputs: {{table: {{name: iot.r}}}}\nrules: {rules}");
-        let rules = crate::Config::from_yaml(&config).unwrap().rules;
         let (name, source) = ("iot.r_events".parse().unwrap(), "iot.r".parse().unwrap());
         let keys = timelake::parse_schema(keys).unwrap();
-        Events::new(lake, name, &Counters::new(pipeline, 0), &source, keys.fields(), &rules).unwrap()
+        Events::new(lake, name, &Counters::new(pipeline, 0), &source, keys.fields()).unwrap()
+    }
+
+    fn variant(rule: &str) -> Arc<Variant> {
+        let config = format!("name: p\noutputs: {{table: {{name: iot.r}}}}\nrules: [{rule}]");
+        let rule = crate::Config::from_yaml(&config).unwrap().rules.remove(0);
+        Arc::new(Variant::new(&rule, None, 0, 0).unwrap())
     }
 
     /// About the incident of `name` that began at `since`, and was raised 2 µs later if this is its end.
     fn event(name: &str, raised: bool, time: i64, since: i64) -> Event {
         let change = Change { raised, time, since, until: time + 1, rows: Some(4), reason: Reason::Rows };
-        Event {
-            rule: 0,
-            name: name.into(),
-            told: Told { change, value: Some(-2.0), periods: 1, raised_at: if raised { time } else { since + 2 } },
-        }
+        let raised_at = if raised { time } else { since + 2 };
+        let told = Told { change, value: Some(-2.0), periods: 1, raised_at };
+        Event::of(&variant("{name: hot, range: {column: v, min: 0, max: 80}}"), &name.into(), told)
     }
 
     /// A consumer removes what it has seen by the id. So the two events of an incident have
@@ -345,7 +350,7 @@ mod tests {
     #[test]
     fn only_the_same_event_has_the_same_id() {
         let p = events("p", "a:long");
-        let id = |events: &Events, event: &Event| events.ids(std::slice::from_ref(event))[0];
+        let id = |events: &Events, event: &Event| events.ids("_all", std::slice::from_ref(event))[0];
         let first = event("one", true, 5, 3);
         let (raised, incident) = id(&p, &first);
         let (cleared, same_incident) = id(&p, &event("one", false, 9, 3));
@@ -355,7 +360,9 @@ mod tests {
         let mut again = first.clone();
         (again.told.periods, again.told.change.rows, again.told.change.reason) = (2, None, Reason::Delay);
         assert_eq!(id(&p, &again), (raised, incident));
-        for other in [Event { rule: 1, ..first.clone() }, event("two", true, 5, 3), event("one", true, 6, 3)] {
+        let (hotter, high) = (Which::new("hotter", None), Which::new("hot", Some("high")));
+        let others = [hotter, high].map(|which| Event { which, ..first.clone() });
+        for other in others.into_iter().chain([event("two", true, 5, 3), event("one", true, 6, 3)]) {
             assert_ne!(id(&p, &other).1, incident, "{other:?}");
         }
         assert_ne!(id(&events("q", "a:long"), &first).1, incident);
@@ -393,7 +400,7 @@ mod tests {
         let text = |kind: usize, raised, reason, periods| {
             let mut told = event("one", raised, 5, 3).told;
             (told.change.reason, told.periods) = (reason, periods);
-            message(&kinds[kind], &told)
+            message(Some(&kinds[kind]), &told)
         };
         assert_eq!(text(0, true, Reason::Rows, 1), "at least 3 rows within 1m: a = 1");
         assert_eq!(text(0, true, Reason::Delay, 7), "at least 3 rows within 1m: a = 1; 7 times since the last event");

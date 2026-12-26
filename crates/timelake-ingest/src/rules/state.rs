@@ -2,6 +2,7 @@
 //! a row for each series and rule, which is fast to write and can be queried. The events that were
 //! found on the way to this state are in the same file, a row each in a column of their own.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
@@ -29,6 +30,7 @@ use super::check::{Memory, Reading};
 use super::events::NAMESPACE;
 use super::readings::AHEAD;
 use super::telling::{Held, Joined, Open};
+use super::variant::Which;
 use super::waits::Waits;
 
 /// The form it is stored in, in the file's metadata. A new kind of rule adds columns, which are null in
@@ -78,10 +80,35 @@ pub(super) struct Whole {
     pub skipped: Vec<Skipped>,
     /// The commits that no rule can look at again: there was no place for them.
     lost: Vec<Lost>,
+    /// The numbers of the rule sets that this was made with. A process that knows older ones has to read them first.
+    pub rule_sets: BTreeMap<String, u64>,
+    /// For each rule, a hash of all that decides what it finds, its settings included. If it is another one now, the
+    /// newest rows have to be looked at again.
+    pub made: BTreeMap<String, u64>,
 }
 
-/// By rule and series or group: the time of the last event (µs).
-type LastEvents = BTreeMap<Arc<str>, BTreeMap<Arc<str>, i64>>;
+/// By rule, the time of the last event (µs) about a series or group, by the key of the setting, if it is one of those.
+type LastEvents = BTreeMap<Arc<str>, ByName>;
+
+/// A list in JSON, whose objects have no such keys.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "Vec<Last>", into = "Vec<Last>")]
+struct ByName(BTreeMap<(Arc<str>, Option<Arc<str>>), i64>);
+
+/// The name, the key, and the time.
+type Last = (Arc<str>, Option<Arc<str>>, i64);
+
+impl From<Vec<Last>> for ByName {
+    fn from(all: Vec<Last>) -> Self {
+        Self(all.into_iter().map(|(name, key, time)| ((name, key), time)).collect())
+    }
+}
+
+impl From<ByName> for Vec<Last> {
+    fn from(all: ByName) -> Self {
+        all.0.into_iter().map(|((name, key), time)| (name, key, time)).collect()
+    }
+}
 
 /// Commits that a rule failed on and never looks at.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -144,25 +171,25 @@ impl Whole {
     }
 
     /// The time of the last event of `rule` about a series or group that was forgotten, if a new one could have the same.
-    pub(super) fn told(&self, is_group: bool, rule: &Arc<str>, name: &Arc<str>) -> Option<i64> {
+    pub(super) fn told(&self, is_group: bool, which: &Which, name: &Arc<str>) -> Option<i64> {
         let of = usize::from(is_group);
-        let own = self.told[of].get(rule).and_then(|times| times.get(name));
-        own.or_else(|| self.told_others[of].get(rule)).copied()
+        let own = self.told[of].get(&which.rule).and_then(|times| times.0.get(&(name.clone(), which.key.clone())));
+        own.or_else(|| self.told_others[of].get(&which.rule)).copied()
     }
 
     /// Remembers the time of the last event of what `memory` was about. If it comes back, its next event has to be later,
     /// or it could have the same id. [`Self::limit_told`] has to follow.
-    pub(super) fn remember_told(&mut self, is_group: bool, rule: &Arc<str>, name: &Arc<str>, memory: &Memory) {
+    pub(super) fn remember_told(&mut self, is_group: bool, which: &Which, name: &Arc<str>, memory: &Memory) {
         let Some(time) = memory.newest_event else { return };
-        let times = self.told[usize::from(is_group)].entry(rule.clone()).or_default();
-        let newest = times.entry(name.clone()).or_insert(time);
+        let times = self.told[usize::from(is_group)].entry(which.rule.clone()).or_default();
+        let newest = times.0.entry((name.clone(), which.key.clone())).or_insert(time);
         *newest = time.max(*newest);
     }
 
     /// Remembers only the latest one of the oldest of these times beyond a limit.
     pub(super) fn limit_told(&mut self) {
         for (told, others) in self.told.iter_mut().zip(&mut self.told_others) {
-            for (rule, times) in told {
+            for (rule, ByName(times)) in told {
                 let extra = times.len().saturating_sub(MOST_TOLD);
                 if extra == 0 {
                     continue;
@@ -210,8 +237,10 @@ impl Whole {
         self.skipped.push(skipped);
     }
 
-    /// Remembers that a look failed in which rules looked at commits again. Any of these can be the reason.
-    pub(super) fn all_failed_again(&mut self, reason: &str) {
+    /// Remembers that a look failed in which rules looked at commits again. Any of these can be the reason. Returns the
+    /// rules that go on without one from now on, with `None` for all at once.
+    pub(super) fn all_failed_again(&mut self, reason: &str) -> Vec<Option<Arc<str>>> {
+        let waited: Vec<_> = self.skipped.iter().map(Skipped::waits).collect();
         for skipped in self.skipped.iter_mut().filter(|skipped| skipped.waits()) {
             skipped.tries += 1;
             skipped.reason = reason.into();
@@ -220,6 +249,8 @@ impl Whole {
         if self.skipped.iter().any(|skipped| skipped.tries == LOOKS) {
             self.skipped.iter_mut().for_each(|skipped| skipped.tries = LOOKS);
         }
+        let given_up = self.skipped.iter().zip(waited).filter(|(skipped, waited)| *waited && !skipped.waits());
+        given_up.map(|(skipped, _)| skipped.rule.clone()).collect()
     }
 
     /// Remembers that `rule` has looked at something else after the commits that it goes on without.
@@ -369,8 +400,8 @@ impl Skipped {
 pub(super) struct Series {
     /// The time of the newest row the rules have looked at (µs). Of a series, they look at later ones only.
     pub last: i64,
-    /// By the rule's name, for those that remember something.
-    pub rules: BTreeMap<Arc<str>, Memory>,
+    /// For those that remember something.
+    pub rules: BTreeMap<Which, Memory>,
     /// For a rule that has missed the newest rows: the time of the newest one that it has looked at, or `i64::MIN`. Of
     /// a group, `i64::MIN` also says that the rule never looks at them.
     pub behind: BTreeMap<Arc<str>, i64>,
@@ -380,6 +411,16 @@ impl Series {
     /// The time of the newest row that `rule` has looked at.
     pub(super) fn last_of(&self, rule: &str) -> i64 {
         self.behind.get(rule).copied().unwrap_or(self.last)
+    }
+
+    /// Whether there is something that `rule` remembers.
+    pub(super) fn remembers(&self, rule: &str) -> bool {
+        self.rules.keys().any(|which| *which.rule == *rule && !which.is_while)
+    }
+
+    /// What `rule` remembers, with its own limits and with those of settings.
+    pub(super) fn of_rule<'a>(&'a mut self, rule: &'a str) -> impl Iterator<Item = (&'a Which, &'a mut Memory)> {
+        self.rules.iter_mut().filter(move |(which, _)| *which.rule == *rule && !which.is_while)
     }
 
     fn has_raised(&self) -> bool {
@@ -405,17 +446,24 @@ impl State {
         if groups { &mut self.groups } else { &mut self.series }
     }
 
-    /// Forgets the rules that aren't in `names`.
-    pub(super) fn keep_rules(&mut self, names: &HashSet<Arc<str>>) {
+    /// Forgets the rules that aren't `there`, apart from their memories.
+    pub(super) fn keep_rules(&mut self, there: impl Fn(&Arc<str>) -> bool) {
         for series in self.series.values_mut().chain(self.groups.values_mut()) {
-            series.rules.retain(|name, _| names.contains(name));
-            series.behind.retain(|name, _| names.contains(name));
+            series.behind.retain(|rule, _| there(rule));
         }
-        self.groups.retain(|_, group| !group.rules.is_empty());
-        self.whole.skipped.retain(|skipped| skipped.rule.as_ref().is_none_or(|rule| names.contains(rule)));
-        self.whole.lost.retain(|lost| lost.rule.as_ref().is_none_or(|rule| names.contains(rule)));
-        self.whole.told.iter_mut().for_each(|told| told.retain(|rule, _| names.contains(rule)));
-        self.whole.told_others.iter_mut().for_each(|others| others.retain(|rule, _| names.contains(rule)));
+        self.whole.skipped.retain(|skipped| skipped.rule.as_ref().is_none_or(&there));
+        self.whole.lost.retain(|lost| lost.rule.as_ref().is_none_or(&there));
+        for (told, others) in self.whole.told.iter_mut().zip(&mut self.whole.told_others) {
+            // It can come back, and one time for all is enough for that.
+            for (rule, ByName(times)) in told.extract_if(.., |rule, _| !there(rule)) {
+                let latest = times.into_values().chain(others.get(&rule).copied()).max();
+                others.extend(latest.map(|latest| (rule, latest)));
+            }
+            while others.len() > MOST_TOLD {
+                let oldest = others.iter().min_by_key(|(_, time)| **time).map(|(rule, _)| rule.clone());
+                oldest.map(|rule| others.remove(&rule));
+            }
+        }
     }
 
     /// Puts right how far rules have come that have nothing to look at again.
@@ -438,6 +486,15 @@ impl State {
             if rule.is_none_or(|rule| rule == other) {
                 *last = i64::MIN;
             }
+        }
+        self.forget_while(rule);
+    }
+
+    /// Forgets what the condition of another series was for `rule`, or for all of them: a row that it goes on without
+    /// can have said something else.
+    pub(super) fn forget_while(&mut self, rule: Option<&Arc<str>>) {
+        for group in self.groups.values_mut() {
+            group.rules.retain(|which, _| !which.is_while || rule.is_some_and(|rule| *rule != which.rule));
         }
     }
 
@@ -469,8 +526,8 @@ impl State {
     /// with the time of one.
     pub(super) fn remember_told(&mut self, forgotten: &[Forgotten]) {
         for Forgotten { name, is_group, series } in forgotten {
-            for (rule, memory) in &series.rules {
-                self.whole.remember_told(*is_group, rule, name, memory);
+            for (which, memory) in &series.rules {
+                self.whole.remember_told(*is_group, which, name, memory);
             }
         }
         // A group can get rows of any series that is still known. A rule that looks at a commit again gets some that aren't
@@ -480,10 +537,10 @@ impl State {
         let border = self.whole.border.unwrap_or(i64::MIN);
         let gone = [border, of_known.map_or(border, |last| last.min(border))];
         for ((all, others), gone) in self.whole.told.iter_mut().zip(&mut self.whole.told_others).zip(gone) {
-            for times in all.values_mut() {
+            for ByName(times) in all.values_mut() {
                 times.retain(|_, time| *time > gone);
             }
-            all.retain(|_, times| !times.is_empty());
+            all.retain(|_, times| !times.0.is_empty());
             others.retain(|_, time| *time > gone);
         }
         self.whole.limit_told();
@@ -497,28 +554,38 @@ impl State {
 
     fn count_occurrences(&self) -> usize {
         let all = self.series.values().chain(self.groups.values()).flat_map(|series| series.rules.values());
-        all.map(|memory| memory.waits.as_ref().map_or(0, |waits| waits.hashes.len())).sum()
+        all.map(|memory| memory.waits.as_ref().map_or(0, |waits| waits.remembered().len() + waits.ignored.len())).sum()
     }
 
     /// Forgets the oldest of the rows that are remembered since each may count only once, until there are at
-    /// most `most`. They don't count from then on. Returns how many are forgotten.
+    /// most `most`. They don't count from then on. Returns how many are forgotten. The first to go are those that don't
+    /// count, about which nobody has to hear.
     pub(super) fn shrink_occurrences(&mut self, most: usize) -> usize {
-        let count = self.count_occurrences();
+        let mut count = self.count_occurrences();
+        if count <= most {
+            return 0;
+        }
+        let extra = (count - most).saturating_add(most / 10);
+        let mut ignored: Vec<i64> = self.waits_mut().flat_map(|waits| &waits.ignored).map(|(time, _)| *time).collect();
+        let border = if ignored.len() <= extra { i64::MAX } else { *ignored.select_nth_unstable(extra - 1).1 };
+        self.waits_mut().for_each(|waits| waits.ignored.retain(|(time, _)| *time > border));
+        count = self.count_occurrences();
         if count <= most {
             return 0;
         }
         let all = self.series.values().chain(self.groups.values()).flat_map(|series| series.rules.values());
-        let waits = all.filter_map(|memory| memory.waits.as_ref()).filter(|waits| !waits.hashes.is_empty());
-        let mut times: Vec<i64> = waits.flat_map(|waits| waits.times.iter().copied()).collect();
+        let waits = all.filter_map(|memory| memory.waits.as_ref());
+        let mut times: Vec<i64> = waits.flat_map(|waits| waits.remembered()).copied().collect();
         let extra = (count - most).saturating_add(most / 10).min(count) - 1;
         let (_, border, _) = times.select_nth_unstable(extra);
         let border = *border;
-        for series in self.series.values_mut().chain(self.groups.values_mut()) {
-            for waits in series.rules.values_mut().filter_map(|memory| memory.waits.as_mut()) {
-                waits.forget_up_to(border);
-            }
-        }
+        self.waits_mut().for_each(|waits| waits.forget_up_to(border));
         count - self.count_occurrences()
+    }
+
+    fn waits_mut(&mut self) -> impl Iterator<Item = &mut Waits> {
+        let all = self.series.values_mut().chain(self.groups.values_mut()).flat_map(|series| series.rules.values_mut());
+        all.filter_map(|memory| memory.waits.as_deref_mut())
     }
 
     /// The state for storage, with the id of the `table` it is about, and with `events`, which have
@@ -577,7 +644,7 @@ impl State {
         }
         let whole = value(WHOLE_KEY).map_or_else(|| Ok(Whole::default()), serde_json::from_str);
         let mut state = Self { whole: whole.map_err(|e| format!("its metadata: {e}"))?, ..Self::default() };
-        let (mut names, mut events) = (HashSet::new(), vec![]);
+        let (mut names, mut events) = (Names::default(), vec![]);
         for rows in file.with_batch_size(ROWS).build().map_err(|e| e.to_string())? {
             let rows = rows.map_err(|e| e.to_string())?;
             state.add(&rows, &mut names)?;
@@ -586,8 +653,8 @@ impl State {
         Ok(Some((state, events)))
     }
 
-    /// Adds stored `rows`, with the rules' names from `names` or added there.
-    fn add(&mut self, rows: &RecordBatch, names: &mut HashSet<Arc<str>>) -> Result<(), String> {
+    /// Adds stored `rows`, with the names of rules and settings from `names` or added there.
+    fn add(&mut self, rows: &RecordBatch, names: &mut Names) -> Result<(), String> {
         let columns = Columns::of(rows)?;
         for row in (0..rows.num_rows()).filter(|row| columns.series.is_valid(*row)) {
             let is_group =
@@ -595,19 +662,32 @@ impl State {
             let series = self.of(is_group).entry(columns.series.value(row).into()).or_default();
             series.last = columns.last.value(row);
             let Some(rule) = columns.rule.is_valid(row).then(|| columns.rule.value(row)) else { continue };
-            let rule = names.get(rule).cloned().unwrap_or_else(|| {
-                let rule = Arc::<str>::from(rule);
-                names.insert(rule.clone());
-                rule
-            });
+            let key = columns.key.as_ref().filter(|key| key.is_valid(row)).map(|key| names.get(key.value(row)));
+            let is_while =
+                columns.is_while.as_ref().is_some_and(|is_while| is_while.is_valid(row) && is_while.value(row));
+            let rule = names.get(rule);
             let behind = columns.behind.as_ref().filter(|behind| behind.is_valid(row)).map(|behind| behind.value(row));
             let memory = columns.memory(row)?;
             if behind.is_none() || memory != Memory::default() {
-                series.rules.insert(rule.clone(), memory);
+                series.rules.insert(Which { rule: rule.clone(), key, is_while }, memory);
             }
             series.behind.extend(behind.map(|behind| (rule, behind)));
         }
         Ok(())
+    }
+}
+
+/// Names that many rows have, each once.
+#[derive(Default)]
+struct Names(HashSet<Arc<str>>);
+
+impl Names {
+    fn get(&mut self, name: &str) -> Arc<str> {
+        self.0.get(name).cloned().unwrap_or_else(|| {
+            let name = Arc::<str>::from(name);
+            self.0.insert(name.clone());
+            name
+        })
     }
 }
 
@@ -617,7 +697,7 @@ struct Row<'a> {
     name: &'a str,
     /// The time of the newest row.
     last: i64,
-    rule: Option<(&'a str, &'a Memory)>,
+    rule: Option<(Cow<'a, Which>, &'a Memory)>,
     /// The time of the newest row that the rule has looked at, if it isn't that.
     behind: Option<i64>,
 }
@@ -625,12 +705,13 @@ struct Row<'a> {
 /// The rows of `series`: one for each rule, or one without a rule.
 fn rows_of<'a>(is_group: bool, name: &'a str, series: &'a Series) -> impl Iterator<Item = Row<'a>> {
     static NOTHING: LazyLock<Memory> = LazyLock::new(Memory::default);
-    let only_behind = series.behind.keys().filter(|rule| !series.rules.contains_key(*rule));
-    let only_behind = only_behind.map(|rule| Some((&**rule, &*NOTHING)));
-    let rules = series.rules.iter().map(|(rule, memory)| Some((&**rule, memory)));
+    let only_behind = series.behind.keys().filter(|rule| !series.remembers(rule));
+    let only_behind = only_behind.map(|rule| Some((Cow::Owned(Which::new(rule, None)), &*NOTHING)));
+    let rules = series.rules.iter().map(|(which, memory)| Some((Cow::Borrowed(which), memory)));
     let none = (series.rules.is_empty() && series.behind.is_empty()).then_some(None);
     rules.chain(only_behind).chain(none).map(move |rule| {
-        let behind = rule.and_then(|(rule, _)| series.behind.get(rule).copied());
+        let which = rule.as_ref().map(|(which, _)| which).filter(|which| !which.is_while);
+        let behind = which.and_then(|which| series.behind.get(&which.rule).copied());
         Row { is_group, name, last: series.last, rule, behind }
     })
 }
@@ -706,7 +787,7 @@ fn held_mut(memory: &mut Memory) -> &mut Held {
 }
 
 #[rustfmt::skip]
-const NUMBERS: [Number; 23] = {
+const NUMBERS: [Number; 25] = {
     use Kind::{Count, Flag, Time};
     const fn column(
         name: &'static str,
@@ -739,6 +820,8 @@ const NUMBERS: [Number; 23] = {
         column("held_last_rows", Count, |m| more(held(m)?.last_rows), |m, n| held_mut(m).last_rows = n),
         column("held_open", Flag, |m| more(held(m)?.is_open.into()), |m, n| held_mut(m).is_open = n != 0),
         column("held_arrived", Time, |m| Some(held(m)?.arrived), |m, n| held_mut(m).arrived = n),
+        column("made_limits", Count, |m| more(m.made.limits.cast_signed()), |m, n| m.made.limits = n.cast_unsigned()),
+        column("made_meaning", Count, |m| more(m.made.meaning.cast_signed()), |m, n| m.made.meaning = n.cast_unsigned()),
         column("before_time", Time, |m| Some(m.before?.time), |m, n| {
             m.before.get_or_insert(Reading { time: 0, value: 0.0 }).time = n;
         }),
@@ -756,6 +839,10 @@ fn own_fields() -> Vec<Field> {
         Field::new("rule", DataType::Utf8, true),
         // Null if the rule has looked at all rows up to `last`.
         Field::new("behind", time_type(), true),
+        // The key of its setting.
+        Field::new("setting", DataType::Utf8, true),
+        // Yes for what is known of the condition without which the rule doesn't look. No is null.
+        Field::new("is_while", DataType::Boolean, true),
     ];
     let numbers = NUMBERS.iter().map(|number| Field::new(number.name, number.kind.data_type(), true));
     let last = [
@@ -763,19 +850,26 @@ fn own_fields() -> Vec<Field> {
         Field::new("held_value", DataType::Float64, true),
         Field::new_list("times", Field::new_list_field(time_type(), true), true),
         Field::new_list("hashes", Field::new_list_field(DataType::Int64, true), true),
+        // The time (µs) and the hash of each, one after the other.
+        Field::new_list("ignored", Field::new_list_field(DataType::Int64, true), true),
     ];
     first.into_iter().chain(numbers).chain(last).collect()
 }
 
 /// The columns of [`own_fields`] for `rows`.
 fn columns(rows: &[Row<'_>]) -> Result<Vec<ArrayRef>, ArrowError> {
-    let memories = || rows.iter().map(|row| row.rule.map(|(_, memory)| memory));
+    fn which<'a>(row: &'a Row<'_>) -> Option<&'a Which> {
+        row.rule.as_ref().map(|(which, _)| &**which)
+    }
+    let memories = || rows.iter().map(|row| row.rule.as_ref().map(|(_, memory)| *memory));
     let mut columns: Vec<ArrayRef> = vec![
         Arc::new(BooleanArray::from_iter(rows.iter().map(|row| row.is_group.then_some(true)))),
         Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.name))),
         cast(&Int64Array::from_iter_values(rows.iter().map(|row| row.last)), &time_type())?,
-        Arc::new(StringArray::from_iter(rows.iter().map(|row| row.rule.map(|(name, _)| name)))),
+        Arc::new(StringArray::from_iter(rows.iter().map(|row| which(row).map(|which| &*which.rule)))),
         cast(&rows.iter().map(|row| row.behind).collect::<Int64Array>(), &time_type())?,
+        Arc::new(StringArray::from_iter(rows.iter().map(|row| which(row)?.key.as_deref()))),
+        Arc::new(BooleanArray::from_iter(rows.iter().map(|row| which(row)?.is_while.then_some(true)))),
     ];
     for Number { kind, get, .. } in &NUMBERS {
         let numbers: Int64Array = memories().map(|memory| get(memory?)).collect();
@@ -800,6 +894,10 @@ fn columns(rows: &[Row<'_>]) -> Result<Vec<ArrayRef>, ArrowError> {
         value(|memory| held(memory)?.value),
         list(|waits| waits.times.clone(), &time_type())?,
         list(|waits| waits.hashes.iter().map(|hash| hash.cast_signed()).collect(), &DataType::Int64)?,
+        list(
+            |waits| waits.ignored.iter().flat_map(|(time, hash)| [*time, hash.cast_signed()]).collect(),
+            &DataType::Int64,
+        )?,
     ]);
     Ok(columns)
 }
@@ -811,12 +909,15 @@ struct Columns {
     last: Int64Array,
     rule: StringArray,
     behind: Option<Int64Array>,
+    key: Option<StringArray>,
+    is_while: Option<BooleanArray>,
     /// Those of [`NUMBERS`].
     numbers: Vec<Option<Int64Array>>,
     before_value: Option<Float64Array>,
     held_value: Option<Float64Array>,
     times: Option<ListArray>,
     hashes: Option<ListArray>,
+    ignored: Option<ListArray>,
 }
 
 impl Columns {
@@ -841,11 +942,14 @@ impl Columns {
             last: last.ok_or(r#"it has no column "last""#)?,
             rule: text("rule")?,
             behind: number("behind", Kind::Time)?,
+            key: typed(rows, "setting", |column| column.as_string_opt::<i32>())?.cloned(),
+            is_while: typed(rows, "is_while", |column| column.as_boolean_opt())?.cloned(),
             numbers,
             before_value: value("before_value")?.cloned(),
             held_value: value("held_value")?.cloned(),
             times: list("times")?.cloned(),
             hashes: list("hashes")?.cloned(),
+            ignored: list("ignored")?.cloned(),
         })
     }
 
@@ -877,6 +981,11 @@ impl Columns {
             let waits = waits_mut(&mut memory);
             (waits.times, waits.hashes) = (times, hashes);
         }
+        let ignored = list(&self.ignored)?;
+        if !ignored.is_empty() {
+            let pairs = ignored.as_chunks().0.iter();
+            waits_mut(&mut memory).ignored = pairs.map(|&[time, hash]| (time, hash.cast_unsigned())).collect();
+        }
         Ok(memory)
     }
 }
@@ -895,10 +1004,10 @@ fn typed<'a, T>(
 /// `memory` after it was stored and read.
 #[cfg(test)]
 pub(super) fn stored(memory: &Memory) -> Memory {
-    let series = Series { rules: BTreeMap::from([("r".into(), memory.clone())]), ..Series::default() };
+    let series = Series { rules: BTreeMap::from([(Which::new("r", None), memory.clone())]), ..Series::default() };
     let state = State { series: HashMap::from([("s".into(), series)]), ..State::default() };
     let file = state.encode("t", &[]).unwrap();
-    State::decode(file.into(), "t").unwrap().unwrap().0.series["s"].rules["r"].clone()
+    State::decode(file.into(), "t").unwrap().unwrap().0.series["s"].rules[&Which::new("r", None)].clone()
 }
 
 #[cfg(test)]
@@ -906,12 +1015,13 @@ mod tests {
     use timelake::arrow::array::TimestampMicrosecondArray;
     use timelake::arrow::compute::concat_batches;
 
+    use super::super::variant::Made;
     use super::*;
 
     fn series(last: i64, raised: bool) -> Series {
         let before = Some(Reading { time: last, value: 0.1 + 0.2 });
         let memory = Memory { since: Some(last - 1), raised, before, ..Memory::default() };
-        Series { last, rules: BTreeMap::from([("hot".into(), memory)]), ..Series::default() }
+        Series { last, rules: BTreeMap::from([(Which::new("hot", None), memory)]), ..Series::default() }
     }
 
     /// A memory with everything that there is, each with a value of its own.
@@ -921,6 +1031,7 @@ mod tests {
             arrived: 2,
             times: vec![3, 4, 4],
             hashes: vec![u64::MAX, 0, 1 << 63],
+            ignored: vec![(1, 1 << 63), (5, 0)],
             border: Some(5),
             ended: Some(6),
             start: Some(7),
@@ -946,6 +1057,7 @@ mod tests {
             newest_event: Some(23),
             waits: Some(Box::new(waits)),
             joined: Some(Box::new(joined)),
+            made: Made { limits: u64::MAX, meaning: 24 },
         }
     }
 
@@ -972,14 +1084,14 @@ mod tests {
 
     #[test]
     fn a_time_is_remembered_as_long_as_a_rule_that_is_behind_can_get_rows_of_it() {
-        let (mut state, rule, name) = (State::default(), Arc::<str>::from("hot"), Arc::<str>::from("x"));
+        let (mut state, hot, name) = (State::default(), Which::new("hot", None), Arc::<str>::from("x"));
         state.whole.border = Some(9);
-        state.whole.remember_told(true, &rule, &name, &Memory { newest_event: Some(5), ..Memory::default() });
+        state.whole.remember_told(true, &hot, &name, &Memory { newest_event: Some(5), ..Memory::default() });
         let mut told = |last, behind| {
             let behind = BTreeMap::from([("other".into(), behind)]);
             state.series.insert("a".into(), Series { last, behind, ..Series::default() });
             state.remember_told(&[]);
-            state.whole.told(true, &rule, &name)
+            state.whole.told(true, &hot, &name)
         };
         assert_eq!([told(8, 4), told(4, 8), told(8, 5)], [Some(5), Some(5), None]);
     }
@@ -987,36 +1099,39 @@ mod tests {
     /// Beyond the limit, a new event is later than it has to be, and never at the time of an earlier one.
     #[test]
     fn beyond_a_limit_one_time_is_remembered_for_all_that_were_forgotten() {
-        let (mut state, rule) = (State::default(), Arc::<str>::from("hot"));
+        let (mut state, hot) = (State::default(), Which::new("hot", None));
         let name = |n: i64| -> Arc<str> { format!("{n:04}").into() };
         let most = i64::try_from(MOST_TOLD).unwrap();
         let forgotten = |n: i64| {
             let memory = Memory { newest_event: Some(n), ..Memory::default() };
-            let series = Series { rules: BTreeMap::from([(rule.clone(), memory)]), ..Series::default() };
+            let series = Series { rules: BTreeMap::from([(hot.clone(), memory)]), ..Series::default() };
             Forgotten { name: name(n), is_group: true, series }
         };
         state.remember_told(&(1..=most + 2).map(forgotten).collect::<Vec<_>>());
-        let told = |state: &State, n| state.whole.told(true, &rule, &name(n));
+        let told = |state: &State, n| state.whole.told(true, &hot, &name(n));
         // Those at 1 and 2 had no place.
         assert_eq!([1, 2, 3, most + 2, most + 3].map(|n| told(&state, n)), [2, 2, 3, most + 2, 2].map(Some));
-        assert_eq!(state.whole.told(false, &rule, &name(1)), None);
-        // With the rule goes what is remembered of it.
-        let mut without = state.clone();
-        without.keep_rules(&HashSet::new());
-        assert_eq!([1, most + 2].map(|n| told(&without, n)), [None, None]);
+        assert_eq!(state.whole.told(false, &hot, &name(1)), None);
         // No row can be older than what is known by now.
         state.whole.border = Some(3);
         state.remember_told(&[]);
         assert_eq!([1, 3, 4].map(|n| told(&state, n)), [None, None, Some(4)]);
+        // Of a rule that is gone, only the latest time is left.
+        state.keep_rules(|_| false);
+        assert_eq!([1, 4].map(|n| told(&state, n)), [most + 2; 2].map(Some));
+        assert_eq!(state.whole.told[1].len(), 0);
     }
 
     #[test]
     fn a_state_comes_back_as_it_was_stored() {
         let mut state = State::default();
         let mut several = series(5, true);
-        several.rules.insert("stuck".into(), Memory { before: None, ..several.rules["hot"].clone() });
-        several.rules.insert("often".into(), everything());
-        several.rules.insert("fast".into(), Memory::default());
+        several.rules.insert(
+            Which::new("stuck", None),
+            Memory { before: None, ..several.rules[&Which::new("hot", None)].clone() },
+        );
+        several.rules.insert(Which::new("often", None), everything());
+        several.rules.insert(Which::new("fast", None), Memory::default());
         state.series.insert(r#"{"device":"a\"\n"}"#.into(), several);
         state.series.insert("{}".into(), Series { last: i64::MIN, ..Series::default() });
         // A group can have the name of a series.
@@ -1036,7 +1151,10 @@ mod tests {
         state.whole.skip(skipped.clone());
         state.whole.skip(Skipped { rule: None, times: None, ..skipped });
         state.whole.border = Some(-5);
-        state.whole.told[1].entry("hot".into()).or_default().insert("{\"site\":\"é\"}".into(), 6);
+        for (key, newest_event) in [(None, 6), (Some("night"), 7)] {
+            let told = Memory { newest_event: Some(newest_event), ..Memory::default() };
+            state.whole.remember_told(true, &Which::new("hot", key), &"{\"site\":\"é\"}".into(), &told);
+        }
         state.whole.told_others[0].insert("hot".into(), 7);
         let first = state.whole.number(3);
         assert_eq!(state.whole.number(1), first + 3);
@@ -1116,7 +1234,7 @@ mod tests {
         }
         let held = Joined { last: 0, open: None, held: Some(Held::default()) };
         let memory = Memory { joined: Some(Box::new(held)), ..Memory::default() };
-        state.series.get_mut("held").unwrap().rules.insert("r".into(), memory);
+        state.series.get_mut("held").unwrap().rules.insert(Which::new("r", None), memory);
         state.shrink(1);
         assert!(state.series.keys().map(|name| &**name).eq(["held"]));
     }
@@ -1168,14 +1286,15 @@ mod tests {
     fn a_state_with_other_columns_is_read() {
         let memory = everything();
         let schema = Arc::new(Schema::new(own_fields()));
-        let row = Row { is_group: false, name: "s", last: 7, rule: Some(("hot", &memory)), behind: None };
+        let which = Cow::Owned(Which::new("hot", None));
+        let row = Row { is_group: false, name: "s", last: 7, rule: Some((which, &memory)), behind: None };
         let rows = RecordBatch::try_new(schema, columns(&[row]).unwrap()).unwrap();
         let read = |names: &[&str]| {
             let kept = names.iter().map(|name| (*name, rows[*name].clone(), true));
             let rows = RecordBatch::try_from_iter_with_nullable(kept.chain([("later", rows["last"].clone(), true)]));
             let bytes = file(&rows.unwrap(), &[(VERSION_KEY, VERSION), (TABLE_KEY, "one")]);
             let series = State::decode(bytes, "one").unwrap().unwrap().0.series["s"].clone();
-            (series.last, series.rules["hot"].clone())
+            (series.last, series.rules[&Which::new("hot", None)].clone())
         };
         assert_eq!(read(&["last", "rule", "series"]), (7, Memory::default()));
         assert_eq!(read(&["since", "last", "rule", "series"]), (7, Memory { since: Some(20), ..Memory::default() }));
@@ -1214,17 +1333,22 @@ mod tests {
             let memory = Memory { waits: Some(Box::new(waits)), ..Memory::default() };
             state.series.insert(
                 name.into(),
-                Series { last: 9, rules: BTreeMap::from([("r".into(), memory)]), ..Series::default() },
+                Series { last: 9, rules: BTreeMap::from([(Which::new("r", None), memory)]), ..Series::default() },
             );
         }
         let times = |state: &State, name| {
-            let waits = state.series[name].rules["r"].waits.clone().unwrap();
+            let waits = state.series[name].rules[&Which::new("r", None)].waits.clone().unwrap();
             assert_eq!(waits.times.len(), waits.hashes.len());
             (waits.times, waits.border)
         };
-        state.shrink_occurrences(5);
+        assert_eq!(state.shrink_occurrences(5), 0);
         assert_eq!((times(&state, "a"), times(&state, "b")), ((vec![1, 5, 9], None), (vec![2, 3], None)));
-        state.shrink_occurrences(3);
+        // Those that don't count make place first, and set no border.
+        state.waits_mut().next().unwrap().ignored = vec![(6, 1), (7, 1), (8, 1)];
+        assert_eq!(state.shrink_occurrences(6), 0);
+        assert_eq!(state.waits_mut().next().unwrap().ignored, [(8, 1)]);
+        assert_eq!((times(&state, "a"), times(&state, "b")), ((vec![1, 5, 9], None), (vec![2, 3], None)));
+        assert_eq!(state.shrink_occurrences(3), 2);
         assert_eq!((times(&state, "a"), times(&state, "b")), ((vec![5, 9], Some(2)), (vec![3], Some(2))));
     }
 }

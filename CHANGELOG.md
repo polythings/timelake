@@ -114,6 +114,17 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `Table::rows_of_append` returns the rows that an append wrote, as long as the table has its snapshot, and
   `Table::rows_of_batch` those of one batch, or nothing if the snapshot is gone or the append has rows of other batches.
   Neither returns the rows of a commit that several appends share.
+- The rules of `timelake-ingest` can change while it runs. Named rule sets, stored in `_timelake/` of the lake, hold rules,
+  settings, known series, and retired ones; the library, `timelake-ingest rules`, and HTTP with a token replace one in a single
+  step or change a part of it. A setting gives some series or groups other limits, another severity, or `params` of their
+  own. After a change, rules go on with what they remember, or begin anew with `on_change: restart`; the newest row of
+  each series is judged by the new limits, and incidents of what is gone are cleared. What the table or another rule set
+  makes unusable is left out and reported, and the rows go on. What can't be read ends no incident.
+- `while` lets a rule look only as long as the newest row of another series fulfils a condition, and `missing_data`
+  also reports known series that never sent a row.
+- **Breaking:** namespaces that begin with `_` are Timelake's own. Creating or naming a table in one is an error, and lists
+  of namespaces don't have them. What isn't a table's is in `_timelake/`, such as the rule sets of a pipeline. Tables can
+  still have names that begin with `_`.
 - `Table::earlier_schemas` in Rust returns the schemas that the table had before the one it has now.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog.
   It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
