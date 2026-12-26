@@ -13,6 +13,7 @@ issues: [353]
 
 **Planned** · updated 2026-12-26 · milestones: [Data lifecycle](milestones/data-lifecycle.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 17](0017-deletes.md), [spec 35](0035-multitenancy.md)
+· decision records: [Customers share a table, with the customer first in the series key](decisions/0043-customer-first-in-the-key.md)
 
 ## Summary
 

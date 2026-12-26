@@ -140,10 +140,11 @@ refresh, so its tuned answers right after ingest are wrong where they read them.
 ### All data of one customer (2026-12-26)
 Handing over all data of one customer, and deleting it, are measured on tables of their own: 100 customers, the largest
 with a fifth of the rows, in three layouts (the customer in the series key, as an ordinary column, or with a table of its
-own). The export (`timebench export`) is there for Timelake and for DuckDB on its tables; the other systems follow. The
-delete waits for deletes in the engine ([spec 17](0017-deletes.md), [spec 18](0018-gdpr-erasure.md)).
+own). The export (`timebench export`) is there for every system but the reference; results of TimescaleDB and InfluxDB
+follow. The delete waits for deletes in the engine ([spec 17](0017-deletes.md), [spec 18](0018-gdpr-erasure.md)).
 [`bench/README.md`](../bench/README.md#all-data-of-one-customer) has the method of both, and what the delete has to
-reach ([#612](https://github.com/polythings/timelake/issues/612)).
+reach ([#612](https://github.com/polythings/timelake/issues/612)). The runs are in
+[`bench/results/exports/`](../bench/results/exports/README.md), and [decision 43](decisions/0043-customer-first-in-the-key.md) says which layout to take.
 
 ### Phase 0 baseline (2026-10-11)
 Full results: [`bench/results/BASELINE.md`](../bench/results/BASELINE.md).

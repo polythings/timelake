@@ -105,4 +105,5 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0021-rollup-out-of-use": () => import("@spec/decisions/0021-rollup-out-of-use.md"),
   "0022-own-rest-catalog": () => import("@spec/decisions/0022-own-rest-catalog.md"),
   "0037-hint-only-goes-up": () => import("@spec/decisions/0037-hint-only-goes-up.md"),
+  "0043-customer-first-in-the-key": () => import("@spec/decisions/0043-customer-first-in-the-key.md"),
 }

@@ -284,5 +284,18 @@
     "summary": "The hint is replaced only if it is unchanged, and only by a later number ([#600](https://github.com/polythings/timelake/pull/600)). It costs a single writer nothing, and no commit waits for it. Other engines can't be sent back to an old version by a late request any more.",
     "specs": [2, 3],
     "issues": [588, 589]
+  },
+  {
+    "number": 43,
+    "slug": "0043-customer-first-in-the-key",
+    "title": "Customers share a table, with the customer first in the series key",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "Customers share a table, and the customer comes first in the series key. Appends then cost the same for one customer as for a hundred, while a table for each multiplies commits, and with them requests, by the number of customers. The customer as an ordinary column gains little when loading, and reading one device's latest value takes far longer. A table per customer is right where customers are exported or deleted often, or have to be apart: with their own retention, access, or region. Its names then mustn't tell who the customer is, since they stay in the bucket after a drop ([spec 18](../0018-gdpr-erasure.md)).",
+    "specs": [5, 18, 35],
+    "issues": [612]
   }
 ]
