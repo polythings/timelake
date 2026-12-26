@@ -26,6 +26,9 @@ pub struct Committed {
     /// Lines of line protocol left out because none of their fields has a column, with
     /// `unknown_fields: ignore`.
     pub ignored: usize,
+    /// Values rounded to the decimals of their column, with the table setting `round-decimals`. Those of records that a
+    /// processor or the table refused after that count, too.
+    pub rounded: u64,
     /// The batch was in the table already, so its rows were not written again.
     pub duplicate: bool,
     /// Bytes it took in memory once it was read.

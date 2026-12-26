@@ -140,7 +140,17 @@ def test_append_advances_the_handle(table: timelake.Table) -> None:
 
 def test_append_result_has_documented_keys(table: timelake.Table) -> None:
     result = table.append(readings(), maintain=False)
-    assert set(result) == {"rows", "files", "bytes", "version", "commit_ms", "attempts", "duplicate", "index_deleted"}
+    assert set(result) == {
+        "rows",
+        "files",
+        "bytes",
+        "rounded",
+        "version",
+        "commit_ms",
+        "attempts",
+        "duplicate",
+        "index_deleted",
+    }
 
 
 def test_append_with_new_batch_id_is_not_duplicate(table: timelake.Table) -> None:
@@ -540,6 +550,29 @@ def test_other_readers_read_whole_numbers_as_differences(lake: timelake.Lake, tm
     assert by_pyarrow == rows
     assert by_duckdb == rows
     assert by_timelake == rows
+
+
+def test_numbers_are_rounded_to_their_column_if_the_table_wants_it(lake: timelake.Lake) -> None:
+    schema = pa.schema([("time", pa.timestamp("us", tz="UTC")), ("price", pa.decimal128(10, 2))])
+
+    def prices(*values: float) -> pa.Table:
+        times = [START + dt.timedelta(seconds=i) for i in range(len(values))]
+        return pa.table({"time": pa.array(times, schema.field("time").type), "price": pa.array(values, pa.float64())})
+
+    exact = lake.create_table("iot.exact", schema, time_column="time")
+    with pytest.raises(ValueError, match="2\\.675"):
+        exact.append(prices(2.675))
+    assert exact.append(prices(2.5))["rounded"] == 0
+
+    rounded = lake.create_table(
+        "iot.prices", schema, time_column="time", properties={"timelake.round-decimals": "true"}
+    )
+    assert rounded.append(prices(2.675, -2.675, 21.5))["rounded"] == 2
+    stored = lake.sql("SELECT price FROM iot.prices ORDER BY time").column("price").to_pylist()
+    assert stored == [Decimal("2.68"), Decimal("-2.68"), Decimal("21.50")]
+    for value in (float("nan"), float("inf"), 1e9):
+        with pytest.raises(ValueError, match=r'column "price": .* can.t be rounded'):
+            rounded.append(prices(1.0, value))
 
 
 def test_rows_sent_twice_count_once_unless_a_session_turns_dedup_off(

@@ -25,6 +25,8 @@ pub struct Stats {
     pub rejected: u64,
     /// Lines of line protocol left out, since `unknown_fields: ignore` leaves out all of their fields.
     pub ignored: u64,
+    /// Values rounded to the decimals of their column, with the table setting `round-decimals`.
+    pub rounded: u64,
     /// Batches that were in the table already.
     pub duplicates: u64,
     /// Commits of rows to the output table.
@@ -137,6 +139,7 @@ pub(crate) struct Counters {
     pub rows: AtomicU64,
     pub rejected: AtomicU64,
     pub ignored: AtomicU64,
+    pub rounded: AtomicU64,
     pub duplicates: AtomicU64,
     pub commits: AtomicU64,
     pub panics: AtomicU64,
@@ -218,6 +221,7 @@ impl Counters {
             rows: get(&self.rows),
             rejected: get(&self.rejected),
             ignored: get(&self.ignored),
+            rounded: get(&self.rounded),
             duplicates: get(&self.duplicates),
             commits: get(&self.commits),
             failures: get(&self.failures),

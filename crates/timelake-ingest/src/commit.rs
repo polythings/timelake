@@ -100,7 +100,7 @@ impl Ready {
         origin: Arc<Origin>,
         rows: Vec<RecordBatch>,
         letters: Vec<Letter>,
-        ignored: usize,
+        (ignored, rounded): (usize, u64),
         share: Share,
         reply: Reply,
     ) -> Self {
@@ -114,6 +114,7 @@ impl Ready {
             rejected: letters.iter().map(|l| l.rejected.records).sum(),
             rejections: rejections.collect(),
             ignored,
+            rounded,
             duplicate: false,
             bytes: share.bytes(),
         };
@@ -134,10 +135,10 @@ impl Ready {
 
     /// Acknowledges the batch and gives its memory back.
     fn settle(self, duplicate: bool) {
-        let rows = if duplicate { 0 } else { self.outcome.rows };
+        let (rows, rounded) = if duplicate { (0, 0) } else { (self.outcome.rows, self.outcome.rounded) };
         // First, so that a sender told its batch is committed finds room for the next one.
         drop(self.share);
-        self.reply.send(Committed { rows, duplicate, ..self.outcome });
+        self.reply.send(Committed { rows, rounded, duplicate, ..self.outcome });
     }
 }
 
@@ -454,6 +455,7 @@ impl Committer {
                 add(&self.counters.duplicates, 1);
             } else {
                 add(&self.counters.rows, batch.outcome.rows);
+                self.counters.rounded.fetch_add(batch.outcome.rounded, Ordering::Relaxed);
             }
             if has_rules {
                 committed.push(InTable { batch, id: id.clone(), has_id: group.has_id, how });

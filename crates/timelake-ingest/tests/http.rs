@@ -75,8 +75,14 @@ async fn answers_once_rows_are_committed() {
     let s = Service::start("", FAST).await;
     let good = s.post("/ingest", "application/json", RECORD).header("idempotency-key", "one");
     let again = good.try_clone().unwrap();
-    assert_eq!(answer(good).await, (200, json!({"rows": 1, "rejected": 0, "ignored": 0, "duplicate": false})));
-    assert_eq!(answer(again).await, (200, json!({"rows": 0, "rejected": 0, "ignored": 0, "duplicate": true})));
+    assert_eq!(
+        answer(good).await,
+        (200, json!({"rows": 1, "rejected": 0, "ignored": 0, "rounded": 0, "duplicate": false}))
+    );
+    assert_eq!(
+        answer(again).await,
+        (200, json!({"rows": 0, "rejected": 0, "ignored": 0, "rounded": 0, "duplicate": true}))
+    );
     assert_eq!(s.count("SELECT count(*) FROM iot.r").await, 1);
 
     let mixed = s.post("/ingest", "application/x-ndjson", format!("{RECORD}\nbad\n"));
@@ -155,7 +161,10 @@ async fn a_line_of_ignored_fields_replaces_nothing() {
     assert_eq!(write("/api/v2/write?precision=s", "m,device=a value=1.5 1767225600").await.0, 204);
     assert_eq!(write("/api/v2/write?precision=s", "m,device=a uptime=9i 1767225600").await.0, 204);
     let (status, body) = write("/ingest?precision=s", "m,device=a uptime=9i 1767225600").await;
-    assert_eq!((status, body), (200, json!({"rows": 0, "rejected": 0, "ignored": 1, "duplicate": false})));
+    assert_eq!(
+        (status, body),
+        (200, json!({"rows": 0, "rejected": 0, "ignored": 1, "rounded": 0, "duplicate": false}))
+    );
     assert_eq!(s.count("SELECT count(*) FROM iot.r WHERE value = 1.5").await, 1);
     assert_eq!(s.pipeline.stats().ignored, 2);
 }

@@ -177,8 +177,9 @@ fn a_list_may_be_missing_or_empty() {
 fn a_message_can_not_fill_the_memory() {
     let config = |yaml: &str| yaml_serde::from_str::<DecodeConfig>(yaml).unwrap();
     let limits = LimitsConfig { max_held_bytes: 1 << 20, ..LimitsConfig::default() };
-    let decoder =
-        |yaml: &str| Decoder::new("test", &config(yaml), timelake::parse_schema(SCHEMA).unwrap(), &limits).unwrap();
+    let decoder = |yaml: &str| {
+        Decoder::new("test", &config(yaml), timelake::parse_schema(SCHEMA).unwrap(), |_| false, &limits).unwrap()
+    };
     // One that is too large when it is decompressed is rejected alone, and so is one with too much around its records.
     let d = decoder("{envelope: {field: payload, compression: gzip}, records: readings, unknown_fields: ignore}");
     let around = |fields: usize, more: &str| format!(r#"{{{}"readings": [{{}}]{more}}}"#, r#""":0,"#.repeat(fields));
@@ -243,7 +244,7 @@ fn names_of_fields_are_checked() {
     for (yaml, key) in [("envelope: {field: ''}", "decode.envelope.field"), ("records: ''", "decode.records")] {
         let config: DecodeConfig = yaml_serde::from_str(yaml).unwrap();
         let schema = timelake::parse_schema(SCHEMA).unwrap();
-        let error = Decoder::new("in", &config, schema, &LimitsConfig::default()).unwrap_err().to_string();
+        let error = Decoder::new("in", &config, schema, |_| false, &LimitsConfig::default()).unwrap_err().to_string();
         assert!(error.contains(key), "{error}");
     }
 }

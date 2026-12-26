@@ -123,6 +123,8 @@ struct Prepared {
     rejected: Vec<Rejected>,
     /// [`Decoded::ignored`](decode::Decoded::ignored).
     ignored: usize,
+    /// How many values were rounded.
+    rounded: u64,
 }
 
 impl Preparer {
@@ -137,7 +139,8 @@ impl Preparer {
         for input in inputs {
             let name = input.name();
             let wrong = |why: String| Error::config(format!("input {name:?}: {why}"));
-            let decoder = Decoder::new(name, input.decode(), target.record_schema(), &config.limits)?;
+            let decoder =
+                Decoder::new(name, input.decode(), target.record_schema(), |c| target.rounds(c), &config.limits)?;
             if let Some(column) = decoder.unreadable() {
                 return Err(wrong(format!("required column {column:?} has a type records can't carry")));
             }
@@ -187,14 +190,14 @@ impl Preparer {
             self.messages(source, &messages, &origin, &Arc::new(room), in_parts).await
         };
         let unread = too_large.filter(|_| prepared.is_none());
-        let Prepared { rows, rejected, ignored } = prepared.unwrap_or_default();
+        let Prepared { rows, rejected, ignored, rounded } = prepared.unwrap_or_default();
         let letter = |rejected: Rejected| {
             let source = messages[rejected.message].source.clone();
             Letter { origin: origin.clone(), source, rejected }
         };
         let letters: Vec<_> = rejected.into_iter().map(letter).collect();
         share.resize(held(&rows) + letters.iter().map(Letter::size).sum::<usize>());
-        let mut ready = Ready::new(origin, rows, letters, ignored, share, reply);
+        let mut ready = Ready::new(origin, rows, letters, (ignored, rounded), share, reply);
         ready.unread = unread;
         ready
     }
@@ -242,9 +245,10 @@ impl Preparer {
         }
         done.sort_unstable_by_key(|(first, _)| *first);
         let mut all = Prepared::default();
-        for (first, Prepared { rows, rejected, ignored }) in done {
+        for (first, Prepared { rows, rejected, ignored, rounded }) in done {
             all.rows.extend(rows);
             all.ignored += ignored;
+            all.rounded += rounded;
             all.rejected.extend(rejected.into_iter().map(|r| Rejected { message: first + r.message, ..r }));
         }
         Some(all)
@@ -277,12 +281,12 @@ impl Preparer {
         mut budget: Budget,
     ) -> Result<Prepared, Whole> {
         let mut decoded = source.decoder.decode(messages, received_at, &mut budget)?;
-        let (count, ignored) = (decoded.count(), decoded.ignored);
+        let (count, ignored, mut rounded) = (decoded.count(), decoded.ignored, decoded.rounded);
         let (rows, mut rejected) = (std::mem::take(&mut decoded.rows), std::mem::take(&mut decoded.rejected));
         // Without records, or with messages only that are rejected as they are.
         let nothing = decoded.records.is_empty() && (source.by_record || rejected.iter().all(|r| r.record.is_none()));
         if nothing {
-            return Ok(Prepared { rows: vec![], rejected, ignored });
+            return Ok(Prepared { rows: vec![], rejected, ignored, rounded });
         }
         let whole = |reason| Whole { records: count, reason };
         // Those of a source that says when it got them keep that time.
@@ -293,7 +297,8 @@ impl Preparer {
         });
         let inserted = times.as_deref().map_or(Inserted::At(received_at), Inserted::Each);
         let rows = if source.by_record {
-            let (rows, failed) = self.each(source, &rows, inserted).await;
+            let (rows, fitted, failed) = self.each(source, &rows, inserted).await;
+            rounded += fitted;
             let mut groups = vec![];
             for (range, reason) in failed {
                 let places = decoded.records_of(range.clone());
@@ -317,21 +322,23 @@ impl Preparer {
             let position = record.map_or_default(|r| format!("record {r}: "));
             return Err(whole(format!("{position}{reason}; the processors need every record of a batch")));
         } else {
-            self.steps(source, rows, inserted).await.map_err(whole)?
+            let (rows, fitted) = self.steps(source, rows, inserted).await.map_err(whole)?;
+            rounded += fitted;
+            rows
         };
-        Ok(Prepared { rows: compact(rows), rejected, ignored })
+        Ok(Prepared { rows: compact(rows), rejected, ignored, rounded })
     }
 
-    /// The table's rows made of the decoded `rows`, and the ranges that failed with the reason,
+    /// The table's rows made of the decoded `rows`, how many of their values were rounded, and the ranges that failed with the reason,
     /// both in order.
     async fn each(
         &self,
         source: &Source,
         rows: &[RecordBatch],
         inserted: Inserted<'_>,
-    ) -> (Vec<RecordBatch>, Vec<(Range<usize>, String)>) {
+    ) -> (Vec<RecordBatch>, u64, Vec<(Range<usize>, String)>) {
         let rows = Slices::new(rows);
-        let (mut done, mut failed) = (vec![], vec![]);
+        let (mut done, mut rounded, mut failed) = (vec![], 0, vec![]);
         let mut halves = Halves::new(rows.len(), self.max_bad_records);
         while let Some(range) = halves.pop() {
             let inserted = match inserted {
@@ -339,7 +346,10 @@ impl Preparer {
                 at @ Inserted::At(_) => at,
             };
             match self.steps(source, rows.get(range.clone()), inserted).await {
-                Ok(rows) => done.push((range.start, rows)),
+                Ok((rows, fitted)) => {
+                    rounded += fitted;
+                    done.push((range.start, rows));
+                }
                 Err(reason) if !halves.split(&range) => failed.push((range, reason)),
                 Err(_) => {}
             }
@@ -347,17 +357,17 @@ impl Preparer {
         done.sort_unstable_by_key(|(start, _)| *start);
         failed.sort_unstable_by_key(|(range, _)| range.start);
         let done = done.into_iter().flat_map(|(_, rows)| rows).collect();
-        (if failed.is_empty() { done } else { joined(done) }, failed)
+        (if failed.is_empty() { done } else { joined(done) }, rounded, failed)
     }
 
-    /// Runs the processors over `rows` and fits the result to the table. An error is about the
-    /// rows: a lake table that can't be read is tried again.
+    /// Runs the processors over `rows` and fits the result to the table, which can round values: how many. An error is
+    /// about the rows: a lake table that can't be read is tried again.
     async fn steps(
         &self,
         source: &Source,
         rows: Vec<RecordBatch>,
         inserted: Inserted<'_>,
-    ) -> Result<Vec<RecordBatch>, String> {
+    ) -> Result<(Vec<RecordBatch>, u64), String> {
         let times = if let Inserted::Each(times) = inserted { Some(times.to_vec()) } else { None };
         let mut rows = Rows { rows, inserted: times };
         if let Some(transform) = &self.transform {
@@ -370,14 +380,19 @@ impl Preparer {
                 }
             };
         }
-        let mut first = 0;
+        let (mut first, mut rounded) = (0, 0);
         let fit = |batch: &RecordBatch| {
             let range = first..first + batch.num_rows();
             first = range.end;
             let inserted = rows.inserted.as_ref().map_or(inserted, |times| Inserted::Each(&times[range]));
-            (batch.num_rows() > 0).then(|| self.target.fit(batch, inserted))
+            let fitted = (batch.num_rows() > 0).then(|| self.target.fit(batch, inserted))?;
+            Some(fitted.map(|(rows, changed)| {
+                rounded += changed;
+                rows
+            }))
         };
-        rows.rows.iter().filter_map(fit).collect()
+        let rows = rows.rows.iter().filter_map(fit).collect::<Result<_, _>>()?;
+        Ok((rows, rounded))
     }
 }
 

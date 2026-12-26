@@ -18,6 +18,7 @@ use crate::table::{LiveEntry, Table};
 use timelake_format::AutoMaintainBy;
 use timelake_format::batch_ids::{BatchId, Named, distinct};
 use timelake_format::maintain::{Maintains, PastCommit};
+use timelake_format::rounding::round_batches;
 use timelake_format::rows::{PartitionRows, latest_of_sorted, newest_time, sort_and_split};
 
 use crate::write::{row_groups, write_partition, writer_properties};
@@ -61,6 +62,9 @@ pub struct AppendResult {
     pub files: usize,
     /// Bytes of data files committed by this call.
     pub bytes: u64,
+    /// Values that were rounded to the decimals of their column, with the setting `round-decimals`. Those of rows that
+    /// a later one in this call replaces count, too.
+    pub rounded: u64,
     /// The commit itself.
     pub commit: CommitInfo,
     /// Inline maintenance after the commit: `None` if it didn't run or had nothing to do. An error
@@ -73,7 +77,7 @@ pub struct AppendResult {
 
 impl AppendResult {
     fn nothing(commit: CommitInfo) -> Self {
-        Self { rows: 0, files: 0, bytes: 0, commit, maintenance: None, appended: Appended::default() }
+        Self { rows: 0, files: 0, bytes: 0, rounded: 0, commit, maintenance: None, appended: Appended::default() }
     }
 }
 
@@ -84,7 +88,8 @@ impl Table {
     pub async fn append(&self, batches: &[RecordBatch], opts: AppendOptions) -> Result<(Table, AppendResult)> {
         rows_writable(self)?;
         let now = chrono::Utc::now().timestamp_micros();
-        let partitions = sort_and_split(&self.schema(), self.contract(), batches, now)?;
+        let (batches, rounded) = round_batches(batches, &self.schema(), self.contract())?;
+        let partitions = sort_and_split(&self.schema(), self.contract(), &batches, now)?;
         let rows = partitions.iter().flat_map(|(_, b)| b).map(RecordBatch::num_rows).sum();
         let touched: HashSet<Option<i32>> = partitions.iter().map(|(p, _)| *p).collect();
         // Each partition is sorted: its last row per series is its newest (no second sort).
@@ -132,7 +137,8 @@ impl Table {
 
         let own = table.metadata().snapshot_by_id(info.snapshot_id).map_or(0, |s| s.sequence_number());
         let appended = if maintains { Appended::new(own, touched) } else { Appended::default() };
-        let mut result = AppendResult { rows, files: n_files, bytes, commit: info, maintenance: None, appended };
+        let mut result =
+            AppendResult { rows, files: n_files, bytes, rounded, commit: info, maintenance: None, appended };
         if !maintains || opts.maintain_later {
             return Ok((table, result));
         }

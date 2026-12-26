@@ -84,7 +84,8 @@ mod tests {
         let schema = timelake::parse_schema("time:timestamptz, m:string, v:double").unwrap();
         let config = |yaml: &str| yaml_serde::from_str::<DecodeConfig>(yaml).unwrap();
         let id = |yaml: &str, lines: [&str; 2]| {
-            let decoder = Decoder::new("i", &config(yaml), schema.clone(), &LimitsConfig::default()).unwrap();
+            let decoder =
+                Decoder::new("i", &config(yaml), schema.clone(), |_| false, &LimitsConfig::default()).unwrap();
             let points = Points::new(&decoder.layout, EpochUnit::Millis, 5_000);
             lines.map(|line| points.of(line.as_bytes()))
         };

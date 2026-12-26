@@ -3,15 +3,15 @@ number: 11
 title: Appends
 area: Writing
 status: done
-updated: 2026-12-25
+updated: 2026-12-26
 versions: [0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased]
 related: [2, 5, 12, 14, 15, 19]
-issues: [54, 67, 464, 515]
+issues: [54, 67, 464, 515, 609]
 ---
 
 # 11. Appends
 
-**Done** · updated 2026-12-25 · versions 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Writes from JavaScript](milestones/javascript-writes.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
+**Done** · updated 2026-12-26 · versions 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Writes from JavaScript](milestones/javascript-writes.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 5](0005-file-layout.md), [spec 12](0012-late-data-and-dedup.md), [spec 14](0014-hot-tier.md), [spec 15](0015-backfill.md), [spec 19](0019-compaction.md)
 
 ## Summary
@@ -37,7 +37,8 @@ rows and commit every few seconds or megabytes; batch IDs make retries safe.
    value that doesn't fit (out of range, unparsable, inexact) is an error naming the column, never a null. Text is read
    the same way (`timelake_format::text`, also for CSV files): with all of its digits, or not at all. Only the fraction
    of a number becomes the nearest `float` or `double`, since hardly any is exact. The rules go for the values inside
-   structs, lists of any kind, and maps, too. Two keys of a map that would become the same one are an error.
+   structs, lists of any kind, and maps, too. With `round-decimals` (off by default), numbers for a decimal column are
+   rounded first (`timelake_format::rounding`): see [Rounding](#rounding-to-declared-decimals). Two keys of a map that would become the same one are an error.
 2. **Sort** by `(partition, series…, time, insertion time)` and split by time partition. With dedup on, only the last
    of equal `(series, time)` keys is kept, so every file is free of duplicates on its own (0.5.0). Appends past 1 GiB
    sort groups of up to 1 GiB and merge them, so a string column of more than 2 GiB no longer overflows (0.7.0).
@@ -49,6 +50,22 @@ rows and commit every few seconds or megabytes; batch IDs make retries safe.
 4. **Commit** in two steps ([spec 2](0002-commits.md)), with the extended last-value index
    ([spec 6](0006-last-value-index.md)) and head ([spec 7](0007-table-head.md)).
 5. **Maintain** inline when thresholds are met ([spec 20](0020-maintenance.md)).
+
+### Rounding to declared decimals
+A decimal column declares its decimals, and values as decimals take less space than as `double`s
+([spec 5](0005-file-layout.md)). Few `double`s are exact decimals, so without rounding an append refuses them.
+`round-decimals` accepts that loss for a table (#609):
+
+- **One rule:** half away from zero, on the decimal text of the number. For a `double` or `float` that is the shortest
+  text that reads back as the same number, so 2.675 becomes 2.68 whether it comes as a `double`, as text, or as JSON.
+  Rounding the value in binary gives 2.67, and then two writers of the same reading differ.
+- **One implementation:** the engine, the WASM writer, the command line, and the ingestion call
+  `timelake_format::rounding`. Their tests share the cases in `fixtures/rounding.csv`. The result is worked out with
+  arithmetic, and from the text only close to the middle between two decimals; a test compares both on random numbers.
+- **Once, and first:** the row is rounded before dedup, files, the last-value index, rollups, and rules see it.
+- **Never silent:** appends, receipts, and `Stats` count the values that changed. NaN, infinity, and a number with too
+  many digits before the point are errors that name the column and the value, as without the setting.
+- **Not rounded:** the series key, since two series could become one, and decimals inside of structs, lists, and maps.
 
 The same path runs in WebAssembly for JavaScript writers ([spec 13](0013-wasm-writes.md)).
 
@@ -73,3 +90,4 @@ are safe (optimistic commits), but each conflict costs a retry, and many tiny ap
 - 2026-12-25: text that would be rounded or cut off is an error, as other types were already, and so are given insertion
   times (#464)
 - 2026-12-25: rows are sorted by buckets of their series instead of by comparing them (#515)
+- 2026-12-26: numbers are rounded to the decimals of their column if the table wants it (#609)
