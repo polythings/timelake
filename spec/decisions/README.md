@@ -76,6 +76,18 @@ missing.
 | 8 | [Every commit looks at the list of versions before it reports success](0008-list-after-each-commit.md) | Accepted | 2026-12-23 | High | Partly |
 | 9 | [Commits of one process wait in a queue instead of racing](0009-commit-queue.md) | Accepted | 2026-12-25 | High | None |
 | 10 | [Processes that write to one table don't take turns, and don't commit each other's appends](0010-no-turns-between-processes.md) | Rejected | 2026-12-26 | Medium | Partly |
+| 11 | [The version hint only goes up](0011-hint-only-goes-up.md) | Accepted | 2026-12-26 | High | None |
+| 12 | [A writer gives up after a time, not after a number of attempts](0012-commit-timeout.md) | Accepted | 2026-12-25 | Medium | None |
+| 13 | [Timelake has a commit layer of its own on iceberg-rust's types](0013-own-commit-layer.md) | Accepted | 2026-10-11 | High | None |
+| 14 | [Ids of batches are in files of their own, not in the table's metadata](0014-batch-ids-in-files.md) | Accepted | 2026-12-25 | Medium | None |
+| 15 | [A dropped table leaves a last version as its marker](0015-drop-leaves-a-version.md) | Accepted | 2026-12-24 | Medium | None |
+| 16 | [One append does the maintenance that several writers find due](0016-maintenance-in-turns.md) | Accepted | 2026-12-24 | Medium | None |
+| 17 | [Appends merge files of similar size](0017-size-tiered-compaction.md) | Accepted | 2026-10-12 | Medium | Partly |
+| 18 | [Compaction merges sorted files as a stream](0018-streaming-merge.md) | Accepted | 2026-10-17 | High | None |
+| 19 | [Loads check every value, though that takes longer](0019-exact-values.md) | Accepted | 2026-12-25 | High | In the repository |
+| 20 | [Appends sort rows by numbered series](0020-numbered-series-sort.md) | Accepted | 2026-12-25 | High | In the repository |
+| 21 | [A rollup that another program rewrote is out of use until it is created again](0021-rollup-out-of-use.md) | Accepted | 2026-12-24 | High | None |
+| 22 | [The REST catalog is a crate of its own, not an extension of another one](0022-own-rest-catalog.md) | Accepted | 2026-12-23 | High | None |
 
 <!-- decisions:end -->
 
