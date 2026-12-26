@@ -248,6 +248,8 @@ pub(super) struct Held {
     version: Version,
     file: File,
     written: Moment,
+    /// Whether this process had written the file before, too.
+    goes_on: bool,
 }
 
 impl Held {
@@ -257,6 +259,11 @@ impl Held {
 
     pub(super) fn state(&self) -> &State {
         &self.file.state
+    }
+
+    /// Whether this process has read the stream before, and no other one since then.
+    pub(super) fn goes_on(&self) -> bool {
+        self.goes_on
     }
 }
 
@@ -307,6 +314,7 @@ impl Journal {
         let silent = self.takeover_after.map_or(first, |limit| since.elapsed() >= limit);
         let free = |file: &File| file.reader.as_ref().is_none_or(|reader| *reader == self.me);
         if silent || file.as_ref().is_none_or(free) {
+            let goes_on = file.as_ref().is_some_and(|file| file.reader.as_ref() == Some(&self.me));
             let mut file = match file {
                 Some(file) if file.stream == described.stream.id => file,
                 Some(before) => before.next(described),
@@ -314,7 +322,7 @@ impl Journal {
             };
             file.state.kept = file.state.kept.after(described);
             return Ok(match self.write(version, File { reader: Some(self.me.clone()), ..file }).await? {
-                Some(held) => Look::Mine(Box::new(held)),
+                Some(held) => Look::Mine(Box::new(Held { goes_on, ..held })),
                 // Somebody else was faster.
                 None => Look::Wait(Duration::ZERO),
             });
@@ -353,7 +361,7 @@ impl Journal {
         let written = Moment::now(&self.clock);
         let bytes = serde_json::to_vec(&file).map_err(|e| Error::Generic { store: "positions", source: e.into() })?;
         let version = self.files.write(version, bytes.into()).await?;
-        Ok(version.map(|version| Held { version, file, written }))
+        Ok(version.map(|version| Held { version, file, written, goes_on: true }))
     }
 
     /// Says how far the table has the stream now, and which batch comes next. `None` if another process

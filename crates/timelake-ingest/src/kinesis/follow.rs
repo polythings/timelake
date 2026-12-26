@@ -29,6 +29,10 @@ pub(super) trait Output: Clone + Send + Sync + 'static {
     /// rows. Several records that take too much memory together are left alone, or those behind them would be
     /// refused, though each fits.
     fn commit(&self, batch: Name, taken: Arc<Taken>, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>>;
+
+    /// Another process has read the stream, or does. So what comes next can be any record that isn't in the table, and
+    /// nothing has to be kept of those that came before.
+    fn forget(&self) {}
 }
 
 /// Why this process hasn't stored a batch.
@@ -181,12 +185,17 @@ impl<S: Stream, O: Output> Follower<S, O> {
     pub(super) async fn run(self, stop: impl Future<Output = ()>) -> Result<(), String> {
         let mut stop = std::pin::pin!(stop.fuse());
         let (mut seen, mut backoff, mut cut_off) = (Seen::default(), Backoff::default(), None);
+        // The number of the last batch when this process stopped reading.
+        let mut last = None;
         loop {
             let (stream, held) = tokio::select! {
                 biased;
                 () = &mut stop => return Ok(()),
                 claimed = self.claim(&mut seen) => claimed,
             };
+            if !held.goes_on() && last != Some(held.state().batches) {
+                self.output.forget();
+            }
             let began = Instant::now();
             *self.holding.lock() = Some(held.clone());
             {
@@ -195,7 +204,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
             }
             tracing::info!(input = %self.settings.name, stream = %stream.stream.id, "reading the stream");
             let left = self.follow(&stream, held, cut_off.take(), stop.as_mut()).await;
-            *self.holding.lock() = None;
+            last = self.holding.lock().take().map(|held| held.state().batches);
             {
                 let mut now = self.status.lock();
                 (now.reads, now.stalled, now.complete_until, now.failing) = (false, 0, BTreeMap::new(), None);
@@ -265,6 +274,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
                             if !std::mem::replace(&mut waits, true) {
                                 let input = &self.settings.name;
                                 tracing::info!(%input, "waiting: another process reads the stream");
+                                self.output.forget();
                             }
                             tokio::time::sleep(wait).await;
                             continue;
