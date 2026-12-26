@@ -18,7 +18,7 @@ Other processes can commit to the same table, unless they use Timelake 0.7.0 or 
 ([#256](https://github.com/polythings/timelake/issues/256)).
 
 As a service of its own, with a health check and metrics, which takes batches by HTTP, or reads an Amazon Kinesis data
-stream or the topics of an MQTT broker:
+stream, the topics of an MQTT broker, or, with the feature `kafka`, those of a Kafka cluster:
 
 ```bash
 cargo install --git https://github.com/polythings/timelake timelake-ingest

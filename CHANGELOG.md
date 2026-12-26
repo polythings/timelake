@@ -100,6 +100,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timelake-ingest` reads the topics of an MQTT broker ([docs](https://timelake.dev/docs/ingestion/mqtt)): parts of a
   topic can be columns (`plants/{site}/{device}/telemetry`), and a message is acknowledged once its rows are committed.
   A broker that has forgotten the input's session, and so the messages it kept for it, is reported.
+- `timelake-ingest` reads Kafka topics ([docs](https://timelake.dev/docs/ingestion/kafka)), with the feature `kafka`
+  (`kafka-tls` for TLS and SASL). The consumer group's offsets are stored once the rows are committed, and a message that
+  is read twice never replaces a later one. Messages that the cluster had deleted before they were read, and a topic
+  that was deleted and created again, are reported.
 - `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
   told to stop, it commits what it holds and answers the requests that wait for it.
 - Rules in `timelake-ingest` ([docs](https://timelake.dev/docs/ingestion#rules)): a value over or under a limit with

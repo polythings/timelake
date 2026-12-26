@@ -20,6 +20,10 @@ http = ["dep:axum", "dep:timelake-service"]
 kinesis = ["dep:http", "dep:md-5"]
 # The MQTT input.
 mqtt = ["dep:rumqttc", "_broker"]
+# The Kafka input. It builds librdkafka, which takes a C compiler and about a minute, so it isn't in the default.
+kafka = ["dep:rdkafka", "_broker"]
+# TLS and SASL/SCRAM for it, with an OpenSSL that is built from source too.
+kafka-tls = ["kafka", "rdkafka/ssl-vendored"]
 # What inputs that read from a broker share.
 _broker = []
 # The binary `timelake-ingest`: a pipeline as a service. A program that has the pipeline in it can leave it out.
@@ -49,6 +53,7 @@ lz4_flex.workspace = true
 md-5 = { workspace = true, optional = true }
 object_store.workspace = true
 rand.workspace = true
+rdkafka = { workspace = true, optional = true }
 rumqttc = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
