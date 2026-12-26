@@ -598,8 +598,8 @@ pub enum WhenReplaced {
     /// It stops and acknowledges nothing more: the new table can be meant for other data.
     #[default]
     Stop,
-    /// It goes on with the new table, if the rows it holds fit. The new table doesn't know the ids
-    /// of earlier batches, so one that is sent again is written again. Not with a Kinesis input: how far
+    /// It goes on with the new table. A batch whose rows don't fit that one has to be sent again. The new table doesn't
+    /// know the ids of earlier batches, so one that is sent again is written again. Not with a Kinesis input: how far
     /// that one has read belongs to the table.
     Continue,
 }

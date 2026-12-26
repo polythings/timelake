@@ -134,6 +134,24 @@ const TIMED: { readers: string; where: string; answer: string; before: string }[
     before: "Each table's newest metadata is looked up and read",
   },
   {
+    readers: "DuckDB on Delta tables",
+    where: "Python, a new process for each query",
+    answer: "An Arrow table",
+    before: "The tables are attached",
+  },
+  {
+    readers: "DuckDB on Paimon tables",
+    where: "Python, a new process for each query",
+    answer: "An Arrow table",
+    before: "The extension is loaded, and each table gets a view",
+  },
+  {
+    readers: "DuckDB on DuckLake tables",
+    where: "Python, a new process for each query",
+    answer: "An Arrow table",
+    before: "The catalog is attached. It is on the same machine",
+  },
+  {
     readers: "DuckDB and DataFusion on Lance tables",
     where: "Python, a new process for each query",
     answer: "An Arrow table",

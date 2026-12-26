@@ -24,6 +24,14 @@ pub struct Commit {
     pub sequence: i64,
 }
 
+impl Commit {
+    /// Whether it is the first commit of its table. That it has no parent doesn't say so: PyIceberg takes the name of
+    /// the parent away once that has expired.
+    pub fn is_first(&self) -> bool {
+        self.parent.is_none() && self.sequence == 1
+    }
+}
+
 /// The sequence numbers that rollbacks took out of a table's history, as ranges: `9-10,15-20`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RolledBack(Vec<RangeInclusive<i64>>);
@@ -75,11 +83,13 @@ impl RolledBack {
             history.push(commit.sequence);
             (next, above) = (commit.parent, commit.sequence);
         }
-        // The first snapshot, or a table without one now: nothing older is in the history. Below one whose parent has
-        // expired, this can't be told.
-        let before = 0..=above - 1;
-        if next.is_none() && were_current.iter().any(|s| before.contains(s)) {
-            ranges.push(before);
+        // Below a snapshot whose parent has expired, this can't be told, also if it names none ([`Commit::is_first`]).
+        // But if all snapshots since an earlier current one are still there, none was its parent: the history began
+        // again, and nothing before is in it. A table without a snapshot has no history.
+        let is_there = |sequence: &i64| commits.iter().any(|c| c.sequence == *sequence);
+        let begins_again = next.is_none() && (0..above).rev().take_while(is_there).any(|s| were_current.contains(&s));
+        if begins_again || current.is_none() && !were_current.is_empty() {
+            ranges.push(0..=above - 1);
         }
         Self(without(merged(ranges), &history))
     }
@@ -178,8 +188,12 @@ mod tests {
         // To a snapshot that a tag kept, while 4 to 8 had expired: they are out too.
         let tagged = [(3, 2), (9, 8), (10, 9), (11, 3)];
         assert_eq!(updated("", &tagged, 11, &[9, 10, 3, 11]), "4-10");
-        // All snapshots replaced by a new first one.
+        // Another program replaced all rows: 3 has no parent, and 2, the current one until then, is still there.
         assert_eq!(updated("", &[(1, 0), (2, 1), (3, 0), (4, 3)], 4, &[1, 2, 3, 4]), "0-2");
+        // 3 is of a branch.
+        assert_eq!(updated("", &[(2, 1), (3, 2), (4, 0)], 4, &[1, 2, 4]), "0-3");
+        // With 3 gone, it can have been the parent of 4, whose name an expiry took away.
+        assert_eq!(updated("", &[(1, 0), (2, 1), (4, 0)], 4, &[1, 2, 3, 4]), "");
     }
 
     #[test]

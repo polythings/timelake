@@ -151,6 +151,13 @@ impl Target {
         Ok(rows)
     }
 
+    /// Whether `rows`, which fit an earlier schema of the table, can be appended to this one. Errs with the reason if not.
+    pub(crate) fn takes(&self, rows: &RecordBatch) -> Result<(), String> {
+        let rows = without_dropped(rows, &self.schema).map_err(|e| e.to_string())?;
+        // They have an insertion time, or get a column with this one, which doesn't matter here.
+        self.fit(&rows, Inserted::At(0)).map(drop)
+    }
+
     /// Errs on a time no partition holds: the append would fail, and with it every other row.
     fn check_times(&self, rows: &RecordBatch) -> Result<(), String> {
         let (Some(name), Some(chunk)) = (self.partitioned_by(), self.contract.chunk) else { return Ok(()) };
@@ -164,6 +171,19 @@ impl Target {
         }
         Ok(())
     }
+}
+
+/// `rows` that fit an earlier schema of the table, without the columns that it has dropped since then and that have no
+/// value in them. One with a value stays, so the rows don't fit `schema`.
+pub(crate) fn without_dropped(rows: &RecordBatch, schema: &Schema) -> Result<RecordBatch, ArrowError> {
+    if rows.schema_ref().fields() == schema.fields() {
+        return Ok(rows.clone());
+    }
+    let is_needed = |(i, field): (usize, &FieldRef)| {
+        let is_empty = rows.column(i).logical_null_count() == rows.num_rows();
+        (schema.column_with_name(field.name()).is_some() || !is_empty).then_some(i)
+    };
+    rows.project(&rows.schema().fields().iter().enumerate().filter_map(is_needed).collect::<Vec<_>>())
 }
 
 #[cfg(test)]

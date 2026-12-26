@@ -26,6 +26,9 @@ const BEAT: Duration = Duration::from_secs(1);
 
 /// A task that hasn't shown it for this long is replaced: a program can have several runtimes, and stop driving one
 /// without dropping it. The queue of commits gives up on such a runtime as soon.
+///
+/// A process that was paused as a whole for longer can have two such tasks for a moment. Where writes are conditional,
+/// neither replaces a newer state. In a store without `ETag`s, a request that the old one had sent can come last.
 const GONE_AFTER: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

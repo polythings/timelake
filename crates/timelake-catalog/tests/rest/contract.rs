@@ -182,7 +182,7 @@ async fn files_timelake_cant_read_are_refused() {
 }
 
 /// The file of the table whose rows were committed first.
-async fn oldest_file(table: &timelake::Table) -> String {
+pub(crate) async fn oldest_file(table: &timelake::Table) -> String {
     let files = table.files().await.unwrap();
     files.iter().min_by_key(|f| f.sequence_number).unwrap().data_file.file_path().to_string()
 }

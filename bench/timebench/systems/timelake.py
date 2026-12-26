@@ -89,6 +89,7 @@ class Timelake(System):
                 series_key=list(spec.series_key),
                 chunk=spec.chunk,
                 dedup=spec.dedup,
+                properties={f"timelake.{k}": v for k, v in self.place.config.timelake_table_settings.items()},
             )
         else:
             table = self.lake.create_table(name, schema)
@@ -140,7 +141,9 @@ class Timelake(System):
     def table_stats(self) -> dict[str, TableStats]:
         names = [name for name in self.lake.tables() if name.startswith(f"{self.namespace}.")]
         infos = {name.split(".", 1)[1]: self.lake.table(name).info() for name in names}
-        return {name: {"files": info["files"], "rows": info["rows"]} for name, info in infos.items()}
+        return {
+            name: {"files": info["files"], "rows": info["rows"], "bytes": info["bytes"]} for name, info in infos.items()
+        }
 
     @override
     def drop(self, table: str) -> None:
