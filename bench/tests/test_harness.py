@@ -677,8 +677,8 @@ def test_requests_in_the_background_count(monkeypatch: pytest.MonkeyPatch, confi
 
 
 def hold_the_background(request: Request) -> Fate:
-    """Holds the requests that a commit of Timelake leaves to the background."""
-    return Fate.HOLD if file_kind(request.key) in {"hint", "head"} else Fate.SERVE
+    """Holds the writes that a commit of Timelake leaves to the background."""
+    return Fate.HOLD if request.method == "PUT" and file_kind(request.key) in {"hint", "head"} else Fate.SERVE
 
 
 def test_timelake_finishes_the_requests_of_its_commits(config: BenchConfig) -> None:
@@ -706,6 +706,7 @@ def test_timelake_finishes_the_requests_of_its_commits(config: BenchConfig) -> N
         assert written.count(("PUT v", 200)) == table.version
         assert ("PUT head", 200) in written
     finally:
+        gate.open()
         server.close()
 
 
