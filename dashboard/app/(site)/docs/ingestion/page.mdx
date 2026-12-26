@@ -268,8 +268,8 @@ At `service.listen`, `127.0.0.1:9464` by default, it answers:
 To see what limits a pipeline, compare how fast `timelake_ingest_seconds_total` rises for each `step`:
 
 - **`decode`**: making rows of the records, a decoder of your own included
-- **`write`**: writing the rows to files
-- **`commit`**: committing them, with all tries. `timelake_ingest_commit_attempts_total` minus `timelake_ingest_commits_total` is how often another writer committed first
+- **`write`**: writing the rows to files. An append that found some of its batches in the table is here as a whole, before the others are written anew
+- **`commit`**: committing them, with all tries. `timelake_ingest_commit_attempts_total` minus `timelake_ingest_commits_total` is how often another writer committed first. The tries of an append that failed aren’t counted, not even if its commit was made and only the answer got lost
 - **`wait`**: waiting before a commit because [maintenance is behind](#compaction-after-a-commit)
 - **`maintain`**: maintenance of all tables, which runs beside the other steps
 - **`failed`**: reads and writes of tables that failed, and the waits before they were tried again. An append that failed is only here, and not in `write` or `commit`, so look at this step before you compare two runs

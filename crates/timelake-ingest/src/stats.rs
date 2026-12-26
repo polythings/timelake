@@ -33,7 +33,8 @@ pub struct Stats {
     pub duplicates: u64,
     /// Commits of rows to the output table.
     pub commits: u64,
-    /// Attempts to make them: more than there are commits if other writers committed first.
+    /// Attempts to make them: more than there are commits if other writers committed first. Those of an append that
+    /// failed aren't counted, also if it turns out later that its commit was made.
     pub attempts: u64,
     /// Where the time went.
     pub spent: Spent,
@@ -95,7 +96,8 @@ pub struct Stats {
 pub struct Spent {
     /// Making rows of the records, which includes a decoder of your own.
     pub decoding: Duration,
-    /// Writing the rows to files of the output table.
+    /// Writing the rows to files of the output table. An append that found some of its batches in the table is here as a
+    /// whole, with its wait for a turn to commit.
     pub writing: Duration,
     /// Committing them, with all attempts.
     pub committing: Duration,
