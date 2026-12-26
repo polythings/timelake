@@ -261,11 +261,13 @@ impl Table {
         };
         let Some(place) = place else { return Ok(None) };
         let (mut files, mut batches) = (0, 0);
-        for size in sizes {
-            if (batches..batches + size.batches).contains(&place) {
-                return Ok((size.batches == 1).then(|| files..files + size.files));
+        for (size, appends) in sizes {
+            let before = (place - batches).checked_div(size.batches).filter(|before| *before < appends);
+            if let Some(before) = before {
+                let first = files + before * size.files;
+                return Ok((size.batches == 1).then(|| first..first + size.files));
             }
-            (files, batches) = (files + size.files, batches + size.batches);
+            (files, batches) = (files + appends * size.files, batches + appends * size.batches);
         }
         Ok(None)
     }

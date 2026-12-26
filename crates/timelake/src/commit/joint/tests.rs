@@ -169,14 +169,16 @@ async fn the_rows_of_a_batch_are_told_from_those_of_other_appends() {
     line.row(3, no_maintenance()).await;
     line.row(4, batch_ids(&["b", "c"])).await;
     line.append(&[row(5), (T0 + 86_400_000_000, 6, 5.0)], numbered("input", 7)).await;
-    line.row(7, batch_id("d")).await;
+    for (device, id) in [(7, "d"), (8, "e"), (9, "f")] {
+        line.row(device, batch_id(id)).await;
+    }
     let (store, done) = line.go().await;
     let snapshot = done[0].as_ref().unwrap().1.commit.snapshot_id;
     let table = newest(&store).await;
     let summary = &table.metadata().current_snapshot().unwrap().summary().additional_properties;
-    assert_eq!((summary[APPENDS].as_str(), summary[APPEND_SIZES].as_str()), ("5", "1/1,1/0,1/2,2/1,1/1"));
+    assert_eq!((summary[APPENDS].as_str(), summary[APPEND_SIZES].as_str()), ("7", "1/1,1/0,1/2,2/1,1/1x3"));
     let mut merged = table.clone();
-    for device in 8..12 {
+    for device in 10..14 {
         merged = merged.append(&[batch(&[row(device)])], no_maintenance()).await.unwrap().0;
     }
     let (merged, report) = merged.maintain(MaintainOptions::default()).await.unwrap();
@@ -184,7 +186,9 @@ async fn the_rows_of_a_batch_are_told_from_those_of_other_appends() {
     for table in [table, merged] {
         assert_eq!(devices_of(&table, "a").await, Some(vec![1, 2]));
         assert_eq!(devices_of(&table, "input-7").await, Some(vec![5, 6]));
-        assert_eq!(devices_of(&table, "d").await, Some(vec![7]));
+        for (device, id) in [(7, "d"), (8, "e"), (9, "f")] {
+            assert_eq!(devices_of(&table, id).await, Some(vec![device]));
+        }
         // Two batches of one append, and an append whose id nobody has given.
         assert_eq!((devices_of(&table, "b").await, devices_of(&table, "c").await), (None, None));
         assert!(table.rows_of_append(snapshot).await.unwrap().is_none());
@@ -205,8 +209,13 @@ async fn the_only_batch_of_a_commit_can_be_of_any_append() {
 #[test]
 fn sizes_that_nobody_understands_tell_nothing() {
     let size = |files, batches| Size { files, batches };
-    assert_eq!(Size::read(&Size::write(&[size(1, 0), size(12, 3)])), Some(vec![size(1, 0), size(12, 3)]));
-    for value in ["", "1", "1/", "1/1,", "a/1", "1/1/1", "-1/1"] {
+    let mut all = vec![size(1, 1); 1_000];
+    assert_eq!(Size::write(&all), "1/1x1000");
+    all.extend([size(12, 3), size(1, 0), size(1, 0)]);
+    assert_eq!(Size::write(&all), "1/1x1000,12/3,1/0x2");
+    let runs = vec![(size(1, 1), 1_000), (size(12, 3), 1), (size(1, 0), 2)];
+    assert_eq!(Size::read(&Size::write(&all)), Some(runs));
+    for value in ["", "1", "1/", "1/1,", "a/1", "1/1/1", "-1/1", "1/1x", "1/1x-1", "1/1x1x1"] {
         assert_eq!(Size::read(value), None, "{value:?}");
     }
 }

@@ -42,9 +42,9 @@ mod tests;
 /// The summary's property with the number of appends in a commit, if they are several.
 pub(crate) const APPENDS: &str = "timelake.appends";
 
-/// The summary's property that tells these appends apart ([`Size`]), such as `1/1,2/1`: the first one has the commit's first
-/// data file and its first batch, the second one the next two files and the next batch. If a commit doesn't have it, nobody
-/// can tell.
+/// The summary's property that tells these appends apart ([`Size`]), such as `2/1,1/1x3`: the first one has the commit's
+/// first two data files and its first batch, and each of the next three has one file and one batch. If a commit of several
+/// appends doesn't have it, nobody can tell.
 pub(crate) const APPEND_SIZES: &str = "timelake.append-sizes";
 
 /// How many batch ids go into one commit at most: as many as one append of an ingestion has.
@@ -94,17 +94,24 @@ impl Size {
         Self { files: append.files.len(), batches: append.batch_ids.len() }
     }
 
+    /// The value of [`APPEND_SIZES`]: every commit writes the summaries of all snapshots anew, so it is short.
     fn write(all: &[Self]) -> String {
-        all.iter().map(|size| format!("{}/{}", size.files, size.batches)).collect::<Vec<_>>().join(",")
+        let runs = all.chunk_by(|a, b| a == b).map(|run| {
+            let Self { files, batches } = run[0];
+            if run.len() == 1 { format!("{files}/{batches}") } else { format!("{files}/{batches}x{}", run.len()) }
+        });
+        runs.collect::<Vec<_>>().join(",")
     }
 
-    /// Reads the value of [`APPEND_SIZES`]. `None` if it isn't one.
-    pub(crate) fn read(value: &str) -> Option<Vec<Self>> {
-        let one = |size: &str| {
+    /// Reads the value of [`APPEND_SIZES`], each size with the number of appends in a row that have it. `None` if it isn't
+    /// one.
+    pub(crate) fn read(value: &str) -> Option<Vec<(Self, usize)>> {
+        let run = |run: &str| {
+            let (size, appends) = run.split_once('x').unwrap_or((run, "1"));
             let (files, batches) = size.split_once('/')?;
-            Some(Self { files: files.parse().ok()?, batches: batches.parse().ok()? })
+            Some((Self { files: files.parse().ok()?, batches: batches.parse().ok()? }, appends.parse().ok()?))
         };
-        value.split(',').map(one).collect()
+        value.split(',').map(run).collect()
     }
 }
 
