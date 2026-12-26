@@ -505,5 +505,31 @@
     "summary": "The batch is read again. Dropping a column is an ordinary change, and a pipeline that stands still is an outage, so it can't stop. Keeping the records would take three times the memory for every batch that waits, so a pipeline with the same limit would hold a third of the records, for something that happens a few times in a table's life. A dead letter that is made from a row has what the decoder and the processors made of the record, and not what was sent, so nobody could correct it and send it again.",
     "specs": [36],
     "issues": [701]
+  },
+  {
+    "number": 60,
+    "slug": "0060-the-catalog-plans-scans-if-asked",
+    "title": "The catalog plans a scan for a client that asks, and doesn't tell clients to ask",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "The catalog plans scans, and a client uses that if its configuration says so. It saves a client the requests for the manifests, and about 70 to 130 ms for a query here, most of what it takes to find the files. That is worth an endpoint, since the code that leaves out files is the one that Timelake's own queries use. The catalog doesn't tell clients to ask: by the REST API, they then must not plan by themselves, and a client without the code for it has to stop. It would also be wrong for a table with row-level deletes, which the catalog doesn't plan (406).",
+    "specs": [32],
+    "issues": [129]
+  },
+  {
+    "number": 61,
+    "slug": "0061-the-catalog-announces-no-commits",
+    "title": "The catalog doesn't announce commits",
+    "status": "rejected",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "high",
+    "rawData": "none",
+    "summary": "The catalog doesn't announce commits. Timelake's writers commit to the bucket without it, so it doesn't know of their commits, and whoever relied on its events would miss those. The bucket sees every one, and S3 can send a notification for each new metadata file. The catalog would also have to keep events that it couldn't deliver, and it keeps no state.",
+    "specs": [32],
+    "issues": [129, 82]
   }
 ]

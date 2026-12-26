@@ -49,6 +49,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Benchmarks: results say which build of Timelake they measured, by the SHA-256 of the library and the command line, and
   by its commit if they ran on the machine of the weekly runs. Until a release, all builds have one version.
 - Benchmarks: Delta Lake as a system, written by delta-rs and read by DuckDB. The lakehouse profile runs it.
+- Benchmarks: Paimon as a system, written through its Java API and read by DuckDB. The time its JVM takes to start is
+  recorded by itself. The lakehouse profile runs it.
 - Benchmarks: DuckLake as a system, with its catalog in a DuckDB file, in SQLite, or in PostgreSQL, and with or without
   small inserts kept in the catalog. Results have the size of the catalog and the CPU time of the whole machine, and the
   cost counts the catalog's disk. `bench/profiles/lakehouse.toml` runs it beside Timelake and Iceberg.
@@ -147,9 +149,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   which DuckDB uses), and `--max-age` saves the look for a newer version. Clients that only add rows can say so with the
   header `Timelake-Rebase-Appends: true`. Their appends go on top of what others committed first, several in one version,
   where they would try again and give up (`--rebase-appends`). Timelake's own writers and `timelake maintain` ask it to let
-  them go first (`timelake_commit_requests`). A commit after which
-  Timelake couldn't read or write the table is refused with the reason, such as one with row-level deletes. An engine is
-  told that its commit failed only if no table needs the files that it wrote, also when a proxy sends the commit twice.
+  them go first (`timelake_commit_requests`). Engines can ask the catalog which files a query has to read. A commit after
+  which Timelake couldn't read or write the table is refused with the reason, such as one with row-level deletes. An
+  engine is told that its commit failed only if no table needs the files that it wrote, also when a proxy sends the
+  commit twice.
   If an engine expires snapshots, the table still knows their batches, so one that is sent again isn't written twice.
   The program listens on this machine only unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or
   `--token-file`) or `--allow-anonymous` where other machines reach it. In the repository, not on crates.io yet ([spec

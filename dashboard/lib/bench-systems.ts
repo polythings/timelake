@@ -17,6 +17,7 @@ export const ENGINES: Record<string, string> = {
   "iceberg+duckdb": "Iceberg (PyIceberg) + DuckDB",
   "s3tables+duckdb": "S3 Tables + DuckDB",
   "delta+duckdb": "Delta Lake",
+  "paimon+duckdb": "Paimon",
   "ducklake+duckdb": "DuckLake (DuckDB file)",
   "ducklake-sqlite+duckdb": "DuckLake (SQLite)",
   "ducklake-postgres+duckdb": "DuckLake (PostgreSQL)",
@@ -39,6 +40,7 @@ export const SYSTEMS: Record<string, string> = {
   iceberg: "Iceberg (PyIceberg)",
   s3tables: "S3 Tables (PyIceberg)",
   delta: "Delta Lake",
+  paimon: "Paimon",
   ducklake: "DuckLake (DuckDB file)",
   "ducklake-sqlite": "DuckLake (SQLite)",
   "ducklake-postgres": "DuckLake (PostgreSQL)",
@@ -66,6 +68,7 @@ const SYSTEM_COLORS: Record<string, string> = {
   questdb: "var(--chart-8)",
   influxdb3: "var(--chart-9)",
   delta: "var(--chart-11)",
+  paimon: "var(--chart-12)",
   // One color for all forms of DuckLake: their names tell them apart.
   ducklake: "var(--chart-10)",
   "ducklake-sqlite": "var(--chart-10)",
@@ -203,6 +206,16 @@ export const SYSTEM_INFO: Record<string, SystemInfo> = {
       "Partitions by day, zstd, Z-order by series key and time, and old files deleted. Default: no partitions and no maintenance.",
     readers: ["duckdb"],
   },
+  paimon: {
+    summary: "Paimon tables, written through its Java API without Flink and read by DuckDB's community extension.",
+    writes: "A commit per batch, with a primary key where rows arrive twice.",
+    maintenance: "Compaction, and in tuned runs the deletion of old snapshots.",
+    when: "While it ingests in tuned runs, and a separate step after ingest.",
+    maintains: "separate",
+    tuned:
+      "Partitions by day whose files stay clustered by series key and time, and deletion vectors where there is a primary key. Default: no partitions, and small files merged after ingest.",
+    readers: ["duckdb"],
+  },
   ducklake: duckLake("a DuckDB file", true),
   "ducklake-sqlite": duckLake("a SQLite file", true),
   "ducklake-postgres": duckLake("a PostgreSQL server on the same machine", true),
@@ -292,7 +305,7 @@ export const READERS: Record<string, string> = {
 export const READER_INFO: Record<string, string> = {
   timelake: "Timelake's own reader (the CLI, on DataFusion), with dedup on read, its indexes and its cache.",
   duckdb:
-    "DuckDB reading the files directly with its Iceberg, Delta, DuckLake, Lance, or Parquet support: no Timelake software.",
+    "DuckDB reading the files directly with its Iceberg, Delta, Paimon, DuckLake, Lance, or Parquet support: no Timelake software.",
   datafusion: "Apache DataFusion reading the files directly, from Python.",
   postgres: "SQL over PostgreSQL's protocol.",
   clickhouse: "ClickHouse's own SQL over HTTP.",

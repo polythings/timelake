@@ -12,6 +12,7 @@ mod creates;
 mod drops;
 mod expiry;
 mod foreign;
+mod plans;
 mod races;
 mod read;
 mod service;

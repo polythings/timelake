@@ -15,14 +15,15 @@ use timelake::{Lake, TableName};
 use self::answer::{Answer, Failure, NoContent, Read, has_tag, json, not_modified};
 use self::types::{
     CommitTable, CommitTransaction, Config, ConfigQuery, CreateNamespace, CreateTable, DropQuery, ErrorBody,
-    ListNamespaces, ListTables, LoadQuery, LoadTable, Namespace, NamespaceProperties, NamespacesQuery, table_name,
+    ListNamespaces, ListTables, LoadQuery, LoadTable, Namespace, NamespaceProperties, NamespacesQuery, PlanScan,
+    Planned, table_name,
 };
 use crate::catalog::Catalog;
 use crate::error::Error;
 
 /// What a client is told that it can call (`GET /v1/config`): the rest of the API isn't there, and a client that reads
 /// this won't try it.
-const ENDPOINTS: [&str; 12] = [
+const ENDPOINTS: [&str; 13] = [
     "GET /v1/{prefix}/namespaces",
     "POST /v1/{prefix}/namespaces",
     "GET /v1/{prefix}/namespaces/{namespace}",
@@ -34,6 +35,7 @@ const ENDPOINTS: [&str; 12] = [
     "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
     "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
     "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+    "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}/plan",
     "POST /v1/{prefix}/transactions/commit",
 ];
 
@@ -60,6 +62,7 @@ pub fn router(catalog: Catalog) -> Router {
             "/v1/namespaces/{namespace}/tables/{table}",
             get(load_table).head(table_exists).post(commit).delete(drop_table),
         )
+        .route("/v1/namespaces/{namespace}/tables/{table}/plan", post(plan))
         .route("/v1/transactions/commit", post(commit_transaction))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .fallback(unsupported)
@@ -189,6 +192,17 @@ async fn commit(
 ) -> Result<LoadTable, Failure> {
     let name = in_path(path)?;
     Ok(LoadTable::of(&catalog.commit(&name, change.commit(rebase(&headers)?)).await?, LoadQuery::default())?)
+}
+
+async fn plan(
+    State(catalog): State<Catalog>,
+    path: InPath,
+    Read(Json(scan)): Read<Json<PlanScan>>,
+) -> Result<Response, Failure> {
+    let name = in_path(path)?;
+    let scan = scan.scan()?;
+    let files = catalog.plan(&name, &scan).await?;
+    Ok(Json(Planned::of(&files, &scan)).into_response())
 }
 
 async fn commit_transaction(
