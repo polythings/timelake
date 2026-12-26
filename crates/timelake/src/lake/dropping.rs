@@ -517,7 +517,7 @@ impl Lake {
         // Listed after the files (see the module's documentation).
         let versions = self.listed_versions(location).await?;
         if versions.keys().next_back() > marker.as_ref() {
-            files.retain(|file| marker.is_some() || is_timelakes(location, &file.uri));
+            files.retain(|file| marker.is_some() || is_own(location, &file.uri));
             return self.left_beside_the_next(name, location, marker, files).await;
         }
         if let Some(marker) = marker {
@@ -527,7 +527,7 @@ impl Lake {
                 let what = "there is no such table, but files of another program, which stay, such as";
                 return Err(Error::invalid(format!("{name}: {what} {}", file.uri)));
             }
-            files.retain(|file| is_timelakes(location, &file.uri));
+            files.retain(|file| is_own(location, &file.uri));
         }
         let hint = hint_uri(location);
         let (mut versions, mut others) = (vec![], vec![]);
