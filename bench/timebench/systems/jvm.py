@@ -35,7 +35,7 @@ class JvmSystem(System):
         if self._writer is None:
             self._writer = JvmWriter(
                 self.place.local_dir / "jvm",
-                format=self.name,
+                self.name,
                 root=self.place.root,
                 tuned=self.tuned,
                 options=self.options(),

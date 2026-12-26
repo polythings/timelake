@@ -45,6 +45,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Benchmarks: Delta Lake as a system, written by delta-rs and read by DuckDB. The lakehouse profile runs it.
 - Benchmarks: Paimon as a system, written through its Java API and read by DuckDB. The time its JVM takes to start is
   recorded by itself. The lakehouse profile runs it.
+- Benchmarks: Hudi as a system, written with its Java client and read by DuckDB. The lakehouse profile runs it.
 - Benchmarks: DuckLake as a system, with its catalog in a DuckDB file, in SQLite, or in PostgreSQL, and with or without
   small inserts kept in the catalog. Results have the size of the catalog and the CPU time of the whole machine, and the
   cost counts the catalog's disk. `bench/profiles/lakehouse.toml` runs it beside Timelake and Iceberg.

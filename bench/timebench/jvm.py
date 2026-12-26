@@ -35,27 +35,32 @@ class JvmError(RuntimeError):
     """What the writer answered to a command that failed."""
 
 
-def command() -> list[str]:
-    """How the writer is started."""
+NOT_FOR = {"paimon": ("hudi-", "avro-", "parquet-"), "hudi": ("paimon-",)}
+"""Jars that a format's writer runs without: Paimon's bundle has its own copy of classes that Hudi needs."""
+
+
+def command(kind: str) -> list[str]:
+    """How the writer of a format is started."""
     if not (HOME / "stamp").is_file():
         msg = "the JVM writers aren't built: run infra/jvm.sh on the machine of the run"
         raise JvmError(msg)
-    return [str(HOME / "jdk/bin/java"), *FLAGS, "-cp", str(HOME / "lib/*"), "bench.Main"]
+    jars = [str(jar) for jar in sorted((HOME / "lib").glob("*.jar")) if not jar.name.startswith(NOT_FOR[kind])]
+    return [str(HOME / "jdk/bin/java"), *FLAGS, "-cp", ":".join(jars), "bench.Main"]
 
 
 class JvmWriter:
     """One writer process, with the tables of one system open."""
 
-    def __init__(self, folder: Path, **options: object) -> None:
-        """Starts the process and opens the tables; ``folder`` is for the batches and the log."""
+    def __init__(self, folder: Path, kind: str, **options: object) -> None:
+        """Starts the process and opens the tables of the format ``kind``; ``folder`` is for the batches and the log."""
         started = time.perf_counter()
         folder.mkdir(parents=True, exist_ok=True)
         self.batch = folder / "batch.arrows"
         self.log = (folder / "jvm.log").open("ab")
         self.process = subprocess.Popen(
-            command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True
+            command(kind), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True
         )
-        self.send("open", **options)
+        self.send("open", format=kind, **options)
         self.start_seconds = time.perf_counter() - started
 
     def send(self, op: str, **arguments: object) -> None:
