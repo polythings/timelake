@@ -6,7 +6,8 @@ read.
 
 New here? Read [How it works](https://timelake.dev/docs/how-it-works) and the
 [Codebase tour](https://timelake.dev/docs/codebase) first. The [specs](spec/README.md) hold the design, one numbered spec per feature, with its status;
-milestones made of specs are the [roadmap](spec/milestones/README.md).
+milestones made of specs are the [roadmap](spec/milestones/README.md). Why ideas were accepted, rejected, or put off is in the
+[decision records](spec/decisions/README.md).
 
 Found a security problem? Don't open an issue: report it privately as [SECURITY.md](SECURITY.md) describes.
 
@@ -24,13 +25,32 @@ Found a security problem? Don't open an issue: report it privately as [SECURITY.
    ([dashboard/app/(site)/docs](dashboard/app/(site)/docs)), adds or updates tests, and adds a line to
    [CHANGELOG.md](CHANGELOG.md).
 
+## Decisions
+
+An idea that was measured or seriously considered, and then accepted, rejected, or put off, gets a record in
+[`spec/decisions/`](spec/decisions/README.md): in the pull request that builds it, or in one of its own if nothing else
+changes. It has the options, the numbers with a link to the raw results and the command that repeats them, the reason, how sure
+we are, and what would change our mind. A record without raw results says so.
+
+**A record explains, it doesn't bind.** Read it before you try the same idea again. If you have a reason to doubt it, measure
+again and write a new record that supersedes the old one. Old records aren't rewritten, only marked.
+
+## Generic examples
+
+Everything public stays generic: code, docs, specs, decision records, commits, issues, and pull requests.
+
+- **No names** of a company, product, or customer of anyone who tries Timelake.
+- **Nothing from a private deployment:** no data, rates, record shapes, timings, or designs. If one showed a problem, build a
+  made-up stream that shows it too, and use that.
+- **Numbers** come from this repository's benchmarks and from made-up streams.
+
 ## Comments and docs
 
 - **Public items get a short doc comment**: what it does, and anything a caller must know (errors, units, invariants).
   One to three lines is usually enough.
 - **Comments explain why, not what.** Don't restate the code. Do explain a non-obvious choice, a workaround, or a
   number that came from a measurement.
-- **No long comments.** If an explanation needs a page, it belongs in a spec or the docs. Link to it from the code.
+- **No long comments.** If an explanation needs a page, it belongs in a spec, a decision record, or the docs. Link to it from the code.
 - **The docs describe `main`,** and say so above every page. A sentence that is only true until the next release goes
   into `<Until version="0.8.0">` (`dashboard/components/docs/release.tsx`), and disappears with that release.
 - **The recipes run in a test** (`crates/timelake-cli/tests/recipes.rs`): it runs the `bash` and `console` blocks of a

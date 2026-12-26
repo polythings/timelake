@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -43,6 +44,7 @@ use url::Url;
 
 pub use crate::block_cache::CacheStats;
 use crate::block_cache::{CacheConfig, Cached, CachedForScan, CachedStore};
+use crate::contract::parse_duration;
 use crate::error::{Error, Result};
 use crate::rate_limit::RequestRate;
 pub use crate::requests::RequestStats;
@@ -73,14 +75,18 @@ pub struct Storage {
     footer_reads: Arc<Semaphore>,
     /// How a cold table load finds the newest version.
     version_lookup: VersionLookup,
+    /// The time between two writes of the same object.
+    overwrite_interval: Duration,
     /// The block cache under `store`, if on.
     cache: Option<Arc<CachedStore>>,
     /// The requests sent to the store.
     requests: Arc<Requests>,
     /// How much table metadata a lake on this store keeps in memory.
     metadata_cache_bytes: u64,
-    /// Whether the commits of a lake on this store wait in a queue.
-    commit_queue: bool,
+    /// How the commits of a lake on this store wait for each other.
+    commit_queue: CommitQueue,
+    /// Whether a commit returns before its version hint and head are written.
+    background_writes: bool,
     /// Whether conditional writes need no test: one passed, the option is `off`, or the files are on the local disk.
     /// Clones share it.
     conditional_writes_trusted: Arc<AtomicBool>,
@@ -169,10 +175,27 @@ pub(crate) struct Listed {
     pub last_modified: DateTime<Utc>,
 }
 
-/// Storage option choosing whether the commits that a lake makes to the same table at the same time wait in a
-/// queue (spec 2): `on` (the default) or `off`. With `off`, they race as those of several processes do: one of them is
-/// committed, and the others try again.
+/// Storage option choosing how the commits that a lake makes to the same table at the same time wait for each other
+/// (spec 2):
+///
+/// - `on` (the default): in a queue, and the appends that wait there one behind the other go into one commit.
+/// - `one-by-one`: in a queue, and each is a commit of its own.
+/// - `off`: they don't. They race as those of several processes do: one is committed, and the others try again.
 pub const COMMIT_QUEUE_OPTION: &str = "timelake_commit_queue";
+
+/// The values of [`COMMIT_QUEUE_OPTION`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CommitQueue {
+    #[default]
+    On,
+    OneByOne,
+    Off,
+}
+
+/// Storage option choosing whether a commit leaves the version hint and the table's head to the background (spec 2):
+/// `on` (the default) or `off`. With `off`, it returns after they are written, for hosts that stop a process as soon as
+/// it has answered, as AWS Lambda does.
+pub const BACKGROUND_WRITES_OPTION: &str = "timelake_background_writes";
 
 /// Storage option mapping a warehouse URL onto a local directory (see [`Storage::open`]).
 pub const LOCAL_ROOT_OPTION: &str = "timelake_local_root";
@@ -211,6 +234,12 @@ pub const FOOTER_READS_OPTION: &str = "timelake_footer_reads";
 /// rate. A number is a cap that always holds, lowered and raised in the same way. Requests for a table's metadata go
 /// before those for its data. With `off`, each throttled request is only retried after a delay.
 pub const REQUEST_RATE_OPTION: &str = "timelake_request_rate";
+
+/// Storage option setting how long to wait between two writes of the same object, for the two that every commit
+/// overwrites, a table's version hint and its head: a duration such as `1s`. A newer state replaces one that waits.
+/// Cloudflare R2 and Google Cloud Storage take about one write a second to the same object, and answer more with 429,
+/// so it is `1s` for them (R2 by its endpoint), and `0s` for others.
+pub const OVERWRITE_INTERVAL_OPTION: &str = "timelake_overwrite_interval";
 
 /// Storage option choosing the block cache (spec 22): `off`, `memory` (the default for object
 /// stores and HTTPS) or `disk` (memory and a directory shared by every process on the machine).
@@ -372,6 +401,17 @@ fn take_switch(options: &mut HashMap<String, String>, key: &str) -> Result<Optio
         _ => Err(Error::config(format!("{key} must be on or off, got {value:?}"))),
     };
     options.remove(key).map(read).transpose()
+}
+
+/// Removes [`COMMIT_QUEUE_OPTION`] from `options`.
+fn take_commit_queue(options: &mut HashMap<String, String>) -> Result<CommitQueue> {
+    let Some(value) = options.remove(COMMIT_QUEUE_OPTION) else { return Ok(CommitQueue::default()) };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" => Ok(CommitQueue::On),
+        "one-by-one" => Ok(CommitQueue::OneByOne),
+        "off" => Ok(CommitQueue::Off),
+        _ => Err(Error::config(format!("{COMMIT_QUEUE_OPTION} must be on, one-by-one, or off, got {value:?}"))),
+    }
 }
 
 /// Removes option `key`, a number of bytes, from `options`.
@@ -547,8 +587,14 @@ impl Storage {
     /// [`CONDITIONAL_WRITE_CHECK_OPTION`]).
     pub fn open(url: &Url, mut options: HashMap<String, String>) -> Result<Self> {
         let metadata_cache_bytes = take_bytes(&mut options, METADATA_CACHE_BYTES_OPTION, DEFAULT_METADATA_CACHE_BYTES)?;
-        let commit_queue = take_switch(&mut options, COMMIT_QUEUE_OPTION)?.unwrap_or(true);
-        Ok(Self { metadata_cache_bytes, commit_queue, ..Self::open_store(url, options, ReqwestConnector::default())? })
+        let commit_queue = take_commit_queue(&mut options)?;
+        let background_writes = take_switch(&mut options, BACKGROUND_WRITES_OPTION)?.unwrap_or(true);
+        Ok(Self {
+            metadata_cache_bytes,
+            commit_queue,
+            background_writes,
+            ..Self::open_store(url, options, ReqwestConnector::default())?
+        })
     }
 
     pub(crate) fn open_store(
@@ -581,6 +627,7 @@ impl Storage {
         storage.list_prefix = read.list_prefix(listings)?;
         storage.check = read.freshness_check(listings, storage.list_prefix)?;
         storage.version_lookup = read.version_lookup;
+        storage.overwrite_interval = read.overwrite_interval(scheme, endpoint.as_deref());
         storage.lister = lister;
         storage.disk = (scheme == "file").then(|| Arc::new(LocalFileSystem::new()));
         if conditional_writes == Some(false) || !storage.is_remote() {
@@ -608,10 +655,12 @@ impl Storage {
             warm_connections: 0,
             footer_reads: Arc::new(Semaphore::new(DEFAULT_FOOTER_READS)),
             version_lookup: VersionLookup::List,
+            overwrite_interval: Duration::ZERO,
             cache: None,
             requests: Arc::default(),
             metadata_cache_bytes: DEFAULT_METADATA_CACHE_BYTES,
-            commit_queue: true,
+            commit_queue: CommitQueue::default(),
+            background_writes: true,
             conditional_writes_trusted: Arc::default(),
             upload_buffer: UPLOAD_BUFFER,
         })
@@ -622,14 +671,24 @@ impl Storage {
         self.cache.as_ref().map(|c| c.stats())
     }
 
+    /// How long to wait between two writes of the same object (see [`OVERWRITE_INTERVAL_OPTION`]).
+    pub(crate) fn overwrite_interval(&self) -> Duration {
+        self.overwrite_interval
+    }
+
     /// How much table metadata a lake on this store keeps (see [`METADATA_CACHE_BYTES_OPTION`]).
     pub(crate) fn metadata_cache_bytes(&self) -> u64 {
         self.metadata_cache_bytes
     }
 
-    /// Whether the commits of a lake on this store wait in a queue (see [`COMMIT_QUEUE_OPTION`]).
-    pub(crate) fn commit_queue(&self) -> bool {
+    /// How the commits of a lake on this store wait for each other (see [`COMMIT_QUEUE_OPTION`]).
+    pub(crate) fn commit_queue(&self) -> CommitQueue {
         self.commit_queue
+    }
+
+    /// Whether a commit returns before its version hint and head are written (see [`BACKGROUND_WRITES_OPTION`]).
+    pub(crate) fn background_writes(&self) -> bool {
+        self.background_writes
     }
 
     /// The requests sent to the store since it was opened, by any query, append or maintenance: retries included, and
@@ -644,6 +703,12 @@ impl Storage {
         Self::new(store, base.to_string(), true).unwrap()
     }
 
+    /// This store as one that takes a write of the same object only once in this time.
+    #[cfg(test)]
+    pub(crate) fn with_overwrite_interval(self, overwrite_interval: Duration) -> Self {
+        Self { overwrite_interval, ..self }
+    }
+
     /// This store as one across a network, whose client repeats requests, but not those that are sent once.
     #[cfg(test)]
     pub(crate) fn into_remote(mut self) -> Self {
@@ -652,10 +717,17 @@ impl Storage {
         self
     }
 
-    /// This store as `timelake_commit_queue=off` would open it.
+    /// This store as `timelake_commit_queue=<queue>` would open it.
     #[cfg(test)]
-    pub(crate) fn without_commit_queue(mut self) -> Self {
-        self.commit_queue = false;
+    pub(crate) fn queue_commits(mut self, queue: CommitQueue) -> Self {
+        self.commit_queue = queue;
+        self
+    }
+
+    /// This store as `timelake_background_writes=off` would open it.
+    #[cfg(test)]
+    pub(crate) fn without_background_writes(mut self) -> Self {
+        self.background_writes = false;
         self
     }
 
@@ -1508,6 +1580,7 @@ struct ReadOptions {
     /// Footers that queries read at the same time.
     footer_reads: usize,
     request_rate: RequestRate,
+    overwrite_interval: Option<Duration>,
 }
 
 impl ReadOptions {
@@ -1532,7 +1605,17 @@ impl ReadOptions {
             warm_connections,
             footer_reads,
             request_rate: take_option(options, REQUEST_RATE_OPTION)?.unwrap_or_default(),
+            overwrite_interval: options
+                .remove(OVERWRITE_INTERVAL_OPTION)
+                .map(|s| parse_duration(&s).map_err(|e| Error::config(format!("{OVERWRITE_INTERVAL_OPTION}: {e}"))))
+                .transpose()?,
         })
+    }
+
+    /// The time between two writes of the same object in a store of `scheme` at `endpoint`.
+    fn overwrite_interval(&self, scheme: &str, endpoint: Option<&str>) -> Duration {
+        let one_a_second = scheme == "gs" || endpoint.is_some_and(|e| e.contains(".r2.cloudflarestorage.com"));
+        self.overwrite_interval.unwrap_or(if one_a_second { Duration::from_secs(1) } else { Duration::ZERO })
     }
 
     /// The prefix of listings in a store with these `listings` (`None`: it doesn't list by key prefix).
@@ -1643,7 +1726,6 @@ mod tests {
     use crate::testing::commits::{append, devices, expire, expiring, table_with};
     use crate::testing::{FaultyStore, Op, T0, answer, batch, opts, reopen_directory_bucket, schema};
     use crate::warehouse::Warehouse;
-    use std::time::Duration;
 
     /// Larger than `BufWriter`'s buffer, so the file is uploaded in parts.
     const LARGE: usize = 11 << 20;
@@ -1897,15 +1979,18 @@ mod tests {
     }
 
     #[test]
-    fn commits_wait_in_a_queue_unless_told() {
+    fn appends_that_wait_go_into_one_commit_unless_told() {
         let queue = |value: Option<&str>| {
             let options = value.map(|value| (COMMIT_QUEUE_OPTION.to_string(), value.to_string())).into_iter().collect();
             Storage::open(&Url::parse("memory://").unwrap(), options)
                 .map(|s| s.commit_queue())
                 .map_err(|e| e.to_string())
         };
-        assert_eq!([queue(None), queue(Some("on")), queue(Some(" Off "))], [Ok(true), Ok(true), Ok(false)]);
-        assert_eq!(queue(Some("1")), Err("timelake_commit_queue must be on or off, got \"1\"".to_string()));
+        assert_eq!([queue(None), queue(Some("on"))], [Ok(CommitQueue::On), Ok(CommitQueue::On)]);
+        assert_eq!(queue(Some("one-by-one")), Ok(CommitQueue::OneByOne));
+        assert_eq!(queue(Some(" Off ")), Ok(CommitQueue::Off));
+        let error = "timelake_commit_queue must be on, one-by-one, or off, got \"1\"";
+        assert_eq!(queue(Some("1")), Err(error.to_string()));
     }
 
     /// The options of an S3, a GCS, and an Azure store whose URL names another bucket than they do.
@@ -2022,6 +2107,28 @@ mod tests {
         assert_eq!(seen.iter().filter(|request| request.contains("?session")).count(), 1, "{seen:?}");
         let stats = storage.request_stats();
         assert_eq!((stats.get, stats.put, stats.bytes_read), (0, 1, 0), "{seen:?}");
+    }
+
+    /// #469: the stores that take one write a second to the same object.
+    #[tokio::test]
+    async fn the_overwrite_interval_goes_by_the_store() {
+        let r2 = ("aws_endpoint", "https://account.r2.cloudflarestorage.com");
+        let interval = |millis: &'static str| (OVERWRITE_INTERVAL_OPTION, millis);
+        for (url, options, seconds) in [
+            ("s3://lake", vec![], 0),
+            ("s3://lake", vec![r2], 1),
+            ("s3://lake", vec![r2, interval("0s")], 0),
+            ("s3://lake", vec![interval("5s")], 5),
+            ("gs://lake", vec![], 1),
+            ("memory://lake", vec![], 0),
+        ] {
+            let opened = options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let storage = Storage::open_store(&Url::parse(url).unwrap(), opened, server_with_credentials()).unwrap();
+            assert_eq!(storage.overwrite_interval(), Duration::from_secs(seconds), "{url} {options:?}");
+        }
+        let wrong = HashMap::from([(OVERWRITE_INTERVAL_OPTION.to_string(), "soon".to_string())]);
+        let error = Storage::open(&Url::parse("s3://lake").unwrap(), wrong).unwrap_err().to_string();
+        assert!(error.contains(OVERWRITE_INTERVAL_OPTION), "{error}");
     }
 
     /// What a listing of a table's versions and a look for the next one ask an S3 store for.

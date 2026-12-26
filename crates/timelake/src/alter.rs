@@ -230,6 +230,7 @@ mod tests {
             serde_json::from_slice(&lake.storage().read(&uri).await.unwrap()).unwrap();
         metadata["properties"][property::SERIES_ORDER] = "sorted".into();
         lake.storage().write(&uri, serde_json::to_vec(&metadata).unwrap().into()).await.unwrap();
+        crate::flush().await;
         lake.storage().delete(&head_uri(t.location())).await.unwrap();
         let err = reopen(&store).table("iot.r").await.unwrap_err().to_string();
         assert!(err.contains("timelake.series-order must be auto, segments, or merge"), "{err}");

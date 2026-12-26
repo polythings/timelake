@@ -13,6 +13,7 @@ issues: [129]
 
 **In progress** · updated 2026-12-25 · versions unreleased · milestones: [Any engine can attach](milestones/any-engine.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 3](0003-object-store-catalog.md), [spec 7](0007-table-head.md), [spec 27](0027-rollups.md), [spec 34](0034-snowflake.md), [spec 35](0035-multitenancy.md)
+· decision records: [The REST catalog is a crate of its own, not an extension of another one](decisions/0022-own-rest-catalog.md)
 
 ## Summary
 
@@ -361,7 +362,7 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
 | ID | Decision | Status |
 |---|---|---|
 | D2 | Ship our own Iceberg REST catalog, `timelake-catalog`, that is optional and scales to zero | Accepted |
-| D31 | Build `timelake-catalog` as a focused crate on the engine and `iceberg-rust`, not on an existing catalog: those keep the current version of a table in their own database, and Timelake's is the bucket | Accepted |
+| D31 | Build `timelake-catalog` as a focused crate on the engine and `iceberg-rust`, not on an existing catalog: those keep the current version of a table in their own database, and Timelake's is the bucket | Accepted ([why](decisions/0022-own-rest-catalog.md)) |
 | D32 | With the catalog in use, rollup definitions are read and changed through it; they are stored in table properties either way, so they stay portable | Accepted |
 
 ## Open questions and issues

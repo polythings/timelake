@@ -70,23 +70,41 @@ async fn maintain(t: &Table) -> (Table, MaintainReport) {
     done
 }
 
+/// What is left of the head when a program deletes the index.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Head {
+    /// It has the index inline.
+    WithIndex,
+    /// The index didn't fit, so it is only named.
+    WithoutIndex,
+    Gone,
+}
+
+/// Until the next append, a new process finds the index in the head, or reads the data files. An append goes on from the
+/// index in the head, and otherwise says that it is gone.
 #[tokio::test]
 async fn appends_go_on_without_a_deleted_index() {
-    for head in [true, false] {
-        let (store, t) = table().await;
+    for head in [Head::WithIndex, Head::WithoutIndex, Head::Gone] {
+        let (lake, store) = faulty_lake();
+        let mut options = opts();
+        if head == Head::WithoutIndex {
+            options.properties.insert(property::HEAD_INLINE_BYTES.into(), "0".into());
+        }
+        let t = table_with(&lake, options, 0..5).await;
+        crate::flush().await;
         let before = latest(&store, true).await;
-        let t = delete_index(&store, &t, head).await;
-        // The head has the index too.
-        assert_eq!(latest(&store, !head).await, before, "head gone: {head}");
+        let t = delete_index(&store, &t, head == Head::Gone).await;
+        let gone = head != Head::WithIndex;
+        assert_eq!(latest(&store, !gone).await, before, "{head:?}");
         let (t, first) = t.append(&[batch(&[(T0 + 9, 5, 9.0)])], no_maintenance()).await.unwrap();
-        assert_eq!(devices(&store).await, rows(0..6), "head gone: {head}");
+        assert_eq!(devices(&store).await, rows(0..6), "{head:?}");
         // One with the new row alone would leave out the others.
-        assert_eq!((t.last_value_index().is_none(), first.commit.index_deleted), (head, head));
+        assert_eq!((t.last_value_index().is_none(), first.commit.index_deleted), (gone, gone), "{head:?}");
         let (_, second) = t.append(&[batch(&[(T0 + 9, 0, 8.0)])], no_maintenance()).await.unwrap();
         assert!(!second.commit.index_deleted, "it is said once");
         crate::flush().await;
         let expected = [&[8.0], &before[1..], &[9.0]].concat();
-        assert_eq!(latest(&store, !head).await, expected, "head gone: {head}");
+        assert_eq!(latest(&store, !gone).await, expected, "{head:?}");
     }
 }
 

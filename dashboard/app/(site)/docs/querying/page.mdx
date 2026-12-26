@@ -297,15 +297,31 @@ SELECT * FROM (
 ) WHERE rn = 1
 ```
 
-The `PARTITION BY` columns must be exactly the series key and the ordering must be the time column descending. Other predicates combined with `rn = 1` are applied to the latest rows, as the SQL means.
+The `PARTITION BY` columns must be the whole series key, and the first `ORDER BY` column the time, descending. With dedup on, more can follow it, such as `_ingest_ts DESC`: a series has one row at a time then. Other predicates combined with `rn = 1` are applied to the latest rows, as the SQL means.
 
-### Latest row matching a series filter
+It works for some of the series too, and for those with a row since some time. Inside the subquery, the table can have:
+
+- filters on series key columns: `device_id = 'pump-7'`, `device_id IN (…)`, or any other expression of only these columns
+- a join, `IN (SELECT …)`, `EXISTS`, or `NOT IN` with another table by the series key, such as a list of devices
+- a lower bound for the time, such as `time >= now() - INTERVAL '2 hours'`. A series has a row since then exactly if its latest row is one.
+
+```sql
+SELECT * FROM (
+  SELECT *, ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY time DESC) AS rn
+  FROM iot.readings
+  WHERE device_id IN ('pump-1', 'pump-7') AND time >= now() - INTERVAL '2 hours'
+) WHERE rn = 1
+```
+
+A filter on any other column (for example `temp > 80`) or an upper bound for the time keeps the normal scan, because the latest matching row may not be the latest row. So do `GROUP BY` with `last_value`, `last`, or `max(time)`, and `DISTINCT ON`.
+
+### Latest row of some series together
 
 ```sql
 SELECT * FROM iot.readings WHERE device_id = 'pump-7' ORDER BY time DESC LIMIT 1
 ```
 
-Rewritten to the index when the table has a series key, the filters (if any) reference only series key columns, and the limit is 1. Without a filter it returns the newest row of the whole table. A filter on any other column (for example `temp > 80`) keeps the normal scan, because the latest matching row may not be the latest row.
+Rewritten to the index when the table has a series key, the time is the only `ORDER BY` column, and the limit is 1. The table can have the same filters and joins as above. Without a filter it returns the newest row of the whole table.
 
 Both rewrites need a last-value index, which every append maintains. After another engine commits to a table or deletes the index, it has none, and Timelake’s own appends don’t start one. These queries, and `latest`, stay right then, but read the data files, which takes longer, until `timelake maintain` or `timelake upgrade` builds an index again. `timelake info` says if a table has none. Check with `EXPLAIN`: a rewritten query reads an in-memory source instead of Parquet files:
 

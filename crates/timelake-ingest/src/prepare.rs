@@ -178,6 +178,7 @@ impl Preparer {
         let Accepted { input, batch, received_at, mut share, reply, .. } = batch;
         let Batch { messages, id, partition, number, arrived, claim, too_large } = batch;
         let source = &self.sources[input];
+        let began = Instant::now();
         let origin = Origin { input: source.name.clone(), id, partition, number, arrived, received_at, claim };
         let origin = Arc::new(origin);
         let in_parts = too_large.is_some();
@@ -196,6 +197,7 @@ impl Preparer {
         share.resize(held(&rows) + letters.iter().map(Letter::size).sum::<usize>());
         let mut ready = Ready::new(origin, rows, letters, ignored, share, reply);
         ready.unread = unread;
+        self.counters.decoding.add(began.elapsed());
         ready
     }
 
@@ -400,7 +402,7 @@ mod tests {
         let schema = timelake::parse_schema("device:string").unwrap();
         let table = lake.create_table("iot.r", &schema, TableOptions::default()).await.unwrap();
         let yaml = format!("name: p\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}");
-        let counters = Arc::new(Counters::new("p".into()));
+        let counters = Arc::<Counters>::default();
         let preparer = Preparer::new(&lake, &Config::from_yaml(&yaml).unwrap(), &counters, &table).await.unwrap();
 
         let messages = [Message::new(Payload::Ndjson("{}\n{}".into()))];

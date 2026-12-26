@@ -6,7 +6,7 @@ import { Suspense } from "react"
 import { SpecAside, SpecMeta } from "@/components/spec/spec-page"
 import { SpecSidebar } from "@/components/spec/spec-sidebar"
 import { SPEC_PAGES } from "@/lib/spec-pages"
-import { BACKGROUND, milestoneBySlug, SPECS, specByNumber, versionsText } from "@/lib/specs"
+import { BACKGROUND, decisionsAbout, milestoneBySlug, SPECS, specByNumber, versionsText } from "@/lib/specs"
 
 type Props = { params: Promise<{ slug: string }> }
 
@@ -48,6 +48,7 @@ async function SpecBody({ params }: Props) {
   // Only the milestones and specs that exist, so the lists' commas fall between entries.
   const milestones = (spec?.milestones ?? []).map(milestoneBySlug).filter((m) => m !== undefined)
   const related = (spec?.related ?? []).map(specByNumber).filter((r) => r !== undefined)
+  const decisions = spec ? decisionsAbout(spec) : []
   return (
     <div className="min-w-0 flex-1 space-y-8">
       <header className="space-y-3">
@@ -96,6 +97,22 @@ async function SpecBody({ params }: Props) {
                         </Link>
                       </span>
                     ))}
+                  </dd>
+                </>
+              )}
+              {decisions.length > 0 && (
+                <>
+                  <dt className="font-medium text-foreground">Decisions</dt>
+                  <dd>
+                    <ul>
+                      {decisions.map((d) => (
+                        <li key={d.slug}>
+                          <Link className={LINK} href={`/spec/decisions/${d.slug}`}>
+                            {d.title}
+                          </Link>
+                        </li>
+                      ))}
+                    </ul>
                   </dd>
                 </>
               )}

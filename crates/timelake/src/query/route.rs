@@ -216,6 +216,7 @@ struct Query<'a> {
     time: String,
     /// The bucket width, or `None` for a query over its whole time range.
     width: Option<i64>,
+    /// The columns it groups by, and those that a filter holds to one value, which would add no groups.
     keys: HashSet<&'a str>,
     aggregates: Vec<(RollupFunction, Option<String>)>,
     /// Inclusive bounds on the time column, in microseconds.
@@ -452,6 +453,11 @@ impl Candidate {
         if width % self.def.width != 0 || !q.keys.is_subset(&keys) || !self.enough_rows_per_row(q) {
             return None;
         }
+        // With fewer keys, several series' rows of one bucket merge, and nothing tells whose reading came first.
+        let first_or_last = |f| matches!(f, RollupFunction::FirstValue | RollupFunction::LastValue);
+        if keys != q.keys && q.aggregates.iter().any(|&(function, _)| first_or_last(function)) {
+            return None;
+        }
         // At the rollup's own buckets and keys, each row is a query row.
         if self.def.width == width
             && keys == q.keys
@@ -600,7 +606,8 @@ fn read_query(a: &Aggregate) -> Option<Query<'_>> {
     let time = table.contract().time_column.clone()?;
     filters.extend(scan.filters.iter());
 
-    let (width, keys) = grouping(&a.group_expr, &time)?;
+    let (width, mut keys) = grouping(&a.group_expr, &time)?;
+    keys.extend(filters.iter().filter_map(|f| fixed_key(f, &table)));
     let aggregates = a.aggr_expr.iter().map(|e| aggregate_of(e, &time)).collect::<Option<Vec<_>>>()?;
     let on_key = |e: &Expr| {
         let columns = e.column_refs();
@@ -611,6 +618,25 @@ fn read_query(a: &Aggregate) -> Option<Query<'_>> {
     }
     let (from, to, key_filters) = split_filters(filters, &keys, &time)?;
     Some(Query { table, time, width, keys, aggregates, from, to, key_filters, key_joins: joins })
+}
+
+/// The series-key column that `filter` holds to one value. Not a floating-point one, of which 0.0 and -0.0 are equal but
+/// can be two series.
+fn fixed_key<'a>(filter: &'a Expr, table: &Table) -> Option<&'a str> {
+    let (column, value) = match filter {
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) => match (left.as_ref(), right.as_ref()) {
+            (Expr::Column(c), value) | (value, Expr::Column(c)) => (c, value),
+            _ => return None,
+        },
+        Expr::InList(list) if !list.negated && list.list.len() == 1 => match list.expr.as_ref() {
+            Expr::Column(c) => (c, &list.list[0]),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let is_exact = table.schema().field_with_name(&column.name).is_ok_and(|f| !f.data_type().is_floating());
+    let is_key = table.contract().series_key.contains(&column.name);
+    (matches!(value, Expr::Literal(..)) && is_exact && is_key).then_some(column.name.as_str())
 }
 
 /// What a query groups by: a bucket's width (none for the whole time range), and key columns.

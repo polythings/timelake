@@ -190,7 +190,7 @@ impl Lake {
                 return Ok(());
             }
             // Where nothing was, only a drop with the files may delete what the engine writes.
-            let nothing = || Dropped::new(None, chrono::Utc::now().timestamp_millis()).keeping_files();
+            let nothing = || Dropped::new(None, now_ms()).keeping_files();
             let below = markers.last_key_value().map_or_else(nothing, |(_, marker)| marker.clone());
             let marker = Bytes::from(below.reserving_for(table_uuid.to_string()).to_json());
             if self.put_marker_or_first(location, version_after(&markers), &marker).await?.is_none() {
@@ -343,7 +343,9 @@ impl Lake {
         // one and drops a table waits for itself.
         crate::flush().await;
         self.forget(name);
-        self.table_location(name)
+        let location = self.table_location(name);
+        crate::background::forget(&location);
+        location
     }
 
     /// Puts the marker of the table at `location`, which says what becomes of its files. If they are to be deleted, and
@@ -385,7 +387,7 @@ impl Lake {
             // Later than the one below it, whatever the clock says: that tells them apart.
             let after = marker.as_ref().map_or(i64::MIN, |marker| marker.at_ms.saturating_add(1));
             let no_table = marker.is_some_and(|marker| marker.table_uuid.is_none());
-            let marker = Dropped::new(table, chrono::Utc::now().timestamp_millis().max(after));
+            let marker = Dropped::new(table, now_ms().max(after));
             let marker = if files == Files::Kept { marker.keeping_files() } else { marker };
             if self.place_marker(name, location, version, marker, no_table).await? {
                 return Ok(Marked::Now(version));
@@ -591,8 +593,9 @@ impl Lake {
     }
 
     /// Points the version hint at `version`, unless it names a later one. With the `table` of that version, a later one
-    /// that a dropped table left doesn't count. If the hint changes after it was read, it is read again. A hint that this
-    /// process wrote isn't read, as long as nobody else has written it since.
+    /// that a dropped table left doesn't count. If the hint changes after it was read, it is read again, and it is an error
+    /// if it still names an older version after [`HINT_ATTEMPTS`]. A hint that this process wrote isn't read, as long as
+    /// nobody else has written it since.
     async fn raise_hint_of(&self, location: &str, version: u64, table: Option<&Table>) -> Result<()> {
         let (uri, hint) = (hint_uri(location), Bytes::from(version.to_string()));
         let write = async |stored| {
@@ -610,7 +613,7 @@ impl Lake {
         {
             return Ok(());
         }
-        for _ in 0..HINT_ATTEMPTS {
+        for attempt in 0..=HINT_ATTEMPTS {
             let stored = self.storage().read_prefix_versioned(&uri, MAX_HINT_BYTES).await?;
             if let Some(named) = stored.as_ref().and_then(|(hint, _)| super::parse_hint(hint))
                 && named >= version
@@ -623,11 +626,13 @@ impl Lake {
                     return Ok(());
                 }
             }
-            if write(stored.map(|(_, version)| version)).await? {
-                break;
+            if attempt < HINT_ATTEMPTS && write(stored.map(|(_, version)| version)).await? {
+                return Ok(());
             }
         }
-        Ok(())
+        Err(Error::Conflict(format!(
+            "{uri}: something else was there each of the {HINT_ATTEMPTS} times that version {version} was to be written"
+        )))
     }
 }
 
@@ -638,6 +643,16 @@ fn beside_the_next(name: &TableName, files: &str) -> Error {
         "{name}: the table was dropped, but {files}, since another process has created a new table of this name already, \
          or is creating it. Dropping that one deletes them, too"
     ))
+}
+
+/// The time for a marker, in milliseconds since 1970. In a test where a seed decides the order of the requests, it goes
+/// by their clock.
+fn now_ms() -> i64 {
+    #[cfg(test)]
+    if let Some(now) = crate::testing::now_ms() {
+        return now;
+    }
+    chrono::Utc::now().timestamp_millis()
 }
 
 fn deleted_unread(location: &str) -> Error {

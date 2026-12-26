@@ -6,6 +6,7 @@ uv run timebench run tsbs-iot --target s3 --ttfb-ms 20        # local RustFS beh
 uv run timebench run tsbs-iot --pace 1 --live-interval 15 --concurrency 1,4,16   # probes during ingest; dashboards
 uv run timebench profile weekly                                # bench/profiles/weekly.toml
 uv run timebench reads iiot --systems timelake,iceberg          # a stream of small reads, on the tables of a run
+uv run timebench export --systems timelake                      # all rows of one customer, to Parquet and CSV
 uv run timebench writers --target s3 --writers 1,4,16 --pace 0,5   # many writers on one table
 uv run timebench report latest
 uv run timebench gate latest                                   # request and byte counts against the baseline
@@ -22,7 +23,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import tomllib
 
@@ -180,6 +181,24 @@ def cmd_reads(args: argparse.Namespace, config: BenchConfig) -> None:
     print(f"{path}\n\n{reads.table(path)}")
 
 
+def cmd_export(args: argparse.Namespace, config: BenchConfig) -> None:
+    """All rows of one customer to files, out of the tables that an earlier run left (``timebench.export``)."""
+    from timebench import export
+    from timebench.workloads.tenants import Tenants
+
+    target = Target(args.target)
+    if target.s3:
+        set_proxy(config.proxy, "ttfb", f"ms={args.ttfb_ms}")
+        set_proxy(config.proxy, "mibps", f"v={args.mibps}")
+    workload = Tenants(args.scale, **cast("dict[str, Any]", parse_params(args.param)))
+    places = [Place(target, workload.dataset, s, args.tuning, config=config) for s in args.systems.split(",")]
+    options = export.Options(tuple(args.formats.split(",")), args.runs, args.pace, args.before, args.appends, args.drop)
+    path = export.run(workload, places, options, args.label)
+    print(f"{path}\n\n{export.table(path)}")
+    if failed := [r for r in read_jsonl(path) if r["kind"] == "beside" or r.get("status", "ok") != "ok"]:
+        sys.exit(f"{len(failed)} exports failed or were wrong, or what went on beside them did")
+
+
 def cmd_writers(args: argparse.Namespace, config: BenchConfig) -> None:
     """Many writers on one table: every writer count at every pace (``timebench.writers``)."""
     from timebench import writers
@@ -284,6 +303,28 @@ def add_reads(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
     r.add_argument("--ttfb-ms", type=int, default=0, help="latency the proxy adds per request (local object stores)")
     r.add_argument("--mibps", type=int, default=0, help="throughput cap per response the proxy applies, 0 for none")
     r.set_defaults(func=cmd_reads)
+
+
+def add_export(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """The ``export`` command's options."""
+    e = commands.add_parser("export", help="all rows of one customer to files, on the tables of a `tenants` run")
+    e.add_argument("--scale", help="default: the workload's default scale")
+    e.add_argument("--param", action="append", default=[], help="as the run had them, e.g. layout=device")
+    e.add_argument("--systems", default="timelake", help="comma-separated; each with all readers that can export")
+    e.add_argument("--target", default="local", help="local, s3 (RustFS via the proxy), or an AWS target name")
+    e.add_argument("--tuning", type=Tuning, default=Tuning.TUNED, choices=list(Tuning), help="which tables")
+    e.add_argument("--formats", default="parquet,csv", help="comma-separated")
+    e.add_argument("--runs", type=int, default=3, help="exports of each customer and format, each in a new process")
+    e.add_argument("--pace", type=float, default=5, help="seconds between two appends beside them; 0 = nothing beside")
+    e.add_argument("--before", type=float, default=60, help="seconds of appends and queries alone before the first")
+    e.add_argument("--appends", type=int, default=0, help="readings appended before that, to count their requests")
+    e.add_argument(
+        "--drop", action="store_true", help="at the end, drop the exported customers' tables (layout=tables)"
+    )
+    e.add_argument("--ttfb-ms", type=int, default=0, help="latency the proxy adds per request (local object stores)")
+    e.add_argument("--mibps", type=int, default=0, help="throughput cap per response the proxy applies, 0 for none")
+    e.add_argument("--label", default="", help="free text recorded with the run")
+    e.set_defaults(func=cmd_export)
 
 
 def add_writers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -517,6 +558,7 @@ def main() -> None:
     pr.set_defaults(func=cmd_profile)
 
     add_reads(commands)
+    add_export(commands)
     add_writers(commands)
 
     add_results(commands)

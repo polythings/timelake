@@ -13,6 +13,7 @@ issues: [133]
 
 **Done** · updated 2026-12-24 · versions 0.3.0, 0.6.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 2](0002-commits.md), [spec 21](0021-reader.md), [spec 22](0022-block-cache.md)
+· decision records: [Connections aren't opened early](decisions/0026-no-early-connections.md)
 
 ## Summary
 

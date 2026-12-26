@@ -17,14 +17,14 @@ matters to them.
 ## Design
 
 How it works, as precisely as needed to build or review it: formats, settings (each feature has one, spec 9),
-interfaces, edge cases. Name alternatives that were measured and what the numbers were, with links to
-`bench/results/PERFORMANCE.md` or the A/B runs. Cite other specs as "spec N", linked to their files.
+interfaces, edge cases. Alternatives that were measured or seriously considered go into a decision record
+(`spec/decisions/`), with their numbers; link it here. Cite other specs as "spec N", linked to their files.
 
 ## Decisions
 
 | ID | Decision | Status |
 |---|---|---|
-| D25 | One sentence | Accepted |
+| D25 | One sentence | Accepted ([why](decisions/NNNN-short-name.md), if it has a record) |
 
 ## Open questions and issues
 
