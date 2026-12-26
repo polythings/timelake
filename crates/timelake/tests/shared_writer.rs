@@ -1702,6 +1702,34 @@ async fn shared_expiry_gives_up_after_the_commit_timeout() {
     assert!(before.iter().all(|path| path.exists()));
 }
 
+/// After an append, the shared writer's maintenance stops trying sooner than a commit does: `inline-commit-timeout`.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_inline_maintenance_gives_up_after_its_own_timeout() {
+    use timelake_format::maintain::maintain;
+
+    let (dir, lake) = temp_lake();
+    let mut o = opts();
+    o.properties.insert(timelake::property::SNAPSHOT_RETENTION.into(), "0s".into());
+    o.properties.insert(timelake::property::MIN_SNAPSHOTS.into(), "1".into());
+    o.properties.insert(timelake::property::COMPACT_MIN_FILES.into(), "2".into());
+    let t = append_values(lake.create_table("iot.r", &schema(), o).await.unwrap(), 0..3).await;
+    timelake::flush().await;
+    let data = files_under(&dir.path().join("iot/r/data"));
+    let host = EngineHost::new(&lake);
+    host.faults.metadata_put.store(METADATA_ALWAYS_LOSES, Ordering::Relaxed);
+    // As an append has it, but with a shorter time. Both steps lose: the first ends the run.
+    for (compact, expire) in [(true, true), (false, true)] {
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let commit_timeout = Some(std::time::Duration::from_millis(300));
+        let opts = MaintainOptions { compact, expire, commit_timeout, ..MaintainOptions::default() };
+        let started = std::time::Instant::now();
+        let error = maintain(&&host, state, &opts).await.unwrap_err().to_string();
+        assert!(error.contains("(inline-commit-timeout)"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "well below the minute of a commit: {error}");
+        assert_eq!(files_under(&dir.path().join("iot/r/data")), data, "the merged file is gone");
+    }
+}
+
 /// Files of a snapshot that `max-snapshots` expired minutes, not hours, after its commit stay for
 /// queries that planned against it, until `expired-file-retention` has passed; then the next expiry
 /// deletes them, and nothing a kept snapshot uses.

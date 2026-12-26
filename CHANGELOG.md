@@ -352,6 +352,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   with only its own rows. Appends now count the rows from the manifest list if the snapshot doesn't say that there are
   any. They start an index only in a table that is certainly empty, and record the right total again. `timelake upgrade`
   builds the index of such a table, but can't tell one that an earlier version already began too late (#366).
+- The maintenance after an append gives up 2 seconds after another writer has committed first (new setting
+  `inline-commit-timeout`, or `off`). Beside a writer that commits all the time, an append waited for up to
+  `commit-timeout`, a minute, for each step of it (#707).
 - Retention took a series out of the last-value index once its newest row was older than the retention, even while the
   partition with that row stayed, so `latest` and latest-row queries missed a series that a scan found. The index now
   loses exactly the series whose rows are dropped. In an existing table such a series is back with its next row.

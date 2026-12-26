@@ -205,6 +205,8 @@ pub mod property {
     pub const VERSION_CHECK_INTERVAL: &str = "timelake.version-check-interval";
     /// How long a commit keeps trying while other writers commit first.
     pub const COMMIT_TIMEOUT: &str = "timelake.commit-timeout";
+    /// How long the maintenance after an append goes on once another writer has committed first.
+    pub const INLINE_COMMIT_TIMEOUT: &str = "timelake.inline-commit-timeout";
     /// Rows per Parquet data page in the files written.
     pub const DATA_PAGE_ROWS: &str = "timelake.data-page-rows";
     /// Iceberg's Parquet codec: `zstd` (default), `lz4`, `snappy`, `gzip`, `brotli`, or `uncompressed`.

@@ -75,6 +75,9 @@ pub struct MaintainOptions {
     /// compacted); the next run continues. Merges that were lost to another process count too, and after one of them the
     /// run only merges what still fits.
     pub max_bytes: Option<u64>,
+    /// Once another writer has committed first, stop trying to commit after this long: all steps together. `None` gives
+    /// each commit the table's `commit-timeout`.
+    pub commit_timeout: Option<Duration>,
     /// Which of the table's rollups to bring up to date, after compaction.
     pub rollups: RollupRefresh,
     /// Build the last-value index if the table has none (the engine only): another engine has committed, or a program
@@ -96,6 +99,7 @@ impl Default for MaintainOptions {
             tiered: false,
             cold_after: None,
             max_bytes: None,
+            commit_timeout: None,
             rollups: RollupRefresh::Always,
             index: true,
             turns: None,
@@ -168,6 +172,7 @@ impl MaintainOptions {
             tiered: true,
             cold_after: contract.compact_cold_after,
             max_bytes: None,
+            commit_timeout: contract.inline_commit_timeout,
             rollups: RollupRefresh::Due,
             index: false,
             turns,

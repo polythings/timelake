@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -29,7 +30,10 @@ use timelake_format::rows::{align_batch, stable_sort};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::TableName;
-use crate::commit::{BaseFile, Change, Next, batch_ids, commit, find, look, publish_retrying, rebase, rows_writable};
+use crate::commit::{
+    BaseFile, Change, Next, batch_ids, commit, find, gave_up_maintaining, look, patience_is_over, publish_retrying,
+    rebase, rows_writable, with_patience,
+};
 use crate::error::{Error, Result};
 use crate::rollup::{
     FirstRecord, RollupRefresh, begin_record, lacking, record_of_changes, refresh_all, rolled_back, rolled_back_with,
@@ -75,14 +79,22 @@ impl Table {
     }
 
     /// All steps of a run that has done what `report` says.
-    async fn run(&self, opts: MaintainOptions, mut report: MaintainReport) -> Result<(Table, MaintainReport)> {
+    async fn run(&self, opts: MaintainOptions, report: MaintainReport) -> Result<(Table, MaintainReport)> {
+        // Without its type: a refresh in it commits to the rollup, whose own maintenance runs this again.
+        let limit = opts.commit_timeout;
+        let steps: Pin<Box<dyn Future<Output = _> + Send + '_>> = Box::pin(self.run_steps(opts, report));
+        with_patience(limit, steps).await
+    }
+
+    async fn run_steps(&self, opts: MaintainOptions, mut report: MaintainReport) -> Result<(Table, MaintainReport)> {
         let started = Instant::now();
         let (mut table, mut behind) = (self.clone(), Behind::default());
         // Boxed, or the future of every caller has their size.
         let rows = Box::pin(maintain_rows(&mut table, &opts, &mut report, &mut behind)).await;
         // Also after an error, such as a key that can't be told: the snapshots would pile up until
         // it is solved.
-        let expired = if opts.expire { Box::pin(expire(&table, &mut report)).await } else { Ok(table) };
+        let expired =
+            if opts.expire && !gave_up_maintaining() { Box::pin(expire(&table, &mut report)).await } else { Ok(table) };
         let done = rows.and(expired);
         report.duration = started.elapsed();
         match behind.error(self.name(), &report, done.as_ref().err()) {
@@ -111,6 +123,10 @@ async fn maintain_rows(
     if let Some(FirstRecord { table: recorded, refilled }) = refreshed.recorded {
         (newest, *table) = (recorded.clone(), recorded);
         report.partitions_taken_for_dropped = refilled;
+    }
+    if gave_up_maintaining() {
+        // `behind` has the error.
+        return Ok(());
     }
     // Always before retention: after a longer one was set, it can drop partitions older than those an earlier release
     // did, and its record would hide those. So retention waits if this fails. Else, the next run looks again.
@@ -209,11 +225,12 @@ async fn retention(
 }
 
 /// The newest version of `table`, to plan a step again that failed with `error`, because another process has removed
-/// some of its `files` from the table since. The error itself if that isn't why, or if it was plan [`MAX_PLANS`].
+/// some of its `files` from the table since. The error itself if that isn't why, or if it was plan [`MAX_PLANS`],
+/// or if the patience of the run is over.
 /// `files` is `None` if the list of them can't be read any more: then there has to be a newer version. If the table was
 /// dropped, the error says that instead, whether or not there is another one with its name.
 async fn after_lost_race(table: &Table, files: Option<&[LiveEntry]>, plan: usize, error: Error) -> Result<Table> {
-    if plan >= MAX_PLANS || matches!(error, Error::CommitUnknown(_)) {
+    if plan >= MAX_PLANS || matches!(error, Error::CommitUnknown(_)) || patience_is_over() {
         return Err(error);
     }
     let newest = match rebase(table, None).await {

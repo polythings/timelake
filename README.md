@@ -107,6 +107,7 @@ SELECT * FROM iceberg_scan('s3://lake/wh/iot/readings');   -- reads metadata/ver
 | `timelake.auto-maintain-by` | `one-append` | With several writers, one append does the maintenance that is due, not all of them (`every-append`) |
 | `timelake.compact-min-files` | `8` | Inline compaction merges a size tier once it has this many files |
 | `timelake.compact-cold-after` | `1h` | Inline maintenance rewrites a partition whole once newer data is this far past its end (`off`: size tiers only) |
+| `timelake.inline-commit-timeout` | `2s` | Inline maintenance gives up this long after another writer has committed first, and the next appends go on (`off`: each of its commits tries for `commit-timeout`) |
 | `timelake.read-dedup` | as `timelake.dedup` | The Timelake reader returns only the latest write of each `(series, time)`; `SET timelake.read_dedup = false` per session |
 | `timelake.target-file-size-bytes` | 256 MiB | Compaction output size |
 | `timelake.row-group-rows` | 1048576 | Parquet row group size (page indexes keep single-series reads selective) |

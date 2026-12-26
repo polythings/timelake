@@ -302,11 +302,14 @@ fn is_about_a_missing_file(error: &Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use object_store::ObjectStoreExt as _;
     use timelake_format::layout::metadata_uri;
 
     use super::*;
-    use crate::testing::{Op, T0, batch, faulty_lake, no_maintenance, opts, schema};
+    use crate::testing::{FaultyStore, Op, T0, batch, faulty_lake, no_maintenance, opts, schema};
 
     /// A failure in inline maintenance after the append committed is reported, not returned as an
     /// error: a caller retrying the "failed" append would write the rows twice.
@@ -375,6 +378,86 @@ mod tests {
             // Two or three files of appends, and those of one compaction.
             let written = store.paths().await.into_iter().filter(|p| p.contains("/data/")).count();
             assert_eq!(written, rows.len() + 1, "other_compacts: {other_compacts}");
+        }
+    }
+
+    /// Appends a row, with its maintenance in the append or `later`, while another process commits first each time that
+    /// maintenance tries to. Returns how the maintenance ended, and how long all of it took.
+    async fn append_while_others_commit(store: &Arc<FaultyStore>, later: bool) -> (Result<MaintainReport>, Duration) {
+        let t = crate::testing::reopen(store).table("iot.r").await.unwrap();
+        let mut version = t.version() + 2;
+        let mut held = store.hold(Op::Put, &metadata_uri("", version));
+        let started = tokio::time::Instant::now();
+        let mut append = tokio::spawn(async move {
+            let opts = AppendOptions { maintain_later: later, ..AppendOptions::default() };
+            let (t, result) = t.append(&[batch(&[(T0 + 1, 1, 1.0)])], opts).await.unwrap();
+            if later {
+                t.maintain_after(&result.appended).await.map(|(_, report)| report)
+            } else {
+                result.maintenance.unwrap()
+            }
+        });
+        loop {
+            tokio::select! {
+                maintained = &mut append => return (maintained.unwrap(), started.elapsed()),
+                _ = held.arrived() => {}
+            }
+            let other = crate::testing::reopen(store).table("iot.r").await.unwrap();
+            other.append(&[batch(&[(T0 + 1, 2, 1.0)])], no_maintenance()).await.unwrap();
+            version += 1;
+            std::mem::replace(&mut held, store.hold(Op::Put, &metadata_uri("", version))).release();
+        }
+    }
+
+    /// #707: an append doesn't wait a minute for maintenance that another writer always beats to the commit. The rows are
+    /// there, the result says why maintenance gave up, nothing of it is left, and the next append does the work.
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_that_keeps_losing_leaves_the_work_to_the_next_append() {
+        let cases = [
+            ("2s", false, 2, "(inline-commit-timeout)"),
+            ("2s", true, 2, "(inline-commit-timeout)"),
+            ("off", false, 20, "(commit-timeout)"),
+        ];
+        for (inline, later, limit, setting) in cases {
+            let (lake, store) = faulty_lake();
+            let mut o = opts();
+            let settings = [
+                (crate::property::COMPACT_MIN_FILES, "2"),
+                (crate::property::INLINE_COMMIT_TIMEOUT, inline),
+                (crate::property::COMMIT_TIMEOUT, "20s"),
+                (crate::property::MIN_SNAPSHOTS, "1"),
+                (crate::property::SNAPSHOT_RETENTION, "0s"),
+            ];
+            o.properties.extend(settings.map(|(name, value)| (name.to_string(), value.to_string())));
+            let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+            t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+            crate::flush().await;
+
+            let (maintenance, took) = append_while_others_commit(&store, later).await;
+            let error = maintenance.unwrap_err().to_string();
+            assert!(error.contains(setting), "{error}");
+            // Without the limit, each step has the whole time: compaction, and an expiry if it is due.
+            let steps = if inline == "off" { 2 } else { 1 };
+            let expected = Duration::from_secs(limit)..Duration::from_secs(limit * steps + 3);
+            assert!(expected.contains(&took), "{inline}: {took:?}");
+            crate::flush().await;
+            let t = crate::testing::reopen(&store).table("iot.r").await.unwrap();
+            let live = t.files().await.unwrap().len();
+            let written = store.paths().await.into_iter().filter(|p| p.contains("/data/")).count();
+            assert_eq!(live, written, "{inline}: the merged files are gone");
+
+            // Another one may have to merge the rest, or to expire snapshots: with several writers, each does a part.
+            let (mut t, mut merged, mut expired, mut appends) = (t, 0, 0, 0);
+            while merged < live || expired == 0 {
+                appends += 1;
+                assert!(appends <= 20, "{inline}: {merged} files merged of {live}, {expired} snapshots expired");
+                let (next, result) =
+                    t.append(&[batch(&[(T0 + 1 + appends, 1, 1.0)])], AppendOptions::default()).await.unwrap();
+                let report = result.maintenance.unwrap().unwrap();
+                merged += report.files_rewritten;
+                expired += report.snapshots_expired;
+                t = next;
+            }
         }
     }
 
