@@ -23,7 +23,11 @@ use timelake::datafusion::parquet::errors::{ParquetError, Result as ParquetResul
 use timelake::datafusion::parquet::file::metadata::KeyValue;
 use timelake::datafusion::parquet::file::properties::WriterProperties;
 
+use uuid::Uuid;
+
 use super::check::{Memory, Reading};
+use super::events::NAMESPACE;
+use super::readings::AHEAD;
 use super::telling::{Held, Joined, Open};
 use super::waits::Waits;
 
@@ -68,6 +72,8 @@ pub(super) struct Whole {
     /// Of the series and of the groups that were forgotten, those that a row can still come of with the time of their last
     /// event.
     told: [LastEvents; 2],
+    /// By rule, the latest of the times that there was no place for in `told`. It counts for all that aren't there.
+    told_others: [BTreeMap<Arc<str>, i64>; 2],
     /// The commits that a rule failed on.
     pub skipped: Vec<Skipped>,
     /// The commits that no rule can look at again: there was no place for them.
@@ -83,10 +89,12 @@ struct Lost {
     /// `None` if it was no rule by itself that failed.
     rule: Option<Arc<str>>,
     count: usize,
-    /// The times of their first and their last row (µs), as far as they are known.
-    times: Option<(i64, i64)>,
+    /// From when to when their rows are (µs), as far as that is known: in ascending order, and apart from each other.
+    times: Vec<(i64, i64)>,
     /// When the last one came whose rows' times aren't known (µs).
     unknown: Option<i64>,
+    /// The [key](Skipped::key) of the last one.
+    last: Option<u64>,
 }
 
 /// A commit that rules couldn't look at.
@@ -108,6 +116,8 @@ pub(super) struct Skipped {
     pub times: Option<(i64, i64)>,
     pub rows: usize,
     pub reason: String,
+    /// What tells the commit from others when its batches are sent again, unless they have no ids.
+    pub key: Option<u64>,
 }
 
 /// So many looks a rule tries a commit again before it goes on without it. Until then, the later ones wait, so that a
@@ -115,10 +125,14 @@ pub(super) struct Skipped {
 const LOOKS: u32 = 5;
 
 /// Of how many series and groups that were forgotten the time of the last event is remembered, for each rule.
-const MOST_TOLD: usize = 10_000;
+const MOST_TOLD: usize = 1_000;
 
 /// How many commits are remembered that rules failed on.
 const MOST_SKIPPED: usize = 100;
+
+/// How many spans of time are remembered of the commits that a rule never looks at. With more, the two that are the
+/// nearest to each other become one.
+const MOST_SPANS: usize = 20;
 
 impl Whole {
     /// The numbers of `count` more events, from the returned one on. A state that begins anew has higher
@@ -131,11 +145,51 @@ impl Whole {
 
     /// The time of the last event of `rule` about a series or group that was forgotten, if a new one could have the same.
     pub(super) fn told(&self, is_group: bool, rule: &Arc<str>, name: &Arc<str>) -> Option<i64> {
-        self.told[usize::from(is_group)].get(rule)?.get(name).copied()
+        let of = usize::from(is_group);
+        let own = self.told[of].get(rule).and_then(|times| times.get(name));
+        own.or_else(|| self.told_others[of].get(rule)).copied()
     }
 
-    /// Remembers that a commit has to be looked at again. Returns whether there is place for it.
+    /// Remembers the time of the last event of what `memory` was about. If it comes back, its next event has to be later,
+    /// or it could have the same id. [`Self::limit_told`] has to follow.
+    pub(super) fn remember_told(&mut self, is_group: bool, rule: &Arc<str>, name: &Arc<str>, memory: &Memory) {
+        let Some(time) = memory.newest_event else { return };
+        let times = self.told[usize::from(is_group)].entry(rule.clone()).or_default();
+        let newest = times.entry(name.clone()).or_insert(time);
+        *newest = time.max(*newest);
+    }
+
+    /// Remembers only the latest one of the oldest of these times beyond a limit.
+    pub(super) fn limit_told(&mut self) {
+        for (told, others) in self.told.iter_mut().zip(&mut self.told_others) {
+            for (rule, times) in told {
+                let extra = times.len().saturating_sub(MOST_TOLD);
+                if extra == 0 {
+                    continue;
+                }
+                let mut order: Vec<_> = times.iter().map(|(name, time)| (*time, name.clone())).collect();
+                order.sort_unstable();
+                for (time, name) in order.drain(..extra) {
+                    times.remove(&name);
+                    let latest = others.entry(rule.clone()).or_insert(time);
+                    *latest = time.max(*latest);
+                }
+            }
+        }
+    }
+
+    /// Remembers that a commit has to be looked at again, once if its batches are sent again. Returns whether there is
+    /// place for it.
     pub(super) fn skip(&mut self, mut skipped: Skipped) -> bool {
+        skipped.key = skipped.make_key();
+        let is_same =
+            |rule: &Option<Arc<str>>, key| skipped.key.is_some() && (rule, key) == (&skipped.rule, skipped.key);
+        if self.skipped.iter().any(|other| is_same(&other.rule, other.key)) {
+            return true;
+        }
+        if self.lost.iter().any(|lost| is_same(&lost.rule, lost.last)) {
+            return false;
+        }
         if self.skipped.len() == MOST_SKIPPED {
             self.lose(&skipped);
             return false;
@@ -177,15 +231,15 @@ impl Whole {
     /// Remembers only that `skipped` was there. No rule looks at it again.
     pub(super) fn lose(&mut self, skipped: &Skipped) {
         let place = self.lost.iter().position(|lost| lost.rule == skipped.rule).unwrap_or_else(|| {
-            self.lost.push(Lost { rule: skipped.rule.clone(), count: 0, times: None, unknown: None });
+            self.lost.push(Lost { rule: skipped.rule.clone(), count: 0, times: vec![], unknown: None, last: None });
             self.lost.len() - 1
         });
         let lost = &mut self.lost[place];
         lost.count += 1;
-        match (skipped.times, lost.times) {
-            (Some((first, last)), Some((from, to))) => lost.times = Some((from.min(first), to.max(last))),
-            (Some(times), None) => lost.times = Some(times),
-            (None, _) => lost.unknown = lost.unknown.max(Some(skipped.at)),
+        lost.last = skipped.key;
+        match skipped.times {
+            Some(times) => lost.add(times),
+            None => lost.unknown = lost.unknown.max(Some(skipped.at)),
         }
     }
 
@@ -194,13 +248,22 @@ impl Whole {
         self.lost.iter().any(|lost| lost.rule.as_ref().is_none_or(|other| other == rule))
     }
 
+    /// Whether `rule` can have missed rows for good of a series or group whose newest row that it has looked at is of
+    /// the time `last`. Those of an unknown time are at most [`AHEAD`] of the commit.
+    pub(super) fn has_lost_after(&self, rule: &Arc<str>, last: i64) -> bool {
+        self.lost.iter().filter(|lost| lost.rule.as_ref().is_none_or(|other| other == rule)).any(|lost| {
+            let newest = lost.times.last().map(|(_, to)| *to);
+            newest.max(lost.newest_unknown()).is_some_and(|newest| last <= newest)
+        })
+    }
+
     /// Whether a row can be in one of these commits that matters to a wait of `rule` for rows of the times from `began`
-    /// to `due`, which began at `arrived` by the clock.
-    pub(super) fn has_lost_for(&self, rule: &Arc<str>, (began, due, arrived): (i64, i64, i64)) -> bool {
+    /// to `due`.
+    pub(super) fn has_lost_for(&self, rule: &Arc<str>, (began, due): (i64, i64)) -> bool {
         let of_rule = self.lost.iter().filter(|lost| lost.rule.as_ref().is_none_or(|other| other == rule));
         of_rule.into_iter().any(|lost| {
-            lost.times.is_some_and(|(first, last)| first <= due && began <= last)
-                || lost.unknown.is_some_and(|at| arrived <= at)
+            lost.times.iter().any(|(first, last)| *first <= due && began <= *last)
+                || lost.newest_unknown().is_some_and(|newest| began <= newest)
         })
     }
 
@@ -246,7 +309,40 @@ impl Whole {
     }
 }
 
+impl Lost {
+    /// The time that the newest row can have of those whose times aren't known.
+    fn newest_unknown(&self) -> Option<i64> {
+        self.unknown.map(|at| at.saturating_add(AHEAD))
+    }
+
+    /// Adds the times of one more commit.
+    fn add(&mut self, (mut first, mut last): (i64, i64)) {
+        self.times.retain(|(from, to)| {
+            let is_apart = *to < first || last < *from;
+            if !is_apart {
+                (first, last) = (first.min(*from), last.max(*to));
+            }
+            is_apart
+        });
+        let place = self.times.partition_point(|(from, _)| *from < first);
+        self.times.insert(place, (first, last));
+        if self.times.len() > MOST_SPANS {
+            let gap = |next: &usize| self.times[*next].0.saturating_sub(self.times[next - 1].1);
+            if let Some(next) = (1..self.times.len()).min_by_key(gap) {
+                let (_, last) = self.times.remove(next);
+                self.times[next - 1].1 = last;
+            }
+        }
+    }
+}
+
 impl Skipped {
+    fn make_key(&self) -> Option<u64> {
+        let Self { batches, times, rows, .. } = self;
+        let text = (!batches.is_empty()).then(|| serde_json::json!([batches, times, rows]).to_string())?;
+        Some(Uuid::new_v5(&NAMESPACE, text.as_bytes()).as_u64_pair().0)
+    }
+
     /// Cuts what only a person reads. All records are read and written with every commit, and a commit can have
     /// thousands of batches.
     fn shorten(&mut self) {
@@ -258,10 +354,9 @@ impl Skipped {
         self.reason = cut(&self.reason, 300).unwrap_or_else(|| std::mem::take(&mut self.reason));
     }
 
-    /// Whether a row of this commit can matter to a wait for rows of the times from `began` to `due`, which began at
-    /// `arrived` by the clock.
-    pub(super) fn matters_to(&self, began: i64, due: i64, arrived: i64) -> bool {
-        self.times.map_or(arrived <= self.at, |(first, last)| first <= due && began <= last)
+    /// Whether a row of this commit can matter to a wait for rows of the times from `began` to `due`.
+    pub(super) fn matters_to(&self, began: i64, due: i64) -> bool {
+        self.times.map_or(began <= self.at.saturating_add(AHEAD), |(first, last)| first <= due && began <= last)
     }
 
     /// Whether the rule looks at nothing else before it has looked at this.
@@ -277,7 +372,7 @@ pub(super) struct Series {
     /// By the rule's name, for those that remember something.
     pub rules: BTreeMap<Arc<str>, Memory>,
     /// For a rule that has missed the newest rows: the time of the newest one that it has looked at, or `i64::MIN`. Of
-    /// a group, it only says that some were missed: `i64::MIN` if the rule never looks at them.
+    /// a group, `i64::MIN` also says that the rule never looks at them.
     pub behind: BTreeMap<Arc<str>, i64>,
 }
 
@@ -320,6 +415,7 @@ impl State {
         self.whole.skipped.retain(|skipped| skipped.rule.as_ref().is_none_or(|rule| names.contains(rule)));
         self.whole.lost.retain(|lost| lost.rule.as_ref().is_none_or(|rule| names.contains(rule)));
         self.whole.told.iter_mut().for_each(|told| told.retain(|rule, _| names.contains(rule)));
+        self.whole.told_others.iter_mut().for_each(|others| others.retain(|rule, _| names.contains(rule)));
     }
 
     /// Puts right how far rules have come that have nothing to look at again.
@@ -369,33 +465,28 @@ impl State {
         forgotten
     }
 
-    /// Remembers the last events of what was `forgotten`, as long as a row that counts can come with the time of one: then
-    /// its event has to be later, or it would have the same id. Beyond a limit, the oldest are dropped.
+    /// [Remembers](Whole::remember_told) the last events of what was `forgotten`, as long as a row that counts can come
+    /// with the time of one.
     pub(super) fn remember_told(&mut self, forgotten: &[Forgotten]) {
         for Forgotten { name, is_group, series } in forgotten {
-            for (rule, time) in series.rules.iter().filter_map(|(rule, memory)| Some((rule, memory.newest_event?))) {
-                let of_rule = self.whole.told[usize::from(*is_group)].entry(rule.clone()).or_default();
-                let newest = of_rule.entry(name.clone()).or_insert(time);
-                *newest = time.max(*newest);
+            for (rule, memory) in &series.rules {
+                self.whole.remember_told(*is_group, rule, name, memory);
             }
         }
-        // A group can get rows of any series that is still known.
-        let of_known = self.series.values().map(|series| series.last).min();
+        // A group can get rows of any series that is still known. A rule that looks at a commit again gets some that aren't
+        // later than the series' last one.
+        let of_series = |series: &Series| series.behind.values().copied().fold(series.last, i64::min);
+        let of_known = self.series.values().map(of_series).min();
         let border = self.whole.border.unwrap_or(i64::MIN);
         let gone = [border, of_known.map_or(border, |last| last.min(border))];
-        for (all, gone) in self.whole.told.iter_mut().zip(gone) {
+        for ((all, others), gone) in self.whole.told.iter_mut().zip(&mut self.whole.told_others).zip(gone) {
             for times in all.values_mut() {
                 times.retain(|_, time| *time > gone);
-                if let Some(extra) = times.len().checked_sub(MOST_TOLD).filter(|extra| *extra > 0) {
-                    let mut order: Vec<_> = times.iter().map(|(name, time)| (*time, name.clone())).collect();
-                    order.sort_unstable();
-                    for (_, name) in order.drain(..extra) {
-                        times.remove(&name);
-                    }
-                }
             }
             all.retain(|_, times| !times.is_empty());
+            others.retain(|_, time| *time > gone);
         }
+        self.whole.limit_told();
     }
 
     /// Whether there are more than `most` series or groups, or more than `most_occurrences` of the rows that are
@@ -880,6 +971,46 @@ mod tests {
     }
 
     #[test]
+    fn a_time_is_remembered_as_long_as_a_rule_that_is_behind_can_get_rows_of_it() {
+        let (mut state, rule, name) = (State::default(), Arc::<str>::from("hot"), Arc::<str>::from("x"));
+        state.whole.border = Some(9);
+        state.whole.remember_told(true, &rule, &name, &Memory { newest_event: Some(5), ..Memory::default() });
+        let mut told = |last, behind| {
+            let behind = BTreeMap::from([("other".into(), behind)]);
+            state.series.insert("a".into(), Series { last, behind, ..Series::default() });
+            state.remember_told(&[]);
+            state.whole.told(true, &rule, &name)
+        };
+        assert_eq!([told(8, 4), told(4, 8), told(8, 5)], [Some(5), Some(5), None]);
+    }
+
+    /// Beyond the limit, a new event is later than it has to be, and never at the time of an earlier one.
+    #[test]
+    fn beyond_a_limit_one_time_is_remembered_for_all_that_were_forgotten() {
+        let (mut state, rule) = (State::default(), Arc::<str>::from("hot"));
+        let name = |n: i64| -> Arc<str> { format!("{n:04}").into() };
+        let most = i64::try_from(MOST_TOLD).unwrap();
+        let forgotten = |n: i64| {
+            let memory = Memory { newest_event: Some(n), ..Memory::default() };
+            let series = Series { rules: BTreeMap::from([(rule.clone(), memory)]), ..Series::default() };
+            Forgotten { name: name(n), is_group: true, series }
+        };
+        state.remember_told(&(1..=most + 2).map(forgotten).collect::<Vec<_>>());
+        let told = |state: &State, n| state.whole.told(true, &rule, &name(n));
+        // Those at 1 and 2 had no place.
+        assert_eq!([1, 2, 3, most + 2, most + 3].map(|n| told(&state, n)), [2, 2, 3, most + 2, 2].map(Some));
+        assert_eq!(state.whole.told(false, &rule, &name(1)), None);
+        // With the rule goes what is remembered of it.
+        let mut without = state.clone();
+        without.keep_rules(&HashSet::new());
+        assert_eq!([1, most + 2].map(|n| told(&without, n)), [None, None]);
+        // No row can be older than what is known by now.
+        state.whole.border = Some(3);
+        state.remember_told(&[]);
+        assert_eq!([1, 3, 4].map(|n| told(&state, n)), [None, None, Some(4)]);
+    }
+
+    #[test]
     fn a_state_comes_back_as_it_was_stored() {
         let mut state = State::default();
         let mut several = series(5, true);
@@ -900,11 +1031,13 @@ mod tests {
             times: Some((1, 2)),
             rows: 3,
             reason: "\"why\"".into(),
+            key: None,
         };
         state.whole.skip(skipped.clone());
         state.whole.skip(Skipped { rule: None, times: None, ..skipped });
         state.whole.border = Some(-5);
         state.whole.told[1].entry("hot".into()).or_default().insert("{\"site\":\"é\"}".into(), 6);
+        state.whole.told_others[0].insert("hot".into(), 7);
         let first = state.whole.number(3);
         assert_eq!(state.whole.number(1), first + 3);
         // More than are written or read at a time.
@@ -1003,6 +1136,7 @@ mod tests {
                 times: Some((1, 2)),
                 rows: n,
                 reason: "\u{e9}".repeat(10_000),
+                key: None,
             });
         }
         assert_eq!(whole.count_skipped(), MOST_SKIPPED + 1);

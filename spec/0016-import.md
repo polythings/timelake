@@ -12,6 +12,7 @@ related: [4, 15]
 
 **In progress** · updated 2026-12-25 · versions 0.1.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Data lifecycle](milestones/data-lifecycle.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 4](0004-table-contract.md), [spec 15](0015-backfill.md)
+· decision records: [Loads check every value, though that takes longer](decisions/0019-exact-values.md)
 
 ## Summary
 

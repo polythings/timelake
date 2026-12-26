@@ -13,6 +13,7 @@ issues: [38, 66, 106]
 
 **Done** · updated 2026-12-24 · versions 0.5.0, unreleased · milestone: [Exact answers before compaction](milestones/exact-before-compaction.md)
 · related: [spec 4](0004-table-contract.md), [spec 19](0019-compaction.md), [spec 27](0027-rollups.md), [spec 30](0030-signal-aggregates.md)
+· decision records: [No hidden column with an id of the series](decisions/0004-no-hidden-series-id.md)
 
 ## Summary
 
