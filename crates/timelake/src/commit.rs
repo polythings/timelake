@@ -913,6 +913,30 @@ mod tests {
         assert_eq!((hint().await.unwrap(), seen), ("3".to_string(), [3, 3]));
     }
 
+    /// A rollback goes back in the data, but is a new version. A table after a dropped one goes on from its version, or
+    /// begins again: the hint names the newest version in each case.
+    #[tokio::test]
+    async fn the_hint_follows_a_rollback_and_the_next_table() {
+        let (lake, store) = faulty_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let (t, _) = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+        let first = t.metadata().current_snapshot_id().unwrap();
+        let (t, _) = t.append(&[batch(&[(T0, 2, 2.0)])], no_maintenance()).await.unwrap();
+        let hint_is = async |version: u64| {
+            crate::flush().await;
+            let hint = lake.storage().read(&hint_uri(t.location())).await.unwrap();
+            assert_eq!(hint.as_ref(), version.to_string().as_bytes());
+            assert_eq!(reopen_hint_lookup(&store).table("iot.r").await.unwrap().version(), version);
+        };
+        let back = t.rollback(first).await.unwrap();
+        assert!(back.version() > t.version());
+        hint_is(back.version()).await;
+        assert!(lake.drop_table("iot.r").await.unwrap());
+        // By a process that knows nothing of the old one.
+        let next = reopen(&store).create_table("iot.r", &schema(), opts()).await.unwrap();
+        hint_is(next.version()).await;
+    }
+
     /// A hint that a dropped table left, above every version of this one, isn't taken for a newer one.
     #[tokio::test]
     async fn a_hint_that_was_left_over_is_replaced() {
