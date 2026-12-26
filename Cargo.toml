@@ -61,7 +61,7 @@ jiff-tzdb = "1.0.0"
 rand = "0.10"
 tempfile = "3"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
-base64 = "0.22"
+base64 = "0.23"
 flate2 = "1"
 http = "1"
 hyper = { version = "1", features = ["http1", "server"] }

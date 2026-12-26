@@ -12,6 +12,7 @@ related: [12, 21, 30]
 
 **Done** · updated 2026-12-25 · versions 0.7.0, unreleased · milestone: [Time-series SQL](milestones/time-series-sql.md)
 · related: [spec 12](0012-late-data-and-dedup.md), [spec 21](0021-reader.md), [spec 30](0030-signal-aggregates.md)
+· decision records: [Windows over each series read in series order only within one partition](decisions/0029-windows-in-series-order.md)
 
 ## Summary
 

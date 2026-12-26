@@ -51,7 +51,7 @@ The reader also needs a provider of its own for dedup on read ([spec 12](0012-la
 | D3 | DataFusion as the embedded engine; shared function kernels; DuckDB extension as the user-facing SQL path ([embedded engine](engine.md)) | Accepted ([why](decisions/0002-datafusion-inside.md)) |
 | D20 | v0 pins **DataFusion 54.1**, the newest release on Arrow 58, which iceberg-rust 0.10 requires. Revisit when iceberg-rust moves to Arrow 59+. | Superseded by D29 |
 | D29 | DataFusion follows its newest release, and Arrow with it ([spec 47](0047-format-boundaries.md)). While no iceberg-rust release is on that Arrow, the engine uses `polythings-iceberg` ([github.com/polythings/iceberg-rust](https://github.com/polythings/iceberg-rust)): iceberg 0.10.1 with only its Arrow version raised, dropped once an iceberg-rust release catches up or the engine no longer uses iceberg-rust ([#189](https://github.com/polythings/timelake/issues/189)) | Accepted |
-| D24 | The reader uses its own DataFusion `TableProvider` over `ParquetSource` and `object_store`, not `iceberg-datafusion`, whose scan is one partition through iceberg-rust's reader. Revisit if `iceberg-datafusion` plans per-file `ParquetSource` scans over `object_store`. | Accepted (v0) |
+| D24 | The reader uses its own DataFusion `TableProvider` over `ParquetSource` and `object_store`, not `iceberg-datafusion`, whose scan is one partition through iceberg-rust's reader. Revisit if `iceberg-datafusion` plans per-file `ParquetSource` scans over `object_store`. | Accepted ([why](decisions/0032-own-table-provider.md)) |
 
 ## Open questions and issues
 

@@ -210,6 +210,8 @@ timelake settings iot.readings --json
 
 Make an earlier snapshot current again: `timelake rollback <table> <snapshot id>`. The ids are in `timelake info`; `upgrade` prints the command for the one from before it.
 
+A snapshot can have the rows of [several appends](/docs/architecture#several-writers-in-one-process) that one process made at the same time. `timelake info` says how many. Going back to the snapshot before it takes out all of them. With the storage option [`timelake_commit_queue=one-by-one`](/docs/storage), each append gets a snapshot of its own.
+
 ## info
 
 Show a table’s contract, schema, size, snapshots, last-value index, and newest partitions.
