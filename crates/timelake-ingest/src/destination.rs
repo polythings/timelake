@@ -330,13 +330,13 @@ mod tests {
 
         let table = lake.create_table("iot.r", &schema, options()).await.unwrap();
         table.append(&rows, AppendOptions::default()).await.unwrap_err();
-        let output = LakeTable::new(table, WhenReplaced::Stop);
+        let output = LakeTable::new(table, WhenReplaced::Stop, Arc::default());
         output.append(&[Part { id: "one".into(), rows: rows.clone() }]).await.unwrap();
 
         let name = "iot.r_dead_letter".parse().unwrap();
         lake.create_table(&name, &schema, options()).await.unwrap();
         let (optional, dedup) = (vec![], "");
         let needs = Needs { key: "", schema, optional, options: options(), follows: false, dedup };
-        assert!(SideTable::new(lake, name, needs).append("one", &rows).await.unwrap());
+        assert!(SideTable::new(lake, name, needs, Arc::default()).append("one", &rows).await.unwrap());
     }
 }
