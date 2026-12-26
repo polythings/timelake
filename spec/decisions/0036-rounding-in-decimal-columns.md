@@ -57,7 +57,7 @@ changed. NaN, infinity, and numbers with too many digits stay errors. Decimals f
 
 ## How sure we are
 
-High for the rule, which a test compares with exact arithmetic. Medium for the sizes, which depend on the data.
+High for the rule: a test compares the fast path with the decimal text on random numbers. Medium for the sizes, which depend on the data.
 
 ## What the measurements can't show
 
