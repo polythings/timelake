@@ -713,6 +713,9 @@ pub struct LimitsConfig {
     /// and as many groups of rules with `per`. Over it, those that were heard of the longest time ago are
     /// forgotten: their open events are cleared, and they begin anew with their next row.
     pub max_rule_series: usize,
+    /// Commits that a table may get while its maintenance runs or waits for that of another table (default 16). The
+    /// next one waits. With 0, each commit waits for the maintenance after the one before.
+    pub max_commits_behind: usize,
     /// Rows that each series or group remembers for a rule with `late_rows: count` (default 1,000), at 16 bytes
     /// each, so that none counts twice. A row that is older than all of them doesn't count any more. In all,
     /// ten times as many as `max_rule_series` are remembered.
@@ -727,6 +730,7 @@ impl Default for LimitsConfig {
             max_decoding_batches: 4,
             max_bad_records: 1_000,
             max_rule_series: 100_000,
+            max_commits_behind: 16,
             max_occurrences: 1_000,
         }
     }

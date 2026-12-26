@@ -126,6 +126,14 @@ A longer `max_age` makes fewer commits and larger files, and senders wait longer
 
 A write that fails is tried again until it works, with waits from 0.2 to 30 seconds. Nothing is dropped meanwhile: the pipeline fills up and refuses new batches. The same goes for a lake table that a processor joins and that can’t be read.
 
+### Compaction after a commit
+
+After some commits, the pipeline merges small files and does the other [maintenance](/docs/architecture#compaction) that is due, unless the table’s `auto-maintain` is off. Batches are acknowledged before that, and the next ones are committed meanwhile. One table is maintained at a time: the output table, the dead letters, or the events.
+
+If commits come faster than the files can be merged, the table would get more and more of them. So once a table has got `limits.max_commits_behind` commits since its maintenance began, the next one waits until it is done. A lower number keeps fewer small files, and senders wait more often. With 0, each commit waits for the maintenance after the one before. `stats().commits_behind` and the metric `timelake_ingest_commits_behind` say how many commits it is now.
+
+Maintenance that fails doesn’t stop the pipeline: the log has the reason, and it is tried once more after the next commit. When the pipeline is closed, maintenance gets what is left of the time, and then stops. What it hasn’t done by then, or when the process crashes, a later append does.
+
 ## HTTP
 
 An input of type `http` takes batches by `POST` and answers once they are committed:
@@ -296,6 +304,7 @@ With `when_replaced: continue` under `outputs.table`, the pipeline goes on when 
 | `max_bad_records` | 1,000 | How many records of a batch are looked for that [a query fails on](#when-a-query-fails-on-a-value) |
 | `max_rule_series` | 100,000 | Series that the [rules](#rules) remember, for each part of a source, and as many groups of series |
 | `max_occurrences` | 1,000 | Rows that a rule with [`late_rows: count`](#rows-that-come-too-often) remembers for each series or group. All of them together remember at most 10 for each series that `max_rule_series` allows, and no `count` can be more than that |
+| `max_commits_behind` | 16 | Commits that a table may get while its [maintenance](#compaction-after-a-commit) runs or waits |
 
 `PushError::Full` means try later. `PushError::TooLarge` means the batch alone is over `max_held_bytes`, or over 1 GiB, the most one batch can have.
 

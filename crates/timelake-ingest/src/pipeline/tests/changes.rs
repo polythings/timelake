@@ -67,7 +67,7 @@ struct Watched {
 
 impl Watched {
     fn new(table: &Table) -> Self {
-        let table = LakeTable::new(table.clone(), WhenReplaced::Stop);
+        let table = LakeTable::new(table.clone(), WhenReplaced::Stop, Arc::default());
         Self { table, receipt: Mutex::default(), told: Mutex::default() }
     }
 }
@@ -110,8 +110,9 @@ async fn a_new_column_can_be_used_once_a_batch_is_acknowledged() {
     let dir = TempDir::new().unwrap();
     let (lake, config) = (lake(&dir), config(&dir, ""));
     let table = open_table(&lake, &config.outputs.table).await.unwrap();
-    let destination = Arc::new(Watched::new(&table));
-    let pipeline = Pipeline::start(&lake, config, &table, destination.clone()).await.unwrap();
+    let (destination, counters) =
+        (Arc::new(Watched::new(&table)), Arc::new(Counters::new(&config.name, config.limits.max_commits_behind)));
+    let pipeline = Pipeline::start(&lake, config, &table, destination.clone(), counters).await.unwrap();
     alter_fields(&dir, |fields| {
         fields.push(json!({"id": 100, "name": "note", "required": false, "type": "string"}));
     })
@@ -136,7 +137,9 @@ async fn a_dropped_column_stops_the_pipeline_instead_of_stalling_it() {
     // One batch in each commit.
     let (lake, config) = (lake(&dir), config(&dir, ""));
     let table = open_table(&lake, &config.outputs.table).await.unwrap();
-    let pipeline = Pipeline::start(&lake, config.clone(), &table, Arc::new(Watched::new(&table))).await.unwrap();
+    let (destination, counters) =
+        (Arc::new(Watched::new(&table)), Arc::new(Counters::new(&config.name, config.limits.max_commits_behind)));
+    let pipeline = Pipeline::start(&lake, config.clone(), &table, destination, counters).await.unwrap();
     commit(&pipeline, ndjson(&[record("a", 1)])).await;
     alter_fields(&dir, |fields| fields.retain(|f| f["name"] != "value")).await;
     // The first commit learns of the new schema, and the second one's rows don't fit it.

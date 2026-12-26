@@ -71,6 +71,10 @@ struct Shared {
     /// Stops the worker at once.
     worker: AbortHandle,
     ended: Ended,
+    /// Stops the maintenance of the tables at once.
+    maintenance: AbortHandle,
+    /// Resolves once the worker has ended and nothing is left to maintain, or that was stopped.
+    maintained: future::Shared<BoxFuture<'static, ()>>,
     /// Batches held when a `close` gave up and stopped the worker.
     abandoned: OnceLock<usize>,
     gauge: Arc<Gauge>,
@@ -103,12 +107,12 @@ pub async fn retry_rules(config: Config, forget: bool) -> Result<usize> {
     config.validate()?;
     let lake = config.lake()?;
     let table = open_table(&lake, &config.outputs.table).await?;
-    let counters = Arc::new(Counters::new(config.name.clone()));
+    let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
     let Some(rules) = Rules::new(&lake, &config, &counters, &table).await? else {
         return Err(Error::config("rules: the pipeline has none"));
     };
     let otherwise = if forget { Otherwise::Forget } else { Otherwise::Keep };
-    rules.retry_all(otherwise).await.map_err(Error::from)
+    counters.maintenance.beside(rules.retry_all(otherwise)).await.map_err(Error::from)
 }
 
 /// What `worker` comes to, or `None` if that takes longer than `limit`. `after` gets the rest of the time.
@@ -174,8 +178,10 @@ impl Pipeline {
     /// Starts the pipeline in an open lake; `config.warehouse` and `config.storage` aren't used.
     pub async fn open_in(lake: &Lake, config: Config) -> Result<Self> {
         let table = open_table(lake, &config.outputs.table).await?;
-        let destination = Arc::new(LakeTable::new(table.clone(), config.outputs.table.when_replaced));
-        Self::start(lake, config, &table, destination).await
+        let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
+        let when_replaced = config.outputs.table.when_replaced;
+        let destination = LakeTable::new(table.clone(), when_replaced, counters.maintenance.clone());
+        Self::start(lake, config, &table, Arc::new(destination), counters).await
     }
 
     /// Starts the pipeline for `table`, with its rows appended to `destination`.
@@ -184,11 +190,11 @@ impl Pipeline {
         config: Config,
         table: &Table,
         destination: Arc<dyn Destination>,
+        counters: Arc<Counters>,
     ) -> Result<Self> {
         config.validate()?;
-        let counters = Arc::new(Counters::new(config.name.clone()));
         let steps = Arc::new(Steps::new(lake.clone(), config.clone(), counters.clone(), table).await?);
-        let dead_letters = DeadLetters::new(lake.clone(), config.dead_letter_table()?, config.name.clone())?;
+        let dead_letters = DeadLetters::new(lake.clone(), config.dead_letter_table()?, &counters)?;
         dead_letters.check().await?;
         #[cfg(feature = "kinesis")]
         let place = {
@@ -231,6 +237,11 @@ impl Pipeline {
                 () = sweeps => {}
             }
         });
+        let maintenance = tokio::spawn({
+            let (maintenance, ended) = (counters.maintenance.clone(), ended.clone());
+            // The reason why the worker ended is for `close`.
+            async move { maintenance.beside(ended.map(drop)).await }
+        });
         let shared = Shared {
             inputs: steps.current().inputs().collect(),
             steps,
@@ -238,6 +249,8 @@ impl Pipeline {
             wanted,
             worker: stop,
             ended,
+            maintenance: maintenance.abort_handle(),
+            maintained: maintenance.map(drop).boxed().shared(),
             abandoned: OnceLock::new(),
             gauge,
             in_flight: Arc::default(),
@@ -283,16 +296,24 @@ impl Pipeline {
     /// at once: the batches left are not acknowledged, and the error says how many. Every caller
     /// waits for the end, whoever closed the pipeline first. If the pipeline has stopped by itself,
     /// the error says why ([`Error::Stopped`]).
+    ///
+    /// The maintenance of the tables after the last commits gets the rest of the time. It is no error if that isn't
+    /// enough: it stops, and later appends do what is left.
     pub async fn close(&self, limit: Duration) -> Result<()> {
         // The worker ends once it has taken everything from the queue.
         drop(self.queue().take());
         // Whoever waits for room learns that there won't be any.
         self.shared.gauge.wake();
-        // Once the worker has ended, the commits are done, and the flush is for readers' shortcuts.
-        let flush = async {
+        // Once the worker has ended, the commits are done. The flushes are for readers' shortcuts, and maintenance
+        // makes new ones.
+        let rest = async {
+            timelake::flush().await;
+            self.shared.maintained.clone().await;
             timelake::flush().await;
         };
-        match within(limit, self.shared.ended.clone(), flush).await {
+        let ended = within(limit, self.shared.ended.clone(), rest).await;
+        self.shared.maintenance.abort();
+        match ended {
             Some(Ok(())) => {}
             Some(Err(Failed::Stopped(why))) => return Err(Error::Stopped(why.to_string())),
             Some(Err(Failed::Panicked(message))) => std::panic::resume_unwind(Box::new(message.to_string())),

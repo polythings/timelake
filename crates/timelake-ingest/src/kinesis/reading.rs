@@ -256,6 +256,15 @@ impl Open {
     }
 }
 
+/// Why a batch can't be read again.
+#[derive(Debug)]
+pub(super) enum Gone {
+    /// The stream is another one by now.
+    Replaced,
+    /// This process doesn't get to it any more.
+    CutOff(String),
+}
+
 /// All shards of a stream.
 pub(super) struct Reading<S> {
     stream: Arc<S>,
@@ -278,6 +287,10 @@ pub(super) struct Reading<S> {
     listing: bool,
     relist: Backoff,
     list_failing: Option<Failing>,
+    /// The first and the last call that failed since one has worked. A list isn't enough if no shard can be read.
+    cut_off: Option<(Instant, Instant)>,
+    /// Whether a shard has answered.
+    has_read: bool,
     /// How long to wait between two lists that are asked for because a shard can't be read, and until when.
     refused: Backoff,
     refused_until: Option<Instant>,
@@ -323,6 +336,8 @@ impl<S: Stream> Reading<S> {
             listing: false,
             relist: Backoff::default(),
             list_failing: None,
+            cut_off: None,
+            has_read: false,
             refused: Backoff::default(),
             refused_until: None,
             calls: FuturesUnordered::new(),
@@ -333,8 +348,8 @@ impl<S: Stream> Reading<S> {
     }
 
     /// The records of `batch` once more, which begins where this reading does. If they don't come, the log says why,
-    /// with the name of the `input`. `None` if the stream is another one by now.
-    pub(super) async fn again(mut self, input: String, batch: Pending) -> Option<Taken> {
+    /// with the name of the `input`. Gives up when nothing could be read for as long as `limit`.
+    pub(super) async fn again(mut self, input: String, batch: Pending, limit: Option<Duration>) -> Result<Taken, Gone> {
         for (id, open) in &mut self.shards {
             open.last = Some(batch.shards.get(id).unwrap_or(&open.position).clone());
         }
@@ -344,7 +359,10 @@ impl<S: Stream> Reading<S> {
         // A shard that isn't in the list any more has to be found missing first.
         while !self.listed || self.shards.values().any(|open| !open.is_read()) {
             if self.looks.is_replaced() {
-                return None;
+                return Err(Gone::Replaced);
+            }
+            if let Some(why) = self.cut_off(limit) {
+                return Err(Gone::CutOff(why));
             }
             tokio::select! {
                 () = self.read() => {}
@@ -361,7 +379,7 @@ impl<S: Stream> Reading<S> {
         let mut gaps = self.taken.gaps;
         let before: Vec<_> = batch.gaps.into_iter().filter(|gap| !gaps.iter().any(|now| now.covers(gap))).collect();
         gaps.extend(before);
-        Some(Taken { shards: batch.shards, gaps, ..self.taken })
+        Ok(Taken { shards: batch.shards, gaps, ..self.taken })
     }
 
     /// How far each shard was read, and whether something of it isn't taken.
@@ -416,6 +434,23 @@ impl<S: Stream> Reading<S> {
         longest.map(|(what, failing)| (what, &failing.problem, failing.since.elapsed()))
     }
 
+    /// Why nothing can be read of any shard, if that was tried again and again for as long as `limit`.
+    pub(super) fn cut_off(&self, limit: Option<Duration>) -> Option<String> {
+        let (first, last) = self.cut_off?;
+        let (what, problem, _) = self.failing()?;
+        limit.is_some_and(|limit| last - first >= limit).then(|| format!("can't read {what}: {problem}"))
+    }
+
+    fn fails_again(&mut self) {
+        let now = Instant::now();
+        self.cut_off = Some((self.cut_off.map_or(now, |(first, _)| first), now));
+    }
+
+    /// Whether a shard has answered since this reading began.
+    pub(super) fn has_read(&self) -> bool {
+        self.has_read
+    }
+
     /// Whether the stream answered when it was asked last, for the list and for each shard.
     pub(super) fn is_connected(&self) -> bool {
         let fails = |open: &Open| matches!(&open.failing, Some(Failing { problem: Problem::Other(_), .. }));
@@ -460,9 +495,13 @@ impl<S: Stream> Reading<S> {
                 match listed {
                     Ok(listed) => {
                         (self.relist, self.list_failing) = (Backoff::default(), None);
+                        if self.shards.values().all(|open| open.failing.is_none()) {
+                            self.cut_off = None;
+                        }
                         self.compare(listed);
                     }
                     Err(problem) => {
+                        self.fails_again();
                         Failing::again(&mut self.list_failing, problem);
                         self.next_list = Instant::now() + self.relist.next();
                     }
@@ -473,6 +512,12 @@ impl<S: Stream> Reading<S> {
     }
 
     fn answered(&mut self, id: &str, pointer: Option<String>, answer: Result<Got, Problem>) {
+        if matches!(answer, Err(Problem::Other(_))) {
+            self.fails_again();
+        } else {
+            // Any other answer comes from the stream, too.
+            (self.cut_off, self.has_read) = (None, true);
+        }
         let Some(open) = self.shards.get_mut(id) else { return };
         open.asked = None;
         let now = Instant::now();
@@ -958,7 +1003,7 @@ mod tests {
         stream.put("a", "later");
         stream.split(&short);
         stream.put("a", "later");
-        let again = reading(&stream, &clock, &before).again("s".into(), batch).await.unwrap();
+        let again = reading(&stream, &clock, &before).again("s".into(), batch, None).await.unwrap();
         let of = |taken: &Taken| {
             let mut all: Vec<_> = taken.records.iter().map(|one| one.record.sequence_number.clone()).collect();
             all.sort_unstable();
@@ -1039,7 +1084,7 @@ mod tests {
         until(&mut second, |reading| !reading.taken.gaps.is_empty()).await;
         let taken = second.take();
         let batch = Pending { id: "b".into(), number: 1, shards: taken.shards.clone(), gaps: taken.gaps.clone() };
-        let again = reading(&stream, &clock, &read).again("s".into(), batch).await.unwrap();
+        let again = reading(&stream, &clock, &read).again("s".into(), batch, None).await.unwrap();
         assert_eq!((again.gaps, again.records.len()), (taken.gaps, taken.records.len()));
     }
 
@@ -1341,7 +1386,7 @@ mod tests {
             assert!(!first.has_more() && first.positions().all(|(_, position, _)| position.from == start));
             let mut last = batch.clone();
             last.shards.values_mut().for_each(|position| position.from = From::After("98".into()));
-            assert!(second.again("s".into(), last).await.is_none());
+            assert!(matches!(second.again("s".into(), last, None).await, Err(Gone::Replaced)));
         }
     }
 
