@@ -6,11 +6,11 @@ The words used in these docs, in plain terms.
 
 | Term | Meaning |
 | --- | --- |
-| **Append** | Adding new rows to a table. In Timelake every append is one commit: either all its rows become visible, or none do. |
+| **Append** | Adding new rows to a table. All rows of an append come with one commit: either all of them become visible, or none do. Appends that one process makes at the same time can [share a commit](/docs/architecture#several-writers-in-one-process). |
 | **Apache Arrow** | A standard way to hold a table in memory, column by column. Python (pyarrow, polars), Rust, and DataFusion all use it, so data moves between them without being converted. |
 | **Apache Iceberg** | An open table format: a set of metadata files that lists which data files make up a table, plus its schema, partitions, and history. Many engines read it (DuckDB, Spark, Trino, Snowflake, Athena). Timelake writes standard Iceberg version 2 tables. |
-| **Batch id** | A name you give an append, for example gateway-7-000042. If an append with the same id was already committed, and its snapshot is still kept, the new one does nothing. This makes retries safe. |
-| **Catalog** | Whatever tells a reader where a table's current metadata is. Many systems run a catalog server (AWS Glue, a REST catalog). Timelake doesn't: the current version is a file in the table folder, and commits use conditional writes. |
+| **Batch id** | A name you give an append, for example gateway-7-000042. If an append with the same id was already committed, the new one does nothing. This makes retries safe. A table knows the ids of the last 7 days by default. |
+| **Catalog** | Whatever tells a reader where a table's current metadata is. Many systems run a catalog server (AWS Glue, a REST catalog). Timelake doesn't: the current version is a file in the table folder, and commits use conditional writes. For engines that need a server, there is an [optional one](/docs/rest-catalog). |
 | **Chunk interval** | How much time one partition covers: an hour, a day (the default), or a month. |
 | **Commit** | Making a change visible by writing a new version of the table's metadata. Timelake commits with a conditional write, so two writers can never both create the same version. |
 | **Compaction** | Merging many small files into fewer large ones, and re-sorting them. Fewer files mean fewer requests per query. Timelake also removes duplicates while compacting. |

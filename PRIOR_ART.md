@@ -38,6 +38,8 @@ Methods we adopted or plan to, and implemented ourselves.
 | A time window's first, smallest, largest and last points (`m4`) | [Apache IoTDB](https://iotdb.apache.org) (the time-window `M4` function) | Apache-2.0 | `query/m4.rs`; [spec 31](spec/0031-m4.md) |
 | Splitting object-store reads into parallel requests of a few MiB | Durner, Leis, Neumann, "Exploiting Cloud Object Storage for High-Performance Analytics" (VLDB 2023) | Paper | `block_cache.rs` (`timelake_cache_request_bytes`); #65 |
 | Lowering the rate of requests that a store throttles, and raising it slowly after (AIMD) | Chiu, Jain, "Analysis of the Increase and Decrease Algorithms for Congestion Avoidance in Computer Networks" (1989); [Lance](https://github.com/lance-format/lance), for object stores | Paper; Apache-2.0 | `rate_limit.rs` (`timelake_request_rate`); #42 |
+| Attempts of a commit share the snapshot id, and the manifests written before | [Iceberg Java](https://github.com/apache/iceberg) | Apache-2.0 | `timelake-format`, `commit/kept.rs`; [spec 2](spec/0002-commits.md) |
+| Leaving the rows of an append where they are if they come in order | [skade](https://codeberg.org/nordisk/skade) | Apache-2.0 | `timelake-format`'s `order.rs`; #185 |
 | How commit operations work (rewrite, row delta, branches, expiry) | [Iceberg Java](https://github.com/apache/iceberg), [iceberg-cpp](https://github.com/apache/iceberg-cpp), [iceberg-go](https://github.com/apache/iceberg-go) | Apache-2.0 | References to learn from and test oracles (D13, `spikes/iceberg-write`); our commit layer is our own code |
 
 ### Third-party files
@@ -137,8 +139,8 @@ columns such as `trace_id`, which aren't in the sort order.
 - [ ] Delta encoding for monotonic integer counters (meters), after a benchmark. ([#55](https://github.com/polythings/timelake/issues/55))
 
 *Read path*
-- [ ] Load each table once when many queries arrive together: one task reloads, the others wait and reuse the
-  result. A dashboard opening sends 10–20 cold queries at once; `Lake::table_recent` doesn't merge concurrent loads. ([#56](https://github.com/polythings/timelake/issues/56))
+- [x] Load each table once when many queries arrive together: one task reloads, the others wait and reuse the
+  result (`flights.rs`). A dashboard opening sends 10–20 cold queries at once. ([#56](https://github.com/polythings/timelake/issues/56))
 - [ ] Answer "list the series" (`SELECT DISTINCT <series key>`) from the last-value index, like the latest-value
   rewrite. ([#57](https://github.com/polythings/timelake/issues/57))
 - [ ] For the local cache (§19.1 P5): a sparse byte-range cache on disk that fetches only the missing gaps, plus

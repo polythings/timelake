@@ -17,8 +17,11 @@ async fn config_lists_what_the_catalog_serves() {
     for endpoint in config["endpoints"].as_array().unwrap() {
         let (method, path) = endpoint.as_str().unwrap().split_once(' ').unwrap();
         let path = path.replace("/{prefix}", "").replace("{namespace}", "iot").replace("{table}", "r");
-        // A change without a body.
-        let expected = BTreeMap::from([("GET", 200), ("HEAD", 204), ("POST", 400)])[method];
+        // A change without a body, and a namespace that has a table.
+        let expected = match path.as_str() {
+            "/v1/namespaces/iot" if method == "DELETE" => 409,
+            _ => BTreeMap::from([("GET", 200), ("HEAD", 204), ("POST", 400), ("DELETE", 204)])[method],
+        };
         assert_eq!(client.call(method.parse().unwrap(), &path).await.0, expected, "{endpoint}");
     }
     // The warehouse is the catalog's own, by its location or the last part of it.
@@ -129,15 +132,11 @@ async fn the_rest_of_the_api_is_not_supported() {
     let (namespace, table) = ("/v1/namespaces/iot", TABLE);
     for (method, path) in [
         ("POST", "/v1/oauth/tokens"),
-        ("POST", "/v1/namespaces"),
-        ("DELETE", namespace),
         ("POST", &format!("{namespace}/properties")),
-        ("POST", &format!("{namespace}/tables")),
         ("POST", &format!("{namespace}/register")),
         ("GET", &format!("{namespace}/functions")),
         ("GET", &format!("{namespace}/views")),
         ("GET", &format!("{namespace}/views/v")),
-        ("DELETE", table),
         ("POST", &format!("{table}/plan")),
         ("POST", &format!("{table}/tasks")),
         ("GET", &format!("{table}/credentials")),

@@ -48,7 +48,7 @@ timelake append iot.readings day1.parquet day2.parquet --batch-id load-2026-01
 | --- | --- |
 | `--rows-per-commit <n>` | Rows per commit (default 10,000,000; 0 = one commit per input file). |
 | `--no-maintain` | Skip inline auto-maintenance after each commit. |
-| `--batch-id <id>` | Idempotency key; the commit number is appended (id-0, id-1, …). Running the same load again writes nothing twice, and a load that was cut short goes on where it stopped, [as long as its snapshots are kept](/docs/limitations). It needs the same files and the same `--rows-per-commit`: if a commit with the id is there with other rows, the command stops with an error. |
+| `--batch-id <id>` | Idempotency key; the commit number is appended (id-0, id-1, …). Running the same load again writes nothing twice, and a load that was cut short goes on where it stopped, for as long as the table knows its ids, [7 days](/docs/architecture#batch-ids) by default. It needs the same files and the same `--rows-per-commit`: if a commit with the id is there with other rows, the command stops with an error. |
 
 ## import
 
@@ -71,6 +71,8 @@ timelake import iot.readings readings/*.parquet --time-column time --series-key 
 - An empty field is null.
 
 A value that would change is an error that names the file, the row, and the column, for example `1.239` for a `decimal(10,2)`, a time with nanoseconds, or a later `0012` in a column that was guessed to be a number. The rows of earlier commits stay in the table. If there are none yet, `import` doesn’t create the table. Zeros at the start of a number are an exception, as in `007.5`: in a number column that isn’t part of the series key, they are dropped, and the command says so.
+
+**Retention.** The maintenance after a commit also drops rows that are older than the table’s [`retention`](/docs/settings), those that were just loaded among them. The command says how many rows went, and with which setting. To load older rows, make the retention longer first, or turn it off (`timelake alter <table> --unset retention`).
 
 ## sql
 
@@ -113,8 +115,11 @@ timelake maintain iot.readings --no-expire
 | `--no-retention` | Skip dropping partitions past the retention period. |
 | `--no-expire` | Skip snapshot expiry and file cleanup. |
 | `--no-rollups` | Skip refreshing the tables' [rollups](/docs/rollups). |
+| `--no-index` | Leave a table without a [last-value index](/docs/architecture#last-value-index) as it is. |
 
-Each table gets a line saying what each step did: partitions and files compacted, rows, duplicates removed and megabytes read, partitions and files dropped, rollups refreshed (and up to how many rows they will never have, [counted by file](/docs/rollups#refresh)), snapshots expired, objects deleted, files that wait for `expired-file-retention` before a later run deletes them, and files that were due for deletion but kept because the newest version uses them (listed by an expiry that was cut short or gave up before it published, or by a writer with an outdated version). One merge reads at most 24 files; when a partition needed more, the line ends its compaction part with "more to compact, run again".
+A table with a time column and a series key has no last-value index after another engine has committed to it, or has deleted the index with orphan files. `timelake maintain` builds one from the data. For that, it reads the series key and the time of every row, and then the newest rows. Appends don’t do it in their own maintenance. Where another engine commits often and `timelake maintain` runs on a schedule, each run reads those columns of the whole table again: use `--no-index` there, and build the index now and then.
+
+Each table gets a line saying what each step did: partitions and files compacted, rows, duplicates removed and megabytes read, the last-value index built and the megabytes read for it, partitions, files, and rows dropped, rollups refreshed (and up to how many rows they will never have, [counted by file](/docs/rollups#refresh)), snapshots expired, objects deleted, files that wait for `expired-file-retention` before a later run deletes them, and files that were due for deletion but kept because the newest version uses them (listed by an expiry that was cut short or gave up before it published, or by a writer with an outdated version). The first run on a table from Timelake 0.7 or older also names the partitions that it [took for dropped](/docs/upgrading#tables-with-a-retention-and-rollups) although they have rows. One merge reads at most 24 files; when a partition needed more, the line ends its compaction part with "more to compact, run again".
 
 ### Files that compaction leaves alone
 
@@ -163,7 +168,7 @@ No rows are lost, but such a file stays small: later runs leave it alone too, an
 
 ## upgrade
 
-Bring tables to the current format: record the format version, build a missing last-value index, rewrite unsorted or small files, write the head. Every step is a commit, and no snapshot expires for `--keep-snapshots`, so `rollback` undoes it. All tables if none are given. See [Upgrading](/docs/upgrading).
+Bring tables to the current format: record the format version, build a missing last-value index, rewrite unsorted or small files, write the head. Every step is a commit, and no snapshot expires for `--keep-snapshots`, so `rollback` brings back the rows and files from before. All tables if none are given. See [Upgrading](/docs/upgrading).
 
 ```bash
 timelake upgrade --dry-run
@@ -203,7 +208,9 @@ timelake settings iot.readings --json
 
 ## rollback
 
-Make an earlier snapshot current again: `timelake rollback <table> <snapshot id>`. The ids are in `timelake info`; `upgrade` prints the command that undoes it.
+Make an earlier snapshot current again: `timelake rollback <table> <snapshot id>`. The ids are in `timelake info`; `upgrade` prints the command for the one from before it.
+
+A snapshot can have the rows of [several appends](/docs/architecture#several-writers-in-one-process) that one process made at the same time. `timelake info` says how many. Going back to the snapshot before it takes out all of them. With the storage option [`timelake_commit_queue=one-by-one`](/docs/storage), each append gets a snapshot of its own.
 
 ## info
 
@@ -229,3 +236,7 @@ Rewrite `timelake-tables.json` in the warehouse root, the list of tables that re
 ## drop
 
 Delete a table and its files. This cannot be undone. [A marker and the version hint stay](/docs/architecture#dropping-a-table), two small files, so that a process that still writes to the table notices. If a drop was cut short, run it again to delete the rest, unless another process has created a table under the name since: the second drop would delete that one.
+
+It also deletes what a `DROP TABLE` in another engine [left in the bucket](/docs/architecture#drops-that-leave-the-files): the files of the tables that had the name before.
+
+`--keep-files` drops the table as such a `DROP TABLE` does: nobody finds it any more, its name can be used again, and its files stay. They cost storage, and whoever has access to the bucket can read them, until `timelake drop` without the flag deletes them.

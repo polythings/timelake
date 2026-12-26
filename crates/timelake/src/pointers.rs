@@ -1,7 +1,8 @@
 //! The two objects of a table that every commit overwrites: the version hint and the head.
 //!
-//! Both only save readers requests, so a commit doesn't wait for them. They are written in the background, each by one
-//! task at a time, and a state that a newer commit has replaced by then is skipped. Some stores take about one write a
+//! Both only save readers requests, so a commit doesn't wait for them, unless its lake says so
+//! ([`crate::storage::BACKGROUND_WRITES_OPTION`]). They are written in the background, each by one task at a time, and a
+//! state that a newer commit has replaced by then is skipped. Some stores take about one write a
 //! second to the same object, so there the task waits that long between two of them
 //! ([`crate::storage::OVERWRITE_INTERVAL_OPTION`]).
 
@@ -9,10 +10,12 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use bytes::Bytes;
-use timelake_format::layout::hint_uri;
+use timelake_format::layout::{head_uri, hint_uri};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::error::Result;
 use crate::lake::Lake;
 use crate::table::{Table, TableVersion};
 use crate::{background, head};
@@ -22,6 +25,9 @@ enum Pointer {
     Hint,
     Head,
 }
+
+/// How a write ended, with the error's message.
+type Written = std::result::Result<(), String>;
 
 /// A pointer of the table at a location.
 type Key = (String, Pointer);
@@ -34,6 +40,8 @@ pub(crate) struct Pointers(Mutex<HashMap<Key, Slot>>);
 struct Slot {
     /// The version to write next.
     next: Option<TableVersion>,
+    /// Those who hear how that write ended: one for each commit that waited for it.
+    waiting: Vec<oneshot::Sender<Written>>,
     /// When the last write was done.
     written: Option<Instant>,
     /// Whether a task writes what is in `next`.
@@ -46,8 +54,8 @@ impl Pointers {
     }
 
     /// Takes `version` as the next to be written, unless a newer one of the same table is. Returns whether that needs a
-    /// new task. Slots that nothing depends on any more are removed.
-    fn put(&self, key: &Key, table: &Table, interval: Duration) -> bool {
+    /// new task, and what tells how the write ended. Slots that nothing depends on any more are removed.
+    fn put(&self, key: &Key, table: &Table, interval: Duration) -> (bool, oneshot::Receiver<Written>) {
         let mut slots = self.slots();
         let recent = |slot: &Slot| slot.written.is_some_and(|at| at.elapsed() < interval);
         slots.retain(|_, slot| slot.has_writer || recent(slot));
@@ -55,33 +63,48 @@ impl Pointers {
         if slot.next.as_ref().is_none_or(|next| !next.is_newer(table)) {
             slot.next = Some(table.without_lake());
         }
-        !std::mem::replace(&mut slot.has_writer, true)
+        let (waits, written) = oneshot::channel();
+        slot.waiting.push(waits);
+        (!std::mem::replace(&mut slot.has_writer, true), written)
     }
 }
 
-/// Writes the version hint and the head of `table` in the background, once the store takes them.
-pub(crate) fn update(table: &Table) {
-    for pointer in [Pointer::Hint, Pointer::Head] {
-        update_one(table, pointer);
-    }
+/// Writes the version hint and the head of `table` in the background, once the store takes them. The commit is done:
+/// readers find the newest version without either, so a failure isn't one of the commit. [`background::flush`] reports it,
+/// and the next commit writes both again.
+pub(crate) fn update(table: &Table) -> [JoinHandle<()>; 2] {
+    [update_one(table, Pointer::Hint), update_one(table, Pointer::Head)]
 }
 
 /// Writes the head of `table` in the background, once the store takes it.
-pub(crate) fn update_head(table: &Table) {
-    update_one(table, Pointer::Head);
+pub(crate) fn update_head(table: &Table) -> JoinHandle<()> {
+    update_one(table, Pointer::Head)
 }
 
-fn update_one(table: &Table, pointer: Pointer) {
+/// Each commit has a background write of its own, which ends with the write that has its version or a newer one. So a
+/// flush waits for the commits before it, and not for those that come later.
+fn update_one(table: &Table, pointer: Pointer) -> JoinHandle<()> {
     let lake = table.lake();
     let key = (table.location().to_string(), pointer);
-    if lake.pointers().put(&key, table, lake.storage().overwrite_interval()) {
+    let (needs_writer, written) = lake.pointers().put(&key, table, lake.storage().overwrite_interval());
+    if needs_writer {
         let mut writer = Writer { lake: lake.clone(), key, done: false };
-        background::spawn(async move {
-            while let Some(table) = writer.next().await {
-                writer.write(&table).await;
+        tokio::spawn(async move {
+            while let Some((table, waiting)) = writer.next().await {
+                let written = writer.write(&table).await;
+                for commit in waiting {
+                    let _ = commit.send(written.clone());
+                }
             }
         });
     }
+    let uri = match pointer {
+        Pointer::Hint => hint_uri(table.location()),
+        Pointer::Head => head_uri(table.location()),
+    };
+    background::spawn(uri, async move {
+        written.await.unwrap_or_else(|_| Err("the runtime that was writing it has ended".to_string()))
+    })
 }
 
 /// The task that writes a pointer until nothing newer is there.
@@ -92,8 +115,8 @@ struct Writer {
 }
 
 impl Writer {
-    /// The newest version to write, when it is time to.
-    async fn next(&mut self) -> Option<Table> {
+    /// The newest version to write, when it is time to, and those who wait for it.
+    async fn next(&mut self) -> Option<(Table, Vec<oneshot::Sender<Written>>)> {
         let written = {
             let mut slots = self.lake.pointers().slots();
             let slot = slots.get_mut(&self.key)?;
@@ -107,22 +130,21 @@ impl Writer {
         if let Some(written) = written {
             tokio::time::sleep_until(written + self.lake.storage().overwrite_interval()).await;
         }
-        let next = self.lake.pointers().slots().get_mut(&self.key).and_then(|slot| slot.next.take());
-        next.map(|version| Table::cached(self.lake.clone(), version))
+        let mut slots = self.lake.pointers().slots();
+        let slot = slots.get_mut(&self.key)?;
+        let version = slot.next.take()?;
+        Some((Table::cached(self.lake.clone(), version), std::mem::take(&mut slot.waiting)))
     }
 
-    /// A failure is ignored: the commit is done, readers find the newest version without either, and the next commit
-    /// writes both again.
-    async fn write(&self, table: &Table) {
-        match self.key.1 {
+    async fn write(&self, table: &Table) -> Written {
+        let written = match self.key.1 {
             Pointer::Hint => write_hint(table).await,
-            Pointer::Head => {
-                let _ = head::write(table).await;
-            }
-        }
+            Pointer::Head => head::write(table).await,
+        };
         if let Some(slot) = self.lake.pointers().slots().get_mut(&self.key) {
             slot.written = Some(Instant::now());
         }
+        written.map_err(|e| e.to_string())
     }
 }
 
@@ -135,20 +157,17 @@ impl Drop for Writer {
     }
 }
 
-async fn write_hint(table: &Table) {
-    // The version committed after this one, by this process, writes its own.
+async fn write_hint(table: &Table) -> Result<()> {
+    // The version committed after this one, by this process, writes its own. One of another process may have done so.
     if table.lake().has_newer(table.name(), table.version()) {
-        return;
+        return Ok(());
     }
-    let version = Bytes::from(table.version().to_string());
-    let _ = table.lake().storage().write(&hint_uri(table.location()), version).await;
+    table.lake().raise_hint_to(table).await
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-
-    use timelake_format::layout::head_uri;
 
     use super::*;
     use crate::AppendOptions;
@@ -210,6 +229,49 @@ mod tests {
         }
     }
 
+    /// A commit that waits for its hint and head also waits until the store takes them again.
+    #[tokio::test(start_paused = true)]
+    async fn a_commit_that_waits_for_both_waits_for_the_interval() {
+        let store = Arc::new(FaultyStore::default());
+        let storage = Storage::from_store(store.clone(), "memory://test").with_overwrite_interval(SECOND);
+        let lake = Lake::with_storage(storage.without_background_writes(), "memory://test/wh");
+        let mut table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        for i in 0..4 {
+            let started = Instant::now();
+            table = append(table, i).await;
+            assert_eq!(named(&table).await, (table.version(), table.version()));
+            assert!(started.elapsed() <= SECOND, "{:?}", started.elapsed());
+        }
+        // Two at once: both return when the newer one's state is written.
+        let started = Instant::now();
+        let (one, other) = futures::join!(append(table.clone(), 5), append(table.clone(), 6));
+        let newest = one.version().max(other.version());
+        assert_eq!(named(&table).await, (newest, newest));
+        assert!(started.elapsed() <= 2 * SECOND, "{:?}", started.elapsed());
+    }
+
+    /// The writer of a table that gets commits all the time never ends, but a flush waits only for those before it.
+    #[tokio::test(start_paused = true)]
+    async fn a_flush_ends_while_commits_go_on() {
+        let (lake, _store) = slow_lake();
+        let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let busy = {
+            let table = table.clone();
+            tokio::spawn(async move {
+                for i in 0..200 {
+                    append(table.clone(), i).await;
+                }
+            })
+        };
+        tokio::time::sleep(SECOND).await;
+        let before = lake.table("iot.r").await.unwrap().version();
+        crate::flush().await;
+        assert!(!busy.is_finished());
+        let (hint, head) = named(&table).await;
+        assert!(hint >= before && head >= before, "{before} {hint} {head}");
+        busy.await.unwrap();
+    }
+
     /// Without an interval, each state is written as soon as the one before is.
     #[tokio::test(start_paused = true)]
     async fn without_an_interval_nothing_waits() {
@@ -224,6 +286,30 @@ mod tests {
         }
         assert_eq!(started.elapsed(), Duration::ZERO);
         assert!(table.lake().pointers().slots().values().all(|slot| !slot.has_writer));
+    }
+
+    /// A store without `ETag`s takes the write that comes last. That of an older commit of this process isn't sent beside
+    /// that of a newer one, so it can't come last. On other stores, many at once could keep the newest one out until it
+    /// gave up (#690).
+    #[tokio::test]
+    async fn a_late_write_of_an_older_commit_is_not_the_last() {
+        for name in ["version-hint.text", "timelake-head"] {
+            let store = Arc::new(FaultyStore::default());
+            store.forget_e_tags();
+            let mut table = reopen(&store).create_table("iot.r", &schema(), opts()).await.unwrap();
+            crate::flush().await;
+            let mut late = store.hold(crate::testing::Op::Put, name);
+            table = append(table, 0).await;
+            late.arrived().await;
+            for i in 1..4 {
+                table = append(table, i).await;
+            }
+            // Long enough for a write that doesn't wait for the held one.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            late.release();
+            crate::flush().await;
+            assert_eq!(named(&table).await, (5, 5), "{name}");
+        }
     }
 
     /// Two processes that commit in turns: the head of the one that was second is written, too, a second later.

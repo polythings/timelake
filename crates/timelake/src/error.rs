@@ -27,16 +27,28 @@ pub enum Error {
     #[error("commit conflict: {0}")]
     Conflict(String),
     /// A commit whose outcome can't be told: its metadata may be in the table. Nothing it wrote
-    /// was deleted. An append can be tried again with the same batch id, which is found as long as
-    /// its snapshot is kept; without one, the rows may then be there twice. Maintenance and changes
+    /// was deleted. An append can be tried again with the same batch id, which is found if it was committed
+    /// (for `batch-id-retention`); without one, the rows may then be there twice. Maintenance and changes
     /// of settings can just be made again. A rollback made again takes out what others appended since
     /// the first one, if that went through, so look at the current snapshot before. A table created
     /// again is [`Error::AlreadyExists`] if the first call went through.
     #[error("commit outcome unknown: {0}. {retry}", retry = RETRY_UNKNOWN)]
     CommitUnknown(String),
-    /// A query reached one of its session's limits: `memory-limit`, `query-timeout` or `max-time-buckets`.
+    /// The table has some of an append's batches already, these, and others not. Nothing was written: which rows
+    /// belong to which batch, only the caller knows.
+    #[error("{}", timelake_format::error::batches_known(.0))]
+    BatchesKnown(Vec<String>),
+    /// Somebody deleted this file, which has ids of batches in the table.
+    #[error("{}", timelake_format::error::batch_ids_lost(.0))]
+    BatchIdsLost(String),
+    /// A query reached one of its session's limits: `memory-limit`, `query-timeout`, `max-time-buckets`, or
+    /// `max-query-depth`.
     #[error("{0}")]
     LimitExceeded(String),
+    /// A query was planned before another program changed a column that it reads. The same query, planned again, finds the
+    /// table as it is now.
+    #[error("another program changed {0}: run the query again")]
+    Outdated(String),
     /// Maintenance that couldn't refresh a rollup, or read one before dropping partitions, and did the rest. The message
     /// says why, and which partitions past the retention stay.
     #[error("{message}")]
@@ -94,6 +106,8 @@ impl From<timelake_format::error::WriteError> for Error {
             W::Invalid(m) => Self::Invalid(m),
             W::Conflict(m) => Self::Conflict(m),
             W::CommitUnknown(m) => Self::CommitUnknown(m),
+            W::BatchesKnown(ids) => Self::BatchesKnown(ids),
+            W::BatchIdsLost(uri) => Self::BatchIdsLost(uri),
             W::NotFound(m) => Self::NotFound(m),
             W::Store(m) | W::Corrupt(m) => Self::Io(std::io::Error::other(m)),
             W::Format(e) => Self::Format(e),
@@ -110,14 +124,17 @@ impl From<Infallible> for Error {
     }
 }
 
-/// [`Error::LimitExceeded`] stays that error when it comes through DataFusion.
+/// [`Error::LimitExceeded`] and [`Error::Outdated`] stay what they are when they come through DataFusion.
 impl From<datafusion::error::DataFusionError> for Error {
     fn from(e: datafusion::error::DataFusionError) -> Self {
         use datafusion::error::DataFusionError as D;
+        let is_own = |e: &(dyn std::error::Error + Send + Sync + 'static)| {
+            matches!(e.downcast_ref(), Some(Self::LimitExceeded(_) | Self::Outdated(_)))
+        };
         match e {
-            D::External(e) if matches!(e.downcast_ref(), Some(Self::LimitExceeded(_))) => {
-                e.downcast().map_or_else(|e| Self::DataFusion(D::External(e)), |e| *e)
-            }
+            // The context is the name of the rule that found it.
+            D::Context(_, e) if matches!(&*e, D::External(e) if is_own(&**e)) => Self::from(*e),
+            D::External(e) if is_own(&*e) => e.downcast().map_or_else(|e| Self::DataFusion(D::External(e)), |e| *e),
             e => Self::DataFusion(e),
         }
     }

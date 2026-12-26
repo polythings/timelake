@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use bytes::Bytes;
@@ -27,26 +27,38 @@ use iceberg::spec::{
 
 use futures::future::BoxFuture;
 
+use timelake_format::batch_ids::{BatchId, Known};
 pub use timelake_format::commit::CommitInfo;
 use timelake_format::commit::{
     BaseSnapshot, FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, VersionId, backoff_millis,
-    manifest_plan, rewrite_manifests, snapshot_summary,
+    manifest_plan, others_first, rewrite_manifests, snapshot_summary,
 };
+use timelake_format::ingest_state::IngestState;
 use timelake_format::layout::{manifest_list_uri, manifest_uri, metadata_uri};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout};
 
 use crate::TableName;
 use crate::cache::MetadataFile;
 use crate::error::{Error, Result};
 use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
-use crate::{head, lvi, pointers, summary};
+use crate::{lvi, pointers};
 
+pub(crate) mod batch_ids;
+#[cfg(test)]
+mod contention;
+#[cfg(test)]
+mod crash;
+mod joint;
 mod put;
+pub(crate) mod queue;
 mod verify;
 
+pub(crate) use joint::{APPENDS, Append, Appended, append};
 pub(crate) use put::{PutResult, put_version};
-pub(crate) use verify::{BaseFile, dropped, find, look, remove_own};
-use verify::{Confirmed, confirm, has_expired, look_ahead, replaced};
+pub(crate) use verify::{BaseFile, dropped, find, has_expired, look, remove_own};
+use verify::{Confirmed, confirm, look_ahead, replaced, unless_deleted};
 
 /// What a commit changes, with iceberg-rust's data files and the engine's manifest entries.
 pub(crate) type Change = timelake_format::commit::Change<DataFile, LiveEntry>;
@@ -79,12 +91,15 @@ pub(crate) async fn commit(
     props: HashMap<String, String>,
     data: Uploads,
 ) -> Result<(Table, CommitInfo)> {
-    let result = commit_with(table, &change, &props, &data).await;
-    data.abort().await;
-    match result? {
-        Outcome::Committed(table, info) => Ok((table, info)),
-        Outcome::Outdated(newest) => Err(Error::Conflict(format!("{}: its rows have changed", newest.name()))),
+    let mut attempts = Attempts::new(table);
+    let result = async {
+        let bytes = change.added().iter().map(DataFile::file_size_in_bytes).sum();
+        let (_turn, base) = queue::take(table, bytes, &data, &mut attempts, queue::Wait::Turn).await?;
+        commit_with(base, attempts, &change, &props, &data).await
     }
+    .await;
+    data.abort().await;
+    result?.committed()
 }
 
 /// How a commit ended.
@@ -94,17 +109,36 @@ pub(crate) enum Outcome {
     Outdated(Table),
 }
 
+impl Outcome {
+    /// For a commit that has to be made, whatever is in the table.
+    fn committed(self) -> Result<(Table, CommitInfo)> {
+        match self {
+            Self::Committed(table, info) => Ok((table, info)),
+            Self::Outdated(newest) => Err(Error::Conflict(format!("{}: its rows have changed", newest.name()))),
+        }
+    }
+}
+
 /// Commits `latest`, the newest row of every series in `table`, as its last-value index. If another writer commits
 /// first, this is tried again only while the rows are the same, as they are after a compaction.
 pub(crate) async fn commit_index(table: &Table, latest: RecordBatch) -> Result<Outcome> {
-    commit_with(table, &Change::Index { latest }, &HashMap::new(), &Uploads::default()).await
+    // It takes no turn: after a wait, the rows would be others, and the index of no use.
+    let (change, attempts) = (Change::Index { latest }, Attempts::new(table));
+    commit_with(table.clone(), attempts, &change, &HashMap::new(), &Uploads::default()).await
 }
 
 /// The current snapshot and those that led to it, newest first: not the ones that a rollback left behind.
 pub(crate) fn history(table: &Table) -> impl Iterator<Item = &SnapshotRef> {
-    let metadata = table.metadata();
-    std::iter::successors(metadata.current_snapshot(), |s| {
-        s.parent_snapshot_id().and_then(|parent| metadata.snapshot_by_id(parent))
+    history_of(table, table.metadata().current_snapshot())
+}
+
+/// `snapshot`, one of `table`, and those that led to it, newest first.
+pub(crate) fn history_of<'a>(
+    table: &'a Table,
+    snapshot: Option<&'a SnapshotRef>,
+) -> impl Iterator<Item = &'a SnapshotRef> {
+    std::iter::successors(snapshot, |s| {
+        s.parent_snapshot_id().and_then(|parent| table.metadata().snapshot_by_id(parent))
     })
 }
 
@@ -127,30 +161,39 @@ fn same_rows(before: &Table, now: &Table) -> bool {
 }
 
 async fn commit_with(
-    table: &Table,
+    table: Table,
+    mut attempts: Attempts,
     change: &Change,
     props: &HashMap<String, String>,
     data: &Uploads,
 ) -> Result<Outcome> {
-    let started = Instant::now();
-    let (mut base, mut newest) = (table.clone(), None);
-    for attempt in 1..=MAX_ATTEMPTS {
-        if attempt > 1 {
-            back_off(attempt).await;
-            base = rebase(&base, newest.take()).await?;
-            if matches!(change, Change::Index { .. }) && !same_rows(table, &base) {
-                return Ok(Outcome::Outdated(base));
+    let (mut base, mut looked) = (table.clone(), false);
+    loop {
+        let known = match before_attempt(&base, change.batch_ids()).await {
+            Ok(known) => known,
+            // A file that says it went with a version that expired.
+            Err(e) => {
+                let newest = has_expired(&base, e).await?;
+                base = attempts.lost(&base, newest).await?;
+                continue;
             }
+        };
+        if known.any()
+            && !std::mem::replace(&mut looked, true)
+            && let Some(newest) = newer(&base).await?
+        {
+            base = newest;
+            continue;
         }
-        rows_writable(&base)?;
-        if is_duplicate(&base, change, props) {
+        if known.is_duplicate()? {
             let snapshot_id = base.metadata().current_snapshot_id().unwrap_or_default();
             let info = CommitInfo {
                 snapshot_id,
                 version: base.version(),
-                attempts: attempt,
-                duration: started.elapsed(),
+                attempts: attempts.before + attempts.made,
+                duration: attempts.started.elapsed(),
                 duplicate: true,
+                index_deleted: false,
             };
             return Ok(Outcome::Committed(base, info));
         }
@@ -161,16 +204,21 @@ async fn commit_with(
                 let info = CommitInfo {
                     snapshot_id: writer.snapshot_id,
                     version: table.version(),
-                    attempts: attempt,
-                    duration: started.elapsed(),
+                    attempts: attempts.before + attempts.made,
+                    duration: attempts.started.elapsed(),
                     duplicate: false,
+                    index_deleted: change
+                        .lost_index(base.last_value_index().as_deref(), table.last_value_index().as_deref()),
                 };
                 return Ok(Outcome::Committed(table, info));
             }
             // Another writer committed first: rebase onto it.
-            Ok(Attempt::Lost(found)) => {
-                newest = found;
+            Ok(Attempt::Lost(newest)) => {
                 writer.discard().await;
+                base = attempts.lost(&base, newest).await?;
+                if matches!(change, Change::Index { .. }) && !same_rows(&table, &base) {
+                    return Ok(Outcome::Outdated(base));
+                }
             }
             // The metadata may be in the table: what it references stays.
             Err(e @ Error::CommitUnknown(_)) => return Err(e),
@@ -180,14 +228,72 @@ async fn commit_with(
             }
         }
     }
-    Err(gave_up(table.name()))
+}
+
+/// What has to be known of `base` before each attempt to commit rows on it, alone or with those of others: that this
+/// version of Timelake may write to it, as another process can have upgraded or changed it since the last attempt, and which
+/// of the `batches` it has.
+async fn before_attempt(base: &Table, batches: &[BatchId]) -> Result<Known> {
+    rows_writable(base)?;
+    batch_ids::known(base, batches).await
+}
+
+/// The newest version, if there is a newer one than `base`. What a handle knows can be from long ago: another process may
+/// have dropped the table since, or have taken batches out of it with a rollback.
+async fn newer(base: &Table) -> Result<Option<Table>> {
+    let (newest, _) = verify::find(base).await?;
+    if newest.version == base.version() { Ok(None) } else { rebase(base, Some(newest)).await.map(Some) }
+}
+
+/// The attempts to commit one change, as many as the table's `commit-timeout` allows.
+struct Attempts {
+    started: Instant,
+    limit: Duration,
+    made: usize,
+    /// Those that a commit with others made, before this one had to go on alone.
+    before: usize,
+    /// How long the commit waited for its turn.
+    queued: Duration,
+}
+
+impl Attempts {
+    fn new(table: &Table) -> Self {
+        Self {
+            started: Instant::now(),
+            limit: table.contract().commit_timeout,
+            made: 1,
+            before: 0,
+            queued: Duration::ZERO,
+        }
+    }
+
+    /// Another writer committed the version after `base` first: the newest version (`newest`, if a check found one, or a
+    /// newer one), to try again on after a wait, or an error if the time is up.
+    async fn lost(&mut self, base: &Table, newest: Option<VersionId>) -> Result<Table> {
+        if self.started.elapsed() >= self.limit {
+            return Err(self.gave_up(base.name()));
+        }
+        self.made += 1;
+        back_off(self.made).await;
+        rebase(base, newest).await
+    }
+
+    /// The error of a commit to the table `name` whose time is up.
+    fn gave_up(&self, name: &TableName) -> Error {
+        let (why, queued) = (others_first(name, self.started.elapsed()), self.queued.as_secs_f64());
+        Error::Conflict(if queued < 1.0 {
+            why
+        } else {
+            format!("{why}, {queued:.1} s of it behind other commits of this process")
+        })
+    }
 }
 
 /// The newest version of the table `base` is a version of (`newest`, if a check found one, or a newer
 /// one), to try a commit on again. An error if the table was dropped, or if another one is there: its
 /// schema and settings may differ.
 pub(crate) async fn rebase(base: &Table, newest: Option<VersionId>) -> Result<Table> {
-    let (lake, name) = (base.lake(), base.name());
+    let (lake, name, asked) = (base.lake(), base.name(), std::time::Instant::now());
     let mut table = match newest {
         Some(newest) => lake.load_from(name, newest.version).await?,
         None => lake.load(name).await?,
@@ -206,7 +312,7 @@ pub(crate) async fn rebase(base: &Table, newest: Option<VersionId>) -> Result<Ta
     if !table.same_table(base) {
         return Err(replaced(base, Some(&table.id())));
     }
-    lake.remember(&table);
+    lake.remember(&table, asked);
     Ok(table)
 }
 
@@ -232,32 +338,26 @@ pub(crate) async fn publish_retrying<T>(
     // A boxed future rather than an async closure, so the caller's future stays `Send`.
     mut build: impl for<'a> FnMut(&'a Table) -> BoxFuture<'a, Result<Option<Next<T>>>>,
 ) -> Result<(Table, Option<T>)> {
-    let (mut base, mut newest) = (table.clone(), None);
-    for attempt in 1..=MAX_ATTEMPTS {
-        if attempt > 1 {
-            back_off(attempt).await;
-            base = rebase(&base, newest.take()).await?;
-        }
+    let mut base = table.clone();
+    let mut attempts = Attempts::new(table);
+    loop {
         let built = build(&base).await;
         if matches!(built, Ok(None)) {
             return Ok((base, None));
         }
         // First: files `build` couldn't read may have gone with the version.
-        let BaseFile::There(e_tag) = look_ahead(&base).await else { continue };
-        let built = match built {
-            Err(e) => {
-                newest = has_expired(&base, e).await?;
-                continue;
+        let newest = match (look_ahead(&base).await, built) {
+            (BaseFile::There(_), Err(e)) => has_expired(&base, e).await?,
+            (BaseFile::There(e_tag), Ok(Some((metadata, files, then)))) => {
+                match publish(&base, &e_tag, metadata, files).await? {
+                    Published::Committed(published) => return Ok((*published, Some(then))),
+                    Published::Lost(found) => found,
+                }
             }
-            Ok(built) => built,
+            (BaseFile::Gone, _) | (_, Ok(None)) => None,
         };
-        let Some((metadata, files, then)) = built else { return Ok((base, None)) };
-        match publish(&base, &e_tag, metadata, files).await? {
-            Published::Committed(published) => return Ok((*published, Some(then))),
-            Published::Lost(found) => newest = found,
-        }
+        base = attempts.lost(&base, newest).await?;
     }
-    Err(gave_up(table.name()))
 }
 
 /// Refuses to write to a table of a newer format than this Timelake knows: it could break what
@@ -266,20 +366,14 @@ pub(crate) fn writable(table: &Table) -> Result<()> {
     table.contract().check_writable().map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
 }
 
-/// Refuses to write rows, or to rewrite them, if [`writable`] does, or if Timelake can't tell which
-/// columns make two rows duplicates. The table's properties can still change: the way out.
+/// Refuses to write rows, or to rewrite them, if [`writable`] does, if Timelake can't tell which columns make two rows
+/// duplicates, or if the table is partitioned in another way than its settings say. The table's properties can still
+/// change: the way out.
 pub(crate) fn rows_writable(table: &Table) -> Result<()> {
     writable(table)?;
-    table.contract().check_keys().map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
-}
-
-/// Idempotency: an append whose batch id is already in the table's history (the current snapshot
-/// and its ancestors, so not snapshots a rollback left behind) is a no-op.
-fn is_duplicate(base: &Table, change: &Change, props: &HashMap<String, String>) -> bool {
-    let Some(id) = change.batch_id(props) else { return false };
-    let ids =
-        |s: &SnapshotRef| s.summary().additional_properties.get(summary::BATCH_ID).is_some_and(|known| known == id);
-    history(base).any(ids)
+    let (contract, spec) = (table.contract(), table.metadata().default_partition_spec_id());
+    let writable = contract.check_keys().and_then(|()| contract.check_partitioning(spec));
+    writable.map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
 }
 
 /// How publishing a version went.
@@ -309,6 +403,7 @@ async fn publish(
     // Built first: metadata this Timelake can't load is never committed.
     let mut table =
         Table::new(base.lake().clone(), base.name().clone(), base.location().to_string(), version, metadata)?;
+    let asked = std::time::Instant::now();
     let sent = put_version(base.lake().storage(), &uri, version, &bytes).await;
     table = table.read_from(sent.e_tag.clone());
     let newest = match confirm(base, base_tag, &table, &bytes, sent).await {
@@ -323,12 +418,21 @@ async fn publish(
     if let Some(files) = files {
         table = table.with_files(files);
     }
-    base.lake().remember(&table);
+    base.lake().remember(&table, asked);
     // Where newer versions exist, their writers update both, and this one may have expired.
     if newest == version {
-        pointers::update(&table);
+        written(&table, pointers::update(&table)).await;
     }
     Ok(Published::Committed(Box::new(table)))
+}
+
+/// Waits for `writes` after a commit that made `table`, if its lake leaves nothing to the background
+/// ([`crate::storage::BACKGROUND_WRITES_OPTION`]). A store that doesn't answer holds the commit up no longer than
+/// another writer may; the writes then go on.
+pub(crate) async fn written<const N: usize>(table: &Table, writes: [JoinHandle<()>; N]) {
+    if !table.lake().storage().background_writes() {
+        let _ = timeout(table.contract().commit_timeout, futures::future::join_all(writes)).await;
+    }
 }
 
 enum Attempt {
@@ -369,6 +473,14 @@ struct Prepared {
     index: LastValueIndex,
 }
 
+/// Whether an attempt can send the metadata of its version.
+enum Ready {
+    /// Its files are uploaded, and the base is still there, with this `ETag`.
+    Yes(ETag, Box<Prepared>),
+    /// Another writer has committed first; with the newest version, if that is known.
+    Lost(Option<VersionId>),
+}
+
 /// The last-value index of the new snapshot.
 struct LastValueIndex {
     /// Location to record in the summary.
@@ -391,17 +503,29 @@ impl<'a> SnapshotWriter<'a> {
     }
 
     async fn commit(&self, props: &HashMap<String, String>, data: &Uploads) -> Result<Attempt> {
+        match self.ready(props, data).await? {
+            Ready::Yes(e_tag, prepared) => self.publish(&e_tag, *prepared).await,
+            Ready::Lost(newest) => Ok(Attempt::Lost(newest)),
+        }
+    }
+
+    /// Everything before the metadata of the new version is sent.
+    async fn ready(&self, props: &HashMap<String, String>, data: &Uploads) -> Result<Ready> {
         let (looked, prepared) = futures::join!(look_ahead(self.base), self.prepare(props, data));
-        let (e_tag, prepared) = match (looked, prepared) {
+        Ok(match (looked, prepared) {
             // Data files that aren't there are an error for every attempt.
             (_, Err(e)) if data.incomplete() => return Err(e),
             // Files this attempt couldn't read may have gone with the version.
-            (BaseFile::Gone, _) => return Ok(Attempt::Lost(None)),
-            (_, Err(e)) => return Ok(Attempt::Lost(has_expired(self.base, e).await?)),
-            (BaseFile::There(e_tag), Ok(prepared)) => (e_tag, prepared),
-        };
+            (BaseFile::Gone, _) => Ready::Lost(None),
+            (_, Err(e)) => Ready::Lost(has_expired(self.base, e).await?),
+            (BaseFile::There(e_tag), Ok(prepared)) => Ready::Yes(e_tag, Box::new(prepared)),
+        })
+    }
+
+    /// Sends the metadata of the new version. `e_tag` is that of the base's metadata file.
+    async fn publish(&self, e_tag: &ETag, prepared: Prepared) -> Result<Attempt> {
         let Prepared { metadata, manifest_list, manifests, index } = prepared;
-        let table = match publish(self.base, &e_tag, metadata, self.next_files()).await? {
+        let table = match publish(self.base, e_tag, metadata, self.next_files()).await? {
             Published::Committed(table) => table,
             Published::Lost(newest) => return Ok(Attempt::Lost(newest)),
         };
@@ -422,7 +546,7 @@ impl<'a> SnapshotWriter<'a> {
 
     /// Uploads the files of the new snapshot, and makes the metadata of the version that adds it.
     async fn prepare(&self, props: &HashMap<String, String>, data: &Uploads) -> Result<Prepared> {
-        let base_summary = self.base.summary().await?;
+        let base_summary = batch_ids::base_summary(self.base).await?;
         // Manifests and the last-value index don't depend on each other: prepare them concurrently.
         let (manifests, index) = futures::join!(self.write_manifests(), self.write_index(base_summary.as_ref()));
         let (manifests, index) = (manifests?, index?);
@@ -447,12 +571,14 @@ impl<'a> SnapshotWriter<'a> {
             .with_sequence_number(self.sequence_number)
             .with_timestamp_ms(chrono::Utc::now().timestamp_millis())
             .with_manifest_list(list_uri.clone())
-            .with_summary(Summary { operation: operation(self.change), additional_properties: summary })
+            .with_summary(Summary { operation: operation(self.change), additional_properties: summary.clone() })
             .with_schema_id(metadata.current_schema_id())
             .build();
         let property = self.change.property(self.base.contract()).into_iter().collect();
-        let metadata = self.base.next_metadata().set_branch_snapshot(snapshot, "main")?;
-        let metadata = metadata.set_properties(property)?.build()?.metadata;
+        let metadata = self.base.next_metadata().set_branch_snapshot(snapshot, "main")?.set_properties(property)?;
+        let state = IngestState::in_summary(&summary);
+        let metadata = batch_ids::store_ingest_state(self.base, metadata, state, self.sequence_number)?;
+        let metadata = metadata.build()?.metadata;
         Ok(Prepared { metadata, manifest_list: (list_uri, list), manifests: manifests.entries, index })
     }
 
@@ -521,6 +647,9 @@ impl<'a> SnapshotWriter<'a> {
         }
 
         let current = self.base.manifests().await?;
+        let contract = self.base.contract();
+        let partitioned = current.iter().try_for_each(|m| contract.check_manifest_partitioning(m.partition_spec_id));
+        partitioned.map_err(|e| Error::invalid(format!("{}: {e}", self.base.name())))?;
         let removed: HashSet<&str> = self.change.removed().iter().map(ManifestEntry::path).collect();
         let ManifestPlan::Rewrite { merge } = manifest_plan(removed.len(), current.len(), out.new.len()) else {
             out.carried = current.to_vec();
@@ -566,11 +695,13 @@ impl<'a> SnapshotWriter<'a> {
         let new = match self.change.index_action(base_summary, time_column.is_some()) {
             IndexAction::Keep => return Ok(unchanged()),
             IndexAction::Drop => None,
-            IndexAction::Extend(latest) => lvi::merged(base, latest).await?,
+            // Without the one before, the new one would lack the series that aren't in this append.
+            IndexAction::Extend(latest) => unless_deleted(base, lvi::merged(base, latest).await).await?.flatten(),
             IndexAction::Trim(cutoff) => match (base.last_value_index(), time_column) {
-                (Some(location), Some(time)) => {
-                    Some(timelake_format::lvi::retain_since(&lvi::read(base, &location).await?, time, cutoff)?)
-                }
+                (Some(location), Some(time)) => unless_deleted(base, lvi::read(base, &location).await)
+                    .await?
+                    .map(|index| timelake_format::lvi::retain_since(&index, time, cutoff))
+                    .transpose()?,
                 _ => return Ok(unchanged()),
             },
             IndexAction::Set(latest) => Some(latest.clone()),
@@ -615,8 +746,10 @@ mod tests {
 
     use timelake_format::layout::{hint_uri, metadata_uri, metadata_version};
 
-    use crate::testing::{Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, schema};
-    use crate::{AppendOptions, Error};
+    use super::*;
+    use crate::storage::Storage;
+    use crate::testing::{Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, reopen_hint_lookup, schema};
+    use crate::{AppendOptions, Error, Lake};
 
     /// Manifests and the last-value index are written concurrently; if one fails, the files the
     /// other wrote are removed too.
@@ -695,6 +828,147 @@ mod tests {
         assert_eq!(reloaded.files().await.unwrap().len(), 1);
     }
 
+    /// Creates a table, appends to it, and changes a setting, each with the hint held up. Returns what was written when
+    /// each call came back, and whether that was before the hint was let go.
+    async fn returns(background: bool) -> Vec<(bool, String, Option<u64>)> {
+        let (_, store) = faulty_lake();
+        let mut storage = Storage::from_store(store.clone(), "memory://test");
+        if !background {
+            storage = storage.without_background_writes();
+        }
+        let lake = Lake::with_storage(storage, "memory://test/wh");
+        let mut table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let mut seen = Vec::new();
+        for change in 0..2 {
+            crate::flush().await;
+            let mut held = store.hold(Op::Put, "version-hint");
+            let t = table.clone();
+            let mut call = tokio::spawn(async move {
+                if change == 0 {
+                    return t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+                }
+                t.set_properties(&[("read_dedup", Some("false"))]).await.unwrap()
+            });
+            held.arrived().await;
+            let early = tokio::time::timeout(Duration::from_millis(200), &mut call).await;
+            let before = early.is_ok();
+            held.release();
+            table = match early {
+                Ok(done) => done.unwrap(),
+                Err(_) => call.await.unwrap(),
+            };
+            let hint = lake.storage().read(&hint_uri(table.location())).await.unwrap();
+            let head = crate::head::stored_version(&table).await.unwrap();
+            if background {
+                seen.push((before, String::new(), None));
+            } else {
+                seen.push((before, String::from_utf8(hint.to_vec()).unwrap(), head));
+            }
+        }
+        seen
+    }
+
+    /// With `timelake_background_writes=off`, every kind of commit returns after its hint and head are written.
+    #[tokio::test]
+    async fn a_commit_can_wait_for_its_hint_and_head() {
+        assert_eq!(returns(true).await, [(true, String::new(), None), (true, String::new(), None)]);
+        assert_eq!(returns(false).await, [(false, "2".to_string(), Some(2)), (false, "3".to_string(), Some(3))]);
+    }
+
+    /// The commit is done whatever becomes of the two. A flush says which object is behind, until it is written again.
+    #[tokio::test]
+    async fn a_flush_reports_what_could_not_be_written() {
+        let (_, store) = faulty_lake();
+        let storage = Storage::from_store(store.clone(), "memory://test").without_background_writes();
+        let lake = Lake::with_storage(storage, "memory://test/flushed");
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let behind = async || {
+            let uris = crate::flush().await.failed.into_keys();
+            uris.filter(|uri| uri.starts_with(t.location())).collect::<Vec<_>>()
+        };
+        assert_eq!(behind().await, [""; 0]);
+        store.fail(Op::Put, "version-hint");
+        let (t2, _) = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+        assert_eq!((t2.version(), behind().await), (2, vec![hint_uri(t.location())]));
+        assert_eq!(t2.unwritten().into_keys().collect::<Vec<_>>(), [hint_uri(t.location())]);
+        store.heal();
+        t2.append(&[batch(&[(T0, 2, 1.0)])], no_maintenance()).await.unwrap();
+        assert_eq!(behind().await, [""; 0]);
+    }
+
+    /// A store that doesn't answer holds a commit up for `commit-timeout` at most, and the write goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_commit_does_not_wait_forever_for_its_hint() {
+        let (_, store) = faulty_lake();
+        let storage = Storage::from_store(store.clone(), "memory://test").without_background_writes();
+        // Writes are known by their URI in the whole process, and other tests have tables in `wh`.
+        let lake = Lake::with_storage(storage, "memory://test/unanswered");
+        let mut o = opts();
+        o.properties.insert(crate::property::COMMIT_TIMEOUT.into(), "20s".into());
+        let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        let mut held = store.hold(Op::Put, "version-hint");
+        let started = Instant::now();
+        let (t, _) = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+        assert_eq!((t.version(), started.elapsed().as_secs()), (2, 20));
+        assert_eq!(t.unwritten(), [(hint_uri(t.location()), "not finished yet".to_string())].into());
+        held.arrived().await;
+        held.release();
+        crate::flush().await;
+        assert_eq!(lake.storage().read(&hint_uri(t.location())).await.unwrap().as_ref(), b"2");
+        assert!(t.unwritten().is_empty());
+    }
+
+    /// A writer reads the hint only if it isn't as it wrote it.
+    #[tokio::test]
+    async fn a_writer_does_not_read_its_own_hint() {
+        let (lake, store) = faulty_lake();
+        let mut t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        crate::flush().await;
+        let reads = async |table: &crate::Table| {
+            let mut read = store.hold(Op::Get, "version-hint");
+            let (t, _) = table.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+            let flushed = tokio::spawn(crate::flush());
+            let was_read = tokio::time::timeout(Duration::from_millis(100), read.arrived()).await.is_ok();
+            read.release();
+            flushed.await.unwrap();
+            let hint = lake.storage().read(&hint_uri(t.location())).await.unwrap();
+            assert_eq!(hint, t.version().to_string());
+            (t, was_read)
+        };
+        for _ in 0..2 {
+            let was_read;
+            (t, was_read) = reads(&t).await;
+            assert!(!was_read);
+        }
+        // Another process writes it, or deletes it.
+        let other = reopen(&store).table("iot.r").await.unwrap();
+        other.append(&[batch(&[(T0, 2, 1.0)])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        let was_read;
+        (t, was_read) = reads(&t).await;
+        assert!(was_read);
+        lake.storage().delete(&hint_uri(t.location())).await.unwrap();
+        assert!(reads(&t).await.1);
+    }
+
+    /// Two lake objects commit in turn, so neither finds the hint as it wrote it.
+    #[tokio::test]
+    async fn writers_in_turn_raise_the_hint() {
+        let (lake, store) = faulty_lake();
+        lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        crate::flush().await;
+        let lakes = [lake, reopen(&store)];
+        for version in 2..10 {
+            let writer = &lakes[usize::from(version % 2 == 1)];
+            let t = writer.table("iot.r").await.unwrap().refresh().await.unwrap();
+            let t = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+            crate::flush().await;
+            assert_eq!(t.version(), version);
+            let hint = lakes[0].storage().read(&hint_uri(t.location())).await.unwrap();
+            assert_eq!(hint, version.to_string().as_bytes());
+        }
+    }
+
     /// The commit doesn't wait for the version hint; it is written in the background.
     #[tokio::test]
     async fn hint_is_updated_in_the_background() {
@@ -707,11 +981,91 @@ mod tests {
         assert!(store.paths().await.iter().any(|p| p.ends_with("v2.metadata.json")));
     }
 
-    /// A writer that keeps losing the commit race gives up with a conflict and leaves nothing behind.
+    /// The hint of a commit arrives after that of a newer one, which another process made in the meantime.
     #[tokio::test]
-    async fn gives_up_after_max_attempts() {
+    async fn a_late_hint_leaves_a_newer_one() {
         let (lake, store) = faulty_lake();
         let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        crate::flush().await;
+        let mut slow = store.hold(Op::Put, "version-hint");
+        t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+        slow.arrived().await;
+        let other = reopen(&store).table("iot.r").await.unwrap();
+        let (newest, _) = other.append(&[batch(&[(T0, 2, 2.0)])], no_maintenance()).await.unwrap();
+        let hint = async || String::from_utf8(lake.storage().read(&hint_uri(t.location())).await.unwrap().to_vec());
+        while hint().await.unwrap() != newest.version().to_string() {
+            tokio::task::yield_now().await;
+        }
+        slow.release();
+        crate::flush().await;
+        let lookup = [reopen(&store), reopen_hint_lookup(&store)];
+        let seen =
+            [lookup[0].table("iot.r").await.unwrap().version(), lookup[1].table("iot.r").await.unwrap().version()];
+        assert_eq!((hint().await.unwrap(), seen), ("3".to_string(), [3, 3]));
+    }
+
+    /// A rollback goes back in the data, but is a new version. A table after a dropped one goes on from its version, or
+    /// begins again: the hint names the newest version in each case.
+    #[tokio::test]
+    async fn the_hint_follows_a_rollback_and_the_next_table() {
+        let (lake, store) = faulty_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let (t, _) = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+        let first = t.metadata().current_snapshot_id().unwrap();
+        let (t, _) = t.append(&[batch(&[(T0, 2, 2.0)])], no_maintenance()).await.unwrap();
+        let hint_is = async |version: u64| {
+            crate::flush().await;
+            let hint = lake.storage().read(&hint_uri(t.location())).await.unwrap();
+            assert_eq!(hint.as_ref(), version.to_string().as_bytes());
+            assert_eq!(reopen_hint_lookup(&store).table("iot.r").await.unwrap().version(), version);
+        };
+        let back = t.rollback(first).await.unwrap();
+        assert!(back.version() > t.version());
+        hint_is(back.version()).await;
+        assert!(lake.drop_table("iot.r").await.unwrap());
+        // By a process that knows nothing of the old one.
+        let next = reopen(&store).create_table("iot.r", &schema(), opts()).await.unwrap();
+        hint_is(next.version()).await;
+    }
+
+    /// A hint that a dropped table left, above every version of this one, isn't taken for a newer one.
+    #[tokio::test]
+    async fn a_hint_that_was_left_over_is_replaced() {
+        let (lake, store) = faulty_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        crate::flush().await;
+        lake.storage().write(&hint_uri(t.location()), "9".into()).await.unwrap();
+        let (t, _) = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        assert_eq!(lake.storage().read(&hint_uri(t.location())).await.unwrap().as_ref(), b"2");
+        // Nor one that nobody can read.
+        lake.storage().write(&hint_uri(t.location()), "?".into()).await.unwrap();
+        t.append(&[batch(&[(T0, 2, 1.0)])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        assert_eq!(lake.storage().read(&hint_uri(t.location())).await.unwrap().as_ref(), b"3");
+        drop(store);
+    }
+
+    /// The same on a store without `ETag`s, where the hint can't be written with a condition.
+    #[tokio::test]
+    async fn the_hint_is_written_without_e_tags() {
+        let (lake, store) = faulty_lake();
+        store.forget_e_tags();
+        let mut t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        for n in 0..3 {
+            t = t.append(&[batch(&[(T0 + n, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+        }
+        crate::flush().await;
+        assert_eq!(lake.storage().read(&hint_uri(t.location())).await.unwrap().as_ref(), b"4");
+    }
+
+    /// A writer that keeps losing the commit race gives up with a conflict and leaves nothing behind.
+    #[tokio::test(start_paused = true)]
+    async fn a_commit_that_gives_up_leaves_nothing() {
+        let (lake, store) = faulty_lake();
+        let mut o = opts();
+        o.properties.insert(crate::property::COMMIT_TIMEOUT.into(), "20s".into());
+        let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
         crate::flush().await;
         let but_versions = async || {
             let paths = store.paths().await;
@@ -720,9 +1074,38 @@ mod tests {
         let before = but_versions().await;
 
         store.fail(Op::LoseCreate, ".metadata.json");
+        let started = tokio::time::Instant::now();
         let err = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap_err();
-        assert!(matches!(err, Error::Conflict(_)), "{err}");
+        assert!(matches!(&err, Error::Conflict(m) if m.contains("kept committing first for 20.")), "{err}");
+        assert_eq!(started.elapsed().as_secs(), 20, "far more than ten attempts");
         assert_eq!(but_versions().await, before);
+    }
+
+    /// Losing the race more than ten times isn't an error: the append goes in once the others leave a gap, once, and
+    /// what its lost attempts wrote is gone.
+    #[tokio::test(start_paused = true)]
+    async fn an_append_goes_in_after_many_lost_races() {
+        let (lake, store) = faulty_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        store.fail(Op::LoseCreate, ".metadata.json");
+        let rows = [batch(&[(T0, 1, 1.0)])];
+        let others = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            store.heal();
+        };
+        let (appended, ()) = tokio::join!(t.append(&rows, no_maintenance()), others);
+        let (t, result) = appended.unwrap();
+        let lost = u64::try_from(result.commit.attempts).unwrap() - 1;
+        assert!(lost > 10, "{lost}");
+        assert_eq!(t.version(), 1 + lost + 1, "one version for each race");
+
+        crate::flush().await;
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        assert_eq!(t.metadata().snapshots().count(), 1);
+        assert_eq!(t.files().await.unwrap().len(), 1);
+        let paths = store.paths().await;
+        let left = |part| paths.iter().filter(|path| path.contains(part)).count();
+        assert_eq!((left("/data/"), left("snap-")), (1, 1), "{paths:?}");
     }
 
     /// A commit whose metadata PUT landed but reported a failure (a retry's 412, or a timeout)

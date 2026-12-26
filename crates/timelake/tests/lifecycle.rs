@@ -9,7 +9,7 @@ use std::time::Duration;
 use arrow::array::{Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use common::{
-    DAY, Scan, T0, batch, f64_values, no_maintenance, opts, plan, rows, scalar_i64, schema, strings, temp_lake,
+    DAY, Scan, T0, batch, f64_values, no_maintenance, opts, plan, rows, scalar_i64, schema, session, strings, temp_lake,
 };
 use timelake::{AppendOptions, Error, MaintainOptions, Session, TableOptions, property};
 
@@ -37,6 +37,7 @@ async fn append_query_latest_compact_expire() {
     let manifests = t.manifests().await.unwrap().len();
     assert!(manifests <= 9, "{manifests} manifests");
 
+    // A plan names a file once for each part, and this counts files.
     let s = Session::new(lake.clone());
     assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.readings").await, 43_200);
     // File pruning on time: only the files of the last day remain in the plan.
@@ -180,9 +181,14 @@ async fn auto_maintain_retention_idempotency_concurrency() {
         h.await.unwrap().unwrap();
     }
     let t3 = lake.table("m").await.unwrap();
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     assert_eq!(scalar_i64(&s, "SELECT count(*) FROM m").await, 45 + 5 + 40);
-    assert_eq!(t3.version(), t2.version() + 8);
+    // Those that waited for each other can share a version.
+    let before = t2.metadata().last_sequence_number();
+    let new = t3.metadata().snapshots().filter(|snapshot| snapshot.sequence_number() > before);
+    let appends = new.map(|snapshot| snapshot.summary().additional_properties.get("timelake.appends"));
+    let appends: Vec<usize> = appends.map(|n| n.map_or(1, |n| n.parse().unwrap())).collect();
+    assert_eq!((appends.iter().sum::<usize>(), t3.version()), (8, t2.version() + appends.len() as u64));
 
     // Retention drops partitions older than the window.
     let (t4, _) = t3.append(&[batch(T0 - 4000 * DAY, 2, 1, 5, |_, _| 9.0)], no_maintenance()).await.unwrap();
@@ -207,7 +213,7 @@ async fn retention_leaves_the_series_that_have_rows_in_the_index() {
     let old: Vec<RecordBatch> = (2..6).map(|d| of(d, now - 3 * DAY)).collect();
     let (t, _) = t.append(&old, no_maintenance()).await.unwrap();
     let (t, _) = t.append(&[of(0, yesterday), of(1, now)], no_maintenance()).await.unwrap();
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     let latest = async || s.latest("m").await.unwrap().count().await.unwrap();
     assert_eq!(latest().await, 6);
 
@@ -246,7 +252,7 @@ async fn dimension_tables_and_schema_alignment() {
     .unwrap();
     r.append(&[b], AppendOptions::default()).await.unwrap();
 
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     assert_eq!(
         scalar_i64(&s, "SELECT count(*) FROM iot.r r JOIN iot.tags t ON r.device = t.id WHERE t.name = 'b'").await,
         1

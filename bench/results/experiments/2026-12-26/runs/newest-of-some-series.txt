@@ -1,0 +1,12 @@
+main 4518afadc -> newest-of-some-series 2b6c30fae, c8gd.2xlarge, 2026-12-26, ms (medians)
+1 series                                   rows    1  first    12.31 ->     2.82  repeated     9.18 ->     1.04
+1 series, since                            rows    1  first    10.28 ->     2.97  repeated     7.88 ->     1.17
+10 series                                  rows   10  first    26.49 ->     2.97  repeated    21.15 ->     1.16
+10 series, since                           rows   10  first    19.77 ->     3.06  repeated    15.47 ->     1.17
+100 series                                 rows  100  first   107.61 ->     3.49  repeated    99.93 ->     1.75
+100 series, since                          rows  100  first    72.62 ->     3.69  repeated    64.53 ->     2.02
+750 series                                 rows  750  first   660.43 ->     7.90  repeated   622.65 ->     6.02
+750 series, since                          rows  750  first   441.42 ->     7.97  repeated   414.77 ->     6.19
+top 1 of 100                               rows    1  first     3.26 ->     3.18  repeated     1.53 ->     1.50
+all series, no filter                      rows 1000  first     2.67 ->     2.63  repeated     0.82 ->     0.78
+100 series, value > 0 (a scan in both)     rows  100  first   116.00 ->   111.29  repeated    99.87 ->    97.69

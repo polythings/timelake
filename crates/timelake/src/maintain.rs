@@ -11,29 +11,33 @@ use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
 use arrow::datatypes::SchemaRef;
 use futures::{StreamExt, TryStreamExt, stream};
-use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata};
+use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata, TableMetadataBuilder};
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use timelake_format::batch_ids::NextRecord;
 use timelake_format::columns::TableColumns;
 use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::layout::{expired_files_prefix, metadata_uri};
+pub use timelake_format::maintain::{Appended, MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::maintain::{
     CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_FAILED_LISTS, MAX_MERGE_INPUTS, MAX_PLANS, METADATA_READS,
-    Missing, PRUNED_AT_ONCE, PlanFile, Pruning, RetentionPlan, RunLists, SnapshotTime, compaction_plan as plan,
-    due_lists, expired_snapshots, replaced_at, retention_plan, split_expired,
+    Missing, PRUNED_AT_ONCE, PlanFile, Pruning, Replaced, RetentionPlan, RunLists, SnapshotTime,
+    compaction_plan as plan, due_lists, expired_snapshots, replaced_at, retention_plan, split_expired,
 };
-pub use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::merge::{Merge, MergeOptions, Step};
 use timelake_format::rows::{align_batch, stable_sort};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::TableName;
-use crate::commit::{BaseFile, Change, Next, commit, find, look, publish_retrying, rebase, rows_writable};
+use crate::commit::{BaseFile, Change, Next, batch_ids, commit, find, look, publish_retrying, rebase, rows_writable};
 use crate::error::{Error, Result};
-use crate::rollup::{RollupRefresh, begin_record, lacking, refresh_all, rolled_back, rows_rollups_lack};
+use crate::rollup::{
+    FirstRecord, RollupRefresh, begin_record, lacking, refresh_all, rolled_back, rolled_back_with, rows_rollups_lack,
+};
 use crate::storage::{ParquetFile, Uploads};
 use crate::summary;
 use crate::table::{LiveEntry, Table};
+use crate::upgrade::{build_index, lacks_index};
 use crate::write::{PartitionWriter, file_partition, row_groups, writer_properties};
 
 /// Rows per batch when reading a data file back for compaction. Batches of 1,024 to 16,384 rows
@@ -51,20 +55,27 @@ const CONCURRENT_METADATA_READS: usize = 16;
 
 impl Table {
     /// Runs maintenance on the table's newest version, whichever this one is: refreshing rollups, then
-    /// retention, then compaction, then snapshot expiry and file cleanup. Returns the new table
-    /// version. If another process replaces files that a step works on, the step starts again with
+    /// retention, then compaction, then the last-value index if there is none, then snapshot expiry and file cleanup.
+    /// Returns the new table version. If another process replaces files that a step works on, the step starts again with
     /// what is left, and fails after [`MAX_PLANS`] times ([`Error::Conflict`]).
     ///
     /// If a rollup can't be refreshed, the rest is done, and the error is [`Error::RollupNotRefreshed`]
     /// with the report. Retention then keeps the partitions with rows that the rollup lacks.
     pub async fn maintain(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
-        rebase(self, None).await?.maintain_this(opts).await
+        let table = rebase(self, None).await?;
+        let batch_id_files_lost = if opts.expire { batch_ids::replace_lost(&table).await? } else { 0 };
+        table.run(opts, MaintainReport { batch_id_files_lost, ..MaintainReport::default() }).await
     }
 
-    /// Like [`Table::maintain`], on this version: for one that was just committed.
+    /// Like [`Table::maintain`], on this version, for one that was just committed: without a look at files that nothing
+    /// but another program deletes.
     pub(crate) async fn maintain_this(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
+        self.run(opts, MaintainReport::default()).await
+    }
+
+    /// All steps of a run that has done what `report` says.
+    async fn run(&self, opts: MaintainOptions, mut report: MaintainReport) -> Result<(Table, MaintainReport)> {
         let started = Instant::now();
-        let mut report = MaintainReport::default();
         let (mut table, mut behind) = (self.clone(), Behind::default());
         // Boxed, or the future of every caller has their size.
         let rows = Box::pin(maintain_rows(&mut table, &opts, &mut report, &mut behind)).await;
@@ -91,20 +102,23 @@ async fn maintain_rows(
 ) -> Result<()> {
     // Before retention, so that the rollups have the rows it drops. And before compaction, which puts rows that a
     // rollup has into one file with new ones, so that the refresh would compute the buckets of all of them again.
-    let (mut newest, expired) = if opts.retention { expiring(table).await? } else { (table.clone(), vec![]) };
-    let refreshed = refresh_all(&newest, opts.rollups, &expired).await;
+    let (mut newest, expired) = if opts.retention { expiring(table, opts).await? } else { (table.clone(), vec![]) };
+    let refreshed = refresh_all(&newest, opts, &expired).await;
     (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
     report.rollup_rows_skipped += refreshed.skipped;
     behind.failed = refreshed.failed;
-    if let Some(recorded) = refreshed.recorded {
+    if let Some(FirstRecord { table: recorded, refilled }) = refreshed.recorded {
         (newest, *table) = (recorded.clone(), recorded);
+        report.partitions_taken_for_dropped = refilled;
     }
     // Always before retention: after a longer one was set, it can drop partitions older than those an earlier release
     // did, and its record would hide those. So retention waits if this fails. Else, the next run looks again.
     let refreshed = opts.rollups == RollupRefresh::Always || report.rollups_refreshed > 0;
     if !expired.is_empty() || (refreshed && behind.failed.is_empty()) {
         match begin_record(&newest).await {
-            Ok(Some(recorded)) => *table = recorded,
+            Ok(Some(recorded)) => {
+                (*table, report.partitions_taken_for_dropped) = (recorded.table, recorded.refilled);
+            }
             Ok(None) => {}
             Err(e) => behind.unlooked = (!expired.is_empty()).then_some(e),
         }
@@ -116,7 +130,21 @@ async fn maintain_rows(
         // Boxed, or the future of every caller has its size.
         *table = Box::pin(compact(table, opts, report)).await?;
     }
+    // After compaction, so that it reads fewer files. An index that queries wouldn't read isn't built.
+    if opts.index && table.contract().index_counts() {
+        *table = Box::pin(add_index(table, report)).await?;
+    }
     Ok(())
+}
+
+/// Builds the last-value index if the table has none, and returns the version that has one.
+async fn add_index(table: &Table, report: &mut MaintainReport) -> Result<Table> {
+    if !lacks_index(table).await? {
+        return Ok(table.clone());
+    }
+    let (table, bytes) = build_index(table).await?;
+    (report.index_built, report.index_bytes_read) = (true, bytes);
+    Ok(table)
 }
 
 /// What the retention of `table` drops now, up to `keep_from`, and those files.
@@ -131,9 +159,13 @@ async fn past_retention(table: &Table, keep_from: Option<i64>) -> Result<(Retent
 }
 
 /// The files past the retention of `table`, and the version they are of: if there are any, the newest one, since
-/// `table` may be from before a longer retention was set.
-async fn expiring(table: &Table) -> Result<(Table, Vec<LiveEntry>)> {
-    if past_retention(table, None).await?.1.is_empty() {
+/// `table` may be from before a longer retention was set. None if it is another append's turn to drop them.
+async fn expiring(table: &Table, opts: &MaintainOptions) -> Result<(Table, Vec<LiveEntry>)> {
+    let expired = past_retention(table, None).await?.1;
+    let time_id = table.time_field_id();
+    let planned: Vec<_> = expired.iter().map(|e| plan_file(e, time_id)).collect();
+    let own = opts.turns.as_ref().is_none_or(|turns| turns.retention(table.contract(), &planned));
+    if expired.is_empty() || !own {
         return Ok((table.clone(), vec![]));
     }
     let newest = rebase(table, None).await?;
@@ -165,6 +197,7 @@ async fn retention(
             Ok((table, _)) => {
                 report.partitions_dropped += partitions;
                 report.files_dropped += removed.len();
+                report.rows_dropped += removed.iter().map(|f| f.data_file.record_count()).sum::<u64>();
                 report.rollup_rows_skipped += rows_rollups_lack(&table, &removed).await;
                 return Ok((table, held));
             }
@@ -197,7 +230,7 @@ async fn after_lost_race(table: &Table, files: Option<&[LiveEntry]>, plan: usize
 
 /// The names of the partitions that `expired` files are in and `removed` ones aren't, oldest first.
 fn labels(table: &Table, expired: &[LiveEntry], removed: &[LiveEntry]) -> Vec<String> {
-    let of = |files: &[LiveEntry]| files.iter().filter_map(|f| file_partition(&f.data_file)).collect::<BTreeSet<_>>();
+    let of = |files: &[LiveEntry]| files.iter().filter_map(|f| table.partition_of(f)).collect::<BTreeSet<_>>();
     let label = |p: &i32| table.contract().chunk.map_or_else(|| p.to_string(), |chunk| chunk.label(*p));
     of(expired).difference(&of(removed)).map(label).collect()
 }
@@ -375,7 +408,11 @@ async fn merge_groups(
     report.files_written += added.len();
     let paths: Vec<String> = added.iter().map(|f| f.file_path().to_string()).collect();
     let committed = match outcome {
-        Ok(()) => commit(table, Change::Replace { removed, added, sequence_numbers }, HashMap::new(), uploads).await,
+        Ok(()) => {
+            let more = report.more_to_compact.then(|| (summary::MORE_TO_COMPACT.to_string(), "true".to_string()));
+            commit(table, Change::Replace { removed, added, sequence_numbers }, more.into_iter().collect(), uploads)
+                .await
+        }
         Err(e) => {
             uploads.abort().await;
             Err(e)
@@ -554,6 +591,7 @@ fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
         partition: file_partition(f),
         size: f.file_size_in_bytes(),
         sequence_number: e.sequence_number,
+        added_by: e.file_sequence_number,
         sorted: true,
         oldest_time,
         newest_time,
@@ -652,7 +690,7 @@ async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option
         snapshots.into_iter().partition(|s| ids.contains(&s.snapshot_id()));
     // What the kept snapshots use, read in full before anything changes: a file left out would be
     // deleted.
-    let kept = reachable(base, &remaining, Missing::Error).await?;
+    let mut kept = reachable(base, &remaining, Missing::Error).await?;
     let (due, waiting): (Vec<_>, Vec<_>) = expired.into_iter().partition(|s| split.due.contains(&s.snapshot_id()));
     let storage = base.lake().storage();
     let mut outside = 0;
@@ -664,18 +702,82 @@ async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option
     let waiting = &reachable(base, &waiting, Missing::Skip).await? - &kept;
     let due = &(&reachable(base, &due, Missing::Skip).await? - &kept) - &waiting;
     let (due, waiting) = (in_store(due), in_store(waiting));
-    // Reading all that can take a while, and lists are due some time after they are written.
-    let (written_ms, unique) = (chrono::Utc::now().timestamp_millis(), || uuid::Uuid::new_v4().to_string());
-    let new = lock(lists).add([due, waiting], split.delete_after_ms, written_ms, unique)?;
-    for (uri, bytes) in new {
-        storage.write(&uri, bytes.into()).await?;
-    }
+    let record = batch_ids::after_expiry(base, &ids, now_ms).await?;
+    kept.extend(if record.replaces() {
+        record.uri().map(str::to_string)
+    } else {
+        batch_ids::record_uri(base).cloned()
+    });
+    let replaced = Replaced { due, waiting, delete_after_ms: split.delete_after_ms, written: None };
+    write_down(base, lists, replaced, &record).await?;
     // The snapshots to expire may be all that shows a rollback.
     let rolled_back = rolled_back(base, base.metadata().current_snapshot_id());
     let next = base.next_metadata().remove_snapshots(&ids).set_properties(rolled_back)?;
-    let metadata = next.build()?.metadata;
+    let metadata = batch_ids::point_to(&record, next)?.build()?.metadata;
     // Expiry keeps the current snapshot, so its files stay the same.
     Ok(Some((metadata, base.known_files().cloned(), Expired { snapshots: ids.len(), outside, kept })))
+}
+
+/// Writes the lists of what an expiry of `base` takes out of use, which is `replaced` and the table's record of batch
+/// ids, and then the `record` that comes in place of that one.
+async fn write_down(base: &Table, lists: &Mutex<RunLists>, mut replaced: Replaced, record: &NextRecord) -> Result<()> {
+    replaced.written = record.uri().map(str::to_string);
+    replaced.record(batch_ids::record_uri(base).cloned().filter(|_| record.replaces()));
+    // Finding all that can take a while, and lists are due some time after they are written.
+    let (written_ms, unique) = (chrono::Utc::now().timestamp_millis(), || uuid::Uuid::new_v4().to_string());
+    let new = lock(lists).add(replaced, written_ms, unique)?;
+    for (uri, bytes) in new {
+        base.lake().storage().write(&uri, bytes.into()).await?;
+    }
+    batch_ids::write(base, record).await
+}
+
+/// `next`, a version that another program made of `base`, with what Timelake's own expiry and rollback leave in the
+/// table, if the program removed snapshots or went back to an earlier one: the ids of the batches, the state of the
+/// ingestions, and which snapshots are out of the history.
+///
+/// Of the files that are out of use, only those are listed for a later expiry that the program doesn't know. The others
+/// are for the program to delete, or to keep.
+pub(crate) async fn with_own_records(base: &Table, next: TableMetadata) -> Result<TableMetadata> {
+    let (before, now) = (base.metadata(), &next);
+    let gone: Vec<&SnapshotRef> =
+        before.snapshots().filter(|s| now.snapshot_by_id(s.snapshot_id()).is_none()).collect();
+    // The newest snapshot of `base` that is in the history from now on.
+    let history = std::iter::successors(now.current_snapshot(), |s| {
+        let parent = s.parent_snapshot_id()?;
+        before.snapshot_by_id(parent).or_else(|| now.snapshot_by_id(parent))
+    });
+    let from = history.take(now.snapshots().count() + 1).find_map(|s| before.snapshot_by_id(s.snapshot_id()));
+    let went_back = from.map(|s| s.snapshot_id()) != before.current_snapshot_id();
+    if gone.is_empty() && !went_back {
+        return Ok(next);
+    }
+    let new: Vec<&SnapshotRef> = now.snapshots().filter(|s| before.snapshot_by_id(s.snapshot_id()).is_none()).collect();
+    let rolled_back = rolled_back_with(base, &new, now.current_snapshot_id());
+    let mut builder = TableMetadataBuilder::new_from_metadata(now.clone(), None).set_properties(rolled_back)?;
+    if let Some(from) = from.filter(|_| went_back) {
+        builder = batch_ids::roll_back_state(base, builder, from)?;
+    }
+    if !gone.is_empty() {
+        let ids: Vec<i64> = gone.iter().map(|s| s.snapshot_id()).collect();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let record = batch_ids::after_expiry(base, &ids, now_ms).await?;
+        let kept: HashSet<&String> = now.snapshots().flat_map(own_files).collect();
+        let waiting = gone.into_iter().flat_map(own_files).filter(|f| !kept.contains(f)).cloned().collect();
+        let replaced = replaced_at(before.history().iter().map(|l| (l.snapshot_id, l.timestamp_ms())));
+        let delete_after_ms = split_expired(base.contract(), &ids, &replaced, now_ms).delete_after_ms;
+        let lists = Mutex::new(RunLists::new(base.location(), &base.id().table_uuid));
+        let replaced = Replaced { waiting, delete_after_ms, ..Replaced::default() };
+        write_down(base, &lists, replaced, &record).await?;
+        builder = batch_ids::point_to(&record, builder)?;
+    }
+    Ok(builder.build()?.metadata)
+}
+
+/// The files of a snapshot that only its summary names, in properties of Timelake's own.
+fn own_files(snapshot: &SnapshotRef) -> impl Iterator<Item = &String> {
+    let summary = &snapshot.summary().additional_properties;
+    [summary::LAST_VALUE_INDEX, summary::BATCH_IDS].into_iter().filter_map(|name| summary.get(name))
 }
 
 /// Deletes what no snapshot uses any more: the files this run took out of use (`run`), those on the
@@ -741,8 +843,8 @@ async fn delete_listed(
 /// Deletes the metadata files that [`Pruning`] says, of the versions `listed`, from `table`, which this run
 /// committed. Each request goes out right after a look at the version committed: a drop deletes that too,
 /// and one by Timelake 0.7.0 leaves the names to the next table. What stays leads up to the newest version: a
-/// file that can't be read or deleted keeps those above it. The error is noted in `failed`. Returns how many were
-/// deleted.
+/// file that can't be read or deleted keeps those above it. The ones below still go, unlike after a manifest that
+/// can't be read, since no other file depends on them. The error is noted in `failed`. Returns how many were deleted.
 async fn prune_metadata_files(table: &Table, listed: &BTreeSet<u64>, failed: &mut FirstError<Error>) -> usize {
     let storage = table.lake().storage();
     let uri = |version| metadata_uri(table.location(), version);
@@ -816,7 +918,10 @@ async fn in_use(table: &Table, committed: Option<HashSet<String>>) -> Result<(In
         }
         let snapshots: Vec<SnapshotRef> = newest.metadata().snapshots().cloned().collect();
         match reachable(&newest, &snapshots, Missing::Error).await {
-            Ok(newest) => return Ok((InUse { newest, committed: committed.unwrap_or_default() }, listed)),
+            Ok(mut used) => {
+                used.extend(batch_ids::record_uri(&newest).cloned());
+                return Ok((InUse { newest: used, committed: committed.unwrap_or_default() }, listed));
+            }
             // Another run expired those snapshots meanwhile: a newer version doesn't have them.
             Err(e @ Error::NotFound(_)) if newest.version() > last => (last, error) = (newest.version(), Some(e)),
             Err(e) => return Err(e),
@@ -861,9 +966,7 @@ async fn reachable(table: &Table, snapshots: &[SnapshotRef], missing: Missing) -
     let mut out = HashSet::new();
     for s in snapshots {
         out.insert(s.manifest_list().to_string());
-        if let Some(index) = s.summary().additional_properties.get(summary::LAST_VALUE_INDEX) {
-            out.insert(index.clone());
-        }
+        out.extend(own_files(s).cloned());
     }
     let version = table.metadata().format_version();
     let absent = |snapshot: i64, uri: &str| -> Result<()> {
@@ -909,9 +1012,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether `e` says an object isn't there.
-fn is_not_found(e: &Error) -> bool {
-    matches!(e, Error::ObjectStore(object_store::Error::NotFound { .. }))
+/// Whether `e` says an object isn't there, also as the cause of an error of the libraries that read files.
+pub(crate) fn is_not_found(e: &Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = match e {
+        Error::ObjectStore(e) => Some(e),
+        Error::Parquet(e) => Some(e),
+        Error::DataFusion(e) => Some(e),
+        _ => None,
+    };
+    while let Some(e) = cause {
+        if let Some(e) = e.downcast_ref::<Error>() {
+            return is_not_found(e);
+        }
+        if matches!(e.downcast_ref(), Some(object_store::Error::NotFound { .. })) {
+            return true;
+        }
+        cause = e.source();
+    }
+    false
 }
 
 #[cfg(test)]
@@ -923,7 +1041,7 @@ mod tests {
     use timelake_format::maintain::MAX_FOREIGN_VERSIONS;
     use timelake_format::rows::sort_and_split;
 
-    use crate::testing::commits::{devices, drop_without_a_marker, recreate_with};
+    use crate::testing::commits::{devices, drop_without_a_marker, make_lists_due, recreate_with};
     use crate::testing::{Cut, FaultyStore, Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, schema};
     use crate::{Lake, Session};
 
@@ -1103,8 +1221,8 @@ mod tests {
     }
 
     /// A compaction whose files another one has replaced deletes what it wrote, and goes on with what is left, also if
-    /// the files are gone from the store, and so is the list of them that it hasn't read (`unread`). If nothing is left,
-    /// it changes nothing and returns the version it was given.
+    /// the files are gone from the store, and so is the list of them that it hasn't read (`unread`). If nothing is
+    /// left, it changes nothing and returns the version it was given.
     #[tokio::test]
     async fn a_compaction_leaves_files_to_the_one_that_came_first() {
         for (kept, more, unread) in [
@@ -1177,8 +1295,8 @@ mod tests {
         assert!(matches!(&error, Error::Conflict(m) if m.contains("no longer in the table")), "{error}");
     }
 
-    /// A table that is dropped while a run plans again ends the run, and the error says so. If another table has the name
-    /// by then, the run doesn't go on there. Nothing of the run stays, and it deletes nothing that is there now.
+    /// A table that is dropped while a run plans again ends the run, and the error says so. If another table has the
+    /// name by then, the run doesn't go on there. Nothing of the run stays, and it deletes nothing that is there now.
     #[tokio::test]
     async fn a_table_dropped_while_a_run_plans_again_ends_it() {
         for (again, op) in [(false, Op::Get), (false, Op::Put), (true, Op::Get), (true, Op::Put)] {
@@ -1233,10 +1351,12 @@ mod tests {
         assert_eq!(devices(&store).await, [200, 201, 202]);
     }
 
-    /// What a run read for plans that it lost counts for its limit, so it ends there and leaves the rest to the next one.
+    /// What a run read for plans that it lost counts for its limit, so it ends there and leaves the rest to the next
+    /// one.
     #[tokio::test]
     async fn the_limit_of_a_run_is_for_all_its_plans() {
-        // The first plan has 2 files, and each later one 3: what the other process made of the last ones, and its new ones.
+        // The first plan has 2 files, and each later one 3: what the other process made of the last ones, and its new
+        // ones.
         for (files, lost, read) in [(2, 1, 2), (4, 1, 2), (6, 2, 5), (100, 2, 8)] {
             let (lake, store) = faulty_lake();
             let t = small_files(&lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0, 2).await;
@@ -1264,13 +1384,14 @@ mod tests {
         let mut o = opts();
         o.properties.insert(crate::property::RETENTION.into(), "30d".into());
         let t = small_files(&lake.create_table("iot.r", &schema(), o).await.unwrap(), 0, 2).await;
+        let rows = t.files().await.unwrap().iter().map(|f| f.data_file.record_count()).sum();
         let options = || MaintainOptions { expire: false, ..MaintainOptions::default() };
         let mut held = store.hold(Op::Put, &metadata_uri("", t.version() + 1));
         let version = t.version();
         let run = tokio::spawn(async move { t.maintain_this(options()).await });
         held.arrived().await;
         let (_, first) = reopen(&store).table("iot.r").await.unwrap().maintain(options()).await.unwrap();
-        assert_eq!((first.partitions_dropped, first.files_dropped), (1, 2));
+        assert_eq!((first.partitions_dropped, first.files_dropped, first.rows_dropped), (1, 2, rows));
         held.release();
         let (after, report) = run.await.unwrap().unwrap();
         assert_eq!((report.is_noop(), after.version()), (true, version), "{report:?}");
@@ -1331,19 +1452,6 @@ mod tests {
         let rows = "SELECT count(*) AS rows FROM iot.r";
         let rows = crate::testing::answer(&Session::new(lake), rows).await.unwrap();
         assert!(rows.contains("| 3 "), "{rows}");
-    }
-
-    /// Lets the time of every list of expired files come.
-    async fn make_lists_due(lake: &Lake, location: &str) {
-        let storage = lake.storage();
-        for (i, o) in storage.list(location).await.unwrap().iter().enumerate() {
-            if timelake_format::layout::expired_files_due(&o.uri).is_some_and(|due| due > 1000) {
-                let list = storage.read(&o.uri).await.unwrap();
-                let due = timelake_format::layout::expired_files_uri(location, 1, format!("due-{i}"));
-                storage.write(&due, list).await.unwrap();
-                storage.delete(&o.uri).await.unwrap();
-            }
-        }
     }
 
     /// What of `iot.r` nothing uses: neither a snapshot nor a reader looking for the newest version.
@@ -1469,6 +1577,7 @@ mod tests {
         let (lake, store) = faulty_lake();
         let mut o = short_log();
         o.properties.insert(crate::property::COMPACT_MIN_FILES.into(), "1000".into());
+        o.properties.insert(crate::property::AUTO_MAINTAIN_BY.into(), "every-append".into());
         let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
         for i in 0..20 {
             t = t.append(&[batch(&[(T0 + i, 1, 1.0)])], no_maintenance()).await.unwrap().0;
@@ -1544,6 +1653,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Runs an expiry of a table of 6 appends, and an append by another writer right after the commit. Returns the
+    /// store and the expiry's result. No request to read `unreadable` gets through, and after the append no request
+    /// to read a manifest, if `then`.
+    async fn expiry_with_unreadable(
+        saved: &Arc<FaultyStore>,
+        unreadable: Option<&str>,
+        then: bool,
+    ) -> (Arc<FaultyStore>, Result<MaintainReport>) {
+        let store = saved.fork();
+        let old = reopen(&store).table("iot.r").await.unwrap();
+        if let Some(path) = unreadable {
+            store.fail(Op::Get, path);
+        }
+        let committed = metadata_uri("", old.version() + 1);
+        let mut held = store.hold(Op::List, "iot/r/metadata");
+        let mut expiry = tokio::spawn(async move { old.maintain(expire_only()).await.map(|(_, report)| report) });
+        loop {
+            tokio::select! {
+                result = &mut expiry => return (store, result.unwrap()),
+                _ = held.arrived() => {
+                    let there = store.paths().await.iter().any(|path| path.ends_with(&committed));
+                    if there {
+                        let newest = reopen(&store).table("iot.r").await.unwrap();
+                        newest.append(&[batch(&[(T0 + 6, 1, 1.0)])], no_maintenance()).await.unwrap();
+                        crate::flush().await;
+                        if then {
+                            store.fail(Op::Get, ".avro");
+                        }
+                    }
+                    let next = if there { None } else { Some(store.hold(Op::List, "iot/r/metadata")) };
+                    held.release();
+                    let Some(next) = next else { return (store, expiry.await.unwrap()) };
+                    held = next;
+                }
+            }
+        }
+    }
+
+    /// A manifest list or manifest that can't be read ends an expiry before it deletes anything, though it reads
+    /// several at a time: those of its own version before it commits, and, if another writer has committed since,
+    /// those of the newest version after.
+    #[tokio::test]
+    async fn an_expiry_that_fails_to_read_deletes_nothing() {
+        let (lake, saved) = faulty_lake();
+        table_of(&lake, 1.0, 6).await;
+        let (store, result) = expiry_with_unreadable(&saved, None, false).await;
+        assert!(result.unwrap().objects_deleted > 0 && !store.deleted().is_empty());
+        let there = saved.paths().await;
+        let manifests: Vec<_> = there.iter().filter(|path| path.contains(".avro")).collect();
+        assert!(manifests.len() > 5, "{manifests:?}");
+        for path in &manifests {
+            let (store, result) = expiry_with_unreadable(&saved, Some(path), false).await;
+            assert!(result.is_err(), "{path}: {result:?}");
+            assert_eq!(store.deleted(), Vec::<String>::new(), "{path}");
+        }
+        let (store, result) = expiry_with_unreadable(&saved, None, true).await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(store.deleted(), Vec::<String>::new());
+        let committed = store.paths().await.into_iter().any(|path| path.ends_with(&metadata_uri("", 9)));
+        assert!(committed, "it failed after its commit");
     }
 
     /// Writes the metadata file of version `from` as those of the versions `to`.
@@ -1738,6 +1909,42 @@ mod tests {
             assert_eq!(result.is_ok(), deletes, "{result:?}");
             assert_eq!(report.objects_deleted, usize::from(deletes));
             assert_eq!(t.lake().storage().exists(&unused).await.unwrap(), !deletes);
+        }
+    }
+
+    /// An expiry looks for the files of a snapshot whose manifest list an earlier one deleted, while a query of the same
+    /// process waits for that list. The list counts as absent all the same, whoever of the two began to read it.
+    #[tokio::test]
+    async fn an_expiry_that_reads_a_deleted_list_together_with_a_query() {
+        for expiry_first in [true, false] {
+            let (lake, store) = faulty_lake();
+            let t = expiring(&lake, "off", 2).await;
+            let snapshot = t.metadata().snapshots().next().unwrap().clone();
+            let list = snapshot.manifest_list().to_string();
+            lake.storage().delete_many(vec![list.clone()]).await.unwrap();
+            crate::flush().await;
+
+            let t = reopen(&store).table("iot.r").await.unwrap();
+            let mut held = store.hold(Op::Get, list.rsplit('/').next().unwrap());
+            let snapshots = [snapshot];
+            let reachable = reachable(&t, &snapshots, Missing::Skip);
+            let read = t.lake().manifest_list(&list, t.metadata().format_version());
+            let both_wait = async {
+                held.arrived().await;
+                while t.lake().caches().loading.manifest_lists.waiting(&list) < 2 {
+                    tokio::task::yield_now().await;
+                }
+                held.release();
+            };
+            let (found, read) = if expiry_first {
+                let (found, read, ()) = tokio::join!(biased; reachable, read, both_wait);
+                (found, read)
+            } else {
+                let (read, found, ()) = tokio::join!(biased; read, reachable, both_wait);
+                (found, read)
+            };
+            assert!(read.is_err_and(|e| is_not_found(&e)), "the expiry first: {expiry_first}");
+            assert!(found.unwrap().contains(&list), "the expiry first: {expiry_first}");
         }
     }
 

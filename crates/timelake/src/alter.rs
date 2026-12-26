@@ -192,6 +192,7 @@ mod tests {
         let mut o = opts();
         o.properties.insert(property::SNAPSHOT_RETENTION.into(), "0s".into());
         o.properties.insert(property::MIN_SNAPSHOTS.into(), "1".into());
+        o.properties.insert(property::COMMIT_TIMEOUT.into(), "5s".into());
         let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
         for i in 0..2 {
             t = t.append(&[batch(&[(T0 + i, 1, 1.0)])], no_maintenance()).await.unwrap().0;
@@ -229,6 +230,7 @@ mod tests {
             serde_json::from_slice(&lake.storage().read(&uri).await.unwrap()).unwrap();
         metadata["properties"][property::SERIES_ORDER] = "sorted".into();
         lake.storage().write(&uri, serde_json::to_vec(&metadata).unwrap().into()).await.unwrap();
+        crate::flush().await;
         lake.storage().delete(&head_uri(t.location())).await.unwrap();
         let err = reopen(&store).table("iot.r").await.unwrap_err().to_string();
         assert!(err.contains("timelake.series-order must be auto, segments, or merge"), "{err}");

@@ -1,4 +1,5 @@
 /** How the benchmark pages name and color systems, and the shape of a ranking: shared by server and client code. */
+import type { TooLong } from "./bench-faults"
 
 /**
  * A system as a run's header describes it (timebench's `System.title` and `readers`, its own reader first). Runs
@@ -56,6 +57,13 @@ const SYSTEM_COLORS: Record<string, string> = {
 
 /** Timelake read by its own reader: the entry the pages compare the others with. */
 export const TIMELAKE_ENGINE = "timelake+timelake"
+
+/**
+ * How many seconds more a first run takes when Timelake is asked from Python and not in its command line, which the
+ * queries at the checkpoints use: the difference of the means on 2026-12-25, 16.6 and 19.8 ms for `iiot`, 10.6 and 13.5
+ * for `tsbs-devops`, on the local disk (bench/README.md, "What is timed"). Repeats take the same time.
+ */
+export const MORE_IN_PYTHON = 0.003
 
 /** The color of anything the site has no color for, so it never passes for another system. */
 const NEUTRAL_COLOR = "var(--muted-foreground)"
@@ -235,7 +243,7 @@ export const READER_INFO: Record<string, string> = {
   postgres: "SQL over PostgreSQL's protocol.",
   clickhouse: "ClickHouse's own SQL over HTTP.",
   questdb: "QuestDB's SQL over the PostgreSQL protocol.",
-  influxdb3: "InfluxDB's SQL over HTTP.",
+  influxdb3: "InfluxDB's SQL over Arrow Flight, as its Python client asks (before 2026-12-26 over HTTP, in Parquet).",
 }
 
 /** Pairs whose meaning isn't just the system's and the reader's. */
@@ -282,6 +290,11 @@ export type Rank = {
   timelake: boolean
   /** Of the queries ranked, how many answers didn't match the reference. */
   wrong?: number
+  /** For query times that faults of the harness made too high: the least that the right value can be, and by how much. */
+  low?: number
+  tooLong?: TooLong
+  /** For first runs in Timelake's command line: how many seconds more they take in Python, where the others are timed. */
+  morePython?: number
   /** For query times: the best repeat, and a first run's requests, their price and the bytes it read (averaged over
    * the queries; on object storage only). */
   repeat?: number

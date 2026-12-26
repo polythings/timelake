@@ -1,0 +1,146 @@
+export const metadata = { title: "REST catalog" }
+
+# REST catalog
+
+`timelake-catalog` is a program that serves the tables of a warehouse through the [Iceberg REST catalog API](https://iceberg.apache.org/rest-catalog-spec/). With it, engines that find tables through a catalog, and not by a path, can read, write, create, and drop them. It is tested with DuckDB and PyIceberg. Spark, Trino, and Snowflake speak the same API, but we haven’t tested them.
+
+It is optional. Timelake itself doesn’t use it, and can write to a table at the same time as engines that do. The catalog keeps no state: the newest metadata file in a table’s directory is the table’s current version, [as without it](/docs/architecture). There is nothing to back up, it can stop at any time, and several can serve one warehouse.
+
+The program is in the repository and not released yet:
+
+```bash
+cargo install timelake-catalog --git https://github.com/polythings/timelake
+```
+
+## Start it
+
+```bash
+timelake-catalog --warehouse s3://my-bucket/lake        # http://127.0.0.1:8181
+```
+
+It takes the same [storage options](/docs/storage) as the command line, with `-o`.
+
+| Flag | Meaning |
+| --- | --- |
+| `--listen` | Address and port. By default `127.0.0.1:8181`, which only programs on the same machine reach. |
+| `--token-file` | A file with the token that clients have to send. It can also be in the environment variable `TIMELAKE_CATALOG_TOKEN`. |
+| `--allow-anonymous` | Start without a token on an address that other machines reach, for example behind a proxy that checks who calls. |
+| `--max-age` | Load a table from memory for this long after a look at the bucket, for example `10s`. By default 0: every load asks the bucket for a newer version. See [below](#how-fresh-a-table-is). |
+| `--max-connections` | How many connections can be open at a time: 1024 by default. More wait. |
+| `--client-timeout` | How long a client may take to send a request, or to take the next part of an answer: 30 s by default. |
+| `--stop-timeout` | How long requests under way may take once the program is told to stop: 10 s by default. |
+
+## Who can use it
+
+With a token, clients have to send it in the header `Authorization: Bearer <token>`:
+
+```bash
+export TIMELAKE_CATALOG_TOKEN=$(openssl rand -hex 32)
+timelake-catalog --warehouse s3://my-bucket/lake --listen 0.0.0.0:8181
+```
+
+- **The token is for everything.** Whoever has it can also drop every table. There are no users or roles.
+- **The catalog speaks HTTP, without TLS.** Over a network, put it behind something that adds TLS. Otherwise the token is sent in the clear.
+- **Without a token it starts only on an address of this machine.** There it doesn’t answer requests from web pages.
+- **Engines read and write data files in the bucket themselves,** with their own credentials. The catalog doesn’t hand out any.
+
+## DuckDB
+
+```sql
+INSTALL httpfs; INSTALL avro; INSTALL iceberg;
+CREATE SECRET catalog (TYPE iceberg, TOKEN '…');
+ATTACH '' AS lake (TYPE iceberg, URI 'http://127.0.0.1:8181', SECRET catalog);
+
+SELECT device, max(value) FROM lake.iot.readings GROUP BY device;
+INSERT INTO lake.iot.readings (time, device, value, _ingest_ts)
+  VALUES (TIMESTAMPTZ '2026-01-01 00:00:00+00', 'pump-1', 21.5, now());
+```
+
+- For a catalog without a token, leave out the secret, and write `AUTHORIZATION_TYPE 'none'` in place of `SECRET catalog`.
+- To reach the files in a bucket, DuckDB needs a secret for it as well (`CREATE SECRET (TYPE s3, …)`).
+- `UPDATE` and `DELETE` on a Timelake table are an error: DuckDB marks the rows as deleted in a file of its own, and Timelake doesn’t read those.
+
+## PyIceberg
+
+```python
+from pyiceberg.catalog.rest import RestCatalog
+
+catalog = RestCatalog("lake", uri="http://127.0.0.1:8181", token="…")
+table = catalog.load_table("iot.readings")
+table.scan(row_filter="time >= '2026-01-02T00:00:00+00:00'").to_arrow()
+table.append(rows)  # a pyarrow table with the columns of iot.readings
+```
+
+## The column `_ingest_ts`
+
+Tables that Timelake creates have a column `_ingest_ts` for the time of the insert, unless they were created with `--no-ingest-time`. Timelake fills it. Another engine has to do that itself, or its commit is an error. If a table has several rows with the same series key and time, the one that was inserted last counts.
+
+## Creating tables
+
+With Timelake’s [settings](/docs/settings) among its properties, a new table is a Timelake table, as `timelake create` makes one:
+
+```sql
+CREATE SCHEMA lake.iot;
+CREATE TABLE lake.iot.readings (time TIMESTAMPTZ, device VARCHAR, value DOUBLE)
+  WITH ('timelake.time-column' = 'time', 'timelake.series-key' = 'device');
+
+-- with its first rows, in one statement
+CREATE TABLE lake.iot.january PARTITIONED BY (day(time))
+  WITH ('timelake.time-column' = 'time')
+  AS SELECT * FROM lake.iot.readings WHERE time < '2026-02-01';
+```
+
+```python
+settings = {"timelake.time-column": "time", "timelake.series-key": "device"}
+catalog.create_table("iot.readings", schema, properties=settings)
+```
+
+- Partitions and the sort order follow from the settings. You can leave them out, or say the same.
+- DuckDB needs to be told the partitions if the rows come with the table, as in the second statement: `day(time)`, or what [`chunk-interval`](/docs/settings) says. Without them, DuckDB 2.0 stops with an internal error.
+- The table has insertion times only if you give it a column `_ingest_ts` (a timestamp with a time zone). Without one, the row that was committed last counts.
+- Without settings, it is a plain Iceberg table. Timelake can read it, and append to it if it has no partitions. It has no last-value index, dedup, retention, or rollups, and settings can’t make a Timelake table of it later. `timelake info` says which kind a table is.
+
+## How fresh a table is
+
+A client that loads a table gets its newest version, whoever committed it. The catalog keeps the table’s metadata in memory and asks the bucket only whether there is a newer version. DuckDB does the same with the catalog: it sends the version that it has, and gets an answer without the metadata if nothing has changed.
+
+`--max-age 10s` leaves out the question to the bucket if the last one was less than 10 seconds ago. That saves requests if many clients load the same tables. What others commit or drop is then seen up to 10 seconds later, and with several catalogs behind one address, also what a client itself committed through another one. Commits always go on top of the newest version, so nothing is lost by it.
+
+## What other engines can change
+
+Rows that they add to a Timelake table are read and compacted as its own. A commit is an error, with the reason, and changes nothing if Timelake couldn’t read or write the table after it. That holds for:
+
+- other partitions, another sort order, and changes to the time column or the series key. Other columns can be added, renamed, dropped, and widened;
+- settings that `timelake alter` refuses, too;
+- rows marked as deleted (merge-on-read), and data files that aren’t Parquet;
+- in a table with dedup, removing or rewriting a file while other files may have versions of its rows. Run `timelake maintain` first;
+- deleting rows of a table with [rollups](/docs/rollups), and writing to a rollup.
+
+After such an engine’s commit, a table has no last-value index until the next `timelake maintain`, which builds it again (`--no-index` leaves that out, since it reads the time and series key of every row). Queries for the newest row of each series are right without it, but read data files ([#481](https://github.com/polythings/timelake/issues/481)).
+
+**Expiring snapshots and rolling back** work, too. The table still knows its [batch ids](/docs/ingestion#batch-ids) afterwards, so a batch that is sent again isn’t written twice. PyIceberg leaves the files of expired snapshots in the bucket.
+
+**Replacing all rows,** as `CREATE OR REPLACE TABLE … AS SELECT` does in some engines, keeps the table’s settings and layout, but the table forgets the batches of its old rows. DuckDB 2.0 doesn’t have the statement for Iceberg tables.
+
+## If a commit fails
+
+If another writer commits first, engines try again by themselves, and the catalog never lets one commit undo another.
+
+- **PyIceberg:** `Cannot find starting snapshot` means that the table was open for longer than its snapshots are kept. Nothing was written. Call `table.refresh()` and append again.
+- **`CommitStateUnknownException`** (status 500) means that the rows may be in the table or not: the store didn’t answer, or the commit was sent twice and nothing shows any more what became of the first one. The engine keeps its files. Load the table again, look for the rows, and write them again only if they aren’t there.
+- **404 for a new table with rows,** as from `CREATE TABLE … AS SELECT`: somebody dropped the table that had the name, with its files, while the rows were written. Start the statement again.
+
+To tell a late commit from one that is sent twice, the catalog compares times that the object store gave the files. On a store of your own with several servers, keep their clocks within 10 seconds of each other. Otherwise the catalog can report a commit as failed that is in the table, and the engine then writes its rows twice, or deletes files that the table needs.
+
+## Dropping tables
+
+`DROP TABLE` in DuckDB and Spark, and `drop_table` in PyIceberg, leave the table’s files in the bucket. The name can be used again, but the data costs storage, and whoever has access to the bucket can read it. To delete it for good, use one of [these ways](/docs/architecture#drops-that-leave-the-files).
+
+## What it can’t do
+
+- Rename a table (its name is where its files are), or commit to several tables in one transaction.
+- Namespaces inside others, views, and Iceberg’s format version 3.
+- Rights by user or table, and credentials for the bucket.
+- Plan scans for an engine, or put many small commits into one. Both are [planned](/spec/0032-rest-catalog).
+
+The API is also a Rust library, the crate `timelake-catalog`: an `axum` router that you can serve from a program of your own.

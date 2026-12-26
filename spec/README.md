@@ -7,11 +7,14 @@ Timelake's design, in the spirit of Rust's RFCs and Python's PEPs. Start here, p
   it.
 - **Milestones** ([`milestones/`](milestones/README.md)): goals made of specs, such as v0. The roadmap, here and on
   the website, is the list of milestones; a spec can be part of more than one.
+- **Decision records** ([`decisions/`](decisions/README.md)): why an idea was accepted, rejected, or put off, with what
+  was measured. A record explains, it doesn't bind: whoever doubts one measures again.
 - **Background** (`name.md`, listed below the index): what isn't a feature: purpose and requirements, architecture,
   license, releases, deployment and cost, and the landscape.
 
 The website shows all of it: specs at [/spec](https://timelake.dev/spec), milestones at
-[/roadmap](https://timelake.dev/roadmap).
+[/roadmap](https://timelake.dev/roadmap), and decision records at
+[/spec/decisions](https://timelake.dev/spec/decisions).
 
 ## Statuses
 
@@ -34,13 +37,14 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
   `dropped`), `updated` (the date of the last change of substance), `versions` (the releases that changed it, oldest
   first; `unreleased` until the release script names the version), and optionally `related` (spec numbers) and
   `issues` (issue numbers).
-- **Generated:** each file's title and status line, the index below, the roadmap, and the website's lists come from
+- **Generated:** each file's title and status line, the index below, the roadmap, the list of decision records, and the website's lists come from
   the front matter: run `uv run python scripts/spec_index.py` (a pre-commit hook checks it).
 - **Sections:** Summary (a few sentences), Design, Decisions (rows with the next free `D` number, where there are
-  any), Open questions and issues, History (dated, newest last).
+  any, and a link to the [record](decisions/README.md#specs-and-records) with the reasons), Open questions and issues, History (dated, newest last).
 - **Links:** cite another spec as "spec 21", linked to its file. Measurements go in
   [`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md) and A/B runs in `bench/results/experiments/`;
-  the spec states the result and links them.
+  the spec states the result and links them. What was measured to choose between ideas goes into a
+  [decision record](decisions/README.md), also when the idea is dropped.
 - **Open questions** are GitHub issues (label `question`), listed under `issues`, not paragraphs in the spec. Tasks
   that aren't designs (bugs, chores, small improvements) are issues too.
 - **Same commit:** when work lands, its spec's status, versions, design and history change with the code, the docs and
@@ -50,18 +54,18 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 <!-- index:start -->
 
-47 specs: 19 done, 11 in progress, 17 planned. Milestones group them on the [roadmap](milestones/README.md).
+47 specs: 19 done, 12 in progress, 16 planned. Milestones group them on the [roadmap](milestones/README.md).
 
 ### Tables and storage
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
 | 1 | [Iceberg tables](0001-iceberg-tables.md) | Done | 0.1.0, unreleased | 2026-12-23 |
-| 2 | [Commits](0002-commits.md) | Done | 0.1.0, 0.2.0, unreleased | 2026-12-24 |
+| 2 | [Commits](0002-commits.md) | Done | 0.1.0, 0.2.0, unreleased | 2026-12-25 |
 | 3 | [Object-store catalog](0003-object-store-catalog.md) | Done | 0.1.0, unreleased | 2026-12-25 |
-| 4 | [Time-series table contract](0004-table-contract.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-24 |
+| 4 | [Time-series table contract](0004-table-contract.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-25 |
 | 5 | [File layout and encodings](0005-file-layout.md) | In progress | 0.1.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
-| 6 | [Last-value index](0006-last-value-index.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-24 |
+| 6 | [Last-value index](0006-last-value-index.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-26 |
 | 7 | [One-request table state and version checks](0007-table-head.md) | Done | 0.3.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
 | 8 | [Table format versions and upgrades](0008-format-versions.md) | Done | 0.3.0, 0.4.0, 0.5.0, unreleased | 2026-12-24 |
 | 9 | [Settings](0009-settings.md) | Done | 0.5.0, unreleased | 2026-10-20 |
@@ -72,9 +76,9 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 11 | [Appends](0011-appends.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
+| 11 | [Appends](0011-appends.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased | 2026-12-25 |
 | 12 | [Late data and dedup on read](0012-late-data-and-dedup.md) | Done | 0.5.0, unreleased | 2026-12-24 |
-| 13 | [Writes from WebAssembly](0013-wasm-writes.md) | Done | 0.6.0, unreleased | 2026-12-01 |
+| 13 | [Writes from WebAssembly](0013-wasm-writes.md) | Done | 0.6.0, unreleased | 2026-12-26 |
 | 14 | [Hot tier and seconds-fresh reads](0014-hot-tier.md) | Planned | – | 2026-10-12 |
 | 15 | [Backfill](0015-backfill.md) | Planned | – | 2026-10-11 |
 | 16 | [Import and migration](0016-import.md) | In progress | 0.1.0, unreleased | 2026-12-25 |
@@ -86,19 +90,19 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
 | 19 | [Compaction](0019-compaction.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
-| 20 | [Maintenance runs, retention and expiry](0020-maintenance.md) | In progress | 0.1.0, 0.3.0, 0.5.0, unreleased | 2026-12-24 |
+| 20 | [Maintenance runs, retention and expiry](0020-maintenance.md) | In progress | 0.1.0, 0.3.0, 0.5.0, unreleased | 2026-12-25 |
 
 ### Reading
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 21 | [Timelake reader](0021-reader.md) | In progress | 0.1.0, unreleased | 2026-12-24 |
+| 21 | [Timelake reader](0021-reader.md) | In progress | 0.1.0, unreleased | 2026-12-25 |
 | 22 | [Block cache](0022-block-cache.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-25 |
 | 23 | [Filter pushdown](0023-filter-pushdown.md) | Done | 0.7.0, unreleased | 2026-12-24 |
 | 24 | [Pruning with long IN lists](0024-in-list-pruning.md) | Done | 0.7.0 | 2026-10-18 |
 | 25 | [Newest-first scans](0025-newest-first.md) | Done | 0.7.0, unreleased | 2026-12-24 |
-| 26 | [Scans in series order](0026-series-order.md) | Done | 0.7.0, unreleased | 2026-10-19 |
-| 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-24 |
+| 26 | [Scans in series order](0026-series-order.md) | Done | 0.7.0, unreleased | 2026-12-25 |
+| 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-26 |
 
 ### SQL functions
 
@@ -123,7 +127,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
 | 36 | [Ingestion and rules](0036-ingest-and-rules.md) | In progress | unreleased | 2026-12-25 |
-| 37 | [Data to events](0037-data-to-events.md) | Planned | – | 2026-10-13 |
+| 37 | [Data to events](0037-data-to-events.md) | In progress | unreleased | 2026-12-25 |
 | 38 | [Static read models](0038-read-models.md) | Planned | – | 2026-10-13 |
 | 39 | [Computed metrics](0039-computed-metrics.md) | Planned | – | 2026-11-30 |
 | 40 | [Agent access with permission sets](0040-agent-access.md) | Planned | – | 2026-11-30 |
@@ -135,7 +139,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 44 | [Benchmark harness: timebench](0044-timebench.md) | In progress | – | 2026-12-24 |
+| 44 | [Benchmark harness: timebench](0044-timebench.md) | In progress | – | 2026-12-26 |
 | 45 | [Industrial IoT benchmark](0045-iiot-benchmark.md) | In progress | – | 2026-10-20 |
 | 46 | [Agent benchmark](0046-agent-benchmark.md) | Planned | – | 2026-10-15 |
 
@@ -153,7 +157,9 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 ## Decisions
 
-Every decision has an ID and lives in the spec or page it shapes.
+The rules that the design keeps each have an ID, and live in the spec or page they shape. This table has the first ones, up to
+D29. Later ones are only in their specs: `git grep -n "| D[0-9]" spec` lists all of them. Why something was decided, and what was
+measured, is in the [decision records](decisions/README.md).
 
 | ID | Decision | Where |
 |---|---|---|

@@ -28,12 +28,16 @@ pub struct Committed {
     pub ignored: usize,
     /// The batch was in the table already, so its rows were not written again.
     pub duplicate: bool,
+    /// Bytes it took in memory once it was read.
+    pub(crate) bytes: usize,
 }
 
 /// Why a record isn't in the table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rejection {
-    /// The record's position in the batch, from 0 (its line, for newline-delimited JSON), if it
+    /// The position of its message in the batch, from 0.
+    pub message: usize,
+    /// The record's position in the message, from 0 (its line, for newline-delimited JSON), if it
     /// could be told.
     pub record: Option<usize>,
     /// What is wrong with it.

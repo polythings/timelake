@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, override
 
 from timebench.s3 import S3Endpoint
 from timebench.systems import (
-    Result,
     Runner,
     System,
-    arrow_result,
     duckdb_iceberg_runner,
     package_versions,
     store_options,
@@ -34,9 +33,9 @@ class LakeReader:
     lake: timelake.Lake
     namespace: str
 
-    def __call__(self, sql: str) -> Result:
+    def __call__(self, sql: str) -> pa.Table:
         """Runs one query."""
-        return arrow_result(self.lake.sql(sql, namespace=self.namespace))
+        return self.lake.sql(sql, namespace=self.namespace)
 
     def cache_blocks(self) -> tuple[int, int, int] | None:
         """Blocks the cache had in memory, had on disk, and fetched."""
@@ -54,6 +53,7 @@ class Timelake(System):
     name = "timelake"
     title = "Timelake"
     readers = ("timelake", "duckdb")
+    libraries = ("timelake", "duckdb")
     commands = frozenset({"timelake"})
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
 
@@ -110,6 +110,17 @@ class Timelake(System):
         waiting = [uri for path in lists for uri in json.loads(self.place.read(path))["files"]]
         paths = {*lists, *(uri.removeprefix(f"{self.lake.location}/") for uri in waiting)}
         return {**super().stats(), "expiring_bytes": sum(files.get(path, 0) for path in paths)}
+
+    @override
+    def finish_requests(self) -> float:
+        """A commit returns before its version hint and head are written."""
+        import timelake
+
+        start = time.perf_counter()
+        # Versions up to 0.7.0 have no such function.
+        if flush := getattr(timelake, "flush", None):
+            flush()
+        return time.perf_counter() - start
 
     @override
     def partition_files(self) -> int | None:

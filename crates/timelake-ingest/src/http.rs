@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use timelake_service::{Limits, has_token};
 use tokio::net::TcpListener;
 
-use crate::config::{EpochUnit, HttpConfig, LINE_PROTOCOL_PATH};
+use crate::compression;
+use crate::config::{Compression, EpochUnit, HttpConfig, LINE_PROTOCOL_PATH};
 use crate::error::{Error, PushError, Result, WaitError};
 use crate::payload::{Batch, Payload};
 use crate::pipeline::{Input, MAX_ID, Pipeline, Reservation};
@@ -30,8 +31,6 @@ use crate::receipt::Committed;
 /// How long a body that nobody needs is still read, and thrown away: of a request that was refused, or
 /// whose batch is known. Closing the connection on a client that is sending can cost it the answer.
 const LINGER: Duration = Duration::from_secs(5);
-/// The largest zstd window, 8 MiB: what RFC 9659 allows in HTTP. It is memory outside the limits.
-const ZSTD_WINDOW_LOG: u32 = 23;
 /// Bytes decompressed between two checks of the limits.
 const DECOMPRESSED_AT_ONCE: usize = 256 * 1024;
 /// When a refused client should try again, in seconds.
@@ -150,7 +149,7 @@ impl Shared {
         // `Content-Length` is a promise, which is checked, but takes no room: the bytes do when they come.
         let length = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0);
         self.check_size(length)?;
-        let encoding = Encoding::of(headers)?;
+        let compression = compression_of(headers)?;
         let id = batch_id(headers)?;
         // Known before its body is read: the client gave up waiting and sends it again.
         if let Some(receipt) = id.and_then(|id| self.input.in_flight(id)) {
@@ -160,7 +159,7 @@ impl Shared {
         let body = tokio::time::timeout(self.config.read_timeout, self.read(body, length, &mut room))
             .await
             .map_err(|_| Refusal::new(StatusCode::REQUEST_TIMEOUT, "the body took too long"))??;
-        let (body, room) = self.decompress(encoding, body, room).await?;
+        let (body, room) = self.decompress(compression, body, room).await?;
         let mut batch = Batch::new(payload(body, headers)?);
         if let Some(id) = id {
             batch = batch.with_id(id);
@@ -218,23 +217,16 @@ impl Shared {
     /// The body as it was before compression, within the same limits.
     async fn decompress(
         self: &Arc<Self>,
-        encoding: Encoding,
+        compression: Compression,
         body: Bytes,
         mut room: Reservation,
     ) -> Result<(Bytes, Reservation), Refusal> {
-        if encoding == Encoding::Identity {
+        if compression == Compression::None {
             return Ok((body, room));
         }
         let shared = self.clone();
         let work = move || {
-            let mut reader: Box<dyn Read> = match encoding {
-                Encoding::Zstd => {
-                    let mut decoder = zstd::Decoder::new(body.as_ref()).map_err(|e| bad_body(&e))?;
-                    decoder.window_log_max(ZSTD_WINDOW_LOG).map_err(|e| bad_body(&e))?;
-                    Box::new(decoder)
-                }
-                _ => Box::new(flate2::read::MultiGzDecoder::new(body.as_ref())),
-            };
+            let mut reader = compression::reader(compression, &body).map_err(|e| bad_body(&e))?;
             let mut out: Vec<u8> = vec![];
             loop {
                 let before = out.len();
@@ -285,23 +277,14 @@ fn line_protocol(lines: Bytes, query: Given) -> Result<Payload, Refusal> {
     Ok(Payload::LineProtocol { lines, unit: precision.unwrap_or(EpochUnit::Nanos) })
 }
 
-/// How a body is compressed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Encoding {
-    Identity,
-    Gzip,
-    Zstd,
-}
-
-impl Encoding {
-    fn of(headers: &HeaderMap) -> Result<Self, Refusal> {
-        let name = headers.get(header::CONTENT_ENCODING).map_or(&b""[..], HeaderValue::as_bytes);
-        match name.to_ascii_lowercase().as_slice() {
-            b"" | b"identity" => Ok(Self::Identity),
-            b"gzip" => Ok(Self::Gzip),
-            b"zstd" => Ok(Self::Zstd),
-            _ => Err(Refusal::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "a body is compressed with gzip or zstd")),
-        }
+/// How the body is compressed.
+fn compression_of(headers: &HeaderMap) -> Result<Compression, Refusal> {
+    let name = headers.get(header::CONTENT_ENCODING).map_or(&b""[..], HeaderValue::as_bytes);
+    match name.to_ascii_lowercase().as_slice() {
+        b"" | b"identity" => Ok(Compression::None),
+        b"gzip" => Ok(Compression::Gzip),
+        b"zstd" => Ok(Compression::Zstd),
+        _ => Err(Refusal::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "a body is compressed with gzip or zstd")),
     }
 }
 
@@ -357,7 +340,7 @@ impl From<PushError> for Refusal {
         let status = match e {
             PushError::Full { .. } => StatusCode::TOO_MANY_REQUESTS,
             PushError::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-            PushError::BadId { .. } => StatusCode::BAD_REQUEST,
+            PushError::BadId { .. } | PushError::BadPartition => StatusCode::BAD_REQUEST,
             PushError::Closed => StatusCode::SERVICE_UNAVAILABLE,
         };
         Self::new(status, e.to_string())

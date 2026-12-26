@@ -544,14 +544,27 @@ mod tests {
     use arrow::datatypes::{Field, Schema};
 
     use crate::testing::{
-        FaultyStore, T0, answer, append_mistagged, append_unsorted, batch, change_fields, faulty_lake, no_maintenance,
-        opts, reopen, schema,
+        FaultyStore, T0, answer, append_mistagged, append_unsorted, assert_rows_once, batch, change_fields,
+        faulty_lake, in_partitions, no_maintenance, opts, readings, reopen, schema,
     };
     use crate::{Session, Table, property};
+
+    use super::{Newest, NewestFirstExec};
 
     const MINUTE: i64 = 60_000_000;
     const HOUR: i64 = 60 * MINUTE;
     const DAY: i64 = 24 * HOUR;
+
+    /// For rows and for buckets, of which it has fewer than it may return.
+    #[tokio::test]
+    async fn rows_come_once_from_an_input_with_other_partitions() {
+        let rows = readings(200);
+        for width in [None, Some(10)] {
+            let newest = Newest { k: 1000, width, nulls_first: false };
+            let operator = NewestFirstExec::try_new(vec![(in_partitions(&rows, 3), T0 + DAY)], newest, "time").unwrap();
+            assert_rows_once(Arc::new(operator), &rows).await;
+        }
+    }
 
     /// A table with a file per day, which has the rows of `rows(day)`. The head has no footers.
     async fn one_file_a_day(days: i64, rows: impl Fn(i64) -> Vec<(i64, i32, f64)>) -> (Table, Arc<FaultyStore>) {
@@ -748,11 +761,10 @@ mod tests {
             s.sql(&format!("SET timelake.newest_first = {on}")).await.unwrap();
             s.sql(&format!("SET timelake.filter_pushdown = {pushdown}")).await.unwrap();
             s.sql(&format!("SET datafusion.execution.target_partitions = {at_once}")).await.unwrap();
-            if split {
-                // As with large files: the scan of a day has as many partitions as the query. All but one of them have
-                // nothing to read here, since each file has one row group.
-                s.sql("SET datafusion.optimizer.repartition_file_min_size = 1").await.unwrap();
-            }
+            // With large files, the scan of a day has as many partitions as the query. All but one of them have nothing to
+            // read here, since each file has one row group.
+            let min_size = if split { 1 } else { 10 << 20 };
+            s.sql(&format!("SET datafusion.optimizer.repartition_file_min_size = {min_size}")).await.unwrap();
             // Only the oldest day has it.
             let query = "SELECT time FROM iot.r WHERE value = 0 ORDER BY time DESC LIMIT 5";
             let df = s.sql(query).await.unwrap();

@@ -9,7 +9,7 @@ It is a Rust library with a command-line tool (`timelake`), a Python package, an
 ## What it does
 
 - **Time-series tables.** You declare a time column and a series key (such as `device_id`). Data is partitioned by hour, day, or month and every file is sorted by `(series key, time)`.
-- **Streaming-friendly writes.** Each append is one atomic Iceberg snapshot. Retries can be made idempotent with a batch id, and concurrent writers are safe.
+- **Streaming-friendly writes.** Each append is atomic: all of its rows come with one Iceberg snapshot, or none do. Retries can be made idempotent with a batch id, and concurrent writers are safe.
 - **Built-in maintenance.** Small files from frequent appends are compacted inline, duplicates are removed (the latest write wins), old data is dropped by retention, and old snapshots are expired.
 - **Fast latest values.** A last-value index holds the newest row of every series; queries for the latest row are rewritten to read it.
 - **Open format.** Plain DuckDB reads Timelake tables with `iceberg_scan`; no Timelake software is needed to read.
@@ -20,6 +20,6 @@ Timelake targets telemetry and other append-heavy time series (IoT and industria
 
 ## Status
 
-This is v0, an early open-source release (Apache 2.0). It covers the write path, maintenance, the reader, and [rollups](/docs/rollups). A REST catalog, a hot tier for sub-commit freshness, and deletes and GDPR erasure are planned; see the [roadmap](/roadmap) and [limitations](/docs/limitations).
+This is v0, an early open-source release (Apache 2.0). It covers the write path, maintenance, the reader, and [rollups](/docs/rollups). A [REST catalog](/docs/rest-catalog) for other engines is in the repository and not released yet. A hot tier for sub-commit freshness, and deletes and GDPR erasure are planned; see the [roadmap](/roadmap) and [limitations](/docs/limitations).
 
 Next: [Quick start](/docs/quick-start).

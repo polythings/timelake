@@ -1,8 +1,9 @@
-//! Bringing a table to the current format (`timelake upgrade`) and undoing it (`rollback`).
+//! Bringing a table to the current format (`timelake upgrade`), and back to an earlier snapshot (`rollback`).
 //!
 //! Every step is an ordinary commit, so nothing is lost: the previous snapshots stay readable, and the upgrade first
 //! sets `timelake.keep-snapshots-until` so none of them expires for a while ([`DEFAULT_KEEP_SNAPSHOTS`] unless told
-//! otherwise). Within that time, [`Table::rollback`] returns the table to the snapshot it had before the upgrade.
+//! otherwise). Within that time, [`Table::rollback`] returns the table to the snapshot it had before the upgrade. Its
+//! properties stay as the upgrade set them.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -16,10 +17,14 @@ use timelake_format::rows::{align_batch, latest_per_series, merge_latest};
 use timelake_format::{FORMAT_VERSION, FormatVersion, duration_millis};
 
 use crate::alter::update_properties;
-use crate::commit::{Outcome, back_off, commit_index, gave_up, operations_since, publish_retrying, rows_writable};
+use crate::commit::{
+    Outcome, back_off, batch_ids, commit_index, gave_up, has_expired, operations_since, publish_retrying, rebase,
+    rows_writable,
+};
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, compaction_plan};
-use crate::rollup::{RollupRefresh, rolled_back};
+use crate::ranges::FAR;
+use crate::rollup::{RollupRefresh, begin_record, first_record, rolled_back};
 use crate::table::Table;
 use crate::{Session, head, property, summary};
 
@@ -54,6 +59,14 @@ pub enum UpgradeStep {
         /// The format after: [`FORMAT_VERSION`].
         to: FormatVersion,
     },
+    /// Record how far retention dropped partitions of a table with rollups, by what these have, since Timelake 0.7.0
+    /// and older kept no record. Without it, a refresh could take a late reading for a bucket to compute again.
+    RecordDropped {
+        /// The partitions before this time (µs since the epoch) were dropped. `None`: none were.
+        before: Option<i64>,
+        /// Those of them that are there, since rows arrived for them later.
+        refilled: Vec<String>,
+    },
     /// Build the last-value index the table lacks (a time-series table written by another engine).
     BuildLastValueIndex,
     /// Rewrite unsorted or small files.
@@ -71,6 +84,16 @@ impl fmt::Display for UpgradeStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SetFormatVersion { from, to } => write!(f, "set table format {from} → {to}"),
+            Self::RecordDropped { before: None, .. } => f.write_str("record that retention dropped nothing"),
+            Self::RecordDropped { before: Some(before), refilled } => {
+                let time = chrono::DateTime::from_timestamp_micros(*before).map(|t| t.format("%Y-%m-%dT%H:%M:%SZ"));
+                let time = time.map_or_else(|| before.to_string(), |t| t.to_string());
+                write!(f, "record that retention dropped the partitions before {time}")?;
+                if !refilled.is_empty() {
+                    write!(f, ", also {}: rows arrived there later, fewer than rollups count", refilled.join(", "))?;
+                }
+                Ok(())
+            }
             Self::BuildLastValueIndex => f.write_str("build the last-value index"),
             Self::Compact { partitions, files } => {
                 write!(f, "rewrite {files} unsorted or small files in {partitions} partitions")
@@ -87,7 +110,7 @@ pub struct UpgradeReport {
     pub steps: Vec<UpgradeStep>,
     /// The version before the upgrade.
     pub version_before: u64,
-    /// The snapshot before the upgrade: pass it to [`Table::rollback`] to undo it.
+    /// The snapshot before the upgrade: [`Table::rollback`] to it brings back the table's rows and files.
     pub snapshot_before: Option<i64>,
     /// No snapshot expires before this time (milliseconds since the epoch), unless the upgrade
     /// had nothing to do.
@@ -97,7 +120,9 @@ pub struct UpgradeReport {
 impl Table {
     /// Brings the table to the current format ([`FORMAT_VERSION`]) and layout, without losing
     /// data: every step is a commit, and no snapshot expires for `opts.keep_snapshots`, so
-    /// [`Table::rollback`] to `report.snapshot_before` undoes it. Returns the new version.
+    /// [`Table::rollback`] to `report.snapshot_before` brings back the rows and files from before. The properties that
+    /// it set stay, such as the record of what retention dropped: that is true of the earlier snapshot, too. Returns
+    /// the new version.
     pub async fn upgrade(&self, opts: &UpgradeOptions) -> Result<(Table, UpgradeReport)> {
         let table = self.refresh().await?;
         rows_writable(&table)?;
@@ -130,12 +155,10 @@ impl Table {
             Ok((set, vec![]))
         })
         .await?;
-        for step in &report.steps {
-            table = match step {
-                UpgradeStep::BuildLastValueIndex => build_index(&table).await?,
-                UpgradeStep::Compact { .. } => compact(table).await?,
-                UpgradeStep::SetFormatVersion { .. } | UpgradeStep::WriteHead => table,
-            };
+        for step in std::mem::take(&mut report.steps) {
+            let (next, done) = take(table, step).await?;
+            table = next;
+            report.steps.extend(done);
         }
         if report.steps.contains(&UpgradeStep::WriteHead) {
             head::write(&table).await?;
@@ -149,18 +172,41 @@ impl Table {
     pub async fn rollback(&self, snapshot_id: i64) -> Result<Table> {
         Ok(publish_retrying(&self.refresh().await?, |base| {
             Box::pin(async move {
-                if base.metadata().snapshot_by_id(snapshot_id).is_none() {
-                    return Err(Error::NotFound(format!("{}: snapshot {snapshot_id}", base.name())));
-                }
+                let snapshot = base.metadata().snapshot_by_id(snapshot_id);
+                let snapshot =
+                    snapshot.ok_or_else(|| Error::NotFound(format!("{}: snapshot {snapshot_id}", base.name())))?;
                 let reference = SnapshotReference::new(snapshot_id, SnapshotRetention::branch(None, None, None));
                 let next = base.next_metadata().set_ref(MAIN_BRANCH, reference)?;
-                let metadata = next.set_properties(rolled_back(base, Some(snapshot_id)))?.build()?.metadata;
-                Ok(Some((metadata, None, ())))
+                let next = next.set_properties(rolled_back(base, Some(snapshot_id)))?;
+                let next = batch_ids::roll_back_state(base, next, snapshot)?;
+                Ok(Some((next.build()?.metadata, None, ())))
             })
         })
         .await?
         .0)
     }
+}
+
+/// Takes a planned `step`, but for the head's, which comes last. Returns the new version, and what was done. Others can
+/// have written since the plan: then the record holds something else, or there is nothing to record any more.
+async fn take(mut table: Table, step: UpgradeStep) -> Result<(Table, Option<UpgradeStep>)> {
+    match step {
+        UpgradeStep::RecordDropped { .. } => {
+            let mut refilled = vec![];
+            if let Some(recorded) = begin_record(&table).await? {
+                (table, refilled) = (recorded.table, recorded.refilled);
+            }
+            let record = table.contract().dropped_before.map(|end| {
+                let before = Some(end).filter(|end| *end > -FAR);
+                UpgradeStep::RecordDropped { before, refilled }
+            });
+            return Ok((table, record));
+        }
+        UpgradeStep::BuildLastValueIndex => table = build_index(&table).await?.0,
+        UpgradeStep::Compact { .. } => table = compact(table).await?,
+        UpgradeStep::SetFormatVersion { .. } | UpgradeStep::WriteHead => {}
+    }
+    Ok((table, Some(step)))
 }
 
 /// Compacts `table` until no run has more to merge (a group of more files than one merge takes is
@@ -170,6 +216,7 @@ async fn compact(mut table: Table) -> Result<Table> {
         let o = MaintainOptions {
             retention: false,
             rollups: RollupRefresh::Never,
+            index: false,
             expire: false,
             ..MaintainOptions::default()
         };
@@ -188,8 +235,11 @@ async fn plan(table: &Table, opts: &UpgradeOptions) -> Result<Vec<UpgradeStep>> 
     if c.format_version < FORMAT_VERSION {
         steps.push(UpgradeStep::SetFormatVersion { from: c.format_version, to: FORMAT_VERSION });
     }
-    let has_rows = |s: HashMap<String, String>| s.get(summary::TOTAL_RECORDS).is_none_or(|rows| rows != "0");
-    if c.is_time_series() && table.last_value_index().is_none() && table.summary().await?.is_some_and(has_rows) {
+    // Before the steps that change data: once a rollup is refreshed, it may not show any more what was dropped.
+    if let Some((before, refilled)) = first_record(table).await? {
+        steps.push(UpgradeStep::RecordDropped { before, refilled });
+    }
+    if lacks_index(table).await? {
         steps.push(UpgradeStep::BuildLastValueIndex);
     }
     if opts.compact {
@@ -209,22 +259,52 @@ async fn plan(table: &Table, opts: &UpgradeOptions) -> Result<Vec<UpgradeStep>> 
     Ok(steps)
 }
 
+/// Whether the last-value index has to be built from the data: the table has rows, and no index, as after a commit by
+/// another engine, or the file is gone. Appends start none then, as it would lack the series that aren't in them.
+pub(crate) async fn lacks_index(table: &Table) -> Result<bool> {
+    if !table.contract().is_time_series() {
+        return Ok(false);
+    }
+    if let Some(index) = table.last_value_index() {
+        return Ok(!table.lake().storage().exists(&index).await?);
+    }
+    let has_rows = |s: HashMap<String, String>| s.get(summary::TOTAL_RECORDS).is_none_or(|rows| rows != "0");
+    Ok(table.summary().await?.is_some_and(has_rows))
+}
+
 /// Builds the last-value index from the data and commits it. Rows that others append meanwhile are read as well, and
-/// everything once more if others took rows out.
-pub(crate) async fn build_index(table: &Table) -> Result<Table> {
+/// everything once more if others took rows out, or if files expired before they were read. After [`MAX_ATTEMPTS`] of
+/// these together it is an [`Error::Conflict`]. Returns the new version, and the bytes of data files read.
+pub(crate) async fn build_index(table: &Table) -> Result<(Table, u64)> {
     let mut table = table.clone();
-    let mut latest = newest_rows(&table).await?;
+    // The newest rows but for those of the files `unread`.
+    let (mut known, mut unread) = (None, table.clone());
+    let mut bytes = 0;
     for attempt in 1..=MAX_ATTEMPTS {
+        let rows = match newest_rows(&unread).await {
+            Ok((rows, read)) => {
+                bytes += read;
+                rows
+            }
+            Err(e) => {
+                let newest = has_expired(&table, e).await?;
+                table = rebase(&table, newest).await?;
+                (known, unread) = (None, table.clone());
+                back_off(attempt).await;
+                continue;
+            }
+        };
+        let latest = match known {
+            Some(known) => merge_latest(&table.schema(), table.contract(), &[known, rows.clone()])?.unwrap_or(rows),
+            None => rows,
+        };
         let newer = match commit_index(&table, latest.clone()).await? {
-            Outcome::Committed(table, _) => return Ok(table),
+            Outcome::Committed(table, _) => return Ok((table, bytes)),
             Outcome::Outdated(newer) => newer,
         };
-        latest = match appended_since(&table, &newer).await? {
-            Some(appended) => {
-                let parts = [latest, newest_rows(&appended).await?];
-                merge_latest(&newer.schema(), newer.contract(), &parts)?.unwrap_or(parts[0].clone())
-            }
-            None => newest_rows(&newer).await?,
+        (known, unread) = match appended_since(&table, &newer).await? {
+            Some(appended) => (Some(latest), appended),
+            None => (None, newer.clone()),
         };
         table = newer;
         back_off(attempt).await;
@@ -233,16 +313,17 @@ pub(crate) async fn build_index(table: &Table) -> Result<Table> {
 }
 
 /// The newest row of every series among the files of `table`, sorted as an index is. Of a row that was written twice it
-/// takes the later write, as appends and compaction do, also if queries on the table see both.
-async fn newest_rows(table: &Table) -> Result<RecordBatch> {
+/// takes the later write, as appends and compaction do, also if queries on the table see both. And the bytes read.
+async fn newest_rows(table: &Table) -> Result<(RecordBatch, u64)> {
     let Some(time_column) = &table.contract().time_column else {
         return Err(Error::invalid(format!("{} has no time column", table.name())));
     };
     let session = Session::new(table.lake().clone());
-    let rows = session.newest_rows(table.clone().deduplicated(), time_column)?.collect().await?;
+    let found = session.read_newest_rows(table.clone().without_index().deduplicated(), time_column).await?;
     let schema = table.schema();
-    let rows = rows.iter().map(|b| align_batch(b, &schema)).collect::<Result<Vec<_>, _>>()?;
-    Ok(latest_per_series(&schema, table.contract(), &rows)?.unwrap_or_else(|| RecordBatch::new_empty(schema)))
+    let rows = found.batches.iter().map(|b| align_batch(b, &schema)).collect::<Result<Vec<_>, _>>()?;
+    let latest = latest_per_series(&schema, table.contract(), &rows)?;
+    Ok((latest.unwrap_or_else(|| RecordBatch::new_empty(schema)), found.stats.scan.bytes_read))
 }
 
 /// `newer` with only the files that can have rows that `table` doesn't have. `None` if rows may be missing in it.

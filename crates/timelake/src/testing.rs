@@ -5,15 +5,21 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::ready;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use arrow::array::{Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
-use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use arrow::array::{AsArray, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit, TimestampMicrosecondType};
 use async_trait::async_trait;
 use bytes::Bytes;
+use datafusion::catalog::{CatalogProvider, MemTable, MemoryCatalogProvider, MemorySchemaProvider};
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
+use datafusion::physical_plan::{ExecutionPlan, collect};
+use datafusion::prelude::SessionConfig;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
@@ -26,19 +32,22 @@ use object_store::{
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use iceberg::spec::DataFileBuilder;
+use iceberg::spec::{DataFile, DataFileBuilder};
 use parquet::file::properties::WriterProperties;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 use serde_json::{Value, json};
 use timelake_format::file;
 use timelake_format::layout::{metadata_uri, metadata_version};
 use timelake_format::rows::{align_batch, sort_and_split, with_ingest_time};
 
 use crate::commit::{Change, commit};
-use crate::storage::{Storage, Uploads};
+use crate::storage::{CommitQueue, Storage, Uploads};
 use crate::write::{write_partition, writer_properties};
 use crate::{AppendOptions, Contract, Lake, Result, Session, Table, TableOptions};
 
 pub(crate) mod commits;
+pub(crate) mod waits;
 
 /// Which operation a [`Fault`] breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +180,7 @@ struct Gate {
 
 impl Gate {
     async fn pass(self, op: Op, path: &str) {
+        let _open = waits::Open::held(op, path);
         let _ = self.arrived.send((op, path.to_string()));
         let _ = self.release.await;
     }
@@ -198,15 +208,16 @@ async fn pass(gates: &Mutex<Vec<Gate>>, op: Op, path: &str) {
 /// Which paths a listing leaves out.
 type Hidden = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// An in-memory store with switchable faults, gates and latency, which counts the multipart
-/// uploads left open.
-#[derive(Default)]
+/// A store, in memory unless a test says otherwise, with switchable faults, gates and latency, which counts the
+/// multipart uploads left open.
 pub(crate) struct FaultyStore {
-    inner: Arc<InMemory>,
+    inner: Arc<dyn ObjectStore>,
+    /// The same, if it is in memory.
+    memory: Option<Arc<InMemory>>,
     requests: Arc<Mutex<Requests>>,
     faults: Arc<Mutex<Vec<Fault>>>,
     gates: Arc<Mutex<Vec<Gate>>>,
-    latency: Arc<Mutex<Duration>>,
+    latency: Arc<Latency>,
     open_uploads: Arc<AtomicUsize>,
     deleted: Arc<Mutex<Vec<String>>>,
     read: Arc<Mutex<Vec<String>>>,
@@ -222,7 +233,36 @@ impl fmt::Debug for FaultyStore {
     }
 }
 
+impl Default for FaultyStore {
+    fn default() -> Self {
+        Self::in_memory(InMemory::new())
+    }
+}
+
 impl FaultyStore {
+    /// The objects of `inner`, with no faults, and nothing counted.
+    pub(crate) fn on(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            memory: None,
+            requests: Arc::default(),
+            faults: Arc::default(),
+            gates: Arc::default(),
+            latency: Arc::default(),
+            open_uploads: Arc::default(),
+            deleted: Arc::default(),
+            read: Arc::default(),
+            hidden: Arc::default(),
+            no_e_tags: Arc::default(),
+            written: Arc::default(),
+        }
+    }
+
+    fn in_memory(objects: InMemory) -> Self {
+        let objects = Arc::new(objects);
+        Self { memory: Some(objects.clone()), ..Self::on(objects) }
+    }
+
     /// Every path a delete was asked for, in order (whether it existed or not).
     pub(crate) fn deleted(&self) -> Vec<String> {
         self.deleted.lock().unwrap_or_else(PoisonError::into_inner).clone()
@@ -257,11 +297,32 @@ impl FaultyStore {
     /// paused, a test's elapsed time divided by `latency` is the number of requests made one after
     /// another.
     pub(crate) fn set_latency(&self, latency: Duration) {
-        *self.latency.lock().unwrap_or_else(PoisonError::into_inner) = latency;
+        *self.latency.each.lock().unwrap_or_else(PoisonError::into_inner) = latency;
+        *self.latency.random.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Like [`Self::set_latency`], with between half and one and a half times `latency` for each request, and
+    /// with one round trip for a batch of deletes, as on S3.
+    pub(crate) fn set_uneven_latency(&self, latency: Duration) {
+        self.set_latency(latency);
+        self.latency.uneven.store(true, Ordering::SeqCst);
+    }
+
+    /// Delays every request by a time of its own below `most`, and one in ten by up to ten times as much: with Tokio's
+    /// clock paused, requests made at once get through in an order that `seed` decides.
+    pub(crate) fn set_random_latency(&self, most: Duration, seed: u64) {
+        self.set_latency(most);
+        let random = Some(StdRng::seed_from_u64(seed));
+        *self.latency.random.lock().unwrap_or_else(PoisonError::into_inner) = random;
+    }
+
+    /// Requests so far, where a batch of deletes is one.
+    pub(crate) fn round_trips(&self) -> usize {
+        self.latency.round_trips.load(Ordering::SeqCst)
     }
 
     async fn round_trip(&self) {
-        round_trip(&self.latency).await;
+        self.latency.round_trip().await;
     }
 
     pub(crate) fn fail(&self, op: Op, pattern: &str) {
@@ -321,9 +382,28 @@ impl FaultyStore {
         self.hidden.lock().unwrap_or_else(PoisonError::into_inner).extend(versions.into_iter().map(newer));
     }
 
-    /// A store with the same objects, no faults, and nothing counted.
+    /// A store with the same objects, no faults, and nothing counted. Only of one in memory.
     pub(crate) fn fork(&self) -> Arc<Self> {
-        Arc::new(Self { inner: Arc::new(self.inner.fork()), ..Self::default() })
+        Arc::new(Self::in_memory(self.memory.as_ref().expect("the objects are in memory").fork()))
+    }
+
+    /// The same store for processes that are closer to it, or farther away: their requests have a latency of their own,
+    /// none at first.
+    pub(crate) fn elsewhere(&self) -> Arc<Self> {
+        Arc::new(Self {
+            inner: self.inner.clone(),
+            memory: self.memory.clone(),
+            requests: self.requests.clone(),
+            faults: self.faults.clone(),
+            gates: self.gates.clone(),
+            latency: Arc::default(),
+            open_uploads: self.open_uploads.clone(),
+            deleted: self.deleted.clone(),
+            read: self.read.clone(),
+            hidden: self.hidden.clone(),
+            no_e_tags: self.no_e_tags.clone(),
+            written: self.written.clone(),
+        })
     }
 
     /// Every object path in the store.
@@ -352,10 +432,47 @@ impl FaultyStore {
     }
 }
 
-async fn round_trip(latency: &Mutex<Duration>) {
-    let latency = *latency.lock().unwrap_or_else(PoisonError::into_inner);
-    if !latency.is_zero() {
-        tokio::time::sleep(latency).await;
+/// How long requests take.
+#[derive(Debug, Default)]
+struct Latency {
+    each: Mutex<Duration>,
+    uneven: AtomicBool,
+    /// Where the part of it that a request takes comes from, if not all take as long.
+    random: Mutex<Option<StdRng>>,
+    round_trips: AtomicUsize,
+}
+
+impl Latency {
+    async fn round_trip(&self) {
+        self.round_trips.fetch_add(1, Ordering::SeqCst);
+        let latency = self.next();
+        if !latency.is_zero() {
+            tokio::time::sleep(latency).await;
+        }
+    }
+
+    fn next(&self) -> Duration {
+        let latency = *self.each.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(random) = &mut *self.random.lock().unwrap_or_else(PoisonError::into_inner) {
+            let most = if random.random_bool(0.1) { latency * 10 } else { latency };
+            return random.random_range(Duration::ZERO..most);
+        }
+        if self.uneven.load(Ordering::SeqCst) { latency.mul_f64(0.5 + rand::random::<f64>()) } else { latency }
+    }
+
+    /// The round trip of a batch of deletes. Tests that count with an even latency leave it out.
+    async fn deletes(&self) {
+        if self.uneven.load(Ordering::SeqCst) {
+            self.round_trip().await;
+        }
+    }
+
+    /// The time of a delete in a batch. With a random latency, each takes its own, so that others can come between them.
+    async fn delete(&self) {
+        let is_random = self.random.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+        if is_random {
+            self.round_trip().await;
+        }
     }
 }
 
@@ -383,7 +500,7 @@ struct FaultyUpload {
     inner: Box<dyn MultipartUpload>,
     path: Path,
     faults: Arc<Mutex<Vec<Fault>>>,
-    latency: Arc<Mutex<Duration>>,
+    latency: Arc<Latency>,
     open_uploads: Arc<AtomicUsize>,
     open: bool,
 }
@@ -406,7 +523,7 @@ impl MultipartUpload for FaultyUpload {
     }
 
     async fn complete(&mut self) -> object_store::Result<PutResult> {
-        round_trip(&self.latency).await;
+        self.latency.round_trip().await;
         check(&self.faults, Op::Complete, &self.path)?;
         let result = self.inner.complete().await?;
         self.close();
@@ -519,12 +636,13 @@ impl ObjectStore for FaultyStore {
     ) -> BoxStream<'static, object_store::Result<Path>> {
         let (deleted, faults) = (Arc::clone(&self.deleted), Arc::clone(&self.faults));
         let (requests, inner) = (Arc::clone(&self.requests), Arc::clone(&self.inner));
-        let gates = Arc::clone(&self.gates);
+        let (gates, latency) = (Arc::clone(&self.gates), Arc::clone(&self.latency));
         let delete = move |path: object_store::Result<Path>| {
-            let (deleted, faults) = (Arc::clone(&deleted), Arc::clone(&faults));
+            let (deleted, faults, latency) = (Arc::clone(&deleted), Arc::clone(&faults), Arc::clone(&latency));
             let (requests, inner, gates) = (Arc::clone(&requests), Arc::clone(&inner), Arc::clone(&gates));
             async move {
                 let path = path?;
+                latency.delete().await;
                 pass(&gates, Op::Delete, path.as_ref()).await;
                 deleted.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_string());
                 let fate = Requests::next(&requests, Op::Delete, path.as_ref()).await;
@@ -535,8 +653,10 @@ impl ObjectStore for FaultyStore {
                 if fate == Fate::Works { Ok(path) } else { Err(injected(path.as_ref())) }
             }
         };
+        let latency = Arc::clone(&self.latency);
+        let request = futures::stream::once(async move { latency.deletes().await });
         // As the `object_store` crate does it where each object takes a request of its own.
-        locations.map(delete).buffered(10).boxed()
+        request.filter_map(|()| async { None }).chain(locations.map(delete).buffered(10)).boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
@@ -547,7 +667,7 @@ impl ObjectStore for FaultyStore {
         let prefix = prefix.cloned().unwrap_or_default();
         // Lists when the request is through, not when it is made.
         futures::stream::once(async move {
-            round_trip(&latency).await;
+            latency.round_trip().await;
             pass(&gates, Op::List, prefix.as_ref()).await;
             if Requests::next(&requests, Op::List, prefix.as_ref()).await != Fate::Works {
                 return futures::stream::once(async { Err(injected("a listing")) }).boxed();
@@ -621,13 +741,66 @@ pub(crate) async fn append_without_index(table: &Table, batches: &[RecordBatch])
 
 /// Like [`append_without_index`], with the insertion time `micros`.
 pub(crate) async fn append_inserted_at(table: &Table, batches: &[RecordBatch], micros: i64) -> Table {
-    let props = writer_properties(table).unwrap();
     let uploads = Uploads::default();
+    let files = new_files(table, batches, micros, &uploads).await;
+    commit(table, Change::Append { files, latest: None, batch_ids: vec![] }, HashMap::new(), uploads).await.unwrap().0
+}
+
+/// Data files of `table` with `batches`, inserted at `micros`, that no commit has.
+pub(crate) async fn new_files(table: &Table, batches: &[RecordBatch], micros: i64, uploads: &Uploads) -> Vec<DataFile> {
+    let props = writer_properties(table).unwrap();
     let mut files = vec![];
     for (partition, batches) in sort_and_split(&table.schema(), table.contract(), batches, micros).unwrap() {
-        files.extend(write_partition(table, partition, batches, &props, &uploads).await.unwrap());
+        files.extend(write_partition(table, partition, batches, &props, uploads).await.unwrap());
     }
-    commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+    files
+}
+
+/// `config` for the sessions of tests: they read a file in parts, in eight partitions, and each partition reads its own.
+///
+/// Please keep all three. By default, only files of 10 MiB and more are read in parts, and no test has any. Partitions also
+/// take files from each other, and in a test, whose reads never wait, the first one has them all. So the rows of a query
+/// were in one partition, whatever its plan said, and tests didn't notice an operator that lost those of the others (#548),
+/// one that DataFusion refused for them (#556), or one that didn't bring them together.
+pub(crate) fn in_parts(config: SessionConfig) -> SessionConfig {
+    let mut config = config.with_target_partitions(8);
+    config.options_mut().optimizer.repartition_file_min_size = 0;
+    config.options_mut().execution.enable_file_stream_work_stealing = false;
+    config
+}
+
+/// `rows` readings of four series, in the order of the value and the time. Each row has a time of its own.
+pub(crate) fn readings(rows: i32) -> RecordBatch {
+    let mut readings: Vec<_> = (0..rows).map(|i| (T0 + i64::from(i), i, f64::from(i % 4))).collect();
+    readings.sort_by(|a, b| a.2.total_cmp(&b.2));
+    batch(&readings)
+}
+
+/// `rows` as the output of an operator with that many `partitions`, to which batches of a few rows go in turns.
+pub(crate) fn in_partitions(rows: &RecordBatch, partitions: usize) -> Arc<dyn ExecutionPlan> {
+    let mut parts = vec![vec![]; partitions];
+    for (i, first) in (0..rows.num_rows()).step_by(7).enumerate() {
+        parts[i % partitions].push(rows.slice(first, 7.min(rows.num_rows() - first)));
+    }
+    MemorySourceConfig::try_new_exec(&parts, rows.schema(), None).unwrap()
+}
+
+/// Asserts that `operator` returns each of `rows` once if they come from its inputs with fewer partitions than those it
+/// was made with, and with more. The optimizer changes that, and an operator can miss it.
+pub(crate) async fn assert_rows_once(operator: Arc<dyn ExecutionPlan>, rows: &RecordBatch) {
+    let times = |batches: &[RecordBatch]| {
+        let times = batches.iter().flat_map(|b| b["time"].as_primitive::<TimestampMicrosecondType>().values().to_vec());
+        let mut times: Vec<_> = times.collect();
+        times.sort_unstable();
+        times
+    };
+    let children = operator.children().len();
+    for partitions in [1, 2, 3, 5, 16] {
+        let inputs = (0..children).map(|_| in_partitions(rows, partitions)).collect();
+        let changed = replace_children_if_necessary(Arc::clone(&operator), inputs).unwrap();
+        let found = collect(changed, Arc::default()).await.unwrap();
+        assert!(times(&found) == times(std::slice::from_ref(rows)), "{}, {partitions} partitions", operator.name());
+    }
 }
 
 /// Appends rows as another Iceberg engine might: in the given order (unsorted, keys may repeat),
@@ -714,24 +887,30 @@ async fn append_as(table: &Table, partition: Option<i32>, batch: RecordBatch, an
         let bytes = rewrite(&storage.read(f.file_path()).await.unwrap());
         let size = bytes.len() as u64;
         storage.write(f.file_path(), bytes).await.unwrap();
-        let mut file = DataFileBuilder::default();
-        file.content(f.content_type())
-            .file_path(f.file_path().to_string())
-            .file_format(f.file_format())
-            .partition(f.partition().clone())
-            .partition_spec_id(spec_id)
-            .record_count(f.record_count())
-            .file_size_in_bytes(size)
-            .column_sizes(f.column_sizes().clone())
-            .value_counts(f.value_counts().clone())
-            .null_value_counts(f.null_value_counts().clone())
-            .nan_value_counts(f.nan_value_counts().clone())
-            .lower_bounds(f.lower_bounds().clone())
-            .upper_bounds(f.upper_bounds().clone());
+        let mut file = builder_of(&f);
+        file.partition_spec_id(spec_id).file_size_in_bytes(size);
         change(&mut file, table);
         files.push(file.build().unwrap());
     }
-    commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+    commit(table, Change::Append { files, latest: None, batch_ids: vec![] }, HashMap::new(), uploads).await.unwrap().0
+}
+
+/// A builder of the manifest entry of `f`, without its partitioning and its sort order.
+pub(crate) fn builder_of(f: &DataFile) -> DataFileBuilder {
+    let mut file = DataFileBuilder::default();
+    file.content(f.content_type())
+        .file_path(f.file_path().to_string())
+        .file_format(f.file_format())
+        .partition(f.partition().clone())
+        .record_count(f.record_count())
+        .file_size_in_bytes(f.file_size_in_bytes())
+        .column_sizes(f.column_sizes().clone())
+        .value_counts(f.value_counts().clone())
+        .null_value_counts(f.null_value_counts().clone())
+        .nan_value_counts(f.nan_value_counts().clone())
+        .lower_bounds(f.lower_bounds().clone())
+        .upper_bounds(f.upper_bounds().clone());
+    file
 }
 
 /// Commits table properties that nothing checks.
@@ -752,18 +931,45 @@ pub(crate) async fn change_metadata(table: &Table, change: impl FnOnce(&mut Valu
     storage.write(&uri(table.version() + 1), metadata.to_string().into()).await.unwrap();
 }
 
-/// Commits a schema made from the fields of `table`.
+/// Commits a schema made from the fields that `table` has now.
 pub(crate) async fn change_fields(table: &Table, change: impl FnOnce(&mut Vec<Value>)) {
     change_metadata(table, |metadata| {
-        let mut schema = metadata["schemas"].as_array().unwrap().last().unwrap().clone();
-        let id = schema["schema-id"].as_i64().unwrap() + 1;
+        let current = metadata["current-schema-id"].clone();
+        // They are written in any order.
+        let schemas = metadata["schemas"].as_array_mut().unwrap();
+        let mut schema = schemas.iter().find(|s| s["schema-id"] == current).unwrap().clone();
+        let id = schemas.iter().filter_map(|s| s["schema-id"].as_i64()).max().unwrap() + 1;
         schema["schema-id"] = json!(id);
         change(schema["fields"].as_array_mut().unwrap());
-        metadata["schemas"].as_array_mut().unwrap().push(schema);
+        schemas.push(schema);
         metadata["current-schema-id"] = json!(id);
         metadata["last-column-id"] = json!(100);
     })
     .await;
+}
+
+/// Waits for the next day (UTC) if the tests of this process began less than ten minutes before it. A test that counts
+/// days back from today could see two of them otherwise, and so could the engine. All tests together take less than
+/// that. To be called before a test asks for the time.
+pub(crate) async fn away_from_midnight() {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    static UNTIL: OnceLock<Option<i64>> = OnceLock::new();
+    let now = || chrono::Utc::now().timestamp_millis();
+    let until = UNTIL.get_or_init(|| {
+        let midnight = (now() / DAY_MS + 1) * DAY_MS;
+        let until = (midnight - now() < 10 * 60 * 1000).then_some(midnight)?;
+        // The test runner holds back what `eprintln!` prints.
+        let _ = writeln!(std::io::stderr(), "tests that count days wait until 00:00 UTC, since the day ends soon");
+        Some(until)
+    });
+    if let Some(left) = until.and_then(|until| u64::try_from(until - now()).ok()) {
+        tokio::time::sleep(Duration::from_millis(left + 1)).await;
+    }
+}
+
+/// How many runs a test has at a time if it has many: others work on this machine, too.
+pub(crate) fn half_of_the_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1))
 }
 
 /// A lake on a [`FaultyStore`].
@@ -776,6 +982,18 @@ pub(crate) fn faulty_lake() -> (Lake, Arc<FaultyStore>) {
 pub(crate) async fn answer(s: &Session, sql: &str) -> Result<String> {
     let rows = s.sql(sql).await?.collect().await?;
     Ok(arrow::util::pretty::pretty_format_batches(&rows)?.to_string())
+}
+
+/// Makes `rows` the table `memory.t.<name>` of `s`, which isn't one of the lake.
+pub(crate) fn memory_table(s: &Session, name: &str, rows: RecordBatch) {
+    let catalog = s.context().catalog("memory").unwrap_or_else(|| {
+        let catalog: Arc<dyn CatalogProvider> = Arc::new(MemoryCatalogProvider::new());
+        catalog.register_schema("t", Arc::new(MemorySchemaProvider::new())).unwrap();
+        s.context().register_catalog("memory", Arc::clone(&catalog));
+        catalog
+    });
+    let table = MemTable::try_new(rows.schema(), vec![vec![rows]]).unwrap();
+    catalog.schema("t").unwrap().register_table(name.to_string(), Arc::new(table)).unwrap();
 }
 
 /// A query's rows as a text table, from a session on an empty lake: for SQL over literal rows.
@@ -798,6 +1016,12 @@ pub(crate) fn reopen(store: &Arc<FaultyStore>) -> Lake {
 /// Like [`reopen`], across a network: a put of a version that has no clear answer is sent again.
 pub(crate) fn reopen_remote(store: &Arc<FaultyStore>) -> Lake {
     Lake::with_storage(Storage::from_store(store.clone(), "memory://test").into_remote(), "memory://test/wh")
+}
+
+/// Like [`reopen`], with `timelake_commit_queue=<queue>`.
+pub(crate) fn reopen_with_queue(store: &Arc<FaultyStore>, queue: CommitQueue) -> Lake {
+    let storage = Storage::from_store(store.clone(), "memory://test").queue_commits(queue);
+    Lake::with_storage(storage, "memory://test/wh")
 }
 
 /// Like [`reopen`], with `timelake_metadata_cache_bytes=<bytes>`.

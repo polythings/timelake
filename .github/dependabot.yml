@@ -5,6 +5,8 @@
 # A new version is proposed once it's 7 days old (security updates at once): most compromised releases are
 # found and pulled within days.
 #
+# The titles follow Conventional Commits (CONTRIBUTING.md, "Commits"): Dependabot adds the colon to the prefix.
+#
 # The lockfiles pin exact versions. Version ranges in pyproject.toml and package.json change only when a new version
 # falls outside them (increase-if-necessary), so the packages don't demand newer versions than they need.
 version: 2
@@ -15,6 +17,7 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }
+    commit-message: { prefix: "build(deps)" }
     cooldown: { default-days: 7 }
     groups:
       actions: { update-types: [minor, patch] }
@@ -22,6 +25,7 @@ updates:
   - package-ecosystem: cargo
     directories: [/, /crates/timelake-wasm, /bench/rust-reader]
     schedule: { interval: weekly }
+    commit-message: { prefix: "build(deps)" }
     cooldown: { default-days: 7 }
     groups:
       # The benchmark's reader pins both of its Vortex crates to one version, so they only move together.
@@ -49,6 +53,7 @@ updates:
   - package-ecosystem: rust-toolchain
     directories: [/, /crates/timelake-wasm]
     schedule: { interval: weekly }
+    commit-message: { prefix: "build(deps)" }
     cooldown: { default-days: 7 }
     groups:
       rust-toolchain: { patterns: ["*"] }
@@ -56,17 +61,19 @@ updates:
   - package-ecosystem: uv
     directory: /
     schedule: { interval: weekly }
+    commit-message: { prefix: "build(deps)" }
     versioning-strategy: increase-if-necessary
     cooldown: { default-days: 7 }
     groups:
       python: { update-types: [minor, patch] }
     ignore:
-      # Lance's DataFusion table provider (pylance 13) is built for DataFusion 54: move them together, by hand.
+      # Lance's DataFusion table provider (pylance 15) is built for DataFusion 55: move them together, by hand.
       - { dependency-name: "datafusion", update-types: [version-update:semver-major] }
 
   - package-ecosystem: bun
     directories: [/, /brand]
     schedule: { interval: weekly }
+    commit-message: { prefix: "build(deps)" }
     versioning-strategy: increase-if-necessary
     cooldown: { default-days: 7 }
     groups:
@@ -80,6 +87,7 @@ updates:
   - package-ecosystem: gomod
     directory: /bench/tools/s3proxy
     schedule: { interval: weekly }
+    commit-message: { prefix: "build(deps)" }
     cooldown: { default-days: 7 }
     groups:
       go: { update-types: [minor, patch] }

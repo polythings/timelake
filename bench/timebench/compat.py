@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 from timebench import BENCH, DATA, compat_changes, compat_retention, meta
 from timebench.compat_changes import SEQUENCE, Change, Columns, Readings
 from timebench.compat_retention import History
-from timebench.process import CheckError, Process, python, side_by_side
+from timebench.process import CheckError, Process, UnfinishedError, python, side_by_side
 from timebench.s3_memory import BUCKET, Bucket, Gate, Server
 
 if TYPE_CHECKING:
@@ -219,6 +219,8 @@ class Kind:
     """The width of the rollup's buckets."""
     history: int = 0
     """The same in seconds, if the rollup keeps the history that a retention of the table drops."""
+    late: Callable[[int], list[Row]] = compat_retention.late
+    """The rows of the step ``late``."""
     states: tuple[str, ...] = ()
     """Columns of the rollup that hold states: only a query of the table itself turns them into values."""
     since: tuple[int, ...] = ()
@@ -254,7 +256,12 @@ class Kind:
         return (row[self.time or ""], *(row[column] for column in self.series))
 
 
-WIDTHS = {"hour": ("1 hour", HOUR), "day": ("1 day", DAY), "week": ("7 days", 7 * DAY)}
+WIDTHS = {
+    "hour": ("1 hour", HOUR),
+    "day": ("1 day", DAY),
+    "36-hours": ("36 hours", compat_retention.ACROSS),
+    "week": ("7 days", 7 * DAY),
+}
 """The buckets of rollups that keep the history."""
 
 
@@ -273,6 +280,7 @@ def with_history(
         rollup="count(temp) AS n, sum(temp) AS total, min(temp) AS low, max(temp) AS high",
         bucket=bucket,
         history=seconds,
+        late=compat_retention.late_across if seconds == compat_retention.ACROSS else compat_retention.late,
         change=change(seconds) if change else None,
     )
 
@@ -312,6 +320,15 @@ KINDS = {
     "silent": Kind("a device that stops sending, and alarms on the first day", silent, READING | {"state": "string"}),
     "expiring": Kind("snapshots and metadata files expire after a few commits", properties=EXPIRING),
     "automatic": Kind("maintenance after every append that needs it", properties={"timelake.auto-maintain": "true"}),
+    "automatic-by-one": Kind(
+        "maintenance by one of the appends that need it, and other settings that 0.7.0 doesn't know",
+        properties={
+            "timelake.auto-maintain": "true",
+            "timelake.auto-maintain-by": "one-append",
+            "timelake.commit-timeout": "30s",
+        },
+        since=(0, 8, 0),
+    ),
     "rollup": Kind(
         "a daily rollup",
         rollup="count(temp) AS n, sum(temp) AS total, min(temp) AS low, max(temp) AS high, avg(temp) AS mean, "
@@ -776,8 +793,8 @@ ORDERS = {
 this version's command for that. ``append:before`` appends rows with the columns from before the change, and ``again``
 the ones that it deleted. ``upgrade``
 doesn't compact: in 0.7.0, that would write values into columns that got the name of theirs. ``cut`` sets the retention
-(``compat_retention.CUTS``), ``late`` appends a reading of a day that it drops, and ``backfill`` one of each of these
-days.
+(``compat_retention.CUTS``), ``late`` appends a reading of a day that it drops (``Kind.late``), and ``backfill`` one of
+each of these days.
 
 Only this version drops tables: 0.7.0 leaves nothing that tells its table from the next one of the name. What that leads
 to is in ``dropped-unmarked`` and ``dropped-expired``. There, ``tidy`` deletes the metadata files of the dropped table,
@@ -1115,6 +1132,11 @@ def other_values(got: list[Row], want: list[Row]) -> bool:
     return a == b
 
 
+def with_unnoticed(got: list[Row], want: list[Row]) -> bool:
+    """Whether an answer has all rows that it should have, and one more for each bucket that nothing kept out."""
+    return not difference(got, want + compat_retention.unnoticed())
+
+
 def never(_got: list[Row], _want: list[Row]) -> bool:
     """No wrong answer: only errors come from it."""
     return False
@@ -1122,10 +1144,8 @@ def never(_got: list[Row], _want: list[Row]) -> bool:
 
 CLIENT = "check (rows|latest)"
 """What the TypeScript client is asked."""
-DROPPED = "(check (days|lowest|rollup)|rollup files)"
-"""Where rows of a day show that the table no longer has."""
-RETAINED = "kept-(late|longer|removed)"
-"""The orders in which that day comes back, with a reading, before this version has maintained the table."""
+UNRECORDED = "unrecorded, "
+"""Before a step of this version that comes before its first maintenance or upgrade of the table."""
 LATE = "dropped-(behind|unmarked|expired)"
 """The orders in which 0.7.0 writes to a table that was dropped."""
 ONLY_ROWS = "appended|deleted|corrected|rolled|rewritten"
@@ -1138,8 +1158,6 @@ GONE = "not found|HTTP 404|no version of the table"
 """What an error says about a file that was deleted."""
 REFUSED = "(ValueError|RuntimeError: External error: invalid): column .* can't be written to the table's"
 """What this version says if it can't convert a column."""
-OUTDATED = r"RuntimeError: (Schema error: No field named|Error during planning: .* changed while the query was planned)"
-"""What a process says that has planned a query with an older version of the table."""
 
 
 @dataclass(frozen=True)
@@ -1311,7 +1329,6 @@ KNOWN = (
         release=(0, 7, 0),
         lasting=True,
     ),
-    Known(369, "a running process misses new names", "main$", "", "changed", never, says=OUTDATED),
     Known(
         372,
         "a map's keys as JSON",
@@ -1322,7 +1339,28 @@ KNOWN = (
         says=f".*{NO_KEYS}",
         release=(0, 7, 0),
     ),
-    Known(370, "a late reading for a dropped day", "main$", "history", DROPPED, as_many, orders=RETAINED),
+    Known(
+        370,
+        "a late reading for a dropped day",
+        "main$",
+        "history-(day|hour|36-hours)$",
+        f"{UNRECORDED}check (days|lowest|rollup$)",  # the first maintenance ends it, and the rollup itself is right
+        as_many,
+        orders="kept-late$",
+        release=(0, 7, 0),
+        lasting=True,
+    ),
+    Known(
+        370,
+        "a drop by the last release after the record",
+        "main$",
+        "history-36-hours$",
+        "rollup files after maintain",
+        with_unnoticed,
+        orders="kept-shorter$",
+        release=(0, 7, 0),
+        lasting=True,
+    ),
 )
 """What is known to go wrong.
 
@@ -1413,6 +1451,8 @@ class Case:
         tells there which is newer."""
         self.unrecorded = False
         """Whether partitions can have been dropped by a version that doesn't record it: the last release."""
+        self.looked = False
+        """Whether this version has created, maintained, or upgraded the table: from then on, there is a record."""
         self.cut = "long"
         """Up to where the retention drops partitions (``compat_retention.CUTS``)."""
         self.either: dict[tuple[Any, ...], list[Row]] = {}
@@ -1438,6 +1478,7 @@ class Case:
         """Does what the order says, until a write fails."""
         began = time.monotonic()
         self.cases.bucket.restore({})
+        self.cases.gate.reset()  # it keeps every request with its body until then
         self.cases.use(self.result.head)
         for line in ORDERS[self.result.order]:
             who, steps = line.split(": ")
@@ -1506,7 +1547,7 @@ class Case:
         appended = {
             "append": self.kind.rows,
             "again": lambda _: self.deleted,
-            "late": compat_retention.late,
+            "late": self.kind.late,
             "backfill": compat_retention.backfill,
         }
         rows, self.parts = appended[command](self.parts), self.parts + 1
@@ -1520,6 +1561,7 @@ class Case:
     def done(self, who: str, step: str, rows: list[Row]) -> None:
         """What a step that worked makes of the table."""
         self.held[who] = self.names  # a process that has written holds the newest version
+        self.looked = self.looked or (who == "main" and step in ("create", "maintain", "upgrade"))
         if rows:
             if self.kind.change and step == "append:before":
                 rows = [self.kind.change.before(row) for row in rows]
@@ -1739,6 +1781,8 @@ class Case:
         phase = self.phase
         if phase and self.dropped and who.endswith("client"):
             phase = "hinted, " if self.hinted() else "hidden, "
+        if self.history and not phase and who.startswith("main") and not self.looked:
+            phase = UNRECORDED
         problem = Problem(who, phase + step, what[:300], answers=answers)
         known = next((k for k in KNOWN if k.explains(self.result, problem, self.cases.version)), None)
         problem.issue, problem.answers = known.issue if known else 0, None
@@ -1948,17 +1992,23 @@ def main(options: Options, out: Path | None = None) -> bool:
     print(f"main {meta.build(meta.library(options.engine))}")
     if options.release:
         print(f"release {options.version} {meta.build(meta.library(options.release / 'python'))}")
-    for kind, done in run(options):
-        results += done
-        wrong = sum(bool(r.wrong) for r in done)
-        checks, seconds = sum(r.checks for r in done), sum(r.seconds for r in done)
-        print(f"{kind:16} {len(done):3} cases, {checks:5} answers, {wrong} wrong, in {seconds:.0f} s", flush=True)
+    unfinished: dict[str, str] = {}
+    try:
+        for kind, done in run(options):
+            results += done
+            wrong = sum(bool(r.wrong) for r in done)
+            checks, seconds = sum(r.checks for r in done), sum(r.seconds for r in done)
+            print(f"{kind:16} {len(done):3} cases, {checks:5} answers, {wrong} wrong, in {seconds:.0f} s", flush=True)
+    except UnfinishedError as e:
+        unfinished = e.groups
     if out:
         out.write_text("".join(json.dumps(asdict(r)) + "\n" for r in results))
     wrong, known = sum(bool(r.wrong) for r in results), sum(len(r.problems) > len(r.wrong) for r in results)
     ran = f"{len(results)} cases, {wrong} wrong, {known} with a known issue, in {time.monotonic() - began:.0f} s"
     print(f"\n{summary(results)}\n\n{ran}")
-    fixed = gone(results) if options.complete else []
+    for kind, why in unfinished.items():
+        print(f"NOT FINISHED {kind}: {why}")
+    fixed = gone(results) if options.complete and not unfinished else []
     for k in fixed:
         print(f"#{k.issue} ({k.about}) no longer shows: if it is fixed, take it out of KNOWN, or give it a release")
-    return bool(results) and not wrong and not fixed
+    return bool(results) and not (wrong or fixed or unfinished)

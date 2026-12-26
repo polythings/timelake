@@ -10,13 +10,17 @@ use timelake::arrow::array::{Array, ArrayRef, RecordBatch, StringArray};
 use timelake::arrow::compute::concat_batches;
 use timelake::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use timelake::datafusion::prelude::SessionContext;
-use timelake::{AppendOptions, AppendResult, Chunk, Contract, Lake, Table, TableOptions};
+use timelake::text::{Misfit, is_read_as, parse};
+use timelake::{
+    AppendOptions, AppendResult, BatchId, Chunk, Contract, Error, INDEX_DELETED, Lake, MaintainReport, Table,
+    TableOptions, format_duration,
+};
 
 use crate::ahead::{Ahead, Limits};
 use crate::files::{self, Input};
 use crate::info::megabytes;
 use crate::parse_kv;
-use crate::text::{self, Misfit};
+use crate::text;
 
 /// How many rows of a CSV file its columns' types are guessed from.
 const ROWS_TO_GUESS_FROM: usize = 1_000;
@@ -141,7 +145,7 @@ fn first(values: &StringArray, is_so: impl Fn(&str) -> bool) -> Option<usize> {
 
 /// Whether each value stays what it is as type `to`.
 fn is_kept(values: &StringArray, to: &DataType) -> Result<bool> {
-    Ok(first(values, |value| !text::is_plain(value, to)).is_none() && text::parse(values, to)?.is_ok())
+    Ok(first(values, |value| !text::is_plain(value, to)).is_none() && parse(values, to)?.is_ok())
 }
 
 /// How to append.
@@ -241,11 +245,15 @@ impl Converter {
             {
                 bail!(misfit(row, &unlike_guess(to.data_type())));
             }
-            let parsed = text::parse(&values, to.data_type())?.map_err(|Misfit(row)| {
-                let changed =
-                    || format!("can't be stored as {}, the table's type, without changing it", to.data_type());
-                anyhow!(misfit(row, &if self.is_guessed { unlike_guess(to.data_type()) } else { changed() }))
-            })?;
+            let parsed = if is_read_as(to.data_type()) {
+                parse(&values, to.data_type())?.map_err(|Misfit(row)| {
+                    let changed =
+                        || format!("can't be stored as {}, the table's type, without changing it", to.data_type());
+                    anyhow!(misfit(row, &if self.is_guessed { unlike_guess(to.data_type()) } else { changed() }))
+                })?
+            } else {
+                Arc::new(values.clone())
+            };
             if to.data_type().is_numeric()
                 && let Some(row) = first(&values, text::begins_with_zero)
             {
@@ -295,6 +303,8 @@ struct Loader<'a> {
     commits: usize,
     duplicates: usize,
     rows: usize,
+    /// Rows that the table's retention dropped after these commits.
+    dropped: u64,
 }
 
 impl<'a> Loader<'a> {
@@ -322,6 +332,7 @@ impl<'a> Loader<'a> {
             commits: 0,
             duplicates: 0,
             rows: 0,
+            dropped: 0,
         })
     }
 
@@ -408,16 +419,19 @@ impl<'a> Loader<'a> {
         let id = self.args.batch_id.as_ref().map(|b| format!("{b}-{}", self.appends));
         let part = self.part();
         let opts = AppendOptions {
-            batch_id: id.clone(),
+            // The table knows ids for longer than the snapshot that says which rows a commit has.
+            batch_ids: id.iter().flat_map(|id| [id.clone(), format!("{id}: {part}")]).map(BatchId::from).collect(),
             maintain: self.args.no_maintain.then_some(false),
             properties: id.iter().map(|_| (LOAD_PART.to_owned(), part.clone())).collect(),
+            ..AppendOptions::default()
         };
         let batches = std::mem::take(&mut self.pending);
-        let (table, r) = table.append(&batches, opts).await?;
-        if let Some(id) = id.filter(|_| r.commit.duplicate) {
-            check_part(&table, &id, &part)?;
-        }
+        let (table, r) = match (table.append(&batches, opts).await, id) {
+            (Err(Error::BatchesKnown(_)), Some(id)) => return Err(has_other_rows(&table, &id, &part).await),
+            (appended, _) => appended?,
+        };
         self.report(&r);
+        self.dropped += r.maintenance.as_ref().map_or(0, rows_dropped);
         self.destination = Destination::Table(Box::new(table));
         self.appends += 1;
         self.earlier_rows += self.pending_rows;
@@ -452,9 +466,13 @@ impl<'a> Loader<'a> {
             Some(Err(e)) => format!(", maintenance failed (the append is committed): {e}"),
             None => String::new(),
         };
+        let dropped = match r.maintenance.as_ref().map_or(0, rows_dropped) {
+            0 => String::new(),
+            n => format!(", dropped {n} rows past the retention"),
+        };
         let duplicate = if r.commit.duplicate { " (duplicate batch, skipped)" } else { "" };
         eprintln!(
-            "  commit {}: {} rows, {} files, {:.1} MB, commit {:.0} ms{maintenance}{duplicate} [{:.1}s]",
+            "  commit {}: {} rows, {} files, {:.1} MB, commit {:.0} ms{maintenance}{dropped}{duplicate} [{:.1}s]",
             self.appends,
             r.rows,
             r.files,
@@ -462,6 +480,9 @@ impl<'a> Loader<'a> {
             r.commit.duration.as_secs_f64() * 1000.0,
             self.started.elapsed().as_secs_f64()
         );
+        if r.commit.index_deleted {
+            eprintln!("Warning: {INDEX_DELETED}");
+        }
     }
 
     fn summary(&self, table: &Table) {
@@ -479,32 +500,48 @@ impl<'a> Loader<'a> {
             self.rows as f64 / secs,
             table.version()
         );
+        if self.dropped > 0 {
+            let retention = table.contract().retention.map_or_else(|| "off now".to_owned(), format_duration);
+            eprintln!(
+                "{name}: the table's `retention` ({retention}) dropped {} rows that are older. To load rows that old, make it \
+                 longer first (timelake alter {name} --set retention=<duration>) or turn it off (--unset retention)",
+                self.dropped,
+                name = table.name(),
+            );
+        }
     }
 }
 
-/// Errs if the commit with batch `id` has other rows than this `part` of the load, which would then be lost.
-fn check_part(table: &Table, id: &str, part: &str) -> Result<()> {
-    let metadata = table.metadata();
-    let mut history = std::iter::successors(metadata.current_snapshot(), |snapshot| {
-        metadata.snapshot_by_id(snapshot.parent_snapshot_id()?)
-    });
-    let there = history.find_map(|snapshot| {
-        let summary = &snapshot.summary().additional_properties;
-        (summary.get(timelake::summary::BATCH_ID).map(String::as_str) == Some(id)).then(|| summary.get(LOAD_PART))
-    });
-    let there = there.flatten();
-    if there.is_some_and(|there| there == part) {
-        return Ok(());
+/// How many rows retention dropped in a run of maintenance, also if it couldn't refresh a rollup.
+fn rows_dropped(maintenance: &timelake::Result<MaintainReport>) -> u64 {
+    match maintenance {
+        Ok(report) => report.rows_dropped,
+        Err(Error::RollupNotRefreshed { report, .. }) => report.rows_dropped,
+        Err(_) => 0,
     }
-    let there = there.map_or("doesn't say which rows it has", String::as_str);
+}
+
+/// The error for a commit with the batch `id` that has other rows than this `part` of the load, which would be lost if it
+/// was skipped.
+async fn has_other_rows(table: &Table, id: &str, part: &str) -> anyhow::Error {
+    let there = rows_there(table, id).await.ok().flatten();
+    let there = there.unwrap_or_else(|| "nothing says which rows it has".to_owned());
     let way_out = if table.contract().dedup {
         "load again under a new --batch-id"
     } else {
         "load into a new table, since this one has dedup off and would keep both"
     };
-    bail!(
+    anyhow!(
         "batch {id:?} is in the table with other rows, so skipping it would lose some ({there}; now {part}): {way_out}"
     )
+}
+
+/// Which rows of a load the commit with the batch `id` has, if its snapshot is still there and says so.
+async fn rows_there(table: &Table, id: &str) -> timelake::Result<Option<String>> {
+    let table = table.refresh().await?;
+    let snapshot = table.find_batches(&[id.to_owned()]).await?.remove(id).flatten();
+    let snapshot = snapshot.and_then(|id| table.metadata().snapshot_by_id(id));
+    Ok(snapshot.and_then(|snapshot| snapshot.summary().additional_properties.get(LOAD_PART).cloned()))
 }
 
 #[cfg(test)]
@@ -542,7 +579,7 @@ mod tests {
         let mut state = String::new();
         for commit in commits {
             let summary = &commit.summary().additional_properties;
-            writeln!(state, "{} {}", summary[timelake::summary::BATCH_ID], summary[LOAD_PART]).unwrap();
+            writeln!(state, "{}", summary[LOAD_PART]).unwrap();
         }
         let sql = "SELECT count(*), min(value), max(value), sum(value) FROM a.b";
         let rows = timelake::Session::new(lake).sql(sql).await.unwrap().collect().await.unwrap();
@@ -559,7 +596,7 @@ mod tests {
     async fn a_load_that_fails_leaves_the_same_as_with_one_batch_at_a_time() {
         let one_by_one = load_until_error(Limits { batches: 1, ..Limits::default() }).await;
         assert!(one_by_one.0.contains("readings.csv, row 35000: column \"value\": \"broken\""), "{}", one_by_one.0);
-        assert_eq!(one_by_one.1.matches("load-").count(), 3, "{}", one_by_one.1);
+        assert_eq!(one_by_one.1.matches("rows ").count(), 3, "{}", one_by_one.1);
         for _ in 0..5 {
             assert_eq!(load_until_error(Limits::default()).await, one_by_one);
         }

@@ -7,28 +7,33 @@ mod types;
 use axum::Json;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{Method, StatusCode, Uri};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use timelake::{Lake, TableName};
 
-use self::answer::{Answer, NoContent, Read, json};
+use self::answer::{Answer, Failure, NoContent, Read, has_tag, json, not_modified};
 use self::types::{
-    CommitTable, CommitTransaction, Config, ConfigQuery, ErrorBody, ListNamespaces, ListTables, LoadQuery, LoadTable,
-    Namespace, NamespaceProperties, NamespacesQuery, table_name,
+    CommitTable, CommitTransaction, Config, ConfigQuery, CreateNamespace, CreateTable, DropQuery, ErrorBody,
+    ListNamespaces, ListTables, LoadQuery, LoadTable, Namespace, NamespaceProperties, NamespacesQuery, table_name,
 };
 use crate::catalog::Catalog;
 use crate::error::Error;
 
 /// What a client is told that it can call (`GET /v1/config`): the rest of the API isn't there, and a client that reads
 /// this won't try it.
-const ENDPOINTS: [&str; 8] = [
+const ENDPOINTS: [&str; 12] = [
     "GET /v1/{prefix}/namespaces",
+    "POST /v1/{prefix}/namespaces",
     "GET /v1/{prefix}/namespaces/{namespace}",
     "HEAD /v1/{prefix}/namespaces/{namespace}",
+    "DELETE /v1/{prefix}/namespaces/{namespace}",
     "GET /v1/{prefix}/namespaces/{namespace}/tables",
+    "POST /v1/{prefix}/namespaces/{namespace}/tables",
     "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
     "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
     "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+    "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}",
     "POST /v1/{prefix}/transactions/commit",
 ];
 
@@ -44,10 +49,13 @@ pub(crate) const MAX_REQUEST_BYTES: usize = 8 << 20;
 pub fn router(catalog: Catalog) -> Router {
     Router::new()
         .route("/v1/config", get(config))
-        .route("/v1/namespaces", get(list_namespaces))
-        .route("/v1/namespaces/{namespace}", get(load_namespace).head(namespace_exists))
-        .route("/v1/namespaces/{namespace}/tables", get(list_tables))
-        .route("/v1/namespaces/{namespace}/tables/{table}", get(load_table).head(table_exists).post(commit))
+        .route("/v1/namespaces", get(list_namespaces).post(create_namespace))
+        .route("/v1/namespaces/{namespace}", get(load_namespace).head(namespace_exists).delete(drop_namespace))
+        .route("/v1/namespaces/{namespace}/tables", get(list_tables).post(create_table))
+        .route(
+            "/v1/namespaces/{namespace}/tables/{table}",
+            get(load_table).head(table_exists).post(commit).delete(drop_table),
+        )
         .route("/v1/transactions/commit", post(commit_transaction))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .fallback(unsupported)
@@ -79,7 +87,7 @@ async fn list_namespaces(
     let namespaces = match query.parent.filter(|parent| !parent.is_empty()) {
         None => catalog.namespaces().await?,
         // Namespaces have one level, so there are none in one.
-        Some(parent) => catalog.check_namespace(&parent).await.map(|()| vec![])?,
+        Some(parent) => catalog.namespace(&parent).await.map(|_| vec![])?,
     };
     json(ListNamespaces::of(namespaces))
 }
@@ -88,17 +96,43 @@ async fn load_namespace(
     State(catalog): State<Catalog>,
     Read(Path(namespace)): Read<Path<String>>,
 ) -> Answer<NamespaceProperties> {
-    catalog.check_namespace(&namespace).await?;
-    json(NamespaceProperties::of(Namespace::of(namespace)))
+    let properties = catalog.namespace(&namespace).await?;
+    json(NamespaceProperties { namespace: Namespace::of(namespace), properties })
+}
+
+async fn create_namespace(
+    State(catalog): State<Catalog>,
+    Read(Json(new)): Read<Json<CreateNamespace>>,
+) -> Answer<NamespaceProperties> {
+    catalog.create_namespace(&new.namespace.path(), new.properties.clone()).await?;
+    json(NamespaceProperties { namespace: new.namespace, properties: new.properties })
+}
+
+async fn drop_namespace(State(catalog): State<Catalog>, Read(Path(namespace)): Read<Path<String>>) -> NoContent {
+    catalog.drop_namespace(&namespace).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn namespace_exists(State(catalog): State<Catalog>, Read(Path(namespace)): Read<Path<String>>) -> NoContent {
-    catalog.check_namespace(&namespace).await?;
+    catalog.namespace(&namespace).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_tables(State(catalog): State<Catalog>, Read(Path(namespace)): Read<Path<String>>) -> Answer<ListTables> {
     json(ListTables::of(&catalog.tables(&namespace).await?))
+}
+
+async fn create_table(
+    State(catalog): State<Catalog>,
+    Read(Path(namespace)): Read<Path<String>>,
+    Read(Json(new)): Read<Json<CreateTable>>,
+) -> Result<LoadTable, Failure> {
+    let (name, new, stage) = new.in_namespace(&namespace)?;
+    Ok(if stage {
+        LoadTable::staged(&catalog.stage_table(&name, new).await?)?
+    } else {
+        LoadTable::of(&catalog.create_table(&name, new).await?, LoadQuery::default())?
+    })
 }
 
 /// The table that a path names.
@@ -112,8 +146,11 @@ async fn load_table(
     State(catalog): State<Catalog>,
     path: InPath,
     Read(Query(query)): Read<Query<LoadQuery>>,
-) -> Answer<LoadTable> {
-    json(LoadTable::of(&catalog.table(&in_path(path)?).await?, query)?)
+    headers: HeaderMap,
+) -> Result<Response, Failure> {
+    let table = catalog.table(&in_path(path)?).await?;
+    let tag = query.tag(&table);
+    Ok(if has_tag(&headers, &tag) { not_modified(&tag) } else { LoadTable::of(&table, query)?.into_response() })
 }
 
 async fn table_exists(State(catalog): State<Catalog>, path: InPath) -> NoContent {
@@ -121,13 +158,22 @@ async fn table_exists(State(catalog): State<Catalog>, path: InPath) -> NoContent
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn drop_table(
+    State(catalog): State<Catalog>,
+    path: InPath,
+    Read(Query(query)): Read<Query<DropQuery>>,
+) -> NoContent {
+    catalog.drop_table(&in_path(path)?, query.purge_requested).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn commit(
     State(catalog): State<Catalog>,
     path: InPath,
     Read(Json(change)): Read<Json<CommitTable>>,
-) -> Answer<LoadTable> {
+) -> Result<LoadTable, Failure> {
     let name = in_path(path)?;
-    json(LoadTable::of(&catalog.commit(&name, change.commit()).await?, LoadQuery::default())?)
+    Ok(LoadTable::of(&catalog.commit(&name, change.commit()).await?, LoadQuery::default())?)
 }
 
 async fn commit_transaction(

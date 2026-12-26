@@ -4,21 +4,27 @@
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
+mod cache;
 mod commits;
 mod contract;
+mod creates;
+mod drops;
+mod expiry;
 mod foreign;
 mod races;
 mod read;
 mod service;
 mod spec;
+mod staged;
 mod store;
+mod twice;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request};
+use axum::http::{HeaderMap, Method, Request};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -42,7 +48,11 @@ struct Client {
 
 impl Client {
     fn new(lake: Lake) -> Self {
-        Self { app: router(Catalog::new(lake)) }
+        Self::of(Catalog::new(lake))
+    }
+
+    fn of(catalog: Catalog) -> Self {
+        Self { app: router(catalog) }
     }
 
     /// The status and JSON answer (`null` without one).
@@ -51,13 +61,20 @@ impl Client {
     }
 
     async fn send(&self, method: Method, path: &str, body: Body) -> (u16, Value) {
-        let request = Request::builder().method(method.clone()).uri(path).body(body).unwrap();
+        let (status, _, answer) = self.send_with(method, path, HeaderMap::new(), body).await;
+        (status, answer)
+    }
+
+    /// The status, headers, and JSON answer to a request with `headers`.
+    async fn send_with(&self, method: Method, path: &str, headers: HeaderMap, body: Body) -> (u16, HeaderMap, Value) {
+        let mut request = Request::builder().method(method.clone()).uri(path).body(body).unwrap();
+        *request.headers_mut() = headers;
         let response = self.app.clone().oneshot(request).await.unwrap();
-        let status = response.status().as_u16();
+        let (status, headers) = (response.status().as_u16(), response.headers().clone());
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let answer = if bytes.is_empty() { Value::Null } else { serde_json::from_slice(&bytes).unwrap() };
         spec::check(&method, path, status, &answer);
-        (status, answer)
+        (status, headers, answer)
     }
 
     async fn get(&self, path: &str) -> (u16, Value) {
@@ -66,6 +83,10 @@ impl Client {
 
     async fn post(&self, path: &str, body: &Value) -> (u16, Value) {
         self.send(Method::POST, path, Body::from(body.to_string())).await
+    }
+
+    async fn delete(&self, path: &str) -> (u16, Value) {
+        self.call(Method::DELETE, path).await
     }
 
     async fn head(&self, path: &str) -> u16 {

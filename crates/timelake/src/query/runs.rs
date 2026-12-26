@@ -9,16 +9,22 @@
 //! flatline aggregates ([`super::flatline`]) are run aggregates; each gives its run, how it reads
 //! its input, and how it writes its state and result.
 
+use std::any::Any;
 use std::fmt::Debug;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use arrow::array::ArrayRef;
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::common::{DFSchema, exec_err};
 use datafusion::error::Result as DfResult;
-use datafusion::logical_expr::ExprSchemable;
 use datafusion::logical_expr::expr::AggregateFunction;
+use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
+use datafusion::logical_expr::utils::format_state_name;
+use datafusion::logical_expr::{
+    Accumulator, AggregateUDF, AggregateUDFImpl, ExprSchemable, GroupsAccumulator, Signature, Volatility,
+};
 use datafusion::prelude::Expr;
-use timelake_format::rollup::FunctionFamily;
 
 use super::groups::{Fold, GroupState};
 use super::rollup::unalias;
@@ -134,13 +140,156 @@ impl<A: RunAggregate> Fold for A {
     }
 }
 
-/// Whether `e` is a run aggregate over readings (its first argument a time), not over states
-/// (whose runs say where they are in time), in a plan whose input has `schema`.
-pub(crate) fn over_readings(e: &Expr, schema: &DFSchema) -> bool {
-    let Expr::AggregateFunction(AggregateFunction { func, params }) = unalias(e) else { return false };
-    let name = func.name();
-    let runs = super::signal::Output::of(name).is_some()
-        || super::gaps::Output::of(name).is_some()
-        || super::flatline::Output::of(name).is_some();
-    runs && params.args.first().is_some_and(|t| matches!(t.get_type(schema), Ok(DataType::Timestamp(..))))
+/// A SQL function over runs: it takes `(time, …)` readings, or states and what joining them needs.
+pub(super) trait RunFunction: Debug + Send + Sync + 'static {
+    /// The types it takes the arguments `given` as.
+    fn coerce_types(&self, given: &[DataType]) -> DfResult<Vec<DataType>>;
+    fn return_type(&self) -> DataType;
+    /// The type of a group's runs in a column.
+    fn state_type(&self) -> DataType;
+    /// The accumulator of one group for the call `args`.
+    fn one_group(&self, args: &AccumulatorArgs<'_>) -> DfResult<Box<dyn Accumulator>>;
+    /// The accumulator of all groups for the call `args`.
+    fn all_groups(&self, args: &AccumulatorArgs<'_>) -> DfResult<Box<dyn GroupsAccumulator>>;
+}
+
+/// The SQL function `name`, whose readings the planner brings into the order of their time ([`over_readings`]).
+pub(super) fn udaf(name: &'static str, function: impl RunFunction) -> AggregateUDF {
+    let signature = Signature::user_defined(Volatility::Immutable);
+    AggregateUDF::from(RunUdaf { name, function: Box::new(function), signature })
+}
+
+/// The aggregate of any [`RunFunction`]. A function made as this type is one that needs its readings in the order of
+/// their time: the type is the mark.
+#[derive(Debug)]
+struct RunUdaf {
+    name: &'static str,
+    function: Box<dyn RunFunction>,
+    signature: Signature,
+}
+
+impl PartialEq for RunUdaf {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Eq for RunUdaf {}
+
+impl Hash for RunUdaf {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+    }
+}
+
+impl AggregateUDFImpl for RunUdaf {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn coerce_types(&self, arg_types: &[DataType]) -> DfResult<Vec<DataType>> {
+        self.function.coerce_types(arg_types)
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DfResult<DataType> {
+        Ok(self.function.return_type())
+    }
+
+    fn state_fields(&self, args: StateFieldsArgs<'_>) -> DfResult<Vec<FieldRef>> {
+        Ok(vec![Arc::new(Field::new(format_state_name(args.name, "runs"), self.function.state_type(), true))])
+    }
+
+    fn accumulator(&self, args: AccumulatorArgs<'_>) -> DfResult<Box<dyn Accumulator>> {
+        self.function.one_group(&args)
+    }
+
+    fn groups_accumulator_supported(&self, _args: AccumulatorArgs<'_>) -> bool {
+        true
+    }
+
+    fn create_groups_accumulator(&self, args: AccumulatorArgs<'_>) -> DfResult<Box<dyn GroupsAccumulator>> {
+        self.function.all_groups(&args)
+    }
+}
+
+/// Whether `function` is one over runs.
+pub(super) fn is_over_runs(function: &AggregateUDF) -> bool {
+    (function.inner().as_ref() as &dyn Any).is::<RunUdaf>()
+}
+
+/// The time argument of `e` if it is a run aggregate over readings, which needs them in the order of that time; not
+/// over states, whose runs say where they are in time. `schema` is that of the plan's input.
+pub(super) fn over_readings<'a>(e: &'a Expr, schema: &DFSchema) -> Option<&'a Expr> {
+    let Expr::AggregateFunction(AggregateFunction { func, params }) = unalias(e) else { return None };
+    let time = params.args.first().filter(|_| is_over_runs(func))?;
+    matches!(time.get_type(schema), Ok(DataType::Timestamp(..))).then_some(time)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use datafusion::functions_aggregate::all_default_aggregate_functions;
+
+    use super::*;
+    use crate::Session;
+    use crate::testing::{T0, answer, batch, faulty_lake, memory_table};
+
+    /// A call of each aggregate function that Timelake adds, by the function's name.
+    const CALLS: [(&str, &str); 20] = [
+        ("counter_diff", "counter_diff(time, value)"),
+        ("counter_rate", "counter_rate(time, value)"),
+        ("first", "first(time, value)"),
+        ("flatline_count", "flatline_count(time, value, INTERVAL '1 second')"),
+        ("flatline_seconds", "flatline_seconds(time, value, INTERVAL '1 second')"),
+        ("gap_count", "gap_count(time, INTERVAL '1 second')"),
+        ("gap_seconds", "gap_seconds(time, INTERVAL '1 second')"),
+        ("gap_state", "gap_state(time, INTERVAL '1 second')"),
+        ("histogram", "histogram(value, 0, 10, 5)"),
+        ("integral", "integral(time, value)"),
+        ("kurtosis", "round(kurtosis(value), 9)"),
+        ("last", "last(time, value)"),
+        ("lttb", "lttb(time, value, 10)"),
+        ("m4", "m4(time, value)"),
+        ("ohlc", "ohlc(time, value)"),
+        ("quantile", "quantile(value, 0.3)"),
+        ("skewness", "round(skewness(value), 9)"),
+        ("time_weighted_mean", "time_weighted_mean(time, value)"),
+        ("time_weighted_state", "time_weighted_state(time, value)"),
+        ("value_at", "value_at(time, value, TIMESTAMP '2026-01-01T00:01:00Z')"),
+    ];
+
+    /// A function whose result depends on the order of the rows is one over runs: the planner sorts for those only, and
+    /// needlessly for others. A new function belongs into [`CALLS`].
+    #[tokio::test]
+    async fn functions_that_need_an_order_are_marked() {
+        let s = Session::new(faulty_lake().0);
+        let theirs: BTreeSet<String> = all_default_aggregate_functions().iter().map(|f| f.name().to_string()).collect();
+        let ours: BTreeMap<String, bool> = s
+            .context()
+            .state()
+            .aggregate_functions()
+            .values()
+            .filter(|f| !theirs.contains(f.name()))
+            .map(|f| (f.name().to_string(), is_over_runs(f)))
+            .collect();
+        assert_eq!(ours.keys().map(String::as_str).collect::<Vec<_>>(), CALLS.map(|(name, _)| name));
+
+        // One partition, and no sort: the functions get the rows as the table has them.
+        s.sql("SET datafusion.execution.target_partitions = 1").await.unwrap();
+        s.sql("SET timelake.series_order = 'segments'").await.unwrap();
+        let row = |i: i64| (T0 + i * 3_000_000, 1, ((i / 4) % 7) as f64);
+        memory_table(&s, "in_order", batch(&(0..60).map(row).collect::<Vec<_>>()));
+        memory_table(&s, "in_no_order", batch(&(0..60).map(|i| row(i * 7 % 60)).collect::<Vec<_>>()));
+        for (name, call) in CALLS {
+            let of = async |table| answer(&s, &format!("SELECT {call} AS result FROM memory.t.{table}")).await;
+            let in_order = of("in_order").await.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let same = of("in_no_order").await.is_ok_and(|result| result == in_order);
+            assert_eq!(same, !ours[name], "{name} {}", if same { "needs no order" } else { "needs an order" });
+        }
+    }
 }

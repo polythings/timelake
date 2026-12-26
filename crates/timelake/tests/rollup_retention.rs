@@ -11,7 +11,7 @@ use std::path::Path;
 use arrow::array::{AsArray, RecordBatch};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Float64Type, Int32Type, Int64Type, TimeUnit, TimestampMicrosecondType};
-use common::{DAY, batch, files_under, no_maintenance, opts, rows, scalar_i64, temp_lake};
+use common::{DAY, batch, files_under, no_maintenance, opts, rows, scalar_i64, session, temp_lake};
 use lakekit_core::{Rng, SeededRng};
 use serde_json::{Value, json};
 use timelake::{Lake, MaintainOptions, MaintainReport, RollupRefresh, Session, Table, property};
@@ -35,11 +35,12 @@ async fn raw(dir: &Path) -> Table {
 
 /// `iot.r` with time partitions of a `chunk`, and a rollup of its count and sum for each of `widths` (`1h`, `7d`).
 async fn lake_with_rollups(chunk: &str, widths: &[&str]) -> tempfile::TempDir {
+    common::away_from_midnight().await;
     let (dir, lake) = temp_lake();
     let mut o = opts();
     o.chunk = Some(chunk.parse().unwrap());
     lake.create_table("iot.r", &common::schema(), o).await.unwrap();
-    let s = Session::new(lake);
+    let s = session(lake);
     for width in widths {
         let bucket = format!("time_bucket(INTERVAL '{}', time)", interval(width));
         let sql = format!(
@@ -87,19 +88,19 @@ async fn of_raw(s: &Session, width: &str) -> Buckets {
 
 /// What rollup `iot.r_<width>` has stored.
 async fn stored(dir: &Path, width: &str) -> Buckets {
-    buckets(&Session::new(open(dir)), &format!("SELECT bucket, device, total, n FROM iot.r_{width}")).await
+    buckets(&session(open(dir)), &format!("SELECT bucket, device, total, n FROM iot.r_{width}")).await
 }
 
 /// A session that reads the raw rows, never a rollup.
 async fn unrouted(dir: &Path) -> Session {
-    let s = Session::new(open(dir));
+    let s = session(open(dir));
     s.sql("SET timelake.rollup_routing = false").await.unwrap();
     s
 }
 
 /// Queries on the raw table give what its rows give.
 async fn check_answers(dir: &Path, case: &str) {
-    let (routed, unrouted) = (Session::new(open(dir)), unrouted(dir).await);
+    let (routed, unrouted) = (session(open(dir)), unrouted(dir).await);
     for width in ["1h", "1d", "7d", "30d"] {
         let (got, want) = (of_raw(&routed, width).await, of_raw(&unrouted, width).await);
         assert_eq!(got, want, "buckets of {width}, {case}");
@@ -120,7 +121,8 @@ fn newest_metadata(folder: &Path) -> std::path::PathBuf {
 }
 
 /// Takes what 0.7.0 and older don't write out of the newest metadata: up to where retention dropped.
-fn without_record(dir: &Path) {
+async fn without_record(dir: &Path) {
+    timelake::flush().await;
     let newest = newest_metadata(&dir.join("iot/r"));
     let mut metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&newest).unwrap()).unwrap();
     let removed = metadata["properties"].as_object_mut().unwrap().remove(property::DROPPED_BEFORE);
@@ -145,7 +147,7 @@ async fn maintain(dir: &Path) -> MaintainReport {
 }
 
 async fn refresh(dir: &Path, width: &str) {
-    rows(&Session::new(open(dir)), &format!("REFRESH MATERIALIZED ROLLUP iot.r_{width}")).await;
+    rows(&session(open(dir)), &format!("REFRESH MATERIALIZED ROLLUP iot.r_{width}")).await;
 }
 
 /// Settings go on the newest version, whatever version the caller has: what retention dropped stays known, and so does
@@ -157,7 +159,7 @@ async fn settings_from_an_outdated_version_forget_nothing() {
         let dir = dir.path();
         // From before the rollups were created, without a retention.
         let first = append(dir, today() - 60 * DAY, 3 * 24 * 60, 1.0).await;
-        let s = Session::new(open(dir));
+        let s = session(open(dir));
         let create = "CREATE MATERIALIZED ROLLUP iot.r_1h AS SELECT device, time_bucket(INTERVAL '1 hour', time) AS
                       bucket, sum(value) AS total, count(*) AS n FROM iot.r GROUP BY device, bucket";
         rows(&s, create).await;
@@ -386,7 +388,7 @@ async fn expire(dir: &Path) -> Table {
 /// Whether rollup `iot.r_<width>` answers a query for its buckets.
 async fn used(dir: &Path, width: &str) -> bool {
     let sql = format!("SELECT time_bucket(INTERVAL '{}', time), count(*) FROM iot.r GROUP BY 1", interval(width));
-    let plan = Session::new(open(dir)).sql(&sql).await.unwrap().into_optimized_plan().unwrap();
+    let plan = session(open(dir)).sql(&sql).await.unwrap().into_optimized_plan().unwrap();
     plan.display_indent().to_string().contains(&format!("r_{width}"))
 }
 
@@ -491,7 +493,7 @@ async fn what_an_earlier_release_dropped_is_found_in_the_files() {
         let t = append(dir, today() - 2 * DAY, 60, 2.0).await;
         set_retention(&t, Some("50d")).await;
         assert!(maintain(dir).await.partitions_dropped > 0);
-        without_record(dir);
+        without_record(dir).await;
         let t = set_retention(&raw(dir).await, Some("3650d")).await;
         assert_eq!(t.contract().dropped_before, None);
         let before = stored(dir, "1h").await;
@@ -532,7 +534,7 @@ async fn a_rollback_of_the_raw_table_leaves_rollups_their_history() {
             }
         }
         if !recorded {
-            without_record(dir);
+            without_record(dir).await;
         }
         let good = raw(dir).await;
         let mut want = vec![];
@@ -570,7 +572,7 @@ async fn a_rollback_takes_old_readings_out_of_rollups() {
     append(dir, today() - 50 * DAY, 60, 100.0).await;
     refresh(dir, "1h").await;
     assert_ne!(stored(dir, "1h").await, want);
-    without_record(dir);
+    without_record(dir).await;
     raw(dir).await.rollback(good.metadata().current_snapshot_id().unwrap()).await.unwrap();
     refresh(dir, "1h").await;
     assert_eq!(stored(dir, "1h").await, want);
@@ -610,7 +612,7 @@ async fn a_rollup_that_is_taken_for_rolled_back_keeps_its_history() {
 
 /// The newest bucket of each device in rollup `iot.r_<width>`, as its last-value index has it.
 async fn latest(dir: &Path, width: &str) -> Buckets {
-    let s = Session::new(open(dir));
+    let s = session(open(dir));
     let name = format!("iot.r_{width}");
     assert!(s.lake().table(&name).await.unwrap().last_value_index().is_some(), "{name}");
     let newest = s.latest(&*name).await.unwrap().select_columns(&["bucket", "device", "total", "n"]).unwrap();
@@ -629,7 +631,7 @@ async fn a_late_reading_of_one_device_leaves_what_an_earlier_release_dropped() {
         let t = append(dir, today() - 2 * DAY, 60, 2.0).await;
         set_retention(&t, Some("57d")).await;
         assert_eq!(maintain(dir).await.partitions_dropped, 3);
-        without_record(dir);
+        without_record(dir).await;
         set_retention(&raw(dir).await, longer).await;
         let case = format!("retention {longer:?}, recorded: {recorded}");
         if recorded {
@@ -657,7 +659,7 @@ async fn a_first_drop_records_what_an_earlier_release_dropped_after_it() {
     let t = append(dir, today() - 2 * DAY, 60, 2.0).await;
     set_retention(&t, Some("57d")).await;
     assert_eq!(maintain(dir).await.partitions_dropped, 3);
-    without_record(dir);
+    without_record(dir).await;
     set_retention(&raw(dir).await, Some("90d")).await;
     append(dir, today() - 100 * DAY, 60, 3.0).await;
     assert_eq!(maintain(dir).await.partitions_dropped, 1);

@@ -5,7 +5,9 @@
 mod asof;
 mod catalog;
 mod changes;
+mod decimal_literals;
 mod dedup;
+mod depth;
 mod flatline;
 mod functions;
 mod gapfill;
@@ -13,6 +15,7 @@ mod gaps;
 mod groups;
 mod histogram;
 mod in_list;
+mod in_time_order;
 mod limits;
 mod lists;
 mod lttb;
@@ -23,6 +26,8 @@ mod nested;
 mod newest;
 mod ohlc;
 mod outside;
+#[cfg(test)]
+mod partitionings;
 mod provider;
 mod quantile;
 mod query_stats;
@@ -44,9 +49,13 @@ mod statement;
 mod stats;
 pub(crate) mod time;
 
+pub use depth::with_stack_for;
 pub use query_stats::{QueryResult, QueryStats, ScanStats};
-pub(crate) use rollup::{has_time_in, last_time_in, refresh_session, rollup_frame, rows_in, rows_older_than};
-pub use session::Session;
+pub(crate) use rollup::{
+    all_rows, counted, has_time_in, last_time_in, readings_in, refresh_session, rollup_frame, rows_in, rows_older_than,
+    sure_readings,
+};
+pub use session::{Session, plan_query};
 pub use settings::{SessionSettings, session_key};
 pub use statement::{RollupStatement, Statement};
 

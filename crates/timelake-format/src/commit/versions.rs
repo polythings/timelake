@@ -16,6 +16,9 @@ use std::fmt;
 use serde::Deserialize;
 use serde::de::{Deserializer as _, IgnoredAny, MapAccess, Visitor};
 
+use crate::layout::metadata_version;
+use crate::metadata::Metadata;
+
 /// The newest version of the table, by the metadata files listed at its location.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Newest {
@@ -139,6 +142,10 @@ pub(super) struct Facts {
     last_updated_ms: i64,
     #[serde(default)]
     current_snapshot_id: Option<i64>,
+    /// The highest that a snapshot of the table has had. It never goes down, also when the table goes back to an older
+    /// snapshot, or snapshots expire. Iceberg requires it from format version 2 on.
+    #[serde(default)]
+    pub(super) last_sequence_number: Option<i64>,
     #[serde(default)]
     pub(super) snapshots: Vec<SnapshotFacts>,
     #[serde(default)]
@@ -151,6 +158,8 @@ pub(super) struct SnapshotFacts {
     pub(super) snapshot_id: i64,
     #[serde(default)]
     pub(super) sequence_number: i64,
+    #[serde(default)]
+    pub(super) manifest_list: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -166,8 +175,18 @@ impl Facts {
         serde_json::from_slice(metadata).ok()
     }
 
+    /// The same, of metadata that was read already.
+    pub(super) fn of(metadata: &Metadata) -> Option<Self> {
+        Self::deserialize(metadata.as_json()).ok()
+    }
+
     pub(super) fn is_table(&self, table_uuid: &str) -> bool {
         self.table_uuid.eq_ignore_ascii_case(table_uuid)
+    }
+
+    /// The entry of version `version` in its metadata log.
+    pub(super) fn logged(&self, version: u64) -> Option<&LogEntry> {
+        self.metadata_log.iter().find(|entry| metadata_version(&entry.metadata_file) == Some(version))
     }
 
     /// The version it is, of number `version`.

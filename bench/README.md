@@ -12,6 +12,7 @@ timebench lives here for now and may move to its own repository: only its Timela
 |---|---|---|
 | **`timebench`**: a workload streamed into each system, then its queries before and after each system's maintenance | `uv run timebench run …` | `results/runs/` (the history), `timebench report` |
 | **Weekly regression run** on a fixed AWS instance | `.github/workflows/bench-weekly.yml` → `infra/weekly.sh` | `results/runs/` |
+| **The Kinesis quick start on AWS**, end to end, every row checked | `e2e/kinesis.py` | `results/e2e/` |
 | **A stream of small reads** on the tables of a run | `uv run timebench reads …` | `results/reads/` |
 | **Many writers** on one table, every row checked | `uv run timebench writers …` | `results/writers/` |
 | **Phase 0 engine comparison**: DuckDB, DataFusion, Polars, Iceberg and Vortex over static files | `run.py` | [`results/BASELINE.md`](results/BASELINE.md), [`OBJECT_STORAGE.md`](results/OBJECT_STORAGE.md), [`VORTEX.md`](results/VORTEX.md) |
@@ -76,11 +77,11 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   | `timescaledb` | `COPY` per commit into hypertables (via a staging table and `ON CONFLICT DO NOTHING` where rows repeat) | `ANALYZE` | (series, time) index, columnstore at maintenance, continuous aggregates | `postgres` |
   | `clickhouse` | Arrow inserts into `MergeTree` ordered by time (`ReplacingMergeTree` by series and time where rows repeat) | none (background merges) | ordered by (series, time), monthly partitions, `OPTIMIZE … FINAL`, materialized views where rows don't repeat | `clickhouse` (with `FINAL`) |
   | `questdb` | QWP (`questdb.connect().dataframe`) into WAL tables, `DEDUP UPSERT KEYS` where rows repeat | none (waits for the WAL) | indexed series symbol, materialized views | `questdb` (PGWire) |
-  | `influxdb3` | line protocol over HTTP, 4 concurrent requests | none (Core has no compaction) | query file limit raised, last value cache | `influxdb3` (SQL over HTTP) |
+  | `influxdb3` | line protocol over HTTP, 4 concurrent requests | none (Core has no compaction) | query file limit raised, last value cache | `influxdb3` (SQL over Arrow Flight) |
   | `reference` | a local Parquet file per commit | none | the same | `duckdb`, rows that arrived twice removed |
 
   The database servers run in Docker at pinned versions: `infra/servers.sh up` starts them (data in
-  `data/servers/`, ports 55432, 58123, 59900/58812, 58181, 58182), and `eval "$(infra/servers.sh env)"` sets the
+  `data/servers/`, ports 25432, 28123, 29900/28812, 28181, 28182), and `eval "$(infra/servers.sh env)"` sets the
   variables the adapters read (`BENCH_TIMESCALEDB_DSN`, `BENCH_CLICKHOUSE_URL`, ...; all in `timebench/config.py`,
   read once per process). A system missing a setting fails its ingest and the run goes on. Each dataset gets its own
   schema or database that runs drop; QuestDB holds one dataset at a time. `influxdb3` tuned runs with
@@ -88,7 +89,7 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   most 432 files). With
   `BENCH_SERVERS` set to `infra/servers.sh`, a run starts each system's server just before that system's turn and
   stops it after, so one server uses the machine at a time; the run file records each server's version.
-- **Targets** (`--target`): `local` (tables under `data/lakes/`), or S3 through `tools/s3proxy` on `localhost:59100`:
+- **Targets** (`--target`): `local` (tables under `data/lakes/`), or S3 through `tools/s3proxy` on `localhost:29100`:
   `s3` for a local RustFS, `aws-s3` / `aws-s3x` for real buckets (`infra/`). TimescaleDB ignores the target.
 - **Reusing tables** (`--reuse`): query the tables an earlier run left on the target, at the given checkpoints, and run
   the concurrent dashboards if asked, without ingesting (servers start as in a full run). `TIMEBENCH_TIMELAKE_OPTIONS=key=value,...` adds storage
@@ -100,8 +101,20 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   Queries go in `queries/<suite>/queries.sql` with the dialect placeholders of `timebench/queries.py`.
 
 ### Method
-- Each query runs in a fresh process: one first run, then `--runs` repeats (default 2). Every run fully
-  materializes the result; row counts are compared across readers, and a mismatch is recorded in the run.
+- Each query runs in a fresh process: one first run, then `--runs` repeats (default 2). Row counts are compared across
+  readers, and a mismatch is recorded in the run. What a time covers: [below](#what-is-timed).
+- **Three faults favour Timelake** in every run from 2026-10-16 until the clock was changed on 2026-12-26
+  ([#560](https://github.com/polythings/timelake/issues/560)): the first run of some readers includes loading a Python
+  library, and every reader's runs but those of Timelake's command line include the check of the answer. And InfluxDB was
+  asked over HTTP for Parquet files, where a query now and then gives no answer: four `iiot` queries ran into the time
+  limit in the published runs, and answer in 1.4 to 4.3 s over Arrow Flight (scale `tiny`).
+  [`results/faults.json`](results/faults.json) says which readers and queries, and by how much at most on the weekly
+  runs' machine; the website marks their results from it. The published times stay as they were measured.
+- **Timelake's ingest requests and uploaded bytes are too low** in runs before `clock: 2`, by up to 0.75% and 1.0% in
+  `iiot tiny`; other workloads and other lakes weren't measured
+  ([#585](https://github.com/polythings/timelake/pull/585)). Runs with Timelake 0.7.0 or older still miss some, since
+  those versions have no way to wait for them. Numbers:
+  [`results/experiments/2026-12-26`](results/experiments/2026-12-26/README.md).
 - Right answers: when the run includes `reference` (first), every other answer is compared with its answer at the
   same checkpoint: the same row count and, per column, the same sum (timestamps in epoch seconds) within 1e-6. Each
   query record gets `correct`, and the `end` record lists the wrong ones.
@@ -110,7 +123,8 @@ uv run timebench history --workload tsbs-iot                  # one line per run
 - On S3 targets every request goes through the proxy, which counts requests (by kind, in AWS mode) and bytes for
   ingest, maintenance and each query run. With `--ttfb-ms` it adds a fixed delay per request (local stores).
 - A failing system or query is recorded and the run goes on. `--timeout` (600 s; the reference gets
-  `--reference-timeout`, 1800 s) caps each query process, first run and repeats together. A query that timed out on a
+  `--reference-timeout`, 1800 s) caps each query process, first run and repeats together. The record of a query that
+  timed out has what its server says of it just then (`server`, so far only for InfluxDB). A query that timed out on a
   system's reader is recorded as `skipped` at that system's later checkpoints instead of running again
   (`--no-skip-after-timeout` runs it anyway). Profiles set the same as `timeout`, `reference_timeout` and
   `skip_after_timeout`.
@@ -143,16 +157,71 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   because of a disk (`iowait` in `/proc/stat`); `source` names the file. These are the whole machine's numbers, and
   reading them is in no measured time.
 
+### What is timed
+One rule for every system: **the clock starts when a query is sent, and stops when its whole answer is in the client's
+memory**, in the form in which the system's usual client takes it. Loading a library, checking the answer, and counting
+its rows come before or after. A run's header says which clock it had (`clock`: 2 since 2026-12-26, absent before), and
+its `end` record names the queries whose process loaded a module while the clock ran (`loaded_while_timed`): there
+should be none. `tests/test_clock.py` checks both for every reader and every kind of answer.
+
+| Reader | Where the query runs | In the time | Before the clock starts | The first run finds |
+|---|---|---|---|---|
+| Timelake: queries at the checkpoints | Timelake's command line, a new process per query | reading the tables' metadata and data; the answer as Arrow batches in the process's memory | nothing is read from the tables | empty caches |
+| Timelake: probes, dashboards, `reads` | Python, in the process | the same, and handing the answer to Python as an Arrow table | nothing is read from the tables | empty caches (dashboards and `reads`: what their own earlier queries left) |
+| DuckDB on Iceberg tables (`iceberg`, `s3tables`, `timelake`) | Python, in a new process per query | the answer as an Arrow table | the current metadata file of every table is looked up and read | no data, at most the metadata that was read before |
+| DuckDB or DataFusion on Lance tables | the same | the same | every table is opened: its newest manifest is read | Lance's caches with those manifests |
+| DuckDB or DataFusion on Parquet files (`parquet`, `reference`) | the same | the same | the files are listed, and their columns are read from one file of each table (DuckDB) or from all of them (DataFusion) | no data; DataFusion keeps the listing, DuckDB lists the files again in every run |
+| TimescaleDB, QuestDB | the server, asked by a new Python process | the whole answer in the client's memory, in PostgreSQL's binary format; turning it into Python values isn't in it | the connection is open | the server's memory, warm from ingest and earlier queries |
+| ClickHouse, InfluxDB 3 | the same | the whole answer as an Arrow table | the connection is open | the same |
+
+What isn't equal, and whom it favours:
+- **Opening the tables** (favours the others): their metadata is read before the clock starts, Timelake's while it runs.
+  On S3, that took them 4 to 9 requests for the tables of `iiot`, and 114 to 306 ms in the median, the start of
+  DuckDB included (2026-12-25, scale `tiny`, after maintenance). Before maintenance, DataFusion reads something of every
+  Parquet file there: 316 requests, 348 ms. A query's requests and bytes don't include them either. The record has them
+  as `setup_requests`, and the time as `setup_s`.
+- **Timelake's command line** (favours Timelake): it doesn't hand its answer to another program, and the others' ends up
+  in Python. Through Python, the same first runs take 2.7 ms more in the median (on 2026-12-25 a mean of 19.8 instead
+  of 16.6 ms for `iiot`, scale `tiny`, and 13.5 instead of 10.6 ms for `tsbs-devops`, scale `small`), and repeats take
+  the same time. That was on the local disk; on S3 it isn't measured.
+- **PostgreSQL's binary format** (favours TimescaleDB and QuestDB): the answer isn't turned into values that a program
+  can use. Python takes about 0.5 ms for 1,000 values.
+- **Servers** (favours them): they run all the time, with an open connection and warm memory. Everything else starts with
+  nothing in memory.
+
+What the other times cover:
+
+| Measurement | In the time | Not in it |
+|---|---|---|
+| Probes while ingesting (`--live-interval`) | a query's first run, as above | starting the process, opening the reader |
+| Dashboards (`--concurrency`) | each query, as above; queries per second count what finished within the seconds | opening the readers, checking the answers |
+| Commits, and rows per second of ingest | `System.append`: from a batch in Arrow until the system says that it is kept, with what the client does to the rows in between (line protocol, `COPY`) | reading the workload's files, waiting for the next arrival's time, counting files |
+| Maintenance | `System.maintain()` | the counting of files and bytes after it |
+| `timebench reads` | in a kept process each read by itself; in new processes the first read with the opening of the reader | starting the process, checking the answers |
+| `timebench writers` | the latency of an append until it returned, its retries included; commits per second count over the time from the common start until the last writer is done | the latency leaves out making a batch's rows; commits per second don't |
+| `e2e/kinesis.py` | the lag: from the second in which a reading was due to its append (`_ingest_ts`, the function's clock); AWS's own numbers for the calls | the commit itself, which AWS's numbers for the calls include |
+| `v0/small.py` | `Table.append`, and `Lake.sql` until the answer is an Arrow table; the first run in a new `Lake` reads the metadata | opening the `Lake` (no request) |
+| `workers/bench.ts` | a whole request to the Worker: starting the isolate where a line says "fresh", making the rows, and the append. All of it is Timelake's, and looks slower for it | making the table, and the check with the engine |
+| `lastStats.ms` of the TypeScript client (the website's lab) | a call until its answer is in JavaScript, with the check for a newer version | drawing |
+| `scripts/to_vortex.py` | DuckDB's `COPY` with reading its source, for both formats | |
+| `run.py`, `rust-reader/` | a query until its answer is in Arrow; **DuckDB's first runs with loading PyArrow**, see [below](#phase-0-engine-comparison-runpy) | |
+
 ### Request and byte counts (`gate`)
 How many requests and bytes an append, a merge, or a query takes doesn't depend on the machine, so a small run catches
 an extra metadata read or a lost pruning step. CI compares every change with `baselines/`:
 ```bash
+export TIMEBENCH_TIMELAKE_SETTINGS=timelake.version_check_interval=1h
 uv run timebench run iiot --scale tiny --target s3 --systems timelake --readers timelake --runs 1
 uv run timebench gate latest             # fails if a count differs; --update makes the run the baseline
 ```
+The setting makes that true for a query's second run, too: if the first one took longer than `version-check-interval`
+(1 s by default), the second one would look for a newer version of each table.
+A commit of Timelake returns before its version hint and head are written. Before the harness stops counting, to look at
+the table's files after every tenth commit, or at the end of a stage, it waits for those requests, so that they count
+wherever they fall.
 Queries must take exactly the baseline's requests; other counts may be 2% off, or 3 requests or 4 KB where that is more.
-In four CI runs of one commit, the requests of ingest differed by 0.3%. Fewer than that fails too: commit the new baseline with the change that explains it. The run
-file and the counts are in the CI job's log and artifact, so a baseline can be updated without running it here.
+Fewer than that fails too: commit the new baseline with the change that explains it. The run file and the counts are in
+the CI job's log and artifact, so a baseline can be updated without running it here.
 
 ### Results
 `results/runs/<started>-<workload>-<scale>-<target>.jsonl`, one per run: a `run` record (commit, uncommitted changes,
@@ -162,6 +231,49 @@ the Python package's library and of the command line, and their commit, if the b
 them, as `infra/remote.sh` does. Commit the runs worth keeping: they are the history the website charts (it reads a copy in
 `dashboard/data/runs`, refreshed by `bun dashboard/scripts/sync-results.ts`). The runs before 2026-10-15 were
 converted from the v0 scripts' result files.
+
+## The Kinesis quick start, end to end
+```bash
+uv run python bench/e2e/kinesis.py estimate                # what a run costs at most
+AWS_PROFILE=timelake AWS_REGION=us-east-2 uv run python bench/e2e/kinesis.py run --minutes 10
+```
+Deploys [`examples/aws-lambda`](../examples/aws-lambda), the handler the [quick
+start](https://timelake.dev/docs/quick-start/aws/kinesis) shows, in one CloudFormation stack (`timelake-e2e`: a bucket, a
+stream, the function, its image, log, and role), and sends it readings from synthetic devices. Some records are sent
+twice, some can't be read, and every eighth call of each copy of the function fails after its commit (`e2e/chaos.py`),
+so Lambda sends its batch again. The run passes if the table holds every reading exactly once with its value, every
+unreadable record was kept, and batches did come again. It reports how long readings took to be appended, commits,
+attempts, retries, cold starts, S3 requests, and cost at list prices, and deletes the stack (`--keep` leaves it; `down`
+deletes it later). `--wheel` tests a Timelake built from a checkout instead of the release on PyPI. With `--keep-lake`
+each copy of the function keeps the lake open between its calls, instead of opening it in every one.
+
+The run needs Docker, to build the image. To build it on another machine:
+```bash
+uv run python bench/e2e/kinesis.py deploy                                    # the stack; prints its repository
+uv run python bench/e2e/kinesis.py context --to image --wheel dist/….whl     # copy this folder to the other machine
+docker build --platform linux/arm64 --provenance=false -t REPOSITORY:COMMIT image && docker push REPOSITORY:COMMIT
+uv run python bench/e2e/kinesis.py run --minutes 10 --image REPOSITORY:COMMIT
+```
+
+Results of 10 minutes of readings from 2,000 devices, 4 shards, and up to 4 copies of the function:
+
+| | Timelake 0.7.0, lake kept open | main at 49af0a57, lake opened in each call | main at 49af0a57, lake kept open |
+| --- | --- | --- | --- |
+| Readings in the table | 821,160 of 1,200,000 ([#256](https://github.com/polythings/timelake/issues/256)) | all 1,200,000, each once | all 1,200,000, each once |
+| Unreadable records kept | 299 of 299 | 299 of 299 | 299 of 299 |
+| Batches that came again and were skipped | 45 | 134 | 104 |
+| Commit, p50 and p95 | 67 and 305 ms | 394 and 1,175 ms | 154 and 1,003 ms |
+| Commits that needed more than one attempt | 33 of 458, at most 3 attempts | 532 of 957, at most 5 attempts | 370 of 743, at most 6 attempts |
+| S3 requests | 11,735 | 78,882 | 29,123 |
+| Cost at list prices | $0.05 | $0.15 | $0.09 |
+| Lag from sending to the commit, p50 | 4 s | 673 s, see below | 212 s, see below |
+
+The lags of the two newer runs say nothing about Timelake: the laptop that sent the readings was overloaded and fell 902
+and 448 seconds behind the clock (`behind_s`), so the function waited for records. Their other numbers compare with the
+first run's only roughly for the same reason, since the records came in bursts. What the runs do show is that no reading
+is lost, and that half of the commits lose a race with only four writers
+([#443](https://github.com/polythings/timelake/issues/443) and
+[#428](https://github.com/polythings/timelake/issues/428) are about that).
 
 ## A stream of small reads
 ```bash
@@ -217,28 +329,59 @@ After each case, a new lake reads every row, which is compared with what was sen
 there exactly once with its value (`missing_by_writer` says whose aren't), no two appends report the same table version,
 and a lake opened before the case sees the same rows. The command fails otherwise.
 
-**Results on S3** (2026-12-24, from an m8gd.8xlarge in the bucket's region that did nothing else; 5,000 rows per append,
-one short run of each case: 20 to 25 s, the last one 55 s). The first number is commits per second, the second the p95 of
-an append:
+**Results on S3** (from an m8gd.8xlarge in the bucket's region; 5,000 rows per append, one short run of each case: 20 to
+25 s, the last one 38 to 55 s). The first number is commits per second, the second the p95 of an append. The first two
+columns are from 2026-12-24, when nothing else ran on the machine. The third is from 2026-12-25, when other jobs did, so
+it says which rows are there and what failed, and its times only roughly:
 
-| Case | 0.7.0 | main with #276 |
-|---|---|---|
-| 1 writer, closed loop | 8.5, 157 ms; **a reader opened before stays on the empty table** | 7.9, 182 ms |
-| 4 writers, closed loop | 16.5, 619 ms; **540,000 of 1,675,000 rows missing** | 8.5, 1.7 s; **13 appends failed** (#317) |
-| 8 writers, closed loop | 21.3, 1.2 s; **1,195,000 of 2,350,000 rows missing** | 8.4, 4.4 s; **7 appends failed** (#317) |
-| 16 writers, closed loop | 28.4, 1.9 s; **1,875,000 of 3,075,000 rows missing** | 7.8, 14.4 s |
-| 1, 4, 8, and 16 writers, one append each every 5 s | up to 2.6, 1.1 s; all rows there | up to 2.6, 1.3 s; all rows there |
-| 2 writers, one waits while the other commits 150 times | 7.5, 273 ms; **25,000 of 1,960,000 rows missing**, 49 appends failed | 7.3, 1.1 s; **7 appends failed** (#317) |
+| Case | 0.7.0 | With #276 | main at 50c7f39 |
+|---|---|---|---|
+| 1 writer, closed loop | 8.5, 157 ms; **a reader opened before stays on the empty table** | 7.9, 182 ms | 7.8, 230 ms |
+| 4 writers, closed loop | 16.5, 619 ms; **540,000 of 1,675,000 rows missing** | 8.5, 1.7 s; **13 appends failed** (#317) | 8.1, 1.4 s |
+| 8 writers, closed loop | 21.3, 1.2 s; **1,195,000 of 2,350,000 rows missing** | 8.4, 4.4 s; **7 appends failed** (#317) | 7.0, 6.2 s |
+| 16 writers, closed loop | 28.4, 1.9 s; **1,875,000 of 3,075,000 rows missing** | 7.8, 14.4 s | 6.9, 11.2 s |
+| 1, 4, 8, and 16 writers, one append each every 5 s | up to 2.6, 1.1 s | up to 2.6, 1.3 s | up to 2.6, 1.1 s |
+| 2 writers, one waits while the other commits 150 times | 7.5, 273 ms; **25,000 of 1,960,000 rows missing**, 49 appends failed | 7.3, 1.1 s; **7 appends failed** (#317) | 7.7, 814 ms |
+
+Where nothing else is said, all rows are there once and no append failed.
 
 0.7.0 is fast here because it loses commits: writers on versions of their own don't wait for each other. Since
 [#276](https://github.com/polythings/timelake/pull/276), every commit is checked, no row is missing or twice, and one table
-takes about 8 commits per second, however many writers there are. The rest wait, and some give up with a conflict (36
-times with 16 writers) and send again: use few writers with larger batches. An append that failed ("commit outcome unknown", [#317](https://github.com/polythings/timelake/issues/317)) was
-sent again until it went through. The files are in `results/writers/`; there, `label` says which Timelake ran. `commit`
-and `versions` don't: the builds were unpacked beside the installed package. Runs since 2026-12-24 say it in `build`.
+takes about 8 commits per second, however many writers there are. The rest wait, and some give up with a conflict (31
+to 36 times with 16 writers) and send again: use few writers with larger batches. An append that failed ("commit outcome
+unknown", [#317](https://github.com/polythings/timelake/issues/317)) was sent again until it went through. Since
+[#330](https://github.com/polythings/timelake/pull/330) none fails. The files are in `results/writers/`; there, `label`
+says which Timelake ran. `commit` and `versions` don't: the builds were unpacked beside the installed package. Runs since
+2026-12-24 say it in `build`.
+
+**Rows per second by size of the batch** (2026-12-26, main at b42378466, a c8gd.2xlarge with 8 cores that ran nothing else;
+closed loop, 20 s per case, no batch sent twice, one run of each). Every row was there once in all 18 cases, and no append
+gave up.
+
+| Rows per append | Writers | Local disk: rows/s | p50, p95 of an append | S3: rows/s | p50, p95 of an append | S3: slowest append | S3: requests per append |
+|--:|--:|--:|--:|--:|--:|--:|--:|
+| 5,000 | 1 | 320,000 | 3 ms, 104 ms | 47,000 | 76 ms, 205 ms | 1.2 s | 13 |
+| 5,000 | 4 | 492,000 | 4 ms, 277 ms | 46,000 | 78 ms, 1.8 s | 12.2 s | 31 |
+| 5,000 | 16 | 327,000 | 20 ms, 1.1 s | 42,000 | 80 ms, 16.5 s | 23.5 s | 97 |
+| 50,000 | 1 | 1,950,000 | 6 ms, 175 ms | 403,000 | 78 ms, 343 ms | 1.2 s | 13 |
+| 50,000 | 4 | 1,881,000 | 8 ms, 705 ms | 391,000 | 83 ms, 2.3 s | 11.4 s | 33 |
+| 50,000 | 16 | 1,782,000 | 131 ms, 2.2 s | 399,000 | 88 ms, 10.6 s | 18.5 s | 105 |
+| 500,000 | 1 | 5,364,000 | 42 ms, 241 ms | 2,611,000 | 114 ms, 388 ms | 1.1 s | 14 |
+| 500,000 | 4 | 6,659,000 | 92 ms, 1.0 s | 2,846,000 | 118 ms, 2.9 s | 5.1 s | 36 |
+| 500,000 | 16 | 3,515,000 | 210 ms, 11.8 s | 3,028,000 | 682 ms, 7.6 s | 13.8 s | 102 |
+
+- On S3, a table takes 5 to 9 commits per second whatever is in them, so rows per second grow almost with the batch.
+- More writers add little on S3: up to 16% with batches of 500,000 rows, and nothing below. They cost requests, 13 per append with one
+  writer and about 100 with 16, and they make single appends slow. Half of all appends take 80 ms, because the writer that
+  has just committed knows the newest version and wins again. The others try up to 38 times.
+- These rows are the easiest there are: a time, a series, and a value that is the same for the whole batch, so the files
+  are small. Real rows are wider and compress less, and a table takes fewer of them per second.
+
+The request counts can be slightly too low ([#585](https://github.com/polythings/timelake/pull/585)). The files name a commit
+that isn't in the repository, a copy of b42378466 on the machine.
 
 `TIMEBENCH_PROXY`, `TIMEBENCH_PROXY_ADMIN`, and `TIMEBENCH_S3_SETUP` (the store itself) give other addresses than
-`localhost:59100`, `localhost:59101`, and `localhost:59000`, so that runs can share a machine.
+`localhost:29100`, `localhost:29101`, and `localhost:29000`, so that runs can share a machine.
 
 ## Orders of events around a commit
 ```bash
@@ -254,11 +397,25 @@ happens around the append. The table is on an S3 server in memory (`timebench/s3
 one of its requests while something else happens: other processes commit, enough of them for the metadata file of the
 writer's version to be deleted, the writer ends, an answer is lost, or the table is dropped and created again. One order
 after the other does that at the writer's first request, its second, and so on. In the end others commit, and a new
-process reads the table. A few groups are about what a dropped table's writer has left beside the new one. Two are about
-maintenance: `retention` holds a process that drops old partitions while others append a reading of a new series as old,
-and `restart` refreshes a rollup after a rollback of its table, beside a refresh that began before the rollback. These
-also compare the last-value index with the rows. Every process is a real one with the Python package
+process reads the table. A few groups are about what a dropped table's writer has left beside the new one.
+
+If the table was dropped and its files kept (`keep…` and `over…`), PyIceberg reads the last version of it right after the
+drop, and all that this version refers to must be there until the end: manifests, data files, the last-value index, and
+older metadata files. The writer appends (`fresh/keep` and others), expires old versions (`expiring/keep`), compacts
+(`compactor`), or creates the table (`creator`). In `keeper`, it is the drop that is held.
+
+Two groups are about maintenance: `retention` holds a process that drops old partitions while others append a reading of
+a new series as old, and `restart` refreshes a rollup after a rollback of its table, beside a refresh that began before
+the rollback. These also compare the last-value index with the rows. Every process is a real one with the Python package
 (`timebench/orders_process.py`).
+
+In `staged` and `purger`, another engine (PyIceberg) writes a table's first files and then creates the table, through a
+REST catalog on the same server (`timebench/orders_catalog.py`). The engine is held, or the process that drops the table
+with its files. If the table is there in the end, so must be every file that it refers to. If it isn't, the engine must
+have been told. An engine deletes its files unless it is told that the outcome is unknown, so when it gets any other
+error, no version of any table may refer to them. More than one answer is right here, so the output lists what the engine
+and the drop were told. If one of them failed, it tries again, and that must work. They need the catalog's program:
+`cargo build -p timelake-catalog`. Without it, the command leaves the two out and says so.
 
 With `--writer js`, the writer and a process that opens the table late are JavaScript, with `TableWriter` and `Lake` of
 the TypeScript client (`timebench/orders_process.mjs`). The others stay Python. It leaves out what that writer can't do:
@@ -274,8 +431,8 @@ test of the quick set fails when an entry no longer shows.
 
 ## Beside the last release
 ```bash
-uv run timebench compat                               # all of them: before a release (scripts/release.py runs it)
-uv run timebench compat --quick                       # those that CI runs
+uv run timebench compat                               # all: before a release (scripts/release.py) and once a week
+uv run timebench compat --quick                       # those that CI runs for each pull request
 uv run timebench compat --tables nan --heads arrow    # some; --list says what they are
 uv run timebench compat --release 0.6.0               # beside another version than the last release
 uv run timebench compat --engine DIR                  # another build of the Python package
@@ -290,7 +447,8 @@ counts, filters, statistics per day, the newest rows (of all, or of a device tha
 row of each series. A rollup must give the answers of the same query of the table itself, by this version. The
 TypeScript clients of both versions read the tables too.
 After each write, PyIceberg reads the files, so a row that a version loses or changes shows at that step, and the next
-steps go on from what is in the files.
+steps go on from what is in the files. If the check itself breaks off at one kind of table, the others still run. It
+then fails, and lists the kinds that it didn't finish.
 
 Three groups of orders are about more than taking turns:
 
@@ -330,22 +488,22 @@ with `release=` that version, and the line in `SHOWN` then shows the problem wit
 in CI, fails while an entry about this version no longer shows. An entry is called lasting if it's about damage that the
 last release does to a table, which this version can't repair: that's not an open bug.
 
+All cases run every Sunday in the workflow "Weekly checks", which can also be started by hand. Its summary names what was
+wrong without an issue.
+
 ## Local S3 (RustFS + 20 ms per request)
 On macOS, run RustFS natively (the `rustfs-macos-aarch64` build from its GitHub releases): behind Docker Desktop's
 networking, new connections opened several at a time stall about 200 ms in their first response, which shows up
 in every first-run time. On Linux the container works as well.
 ```bash
 RUSTFS_ACCESS_KEY=benchkey RUSTFS_SECRET_KEY=benchsecret123 \
-  rustfs server --address 127.0.0.1:59000 --console-address 127.0.0.1:59001 data/rustfs &
-# Linux: docker run -d --name timelake-bench-rustfs -p 59000:9000 -v timelake-bench-rustfs:/data \
+  rustfs server --address 127.0.0.1:29000 --console-address 127.0.0.1:29001 data/rustfs &
+# Linux: docker run -d --name timelake-bench-rustfs -p 29000:9000 -v timelake-bench-rustfs:/data \
 #   -e RUSTFS_ACCESS_KEY=benchkey -e RUSTFS_SECRET_KEY=benchsecret123 rustfs/rustfs:latest
-.bin/s3proxy -listen :59100 -listen-uncounted :59102 -upstream localhost:59000 -admin :59101 -ttfb 20ms &
+.bin/s3proxy -listen :29100 -listen-uncounted :29102 -upstream localhost:29000 -admin :29101 -ttfb 20ms &
 uv run timebench run tsbs-iot --scale small --target s3 --ttfb-ms 20 --mibps 50
 ```
-On Linux, an outgoing connection can have one of these ports by chance ("address already in use"). To keep them free
-until the next restart: `source infra/ports.sh && reserve_ports` (uses `sudo`).
-
-Create the bucket `bench` first (any S3 client against `localhost:59000`). `--ttfb-ms` is the latency the proxy adds
+Create the bucket `bench` first (any S3 client against `localhost:29000`). `--ttfb-ms` is the latency the proxy adds
 before each response, `--mibps` caps each response's throughput (S3 serves one request at roughly 50–90 MiB/s;
 `0` for no cap), so request sizes and concurrency matter as they do on S3. Both default to 0, and every S3 run sets
 both and records them, so a run never inherits the last one's.
@@ -376,6 +534,10 @@ Engines: `duckdb`, `datafusion`, `polars` (Python packages), `duckdb-iceberg`, `
 (DataFusion in Rust, `rust-reader/`). Results: `results/<suite>.<tag>.jsonl`. The proxy's addresses are defined once,
 as `PROXY` in `timebench/s3.py`: `run.py` hands them to the Rust reader as `AWS_*` variables and `--proxy-admin`, as
 `timebench` does for the `timelake` CLI.
+
+DuckDB's first runs over Parquet files and Iceberg tables are too high in `run.py`'s results, by 125 to 250 ms when
+repeated: the script loaded PyArrow while the clock ran
+([#560](https://github.com/polythings/timelake/issues/560)). It stays as it is, since nobody runs it any more.
 
 The v0 scripts (`v0/ingest.py`, `run_queries.sh`, `summarize.py`, `tsdb_cloud.py`) that produced `V0.md`, `S3.md`
 and `TIMESCALE.md` were replaced by `timebench` on 2026-10-15; recover them with

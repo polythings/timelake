@@ -386,6 +386,47 @@ test("latest scans tables without a last-value index (B12)", async () => {
   expect(scanned.toSorted(byTag)).toEqual(indexed.toSorted(byTag))
 })
 
+test.each([
+  ["has the index inline", "lost-inline", undefined, 1],
+  ["only names the index", "lost-named", "head-inline-bytes=0", 2],
+])("latest of a table whose last-value index was deleted, and whose head %s", async (_, name, setting, files) => {
+  createSmall(name, 1)
+  if (setting) fx.cli("alter", `iot.${name}`, "--set", setting)
+  appendSmall(name, 1, 2)
+  const table = () => new Lake(fx.url).table(`iot.${name}`)
+  const before = await table().latest()
+  expect(before.map((r) => r.velocity)).toEqual([2])
+  const meta = metadataDir(name)
+  for (const file of readdirSync(meta).filter((f) => f.startsWith("lvi-"))) rmSync(path.join(meta, file))
+  const opened = table()
+  expect(await opened.latest()).toEqual(before)
+  // The index in the head counts as a file. Without it, both data files are read.
+  expect(opened.lastStats.files).toBe(files)
+  appendSmall(name, 2, 3)
+  expect((await table().latest()).map((r) => r.velocity)).toEqual([3])
+})
+
+test("latest scans a table whose last-value index was deleted, until the engine has built one", async () => {
+  createSmall("lost", 1)
+  appendSmall("lost", 1, 2)
+  const meta = metadataDir("lost")
+  const table = () => new Lake(fx.url).table("iot.lost")
+  const before = await table().latest()
+  // As a program that removes orphan files does: Iceberg's metadata names neither.
+  rmSync(path.join(meta, "timelake-head"))
+  for (const file of readdirSync(meta).filter((f) => f.startsWith("lvi-"))) rmSync(path.join(meta, file))
+  const scanning = table()
+  expect(await scanning.latest()).toEqual(before)
+  expect(scanning.lastStats.files).toBe(2)
+
+  expect(fx.cli("info", "iot.lost")).toContain("`timelake maintain` builds one")
+  expect(fx.cli("maintain", "iot.lost", "--no-compact")).toContain("built the last-value index")
+  rmSync(path.join(meta, "timelake-head"))
+  const indexed = table()
+  expect(await indexed.latest()).toEqual(before)
+  expect(indexed.lastStats.files).toBe(1)
+})
+
 test("range matches the engine and prunes files", async () => {
   const t = lake.table("iot.readings", Reading)
   const from = "2026-01-01T12:00:00Z"

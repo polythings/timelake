@@ -77,8 +77,48 @@ fn create_import_query_maintain() {
     let hint = std::fs::read_to_string(warehouse.join("iot/readings/metadata/version-hint.text")).unwrap();
     assert_eq!(version, hint.trim(), "{out}");
 
+    let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().map(|entry| entry.unwrap().path());
+    let files = || entries(&warehouse.join("iot/readings/data")).flat_map(|partition| entries(&partition)).count();
+    let before = files();
+    let (out, _) = timelake(&warehouse, &["drop", "iot.readings", "--keep-files"]);
+    assert_eq!(out.trim(), "dropped iot.readings, and left its files");
+    assert_eq!((timelake(&warehouse, &["ls"]).0.trim(), files()), ("", before));
+    let (out, _) = timelake(&warehouse, &["drop", "iot.readings", "--keep-files"]);
+    assert_eq!(out.trim(), "there is no table iot.readings");
     let (out, _) = timelake(&warehouse, &["drop", "iot.readings"]);
-    assert_eq!(out.trim(), "dropped iot.readings");
+    assert_eq!((out.trim(), files()), ("dropped iot.readings", 0), "{before} files before");
+    assert_ne!(before, 0);
+}
+
+/// #555: a program that removes orphan files deletes the last-value index. `info` and an append say so, and maintenance
+/// builds one unless it is told not to.
+#[test]
+fn a_deleted_index_is_reported_and_built() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    let csv = dir.path().join("readings.csv");
+    std::fs::write(&csv, "time,device,value\n2026-01-01T00:00:00Z,1,1.5\n2026-01-01T00:01:00Z,1,2.5\n").unwrap();
+    let csv = csv.to_str().unwrap();
+    timelake(&warehouse, &["import", "iot.readings", csv, "--time-column", "time", "--series-key", "device"]);
+    let warns = || timelake(&warehouse, &["info", "iot.readings"]).0.contains("has no last-value index");
+    assert!(!warns());
+
+    for file in std::fs::read_dir(warehouse.join("iot/readings/metadata")).unwrap() {
+        let file = file.unwrap();
+        let name = file.file_name().into_string().unwrap();
+        if name.starts_with("lvi-") || name == "timelake-head" {
+            std::fs::remove_file(file.path()).unwrap();
+        }
+    }
+    assert!(warns());
+    let (_, err) = timelake(&warehouse, &["append", "iot.readings", csv]);
+    assert!(err.contains("Warning: ") && err.contains("timelake maintain"), "{err}");
+    let (out, _) = timelake(&warehouse, &["maintain", "--no-index"]);
+    assert!(!out.contains("built the last-value index") && warns(), "{out}");
+    let (out, _) = timelake(&warehouse, &["maintain"]);
+    assert!(out.contains("built the last-value index") && !warns(), "{out}");
+    let (out, _) = timelake(&warehouse, &["latest", "iot.readings", "--format", "json"]);
+    assert_eq!((out.lines().count(), out.contains(r#""value":2.5"#)), (1, true), "{out}");
 }
 
 /// After another program swapped the names of two columns, Timelake 0.7.0 can have written the values of one as the
@@ -315,6 +355,18 @@ fn session_settings_take_any_spelling() {
         assert_eq!(out, "value\nfalse\n", "{key}");
     }
     assert!(fails(&warehouse, &["sql", "--set", "nope=1", "SELECT 1"]).contains("unknown setting"));
+}
+
+/// Not a process that ends without a word.
+#[test]
+fn a_query_that_is_too_deep_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let sum = |terms: usize| format!("SELECT 1{} AS sum", " + 1".repeat(terms));
+    let error = fails(dir.path(), &["sql", &sum(10_000)]);
+    assert!(error.contains("more than timelake.max_query_depth"), "{error}");
+    let limit = ["--set", "timelake.max_query_depth=20"];
+    fails(dir.path(), &[&["sql", &sum(30)][..], &limit].concat());
+    assert!(timelake(dir.path(), &["sql", &sum(30)]).0.contains("31"));
 }
 
 #[test]

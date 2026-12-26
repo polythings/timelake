@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
-use common::{Change, DAY, T0, change_fields, files_under, opts, rows, scalar_i64, temp_lake};
+use common::{Change, DAY, T0, change_fields, files_under, opts, rows, scalar_i64, session, temp_lake};
 use serde_json::{Value, json};
 use timelake::{AppendOptions, Lake, MaintainOptions, RollupRefresh, Session, Table};
 
@@ -49,7 +49,7 @@ async fn lake_with_rollup() -> tempfile::TempDir {
     let first = readings(T0, 300);
     let t = lake.create_table("iot.r", &first.schema(), opts()).await.unwrap();
     t.append(&[first], AppendOptions::default()).await.unwrap();
-    rows(&Session::new(lake), CREATE).await;
+    rows(&session(lake), CREATE).await;
     timelake::flush().await;
     dir
 }
@@ -91,7 +91,7 @@ async fn routed(dir: &Path, aggregate: &str) -> bool {
     let sql = format!(
         "SELECT device, time_bucket(INTERVAL '1 hour', time) AS h, {aggregate} FROM iot.r GROUP BY 1, 2 ORDER BY 1, 2"
     );
-    let (with, without) = (Session::new(open(dir)), Session::new(open(dir)));
+    let (with, without) = (session(open(dir)), session(open(dir)));
     without.sql("SET timelake.rollup_routing = false").await.unwrap();
     let text =
         async |s: &Session| arrow::util::pretty::pretty_format_batches(&rows(s, &sql).await).unwrap().to_string();
@@ -101,7 +101,7 @@ async fn routed(dir: &Path, aggregate: &str) -> bool {
 }
 
 async fn refresh(dir: &Path) -> Result<(), String> {
-    let s = Session::new(open(dir));
+    let s = session(open(dir));
     let refreshed = s.sql("REFRESH MATERIALIZED ROLLUP iot.r_1h").await.map_err(|e| e.to_string())?;
     let done = refreshed.collect().await.map(|_| ()).map_err(|e| e.to_string());
     timelake::flush().await;
@@ -115,7 +115,8 @@ async fn problem(dir: &Path) -> Option<String> {
 }
 
 /// Changes the newest metadata of a table, as another program can.
-fn change_metadata(dir: &Path, table: &str, change: impl Fn(&mut Value)) {
+async fn change_metadata(dir: &Path, table: &str, change: impl Fn(&mut Value)) {
+    timelake::flush().await;
     let folder = dir.join(table.replace('.', "/")).join("metadata");
     let version = |p: &Path| p.file_name()?.to_str()?.strip_prefix('v')?.strip_suffix(".metadata.json")?.parse().ok();
     let newest = files_under(&folder).into_iter().max_by_key(|p| version(p).unwrap_or(0u64)).unwrap();
@@ -138,7 +139,7 @@ async fn stored_ids(dir: &Path) -> Option<String> {
 }
 
 /// The newest snapshot of a table as 0.7.0 and older write it: all it says of a rollup is which one it reflects.
-fn by_an_older_release(dir: &Path, table: &str) {
+async fn by_an_older_release(dir: &Path, table: &str) {
     change_metadata(dir, table, |metadata| {
         let current = metadata["current-snapshot-id"].clone();
         let snapshots = metadata["snapshots"].as_array_mut().unwrap();
@@ -146,7 +147,8 @@ fn by_an_older_release(dir: &Path, table: &str) {
         let summary = snapshot["summary"].as_object_mut().unwrap();
         assert!(summary.remove("timelake.by-field-id-after").is_some());
         assert!(summary.remove("timelake.rollup-field-ids").is_none_or(|ids| ids == IDS));
-    });
+    })
+    .await;
 }
 
 /// Compacts the raw table without a refresh of its rollup.
@@ -199,7 +201,7 @@ async fn a_rollup_whose_columns_changed_is_not_used() {
             assert!(routed(path, "max(value)").await);
             assert_eq!(problem(path).await, None);
             if !stored {
-                by_an_older_release(path, "iot.r_1h");
+                by_an_older_release(path, "iot.r_1h").await;
                 assert!(routed(path, "max(value)").await, "nothing has changed");
             }
             change(&dir, table, changed).await;
@@ -238,7 +240,7 @@ async fn other_changes_of_columns_leave_a_rollup_alone() {
             let dir = lake_with_rollup().await;
             let path = dir.path();
             if !stored {
-                by_an_older_release(path, "iot.r_1h");
+                by_an_older_release(path, "iot.r_1h").await;
             }
             change(&dir, "iot.r", changed).await;
             assert!(routed(path, "max(value)").await, "stored: {stored}");
@@ -252,7 +254,7 @@ async fn other_changes_of_columns_leave_a_rollup_alone() {
 
     let dir = lake_with_rollup().await;
     change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
-    let s = Session::new(open(dir.path()));
+    let s = session(open(dir.path()));
     rows(&s, "DROP MATERIALIZED ROLLUP iot.r_1h").await;
     rows(&s, CREATE).await;
     timelake::flush().await;
@@ -274,14 +276,14 @@ async fn an_older_rollup_gets_its_field_ids() {
     for refreshed in [true, false] {
         let dir = lake_with_rollup().await;
         let path = dir.path();
-        by_an_older_release(path, "iot.r_1h");
+        by_an_older_release(path, "iot.r_1h").await;
         assert_eq!(stored_ids(path).await, None);
         if refreshed {
             refresh(path).await.unwrap();
             assert_eq!(stored_ids(path).await.as_deref(), Some(IDS));
         }
         change(&dir, "iot.r", add_a_column).await;
-        change_metadata(path, "iot.r", drop_first_schema);
+        change_metadata(path, "iot.r", drop_first_schema).await;
         assert_eq!(routed(path, "max(value)").await, refreshed);
         let why = problem(path).await;
         assert_eq!(why.is_none(), refreshed, "{why:?}");
@@ -319,7 +321,7 @@ async fn names_that_were_changed_back_count_if_an_older_release_wrote() {
                 compact(path).await;
             }
             if let Some(table) = written {
-                by_an_older_release(path, table);
+                by_an_older_release(path, table).await;
             }
             change(&dir, "iot.r", back).await;
             assert_eq!(routed(path, "max(value)").await, why.is_none(), "{case}");
@@ -340,7 +342,7 @@ async fn names_that_were_changed_back_count_if_an_older_release_wrote() {
                 assert!(error.contains(&why) && error.contains("create it again"), "{case}: {error}");
             }
 
-            let s = Session::new(open(path));
+            let s = session(open(path));
             rows(&s, "DROP MATERIALIZED ROLLUP iot.r_1h").await;
             rows(&s, CREATE).await;
             timelake::flush().await;
@@ -358,7 +360,7 @@ async fn names_in_the_rollup_that_were_changed_back_count_too() {
         let path = dir.path();
         change(&dir, "iot.r_1h", |f| rename(f, "top", "highest")).await;
         if older {
-            by_an_older_release(path, "iot.r_1h");
+            by_an_older_release(path, "iot.r_1h").await;
         }
         change(&dir, "iot.r_1h", |f| rename(f, "highest", "top")).await;
         assert_eq!(routed(path, "max(value)").await, !older);
@@ -379,8 +381,8 @@ async fn an_older_release_that_wrote_before_the_names_changed_does_no_harm() {
     let raw = open(path).table("iot.r").await.unwrap();
     assert_eq!(raw.maintain(MaintainOptions::default()).await.unwrap().1.files_rewritten, 2);
     timelake::flush().await;
-    by_an_older_release(path, "iot.r");
-    by_an_older_release(path, "iot.r_1h");
+    by_an_older_release(path, "iot.r").await;
+    by_an_older_release(path, "iot.r_1h").await;
     assert_eq!((stored_ids(path).await, problem(path).await), (None, None));
     assert!(routed(path, "max(value)").await);
     refresh(path).await.unwrap();
@@ -392,7 +394,7 @@ async fn an_older_release_that_wrote_before_the_names_changed_does_no_harm() {
     change(&dir, "iot.r", |f| rename(f, "note", "remark")).await;
     let raw = open(path).table("iot.r").await.unwrap();
     append(path, common_columns(&raw, &readings(T0 + 2 * DAY, 60))).await;
-    by_an_older_release(path, "iot.r");
+    by_an_older_release(path, "iot.r").await;
     assert!(routed(path, "max(value)").await);
     refresh(path).await.unwrap();
     for _ in 0..2 {
@@ -412,24 +414,24 @@ async fn retention_waits_for_the_rollup_that_is_created_again() {
     append(path, readings(today, 60)).await;
     refresh(path).await.unwrap();
     change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
-    by_an_older_release(path, "iot.r_1h");
+    by_an_older_release(path, "iot.r_1h").await;
     change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
     let raw = open(path).table("iot.r").await.unwrap();
     let raw = raw.set_properties(&[("retention", Some("30d"))]).await.unwrap();
     let error = raw.maintain(MaintainOptions::default()).await.unwrap_err().to_string();
     assert!(error.contains("had another name before") && error.contains("retention"), "{error}");
     let count = "SELECT count(*) FROM iot.r";
-    assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 360);
+    assert_eq!(scalar_i64(&session(open(path)), count).await, 360);
 
-    let s = Session::new(open(path));
+    let s = session(open(path));
     rows(&s, "DROP MATERIALIZED ROLLUP iot.r_1h").await;
     rows(&s, CREATE).await;
     timelake::flush().await;
     let raw = open(path).table("iot.r").await.unwrap();
     assert_eq!(raw.maintain(MaintainOptions::default()).await.unwrap().1.partitions_dropped, 1);
     timelake::flush().await;
-    assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 60);
-    assert_eq!(scalar_i64(&Session::new(open(path)), "SELECT CAST(sum(n) AS BIGINT) FROM iot.r_1h").await, 360);
+    assert_eq!(scalar_i64(&session(open(path)), count).await, 60);
+    assert_eq!(scalar_i64(&session(open(path)), "SELECT CAST(sum(n) AS BIGINT) FROM iot.r_1h").await, 360);
 }
 
 /// The raw table goes back to before rows that the rollup has, and two of its columns have swapped names. The rollup
@@ -445,7 +447,7 @@ async fn a_rollback_and_other_names_come_together() {
         append(path, readings(T0 + DAY, 60)).await;
         refresh(path).await.unwrap();
         let count = "SELECT CAST(sum(n) AS BIGINT) FROM iot.r_1h";
-        assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 360);
+        assert_eq!(scalar_i64(&session(open(path)), count).await, 360);
         open(path).table("iot.r").await.unwrap().rollback(before).await.unwrap();
         timelake::flush().await;
         change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
@@ -455,18 +457,18 @@ async fn a_rollback_and_other_names_come_together() {
         }
         compact(path).await;
         if older {
-            by_an_older_release(path, "iot.r");
+            by_an_older_release(path, "iot.r").await;
         }
         assert!(!routed(path, "max(value)").await);
         let error = refresh(path).await.unwrap_err();
         assert!(error.contains("column value of iot.r was renamed to extra"), "{error}");
-        assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 360);
+        assert_eq!(scalar_i64(&session(open(path)), count).await, 360);
 
         change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
         assert_eq!(problem(path).await, None);
         assert!(!routed(path, "max(value)").await);
         refresh(path).await.unwrap();
         assert!(routed(path, "max(value)").await);
-        assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 420);
+        assert_eq!(scalar_i64(&session(open(path)), count).await, 420);
     }
 }

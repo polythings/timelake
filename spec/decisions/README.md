@@ -1,0 +1,97 @@
+# Decision records
+
+Why an idea was accepted, rejected, or put off, with what was measured. One file per decision.
+
+**A record explains, it doesn't bind.** A measurement can have a mistake, the code changes, and other data can give
+another answer.
+
+- **Read the record before you try the same idea again.** It says what was tried, and what wasn't.
+- **If you have a reason to doubt it, measure again.** A mistake in the measurement, changed code, other data, and another
+  machine or store are all good reasons. Nobody has to be asked first.
+- **Then write a new record,** whatever comes out. If it decides otherwise, it supersedes the old one, which gets
+  `superseded-by: N` in its front matter. If it confirms the old one, it supersedes it as well, with the better numbers.
+- **Old records aren't rewritten,** only marked. Typing mistakes and dead links may be fixed. A number that turns out to
+  be wrong stays, and the new record says so.
+
+## Specs and records
+
+They don't say the same thing twice:
+
+| Where | What |
+|---|---|
+| [Spec](../README.md) | How it works now, or is planned to |
+| Decisions in a spec (D1, D2, …) | The rules that the design keeps, one sentence each. Code and docs cite them by number. |
+| Record | Why: the question, the options, the numbers, and how sure we are |
+
+- **A D-number** is for a rule that is in effect. If its reasons were measured, or other ways were seriously considered, its
+  status links the record: `Accepted ([why](decisions/0001-….md))`. If one sentence says enough, the row has it, and no
+  record is needed.
+- **An idea that was rejected or put off** has a record and no D-number. The spec mentions it in a sentence with a link, or
+  not at all: the line under a spec's title lists its records in any case.
+- **Paragraphs in specs** that say "considered", "rejected", or "tried, and dropped" are from before the records. They count
+  as they are. Move one into a record when you measure its question again, or change that part of the spec.
+- **A record that is superseded** changes the spec and its D-number in the same pull request.
+
+## When to write one
+
+When an idea that was measured or seriously considered is accepted, rejected, or put off: in the pull request that
+builds it, or in one of its own if nothing else changes. A comment on an issue isn't enough, and neither is the
+description of a pull request. A bug fix, or a choice that nobody would question, needs none.
+
+## How to write one
+
+Copy [TEMPLATE.md](TEMPLATE.md) to `NNNN-short-name.md` with the next free number. If another pull request takes the number
+first, the one that is merged later takes the next. The title says the decision, not the topic: "Day partitions by
+default", not "Partitions".
+
+- **`status`:** `accepted`, `rejected`, or `put-off` (nobody has decided against it, and something has to happen first).
+- **`superseded-by`:** the number of the later record, added when there is one. The status stays as it was.
+- **`confidence`:** `high` (measured where it counts, with a difference far above the noise), `medium`, or `low` (one run,
+  a simulation, or data of one kind).
+- **`raw-data`:** `all`, `some`, or `none` of the results behind the numbers are in the repository. Put them into
+  `bench/results/experiments/<date>/`, with a line in its README, and link them. Where there are none, the record says so
+  next to the numbers.
+- **`specs`** and, if there are any, **`issues`:** numbers.
+- **Numbers** are copied from a result in the repository or in a public issue, never from memory or a private deployment. Say what they are: a median, one run, a simulation.
+- **Benchmarks may name any product.** An idea is only credited to open-source projects
+  ([CONTRIBUTING.md](../../CONTRIBUTING.md), "Credit").
+
+Then run `uv run python scripts/spec_index.py`: it writes the title and the line under it, the list below, the lines in the
+specs, and the website's [list](https://timelake.dev/spec/decisions). A pre-commit hook checks it, and that no section is
+missing.
+
+## Records
+
+<!-- decisions:start -->
+
+| # | Decision | Status | Decided | Confidence | Raw data |
+|---:|---|---|---|---|---|
+| 1 | [Data files stay Parquet, and Vortex waits until Iceberg has it](0001-vortex-waits-for-iceberg.md) | Put off | 2026-10-11 | High | In the repository |
+| 2 | [DataFusion is the engine inside Timelake, not DuckDB](0002-datafusion-inside.md) | Accepted | 2026-10-12 | Medium | In the repository |
+| 3 | [The last-value index is one Parquet file, written anew by every append](0003-last-value-index-per-append.md) | Accepted | 2026-10-19 | Medium | Partly |
+| 4 | [No hidden column with an id of the series](0004-no-hidden-series-id.md) | Rejected | 2026-10-18 | Medium | Partly |
+| 5 | [ZSTD at level 3 is the default codec](0005-zstd-level-3.md) | Accepted | 2026-10-18 | Low | In the repository |
+| 6 | [Floats are written with a dictionary, and with byte-stream-split where it gets too large](0006-floats-in-dictionaries.md) | Accepted | 2026-10-19 | High | Partly |
+| 7 | [Tables are partitioned by day unless told otherwise](0007-day-partitions.md) | Accepted | 2026-10-19 | Low | None |
+| 8 | [Every commit looks at the list of versions before it reports success](0008-list-after-each-commit.md) | Accepted | 2026-12-23 | High | Partly |
+| 9 | [Commits of one process wait in a queue instead of racing](0009-commit-queue.md) | Accepted | 2026-12-25 | High | Partly |
+| 10 | [Processes that write to one table don't take turns, and don't commit each other's appends](0010-no-turns-between-processes.md) | Rejected | 2026-12-26 | Medium | Partly |
+| 11 | [Appends of one process that wait for each other go into one commit](0011-one-commit-for-waiting-appends.md) | Accepted | 2026-12-26 | High | Partly |
+| 12 | [A writer gives up after a time, not after a number of attempts](0012-commit-timeout.md) | Accepted | 2026-12-25 | Medium | None |
+| 13 | [Timelake has a commit layer of its own on iceberg-rust's types](0013-own-commit-layer.md) | Accepted | 2026-10-11 | High | None |
+| 14 | [Ids of batches are in files of their own, not in the table's metadata](0014-batch-ids-in-files.md) | Accepted | 2026-12-25 | Medium | None |
+| 15 | [A dropped table leaves a last version as its marker](0015-drop-leaves-a-version.md) | Accepted | 2026-12-24 | Medium | None |
+| 16 | [One append does the maintenance that several writers find due](0016-maintenance-in-turns.md) | Accepted | 2026-12-24 | Medium | None |
+| 17 | [Appends merge files of similar size](0017-size-tiered-compaction.md) | Accepted | 2026-10-12 | Medium | Partly |
+| 18 | [Compaction merges sorted files as a stream](0018-streaming-merge.md) | Accepted | 2026-10-17 | High | None |
+| 19 | [Loads check every value, though that takes longer](0019-exact-values.md) | Accepted | 2026-12-25 | High | In the repository |
+| 20 | [Appends sort rows by numbered series](0020-numbered-series-sort.md) | Accepted | 2026-12-25 | High | In the repository |
+| 21 | [A rollup that another program rewrote is out of use until it is created again](0021-rollup-out-of-use.md) | Accepted | 2026-12-24 | High | None |
+| 22 | [The REST catalog is a crate of its own, not an extension of another one](0022-own-rest-catalog.md) | Accepted | 2026-12-23 | High | None |
+| 37 | [The version hint only goes up](0037-hint-only-goes-up.md) | Accepted | 2026-12-26 | High | None |
+| 39 | [On R2 and Google Cloud Storage, a process overwrites the hint and the head at most once a second](0039-one-overwrite-a-second.md) | Accepted | 2026-12-26 | Medium | In the repository |
+
+<!-- decisions:end -->
+
+Decisions from before 26 December 2026 that have no record yet are listed in
+[#652](https://github.com/polythings/timelake/issues/652).

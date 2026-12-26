@@ -6,13 +6,13 @@ requires-python = ">=3.12"
 dependencies = [
     "timelake",
     "duckdb>=2.0.1",
-    "datafusion>=54,<55",                      # pylance 13 (Lance's DataFusion table provider) is built for 54
+    "datafusion>=55,<56",                      # pylance 15 (Lance's DataFusion table provider) is built for 55
     "polars>=2.2.0",
     "pyarrow>=26.0.1",
     "numpy>=2",
     "pyiceberg[sql-sqlite,pyarrow,pyiceberg-core]>=0.10",
     "pytz",                                    # DuckDB needs it to return timestamptz values to Python
-    "pylance>=14.0.3",
+    "pylance>=15.0.0",
     "psycopg[binary]>=3.3.10",
     "boto3>=1.43.112",
     "clickhouse-connect>=1.10.1",
@@ -38,3 +38,4 @@ timelake = { workspace = true }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["e2e", "../examples/aws-lambda", "../scripts"]   # the end-to-end run, the handler it deploys, and scripts

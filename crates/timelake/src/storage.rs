@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use futures::future::{BoxFuture, ready};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -30,8 +31,8 @@ use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, RetryConfig,
-    UpdateVersion,
+    GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, PutResult,
+    RetryConfig, UpdateVersion,
 };
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
@@ -79,6 +80,10 @@ pub struct Storage {
     requests: Arc<Requests>,
     /// How much table metadata a lake on this store keeps in memory.
     metadata_cache_bytes: u64,
+    /// How the commits of a lake on this store wait for each other.
+    commit_queue: CommitQueue,
+    /// Whether a commit returns before its version hint and head are written.
+    background_writes: bool,
     /// Whether conditional writes need no test: one passed, the option is `off`, or the files are on the local disk.
     /// Clones share it.
     conditional_writes_trusted: Arc<AtomicBool>,
@@ -163,7 +168,31 @@ pub(crate) struct Listed {
     /// Its size in bytes.
     pub size: u64,
     pub e_tag: ETag,
+    /// When it was written, by the store's clock.
+    pub last_modified: DateTime<Utc>,
 }
+
+/// Storage option choosing how the commits that a lake makes to the same table at the same time wait for each other
+/// (spec 2):
+///
+/// - `on` (the default): in a queue, and the appends that wait there one behind the other go into one commit.
+/// - `one-by-one`: in a queue, and each is a commit of its own.
+/// - `off`: they don't. They race as those of several processes do: one is committed, and the others try again.
+pub const COMMIT_QUEUE_OPTION: &str = "timelake_commit_queue";
+
+/// The values of [`COMMIT_QUEUE_OPTION`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CommitQueue {
+    #[default]
+    On,
+    OneByOne,
+    Off,
+}
+
+/// Storage option choosing whether a commit leaves the version hint and the table's head to the background (spec 2):
+/// `on` (the default) or `off`. With `off`, it returns after they are written, for hosts that stop a process as soon as
+/// it has answered, as AWS Lambda does.
+pub const BACKGROUND_WRITES_OPTION: &str = "timelake_background_writes";
 
 /// Storage option mapping a warehouse URL onto a local directory (see [`Storage::open`]).
 pub const LOCAL_ROOT_OPTION: &str = "timelake_local_root";
@@ -323,25 +352,6 @@ impl Listings {
     }
 }
 
-/// Whether creating a table tests the store's conditional writes (see [`CONDITIONAL_WRITE_CHECK_OPTION`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ConditionalWriteCheck {
-    On,
-    Off,
-}
-
-impl FromStr for ConditionalWriteCheck {
-    type Err = Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "on" => Ok(Self::On),
-            "off" => Ok(Self::Off),
-            _ => Err(Error::config(format!("{CONDITIONAL_WRITE_CHECK_OPTION} must be on or off, got {s:?}"))),
-        }
-    }
-}
-
 /// The block cache (see [`CACHE_OPTION`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CacheMode {
@@ -367,6 +377,27 @@ impl FromStr for CacheMode {
 /// Removes option `key` from `options` and parses it.
 fn take_option<T: FromStr<Err = Error>>(options: &mut HashMap<String, String>, key: &str) -> Result<Option<T>> {
     options.remove(key).map(|v| v.parse()).transpose()
+}
+
+/// Removes option `key`, which is `on` or `off`, from `options`.
+fn take_switch(options: &mut HashMap<String, String>, key: &str) -> Result<Option<bool>> {
+    let read = |value: String| match value.trim().to_ascii_lowercase().as_str() {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(Error::config(format!("{key} must be on or off, got {value:?}"))),
+    };
+    options.remove(key).map(read).transpose()
+}
+
+/// Removes [`COMMIT_QUEUE_OPTION`] from `options`.
+fn take_commit_queue(options: &mut HashMap<String, String>) -> Result<CommitQueue> {
+    let Some(value) = options.remove(COMMIT_QUEUE_OPTION) else { return Ok(CommitQueue::default()) };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" => Ok(CommitQueue::On),
+        "one-by-one" => Ok(CommitQueue::OneByOne),
+        "off" => Ok(CommitQueue::Off),
+        _ => Err(Error::config(format!("{COMMIT_QUEUE_OPTION} must be on, one-by-one, or off, got {value:?}"))),
+    }
 }
 
 /// Removes option `key`, a number of bytes, from `options`.
@@ -507,11 +538,18 @@ fn configured<B, K: FromStr>(
 static COMPARING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// What [`Storage::write_versioned`] did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VersionedWrite {
-    Written,
+    /// The object is there, at this version. It has none on stores without `ETag`s.
+    Written(UpdateVersion),
     /// The object changed (or appeared) since it was read: read it again.
     Changed,
+}
+
+impl VersionedWrite {
+    fn written(put: PutResult) -> Self {
+        Self::Written(UpdateVersion { e_tag: put.e_tag, version: put.version })
+    }
 }
 
 impl Storage {
@@ -535,7 +573,14 @@ impl Storage {
     /// [`CONDITIONAL_WRITE_CHECK_OPTION`]).
     pub fn open(url: &Url, mut options: HashMap<String, String>) -> Result<Self> {
         let metadata_cache_bytes = take_bytes(&mut options, METADATA_CACHE_BYTES_OPTION, DEFAULT_METADATA_CACHE_BYTES)?;
-        Ok(Self { metadata_cache_bytes, ..Self::open_store(url, options, ReqwestConnector::default())? })
+        let commit_queue = take_commit_queue(&mut options)?;
+        let background_writes = take_switch(&mut options, BACKGROUND_WRITES_OPTION)?.unwrap_or(true);
+        Ok(Self {
+            metadata_cache_bytes,
+            commit_queue,
+            background_writes,
+            ..Self::open_store(url, options, ReqwestConnector::default())?
+        })
     }
 
     pub(crate) fn open_store(
@@ -544,7 +589,7 @@ impl Storage {
         http: impl HttpConnector,
     ) -> Result<Self> {
         let local_root = options.remove(LOCAL_ROOT_OPTION);
-        let conditional_writes = take_option(&mut options, CONDITIONAL_WRITE_CHECK_OPTION)?;
+        let conditional_writes = take_switch(&mut options, CONDITIONAL_WRITE_CHECK_OPTION)?;
         let read = ReadOptions::take(&mut options)?;
         let cache = cache_config(&mut options, url.scheme())?;
         let (scheme, base) = (url.scheme(), base_of(url));
@@ -571,7 +616,7 @@ impl Storage {
         storage.overwrite_interval = read.overwrite_interval(scheme, endpoint.as_deref());
         storage.lister = lister;
         storage.disk = (scheme == "file").then(|| Arc::new(LocalFileSystem::new()));
-        if conditional_writes == Some(ConditionalWriteCheck::Off) || !storage.is_remote() {
+        if conditional_writes == Some(false) || !storage.is_remote() {
             storage.trust_conditional_writes();
         }
         if scheme != "file" && scheme != "memory" {
@@ -598,6 +643,8 @@ impl Storage {
             cache: None,
             requests: Arc::default(),
             metadata_cache_bytes: DEFAULT_METADATA_CACHE_BYTES,
+            commit_queue: CommitQueue::default(),
+            background_writes: true,
             conditional_writes_trusted: Arc::default(),
             upload_buffer: UPLOAD_BUFFER,
         })
@@ -616,6 +663,16 @@ impl Storage {
     /// How much table metadata a lake on this store keeps (see [`METADATA_CACHE_BYTES_OPTION`]).
     pub(crate) fn metadata_cache_bytes(&self) -> u64 {
         self.metadata_cache_bytes
+    }
+
+    /// How the commits of a lake on this store wait for each other (see [`COMMIT_QUEUE_OPTION`]).
+    pub(crate) fn commit_queue(&self) -> CommitQueue {
+        self.commit_queue
+    }
+
+    /// Whether a commit returns before its version hint and head are written (see [`BACKGROUND_WRITES_OPTION`]).
+    pub(crate) fn background_writes(&self) -> bool {
+        self.background_writes
     }
 
     /// The requests sent to the store since it was opened, by any query, append or maintenance: retries included, and
@@ -641,6 +698,20 @@ impl Storage {
     pub(crate) fn into_remote(mut self) -> Self {
         let store = self.store.clone();
         self.once = Some(Once::new(move || Ok(store.clone())));
+        self
+    }
+
+    /// This store as `timelake_commit_queue=<queue>` would open it.
+    #[cfg(test)]
+    pub(crate) fn queue_commits(mut self, queue: CommitQueue) -> Self {
+        self.commit_queue = queue;
+        self
+    }
+
+    /// This store as `timelake_background_writes=off` would open it.
+    #[cfg(test)]
+    pub(crate) fn without_background_writes(mut self) -> Self {
+        self.background_writes = false;
         self
     }
 
@@ -758,6 +829,15 @@ impl Storage {
         }
     }
 
+    /// When an object was written, by the store's clock; `None` if the object doesn't exist.
+    pub(crate) async fn last_modified(&self, uri: &str) -> Result<Option<DateTime<Utc>>> {
+        match self.store.head(&self.path(uri)?).await {
+            Ok(meta) => Ok(Some(meta.last_modified)),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Whether an object exists.
     pub async fn exists(&self, uri: &str) -> Result<bool> {
         match self.store.head(&self.path(uri)?).await {
@@ -805,6 +885,7 @@ impl Storage {
             uri: format!("{}/{}", self.base, o.location),
             size: o.size,
             e_tag: ETag::new(o.e_tag.clone()),
+            last_modified: o.last_modified,
         };
         let (dir, name) = key_prefix.rsplit_once('/').unwrap_or(("", key_prefix));
         let named = |o: &&ObjectMeta| o.location.as_ref().starts_with(key_prefix);
@@ -900,7 +981,9 @@ impl Storage {
         };
         let opts = PutOptions { mode, ..Default::default() };
         match self.store.put_opts(&path, PutPayload::from_bytes(bytes.clone()), opts).await {
-            Ok(_) => Ok(VersionedWrite::Written),
+            Ok(put) => Ok(VersionedWrite::written(put)),
+            // S3 says this if the object to replace is gone.
+            Err(object_store::Error::NotFound { .. }) if version.is_some() => Ok(VersionedWrite::Changed),
             Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => {
                 Ok(VersionedWrite::Changed)
             }
@@ -926,8 +1009,7 @@ impl Storage {
         if there != expected {
             return Ok(VersionedWrite::Changed);
         }
-        self.store.put(path, PutPayload::from_bytes(bytes)).await?;
-        Ok(VersionedWrite::Written)
+        Ok(VersionedWrite::written(self.store.put(path, PutPayload::from_bytes(bytes)).await?))
     }
 
     /// Writes (or overwrites) an object.
@@ -1140,7 +1222,7 @@ pub struct ListedObject {
     /// Size in bytes.
     pub size: u64,
     /// Last modification time.
-    pub last_modified: chrono::DateTime<chrono::Utc>,
+    pub last_modified: DateTime<Utc>,
 }
 
 /// Uploads prepared now and sent later, all at once. A commit encodes its data files, manifests,
@@ -1848,6 +1930,21 @@ mod tests {
         assert_eq!(trusted("s3://b", &[local, (CONDITIONAL_WRITE_CHECK_OPTION, "off")]), Ok(true));
         let error = "timelake_conditional_write_check must be on or off, got \"maybe\"";
         assert_eq!(trusted("s3://b", &[(CONDITIONAL_WRITE_CHECK_OPTION, "maybe")]), Err(error.to_string()));
+    }
+
+    #[test]
+    fn appends_that_wait_go_into_one_commit_unless_told() {
+        let queue = |value: Option<&str>| {
+            let options = value.map(|value| (COMMIT_QUEUE_OPTION.to_string(), value.to_string())).into_iter().collect();
+            Storage::open(&Url::parse("memory://").unwrap(), options)
+                .map(|s| s.commit_queue())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!([queue(None), queue(Some("on"))], [Ok(CommitQueue::On), Ok(CommitQueue::On)]);
+        assert_eq!(queue(Some("one-by-one")), Ok(CommitQueue::OneByOne));
+        assert_eq!(queue(Some(" Off ")), Ok(CommitQueue::Off));
+        let error = "timelake_commit_queue must be on, one-by-one, or off, got \"1\"";
+        assert_eq!(queue(Some("1")), Err(error.to_string()));
     }
 
     /// The options of an S3, a GCS, and an Azure store whose URL names another bucket than they do.

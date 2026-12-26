@@ -1,16 +1,22 @@
 //! The JSON of requests and answers, as the API describes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use axum::http::Method;
+use axum::Json;
+use axum::http::{Method, header};
+use axum::response::{IntoResponse, Response};
+use iceberg::spec::{Schema, SortOrder, TableMetadata, UnboundPartitionSpec};
 use iceberg::{TableRequirement, TableUpdate};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use timelake::{Table, TableName};
 use timelake_format::layout::metadata_uri;
 
 use crate::commit::Commit;
+use crate::create::NewTable;
 use crate::error::{Error, Result};
+use crate::namespace::{Properties, can_have_tables};
 
 /// Separates the levels of a namespace in a path.
 const LEVELS: char = '\u{1f}';
@@ -89,18 +95,24 @@ impl Namespace {
     pub(super) fn of(name: impl Into<String>) -> Self {
         Self(vec![name.into()])
     }
+
+    /// Its levels as a path has them. With more than one it is no namespace here.
+    pub(super) fn path(&self) -> String {
+        self.0.join(&LEVELS.to_string())
+    }
 }
 
 #[derive(Debug, Serialize)]
 pub(super) struct NamespaceProperties {
-    namespace: Namespace,
-    properties: BTreeMap<String, String>,
+    pub(super) namespace: Namespace,
+    pub(super) properties: Properties,
 }
 
-impl NamespaceProperties {
-    pub(super) fn of(namespace: Namespace) -> Self {
-        Self { namespace, properties: BTreeMap::new() }
-    }
+#[derive(Debug, Deserialize)]
+pub(super) struct CreateNamespace {
+    pub(super) namespace: Namespace,
+    #[serde(default)]
+    pub(super) properties: Properties,
 }
 
 /// The table `table` in `namespace`, both from a path. A name that no table here can have is one that
@@ -146,18 +158,40 @@ pub(super) struct LoadQuery {
     snapshots: Snapshots,
 }
 
+impl LoadQuery {
+    /// Names the answer for this version of a table (`ETag`). Another one is another version, also of another table that
+    /// had the name.
+    pub(super) fn tag(self, table: &Table) -> String {
+        let (metadata, version) = (table.metadata(), table.version());
+        let which = if matches!(self.snapshots, Snapshots::Refs) { "-refs" } else { "" };
+        // Weak: the fields of an object are in no order.
+        format!("W/\"{}-{version}-{}{which}\"", metadata.uuid(), metadata.last_updated_ms())
+    }
+}
+
 /// The answer to loading a table.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) struct LoadTable {
-    metadata_location: String,
+    /// Missing if the table isn't there yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata_location: Option<String>,
     metadata: Value,
     config: BTreeMap<String, String>,
+    #[serde(skip)]
+    tag: Option<String>,
+}
+
+impl IntoResponse for LoadTable {
+    fn into_response(mut self) -> Response {
+        let tag = self.tag.take().map(|tag| [(header::ETAG, tag)]);
+        (tag, Json(self)).into_response()
+    }
 }
 
 impl LoadTable {
     pub(super) fn of(table: &Table, query: LoadQuery) -> Result<Self> {
-        let mut metadata = serde_json::to_value(table.metadata()).map_err(|e| Error::Internal(e.to_string()))?;
+        let mut metadata = to_json(table.metadata())?;
         if matches!(query.snapshots, Snapshots::Refs) {
             keep_referenced(&mut metadata);
         }
@@ -165,8 +199,73 @@ impl LoadTable {
         if let Some(snapshots) = snapshots_mut(&mut metadata) {
             snapshots.sort_by_key(|s| s["sequence-number"].as_i64());
         }
-        let metadata_location = metadata_uri(table.location(), table.version());
-        Ok(Self { metadata_location, metadata, config: BTreeMap::new() })
+        let metadata_location = Some(metadata_uri(table.location(), table.version()));
+        Ok(Self { metadata_location, metadata, config: BTreeMap::new(), tag: Some(query.tag(table)) })
+    }
+
+    /// One that the client creates with its first commit.
+    pub(super) fn staged(metadata: &TableMetadata) -> Result<Self> {
+        Ok(Self { metadata_location: None, metadata: to_json(metadata)?, config: BTreeMap::new(), tag: None })
+    }
+}
+
+fn to_json(metadata: &TableMetadata) -> Result<Value> {
+    serde_json::to_value(metadata).map_err(|e| Error::Internal(e.to_string()))
+}
+
+/// A table to create, in the namespace of the path.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) struct CreateTable {
+    name: String,
+    location: Option<String>,
+    schema: Schema,
+    partition_spec: Option<UnboundPartitionSpec>,
+    write_order: Option<SortOrder>,
+    /// Whether the client creates it with its first commit, and only wants to know what it will be.
+    #[serde(default)]
+    stage_create: bool,
+    #[serde(default)]
+    properties: HashMap<String, String>,
+}
+
+impl CreateTable {
+    /// The table's name, what it is to be, and whether it is only staged.
+    pub(super) fn in_namespace(self, namespace: &str) -> Result<(TableName, NewTable, bool)> {
+        let name = TableName::new(namespace, &self.name).map_err(|e| {
+            // Its namespace isn't there, whatever the table's name is.
+            if can_have_tables(namespace) {
+                Error::BadRequest(e.to_string())
+            } else {
+                Error::NoSuchNamespace(namespace.replace(LEVELS, "."))
+            }
+        })?;
+        let new = NewTable {
+            schema: self.schema,
+            partition_spec: self.partition_spec,
+            sort_order: self.write_order,
+            location: self.location,
+            properties: self.properties,
+        };
+        Ok((name, new, self.stage_create))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct DropQuery {
+    /// Whether the table's files are to be deleted. The specification has no default: `false`, as they can't be brought
+    /// back.
+    #[serde(default, rename = "purgeRequested", deserialize_with = "bool_in_any_case")]
+    pub(super) purge_requested: bool,
+}
+
+/// `true` or `false`, also as `True` or `False`, which `PyIceberg` sends. Anything else is an error: it may mean either.
+fn bool_in_any_case<'de, D: Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    let text = String::deserialize(value)?;
+    match text.to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(D::Error::custom(format!("purgeRequested is true or false, and not {text:?}"))),
     }
 }
 
@@ -183,7 +282,7 @@ impl CommitTable {
         let Some(Identifier { namespace, name }) = &self.identifier else {
             return Err(Error::BadRequest("a table change in a transaction needs the table's identifier".into()));
         };
-        table_name(&namespace.0.join(&LEVELS.to_string()), name)
+        table_name(&namespace.path(), name)
     }
 
     pub(super) fn commit(self) -> Commit {

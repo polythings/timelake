@@ -48,6 +48,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: timelake-format by itself, with the features that others turn on
+        run: |
+          for features in "" head write; do
+            cargo clippy -p timelake-format --all-targets --features "$features" -- -D warnings
+          done
+      - name: timelake-ingest by itself, without its inputs and with one
+        run: |
+          for features in "" http kinesis; do
+            cargo clippy -p timelake-ingest --all-targets --no-default-features --features "$features" -- -D warnings
+          done
       - run: cargo test --workspace
       - name: Commits on an S3-compatible server
         env:
@@ -117,6 +127,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - run: bun install --frozen-lockfile
       - run: uv run --no-sync pytest bench/tests
+      - run: uv run --no-sync pytest examples/aws-lambda
       - name: This version and the last release on the same tables
         run: uv run --no-sync timebench compat --quick
 
@@ -127,7 +138,7 @@ jobs:
     services:
       rustfs: # an S3-compatible server on localhost
         image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
-        ports: ["59000:9000"]
+        ports: ["29000:9000"]
         env:
           RUSTFS_ACCESS_KEY: benchkey
           RUSTFS_SECRET_KEY: benchsecret123
@@ -139,8 +150,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Reserve the benchmark's ports # before the other steps connect to anything
-        run: source bench/infra/ports.sh && reserve_ports
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -154,12 +163,14 @@ jobs:
       - name: The counting proxy
         run: |
           (cd bench/tools/s3proxy && go build -o "$RUNNER_TEMP/s3proxy" .)
-          source bench/infra/ports.sh
-          start_proxy "$RUNNER_TEMP/s3proxy.log" 59101 \
-            "$RUNNER_TEMP/s3proxy" -listen :59100 -listen-uncounted :59102 -upstream localhost:59000
+          source bench/infra/proxy.sh
+          start_proxy "$RUNNER_TEMP/s3proxy.log" 29101 \
+            "$RUNNER_TEMP/s3proxy" -listen :29100 -listen-uncounted :29102 -upstream localhost:29000
           AWS_ACCESS_KEY_ID=benchkey AWS_SECRET_ACCESS_KEY=benchsecret123 AWS_DEFAULT_REGION=us-east-1 \
-            aws s3api create-bucket --endpoint-url http://localhost:59000 --bucket bench
+            aws s3api create-bucket --endpoint-url http://localhost:29000 --bucket bench
       - run: uv run --no-sync timebench run iiot --scale tiny --target s3 --systems timelake --readers timelake --runs 1
+        env: # on a slow runner, a query takes longer than the default second, and the next one looks for a new version
+          TIMEBENCH_TIMELAKE_SETTINGS: timelake.version_check_interval=1h
       - run: uv run --no-sync timebench gate latest
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
@@ -185,7 +196,7 @@ jobs:
         run: bun run --cwd packages/timelake-client check:wasm
       - run: bun test scripts
       - name: Website runs match bench/results/runs
-        run: bun dashboard/scripts/sync-results.ts && git diff --exit-code dashboard/data/runs
+        run: bun dashboard/scripts/sync-results.ts && git diff --exit-code dashboard/data
       # Vercel builds the site on every push, without the files in .vercelignore; build it here in the same way, so a
       # change that breaks it fails CI. The last step, since the other files are gone afterwards.
       - name: Website builds from the files that Vercel gets

@@ -44,6 +44,8 @@ Timelake’s own options work with every backend:
 | `timelake_cache_block_bytes` | The block size. Default 1048576 (1 MiB). |
 | `timelake_cache_request_bytes` | The largest GET the cache sends: longer runs of missing blocks are split into parts fetched at once. Default 1048576 (1 MiB); `0` for no limit. More, smaller requests finish sooner when each request streams at a limited rate, as on S3 (about 50–90 MiB/s), at the price of more requests. |
 | `timelake_metadata_cache_bytes` | The most memory a lake object keeps of its tables’ [metadata files](#metadata-cache). Default 268435456 (256 MiB); `0` keeps none. The newest version of each table it loaded, with the list of its data files, is kept in addition. |
+| `timelake_commit_queue` | What becomes of the commits that a lake object makes to the same table at the same time: `on`, `one-by-one`, or `off`. Default `on`: they wait in a queue, and appends that wait go into one commit. With `one-by-one`, each waits for its turn and has a commit of its own, so a snapshot has the rows of one append. Choose that if you want to [roll back](/docs/cli#rollback) single appends: with `on`, going back to the snapshot before an append also takes out the others in its commit. With `off`, they race as those of several processes do, and the ones that lose try again. See [several writers in one process](/docs/architecture#several-writers-in-one-process). |
+| `timelake_background_writes` | When a commit writes its version hint and head: `on`, in the background after it returned, or `off`, before it returns. Default `on`. Use `off` where the host stops the process right after an append, as [AWS Lambda](#aws-lambda-and-hosts-like-it) does. It makes the median append on S3 0.15 seconds instead of 0.08. With `on`, the version hint was behind on all 6 tables whose process was stopped for 17 minutes, and on 2 of them also after that. With `off`, it never was. |
 | `timelake_conditional_write_check` | `on` tests the store's [conditional writes](#conditional-writes-are-required) with the first table that an opened lake creates; `off` trusts the store. Default `on`; the local disk needs no test. |
 | `timelake_local_root` | Write objects under a local directory (see below). |
 
@@ -84,9 +86,9 @@ Object stores charge per request as well as per GB. On AWS S3 Standard (us-east-
 | PUT (conditional) | 1 | `vN+1.metadata.json`: the commit |
 | LIST | 1 | the metadata files: is the new version [the table’s](/docs/architecture#commit-protocol)? |
 | PUT | 2 | the version hint and the head, in the background |
-| GET | 2 | the head’s first bytes (so it never moves backwards) and the new file’s footer, in the background |
+| GET | 2 | the head’s first bytes (so it never moves backwards) and the new file’s footer, in the background. One more, for the version hint, if another process has written that since this one did |
 
-So about 7 PUTs, 1 LIST, 2 GETs, and 1 HEAD: at one append per second, about $3.50 a day on S3. Each extra partition adds 1 PUT (and 1 GET for its footer); a large file is uploaded in parts. Inline maintenance adds the reads and writes of the files it compacts. With `timelake.head-format=none` a table has no head: 1 PUT and 2 GETs fewer per commit, and slower first queries. The WebAssembly writer also GETs `vN.metadata.json` once, with the LIST. If another writer commits right after or before, the check reads its metadata file (1 GET), and a retry may read one more. After a server error or a timeout, the conditional PUT is sent again, each time after a GET that looks for the file. A LIST covers 1,000 metadata files; a table has far fewer unless it keeps thousands of snapshots. In [S3 directory buckets](#s3-directory-buckets), a commit takes more of them.
+So about 7 PUTs, 1 LIST, 2 GETs, and 1 HEAD: at one append per second, about $3.50 a day on S3. Each extra partition adds 1 PUT (and 1 GET for its footer); a large file is uploaded in parts. Inline maintenance adds the reads and writes of the files it compacts. With `timelake.head-format=none` a table has no head: 1 PUT and 2 GETs fewer per commit, and slower first queries. The WebAssembly writer also GETs `vN.metadata.json` once, with the LIST. If it opened the table when there was no head of the newest version, its commit also reads manifests for the new one: 1 GET for each append since the outdated head, or 1 GET for each manifest of the table (at most about 8) if there is no head. The table setting [`head-read-bytes`](/docs/settings) limits that to 4 MiB; with `0`, it reads none, and leaves no head until a commit merges the manifests. If another writer commits right after or before, the check reads its metadata file (1 GET), and a retry may read one more. After a server error or a timeout, the conditional PUT is sent again, each time after a GET that looks for the file. A LIST covers 1,000 metadata files; a table has far fewer unless it keeps thousands of snapshots. In [S3 directory buckets](#s3-directory-buckets), a commit takes more of them.
 
 **Storing.** S3 Standard storage costs $0.023 per GB-month; an EBS gp3 disk, where a database keeps its data, costs $0.08. In the [TimescaleDB comparison](https://github.com/polythings/timelake/blob/main/bench/results/TIMESCALE.md) the same TSBS IoT data took 413 MB in TimescaleDB’s columnstore and 228 MB of Parquet in Timelake: about 6× less to keep in the bucket, before counting the server the database runs on.
 
@@ -144,10 +146,43 @@ Then each query reads its data: one GET per run of missing blocks, a few per fil
 - With `1s`, a process writes each of the two at most once a second, always for its newest commit. What was committed in between is skipped. The first commit after a pause is written at once, so a table with less than a commit a second notices nothing. Commits don’t wait.
 - The price: with several commits a second, the hint and the head can be about a second old. Timelake’s readers still find the newest version, with a few more requests. A program that goes by the hint alone, such as DuckDB on the table’s directory over HTTPS, sees the table as it was then. And a program that ends right after a commit can wait up to a second for these two writes (`timelake::flush()` in Rust; the CLI and the Python package call it).
 - With `0s`, each of the two is written again as soon as the write before is done.
+- With `timelake_background_writes=off`, a commit returns after both are written. So with `1s` it waits for up to a second if the process has just written them, and one thread makes about one commit a second.
 - **Why the default is per store:** S3 has no such limit, and a current head saves readers requests there. A longer interval than `0s` saves two PUTs for each commit that is skipped.
-- Each process has an interval of its own, so with several writers the store can still answer with 429. Such an answer to one of these two writes, or to a new version’s metadata file that another writer has just created, doesn’t lower the rate of the lake’s other requests (`timelake_request_rate`). It is counted, and the write is sent again. If that comes after the hint of a newer commit from another process, the hint names the older version until the next commit.
+- Each process has an interval of its own, so with several writers the store can still answer with 429. Such an answer to one of these two writes, or to a new version’s metadata file that another writer has just created, doesn’t lower the rate of the lake’s other requests (`timelake_request_rate`). It is counted, and the write is sent again.
 
 **`timelake.head-format=none`** (a table property, for writers). No head: 1 PUT and 2 GETs fewer per commit, and first queries fall back to the metadata chain (3 round trips instead of 1 for `latest`).
+
+### AWS Lambda and hosts like it
+
+Lambda stops a function when its handler returns, and lets it go on with the next call, or never. A commit is done when `append` returns, but its version hint and [head](/docs/architecture#commit-protocol) are written in the background after that, so there they may come minutes later or not at all. After a stop of 17 minutes, 4 of 6 processes found that their requests had failed, and nobody sends them again before the table’s next commit. No rows are lost. What suffers are readers: Timelake finds the newest version anyway, with a few more requests, but engines that go by `version-hint.text`, such as DuckDB, see the older table until then.
+
+So open the lake with `timelake_background_writes=off` there:
+
+```python
+import functools
+import os
+
+import pyarrow as pa
+import timelake
+
+
+@functools.cache
+def table() -> timelake.Table:
+    """Opened by the first call, and kept while the function is warm."""
+    lake = timelake.Lake(os.environ["TIMELAKE_WAREHOUSE"], storage_options={"timelake_background_writes": "off"})
+    return lake.table(os.environ["TIMELAKE_TABLE"])
+
+
+def handler(event, context):
+    rows = pa.Table.from_pylist(event["rows"], schema=table().schema)
+    # A call that is sent again has the same id, and appends nothing the second time.
+    table().append(rows, batch_id=event["id"], maintain=False)
+```
+
+- **What it costs:** time, and no requests. On S3 from the same region, with 100 rows per append, the median append took 150 ms instead of 80, and the 95th percentile 0.64 seconds instead of 0.51.
+- **`on` with `timelake.flush()` at the end of the handler** does the same for a function that commits several times per call, and waits only once. `flush` waits for everything that this process still writes in the background, at most for `timeout` seconds if you set one, and returns what isn't written.
+- **If the store doesn't answer,** a commit with `off` waits for the hint and the head for at most [`commit-timeout`](/docs/settings). It then succeeds, because its rows are in the table: Python warns, and `timelake.flush()` names the objects. Don't append the rows again. The table's next commit writes both objects anew.
+- **Maintenance:** by default some appends also merge small files before they return, which takes longer than the append itself and can run into the function's timeout. `maintain=False` leaves that out. Then run `Table.maintain()` on a schedule, in a [function of its own](/docs/quick-start/aws/checks) with a longer timeout.
 
 ## Block cache
 
@@ -173,6 +208,8 @@ Two things take memory whatever the budget:
 - **The newest version of each table the lake object loaded** (at most 1,024 tables), with the list of its data files and their column statistics: about 0.1 MB for a file of 300 columns.
 - **The footers of a running query.** A query gets the footers of all files left after pruning before it starts, and keeps them until it ends. That includes files it turns out not to need, such as the older ones under `ORDER BY time DESC LIMIT 10`.
 
+Queries that need the same table or metadata file at the same time read it once. A dashboard that opens with 20 panels on one table loads the table once, not 20 times. If such a load fails, the query that started it gets the error, and each query that waited for it loads the table itself. A query can join a load that began before it. If that was longer ago than `version-check-interval` allows, the query also checks for a newer version, so it sees every commit made before it started if the interval is 0.
+
 With `0`, or a budget much smaller than the metadata in use, a process that commits often sends more requests: each commit reads the last-value index again, and for the new head it reads the head it replaces (instead of a footer from each file) and the footers of at most one file besides those it wrote. A process that makes one commit needs none of this again, and loses nothing with `0`.
 
 ## Conditional writes are required
@@ -188,7 +225,7 @@ Before an opened lake creates its first table, Timelake writes an object of its 
 | Store | Conditional writes |
 | --- | --- |
 | Local disk, RustFS | Tested by CI on every change, with several writers that commit at once. |
-| AWS S3 | Used by the weekly [benchmark](/benchmarks), with one writer per table. |
+| AWS S3 | Tested by hand in December 2026, with up to 16 writers that committed to one table at once. The weekly [benchmark](/benchmarks) uses it with one writer per table. |
 | S3 Express One Zone | Tested by hand in December 2026, with six writers that committed at once (see [below](#s3-directory-buckets)). |
 | Tigris, GCS, Azure Blob Storage, Cloudflare R2, and MinIO | Documented by the stores, not tested with several Timelake writers. For Tigris, see below. |
 | Wasabi, Backblaze B2 | Not mentioned in their documentation, and not tested. See [Object stores](/docs/storage/stores#wasabi). |
@@ -203,6 +240,8 @@ aws s3api delete-object --bucket my-bucket --key probe.txt
 ```
 
 A probe from one place doesn't show what writers in different regions see. Tigris checks a conditional write against the latest state in one region only on its default `global` and dual-region buckets ([Tigris docs](https://www.tigrisdata.com/docs/objects/conditionals)), so writers in two regions could both commit the same version. Create a Tigris lake bucket as single-region or multi-region, or keep every writer in one region.
+
+**The version hint and the head** are written on condition, too: only if they haven’t changed since this process read them, or wrote them itself (`If-Match`). So the late request of a slow writer doesn’t put back an older version, which engines that go by the hint, such as DuckDB, would read. On local disk, which has no such write, Timelake looks at the file right before it writes. That is safe for the writers of one process; one in another process can still come in between. On a store that answers without `ETag`s it writes without a condition. In a store that has put-if-absent but refuses `If-Match`, both would stay behind; we know of none. A commit never fails because of these two, and the next one writes them again. The WebAssembly writer still writes both without a condition ([#589](https://github.com/polythings/timelake/issues/589)).
 
 ## S3 directory buckets
 

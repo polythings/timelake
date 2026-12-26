@@ -43,7 +43,7 @@ aws firehose create-delivery-stream --delivery-stream-name timelake-readings --d
   }'
 ```
 
-`AppendDelimiterToRecord` puts each record on its own line, which `read_file` reads as JSON lines. A longer buffer interval (up to 900 s) means fewer, larger commits.
+`AppendDelimiterToRecord` puts each record on its own line, which `ingest_s3` reads as JSON lines. A longer buffer interval (up to 900 s) means fewer, larger commits.
 
 Try it:
 

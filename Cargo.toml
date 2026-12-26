@@ -21,8 +21,8 @@ timelake-format = { path = "crates/timelake-format", version = "0.7.0" }
 timelake-service = { path = "crates/timelake-service" }
 # Iceberg manifests, manifest lists, metadata, the Arrow schema and file statistics without I/O of their own
 # (github.com/polythings/lakekit), shared with the WASM reader and writer.
-lakekit-core = "0.1.1"
-lakekit-iceberg = { version = "0.1.1", default-features = false }
+lakekit-core = "0.1.2"
+lakekit-iceberg = { version = "0.1.2", default-features = false }
 # loko's store, clock, and random services, as lakekit uses them.
 loko-store = "0.2"
 loko-clock = "0.2"
@@ -31,6 +31,7 @@ loko-random = "0.2"
 # iceberg 0.10.1 with only its Arrow version raised (github.com/polythings/iceberg-rust), library name `iceberg`.
 iceberg = { package = "polythings-iceberg", version = "0.59.0", git = "https://github.com/polythings/iceberg-rust", rev = "f2a9c27715efeddaf92f697216c49c157a215a02" }
 datafusion = "55.2"
+stacker = "0.1.25"
 arrow = { version = "59.3", features = ["prettyprint", "ipc_compression"] }
 parquet = { version = "59.3", features = ["async", "object_store"] }
 object_store = { version = "0.13.2", features = ["aws", "gcp", "azure", "http"] }
@@ -59,6 +60,7 @@ tempfile = "3"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.22"
 flate2 = "1"
+http = "1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "server-graceful", "service", "tokio"] }
 subtle = "2"
@@ -71,6 +73,7 @@ serde_path_to_error = "0.1"
 # What arrow-ipc reads streams with, to check a stream from outside before it does.
 flatbuffers = "25.2.10"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"] }
+md-5 = "0.11"
 # Tests only: how much memory something takes, the signature of a request to S3 (with what object_store signs it), and
 # calls to an HTTP service without a socket.
 peak_alloc = "0.3"
@@ -84,11 +87,14 @@ debug = "line-tables-only"
 # What users download (wheels, CLI binaries; .github/workflows/release.yml). Without debug info: line tables alone
 # made the Linux builds 160 MB, over PyPI's 100 MB limit. Symbol names stay, so panics still name functions,
 # except in the wheels, which are built with `--strip`: 55 MB less, and serverless platforms limit the size.
+# One code generation unit: with the 16 of a release build, each unit has its own copy of the generic functions that it
+# uses, which made the Linux library for x86_64 160 MB instead of 108 (#552).
 [profile.dist]
 inherits = "release"
 debug = false
 strip = "debuginfo"
 lto = "thin"
+codegen-units = 1
 
 # Dependencies (DataFusion, Arrow, …) are huge with full debug info; keep it for our own crates only.
 [profile.dev.package."*"]

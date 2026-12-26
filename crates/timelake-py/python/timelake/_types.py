@@ -41,14 +41,19 @@ class MaintainReport(TypedDict):
 
     ``more_to_compact`` says compaction left files a later run merges: a group of more files than one merge reads
     was merged in parts. ``files_unmatched`` has the files compaction left alone because it can't match their columns
-    with the table's for certain. ``rollup_rows_skipped`` counts rows that rollups will never have, since retention
+    with the table's for certain. ``partitions_taken_for_dropped`` names partitions that count as dropped although they
+    are there: Timelake 0.7.0 or older dropped them, by what the rollups count, and rows arrived for them later.
+    ``rows_dropped`` counts the rows of the files that retention dropped, also those that a later row for the same
+    series and time had replaced. ``rollup_rows_skipped`` counts rows that rollups will never have, since retention
     dropped them or the rest of their bucket before a refresh saw them. It goes by the files, so rows that they do have
     count too once compaction has merged both. ``objects_waiting`` counts files of expired snapshots that stay for
     running queries until ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files
     that were due for deletion but stay because the newest version uses them: listed by an expiry that was cut short or
     gave up before it published, or by a writer with an outdated version.
     ``objects_outside`` counts files no snapshot uses any more that are in another store than the table: they are left
-    alone. ``seconds`` is the time the run took.
+    alone. ``batch_id_files_lost`` counts files with batch ids that another program had deleted, now replaced by empty
+    ones: the batches that were in them count as new. ``index_built`` says that the table had no last-value index, so
+    the run built one, and read ``index_bytes_read`` of data files for it. ``seconds`` is the time the run took.
     """
 
     partitions_compacted: int
@@ -61,14 +66,19 @@ class MaintainReport(TypedDict):
     files_unmatched: list[str]
     partitions_dropped: int
     files_dropped: int
+    rows_dropped: int
+    partitions_taken_for_dropped: list[str]
     rollups_refreshed: int
     rollup_rows: int
     rollup_rows_skipped: int
+    index_built: bool
+    index_bytes_read: int
     snapshots_expired: int
     objects_deleted: int
     objects_waiting: int
     objects_kept: int
     objects_outside: int
+    batch_id_files_lost: int
     seconds: float
 
 
@@ -79,6 +89,20 @@ class CacheStats(TypedDict):
     disk_hits: int
     misses: int
     bytes_fetched: int
+
+
+class FlushReport(TypedDict):
+    """What became of the version hints and heads that commits write in the background.
+
+    ``complete``: all of them are written. ``unfinished`` has the URIs of those that were still being written when the
+    time was up. ``failed`` has the error of each object whose last write failed, by its URI. The table's rows are
+    safe, and its next commit writes the object again. Until then, engines that go by the version hint may read an older
+    version.
+    """
+
+    complete: bool
+    unfinished: list[str]
+    failed: dict[str, str]
 
 
 class RequestStats(TypedDict):
@@ -143,6 +167,7 @@ class _AppendResult(TypedDict):
     commit_ms: float
     attempts: int
     duplicate: bool
+    index_deleted: bool
 
 
 class AppendResult(_AppendResult, total=False):
@@ -153,6 +178,8 @@ class AppendResult(_AppendResult, total=False):
     ``Table.maintain()`` later instead of retrying the append). Both are there when only the refresh of a rollup
     failed: ``maintenance`` says what the rest of the run did. ``version`` is the append's when maintenance failed, also
     if a part of it committed. A skipped duplicate batch reports 0 rows, files and bytes with ``duplicate`` set.
+    ``index_deleted`` says that another program had deleted the table's last-value index, so queries for the newest rows
+    read the data files until ``Table.maintain()`` has built one. Later appends don't report it again.
     """
 
     maintenance: MaintainReport
@@ -179,12 +206,14 @@ class PartitionInfo(TypedDict):
 class SnapshotInfo(TypedDict):
     """One snapshot, with the counts from its summary.
 
-    ``id`` is a string, as in the CLI's JSON; ``Table.rollback(int(id))`` returns to it.
+    ``id`` is a string, as in the CLI's JSON; ``Table.rollback(int(id))`` returns to it. ``appends`` is more than 1 if
+    several appends shared the commit; a rollback to the snapshot before it takes out all of them.
     """
 
     id: str
     timestamp_ms: int
     operation: str
+    appends: int
     added_records: int
     deleted_records: int
     added_files: int
@@ -210,7 +239,7 @@ class TableInfo(TypedDict):
 
     ``format_version`` is Iceberg's, ``timelake_format_version`` the table format's. ``retention`` is a duration
     such as ``"90d"``. ``partitions`` are newest first; ``snapshots`` are the newest 50, newest first, of
-    ``snapshot_count``.
+    ``snapshot_count``. ``warnings`` say what is wrong with the table, and what to do.
     """
 
     name: str
@@ -236,3 +265,4 @@ class TableInfo(TypedDict):
     rollup: RollupInfo | None
     partitions: list[PartitionInfo]
     snapshots: list[SnapshotInfo]
+    warnings: list[str]

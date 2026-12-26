@@ -10,14 +10,14 @@ use std::sync::Arc;
 use arrow_schema::SchemaRef;
 
 use lakekit_iceberg::arrow::{data_type, schema_to_arrow};
-pub use lakekit_iceberg::metadata::{Metadata, NewSnapshot};
+pub use lakekit_iceberg::metadata::{Metadata, NewSnapshot, Snapshot};
 use serde_json::{Map, Value};
 
 use crate::commit::{PastSnapshot, by_field_id_after};
 use crate::error::{WriteError, WriteResult};
 use crate::history::{Commit, RolledBack};
 use crate::iceberg::PartitionField;
-use crate::keys::{ColumnHistory, PastColumn, PastSchema, PastSortOrder};
+use crate::keys::{ColumnHistory, PastColumn, PastPartitionSpec, PastSchema, PastSortOrder};
 use crate::{Chunk, Contract, IcebergType, summary};
 
 pub use lakekit_iceberg::arrow::FIELD_ID_KEY;
@@ -74,15 +74,23 @@ fn past_sort_order(order: &Value) -> Option<PastSortOrder> {
     })
 }
 
+fn past_partition_spec(id: i32, fields: &Value) -> PastPartitionSpec {
+    // What can't be read is no reason not to read the table. It equals no setting, so nothing is written.
+    let field = |f: &Value| {
+        let transform = f.get("transform").and_then(Value::as_str).unwrap_or("unknown");
+        (self::id(f, "source-id").unwrap_or_default(), transform.to_string())
+    };
+    PastPartitionSpec { id, fields: fields.as_array().map_or(&[][..], Vec::as_slice).iter().map(field).collect() }
+}
+
 /// What Timelake reads from table metadata, besides what lakekit reads.
 pub trait TimelakeMetadata {
     /// The Timelake contract in the properties, with the names the key columns have now.
     fn contract(&self) -> WriteResult<Contract>;
     /// The columns, now and in earlier schemas.
     fn column_history(&self) -> WriteResult<ColumnHistory>;
-    /// Whether the current snapshot or one of its ancestors committed batch `batch_id`
-    /// (`timelake.batch-id`).
-    fn history_has_batch(&self, batch_id: &str) -> bool;
+    /// The metadata with the property `name` set, or without it.
+    fn with_property(&self, name: &str, value: Option<&str>) -> WriteResult<Metadata>;
     /// The sequence number after which all commits went by field ids ([`by_field_id_after`]).
     fn by_field_id_after(&self) -> i64;
     /// The current schema's top-level columns.
@@ -97,8 +105,6 @@ pub trait TimelakeMetadata {
     fn snapshot_list(&self) -> Vec<SnapshotRef>;
     /// The snapshots a branch or tag points at (`main` among them).
     fn referenced_snapshots(&self) -> HashSet<i64>;
-    /// This metadata with table property `key` set to `value`.
-    fn with_property(&self, key: &str, value: &str) -> WriteResult<Metadata>;
     /// Which snapshot became the current one when (ms since the epoch), oldest first.
     fn snapshot_log(&self) -> Vec<(i64, i64)>;
     /// The record `known` of what rollbacks took out of the history, with what this metadata shows.
@@ -120,25 +126,31 @@ impl TimelakeMetadata for Metadata {
         }
         let mut orders: Vec<&Value> = list("sort-orders").iter().collect();
         orders.sort_by_key(|o| o.get("order-id").and_then(Value::as_i64));
-        // The first partition spec, as the first sort order: another engine may have added others.
-        let first = list("partition-specs").iter().min_by_key(|s| s.get("spec-id").and_then(Value::as_i64));
-        let partition = match first {
-            Some(spec) => spec.get("fields"),
+        let read = |spec: &Value| Some(past_partition_spec(id(spec, "spec-id")?, spec.get("fields")?));
+        let mut partition_specs: Vec<_> = list("partition-specs").iter().filter_map(read).collect();
+        if partition_specs.is_empty() {
             // Format v1 may have the current one only.
-            None => Some(self.partition_spec_json()?.1),
-        };
-        let by_time = |f: &&Value| f.get("transform").and_then(Value::as_str).and_then(Chunk::from_transform).is_some();
-        let time = partition.and_then(Value::as_array).and_then(|fields| fields.iter().find(by_time));
+            let (id, fields) = self.partition_spec_json()?;
+            partition_specs.push(past_partition_spec(id, fields));
+        }
         Ok(ColumnHistory {
             schemas,
             current: current.id,
             sort_orders: orders.into_iter().filter_map(past_sort_order).collect(),
-            partition_time: time.and_then(|f| id(f, "source-id")),
+            partition_specs,
         })
     }
 
-    fn history_has_batch(&self, batch_id: &str) -> bool {
-        self.ancestors().iter().any(|s| s.summary.get(summary::BATCH_ID).map(String::as_str) == Some(batch_id))
+    fn with_property(&self, name: &str, value: Option<&str>) -> WriteResult<Metadata> {
+        let mut json = self.as_json().clone();
+        let properties =
+            json.as_object_mut().map(|m| m.entry("properties").or_insert_with(|| Value::Object(Map::new())));
+        let properties = properties.and_then(Value::as_object_mut).ok_or_else(|| corrupt("table properties"))?;
+        match value {
+            Some(value) => properties.insert(name.into(), value.into()),
+            None => properties.remove(name),
+        };
+        Ok(Metadata::from_json(json)?)
     }
 
     fn by_field_id_after(&self) -> i64 {
@@ -225,15 +237,6 @@ impl TimelakeMetadata for Metadata {
     fn referenced_snapshots(&self) -> HashSet<i64> {
         let Some(Value::Object(refs)) = self.as_json().get("refs") else { return HashSet::new() };
         refs.values().filter_map(|r| r.get("snapshot-id")?.as_i64()).collect()
-    }
-
-    fn with_property(&self, key: &str, value: &str) -> WriteResult<Metadata> {
-        let mut json = self.as_json().clone();
-        let object = json.as_object_mut().ok_or_else(|| corrupt("not an object"))?;
-        let properties = object.entry("properties").or_insert_with(|| Value::Object(Map::new()));
-        let properties = properties.as_object_mut().ok_or_else(|| corrupt("properties"))?;
-        properties.insert(key.into(), value.into());
-        Ok(Metadata::from_json(json)?)
     }
 
     fn snapshot_log(&self) -> Vec<(i64, i64)> {

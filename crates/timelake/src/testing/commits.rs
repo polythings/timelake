@@ -7,9 +7,12 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
+use iceberg::spec::{SnapshotReference, SnapshotRetention};
+use timelake_format::layout::{expired_files_due, expired_files_uri};
 use timelake_format::property;
 
 use super::{FaultyStore, T0, batch, no_maintenance, opts, reopen, schema};
+use crate::commit::publish_retrying;
 use crate::error::Result;
 use crate::{Lake, MaintainOptions, Session, Table, TableOptions};
 
@@ -36,8 +39,23 @@ pub(crate) async fn table_with(lake: &Lake, o: TableOptions, rows: Range<i32>) -
     t
 }
 
+/// Tags the current snapshot, as another engine would.
+pub(crate) async fn tag(table: &Table, name: &str) -> Table {
+    let name = name.to_string();
+    let tagged = publish_retrying(table, move |base| {
+        let name = name.clone();
+        async move {
+            let snapshot = base.metadata().current_snapshot_id().unwrap();
+            let reference = SnapshotReference::new(snapshot, SnapshotRetention::Tag { max_ref_age_ms: None });
+            Ok(Some((base.next_metadata().set_ref(&name, reference)?.build()?.metadata, None, ())))
+        }
+        .boxed()
+    });
+    tagged.await.unwrap().0
+}
+
 pub(crate) async fn expire(table: &Table) -> Table {
-    let only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+    let only = MaintainOptions { compact: false, retention: false, index: false, ..MaintainOptions::default() };
     table.maintain(only).await.unwrap().0
 }
 
@@ -76,6 +94,18 @@ pub(crate) async fn drop_without_a_marker(lake: &Lake) {
     crate::flush().await;
     let files = lake.storage().list(&format!("{}/iot/r", lake.location())).await.unwrap();
     lake.storage().delete_many(files.into_iter().map(|file| file.uri).collect()).await.unwrap();
+}
+
+/// Lets the time of every list of expired files come.
+pub(crate) async fn make_lists_due(lake: &Lake, location: &str) {
+    let storage = lake.storage();
+    for (i, o) in storage.list(location).await.unwrap().iter().enumerate() {
+        if expired_files_due(&o.uri).is_some_and(|due| due > 1000) {
+            let list = storage.read(&o.uri).await.unwrap();
+            storage.write(&expired_files_uri(location, 1, format!("due-{i}")), list).await.unwrap();
+            storage.delete(&o.uri).await.unwrap();
+        }
+    }
 }
 
 /// The `device` of every row, as a new process reads them. The files have no row twice.

@@ -3,16 +3,17 @@ number: 20
 title: Maintenance runs, retention and expiry
 area: Maintenance
 status: in-progress
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [0.1.0, 0.3.0, 0.5.0, unreleased]
 related: [13, 19, 27]
-issues: [18, 50, 271, 313, 433]
+issues: [18, 50, 271, 313, 433, 443]
 ---
 
 # 20. Maintenance runs, retention and expiry
 
-**In progress** · updated 2026-12-24 · versions 0.1.0, 0.3.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-25 · versions 0.1.0, 0.3.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 13](0013-wasm-writes.md), [spec 19](0019-compaction.md), [spec 27](0027-rollups.md)
+· decision records: [One append does the maintenance that several writers find due](decisions/0016-maintenance-in-turns.md)
 
 ## Summary
 
@@ -28,7 +29,7 @@ Timelake has to be scheduled. Orphan-file cleanup and sharded runs are open.
 |------|-------------|--------|
 | Compaction | [spec 19](0019-compaction.md) | Built |
 | Rollup refresh | Incremental, from the raw table's changed buckets ([spec 27](0027-rollups.md)) | Built (0.5.0) |
-| Retention | Per-table TTL (e.g. raw 90 d, 1-min rollup 2 y, 1-h rollup forever). Drops whole partitions (metadata-only when aligned), after the rollups were refreshed ([spec 27](0027-rollups.md)), by the newest version's retention | Built |
+| Retention | Per-table TTL (e.g. raw 90 d, 1-min rollup 2 y, 1-h rollup forever). Drops whole partitions (metadata-only when aligned), after the rollups were refreshed ([spec 27](0027-rollups.md)), by the newest version's retention. The report has how many rows went, and `append` and `import` in the CLI say it (#477) | Built |
 | Snapshot expiry | Expires old snapshots and deletes the files only they reference, never one a branch or tag points at; `timelake.keep-snapshots-until` keeps them longer (0.3.0, for upgrades). What the kept snapshots use is read in full first: if a manifest list or manifest of one is missing, expiry stops with an error naming it and deletes nothing; one only expired snapshots used that is already gone is skipped. In the engine it also runs after an earlier step failed, for example because a table's [key can't be told](0004-table-contract.md#key-columns-another-program-renamed) (unreleased) | Built |
 | Expired files | Files only expired snapshots used are deleted `timelake.expired-file-retention` (1 h, or `off`) after the last of those snapshots stopped being the current one; see below | Built (unreleased) |
 | Orphan cleanup | Deletes files no snapshot references (#50) | Planned |
@@ -78,7 +79,8 @@ when a run began can still be in use by the time it deletes, so expiry looks for
   the run's own version uses stays too. The list then stays as well when a file on it is used by that version only,
   because nothing else may know the file any more.
 - If the newest version isn't known, or a manifest it needs can't be read, nothing is deleted and the run fails. Its
-  lists are there, so a later run checks the files again.
+  lists are there, so a later run checks the files again. Several manifests are read at a time, but all of them before
+  the first delete.
 - A manifest list or manifest is read once per run, however often it has to start over because others commit.
 - Between the check and the delete no file comes back into use. A commit has files of the version it is built on and new
   ones. A rollback, a branch or a tag, also from another Iceberg engine, takes a snapshot the metadata has. An engine
@@ -86,7 +88,8 @@ when a run began can still be in use by the time it deletes, so expiry looks for
   that.
 - Of the metadata files, expiry deletes only those older than the metadata log of the version it committed
   (`Pruning`, for both writers), so the version before the newest always stays. Commits rely on both to tell
-  that they landed where a version was deleted.
+  that they landed where a version was deleted. One that can't be read doesn't end the run: it stays, with all above
+  it up to the newest version. The ones below it go, since no other file depends on them.
 - A Timelake up to 0.7.0 on the same table does none of the checks: its expiry can still delete files in use when its
   version is outdated, also those of a commit that first landed beside the table and is about to be repeated. It writes
   no lists. It prunes metadata files by the same rule, but whatever table they are of.
@@ -135,8 +138,86 @@ An expiry that listed the files, or was about to, when another process did that 
 
 - **Inline:** after an append, `auto-maintain` runs the tasks whose thresholds are met (`compact-min-files`,
   `compact-cold-after`, `rollup-refresh-interval`, …), so small deployments need nothing else.
+- **One append does it for all** (unreleased, #443). Every process sees the same files, snapshots, and times. When each
+  append did what it found due, eight writers merged the same files at the same time, and one of the merges could be
+  committed: of 203 requests for an append, 167 went to maintenance, nearly all of them for merges that lost. Now one
+  append does it. Which one follows from the table's metadata, so all writers agree without talking to each other
+  (`timelake_format::maintain::Turns`):
+  - One commit made it due: the append with the last file that a merge needs, or the first commit after a time had
+    passed. That append does it. If that commit wasn't an append, or was one without maintenance, the next append does.
+  - Another append takes over while it is still due, since the first one can fail or its process can end: the first one
+    after 10 minutes, and the 17th and the 33rd. From the 49th on, each one does it, where it wrote and in cold
+    partitions. So a table with one append an hour waits for one append, not for 16.
+  - A partition is cold since the first commit with rows that are late enough. The snapshot of an append says how late
+    its rows go (`timelake.newest-time`). The files don't: when a partition that others write to is merged, the merged
+    file has the number of the newest commit in it, so counted from there, nobody ever takes over.
+    - Appends of 0.7.0, of other programs, and those without maintenance don't say it. For them, the number of their file
+      counts. Once that is merged, and no snapshot says when data moved on, the count is from the last file of the cold
+      partition. That is earlier, so another append can take over sooner, and more than one can do it.
+    - Data can have moved on with any commit after the one that added the partition's last file. As long as the table
+      lists that one, it lists all later ones, too, and the first of them with later rows is the right one. With the
+      defaults, it's never listed by then: a partition becomes cold an hour after its last rows, and a snapshot is kept
+      for an hour. Then the first listed commit with later rows counts if 16 appends with earlier rows are listed before
+      it. If it expires in turn, and another one becomes the first, 16 appends or more are between the two, and the one
+      whose turn it was to take over was among them.
+    - If there aren't 16, nobody can tell with which commit data moved on. The first listed one with later rows can be
+      another one after each expiry: counted from there, no append takes over in a table that keeps few snapshots. So
+      each append that finds the partition merges it, until one of the merges is committed. That costs the merges that
+      lose, as before. It happens in a table with less than 16 appends in the time that snapshots are kept, or with
+      `max-snapshots` below that, and once the first commit with later rows has expired and nobody has merged.
+    - Late rows in a cold partition make it due again: the count is from their commit.
+    - A row with a time far in the future makes every partition cold, as before. The count for each is from that commit
+      or from the partition's last file. If the row is removed, and a partition becomes cold later, the count is still
+      from that commit: more appends than one can do the merge, until its snapshot has expired.
+    - A table without a time column has no cold partitions, and its snapshots have no such time.
+  - The 10 minutes are by the times of the commits. After a commit by a clock that is ahead, the next ones get the same
+    time until the others have caught up. Until then, only the count of appends goes on.
+  - Only appends that do maintenance count. Their snapshot says so (`timelake.maintains`): `all`, or `files` for the
+    shared writer, which leaves rollups to the engine. Appends of 0.7.0 don't say it. They do all that is due, as before,
+    and nobody waits for them.
+  - The files of a partition are taken in parts, in commit order: each `compact-min-files` small ones are the turn of the
+    append that added the last of them. So appends that merge at the same time take other files. Parts next to each other
+    that are the turn of one append are merged as one.
+  - A merge that stopped at its limit says so (`timelake.more-to-compact`), and the next append goes on.
+  - If the commit that made it due isn't among the snapshots any more, each append does it.
+  - A branch or a tag keeps its snapshot when all others from that time have expired. An older snapshot in the list then
+    says nothing of the commits after it, and the first one after the gap is another one after each expiry: counted from
+    there, no append might ever take over. So only the newest snapshot counts as listed here, and those before it whose
+    sequence numbers follow each other without a gap. Whatever became due before that is done by each append. For the
+    number of snapshots that makes an expiry due, all of them count, as they do for the expiry itself.
+  - An append looks at the partitions that it wrote to, at cold ones, and at those that got files in the last 48 appends:
+    the one whose turn it is can be one that wrote elsewhere.
+  - With one writer nothing changes: the append that makes something due is the next one to look.
+  - It goes for merges, cold partitions, retention, expiry, and rollups. `timelake maintain` does all that is due.
+  - `auto-maintain-by = every-append` gives the behavior of before. That is of use if most writers end right after
+    their appends.
+  - `Table::maintain_after` runs the maintenance of appends made with `AppendOptions::maintain_later`, for a program that
+    has something else to do between the two, such as an answer to a sender.
+  - Other ways to choose it: [decision 16](decisions/0016-maintenance-in-turns.md).
+- **How many small files there can be,** in a model of a table (`crates/timelake-format/tests/turns_model.rs`):
+  random histories, the same in each run, of writers that append to one partition without a pause. An append takes one
+  step, a merge two or four, and any of a merge's steps can fail or be the last of its process. The test fails if a table
+  has more than the limit.
+
+  | Writers | p50 | p95 | Most | Limit | Files read per append | Merges lost per append |
+  |---|---|---|---|---|---|---|
+  | 1 | 6 | 9 | 10 | 12 | 1.1 | 0 |
+  | 2 | 9 | 15 | 18 | 24 | 1.2 | 0.01 |
+  | 8 | 23 | 36 | 50 | 60 | 2.5 | 0.11 |
+  | 8, with `every-append` | 8 | 13 | 16 | 24 | 7.4 | 0.64 |
+  | 16 | 38 | 59 | 88 | 90 | 3.9 | 0.16 |
+  | 8, half of them without maintenance | 29 | 49 | 63 | 80 | 2.0 | 0.06 |
+  | 8, half of them with 0.7.0 | 12 | 20 | 26 | 40 | 5.2 | 0.36 |
+  | 1, and 1 of 10 steps fails | 10 | 25 | 49 | 60 | 1.6 | 0 |
+  | 8, and 1 of 10 steps fails | 28 | 48 | 65 | 90 | 3.1 | 0.07 |
+  | 8 of all three kinds, and 1 of 10 steps fails | 22 | 44 | 65 | 90 | 4.9 | 0.10 |
+  | 8, and 1 of 2 steps fails | 56 | 107 | 134 | 200 | 21.3 | 0.01 |
+
+  The numbers are those with merges of four steps. If no append can finish a merge any more, there is no limit, as with
+  one writer. One writer that goes on alone after the others merges what they left within its next 60 appends.
 - **`timelake maintain`** (`Table.maintain()`) runs a full pass: every partition rewritten into one file, every rollup
-  refreshed (`--no-rollups` to skip), retention and expiry. Stateless: a cron job, a Kubernetes CronJob, a Lambda, or
+  refreshed (`--no-rollups` to skip), retention, a last-value index if the table has none (`--no-index` to skip,
+  [spec 6](0006-last-value-index.md)), and expiry. Stateless: a cron job, a Kubernetes CronJob, a Lambda, or
   triggered by commit events (catalog events, S3 notifications).
 - **Concurrency:** safe through Iceberg optimistic commits and conflict-aware retries ([spec 2](0002-commits.md)).
   - A run begins with the newest version, whichever one its caller has (#337). Inline maintenance begins with the version
@@ -206,3 +287,7 @@ An expiry that listed the files, or was about to, when another process did that 
 - 2026-12-24: a run begins with the newest version, and plans a step again whose files others replaced (#337).
 - 2026-12-24: retention goes by the time bounds of the files as well as by their partitions (#347).
 - 2026-12-24: files that wait don't slow down commits and loads on the local disk (#433).
+- 2026-12-24: one append does the maintenance that several find due (#443).
+- 2026-12-25: an append's snapshot says how late its rows go. A cold partition was not taken over while others appended to
+  the newest one: the merges there hid since when it was cold (#443).
+- 2026-12-25: the report counts the rows that retention dropped, and a load says so (#477).

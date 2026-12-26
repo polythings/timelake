@@ -85,6 +85,18 @@
   },
   {
     "default": {
+      "value": "one-append"
+    },
+    "description": "Which append does the maintenance that is due. With `one-append`, it is the one that made it due, or the first one after a compaction that did. If it's still due 16 appends or 10 minutes later, another append takes over. With `every-append`, each append does what it finds due: with several writers, all of them merge the same files, and one of the merges is committed.",
+    "kind": "one-append or every-append",
+    "levels": ["table"],
+    "name": "auto-maintain-by",
+    "property": "timelake.auto-maintain-by",
+    "since": "0.8.0",
+    "sql": "timelake.auto_maintain_by"
+  },
+  {
+    "default": {
       "value": "8"
     },
     "description": "Inline compaction merges a size tier of a partition once it has this many files.",
@@ -253,6 +265,18 @@
   },
   {
     "default": {
+      "value": "500"
+    },
+    "description": "A query with a plan of more levels than this ends with an error before it runs. Each operator in another one is a level, so a chain such as `a + b + c` has two. A join, a `GROUP BY`, or a filter on the result of another one is four. Every level takes some of a thread's stack, and a thread that has none left ends the whole process: this is what half of 2 MB is enough for (100 in a debug build, which takes more). Lists don't count. 0 is no limit.",
+    "kind": "count",
+    "levels": ["session"],
+    "name": "max-query-depth",
+    "property": "timelake.max-query-depth",
+    "since": "0.8.0",
+    "sql": "timelake.max_query_depth"
+  },
+  {
+    "default": {
       "value": "268435456"
     },
     "description": "Size at which compaction output and writes roll to a new file (256 MiB).",
@@ -325,6 +349,30 @@
   },
   {
     "default": {
+      "value": "7d"
+    },
+    "description": "How long a batch id is known after its snapshot has expired, counted from its commit: an append with a known id writes nothing. `off` forgets it with the snapshot.",
+    "kind": "duration or off",
+    "levels": ["table"],
+    "name": "batch-id-retention",
+    "property": "timelake.batch-id-retention",
+    "since": "0.8.0",
+    "sql": "timelake.batch_id_retention"
+  },
+  {
+    "default": {
+      "value": "100000"
+    },
+    "description": "Batch ids of expired snapshots kept at most (and at most 4 MiB of them); the oldest go first. Each process that appends with batch ids loads them.",
+    "kind": "count",
+    "levels": ["table"],
+    "name": "max-batch-ids",
+    "property": "timelake.max-batch-ids",
+    "since": "0.8.0",
+    "sql": "timelake.max_batch_ids"
+  },
+  {
+    "default": {
       "value": "arrow"
     },
     "description": "Format of the head object (`metadata/timelake-head`): `arrow`, `json`, a registered codec, or `none` for no head.",
@@ -346,6 +394,18 @@
     "property": "timelake.head-inline-bytes",
     "since": "0.3.0",
     "sql": "timelake.head_inline_bytes"
+  },
+  {
+    "default": {
+      "value": "4194304"
+    },
+    "description": "The most bytes of manifests that `TableWriter` in the TypeScript client reads for the head after a commit (4 MiB, about 10,000 data files), if it opened the table when there was no head of the newest version. After an outdated head it reads only what was added since, whatever the size of the table. If that is more than this, it writes no head, deletes an older one, and the first queries take longer. `0` reads nothing.",
+    "kind": "bytes",
+    "levels": ["table"],
+    "name": "head-read-bytes",
+    "property": "timelake.head-read-bytes",
+    "since": "0.8.0",
+    "sql": "timelake.head_read_bytes"
   },
   {
     "default": {
@@ -418,6 +478,18 @@
     "property": "timelake.version-check-interval",
     "since": "0.6.0",
     "sql": "timelake.version_check_interval"
+  },
+  {
+    "default": {
+      "value": "1m"
+    },
+    "description": "How long a commit may begin new attempts while other writers commit first. An attempt under way by then is finished. If it loses as well, the commit fails with a conflict, and nothing is committed. `0s` makes one attempt. A writer that something else stops after a time, such as a serverless function, needs a value well below that time. The maintenance in an append makes commits of its own, each with this time.",
+    "kind": "duration",
+    "levels": ["table"],
+    "name": "commit-timeout",
+    "property": "timelake.commit-timeout",
+    "since": "0.8.0",
+    "sql": "timelake.commit_timeout"
   },
   {
     "default": {
@@ -514,6 +586,30 @@
     "property": "timelake.key-field-ids",
     "since": "0.8.0",
     "sql": "timelake.key_field_ids"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "The file with the batch ids of expired snapshots. Expiry writes it.",
+    "kind": "file location",
+    "levels": [],
+    "name": "batch-id-record",
+    "property": "timelake.batch-id-record",
+    "since": "0.8.0",
+    "sql": "timelake.batch_id_record"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "What an ingestion keeps in the table, such as the numbers of its batches, and the sequence number of the snapshot that has it, too. Every commit writes it. It is for when that snapshot has expired, and later commits were made by another engine.",
+    "kind": "JSON",
+    "levels": [],
+    "name": "ingest-state",
+    "property": "timelake.ingest-state",
+    "since": "0.8.0",
+    "sql": "timelake.ingest_state"
   },
   {
     "default": {

@@ -15,7 +15,6 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use timelake::arrow::array::RecordBatch;
 use timelake::arrow::datatypes::SchemaRef;
-use timelake::datafusion::prelude::DataFrame;
 use timelake::{Error, Lake, MaintainOptions, MaintainReport, MaintainSteps, Session, TableName, UpgradeOptions};
 
 use crate::load::{Destination, LoadArgs, TableDef};
@@ -81,10 +80,13 @@ enum Cmd {
         /// Don't refresh the tables' rollups.
         #[arg(long)]
         no_rollups: bool,
+        /// Don't build a last-value index for tables without one. That reads the series and time of every row.
+        #[arg(long)]
+        no_index: bool,
     },
     /// Bring tables to the current format: format version, last-value index, sorted and compacted
     /// files, head object. Each step is a commit; no snapshot expires for --keep-snapshots, so
-    /// `rollback` undoes it. All tables if none given.
+    /// `rollback` brings back the rows and files from before. All tables if none given.
     Upgrade {
         tables: Vec<String>,
         /// Only show what would change.
@@ -131,8 +133,13 @@ enum Cmd {
     },
     /// Print the DuckDB SQL that reads a table without Timelake.
     Duckdb { table: String },
-    /// Delete a table and all its files.
-    Drop { table: String },
+    /// Delete a table and all its files, also those that a `DROP TABLE` in another engine left there.
+    Drop {
+        table: String,
+        /// Leave the files, as a `DROP TABLE` in another engine does. They take up storage until a `drop` without this.
+        #[arg(long)]
+        keep_files: bool,
+    },
     /// Rewrite timelake-tables.json, the table index for readers that cannot list (HTTPS, browsers).
     Index,
 }
@@ -219,13 +226,17 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Import { table, files, def, load } => import(&lake, &table, &files, &def, &load).await,
         Cmd::Sql(args) => sql(lake, args, started).await,
-        Cmd::Latest { table, format } => print_df(Session::new(lake).latest(&table).await?, format).await,
-        Cmd::Maintain { tables, no_compact, no_retention, no_expire, no_rollups } => {
+        Cmd::Latest { table, format } => {
+            let result = Session::new(lake).latest_with_stats(&table).await?;
+            print_batches(result.schema, &result.batches, format)
+        }
+        Cmd::Maintain { tables, no_compact, no_retention, no_expire, no_rollups, no_index } => {
             let steps = MaintainSteps {
                 compact: !no_compact,
                 retention: !no_retention,
                 rollups: !no_rollups,
                 expire: !no_expire,
+                index: !no_index,
             };
             maintain(&lake, tables, steps.into()).await
         }
@@ -273,9 +284,20 @@ async fn run(cli: Cli) -> Result<()> {
             println!("indexed {} tables: {}", names.len(), names.join(", "));
             Ok(())
         }
-        Cmd::Drop { table } => {
-            lake.drop_table(&table).await?;
-            println!("dropped {table}");
+        Cmd::Drop { table, keep_files: true } => {
+            match lake.drop_table_keeping_files(&table).await {
+                Ok(()) => println!("dropped {table}, and left its files"),
+                Err(timelake::Error::NotFound(_)) => println!("there is no table {table}"),
+                Err(e) => return Err(e.into()),
+            }
+            Ok(())
+        }
+        Cmd::Drop { table, keep_files: false } => {
+            if lake.drop_table(&table).await? {
+                println!("dropped {table}");
+            } else {
+                println!("there is no table {table}, and no files of one");
+            }
             Ok(())
         }
     }
@@ -317,15 +339,13 @@ async fn sql(lake: Lake, args: SqlArgs, started: Instant) -> Result<()> {
         return bench::run(&session, &sql, runs, started.elapsed().as_secs_f64(), args.proxy_admin.as_deref()).await;
     }
     for statement in session.parse(&sql)? {
+        let result = session.execute_with_stats(statement).await?;
+        print_batches(result.schema, &result.batches, args.format)?;
         if args.stats {
-            let result = session.execute_with_stats(statement).await?;
-            print_batches(result.schema, &result.batches, args.format)?;
             match args.format {
                 Format::Json => eprintln!("{}", serde_json::to_string(&result.stats)?),
                 _ => eprintln!("{}", result.stats),
             }
-        } else {
-            print_df(session.execute(statement).await?, args.format).await?;
         }
     }
     Ok(())
@@ -359,8 +379,15 @@ async fn upgrade(lake: &Lake, tables: Vec<String>, opts: &UpgradeOptions) -> Res
     Ok(())
 }
 
-/// The files that compaction left alone, the first [`LISTED_FILES`] of them.
-fn list_unmatched(r: &MaintainReport) {
+/// The partitions that count as dropped although they are there, and the files that compaction left alone, the first
+/// [`LISTED_FILES`] of them.
+fn list(r: &MaintainReport) {
+    for partition in &r.partitions_taken_for_dropped {
+        println!(
+            "  took partition {partition} for dropped: rollups count more rows there than the table has. Their buckets \
+             stay as they are"
+        );
+    }
     for file in r.files_unmatched.iter().take(LISTED_FILES) {
         println!("  left {file}");
     }
@@ -372,12 +399,12 @@ async fn maintain(lake: &Lake, tables: Vec<String>, opts: MaintainOptions) -> Re
         match lake.table(name).await?.maintain(opts.clone()).await {
             Ok((t, r)) => {
                 println!("{label}: {} → v{}", maintained(&r), t.version());
-                list_unmatched(&r);
+                list(&r);
             }
             // The rest of the run is done, and the other tables don't depend on it.
             Err(Error::RollupNotRefreshed { message, report, .. }) => {
                 println!("{label}: {}", maintained(&report));
-                list_unmatched(&report);
+                list(&report);
                 eprintln!("{label}: {message}");
                 failed += 1;
             }
@@ -407,6 +434,13 @@ fn maintained(r: &MaintainReport) -> String {
         0 => String::new(),
         n => format!(", left {n} no longer used in another store"),
     };
+    let lost = match r.batch_id_files_lost {
+        0 => String::new(),
+        n => format!(
+            ", put empty files in place of {n} with batch ids that another program had deleted (a batch that was in \
+             them is written twice if it is sent again)"
+        ),
+    };
     let more = if r.more_to_compact { "; more to compact, run again" } else { "" };
     let unmatched = match r.files_unmatched.len() {
         0 => String::new(),
@@ -416,10 +450,15 @@ fn maintained(r: &MaintainReport) -> String {
         0 => String::new(),
         n => format!(", up to {n} rows not in them: dropped, or the rest of their bucket was"),
     };
+    let index = if r.index_built {
+        format!(", built the last-value index ({:.1} MB read)", info::megabytes(r.index_bytes_read))
+    } else {
+        String::new()
+    };
     format!(
         "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), \
-         dropped {} partitions ({} files), refreshed {} rollups ({} rows{skipped}), expired {} snapshots, deleted {} \
-         objects{waiting}{kept}{outside} in {:.2}s",
+         dropped {} partitions ({} files, {} rows), refreshed {} rollups ({} rows{skipped}){index}, expired {} snapshots, deleted {} \
+         objects{waiting}{kept}{outside}{lost} in {:.2}s",
         r.partitions_compacted,
         r.files_rewritten,
         r.files_written,
@@ -428,6 +467,7 @@ fn maintained(r: &MaintainReport) -> String {
         info::megabytes(r.bytes_rewritten),
         r.partitions_dropped,
         r.files_dropped,
+        r.rows_dropped,
         r.rollups_refreshed,
         r.rollup_rows,
         r.snapshots_expired,
@@ -460,7 +500,11 @@ async fn duckdb(lake: &Lake, table: &str) -> Result<()> {
     println!("-- only v{}, without the requests that look up the newest version for every query:", t.version());
     println!("SELECT * FROM iceberg_scan('{}/metadata/v{}.metadata.json');", t.location(), t.version());
     // An index that queries don't read can have another column's values, or lack series.
-    if let Some(lvi) = t.last_value_index().filter(|_| t.contract().index_counts()) {
+    let index = t.last_value_index().filter(|_| t.contract().index_counts());
+    // Another program can have deleted it.
+    if let Some(lvi) = index
+        && lake.storage().exists(&lvi).await?
+    {
         println!("-- newest row per series (Timelake last-value index for v{}):", t.version());
         println!("SELECT * FROM read_parquet('{lvi}');");
     }
@@ -469,11 +513,6 @@ async fn duckdb(lake: &Lake, table: &str) -> Result<()> {
 
 /// Prints a result. A result without rows keeps its columns (a header, an empty table); a statement without columns
 /// (`SET`) prints nothing.
-async fn print_df(df: DataFrame, format: Format) -> Result<()> {
-    let schema = std::sync::Arc::new(df.schema().as_arrow().clone());
-    print_batches(schema, &df.collect().await?, format)
-}
-
 fn print_batches(schema: SchemaRef, batches: &[RecordBatch], format: Format) -> Result<()> {
     let mut out = std::io::stdout().lock();
     if schema.fields().is_empty() && !matches!(format, Format::None) {
@@ -518,6 +557,7 @@ mod tests {
     fn maintenance_lines_say_what_each_step_did() {
         let r = MaintainReport {
             files_dropped: 3,
+            rows_dropped: 40,
             bytes_rewritten: 2_500_000,
             more_to_compact: true,
             objects_deleted: 7,
@@ -528,12 +568,16 @@ mod tests {
         };
         let line = maintained(&r);
         assert!(line.contains("2.5 MB read; more to compact, run again)"), "{line}");
-        assert!(line.contains("dropped 0 partitions (3 files)"), "{line}");
+        assert!(line.contains("dropped 0 partitions (3 files, 40 rows)"), "{line}");
         let deleted = "deleted 7 objects (5 more once no running query can need them), kept 2 due for deletion but";
         assert!(line.contains(deleted), "{line}");
         assert!(line.contains("still in use, left 1 no longer used in another store in "), "{line}");
         let line = maintained(&MaintainReport { files_unmatched: vec!["a".into(), "b".into()], ..Default::default() });
         assert!(line.contains("0.0 MB read; left 2 files whose columns can't be matched"), "{line}");
+        let line = maintained(&MaintainReport { batch_id_files_lost: 1, ..Default::default() });
+        let lost =
+            "empty files in place of 1 with batch ids that another program had deleted (a batch that was in them is";
+        assert!(line.contains(lost), "{line}");
     }
 
     /// A cause the message before it ends with is left out; one that only appears inside it is kept.

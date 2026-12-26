@@ -169,6 +169,7 @@ def main() -> None:
                 kind,
             )
 
+    run("cargo", "build", "-p", "timelake-catalog", capture=False)  # which other engines use in the next check
     run("uv", "run", "timebench", "orders", capture=False)  # no order of events around a commit loses or doubles a row
     run("uv", "run", "timebench", "orders", "--writer", "js", capture=False)  # nor with the JavaScript writer
     run("uv", "run", "timebench", "compat", capture=False)  # this version and the last release use the same tables
@@ -185,7 +186,7 @@ def main() -> None:
     run("prek", "run", "--all-files", "--hook-stage", "pre-push")
 
     run("git", "add", "-A")
-    run("git", "commit", "-m", f"Release {tag}")
+    run("git", "commit", "-m", f"chore(release): {tag}")
     run("git", "tag", "-a", tag, "-m", f"Timelake {args.version}")
     if args.push:
         run("git", "push", "origin", "main")

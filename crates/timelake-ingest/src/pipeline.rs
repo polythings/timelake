@@ -1,29 +1,55 @@
 //! [`Pipeline`]: opened from a [`Config`], fed through its inputs.
 
-use std::sync::atomic::Ordering;
+#[cfg(feature = "kinesis")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use futures::future::{self, BoxFuture, FutureExt};
 use timelake::{Lake, Table};
+#[cfg(feature = "kinesis")]
+use timelake_format::layout::ingest_dir;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 
-use crate::commit::Committer;
+#[cfg(feature = "kinesis")]
+use crate::commit::numbered;
+use crate::commit::{Committer, Seen};
 use crate::config::{Config, TableConfig};
 use crate::dead_letter::DeadLetters;
+#[cfg(feature = "kinesis")]
+use crate::destination::AppendError;
 use crate::destination::{Destination, LakeTable};
 use crate::error::{Error, PushError, Result, WaitError, panic_message};
 use crate::gauge::{Gauge, Share};
 use crate::payload::Batch;
 use crate::prepare::{Accepted, Steps};
 use crate::receipt::{InFlight, Key, Receipt};
+use crate::rules::{Otherwise, Rules};
 use crate::stats::{Counters, Stats, add};
-use crate::worker::{Message, Worker};
+use crate::sweeps::{sweep_all, work_without_rows};
+use crate::worker::{Command, Worker};
 
 /// The longest batch id, in bytes: the table's history keeps one per commit.
 pub(crate) const MAX_ID: usize = 256;
+
+/// The longest name of a partition, in bytes: it is part of a file's name.
+const MAX_PARTITION: usize = 128;
+
+impl Config {
+    /// Opens the lake at [`Config::warehouse`].
+    fn lake(&self) -> Result<Lake> {
+        let Some(warehouse) = &self.warehouse else {
+            return Err(Error::config("warehouse: the pipeline needs one"));
+        };
+        let lake = Lake::open(warehouse, self.storage.0.clone())?;
+        if let Some(warning) = lake.warning() {
+            tracing::warn!("{warning}");
+        }
+        Ok(lake)
+    }
+}
 
 /// A running pipeline. Cheap to clone; clones feed the same one.
 ///
@@ -37,6 +63,7 @@ pub struct Pipeline {
 #[derive(Debug)]
 struct Shared {
     inputs: Vec<Arc<str>>,
+    steps: Arc<Steps>,
     /// `None` once the pipeline is closing.
     queue: Mutex<Option<Queue>>,
     /// Tells the worker that a batch was refused because the pipeline is full.
@@ -44,17 +71,63 @@ struct Shared {
     /// Stops the worker at once.
     worker: AbortHandle,
     ended: Ended,
+    /// Stops the maintenance of the tables at once.
+    maintenance: AbortHandle,
+    /// Resolves once the worker has ended and nothing is left to maintain, or that was stopped.
+    maintained: future::Shared<BoxFuture<'static, ()>>,
     /// Batches held when a `close` gave up and stopped the worker.
     abandoned: OnceLock<usize>,
     gauge: Arc<Gauge>,
     in_flight: Arc<InFlight>,
     counters: Arc<Counters>,
+    #[cfg(feature = "kinesis")]
+    place: Place,
+}
+
+/// What an input that keeps how far it is with its source needs to know.
+#[cfg(feature = "kinesis")]
+#[derive(Clone, Debug)]
+pub(crate) struct Place {
+    pub objects: Arc<dyn object_store::ObjectStore>,
+    /// Where inputs keep how far they have read, each in a folder with its name:
+    /// `<table>/ingest/<pipeline>/positions/<table id>`. With the id, a table that was dropped and created
+    /// again begins without them.
+    pub positions: object_store::path::Path,
+    pub buffer: crate::config::BufferConfig,
+    /// Bytes that a batch may take.
+    pub memory: usize,
+    pub pipeline: String,
+    pub table: Arc<dyn Destination>,
+}
+
+/// Lets the rules of `config` look again at the commits that they failed on, as a pipeline does once when it starts: for
+/// somebody who has removed the reason. Returns on how many a rule failed again. With `forget`, those aren't kept for
+/// another time. Can run beside the pipeline.
+pub async fn retry_rules(config: Config, forget: bool) -> Result<usize> {
+    config.validate()?;
+    let lake = config.lake()?;
+    let table = open_table(&lake, &config.outputs.table).await?;
+    let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
+    let Some(rules) = Rules::new(&lake, &config, &counters, &table).await? else {
+        return Err(Error::config("rules: the pipeline has none"));
+    };
+    let otherwise = if forget { Otherwise::Forget } else { Otherwise::Keep };
+    counters.maintenance.beside(rules.retry_all(otherwise)).await.map_err(Error::from)
+}
+
+/// What `worker` comes to, or `None` if that takes longer than `limit`. `after` gets the rest of the time.
+async fn within<T>(limit: Duration, worker: impl Future<Output = T>, after: impl Future<Output = ()>) -> Option<T> {
+    let started = Instant::now();
+    let ended = tokio::time::timeout(limit, worker).await.ok()?;
+    // How the worker ended doesn't depend on whether this ends in time.
+    let _ = tokio::time::timeout(limit.saturating_sub(started.elapsed()), after).await;
+    Some(ended)
 }
 
 /// The way to the worker, and when the last batch on it arrived.
 #[derive(Debug)]
 struct Queue {
-    sender: mpsc::UnboundedSender<Message>,
+    sender: mpsc::UnboundedSender<Command>,
     last_received: i64,
 }
 
@@ -62,6 +135,14 @@ struct Queue {
 /// arrived later wins, so a clock that is set back doesn't set this back.
 fn next_time(last: i64, now: i64) -> i64 {
     now.max(last.saturating_add(1))
+}
+
+/// Whether `name` can be the name of a file, and none that the rules give theirs.
+fn names_a_partition(name: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    name.len() <= MAX_PARTITION
+        && name.bytes().all(plain)
+        && name.bytes().next().is_some_and(|first| first.is_ascii_alphanumeric())
 }
 
 /// Why the worker ended before the pipeline was closed.
@@ -90,21 +171,17 @@ fn ended(worker: JoinHandle<Result<(), String>>) -> Ended {
 impl Pipeline {
     /// Opens the lake at `config.warehouse` and starts the pipeline.
     pub async fn open(config: Config) -> Result<Self> {
-        let Some(warehouse) = &config.warehouse else {
-            return Err(Error::config("warehouse: the pipeline needs one"));
-        };
-        let lake = Lake::open(warehouse, config.storage.0.clone())?;
-        if let Some(warning) = lake.warning() {
-            tracing::warn!("{warning}");
-        }
+        let lake = config.lake()?;
         Self::open_in(&lake, config).await
     }
 
     /// Starts the pipeline in an open lake; `config.warehouse` and `config.storage` aren't used.
     pub async fn open_in(lake: &Lake, config: Config) -> Result<Self> {
         let table = open_table(lake, &config.outputs.table).await?;
-        let destination = Arc::new(LakeTable::new(table.clone(), config.outputs.table.when_replaced));
-        Self::start(lake, config, &table, destination).await
+        let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
+        let when_replaced = config.outputs.table.when_replaced;
+        let destination = LakeTable::new(table.clone(), when_replaced, counters.maintenance.clone());
+        Self::start(lake, config, &table, Arc::new(destination), counters).await
     }
 
     /// Starts the pipeline for `table`, with its rows appended to `destination`.
@@ -113,41 +190,73 @@ impl Pipeline {
         config: Config,
         table: &Table,
         destination: Arc<dyn Destination>,
+        counters: Arc<Counters>,
     ) -> Result<Self> {
         config.validate()?;
-        let counters = Arc::new(Counters::new(config.name.clone()));
         let steps = Arc::new(Steps::new(lake.clone(), config.clone(), counters.clone(), table).await?);
-        let dead_letters = DeadLetters::new(lake.clone(), config.dead_letter_table()?, config.name.clone());
+        let dead_letters = DeadLetters::new(lake.clone(), config.dead_letter_table()?, &counters)?;
         dead_letters.check().await?;
+        #[cfg(feature = "kinesis")]
+        let place = {
+            let (storage, id) = (table.lake().storage(), table.metadata().uuid());
+            Place {
+                objects: storage.object_store(),
+                positions: storage.path(&ingest_dir(table.location(), &config.name, "positions", id))?,
+                buffer: config.buffer.clone(),
+                memory: config.limits.max_batch_bytes(),
+                pipeline: config.name.clone(),
+                table: destination.clone(),
+            }
+        };
         let (sender, queue) = mpsc::unbounded_channel();
-        let wanted = Arc::new(Notify::new());
+        let (wanted, gauge) = (Arc::new(Notify::new()), Gauge::new(config.limits.clone()));
         let committer = Committer {
             pipeline: config.name,
-            commit_per_batch_id: config.buffer.commit_per_batch_id,
             destination,
             dead_letters: Arc::new(dead_letters),
             steps: steps.clone(),
             counters: counters.clone(),
+            seen: Seen::default(),
         };
         let worker = Worker {
-            limits: config.buffer,
-            max_batches: (config.limits.max_held_batches / 2).max(1),
+            buffer: config.buffer,
+            limits: config.limits.clone(),
+            gauge: gauge.clone(),
             steps: steps.clone(),
             committer: Arc::new(committer),
             queue,
             wanted: wanted.clone(),
         };
         let worker = tokio::spawn(worker.run());
+        let stop = worker.abort_handle();
+        let ended = ended(worker);
+        let (sweeps, worker_ended) = (work_without_rows(steps.clone(), counters.clone()), ended.clone());
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = worker_ended => {}
+                () = sweeps => {}
+            }
+        });
+        let maintenance = tokio::spawn({
+            let (maintenance, ended) = (counters.maintenance.clone(), ended.clone());
+            // The reason why the worker ended is for `close`.
+            async move { maintenance.beside(ended.map(drop)).await }
+        });
         let shared = Shared {
             inputs: steps.current().inputs().collect(),
+            steps,
             queue: Mutex::new(Some(Queue { sender, last_received: 0 })),
             wanted,
-            worker: worker.abort_handle(),
-            ended: ended(worker),
+            worker: stop,
+            ended,
+            maintenance: maintenance.abort_handle(),
+            maintained: maintenance.map(drop).boxed().shared(),
             abandoned: OnceLock::new(),
-            gauge: Gauge::new(config.limits),
+            gauge,
             in_flight: Arc::default(),
             counters,
+            #[cfg(feature = "kinesis")]
+            place,
         };
         Ok(Self { shared: Arc::new(shared) })
     }
@@ -166,8 +275,15 @@ impl Pipeline {
     /// Commits everything accepted before the call, without waiting for the buffer's limits.
     pub async fn flush(&self) -> Result<(), WaitError> {
         let (sender, done) = oneshot::channel();
-        self.send(|_| Message::Flush(sender)).map_err(|_| WaitError::Stopped)?;
+        self.send(|_| Command::Flush(sender)).map_err(|_| WaitError::Stopped)?;
         done.await.map_err(|_| WaitError::Stopped)
+    }
+
+    /// Looks for missing data now, and ends the waits of rules whose time is over, as the pipeline does by itself
+    /// while it runs: for a process that a schedule starts for this. Every series counts whose newest row is too
+    /// old, however long no pipeline ran.
+    pub async fn sweep(&self) -> Result<()> {
+        sweep_all(&self.shared.steps).await.map_err(Error::from)
     }
 
     /// Counts since the pipeline was opened, and what it holds now.
@@ -180,22 +296,28 @@ impl Pipeline {
     /// at once: the batches left are not acknowledged, and the error says how many. Every caller
     /// waits for the end, whoever closed the pipeline first. If the pipeline has stopped by itself,
     /// the error says why ([`Error::Stopped`]).
+    ///
+    /// The maintenance of the tables after the last commits gets the rest of the time. It is no error if that isn't
+    /// enough: it stops, and later appends do what is left.
     pub async fn close(&self, limit: Duration) -> Result<()> {
         // The worker ends once it has taken everything from the queue.
         drop(self.queue().take());
         // Whoever waits for room learns that there won't be any.
         self.shared.gauge.wake();
-        let finish = async {
-            let ended = self.shared.ended.clone().await;
-            // Commits are done; this is for readers' shortcuts.
+        // Once the worker has ended, the commits are done. The flushes are for readers' shortcuts, and maintenance
+        // makes new ones.
+        let rest = async {
             timelake::flush().await;
-            ended
+            self.shared.maintained.clone().await;
+            timelake::flush().await;
         };
-        match tokio::time::timeout(limit, finish).await {
-            Ok(Ok(())) => {}
-            Ok(Err(Failed::Stopped(why))) => return Err(Error::Stopped(why.to_string())),
-            Ok(Err(Failed::Panicked(message))) => std::panic::resume_unwind(Box::new(message.to_string())),
-            Err(_) => {
+        let ended = within(limit, self.shared.ended.clone(), rest).await;
+        self.shared.maintenance.abort();
+        match ended {
+            Some(Ok(())) => {}
+            Some(Err(Failed::Stopped(why))) => return Err(Error::Stopped(why.to_string())),
+            Some(Err(Failed::Panicked(message))) => std::panic::resume_unwind(Box::new(message.to_string())),
+            None => {
                 // Counted before stopping, which gives the memory of what is left back.
                 self.shared.abandoned.get_or_init(|| self.shared.gauge.held().batches);
                 self.shared.worker.abort();
@@ -219,12 +341,20 @@ impl Pipeline {
     }
 
     fn accept(&self, input: usize, batch: Batch) -> Result<Receipt, PushError> {
+        if batch.partition.as_deref().is_some_and(|name| !names_a_partition(name)) {
+            return Err(PushError::BadPartition);
+        }
         let key = key(input, batch.id.as_deref())?;
         if let Some(receipt) = key.as_ref().and_then(|key| self.shared.in_flight.receipt(key)) {
             return Ok(receipt);
         }
         // Before any work on the batch: refusing has to stay cheap when there is too much of it.
-        let share = self.admit(|gauge| gauge.admit(batch.payload.size()))?;
+        let mut size = batch.size();
+        if batch.claim.is_some() {
+            // How large it is was decided before, maybe with another limit.
+            size = size.min(self.shared.gauge.max_batch_bytes());
+        }
+        let share = self.admit(|gauge| gauge.admit(size))?;
         self.enqueue(input, batch, share)
     }
 
@@ -245,19 +375,22 @@ impl Pipeline {
     }
 
     fn enqueue(&self, input: usize, batch: Batch, share: Share) -> Result<Receipt, PushError> {
-        let Batch { payload, id } = batch;
-        let (receipt, reply) = match self.shared.in_flight.enter(key(input, id.as_deref())?) {
+        let (receipt, reply) = match self.shared.in_flight.enter(key(input, batch.id.as_deref())?) {
             Ok(entered) => entered,
             Err(first) => return Ok(first),
         };
-        let (arrived, payload) = (Instant::now(), payload.compact());
-        self.send(|received_at| Message::Batch(Accepted { input, id, payload, received_at, arrived, share, reply }))?;
-        self.shared.counters.batches.fetch_add(1, Ordering::Relaxed);
+        let (arrived, messages) = (Instant::now(), batch.messages.len());
+        let batch = batch.compact();
+        self.send(|received_at| {
+            Command::Batch(Box::new(Accepted { input, batch, received_at, arrived, share, reply }))
+        })?;
+        add(&self.shared.counters.batches, 1);
+        add(&self.shared.counters.messages, messages);
         Ok(receipt)
     }
 
     /// Sends the message made for the time it is sent at. Times ascend in the order of the queue.
-    fn send(&self, message: impl FnOnce(i64) -> Message) -> Result<(), PushError> {
+    fn send(&self, message: impl FnOnce(i64) -> Command) -> Result<(), PushError> {
         let mut queue = self.queue();
         let Queue { sender, last_received } = queue.as_mut().ok_or(PushError::Closed)?;
         *last_received = next_time(*last_received, chrono::Utc::now().timestamp_micros());
@@ -294,6 +427,66 @@ impl Input {
         Ok(Reservation { share: self.pipeline.admit(|gauge| gauge.expect_batch(bytes))?, input: self.clone() })
     }
 
+    #[cfg(feature = "kinesis")]
+    pub(crate) fn place(&self) -> &Place {
+        &self.pipeline.shared.place
+    }
+
+    /// Waits for the pipeline to end.
+    #[cfg(feature = "kinesis")]
+    pub(crate) async fn ended(&self) {
+        self.pipeline.ended().await;
+    }
+
+    /// Where the input reports how far it is with its stream.
+    #[cfg(feature = "kinesis")]
+    pub(crate) fn stream(&self) -> Arc<crate::stats::StreamStatus> {
+        let shared = &self.pipeline.shared;
+        shared.counters.stream(&shared.inputs[self.index])
+    }
+
+    /// The number of the last of this input's batches that the table has, 0 if there is none. Tries until it works.
+    #[cfg(feature = "kinesis")]
+    pub(crate) async fn last_number(&self) -> u64 {
+        let Shared { inputs, counters, place, .. } = &*self.pipeline.shared;
+        let of = numbered(&place.pipeline, &inputs[self.index]);
+        let mut retry = counters.retry("look for the last batch of an input");
+        loop {
+            match place.table.last_number(&of).await {
+                Ok(number) => return number,
+                Err(AppendError::Retry(e)) => retry.after(e).await,
+                // The next append finds the same, and ends the pipeline.
+                Err(AppendError::Never(_)) => return 0,
+            }
+        }
+    }
+
+    /// Commits a batch at once, without waiting for others. The first `Err` says that the pipeline has ended, and the
+    /// second that nothing of the batch was written. If it can come `in_parts`, that is so when its messages take too
+    /// much memory together, and the table doesn't have it.
+    #[cfg(feature = "kinesis")]
+    pub(crate) async fn commit(
+        &self,
+        batch: Batch,
+        in_parts: bool,
+    ) -> Result<Result<crate::Committed, LeftAlone>, PushError> {
+        let too_large = in_parts.then(Arc::<AtomicBool>::default);
+        let batch = Batch { too_large: too_large.clone(), ..batch };
+        let receipt = self.push_when_ready(batch).await?;
+        // The receipt says what comes of it.
+        let _ = self.pipeline.flush().await;
+        match receipt.committed().await {
+            Ok(committed) => Ok(Ok(committed)),
+            Err(_) if too_large.is_some_and(|too_large| too_large.load(Ordering::Acquire)) => {
+                Ok(Err(LeftAlone::TooLarge))
+            }
+            Err(_) if self.pipeline.queue().as_ref().is_none_or(|queue| queue.sender.is_closed()) => {
+                Err(PushError::Closed)
+            }
+            Err(_) => Ok(Err(LeftAlone::NotOurs)),
+        }
+    }
+
     /// The receipt of this input's batch `id`, if it is in the pipeline now.
     pub fn in_flight(&self, id: &str) -> Option<Receipt> {
         self.pipeline.shared.in_flight.receipt(&(self.index, id.into()))
@@ -315,6 +508,15 @@ impl Input {
     }
 }
 
+/// Why nothing of a batch was written.
+#[cfg(feature = "kinesis")]
+#[derive(Debug)]
+pub(crate) enum LeftAlone {
+    /// Another process writes it.
+    NotOurs,
+    TooLarge,
+}
+
 /// Room for one batch in a pipeline, given back when dropped.
 #[derive(Debug)]
 pub struct Reservation {
@@ -333,8 +535,8 @@ impl Reservation {
     pub fn push(mut self, batch: impl Into<Batch>) -> Result<Receipt, PushError> {
         let batch = batch.into();
         // What it takes now, which may be less than while it was read.
-        self.grow_to(batch.payload.size())?;
-        self.share.resize(batch.payload.size());
+        self.grow_to(batch.size())?;
+        self.share.resize(batch.size());
         self.input.pipeline.enqueue(self.input.index, batch, self.share)
     }
 }

@@ -1,0 +1,12 @@
+# run.sh ROUNDS SECONDS NAME=PROGRAM[,OPTION]… : each program in turns, on RustFS behind a server that takes one write a second of an object.
+set -e
+rounds=$1; export SECONDS_EACH=$2; shift 2
+export AWS_REGION=us-east-1 AWS_ACCESS_KEY_ID=testkey AWS_SECRET_ACCESS_KEY=testsecret AWS_DEFAULT_REGION=us-east-1; unset AWS_SESSION_TOKEN
+(cd r2sim && go build -o /tmp/r2sim .); /tmp/r2sim & proxy=$!; sleep 1
+export BUCKET=timelake-r2sim-$RANDOM; aws --endpoint-url http://localhost:9000 s3 mb s3://$BUCKET
+for r in $(seq $rounds); do for one in "$@"; do
+  program=${one#*=}; options=; case $program in *,*) options=${program#*,}; program=${program%%,*};; esac
+  NAME=${one%%=*} OPTIONS=$options ~/sim/$program --ignored --nocapture r2_sim 2>&1 | grep "^R2\|panicked" || true
+  curl -s localhost:59261/-/refused
+done; done
+kill $proxy; aws --endpoint-url http://localhost:9000 s3 rb --force s3://$BUCKET > /dev/null

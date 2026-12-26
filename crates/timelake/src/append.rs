@@ -2,20 +2,28 @@
 //! (spec 20), so no separate compaction job is needed.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use arrow::array::RecordBatch;
+use arrow::array::{AsArray, RecordBatch};
+use arrow::datatypes::TimestampMicrosecondType;
 use futures::StreamExt;
-use iceberg::spec::DataFile;
+use iceberg::spec::{DataFile, ManifestStatus, Snapshot};
 
-use crate::commit::{Change, CommitInfo, commit, rows_writable};
+use crate::commit::{self, APPENDS, Append, CommitInfo, batch_ids, rebase, rows_writable};
 use crate::error::{Error, Result};
-use crate::maintain::{MaintainOptions, MaintainReport};
+use crate::maintain::{Appended, MaintainOptions, MaintainReport};
+use crate::query::all_rows;
 use crate::storage::Uploads;
 use crate::summary;
-use crate::table::Table;
-use timelake_format::rows::{PartitionRows, sort_and_split};
+use crate::table::{LiveEntry, Table};
+use timelake_format::batch_ids::{BatchId, distinct};
+use timelake_format::maintain::PastCommit;
+use timelake_format::rows::{PartitionRows, latest_of_sorted, newest_time, sort_and_split};
 
 use crate::write::{row_groups, write_partition, writer_properties};
+
+#[cfg(test)]
+mod turns;
 
 /// How many partitions an append writes at once.
 const CONCURRENT_PARTITION_WRITES: usize = 8;
@@ -23,12 +31,25 @@ const CONCURRENT_PARTITION_WRITES: usize = 8;
 /// Options for [`Table::append`].
 #[derive(Clone, Debug, Default)]
 pub struct AppendOptions {
-    /// Idempotency key: appending the same batch id twice commits once, as long as the snapshot of the
-    /// first append is kept.
+    /// Idempotency key: appending the same batch id twice commits once, as long as the table knows the id
+    /// (`batch-id-retention`).
     pub batch_id: Option<String>,
+    /// The ids of several batches, appended as one. They are committed with the rows, all or none. If the table
+    /// knows them all, nothing is written; if it knows some of them only, that is an [`Error::BatchesKnown`], and
+    /// nothing is written either.
+    ///
+    /// Batches can have numbers beside their ids ([`BatchId::number`]). The table knows those without a time limit, and
+    /// an input has to append its batches in the order of their numbers: the next one only when the append of the one
+    /// before has succeeded. If that one failed while the next one is committed, it counts as a duplicate when it is sent
+    /// again, and its rows are left out.
+    pub batch_ids: Vec<BatchId>,
     /// Override the table's `timelake.auto-maintain`.
     pub maintain: Option<bool>,
-    /// Extra snapshot summary properties.
+    /// Leave the inline maintenance, if this append is to have any, to a later [`Table::maintain_after`]. Other writers
+    /// count on it, as they do if the append runs the maintenance itself.
+    pub maintain_later: bool,
+    /// Extra snapshot summary properties. Those whose names start with `timelake.ingest.` are the state of an
+    /// ingestion: every later snapshot has them, too, until an append sets a new value.
     pub properties: HashMap<String, String>,
 }
 
@@ -48,26 +69,49 @@ pub struct AppendResult {
     /// here means the append is committed but maintenance failed: don't retry the append (without
     /// a batch id it would write the rows twice); run [`Table::maintain`] later instead.
     pub maintenance: Option<Result<MaintainReport>>,
+    /// What [`Table::maintain_after`] has to know of this append. Empty if it's one without maintenance.
+    pub appended: Appended,
 }
 
 impl AppendResult {
     fn nothing(commit: CommitInfo) -> Self {
-        Self { rows: 0, files: 0, bytes: 0, commit, maintenance: None }
+        Self { rows: 0, files: 0, bytes: 0, commit, maintenance: None, appended: Appended::default() }
     }
 }
 
+/// The insertion times that these rows have in `column` (µs since the epoch), the time of the append or those that they
+/// brought. `None` if there are more than a thousand.
+fn insertion_times(column: &str, partitions: &[PartitionRows]) -> Option<HashSet<i64>> {
+    let (mut times, mut last) = (HashSet::new(), None);
+    for rows in partitions.iter().flat_map(|(_, rows)| rows) {
+        for &time in rows.column_by_name(column)?.as_primitive_opt::<TimestampMicrosecondType>()?.values() {
+            if last.replace(time) != Some(time) && times.insert(time) && times.len() > 1_000 {
+                return None;
+            }
+        }
+    }
+    Some(times)
+}
+
 impl Table {
-    /// Appends Arrow data as one commit. Rows are aligned to the table schema, sorted by
+    /// Appends Arrow data in one commit, all of it or nothing. Rows are aligned to the table schema, sorted by
     /// `(series_key…, time)` (the last of equal keys kept when dedup is on), and written to one file
     /// per time partition. Returns the new table version.
+    ///
+    /// Appends that one lake makes to the table while they wait for each other go into one commit
+    /// ([`crate::storage::COMMIT_QUEUE_OPTION`]). Each then returns the same version and snapshot, with the number of its
+    /// own rows and files. An append whose caller doesn't wait for the end can still be committed: with a batch id
+    /// ([`AppendOptions::batch_ids`]), it can be sent again.
     pub async fn append(&self, batches: &[RecordBatch], opts: AppendOptions) -> Result<(Table, AppendResult)> {
         rows_writable(self)?;
         let now = chrono::Utc::now().timestamp_micros();
         let partitions = sort_and_split(&self.schema(), self.contract(), batches, now)?;
         let rows = partitions.iter().flat_map(|(_, b)| b).map(RecordBatch::num_rows).sum();
-        let touched: HashSet<Option<i32>> = partitions.iter().map(|(p, _)| *p).collect();
+        let touched = partitions.iter().map(|(p, _)| *p).collect();
         // Each partition is sorted: its last row per series is its newest (no second sort).
-        let latest = timelake_format::rows::latest_of_sorted(&self.schema(), self.contract(), &partitions)?;
+        let latest = latest_of_sorted(&self.schema(), self.contract(), &partitions)?;
+        let newest = newest_time(self.contract(), latest.as_ref())?;
+        let inserted = self.contract().ingest_time_column.as_ref().and_then(|c| insertion_times(c, &partitions));
         let uploads = Uploads::default();
         let files = match self.write_partitions(partitions, &uploads).await {
             Ok(files) => files,
@@ -82,31 +126,36 @@ impl Table {
         }
         let (n_files, bytes) = (files.len(), files.iter().map(DataFile::file_size_in_bytes).sum());
         let paths: Vec<String> = files.iter().map(|f| f.file_path().to_string()).collect();
-
-        let mut props = opts.properties;
-        if let Some(id) = opts.batch_id {
-            props.insert(summary::BATCH_ID.into(), id);
-        }
-        let committed = commit(self, Change::Append { files, latest }, props, uploads).await;
-        if !matches!(&committed, Ok((_, info)) if !info.duplicate) && !matches!(committed, Err(Error::CommitUnknown(_)))
+        let append = Append {
+            files,
+            latest,
+            newest,
+            inserted,
+            partitions: touched,
+            batch_ids: distinct(opts.batch_id.into_iter().map(BatchId::from).chain(opts.batch_ids)),
+            properties: opts.properties,
+            maintains: opts.maintain.unwrap_or(self.contract().auto_maintain),
+        };
+        let committed = commit::append(self, append, &uploads).await;
+        uploads.abort().await;
+        if !matches!(&committed, Ok(done) if !done.info.duplicate) && !matches!(committed, Err(Error::CommitUnknown(_)))
         {
             // Nothing references the data files: a failed cleanup only wastes space, and the
             // commit's own outcome is what the caller needs to see.
             let _ = self.lake().storage().delete_many(paths).await;
         }
-        let (table, info) = committed?;
+        let commit::Appended { table, info, maintains } = committed?;
         if info.duplicate {
             return Ok((table, AppendResult::nothing(info)));
         }
 
-        let mut result = AppendResult { rows, files: n_files, bytes, commit: info, maintenance: None };
-        if !opts.maintain.unwrap_or(table.contract().auto_maintain) {
+        let own = table.metadata().snapshot_by_id(info.snapshot_id).map_or(0, |s| s.sequence_number());
+        let appended = maintains.map_or_else(Appended::default, |partitions| Appended::new(own, partitions));
+        let mut result = AppendResult { rows, files: n_files, bytes, commit: info, maintenance: None, appended };
+        if result.appended.is_empty() || opts.maintain_later {
             return Ok((table, result));
         }
-        let snapshot_times = table.metadata().snapshots().map(|s| s.timestamp_ms());
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let opts = MaintainOptions::inline(table.contract(), snapshot_times, touched, now_ms);
-        match table.maintain_this(opts).await {
+        match table.maintain_what_is_due(result.appended.clone()).await {
             Ok((maintained, report)) => {
                 result.maintenance = (!report.is_noop()).then_some(Ok(report));
                 Ok((maintained, result))
@@ -116,6 +165,87 @@ impl Table {
                 Ok((table, result))
             }
         }
+    }
+
+    /// Runs the maintenance after appends that were made with [`AppendOptions::maintain_later`], on the table's newest
+    /// version: what each of them would have done itself. If the appends of several writers find the same due, one does
+    /// it (`timelake.auto-maintain-by`), so there is often nothing to do. Returns the new version. After an error, it can
+    /// be called again with the same `appended`, also joined with later ones.
+    pub async fn maintain_after(&self, appended: &Appended) -> Result<(Table, MaintainReport)> {
+        if appended.is_empty() {
+            return Ok((self.clone(), MaintainReport::default()));
+        }
+        rebase(self, None).await?.maintain_what_is_due(appended.clone()).await
+    }
+
+    /// [`Table::maintain_after`], on this version.
+    async fn maintain_what_is_due(&self, appended: Appended) -> Result<(Table, MaintainReport)> {
+        let snapshots = self.metadata().snapshots();
+        let commits = snapshots
+            .map(|s| PastCommit::new(s.sequence_number(), s.timestamp_ms(), &s.summary().additional_properties));
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.maintain_this(MaintainOptions::inline(self.contract(), commits, appended, now_ms)).await
+    }
+
+    /// Which of the batches `ids` ([`AppendOptions::batch_ids`]) this version of the table has, as an append looks for
+    /// them. Each comes with the snapshot of its append, the same one for all batches of one append, or with `None` if
+    /// that snapshot has expired.
+    pub async fn find_batches(&self, ids: &[String]) -> Result<HashMap<String, Option<i64>>> {
+        batch_ids::find(self, ids).await
+    }
+
+    /// The number of the last batch of the input `of` that this version of the table has
+    /// ([`timelake_format::batch_ids::BatchNumber`]), `None` if it has none. A batch with this number or a lower one is
+    /// a duplicate. After a rollback, the number is lower, as the rows are gone: they can be appended again. Another
+    /// writer may have committed since ([`Table::refresh`]).
+    pub fn batch_number(&self, of: &str) -> Option<u64> {
+        batch_ids::ingest_state(self).batch_number(of)
+    }
+
+    /// The rows that the append with the snapshot `snapshot_id` wrote, in the table's present schema and in no
+    /// particular order: also those that were replaced by later ones, or dropped since. They come from the files that
+    /// it wrote, which the table keeps as long as the snapshot, also after a compaction. `None` if the table doesn't
+    /// have the snapshot, or it has expired and its files are gone. Also `None` if several appends went into the commit
+    /// ([`Table::append`]): the table doesn't tell their rows apart.
+    pub async fn rows_of_append(&self, snapshot_id: i64) -> Result<Option<Vec<RecordBatch>>> {
+        let Some(snapshot) = self.metadata().snapshot_by_id(snapshot_id) else { return Ok(None) };
+        if snapshot.summary().additional_properties.contains_key(APPENDS) {
+            return Ok(None);
+        }
+        match self.rows_added_by(snapshot).await {
+            // This version of the table can be from before the snapshot expired.
+            Err(e) if is_about_a_missing_file(&e) => Ok(None),
+            rows => rows.map(Some),
+        }
+    }
+
+    /// The rows of the batch `id`, as [`Table::rows_of_append`] returns them. `None` if nobody can tell which these are:
+    /// - The table doesn't know the batch, or its snapshot has expired.
+    /// - Its append had other batches, too, or its commit other appends, and the table doesn't tell their rows apart. The
+    ///   snapshot says so, and no data file is read for that. [`Table::find_batches`] has the snapshot, for the rows of
+    ///   the whole append.
+    pub async fn rows_of_batch(&self, id: &str) -> Result<Option<Vec<RecordBatch>>> {
+        let found = match self.find_batches(&[id.to_string()]).await {
+            Err(Error::BatchIdsLost(_)) => return Ok(None),
+            found => found?,
+        };
+        let Some(Some(snapshot)) = found.get(id) else { return Ok(None) };
+        let summary = self.metadata().snapshot_by_id(*snapshot).map(|snapshot| snapshot.summary());
+        if summary.is_some_and(|summary| summary.additional_properties.contains_key(summary::BATCH_IDS)) {
+            return Ok(None);
+        }
+        self.rows_of_append(*snapshot).await
+    }
+
+    async fn rows_added_by(&self, snapshot: &Snapshot) -> Result<Vec<RecordBatch>> {
+        let id = snapshot.snapshot_id();
+        let format = self.metadata().format_version();
+        let manifests = self.lake().manifest_list(snapshot.manifest_list(), format).await?;
+        let own = manifests.iter().filter(|manifest| manifest.added_snapshot_id == id);
+        let entries = futures::future::try_join_all(own.map(|manifest| self.lake().manifest(manifest))).await?;
+        let added = |entry: &&LiveEntry| entry.status == ManifestStatus::Added && entry.snapshot_id == id;
+        let files = entries.iter().flat_map(|entries| entries.iter()).filter(added).cloned().collect();
+        all_rows(&self.clone().without_check().with_files(Arc::new(files))).await
     }
 
     /// Writes each partition's rows to Parquet, a few partitions at a time. Every partition's write
@@ -138,8 +268,17 @@ impl Table {
     }
 }
 
+/// Whether `error` is that a file isn't there, or was caused by that.
+fn is_about_a_missing_file(error: &Error) -> bool {
+    use object_store::Error::NotFound;
+    let caused = || std::iter::successors(std::error::Error::source(error), |e| e.source());
+    matches!(error, Error::ObjectStore(NotFound { .. }))
+        || caused().any(|e| matches!(e.downcast_ref(), Some(NotFound { .. })))
+}
+
 #[cfg(test)]
 mod tests {
+    use object_store::ObjectStoreExt as _;
     use timelake_format::layout::metadata_uri;
 
     use super::*;
@@ -363,6 +502,73 @@ mod tests {
         assert!(t.append(&[two_days()], AppendOptions::default()).await.is_err());
         assert_eq!(store.open_uploads(), 0);
         assert!(store.paths().await.iter().all(|p| !p.contains("/data/")));
+    }
+
+    /// They stay what they were when others replaced one of them and their files were compacted.
+    #[tokio::test]
+    async fn the_rows_of_a_batch_are_those_that_its_append_wrote() {
+        let (lake, store) = faulty_lake();
+        let mut o = opts();
+        o.properties.insert(crate::property::COMPACT_MIN_FILES.into(), "2".into());
+        let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        let named = |id: &str| AppendOptions { batch_id: Some(id.into()), ..no_maintenance() };
+        let next_day = T0 + 86_400_000_000;
+        let (t, _) = t.append(&[batch(&[(next_day, 2, 3.0), (T0, 1, 1.0)])], named("one")).await.unwrap();
+        let (t, _) = t.append(&[batch(&[(T0, 1, 9.0), (T0, 3, 4.0)])], named("two")).await.unwrap();
+        let (t, report) = t.maintain(MaintainOptions { expire: false, ..MaintainOptions::default() }).await.unwrap();
+        assert_eq!(report.files_rewritten, 2);
+
+        let known = async |t: &Table| {
+            let ids = ["one", "two", "three"].map(String::from);
+            let mut known: Vec<_> = t.find_batches(&ids).await.unwrap().into_keys().collect();
+            known.sort();
+            known
+        };
+        let rows = async |t: &Table, id: &str| {
+            let rows = t.rows_of_batch(id).await.unwrap()?;
+            let rows = arrow::compute::concat_batches(&t.schema(), &rows).unwrap();
+            let line = |row| {
+                let column = |i| arrow::util::display::array_value_to_string(rows.column(i), row).unwrap();
+                format!("{} {} {}", column(0), column(1), column(2))
+            };
+            let mut lines: Vec<String> = (0..rows.num_rows()).map(line).collect();
+            lines.sort();
+            Some(lines)
+        };
+        let reopened = crate::testing::reopen(&store).table("iot.r").await.unwrap();
+        for t in [&t, &reopened] {
+            assert_eq!(rows(t, "one").await.unwrap(), ["2026-01-01T00:00:00Z 1 1.0", "2026-01-02T00:00:00Z 2 3.0"]);
+            assert_eq!(rows(t, "two").await.unwrap(), ["2026-01-01T00:00:00Z 1 9.0", "2026-01-01T00:00:00Z 3 4.0"]);
+            assert!(rows(t, "three").await.is_none());
+            assert_eq!(known(t).await, ["one", "two"]);
+        }
+
+        // At most the manifest list and the manifest, and of each of its two files the end and the rows.
+        let reopened = crate::testing::reopen(&store).table("iot.r").await.unwrap();
+        let before = store.gets();
+        rows(&reopened, "one").await.unwrap();
+        let gets = store.gets() - before;
+        assert!(gets <= 6, "{gets}");
+
+        // A store that doesn't answer says nothing about the rows.
+        store.fail(Op::Get, "/data/");
+        let reopened = crate::testing::reopen(&store).table("iot.r").await.unwrap();
+        let error = reopened.rows_of_batch("one").await.unwrap_err();
+        assert!(!is_about_a_missing_file(&error), "{error:?}");
+        store.heal();
+        assert!(rows(&reopened, "one").await.is_some());
+        // The files of an expired snapshot are deleted, also if this is a version from before that. It knows that the
+        // table has the batch, and that isn't written again.
+        let stale = crate::testing::reopen(&store).table("iot.r").await.unwrap();
+        let live: Vec<_> = stale.files().await.unwrap().iter().map(|f| f.data_file.file_path().to_string()).collect();
+        for path in store.paths().await {
+            if path.contains("/data/") && !live.iter().any(|file| file.ends_with(&path)) {
+                store.delete(&path.as_str().into()).await.unwrap();
+            }
+        }
+        assert_eq!((rows(&stale, "one").await, known(&stale).await), (None, ["one", "two"].map(String::from).to_vec()));
+        let (_, again) = stale.append(&[batch(&[(T0, 1, 1.0)])], named("one")).await.unwrap();
+        assert!(again.commit.duplicate);
     }
 
     #[tokio::test]

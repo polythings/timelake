@@ -61,6 +61,22 @@ class Warehouse:
         assert header
         return [tuple(row) for row in rows]
 
+    def create_readings(self) -> None:
+        """Creates `iot.readings`."""
+        layout = ["--time-column", "time", "--series-key", "device", "--no-ingest-time"]
+        self.timelake("create", "iot.readings", "--schema", "time:timestamptz,device:long,value:double", *layout)
+
+    def expire(self) -> None:
+        """Expires every snapshot of `iot.readings` but the current one."""
+        self.timelake("alter", "iot.readings", "--set", "snapshot-retention=0s", "--set", "min-snapshots=1")
+        self.timelake("maintain", "iot.readings", "--no-compact")
+
+    def files(self) -> set[str]:
+        """The files of `iot.readings`, but for the two that every table there has under the same names."""
+        directory = self.path / "iot" / "readings"
+        paths = {str(path.relative_to(directory)) for path in directory.rglob("*") if path.is_file()}
+        return paths - {"metadata/version-hint.text", "metadata/timelake-head"}
+
     def append(self, table: str, text: str) -> None:
         """Appends CSV text to a table, as a Timelake writer that knows nothing of the catalog."""
         file = self.path.parent / "append.csv"
@@ -72,8 +88,7 @@ class Warehouse:
 def warehouse(tmp_path: Path) -> Warehouse:
     """A warehouse with the time-series table `iot.readings`: four rows of two devices over two days."""
     warehouse = Warehouse(tmp_path / "warehouse")
-    layout = ["--time-column", "time", "--series-key", "device", "--no-ingest-time"]
-    warehouse.timelake("create", "iot.readings", "--schema", "time:timestamptz,device:long,value:double", *layout)
+    warehouse.create_readings()
     warehouse.append("iot.readings", READINGS)
     return warehouse
 

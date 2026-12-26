@@ -1,22 +1,35 @@
 import { Panel } from "@/components/ranking-card"
-import { CHECKPOINTS, type Failure } from "@/lib/benchmarks"
+import { TimeoutsInDoubt } from "@/components/too-long"
+import { CHECKPOINTS, type Failure, type Missing } from "@/lib/benchmarks"
 
-/** Queries that failed or timed out, by reader: they're left out of the rankings. */
-export function FailedPanel({ failed }: { failed: Failure[] }) {
+export const FAILED_TITLE = "Failed or timed out"
+
+/** Systems without any result and why, then the queries that failed or timed out, by reader. */
+export function FailedPanel({ missing, failed }: { missing: Missing[]; failed: Failure[] }) {
   const byEngine = Map.groupBy(failed, (f) => f.engine)
   return (
     <Panel title="Per reader">
       <ul className="flex flex-col divide-y">
-        {[...byEngine].map(([engine, fs]) => (
-          <li key={engine} className="grid gap-x-4 gap-y-1 py-2 sm:grid-cols-[14rem_3rem_minmax(0,1fr)]">
-            <span className="text-sm">{engine}</span>
-            <span className="font-mono text-xs text-muted-foreground tabular-nums sm:text-right">{fs.length}</span>
-            <span className="text-xs text-muted-foreground">
-              {fs.map((f) => `${f.query} (${(CHECKPOINTS[f.checkpoint] ?? f.checkpoint).toLowerCase()})`).join(", ")}
-            </span>
+        {missing.map(({ name, reason }) => (
+          <li key={name} className="grid gap-x-4 gap-y-1 py-2 sm:grid-cols-[14rem_3rem_minmax(0,1fr)]">
+            <span className="text-sm">{name}</span>
+            <span className="font-mono text-xs text-muted-foreground sm:text-right">all</span>
+            <span className="text-xs break-words text-muted-foreground">No results in this run: {reason}</span>
           </li>
         ))}
+        {[...byEngine]
+          .filter(([engine]) => !missing.some((m) => m.name === engine))
+          .map(([engine, fs]) => (
+            <li key={engine} className="grid gap-x-4 gap-y-1 py-2 sm:grid-cols-[14rem_3rem_minmax(0,1fr)]">
+              <span className="text-sm">{engine}</span>
+              <span className="font-mono text-xs text-muted-foreground tabular-nums sm:text-right">{fs.length}</span>
+              <span className="text-xs text-muted-foreground">
+                {fs.map((f) => `${f.query} (${(CHECKPOINTS[f.checkpoint] ?? f.checkpoint).toLowerCase()})`).join(", ")}
+              </span>
+            </li>
+          ))}
       </ul>
+      <TimeoutsInDoubt names={failed.flatMap((f) => (f.doubtful ? [f.engine] : []))} />
     </Panel>
   )
 }

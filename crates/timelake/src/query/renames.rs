@@ -3,6 +3,7 @@
 //! by bounds.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, Float32Array, Float64Array, Int32Array, ListArray, MapArray, RecordBatch,
@@ -14,7 +15,7 @@ use arrow::datatypes::{
     DataType, Field, Fields, Int32Type, Int64Type, Schema, SchemaRef, TimeUnit, TimestampNanosecondType,
 };
 use arrow::util::display::array_value_to_string;
-use arrow::util::pretty::pretty_format_batches;
+use arrow::util::pretty::{pretty_format_batches, pretty_format_batches_with_schema};
 use bytes::Bytes;
 use datafusion::physical_plan::displayable;
 use datafusion::prelude::{SessionContext, col};
@@ -30,8 +31,8 @@ use crate::footer::FileColumns;
 use crate::head;
 use crate::table::column_history;
 use crate::testing::{
-    FaultyStore, Op, T0, append_mistagged, append_rewritten, append_sorted, change_fields, change_metadata,
-    faulty_lake, no_maintenance, opts, reopen,
+    FaultyStore, Op, T0, answer, append_mistagged, append_rewritten, append_sorted, batch, change_fields,
+    change_metadata, faulty_lake, no_maintenance, opts, reopen, schema,
 };
 use crate::write::file_partition;
 use crate::{AppendOptions, Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
@@ -133,6 +134,232 @@ fn queries(columns: &[&Field], keys: &str) -> Vec<String> {
         queries.push(format!("SELECT min({c}), max({c}), count({c}), count(DISTINCT {c}) FROM $t"));
     }
     queries
+}
+
+/// A process that has read a table finds what another program did to its columns in its next query, whatever columns the
+/// query names, and never takes one column for another.
+#[tokio::test]
+async fn a_running_process_finds_changed_columns() {
+    fn add(fields: &mut Vec<Value>, at: usize) {
+        fields.insert(at, json!({"id": 9, "name": "added", "required": false, "type": "double"}));
+    }
+    let rename: Change = |f| f[3]["name"] = json!("lower");
+    let count = 3 * i64::from(ROWS.0); // Without the day that is there twice.
+    // What the other program does, a query, and the number it returns, if it can.
+    let cases: [(&str, Change, &str, Option<i64>); 10] = [
+        ("renamed", rename, "SELECT count(lower) FROM iot.r", Some(count)),
+        ("renamed", rename, "SELECT count(low) FROM iot.r", None),
+        ("renamed", rename, "SELECT count(*) FROM iot.r", Some(count)),
+        ("renamed", rename, "SELECT count(high) FROM iot.r WHERE slot >= 0", Some(count)),
+        ("renamed", rename, "SELECT count(b.lower) FROM iot.other a JOIN iot.r b USING (time, device)", Some(1)),
+        ("added", |f| add(f, 6), "SELECT count(*) - count(added) FROM iot.r", Some(count)),
+        ("added first", |f| add(f, 0), "SELECT count(high) FROM iot.r WHERE slot >= 0", Some(count)),
+        ("dropped", |f| drop(f.remove(3)), "SELECT count(low) FROM iot.r", None),
+        ("dropped", |f| drop(f.remove(3)), "SELECT count(high) FROM iot.r WHERE slot >= 0", Some(count)),
+        ("swapped", |f| swap(f, 3, 4), "SELECT count(low) FROM iot.r WHERE low < 1000", None),
+    ];
+    for (what, change, query, expected) in cases {
+        for interval in ["0s", "1h"] {
+            let what = format!("{what}, version-check-interval {interval}: {query}");
+            let (lake, store, table) = table(None).await;
+            let other = lake.create_table("iot.other", &schema(), opts()).await.unwrap();
+            other.append(&[batch(&[(T0, 0, 1.0)])], no_maintenance()).await.unwrap();
+            crate::flush().await;
+            let running = Session::new(reopen(&store));
+            running.sql(&format!("SET timelake.version_check_interval = '{interval}'")).await.unwrap();
+            for name in ["iot.r", "iot.other"] {
+                answer(&running, &format!("SELECT * FROM {name}")).await.unwrap();
+            }
+            change_fields(&table, change).await;
+            let answer = async || {
+                let rows = running.sql(query).await?.collect().await?;
+                Ok::<_, crate::Error>(rows[0].column(0).as_primitive::<Int64Type>().value(0))
+            };
+            // Until the interval is over, the version that the process knows may answer.
+            let as_before = interval == "1h" && !query.contains("lower") && !query.contains("added");
+            match answer().await {
+                Ok(_) if as_before => {}
+                Ok(value) => assert_eq!(Some(value), expected, "{what}"),
+                Err(e) => assert_eq!(expected, None, "{what}: {e}"),
+            }
+        }
+    }
+}
+
+/// A session that has the whole query plans it again, whatever another program did to its columns: it answers as a process
+/// that has just started.
+#[tokio::test]
+async fn an_outdated_query_is_planned_again() {
+    let changes: [(&str, Change); 5] = [
+        ("renamed", |f| f[3]["name"] = json!("lower")),
+        ("swapped", |f| swap(f, 3, 4)),
+        ("dropped", |f| drop(f.remove(3))),
+        ("widened", |f| f[2]["type"] = json!("long")),
+        ("widened, and renamed", |f| (f[5]["type"], f[3]["name"]) = (json!("double"), json!("lower"))),
+    ];
+    let queries = [
+        "SELECT * FROM iot.r ORDER BY time, device",
+        "SELECT sum(slot), sum(small), min(high) FROM iot.r WHERE slot > 101",
+        "SELECT count(low), max(low) FROM iot.r WHERE low < 1000",
+        "SELECT time, small FROM iot.r ORDER BY time DESC, device LIMIT 3",
+        "",
+    ];
+    let run = async |session: &Session, query: &str| {
+        let result = if query.is_empty() {
+            session.latest_with_stats("iot.r").await
+        } else {
+            session.sql_with_stats(query).await
+        };
+        let rows = result.map(|r| pretty_format_batches_with_schema(r.schema, &r.batches).unwrap().to_string())?;
+        let mut rows: Vec<String> = rows.lines().map(str::to_string).collect();
+        // The newest reading of each series comes in no particular order.
+        if query.is_empty() {
+            rows.sort();
+        }
+        Ok::<_, crate::Error>(rows)
+    };
+    for (what, change) in changes {
+        for query in queries {
+            let what = format!("{what}: {query}");
+            let (_lake, store, table) = table(None).await;
+            let [running, planned] = [(); 2].map(|()| Session::new(reopen(&store)));
+            for session in [&running, &planned] {
+                session.sql("SET timelake.version_check_interval = '0s'").await.unwrap();
+                run(session, query).await.unwrap();
+            }
+            change_fields(&table, change).await;
+            let expected = run(&Session::new(reopen(&store)), query).await;
+            match (run(&running, query).await, expected) {
+                (Ok(answer), Ok(expected)) => assert_eq!(answer, expected, "{what}"),
+                (Err(e), Err(expected)) => assert_eq!(e.to_string(), expected.to_string(), "{what}"),
+                (answer, expected) => panic!("{what}: {answer:?}, not {expected:?}"),
+            }
+            // A plan can't be made again from itself, and says so.
+            if query.contains('*') {
+                let rows = planned.sql(query).await.unwrap().collect().await.map_err(crate::Error::from);
+                assert!(matches!(&rows, Err(crate::Error::Outdated(_))), "{what}: {rows:?}");
+            }
+        }
+    }
+}
+
+/// The two plans of such a query share one `query-timeout`.
+#[tokio::test(start_paused = true)]
+async fn a_query_that_is_planned_again_has_one_timeout() {
+    // How long the query takes, or its error.
+    let run = async |timeout: Duration, change: bool| {
+        let (_lake, store, table) = table(None).await;
+        let running = Session::new(reopen(&store));
+        running.sql("SET timelake.version_check_interval = '0s'").await.unwrap();
+        let query = "SELECT count(low) FROM iot.r WHERE low < 1000";
+        running.sql_with_stats(query).await.unwrap();
+        if change {
+            change_fields(&table, |f| swap(f, 3, 4)).await;
+        }
+        running.sql(&format!("SET timelake.query_timeout = '{}s'", timeout.as_secs())).await.unwrap();
+        store.set_latency(Duration::from_secs(10));
+        let started = tokio::time::Instant::now();
+        let result = running.sql_with_stats(query).await;
+        result.map(|_| started.elapsed()).map_err(|e| e.to_string())
+    };
+    let (hour, little) = (Duration::from_hours(1), Duration::from_secs(5));
+    let (once, twice) = (run(hour, false).await.unwrap(), run(hour, true).await.unwrap());
+    assert!(twice > once, "{twice:?}, {once:?}");
+    assert!(run(twice + little, true).await.is_ok());
+    let error = run(twice.checked_sub(little).unwrap(), true).await.unwrap_err();
+    assert!(error.contains("timelake.query_timeout"), "{error}");
+}
+
+/// Queries that start together, with a name that only the newest version has, all get an answer, also while another
+/// one loads the table.
+#[tokio::test(start_paused = true)]
+async fn many_queries_with_a_new_name_all_find_it() {
+    for (known, interval) in [(true, "0s"), (true, "1h"), (false, "0s"), (false, "1h")] {
+        let what = format!("known {known}, version-check-interval {interval}");
+        let (_lake, store, table) = table(None).await;
+        let running = Session::new(reopen(&store));
+        running.sql(&format!("SET timelake.version_check_interval = '{interval}'")).await.unwrap();
+        if known {
+            answer(&running, "SELECT count(low) FROM iot.r").await.unwrap();
+        }
+        store.set_latency(Duration::from_millis(100));
+        // A load that has listed the versions before the change waits for the head.
+        let mut held = (!known).then(|| store.hold(Op::Get, "timelake-head"));
+        let many = async {
+            if let Some(held) = &mut held {
+                held.arrived().await;
+            }
+            change_fields(&table, |f| f[3]["name"] = json!("lower")).await;
+            let queries = (0..20).map(|_| answer(&running, "SELECT count(lower) FROM iot.r"));
+            let release = async {
+                for _ in 0..1000 {
+                    tokio::task::yield_now().await;
+                }
+                if let Some(held) = held {
+                    held.release();
+                }
+            };
+            tokio::join!(futures::future::join_all(queries), release).0
+        };
+        let (_, answers) = tokio::join!(answer(&running, "SELECT count(high) FROM iot.r"), many);
+        let expected = answer(&Session::new(reopen(&store)), "SELECT count(lower) FROM iot.r").await.unwrap();
+        for result in answers {
+            assert_eq!(result.unwrap_or_else(|e| panic!("{what}: {e}")), expected, "{what}");
+        }
+    }
+}
+
+/// A process that has read a table finds a field that another program adds inside a struct, also in a list or a map.
+#[tokio::test]
+async fn a_running_process_finds_fields_added_inside_columns() {
+    fn add_z(of: &mut Value) {
+        let z = json!({"id": 50, "name": "z", "required": false, "type": "int"});
+        of["fields"].as_array_mut().unwrap().push(z);
+    }
+    let cases: [(&str, Change); 3] = [
+        ("s['z']", |f| add_z(&mut f[2]["type"])),
+        ("l[1]['z']", |f| add_z(&mut f[3]["type"]["element"])),
+        ("m['k']['z']", |f| add_z(&mut f[4]["type"]["value"])),
+    ];
+    for (field, change) in cases {
+        let (lake, store) = faulty_lake();
+        let table = lake.create_table("iot.r", &nested().schema(), opts()).await.unwrap();
+        let (table, _) = table.append(&[nested()], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        let running = Session::new(reopen(&store));
+        running.sql("SET timelake.version_check_interval = '1h'").await.unwrap();
+        let query = format!("SELECT count(*) AS n, count({field}) AS z FROM iot.r");
+        assert!(running.sql(&query).await.is_err(), "{field}");
+        change_fields(&table, change).await;
+        assert!(running.sql(&query).await.is_ok(), "{field}");
+        // The older file can't be read with a field that was added inside a map (#371).
+        if !field.starts_with('m') {
+            let expected = answer(&running, "SELECT 2 AS n, 0 AS z").await.unwrap();
+            assert_eq!(answer(&running, &query).await.unwrap(), expected, "{field}");
+        }
+    }
+}
+
+/// A query with a name that no version has asks once for a newer version, and doesn't load the table again.
+#[tokio::test]
+async fn a_wrong_name_costs_one_check() {
+    let (_lake, store, _table) = table(None).await;
+    let running = Session::new(reopen(&store));
+    let requests = async |interval: &str, query: &str| {
+        running.sql(&format!("SET timelake.version_check_interval = '{interval}'")).await.unwrap();
+        store.cut(None);
+        let answered = answer(&running, query).await.is_ok();
+        (answered, store.requests())
+    };
+    let (right, wrong) = ("SELECT max(high) FROM iot.r", "SELECT max(hihg) FROM iot.r");
+    requests("0s", right).await;
+    // The rest of the requests of a query that works read the data.
+    let ((_, checked), (_, unchecked)) = (requests("0s", right).await, requests("1h", right).await);
+    let check = checked - unchecked;
+    assert!(check > 0);
+    for interval in ["0s", "1h"] {
+        assert_eq!(requests(interval, wrong).await, (false, check), "{interval}");
+    }
 }
 
 async fn rows(ctx: &SessionContext, sql: &str) -> RecordBatch {
@@ -300,17 +527,17 @@ async fn assert_followed(changes: &[(&str, Change, [&str; 6])]) {
 
 #[tokio::test]
 async fn renamed_values_are_read_by_field_id() {
-    assert_followed(&CHANGES[..3]).await;
+    Box::pin(assert_followed(&CHANGES[..3])).await;
 }
 
 #[tokio::test]
 async fn moved_and_widened_values_are_read_by_field_id() {
-    assert_followed(&CHANGES[3..6]).await;
+    Box::pin(assert_followed(&CHANGES[3..6])).await;
 }
 
 #[tokio::test]
 async fn renamed_keys_are_read_by_field_id() {
-    assert_followed(&CHANGES[6..]).await;
+    Box::pin(assert_followed(&CHANGES[6..])).await;
 }
 
 /// `rows` without field ids, and with nulls allowed.
@@ -1585,6 +1812,40 @@ async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
     }
 }
 
+/// 0.7.0 chooses the partition of a row by the time column's name. Once that is another column's, a reading that is
+/// written again can lie in another partition than its first copy.
+#[tokio::test]
+async fn copies_in_two_partitions_are_found_once_the_name_of_the_time_moved() {
+    let (_, store, table) = table(None).await;
+    let received = json!({"id": 9, "name": "received", "required": false, "type": "timestamptz"});
+    change_fields(&table, |f| f.push(received)).await;
+    change_fields(&reopen(&store).table("iot.r").await.unwrap(), |f| swap(f, 0, 7)).await;
+    // Day 2 again, as if it had been received on day 5.
+    let again = readings(2, 700.0, ["received", "device", "slot", "low", "high", "small"]);
+    let at = |time: i64| TimestampMicrosecondArray::from(vec![time; again.num_rows()]).with_timezone("UTC");
+    let mut columns = again.columns().to_vec();
+    columns.extend([T0 + 5 * DAY, chrono::Utc::now().timestamp_micros()].map(|time| Arc::new(at(time)) as ArrayRef));
+    let names = ["received", "device", "slot", "low", "high", "small", "time", "_ingest_ts"];
+    let written = RecordBatch::try_from_iter(names.into_iter().zip(columns)).unwrap();
+    let day_5 = i32::try_from(T0 / DAY + 5).unwrap();
+    let table = append_mistagged(&reopen(&store).table("iot.r").await.unwrap(), Some(day_5), written, "device").await;
+    assert_eq!(table.contract().time_column.as_deref(), Some("received"));
+
+    let days =
+        [(0, 0.0), (1, 300.0), (2, 700.0)].map(|(day, shift)| readings(day, shift, names[..6].try_into().unwrap()));
+    let mut expected = under_same_names(&concat_batches(days[0].schema_ref(), &days).unwrap());
+    // The table's time zone, `+00:00`.
+    let received = table.schema().field_with_name("received").unwrap().clone();
+    let times = cast(expected.column(0), received.data_type()).unwrap();
+    expected.remove_column(0);
+    let columns = [vec![times], expected.columns().to_vec()].concat();
+    let expected = RecordBatch::try_from_iter_with_nullable(names.into_iter().zip(columns).map(|(n, c)| (n, c, true)));
+    let expected = expected.unwrap();
+    for strategy in ["merge", "keys-first"] {
+        assert_same_answers(&reopen(&store), expected.clone(), strategy, "time swapped").await;
+    }
+}
+
 /// The rows in the data files of a day.
 async fn rows_of(table: &Table, day: i32) -> u64 {
     let files = table.files().await.unwrap();
@@ -1746,13 +2007,15 @@ async fn the_newest_rows_need_a_known_key() {
     }
 }
 
-/// The fields inside a column have ids, too. Once the footer has their names of today, casts go by those.
-#[tokio::test]
-async fn names_inside_columns_are_followed_in_the_newest_rows() {
-    let values = |v: f64| Arc::new(Float64Array::from(vec![v, v + 1.0])) as ArrayRef;
+fn two(v: f64) -> ArrayRef {
+    Arc::new(Float64Array::from(vec![v, v + 1.0]))
+}
+
+/// Two rows with a struct in `s`, and with nulls in `l` and `m`, a list of such structs and a map to them.
+fn nested() -> RecordBatch {
     let s = StructArray::from(vec![
-        (Arc::new(Field::new("low", DataType::Float64, true)), values(0.0)),
-        (Arc::new(Field::new("high", DataType::Float64, true)), values(1000.0)),
+        (Arc::new(Field::new("low", DataType::Float64, true)), two(0.0)),
+        (Arc::new(Field::new("high", DataType::Float64, true)), two(1000.0)),
     ]);
     let list = DataType::List(Arc::new(Field::new("item", s.data_type().clone(), true)));
     let entries =
@@ -1765,7 +2028,13 @@ async fn names_inside_columns_are_followed_in_the_newest_rows() {
         ("l", new_null_array(&list, 2)),
         ("m", new_null_array(&map, 2)),
     ];
-    let batch = RecordBatch::try_from_iter_with_nullable(columns.map(|(name, column)| (name, column, true))).unwrap();
+    RecordBatch::try_from_iter_with_nullable(columns.map(|(name, column)| (name, column, true))).unwrap()
+}
+
+/// The fields inside a column have ids, too. Once the footer has their names of today, casts go by those.
+#[tokio::test]
+async fn names_inside_columns_are_followed_in_the_newest_rows() {
+    let batch = nested();
     let (lake, store) = faulty_lake();
     let table = lake.create_table("iot.r", &batch.schema(), opts()).await.unwrap();
     let (table, _) = table.append(&[batch], no_maintenance()).await.unwrap();
@@ -1786,8 +2055,8 @@ async fn names_inside_columns_are_followed_in_the_newest_rows() {
 
     for answer in newest(&lake).await {
         let s = answer.column_by_name("s").unwrap().as_struct();
-        assert_eq!(s.column_by_name("high").unwrap(), &values(0.0));
-        assert_eq!(s.column_by_name("low").unwrap(), &values(1000.0));
+        assert_eq!(s.column_by_name("high").unwrap(), &two(0.0));
+        assert_eq!(s.column_by_name("low").unwrap(), &two(1000.0));
     }
 }
 

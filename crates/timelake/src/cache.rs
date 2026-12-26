@@ -2,7 +2,7 @@
 //! Parquet footers) by path, and recently loaded table versions by name.
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -11,21 +11,48 @@ use std::time::Instant;
 use arrow::array::{Array, RecordBatch};
 use bytes::Bytes;
 use iceberg::spec::{DataFile, ManifestFile};
+use object_store::UpdateVersion;
+use parquet::file::metadata::ParquetMetaData;
 use serde::Serialize;
+use timelake_format::batch_ids::BatchIdRecord;
 
 use crate::TableName;
+use crate::flights::Flights;
 use crate::footer::DecodedFooter;
-use crate::table::{LiveEntry, TableVersion};
+use crate::table::{LiveEntry, Table, TableVersion};
 
 /// The caches of one [`Lake`](crate::Lake).
 #[derive(Debug)]
 pub(crate) struct Caches {
     pub(crate) metadata: MetadataCache,
-    /// Table versions this process loaded or committed, with when (see `Lake::known`). Nothing in
-    /// a lake's caches may hold the lake.
-    pub(crate) tables: LruCache<TableName, (Instant, TableVersion)>,
+    /// Table versions this process loaded or committed (see `Lake::known`). Nothing in a lake's caches may hold the lake.
+    pub(crate) tables: LruCache<TableName, Seen>,
     /// Heads (by URI) this process deleted and hasn't written since: not deleted again.
     pub(crate) deleted_heads: LruCache<String, ()>,
+    /// Version hints (by URI) as this process last wrote them: the table's version, and that of the object.
+    pub(crate) hints: LruCache<String, (u64, UpdateVersion)>,
+    pub(crate) loading: Loading,
+}
+
+/// A table version that this process loaded or committed.
+#[derive(Clone, Debug)]
+pub(crate) struct Seen {
+    /// When it was there.
+    pub(crate) at: Instant,
+    /// When the load or the commit began. A version that was committed later can be missing.
+    pub(crate) asked: Instant,
+    pub(crate) version: TableVersion,
+}
+
+/// What is being loaded into the [`Caches`]: tables that aren't there by name, and metadata files by path.
+/// It holds a load, and with it the lake, only as long as somebody waits for it.
+#[derive(Debug, Default)]
+pub(crate) struct Loading {
+    pub(crate) tables: Flights<TableName, Table>,
+    pub(crate) manifest_lists: Flights<String, Arc<Vec<ManifestFile>>>,
+    pub(crate) manifests: Flights<String, Arc<Vec<LiveEntry>>>,
+    pub(crate) last_values: Flights<String, RecordBatch>,
+    pub(crate) footers: Flights<String, Arc<ParquetMetaData>>,
 }
 
 /// How many tables' newest versions are kept.
@@ -38,6 +65,8 @@ impl Caches {
             metadata: MetadataCache::new(metadata_bytes),
             tables: LruCache::new(TABLES),
             deleted_heads: LruCache::new(TABLES),
+            hints: LruCache::new(TABLES),
+            loading: Loading::default(),
         }
     }
 }
@@ -69,6 +98,10 @@ pub(crate) enum MetadataFile {
     LastValues(RecordBatch),
     /// A last-value index as a head carries it: with the columns of the head's version of the table.
     HeadLastValues(RecordBatch),
+    /// The batch ids of one append.
+    BatchIds(Arc<HashSet<String>>),
+    /// Those of expired snapshots.
+    BatchIdRecord(Arc<BatchIdRecord>),
     /// A data file's footer as heads carry it (see `footer.rs`), which takes a fraction of a decoded one's memory.
     EncodedFooter(Bytes),
     /// A data file's footer as scans read it. Kept in place of the encoded one, not beside it.
@@ -83,6 +116,9 @@ const DATA_FILE_BYTES: usize = 512;
 const COUNT_BYTES: usize = 24;
 const BOUND_BYTES: usize = 128;
 
+/// What a batch id takes besides its text, in a set or in the record.
+const BATCH_ID_BYTES: usize = 48;
+
 impl MetadataFile {
     /// About how much memory it takes, in bytes.
     pub(crate) fn weight(&self) -> u64 {
@@ -90,6 +126,8 @@ impl MetadataFile {
             Self::ManifestList(files) => files.iter().map(manifest_file_bytes).sum(),
             Self::Manifest(entries) => entries.iter().map(|e| data_file_bytes(&e.data_file)).sum(),
             Self::LastValues(rows) | Self::HeadLastValues(rows) => rows.columns().iter().map(|c| column_bytes(c)).sum(),
+            Self::BatchIds(ids) => ids.iter().map(|id| BATCH_ID_BYTES + id.len()).sum(),
+            Self::BatchIdRecord(record) => record.len() * BATCH_ID_BYTES + record.id_bytes(),
             Self::EncodedFooter(bytes) => bytes.len(),
             Self::Footer(footer) => footer.weight(),
         };

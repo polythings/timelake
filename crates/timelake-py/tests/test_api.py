@@ -2,6 +2,8 @@
 
 import datetime as dt
 import json
+import sys
+import warnings
 from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import quote, urlparse
@@ -92,6 +94,21 @@ def test_drop_table_removes_it(lake: timelake.Lake, table: timelake.Table) -> No
     assert lake.tables() == []
 
 
+def test_drop_table_can_keep_the_files(lake: timelake.Lake, table: timelake.Table, tmp_path: Path) -> None:
+    table.append(readings())
+    folder = tmp_path / "warehouse" / "iot" / "readings"
+    files = {file: file.read_bytes() for file in folder.rglob("*.parquet")}
+    lake.drop_table(table.name, keep_files=True)
+    assert lake.tables() == []
+    lake.drop_table(table.name, keep_files=True)  # there is none any more
+    new = lake.create_table(table.name, SCHEMA, time_column="time", series_key=["device"])
+    assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 0}]
+    assert files
+    assert {file: file.read_bytes() for file in files} == files
+    lake.drop_table(new.name)
+    assert not list(folder.rglob("*.parquet"))
+
+
 def test_files_of_another_program_are_not_dropped(lake: timelake.Lake, tmp_path: Path) -> None:
     file = tmp_path / "warehouse" / "iot" / "exports" / "readings.parquet"
     file.parent.mkdir(parents=True)
@@ -124,7 +141,7 @@ def test_append_advances_the_handle(table: timelake.Table) -> None:
 
 def test_append_result_has_documented_keys(table: timelake.Table) -> None:
     result = table.append(readings(), maintain=False)
-    assert set(result) == {"rows", "files", "bytes", "version", "commit_ms", "attempts", "duplicate"}
+    assert set(result) == {"rows", "files", "bytes", "version", "commit_ms", "attempts", "duplicate", "index_deleted"}
 
 
 def test_append_with_new_batch_id_is_not_duplicate(table: timelake.Table) -> None:
@@ -140,6 +157,48 @@ def test_duplicate_append_writes_nothing(lake: timelake.Lake, table: timelake.Ta
     table.append(readings(), batch_id="b1")
     table.append(readings(), batch_id="b1")
     assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 300}]
+
+
+def test_append_of_several_batches(lake: timelake.Lake, table: timelake.Table) -> None:
+    assert table.append(readings(), batch_ids=["b1", "b2"])["duplicate"] is False
+    for known in (["b2"], ["b2", "b1"]):
+        assert table.append(readings(), batch_ids=known)["duplicate"] is True
+    version = table.version
+    with pytest.raises(timelake.BatchesKnownError, match="b2") as error:
+        table.append(readings(), batch_ids=["b2", "b3"])
+    assert error.value.known == ["b2"]
+    assert table.version == version
+    assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 300}]
+    assert table.append(readings(), batch_id="b3")["duplicate"] is False
+
+
+def test_a_batch_is_known_by_its_number(lake: timelake.Lake) -> None:
+    settings = {"max-snapshots": "1", "min-snapshots": "1", "batch-id-retention": "off"}
+    properties = {f"timelake.{name}": value for name, value in settings.items()}
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", properties=properties)
+    assert table.batch_number("line 1") is None
+    for number in (1, 3):
+        table.append(readings(), batch_id=f"b{number}", batch_number=("line 1", number), maintain=False)
+    table.append(readings(), maintain=False)
+    assert table.maintain()["snapshots_expired"] > 0
+    assert table.append(readings(), batch_id="b1")["duplicate"] is False, "the id alone is forgotten"
+    table = timelake.Lake(lake.location).table("iot.readings")
+    for number, duplicate in ((1, True), (2, True), (3, True), (4, False)):
+        result = table.append(readings(), batch_id="again", batch_number=("line 1", number))
+        assert result["duplicate"] is duplicate
+        assert table.batch_number("line 1") == max(number, 3)
+    with pytest.raises(ValueError, match="batch_id"):
+        table.append(readings(), batch_number=("line 1", 5))
+
+
+def test_a_batch_is_known_after_its_snapshot_expired(lake: timelake.Lake) -> None:
+    settings = {"timelake.max-snapshots": "1", "timelake.min-snapshots": "1"}
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", properties=settings)
+    table.append(readings(), batch_ids=["b1", "b2"], maintain=False)
+    table.append(readings(), batch_id="b3", maintain=False)
+    assert table.maintain()["snapshots_expired"] > 0
+    for ids in (["b1"], ["b2", "b3"]):
+        assert timelake.Lake(lake.location).table("iot.readings").append(readings(), batch_ids=ids)["duplicate"] is True
 
 
 def test_append_accepts_polars(lake: timelake.Lake, table: timelake.Table) -> None:
@@ -170,6 +229,9 @@ def test_append_rejects_values_that_dont_fit(table: timelake.Table) -> None:
     fraction = readings(minutes=1, devices=1).set_column(1, "device", pa.array([1.5], pa.float64()))
     with pytest.raises(ValueError, match="not exactly"):
         table.append(fraction)
+    text = readings(minutes=1, devices=1).set_column(1, "device", pa.array(["1.5"]))
+    with pytest.raises(ValueError, match=r'"1\.5" can\'t be stored as Int32'):
+        table.append(text)
     assert table.version == 1
 
 
@@ -283,6 +345,27 @@ def test_maintain_starts_from_the_newest_version(lake: timelake.Lake, table: tim
 def test_maintain_report_has_documented_keys(table: timelake.Table) -> None:
     assert set(table.maintain()) == set(timelake.MaintainReport.__annotations__)
     assert "more_to_compact" in timelake.MaintainReport.__annotations__
+
+
+def test_a_deleted_index_is_reported_and_built(lake: timelake.Lake, table: timelake.Table, tmp_path: Path) -> None:
+    """Iceberg's metadata doesn't name the last-value index and the head, so programs that clean up delete them."""
+    assert table.append(readings())["index_deleted"] is False
+    assert table.info()["warnings"] == []
+    # The head comes after the append has returned, and would be there again otherwise.
+    timelake.flush()
+    metadata = tmp_path / "warehouse" / "iot" / "readings" / "metadata"
+    for file in [*metadata.glob("lvi-*"), metadata / "timelake-head"]:
+        file.unlink()
+
+    table = timelake.Lake(lake.location).table("iot.readings")
+    assert table.append(readings(START + dt.timedelta(hours=1)))["index_deleted"] is True
+    assert len(table.info()["warnings"]) == 1
+    assert table.maintain(index=False)["index_built"] is False
+    report = table.maintain()
+    assert report["index_built"] is True
+    assert report["index_bytes_read"] > 0
+    assert table.info()["warnings"] == []
+    assert table.maintain()["index_built"] is False
 
 
 def as_written_by_timelake_0_2(lake: timelake.Lake, table: timelake.Table) -> timelake.Table:
@@ -479,6 +562,7 @@ def test_a_rollup_that_cannot_be_refreshed(lake: timelake.Lake, table: timelake.
     changed = text.replace(r"\"function\":\"count", r"\"function\":\"later")
     assert changed != text
     current.write_text(changed)
+    timelake.flush()
     (metadata / "timelake-head").unlink()
 
     table = timelake.Lake(str(warehouse)).table("iot.readings")
@@ -493,7 +577,7 @@ def test_a_rollup_that_cannot_be_refreshed(lake: timelake.Lake, table: timelake.
     done = table.append(readings(minutes=1, value=200.0))
     assert done["rows"] == 5
     assert "iot.hourly was not refreshed" in done["maintenance_error"]
-    assert done["maintenance"]["partitions_dropped"] == 0
+    assert (done["maintenance"]["partitions_dropped"], done["maintenance"]["rows_dropped"]) == (0, 0)
 
 
 def test_a_rollup_that_cannot_be_refreshed_after_an_unknown_outcome(tmp_path: Path) -> None:
@@ -532,6 +616,7 @@ def test_a_rollup_that_cannot_be_refreshed_after_an_unknown_outcome(tmp_path: Pa
     changed = text.replace(r"\"function\":\"count", r"\"function\":\"later")
     assert changed != text
     current.write_text(changed)
+    timelake.flush()
     (rollup / "timelake-head").unlink()
     with pytest.raises(timelake.RollupError, match=r"iot\.hourly was not refreshed") as raised:
         table.maintain()
@@ -594,3 +679,61 @@ def test_cache_stats(tmp_path: Path, table: timelake.Table) -> None:
     assert stats["misses"] > 0
     assert stats["memory_hits"] > 0
     assert timelake.Lake(str(tmp_path / "other")).cache_stats() is None, "off on local disk"
+
+
+def hint_of(table: timelake.Table) -> Path:
+    return Path(urlparse(table.location).path) / "metadata" / "version-hint.text"
+
+
+def test_flush(table: timelake.Table) -> None:
+    table.append(readings())
+    assert timelake.flush() == {"complete": True, "unfinished": [], "failed": {}}
+    assert hint_of(table).read_text() == str(table.version)
+    assert timelake.flush(timeout=5)["complete"]
+    for timeout in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="timeout"):
+            timelake.flush(timeout=timeout)
+
+
+def test_flush_reports_a_write_that_failed(table: timelake.Table) -> None:
+    """The commit is safe, and the next one writes the hint again."""
+    timelake.flush()
+    hint = hint_of(table)
+    hint.unlink()
+    (hint / "in the way").mkdir(parents=True)
+    assert table.append(readings())["rows"] == 300
+    report = timelake.flush()
+    assert (report["complete"], report["unfinished"]) == (False, [])
+    assert [uri.endswith("version-hint.text") for uri in report["failed"]] == [True], report
+    (hint / "in the way").rmdir()
+    hint.rmdir()
+    table.append(readings(minutes=1))
+    assert timelake.flush()["complete"]
+
+
+def test_a_commit_whose_hint_failed_warns_and_does_not_raise(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its rows are there: a program that saw an error and appended them again would double them."""
+    lake = timelake.Lake(str(tmp_path / "waits"), storage_options={"timelake_background_writes": "off"})
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", series_key=["device"], dedup=False)
+    hint = hint_of(table)
+    hint.unlink()
+    (hint / "in the way").mkdir(parents=True)
+    with pytest.warns(UserWarning, match=r"the commit is done, but .*version-hint\.text"):
+        assert table.append(readings())["rows"] == 300
+    raised: list[object] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda caught: raised.append(caught.exc_value))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert table.append(readings())["rows"] == 300
+    assert [type(error) for error in raised] == [UserWarning]
+    assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 600}]
+
+
+def test_commits_can_wait_for_their_hint(tmp_path: Path) -> None:
+    lake = timelake.Lake(str(tmp_path / "waits"), storage_options={"timelake_background_writes": "off"})
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", series_key=["device"])
+    for minutes in range(1, 6):
+        table.append(readings(minutes=minutes), maintain=False)
+        assert hint_of(table).read_text() == str(table.version)
+    with pytest.raises(ValueError, match="timelake_background_writes must be on or off"):
+        timelake.Lake(str(tmp_path / "other"), storage_options={"timelake_background_writes": "no"})

@@ -65,8 +65,14 @@ export interface Store {
 }
 
 export interface AppendRowsOptions {
-  /** Idempotency key: appending the same batch id twice commits once, as long as the first snapshot is kept. */
+  /** Idempotency key: appending the same batch id twice commits once, as long as the table knows the id (`batch-id-retention`, 7 days). */
   batchId?: string
+  /**
+   * The ids of several batches that the rows are. They are committed together. If the table knows them all, the append
+   * is a duplicate. If it knows some of them, nothing is written, and the error has those as `knownBatchIds`: append the
+   * rows of the others.
+   */
+  batchIds?: string[]
   /** Extra snapshot summary properties. */
   properties?: Record<string, string>
   /** Run maintenance after the append (default: the table's `auto-maintain`, on unless turned off). */
@@ -100,12 +106,20 @@ export interface MaintainReport {
   filesUnmatched: string[]
   partitionsDropped: number
   filesDropped: number
+  /** Rows of the files that retention dropped, with those that a later row for the same series and time had replaced. */
+  rowsDropped: number
+  /** Always empty here: the engine finds out what Timelake 0.7.0 dropped, the WebAssembly writer doesn't. */
+  partitionsTakenForDropped: string[]
   /** Always 0 here: the engine refreshes rollups, the WebAssembly writer doesn't. */
   rollupsRefreshed: number
   /** Always 0 here, as `rollupsRefreshed`. */
   rollupRows: number
   /** Rows that retention dropped and that rollups don't have, counted for each rollup. */
   rollupRowsSkipped: number
+  /** Always false here: the engine builds a last-value index for a table without one, the WebAssembly writer doesn't. */
+  indexBuilt: boolean
+  /** Always 0 here, as `indexBuilt`. */
+  indexBytesRead: number
   snapshotsExpired: number
   objectsDeleted: number
   /** Files of the expired snapshots kept for running queries (`expired-file-retention`): a later run deletes them. */
@@ -117,6 +131,11 @@ export interface MaintainReport {
   objectsKept: number
   /** Files no snapshot uses any more in another store than the table, where another engine added them from: left alone. */
   objectsOutside: number
+  /**
+   * Files with batch ids that another program had deleted, now replaced by empty ones: the batches that were in them
+   * count as new. Only a run by itself looks for them, not the maintenance after an append.
+   */
+  batchIdFilesLost: number
   /** Time the run took. */
   seconds: number
   /** The table version after maintenance. */
@@ -137,6 +156,11 @@ export interface AppendReport {
   attempts: number
   /** The batch id was already committed; nothing was written. */
   duplicate: boolean
+  /**
+   * Another program had deleted the table's last-value index, so `latest` reads the data files until the engine has
+   * built one (`timelake maintain`). Later appends don't report it again.
+   */
+  indexDeleted: boolean
   /** Inline maintenance after the append, if it did something. */
   maintenance?: MaintainReport
   /** Why inline maintenance failed; the append is committed either way. Don't retry the append. */
@@ -258,10 +282,16 @@ function rootOf(warehouse: string): string {
 /**
  * Rows as newline-delimited JSON: Dates as ISO strings (as JSON does), bigints as exact number
  * literals. `JSON.rawJSON` (ES2025) writes the digits; without it, a bigint beyond 2^53 is an error.
+ *
+ * JSON has no NaN, infinity, or invalid Date, and `JSON.stringify` makes them null. The numbers are written as their
+ * names, which a column of floats reads and other columns of numbers refuse. An invalid Date is an error.
  */
 function rowsJson(rows: readonly Record<string, unknown>[]): string {
   const { rawJSON } = JSON as { rawJSON?: (text: string) => unknown }
-  const replacer = (key: string, v: unknown) => {
+  // A function with `this`, since JSON has already turned a Date into its text when it calls this.
+  function replacer(this: Record<string, unknown>, key: string, v: unknown): unknown {
+    if (typeof v === "number" && !Number.isFinite(v)) return String(v)
+    if (v === null && this[key] instanceof Date) throw new RangeError(`${key}: invalid Date`)
     if (typeof v !== "bigint") return v
     if (rawJSON) return rawJSON(v.toString())
     const n = Number(v)
@@ -279,8 +309,8 @@ function rowsJson(rows: readonly Record<string, unknown>[]): string {
  * Appends run the engine's write path: rows aligned to the table's schema, given an insertion
  * time, sorted by series and time, deduplicated within the append, and written as one Parquet file
  * per time partition, then committed with the last-value index and the head updated. Timestamps
- * in rows are Dates, ISO strings, or epoch milliseconds (millisecond precision); pass an Arrow
- * IPC stream for microseconds.
+ * in rows are Dates, ISO strings (up to microseconds), or epoch milliseconds. A value that its
+ * column can't hold as it is, such as 1.7 for a `bigint`, is an error.
  */
 export class TableWriter {
   readonly location: string

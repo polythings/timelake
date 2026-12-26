@@ -6,6 +6,8 @@ import { useState } from "react"
 import { DotGrid } from "@/components/dots"
 import { EntryLabel } from "@/components/entry-label"
 import { Segmented } from "@/components/segmented"
+import { MorePythonMark, TooLongMark, TooLongNote } from "@/components/too-long"
+import { shownRatio } from "@/lib/bench-faults"
 import { type Rank, type Ranking, entryAnchor, entryDescription, systemColor } from "@/lib/bench-systems"
 import { formatBytes, formatCompact, formatNumber, formatTime, formatUsd } from "@/lib/format"
 import { cn } from "@/lib/utils"
@@ -88,10 +90,16 @@ export function RankingBars({
   const show = (r: Rank) => formatRankValue(r.value, ranking.unit)
   // A bar is two rows of squares, as long as its value against the largest.
   const columns = (value: number) => (largest > 0 ? Math.max(1, Math.round((value / largest) * SCALE)) : 1)
+  const times = (ratio: number) => `${ratio < 10 ? ratio.toFixed(1) : Math.round(ratio)}×`
+  // How many times worse than the best; nothing where a fault of the harness could change the number.
+  const versus = (r: Rank) => {
+    if (ranking.higherIsBetter) return times(best / Math.max(r.value, 1e-9))
+    return top && best > 0 ? shownRatio(r, top, times) : times(1)
+  }
   const list = (rs: Rank[]) => (
     <ol className="flex flex-col gap-2.5">
       {rs.map((r) => {
-        const ratio = ranking.higherIsBetter ? best / Math.max(r.value, 1e-9) : best > 0 ? r.value / best : 1
+        const ratio = r === top ? null : versus(r)
         return (
           <li
             key={r.key}
@@ -122,11 +130,9 @@ export function RankingBars({
                 segments={[{ count: columns(r.value) * 2, color: systemColor(r.system) }]}
                 label={`${r.label}: ${show(r)}`}
               />
-              {r !== top ? (
-                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                  {ratio < 10 ? ratio.toFixed(1) : Math.round(ratio)}×
-                </span>
-              ) : null}
+              {ratio && <span className="font-mono text-[11px] text-muted-foreground tabular-nums">{ratio}</span>}
+              <TooLongMark row={r} queries={queries} />
+              <MorePythonMark row={r} />
               {(r.wrong ?? 0) > 0 && queries > 1 && (
                 <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                   {r.wrong} of {queries} wrong
@@ -152,6 +158,7 @@ export function RankingBars({
           {list(wrong)}
         </div>
       )}
+      <TooLongNote rows={rows} />
     </div>
   )
 }
@@ -204,7 +211,8 @@ export function byMetric(ranking: Ranking, metric: Metric): Ranking {
   const of = (r: Rank) => (metric === "usd" ? (r.usd ?? NaN) : metric === "requests" ? r.requests : r.bytes)
   const rows = ranking.rows
     .filter((r) => Number.isFinite(of(r)))
-    .map((r) => ({ ...r, value: of(r) ?? 0 }))
+    // How the times were measured doesn't concern the other metrics.
+    .map(({ low: _, tooLong: __, morePython: ___, ...r }) => ({ ...r, value: of(r) ?? 0 }))
     .sort((a, b) => a.value - b.value)
   const note = METRICS.find((m) => m.key === metric)?.note ?? ""
   return { ...ranking, rows, unit: UNITS[metric], higherIsBetter: false, note }

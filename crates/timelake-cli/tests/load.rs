@@ -249,6 +249,31 @@ fn a_later_row_wins() {
     assert_eq!(value("a.commits"), ["1"]);
 }
 
+/// A load of rows that are older than the table's retention says that they are gone again, and which setting did it.
+#[test]
+fn a_load_says_what_the_retention_dropped() {
+    let place = Place::new();
+    let old = place.file("old.csv", &readings(1_000, |i| i.to_string()));
+    let import = ["import", "a.b", &old, "--series-key", "device", "--rows-per-commit", "400"];
+    let (out, notes) = place.run(&[&import, &TIME, &["--retention", "90d"]]);
+    assert!(out.contains("a.b: appended 1000 rows in 3 commits"), "{out}");
+    let commits: Vec<_> = notes.lines().filter(|line| line.contains("  commit ")).collect();
+    for (commit, rows) in commits.iter().zip([400, 400, 200]) {
+        assert!(commit.contains(&format!(", dropped {rows} rows past the retention [")), "{notes}");
+    }
+    assert!(notes.contains("a.b: the table's `retention` (90d) dropped 1000 rows that are older."), "{notes}");
+    assert_eq!(place.rows("SELECT count(*) FROM a.b"), ["0"]);
+
+    let (_, notes) = place.run(&[&["append", "a.b", &old, "--no-maintain"]]);
+    assert!(!notes.contains("retention"), "{notes}");
+    let (_, notes) = place.run(&[&["append", "a.b", &old]]);
+    assert!(notes.contains("dropped 2000 rows that are older"), "with those that were there before: {notes}");
+    place.run(&[&["alter", "a.b", "--unset", "retention"]]);
+    let (_, notes) = place.run(&[&["append", "a.b", &old]]);
+    assert!(!notes.contains("retention"), "{notes}");
+    assert_eq!(place.rows("SELECT count(*) FROM a.b"), ["1000"]);
+}
+
 /// A load that was cut short goes on with the rows that aren't there yet, whatever the sizes of the files.
 #[test]
 fn a_load_goes_on_where_it_was_cut_short() {
@@ -287,6 +312,18 @@ fn a_load_goes_on_where_it_was_cut_short() {
     assert_eq!(loaded(), expected);
     let (out, _) = place.run(&[&import, &TIME, &by_hundred]);
     assert!(out.contains("appended 0 rows in 0 commits, skipped 11 duplicate batches"), "{out}");
+
+    // Also once the snapshots of its commits have expired. The table still knows their rows then, by their ids.
+    place.run(&[&["alter", "a.b", "--set", "snapshot-retention=0s", "--set", "min-snapshots=1"]]);
+    place.run(&[&["maintain", "a.b"]]);
+    let (info, _) = place.run(&[&["info", "a.b", "--json"]]);
+    let info: serde_json::Value = serde_json::from_str(&info).unwrap();
+    assert_eq!(info["snapshots"].as_array().unwrap().len(), 1);
+    let (out, _) = place.run(&[&import, &TIME, &by_hundred]);
+    assert!(out.contains("appended 0 rows in 0 commits, skipped 11 duplicate batches"), "{out}");
+    let error = place.error(&[&import, &TIME, &["--rows-per-commit", "150"]]);
+    assert!(error.contains("nothing says which rows it has; now rows 1-150 of 2 files"), "{error}");
+    assert_eq!(loaded(), expected);
 }
 
 /// A batch id doesn't say which rows a commit has if an older version, or a program, wrote it.
@@ -303,7 +340,7 @@ async fn a_batch_id_of_other_rows_is_an_error() {
     timelake::flush().await;
 
     let error = place.error(&[&["append", "a.b", &csv, "--batch-id", "load"]]);
-    assert!(error.contains("doesn't say which rows it has"), "{error}");
+    assert!(error.contains("nothing says which rows it has"), "{error}");
     assert!(error.contains("load again under a new --batch-id"), "{error}");
     let (out, _) = place.run(&[&["append", "a.b", &csv, "--batch-id", "again"]]);
     assert!(out.contains("appended 50 rows"), "{out}");

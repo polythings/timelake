@@ -3,11 +3,47 @@
 
 use std::sync::Arc;
 
-use timelake::arrow::array::{Array, RecordBatch, TimestampMicrosecondArray};
-use timelake::arrow::compute::{max, min};
-use timelake::arrow::datatypes::{FieldRef, Schema, SchemaRef};
+use timelake::arrow::array::{Array, ArrayRef, RecordBatch, TimestampMicrosecondArray};
+use timelake::arrow::compute::kernels::zip::zip;
+use timelake::arrow::compute::{is_not_null, max, min};
+use timelake::arrow::datatypes::{Field, FieldRef, Schema, SchemaRef};
+use timelake::arrow::error::ArrowError;
 use timelake::{Contract, Table, align_batch};
-use timelake_format::rows::with_ingest_time;
+use timelake_format::rows::{convert, with_ingest_time};
+
+/// When rows were inserted (µs). Of two copies of a row, the one that was inserted later counts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Inserted<'a> {
+    /// All of them when their batch arrived.
+    At(i64),
+    /// Each when the source of its message got that, whoever reads it from there and whenever.
+    Each(&'a [i64]),
+}
+
+impl Inserted<'_> {
+    /// `batch` with these times where it brings none in `column`.
+    fn fill(self, batch: &RecordBatch, column: &str) -> Result<RecordBatch, ArrowError> {
+        let times = match self {
+            Self::At(time) => {
+                return with_ingest_time(batch, column, time).map_err(|e| ArrowError::from_external_error(e.into()));
+            }
+            Self::Each(times) => TimestampMicrosecondArray::from(times.to_vec()).with_timezone("UTC"),
+        };
+        let mut times: ArrayRef = Arc::new(times);
+        let (mut fields, mut columns) = (batch.schema().fields().to_vec(), batch.columns().to_vec());
+        let field = |times: &ArrayRef| Arc::new(Field::new(column, times.data_type().clone(), false));
+        if let Ok(i) = batch.schema().index_of(column) {
+            // Strict, or a value that can't be read would be one that is missing.
+            let given = convert(&columns[i], &field(&times)).map_err(|e| ArrowError::from_external_error(e.into()))?;
+            times = zip(&is_not_null(&given)?, &given, &times)?;
+            (fields[i], columns[i]) = (field(&times), times);
+        } else {
+            fields.push(field(&times));
+            columns.push(times);
+        }
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+    }
+}
 
 /// What the output table takes.
 #[derive(Clone, Debug)]
@@ -44,11 +80,11 @@ impl Target {
         self.contract.time_column.as_ref().filter(|_| self.contract.chunk.is_some())
     }
 
-    /// `batch` in the table's schema, its insertion time `received_at` (µs) where it brings none.
-    /// The time a batch arrived orders copies of a row, however its commit is delayed.
-    pub(crate) fn fit(&self, batch: &RecordBatch, received_at: i64) -> Result<RecordBatch, String> {
+    /// `batch` in the table's schema, with the insertion times `inserted` where it brings none. They order
+    /// copies of a row, however its commit is delayed.
+    pub(crate) fn fit(&self, batch: &RecordBatch, inserted: Inserted<'_>) -> Result<RecordBatch, String> {
         let stamped = match &self.contract.ingest_time_column {
-            Some(column) => &with_ingest_time(batch, column, received_at).map_err(|e| e.to_string())?,
+            Some(column) => &inserted.fill(batch, column).map_err(|e| e.to_string())?,
             None => batch,
         };
         let rows = align_batch(stamped, &self.schema).map_err(|e| e.to_string())?;
@@ -68,5 +104,31 @@ impl Target {
             chunk.value(time).map_err(|e| format!("column {name:?}: {e}"))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use timelake::arrow::array::TimestampNanosecondArray;
+
+    use super::*;
+
+    /// A message can bring the insertion time itself, for some of its rows and as exactly as it likes. The others get
+    /// the time at which the source got it. One that the table can't hold is refused, and not cut off.
+    #[test]
+    fn a_given_insertion_time_is_stored_as_it_is_or_refused() {
+        let fill = |given: Vec<Option<i64>>, inserted: Inserted<'_>| {
+            let times: ArrayRef = Arc::new(TimestampNanosecondArray::from(given).with_timezone("UTC"));
+            let schema = Schema::new(vec![Field::new("at", times.data_type().clone(), true)]);
+            let batch = RecordBatch::try_new(Arc::new(schema), vec![times]).unwrap();
+            let filled = inserted.fill(&batch, "at").map_err(|e| e.to_string())?;
+            let filled = filled.column(0).as_any().downcast_ref::<TimestampMicrosecondArray>().cloned();
+            Ok::<_, String>(filled.unwrap().values().to_vec())
+        };
+        assert_eq!(fill(vec![Some(3_000), None], Inserted::Each(&[7, 8])).unwrap(), [3, 8]);
+        for inserted in [Inserted::Each(&[7, 8]), Inserted::At(7)] {
+            let refused = fill(vec![Some(3_001), None], inserted).unwrap_err();
+            assert!(refused.contains("at"), "{refused}");
+        }
     }
 }

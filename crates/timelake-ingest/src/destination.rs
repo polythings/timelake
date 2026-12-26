@@ -2,19 +2,21 @@
 //! knows how the engine recognises a batch it has already committed.
 
 use std::fmt;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use timelake::arrow::array::RecordBatch;
-use timelake::{AppendOptions, Table};
+use timelake::{AppendOptions, BatchId, BatchNumber, INDEX_DELETED, Table};
 
 use crate::config::WhenReplaced;
-use crate::target::Target;
+use crate::error::Error;
+use crate::maintenance::{Maintenance, Newest};
+use crate::target::{Inserted, Target};
 
 /// The rows of one client batch, or of all the batches without an id in a flush.
 #[derive(Clone, Debug)]
 pub(crate) struct Part {
-    pub id: String,
+    pub id: BatchId,
     pub rows: Vec<RecordBatch>,
 }
 
@@ -26,7 +28,6 @@ pub(crate) enum Appended {
     /// Every part was in the table already, so nothing was written.
     AllKnown(u64),
     /// These parts were in the table already, and nothing was written: append the others again.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the engine takes one batch id per append until #48"))]
     SomeKnown(Vec<String>),
 }
 
@@ -37,6 +38,15 @@ pub(crate) enum AppendError {
     Retry(timelake::Error),
     /// It never will, and this is why.
     Never(String),
+}
+
+impl From<AppendError> for Error {
+    fn from(e: AppendError) -> Self {
+        match e {
+            AppendError::Retry(e) => Self::Engine(e),
+            AppendError::Never(why) => Self::Config(why),
+        }
+    }
 }
 
 impl From<timelake::Error> for AppendError {
@@ -51,37 +61,65 @@ pub(crate) trait Destination: fmt::Debug + Send + Sync {
     /// How many parts one append takes.
     fn parts_per_append(&self) -> usize;
 
+    /// Waits until the table may have another commit, since its maintenance keeps up.
+    async fn keeps_up(&self) {}
+
     /// Appends `parts` in one commit, unless some are in the table already.
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError>;
+
+    /// Which of the parts `ids` the newest version of the table has.
+    async fn known(&self, ids: &[BatchId]) -> Result<Vec<bool>, AppendError>;
+
+    /// The number of the last batch of the input `of` that the newest version of the table has, 0 if there is none.
+    #[cfg(feature = "kinesis")]
+    async fn last_number(&self, of: &str) -> Result<u64, AppendError>;
+
+    /// The rows of a part that is in the table, with the values they have there. `None` if they can't be told from
+    /// others: its append had other parts, too, or the table's history doesn't have that commit any more.
+    async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError>;
 
     /// The table as the last append left it, if this is one.
     fn table(&self) -> Option<Table>;
 }
 
-/// A Timelake table. The engine records one batch id per commit and looks for it in the
-/// snapshots the table still has, on every attempt to commit. So an append takes one part, and a
-/// batch sent again after its snapshot expired is written again (#48).
+/// How many batch ids one append to a Timelake table takes: a file of 100 kB with ids of 100 bytes.
+const PARTS_PER_APPEND: usize = 1000;
+
+/// A Timelake table. The engine commits the ids of the parts with their rows, and looks for them on every
+/// attempt to commit, also for some time after their snapshots expired (`batch-id-retention`).
 #[derive(Debug)]
 pub(crate) struct LakeTable {
-    /// The newest version this process knows, to commit on top of.
-    table: Mutex<Table>,
+    /// What to commit on top of.
+    table: Arc<Newest>,
     when_replaced: WhenReplaced,
+    maintenance: Arc<Maintenance>,
 }
 
 impl LakeTable {
-    pub(crate) fn new(table: Table, when_replaced: WhenReplaced) -> Self {
-        Self { table: Mutex::new(table), when_replaced }
+    pub(crate) fn new(table: Table, when_replaced: WhenReplaced, maintenance: Arc<Maintenance>) -> Self {
+        Self { table: Arc::new(Newest::new(table)), when_replaced, maintenance }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Table> {
-        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The newest version of the table. `None` if it is another one with the name: the next append says what to do
+    /// about that.
+    async fn newest(&self) -> Result<Option<Table>, AppendError> {
+        let known = self.table.get();
+        let newest = match known.refresh().await {
+            Ok(newest) => newest,
+            Err(e) => return Err(self.judge(e, &[]).await),
+        };
+        if newest.metadata().uuid() != known.metadata().uuid() {
+            return Ok(None);
+        }
+        self.table.set(newest.clone());
+        Ok(Some(newest))
     }
 
     /// What an append of `parts` that failed with `error` means. The engine doesn't say whether the
     /// table was changed meanwhile, so this looks. The next append goes on from what it finds: from
     /// a version far behind, it could end the same way.
     async fn judge(&self, error: timelake::Error, parts: &[Part]) -> AppendError {
-        let known = self.lock().clone();
+        let known = self.table.get();
         let name = known.name();
         let found = match known.refresh().await {
             Ok(found) => found,
@@ -96,9 +134,9 @@ impl LakeTable {
             }
         }
         let target = Target::new(&found);
-        *self.lock() = found;
+        self.table.set(found);
         // The time they arrived doesn't matter for whether they fit.
-        match parts.iter().flat_map(|p| &p.rows).try_for_each(|rows| target.fit(rows, 0).map(drop)) {
+        match parts.iter().flat_map(|p| &p.rows).try_for_each(|rows| target.fit(rows, Inserted::At(0)).map(drop)) {
             Ok(()) => AppendError::Retry(error),
             Err(why) => {
                 AppendError::Never(format!("the schema of {name} changed, and buffered rows don't fit it: {why}"))
@@ -110,37 +148,67 @@ impl LakeTable {
 #[async_trait]
 impl Destination for LakeTable {
     fn parts_per_append(&self) -> usize {
-        1
+        PARTS_PER_APPEND
+    }
+
+    async fn keeps_up(&self) {
+        self.maintenance.keeps_up(&self.table).await;
     }
 
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
-        let [part] = parts else {
-            return Err(AppendError::Never(format!("{} batch ids in one append", parts.len())));
-        };
-        let table = self.lock().clone();
-        let options = AppendOptions { batch_id: Some(part.id.clone()), ..AppendOptions::default() };
-        let (table, result) = match table.append(&part.rows, options).await {
+        let table = self.table.get();
+        let batch_ids = parts.iter().map(|part| part.id.clone()).collect();
+        let options = AppendOptions { batch_ids, maintain_later: true, ..AppendOptions::default() };
+        let rows: Vec<RecordBatch> = parts.iter().flat_map(|part| part.rows.iter().cloned()).collect();
+        let (table, result) = match table.append(&rows, options).await {
             Ok(done) => done,
+            Err(timelake::Error::BatchesKnown(ids)) => return Ok(Appended::SomeKnown(ids)),
             Err(e) => return Err(self.judge(e, parts).await),
         };
-        if let Some(Err(e)) = &result.maintenance {
-            // The rows are committed; the next append's maintenance picks up what this one left.
-            tracing::warn!(table = %table.name(), error = %e, "maintenance after an append failed");
+        if result.commit.index_deleted {
+            tracing::warn!(table = %table.name(), "{INDEX_DELETED}");
         }
         let version = table.version();
-        *self.lock() = table;
+        self.table.set(table);
+        self.maintenance.after(&self.table, result.appended);
         Ok(if result.commit.duplicate { Appended::AllKnown(version) } else { Appended::Written(version) })
     }
 
+    async fn known(&self, ids: &[BatchId]) -> Result<Vec<bool>, AppendError> {
+        let Some(newest) = self.newest().await? else { return Ok(vec![false; ids.len()]) };
+        // The number of an input's last batch says all about its others, also if a file of ids was deleted.
+        let by_number = |id: &BatchId| {
+            let BatchNumber { of, number } = id.number.as_ref()?;
+            newest.batch_number(of).map(|last| last >= *number)
+        };
+        let names: Vec<_> = ids.iter().filter(|id| by_number(id).is_none()).map(|id| id.id.clone()).collect();
+        match newest.find_batches(&names).await {
+            Ok(found) => Ok(ids.iter().map(|id| by_number(id).unwrap_or_else(|| found.contains_key(&id.id))).collect()),
+            Err(e) => Err(self.judge(e, &[]).await),
+        }
+    }
+
+    #[cfg(feature = "kinesis")]
+    async fn last_number(&self, of: &str) -> Result<u64, AppendError> {
+        Ok(self.newest().await?.and_then(|table| table.batch_number(of)).unwrap_or(0))
+    }
+
+    async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
+        match self.table.get().rows_of_batch(id).await {
+            Ok(rows) => Ok(rows),
+            // The snapshot may have expired since, with its files.
+            Err(e) => Err(self.judge(e, &[]).await),
+        }
+    }
+
     fn table(&self) -> Option<Table> {
-        Some(self.lock().clone())
+        Some(self.table.get())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     use tempfile::TempDir;
     use timelake::arrow::array::StringArray;
@@ -161,7 +229,7 @@ mod tests {
             let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
             let schema = timelake::parse_schema("device:string, value:double").unwrap();
             let table = lake.create_table("iot.r", &schema, TableOptions::default()).await.unwrap();
-            let table = LakeTable::new(table, when);
+            let table = LakeTable::new(table, when, Arc::default());
             let parts = [Part { id: "one".into(), rows: vec![RecordBatch::new_empty(schema.clone())] }];
             let judge = async || match table.judge(timelake::Error::Conflict("lost".into()), &parts).await {
                 AppendError::Retry(e) => format!("retry: {e}"),
@@ -175,6 +243,33 @@ mod tests {
         }
     }
 
+    /// The table forgets the ids of old batches, but not the number of an input's last one.
+    #[cfg(feature = "kinesis")]
+    #[tokio::test]
+    async fn a_batch_is_known_by_its_id_or_by_its_number() {
+        let dir = TempDir::new().unwrap();
+        let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
+        let schema = timelake::parse_schema("device:string").unwrap();
+        let table = lake.create_table("iot.r", &schema, TableOptions::default()).await.unwrap();
+        let table = LakeTable::new(table, WhenReplaced::Stop, Arc::default());
+        let id =
+            |id: &str, of: &str, number| BatchId { id: id.into(), number: Some(BatchNumber { of: of.into(), number }) };
+        let part = |id| Part {
+            id,
+            rows: vec![RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec!["a"]))]).unwrap()],
+        };
+        assert_eq!(table.last_number("p/a").await.unwrap(), 0);
+        let parts = [part(id("1", "p/a", 7)), part(id("2", "p/b", 1)), part("3".into())];
+        assert!(matches!(table.append(&parts).await.unwrap(), Appended::Written(_)));
+        assert_eq!([table.last_number("p/a").await.unwrap(), table.last_number("p/b").await.unwrap()], [7, 1]);
+
+        let ids = [id("other", "p/a", 7), id("other", "p/a", 8), id("other", "p/b", 2), "2".into(), "4".into()];
+        assert_eq!(table.known(&ids).await.unwrap(), [true, false, false, true, false]);
+        let again = table.append(&[part(id("before", "p/a", 6)), part(id("next", "p/b", 2))]).await.unwrap();
+        assert_eq!(again, Appended::SomeKnown(vec!["before".into()]));
+        assert!(matches!(table.append(&[part(id("other", "p/a", 7))]).await.unwrap(), Appended::AllKnown(_)));
+    }
+
     /// An append whose outcome isn't known is made again on top of what others have committed since.
     #[tokio::test]
     async fn the_next_append_goes_on_from_the_newest_version() {
@@ -182,7 +277,7 @@ mod tests {
         let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
         let schema = timelake::parse_schema("device:string").unwrap();
         let table = lake.create_table("iot.r", &schema, TableOptions::default()).await.unwrap();
-        let known = LakeTable::new(table.clone(), WhenReplaced::Stop);
+        let known = LakeTable::new(table.clone(), WhenReplaced::Stop, Arc::default());
         let mut newest = table;
         for device in ["a", "b"] {
             let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec![device]))]).unwrap();
