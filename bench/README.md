@@ -110,6 +110,11 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   limit in the published runs, and answer in 1.4 to 4.3 s over Arrow Flight (scale `tiny`).
   [`results/faults.json`](results/faults.json) says which readers and queries, and by how much at most on the weekly
   runs' machine; the website marks their results from it. The published times stay as they were measured.
+- **Timelake's ingest requests and uploaded bytes are too low** in runs before `clock: 2`, by up to 0.75% and 1.0% in
+  `iiot tiny`; other workloads and other lakes weren't measured
+  ([#585](https://github.com/polythings/timelake/pull/585)). Runs with Timelake 0.7.0 or older still miss some, since
+  those versions have no way to wait for them. Numbers:
+  [`results/experiments/2026-12-26`](results/experiments/2026-12-26/README.md).
 - Right answers: when the run includes `reference` (first), every other answer is compared with its answer at the
   same checkpoint: the same row count and, per column, the same sum (timestamps in epoch seconds) within 1e-6. Each
   query record gets `correct`, and the `end` record lists the wrong ones.
