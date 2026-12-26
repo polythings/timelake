@@ -51,6 +51,18 @@ appends every second. c8gd.2xlarge, S3, 2026-12-26. The lowest and the highest o
 
 The table and the rollups had the same rows and values with each way.
 
+Which row counts, on later code (after main at 8e4a96788): a year of 50 series that the table has, 2.6 million rows in one
+part, three runs each.
+
+| | Between the table's readings: `existing` | `loaded` | The table's own readings: `existing` | `loaded` |
+|---|---:|---:|---:|---:|
+| All rows visible after, s | 7.2–7.5 | 1.7–1.8 | 6.7–6.8 | 1.3 |
+| All done, s | 43.9–45.4 | 47.1–47.7 | 10.2–10.7 | 47.3–48.8 |
+| Slowest live append, s | 13.4–13.9 | 13.4–13.7 | 0.4 | 9.6–10.0 |
+
+With that code, the first case took the staged load 147 s in one run (94 s until all rows were visible), and the slowest
+live append was 10.5 s.
+
 **Raw results:** [bench/results/experiments/2026-12-26](../../bench/results/experiments/2026-12-26/loading-history.md).
 
 **To repeat it:** `uv run timebench backfill --root s3://… --cases many-batches --way staged`, and `inline`, `deferred`,
@@ -64,17 +76,21 @@ live writer from committing, and in four of five runs one of its appends failed.
 plain appends stay the simpler way, and one append is the fastest where all rows fit into memory. If the table has a row
 with the same series and time as a loaded one, the table's counts by default, since history mustn't replace a value that
 arrived live or was corrected. Whoever loads corrections says so. Publishing reads rows of the table only where files
-overlap and the series isn't new.
+overlap and the series isn't new: that made the rows visible about 5.5 s later in the table above, and the whole load no
+slower.
 
 ## How sure we are
 
 Medium. The order of the ways is clear and was the same in every run. Much of what is slow about plain appends comes from
 faults that are being worked on: an append that is starved by another writer (#715), and maintenance that loses its
-commits (#707). The measured version didn't look for conflicts yet, which costs something where rows can meet.
+commits (#707). The ways were compared on code that didn't look for conflicts yet.
 
 ## What the measurements can't show
 
-- Loads whose rows the table has too, and tables with many more series.
+- A live append without a wait while a load is published: the first one after it still merges the loaded files or refreshes
+  the rollups by itself. A limit on the rows that an append's maintenance merges (#66, not merged) didn't help alone: the
+  slowest took 31 to 32 s, since the refresh has no limit.
+- Tables with many more series.
 - Stores with other request times and prices than S3.
 - A table that nobody writes to while history is loaded: nothing is starved then.
 - The refresh of the rollups takes a third of the time of a staged load, a day at a time. Longer ranges at once are

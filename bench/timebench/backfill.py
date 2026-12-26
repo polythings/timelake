@@ -371,14 +371,18 @@ def ask(root: str, shape: Shape, machine: str, results: Queue[Any]) -> None:
 
 
 def check(root: str, case: Case) -> dict[str, int]:
-    """Counts the readings of the loaded machines in the table and in each rollup, which have to be the same."""
+    """Counts the readings of the loaded machines in the table and in each rollup, which have to be the same.
+
+    Live appends go on meanwhile, with later readings: those don't count.
+    """
     lake = open_lake(root)
+    end = START + max(s.first + s.days for s in case.slices) * DAY
     machines = sorted({m for s in case.slices for m in s.machines})
     of = f"machine IN ({', '.join(repr(m) for m in machines)})"
 
     def count(what: str, table: str, time_column: str) -> int:
-        before = f" AND {time_column} < to_timestamp({START})" if case.slices[0].first < 0 else ""
-        return lake.sql(f"SELECT {what} AS n FROM {table} WHERE {of}{before}")["n"][0].as_py()
+        before = f"{time_column} < to_timestamp({end})"
+        return lake.sql(f"SELECT {what} AS n FROM {table} WHERE {of} AND {before}")["n"][0].as_py()
 
     return {TABLE: count("count(*)", TABLE, "time")} | {name: count("sum(n)", name, "bucket") for name in ROLLUPS}
 
