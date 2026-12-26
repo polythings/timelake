@@ -439,8 +439,8 @@ async fn a_rollback_whose_snapshots_have_expired_is_a_gap() {
     }
 }
 
-/// Counts also tell which buckets have deleted rows if buckets begin and end inside of days. With 16 hours, a day has as
-/// many rows left as the only bucket counts that begins in it. With 36 hours, the day has none left, and its bucket
+/// Counts also tell which buckets have deleted rows if buckets begin and end inside of days. With 16 hours, a day has
+/// as many rows left as the only bucket counts that begins in it. With 36 hours, the day has none left, and its bucket
 /// begins on the day before.
 #[tokio::test]
 async fn counts_tell_of_deleted_rows_in_buckets_that_end_inside_a_day() {
@@ -594,8 +594,8 @@ async fn a_refresh_that_records_the_table_finds_what_another_has_written() {
     check_answers(&store, "after both").await;
 }
 
-/// Readings of more commits are gone than the record tells apart. It has one time for the oldest of them, of several days,
-/// and a refresh computes all of those again.
+/// Readings of more commits are gone than the record tells apart. It has one time for the oldest of them, of several
+/// days, and a refresh computes all of those again.
 ///
 /// If each commit takes a whole file of the oldest day that has one, nothing tells whether it was the retention of
 /// Timelake 0.7.0. So the buckets stay. Queries don't use them, and the report names the days.
@@ -728,9 +728,9 @@ async fn late_readings_that_a_drop_leaves_are_no_deletion() {
     }
 }
 
-/// A refresh that takes out buckets leaves the last-value index with the newest bucket of each series: also of one whose
-/// buckets it only copies, since their file has others that go, and of one whose files stay. The same if another program
-/// has deleted the index and the head.
+/// A refresh that takes out buckets leaves the last-value index with the newest bucket of each series: also of one
+/// whose buckets it only copies, since their file has others that go, and of one whose files stay. The same if another
+/// program has deleted the index and the head.
 #[tokio::test]
 async fn the_index_keeps_the_newest_bucket_of_each_series() {
     for (age, copied, deleted) in [(11, true, false), (10, false, false), (11, true, true), (10, false, true)] {
@@ -772,9 +772,9 @@ async fn the_index_keeps_the_newest_bucket_of_each_series() {
 }
 
 /// Retention keeps the partitions that a rollup has to be computed again from, until a refresh has done it. After five
-/// hours of readings are gone, a new file has the rest of them. After all 24 are, the day only has an old file. If 0.7.0
-/// has expired the snapshot that tells of it, only the numbers of readings do. Maintenance after an append refreshes a
-/// rollup for this that isn't due.
+/// hours of readings are gone, a new file has the rest of them. After all 24 are, the day only has an old file. If
+/// 0.7.0 has expired the snapshot that tells of it, only the numbers of readings do. Maintenance after an append
+/// refreshes a rollup for this that isn't due.
 #[tokio::test]
 async fn retention_waits_for_the_buckets_of_deleted_rows() {
     let (always, due) = (RollupRefresh::Always, RollupRefresh::Due);
@@ -806,8 +806,8 @@ async fn retention_waits_for_the_buckets_of_deleted_rows() {
         }
         store.heal();
         assert_eq!(maintain().await.unwrap().partitions_dropped, 2, "{case}");
-        // Without the snapshots, 0.7.0 can also have dropped the days before the first one. The week began with them, so
-        // its bucket stays.
+        // Without the snapshots, 0.7.0 can also have dropped the days before the first one. The week began with them,
+        // so its bucket stays.
         let widths = if expired { &WIDTHS[..2] } else { &WIDTHS[..] };
         for ((name, _), want) in widths.iter().zip(want) {
             assert_eq!(stored(&store, name).await, want, "{name}, {case}");

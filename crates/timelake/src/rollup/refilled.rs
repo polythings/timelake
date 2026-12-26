@@ -34,8 +34,8 @@ pub(super) fn kept_since(raw: &Table, files: &[LiveEntry]) -> Option<i64> {
     Some(files.iter().filter_map(in_time).fold(open, i64::min))
 }
 
-/// The names of the partitions that `files` of `raw` are in and that begin before `end`, and of those that `times` reach
-/// into.
+/// The names of the partitions that `files` of `raw` are in and that begin before `end`, and of those that `times`
+/// reach into.
 pub(super) fn labels(raw: &Table, files: &[LiveEntry], end: i64, times: &[Range<i64>]) -> Vec<String> {
     let Some(chunk) = raw.contract().chunk else { return vec![] };
     let there = files.iter().filter_map(|f| raw.partition_of(f));
@@ -326,8 +326,8 @@ mod tests {
         }
     }
 
-    /// A retention leaves a file that can have later rows than its partition. So one that came in time doesn't show that
-    /// its day is still there.
+    /// A retention leaves a file that can have later rows than its partition. So one that came in time doesn't show
+    /// that its day is still there.
     #[tokio::test]
     async fn a_file_with_later_rows_does_not_show_that_its_day_was_kept() {
         let store = refreshed_rollups(&[("r_day", "1 day")], &[days(&[OLD, 0], 0, &[1, 2, 3])]).await;
@@ -348,6 +348,8 @@ mod tests {
         replace_as(&store, &[OLD], ("delete", true), |file| file == 0, &[]).await;
         without_record(&store).await;
         append(&store, days(&[OLD], 1, &[1])).await;
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        assert_eq!(super::kept_since(&t, &t.files().await.unwrap()), Some(days_ago(0)));
         assert!(is_taken(&store, &["r_day"]).await);
     }
 

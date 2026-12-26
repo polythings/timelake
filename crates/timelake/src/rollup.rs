@@ -1408,7 +1408,7 @@ mod tests {
     }
 
     /// `rows` that the table got when they were measured, not now.
-    fn in_time(rows: &RecordBatch) -> RecordBatch {
+    pub(super) fn in_time(rows: &RecordBatch) -> RecordBatch {
         let mut fields = rows.schema().fields().to_vec();
         fields.push(Arc::new(fields[0].as_ref().clone().with_name("_ingest_ts")));
         let columns = rows.columns().iter().chain([rows.column(0)]).cloned().collect();

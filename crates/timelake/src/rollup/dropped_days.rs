@@ -1,9 +1,11 @@
 //! Tests with a retention of Timelake 0.7.0 beside this version, on a table whose record says that nothing was dropped
-//! yet. 0.7.0 records nothing. The buckets of the days it drops can't be computed again, so a refresh has to leave them.
+//! yet. 0.7.0 records nothing. The buckets of the days it drops can't be computed again, so a refresh has to leave
+//! them.
 
 use std::sync::Arc;
 
 use arrow::array::new_null_array;
+use arrow::compute::concat_batches;
 use arrow::record_batch::RecordBatch;
 use serde_json::json;
 
@@ -12,7 +14,8 @@ use super::deleted_rows::{Parent, change_rows, check_buckets, expired_by_others,
 use super::meanwhile::without_field_ids;
 use super::taken::tests::{append, expire_to, refresh, refreshed_rollups, replace_as};
 use super::tests::{
-    WIDTHS, check_answers, create_rollup, day_number, days, days_ago, maintain, maintain_with, stored, without_record,
+    DAY, WIDTHS, check_answers, create_rollup, day_number, days, days_ago, in_time, maintain, maintain_with, stored,
+    without_record,
 };
 use crate::testing::{
     FaultyStore, answer, append_to_no_partition, append_unsorted, append_without_bounds, append_without_index, batch,
@@ -108,8 +111,8 @@ async fn buckets_of_dropped_days_stay() {
 }
 
 /// 0.7.0 drops a day that no refresh has seen, so the rollups never had it. As long as the commit that dropped it is
-/// there, it shows that the day had other readings. So a late one makes no bucket, and is counted: its value alone would
-/// be wrong for the day. Without that commit, nothing tells, and the bucket has what the table has.
+/// there, it shows that the day had other readings. So a late one makes no bucket, and is counted: its value alone
+/// would be wrong for the day. Without that commit, nothing tells, and the bucket has what the table has.
 #[tokio::test]
 async fn a_late_reading_makes_no_bucket_of_a_day_that_was_dropped_before_a_refresh() {
     for case in 0..8 {
@@ -227,8 +230,8 @@ async fn rows_that_are_gone_for_another_reason_are_not_taken_for_dropped() {
     }
 }
 
-/// Another program deletes a device's readings of a day, and 0.7.0 drops that day before a refresh, or that and the next
-/// one. It's known which time was changed. But the readings of the other device were never deleted.
+/// Another program deletes a device's readings of a day, and 0.7.0 drops that day before a refresh, or that and the
+/// next one. It's known which time was changed. But the readings of the other device were never deleted.
 #[tokio::test]
 async fn a_day_with_deleted_rows_that_was_dropped_then_stays() {
     for expired in [Expired::Not, Expired::ByOldRelease, Expired::ByPyIceberg, Expired::ByTimelake] {
@@ -255,8 +258,8 @@ async fn a_day_with_deleted_rows_that_was_dropped_then_stays() {
     }
 }
 
-/// Another program deletes readings of the oldest day. If all commits since the last refresh are known, or a record says
-/// that some of the day were deleted, their buckets go. Otherwise the day can have been dropped, so they stay.
+/// Another program deletes readings of the oldest day. If all commits since the last refresh are known, or a record
+/// says that some of the day were deleted, their buckets go. Otherwise the day can have been dropped, so they stay.
 #[tokio::test]
 async fn buckets_of_the_oldest_day_go_only_if_it_cannot_have_been_dropped() {
     for case in 0..8 {
@@ -288,8 +291,8 @@ async fn buckets_of_the_oldest_day_go_only_if_it_cannot_have_been_dropped() {
 }
 
 /// Another program deletes a day, and nothing tells that any more. Retention drops the oldest first, so an older file
-/// shows that it didn't drop the day. But only one that a retention would have taken: all its rows are in its partition,
-/// by the bounds of their times.
+/// shows that it didn't drop the day. But only one that a retention would have taken: all its rows are in its
+/// partition, by the bounds of their times.
 #[tokio::test]
 async fn an_older_file_shows_that_a_day_was_not_dropped_if_its_bounds_do() {
     for bounds in [true, false] {
@@ -345,39 +348,79 @@ async fn a_refresh_by_0_7_0_does_not_show_that_a_day_was_kept() {
     check_answers(&store, "after a refresh by 0.7.0").await;
 }
 
-/// A reading of the oldest day was written again, without its value. So the day has fewer values than its bucket counts,
-/// but as many rows. That isn't a drop, also if nothing tells what happened.
+/// A reading of the oldest day was written again, without its value. So the day has fewer values than its bucket
+/// counts, but as many rows. That isn't a drop, also if nothing tells what happened, and if a compaction has left no
+/// file that shows that the day was kept.
 #[tokio::test]
 async fn a_reading_without_its_value_tells_of_no_drop() {
-    let store = refreshed_rollups(&[], &[days(&[12, 11, 0], 0, &[1, 2])]).await;
-    let create = async |name| {
-        let sql = format!(
-            "CREATE MATERIALIZED ROLLUP iot.{name} AS SELECT time_bucket(INTERVAL '1 day', time) AS bucket, device, \
-             max(value) AS total, count(value) AS n FROM iot.r GROUP BY 1, device"
-        );
-        answer(&Session::new(reopen(&store)), &sql).await.unwrap();
-        crate::flush().await;
-    };
-    create("r_day").await;
-    let rows = days(&[12], 0, &[1]);
-    let null = new_null_array(rows.column(2).data_type(), 1);
-    let again = RecordBatch::try_new(rows.schema(), vec![rows.column(0).clone(), rows.column(1).clone(), null]);
-    append(&store, again.unwrap()).await;
-    append(&store, days(&[0], 1, &[1])).await;
-    append(&store, days(&[0], 2, &[1])).await;
-    expired_by_others(&store, Parent::Unnamed).await;
-    let before = stored(&store, "r_day").await;
-    let report = refresh_only(&store).await;
-    assert_eq!(report.partitions_taken_for_dropped, Vec::<String>::new());
-    create("r_new").await;
-    let after = stored(&store, "r_day").await;
-    assert_ne!(before, after);
-    assert_eq!(after, stored(&store, "r_new").await);
+    for compacted in [false, true] {
+        let store = refreshed_rollups(&[], &[days(&[12, 11, 0], 0, &[1, 2])]).await;
+        let create = async |name| {
+            let sql = format!(
+                "CREATE MATERIALIZED ROLLUP iot.{name} AS SELECT time_bucket(INTERVAL '1 day', time) AS bucket, \
+                 device, max(value) AS total, count(value) AS n FROM iot.r GROUP BY 1, device"
+            );
+            answer(&Session::new(reopen(&store)), &sql).await.unwrap();
+            crate::flush().await;
+        };
+        create("r_day").await;
+        let rows = days(&[12], 0, &[1]);
+        let null = new_null_array(rows.column(2).data_type(), 1);
+        let columns = vec![rows.column(0).clone(), rows.column(1).clone(), null];
+        let again = RecordBatch::try_new(rows.schema(), columns).unwrap();
+        append(&store, again.clone()).await;
+        if compacted {
+            let rest = concat_batches(&rows.schema(), &[again, days(&[12], 0, &[2])]).unwrap();
+            replace_as(&store, &[12], ("replace", true), |_| true, &[rest]).await;
+        }
+        append(&store, days(&[0], 1, &[1])).await;
+        append(&store, days(&[0], 2, &[1])).await;
+        expired_by_others(&store, Parent::Unnamed).await;
+        let before = stored(&store, "r_day").await;
+        let report = refresh_only(&store).await;
+        assert_eq!(report.partitions_taken_for_dropped, Vec::<String>::new(), "compacted: {compacted}");
+        create("r_new").await;
+        let after = stored(&store, "r_day").await;
+        assert_ne!(before, after);
+        assert_eq!(after, stored(&store, "r_new").await, "compacted: {compacted}");
+    }
 }
 
-/// A file that is in no partition shows nothing of a drop, and doesn't hide one. One can be in none since another program
-/// left its partition out, or since it had partitioned the table by device for a while. Then a partition's value is no
-/// time any more.
+/// 0.7.0 dropped the first days of a week. The rollup doesn't count its rows, so only the days that are gone tell of
+/// it. The next week begins with days off. They were never dropped, since a day before them came in time, and they
+/// don't hide the drop.
+#[tokio::test]
+async fn days_off_after_a_drop_do_not_hide_it() {
+    // The day that a week begins with.
+    let week = days_ago(0).div_euclid(DAY).rem_euclid(7) + 21;
+    let next: Vec<i64> = (week - 13..=week - 9).rev().chain([0]).collect();
+    let rows = [
+        days(&next, 0, &[1]),
+        batch(&[(days_ago(week), 1, 100.0)]),
+        days(&[week - 1, week - 2, week - 3, week - 4, week - 5], 0, &[1]),
+        in_time(&days(&[week - 6], 0, &[1])),
+    ];
+    let store = refreshed_rollups(&[], &rows).await;
+    let sql = "CREATE MATERIALIZED ROLLUP iot.r_week AS SELECT time_bucket(INTERVAL '7 days', time) AS bucket, device, \
+               max(value) AS total, min(value) AS n FROM iot.r GROUP BY 1, device";
+    answer(&Session::new(reopen(&store)), sql).await.unwrap();
+    crate::flush().await;
+    replace_as(&store, &[week, week - 1, week - 2, week - 3], ("delete", true), |_| true, &[]).await;
+    append(&store, days(&[week - 5], 7, &[1])).await;
+    append(&store, days(&[0], 1, &[1])).await;
+    expired_by_others(&store, Parent::Unnamed).await;
+    let t = reopen(&store).table("iot.r").await.unwrap();
+    t.set_properties(&[("retention", Some(&format!("{}d", week - 9)))]).await.unwrap();
+    crate::flush().await;
+    let before = stored(&store, "r_week").await;
+    let report = refresh_only(&store).await;
+    assert_eq!(report.partitions_taken_for_dropped, [Chunk::Day.label(day_number(week - 3))]);
+    assert_eq!(stored(&store, "r_week").await, before);
+}
+
+/// A file that is in no partition shows nothing of a drop, and doesn't hide one. One can be in none since another
+/// program left its partition out, or since it had partitioned the table by device for a while. Then a partition's
+/// value is no time any more.
 #[tokio::test]
 async fn buckets_of_dropped_days_stay_beside_a_file_in_no_partition() {
     for by_device in [false, true] {
