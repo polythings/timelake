@@ -455,8 +455,8 @@
     "issues": [469]
   },
   {
-    "number": 60,
-    "slug": "0060-files-of-a-batch",
+    "number": 62,
+    "slug": "0062-files-of-a-batch",
     "title": "The file with a commit's batch ids says which data files are whose",
     "status": "accepted",
     "supersededBy": null,

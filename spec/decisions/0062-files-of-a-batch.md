@@ -1,5 +1,5 @@
 ---
-number: 60
+number: 62
 title: The file with a commit's batch ids says which data files are whose
 status: accepted
 decided: 2026-12-26
@@ -9,7 +9,7 @@ specs: [2, 36]
 issues: [714]
 ---
 
-# 60. The file with a commit's batch ids says which data files are whose
+# 62. The file with a commit's batch ids says which data files are whose
 
 **Accepted** · decided 2026-12-26 · confidence: medium · raw data: none · specs: [2](../0002-commits.md), [36](../0036-ingest-and-rules.md)
 
