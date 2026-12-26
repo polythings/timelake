@@ -142,14 +142,15 @@ The setup and the conclusions are in [record 47](../../../../spec/decisions/0047
 until a request was answered, "segments sent again" and "lost SYNs" are the machine's TCP counters, and lines with "start" are the times of a run
 that took longer than 1.4 s. The files are in [`runs/open-reads`](runs/open-reads).
 
-- `look-ups.txt`, by `look-ups.py`: a sum over large files, with its connections, its name look-ups, and what the network dropped. "Most packets in 1 s"
-  counts questions and answers.
+- `look-ups.txt`: a sum over large files, with its connections, its name look-ups, and what the network dropped. A raw socket on the network interface
+  saw the packets from and to port 53, `ethtool -S` counted the dropped ones, and `nstat` the connections. "Most packets in 1 s" counts questions and
+  answers.
 - `one-limit-or-two.txt`: an export from 365 small files, one and four at once, with a limit on footers, on open reads, or both, 15 runs.
 - `one-limit-one-processor.txt`: the same with one processor, 10 runs.
-- `large-files.txt`, by `large-files.py`: sums over six files of 189 MB, by the limit and the largest request, 8 runs.
+- `large-files.txt`: sums over six files of 189 MB, by the limit and the largest request, 8 runs.
 - `share.txt`: a limit of 32 footers, with and without a share of the cache for each scan, 15 runs.
 
-Earlier runs, whose builds had a limit on footers only and a first version of the share. `export.py` made these and the other exports.
+Earlier runs, whose builds had a limit on footers only and a first version of the share.
 
 - `limit.txt`: how many footers at once, 40 runs. "main" has everything in the cache, "share" a share for the scan.
 - `one-processor.txt`, `two-processors.txt`: the same export with fewer processors, 12 runs.
