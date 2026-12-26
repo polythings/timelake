@@ -938,7 +938,8 @@ async fn a_deadline_is_noticed_while_the_pipeline_runs() {
     commit(&pipeline, ndjson(&[ago("c", 0).replace("\"value\": 1", "\"value\": 95")])).await;
     // Two devices are too hot, one after the other.
     let of_all = "SELECT count(*) FROM iot.r_events WHERE rule = 'any' AND device IS NULL AND rows = 2";
-    assert_eq!((count(&dir, of_all).await, state("raised").await), (1, 1));
+    // The deadline of the first row can be over by now.
+    assert_eq!(count(&dir, of_all).await, 1);
     let found = async {
         while state("raised").await < 2 {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -956,7 +957,9 @@ async fn a_sweep_ends_the_waits_in_every_part_of_the_source() {
     let dir = TempDir::new().unwrap();
     let rules = "rules: [{name: often, settle: 1h, too_often: {count: 2, within: 2s}}]\n";
     let pipeline = Pipeline::open(config(&dir, rules)).await.unwrap();
-    let rows = [ago("a", 0), ago("a", 0)];
+    let now = chrono::Utc::now();
+    let rows = [now - chrono::Duration::milliseconds(1), now]
+        .map(|time| format!(r#"{{"time": "{}", "device": "a", "value": 1}}"#, time.to_rfc3339()));
     commit(&pipeline, ndjson(&rows).with_partition("shard-1")).await;
     pipeline.sweep().await.unwrap();
     assert_eq!(count(&dir, "SELECT count(*) FROM iot.r_events").await, 1);

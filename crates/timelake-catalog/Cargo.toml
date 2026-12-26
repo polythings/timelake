@@ -41,6 +41,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 http-body-util.workspace = true
 object_store.workspace = true
 parquet.workspace = true
