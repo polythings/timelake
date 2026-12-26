@@ -43,6 +43,7 @@ use crate::error::{Error, Result};
 use crate::head;
 use crate::storage::{ETag, ListedObject, VersionedWrite};
 use crate::table::Table;
+use crate::times;
 
 /// Attempts to replace a hint that others keep changing; they write newer ones.
 const HINT_ATTEMPTS: usize = 5;
@@ -209,6 +210,7 @@ impl Lake {
     /// Puts the first version of a new table with `metadata`: version 1, or the one after the newest marker. An error if
     /// there is a table, if this one was there and is dropped, or if it has files, and they may be deleted by now.
     pub(super) async fn put_first(&self, name: &TableName, location: &str, metadata: TableMetadata) -> Result<Table> {
+        let metadata = times::in_order(metadata)?;
         let bytes = Bytes::from(serde_json::to_vec(&metadata)?);
         let is_empty = metadata.current_snapshot_id().is_none();
         let (uuid, has_files) = (metadata.uuid().to_string(), metadata.snapshots().next().is_some());
@@ -458,7 +460,7 @@ impl Lake {
                 let Some(file) = self.storage().read_opt(&metadata_uri(&location, last)).await? else {
                     continue 'again;
                 };
-                let metadata: TableMetadata = serde_json::from_slice(&file)?;
+                let (metadata, _) = times::read(&file)?;
                 if metadata.uuid().to_string() != *uuid {
                     return Err(Error::invalid(format!("{name}: version {last} isn't of the table dropped above it")));
                 }

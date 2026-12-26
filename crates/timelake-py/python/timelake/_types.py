@@ -54,8 +54,10 @@ class MaintainReport(TypedDict):
     gave up before it published, or by a writer with an outdated version.
     ``objects_outside`` counts files no snapshot uses any more that are in another store than the table: they are left
     alone. ``batch_id_files_lost`` counts files with batch ids that another program had deleted, now replaced by empty
-    ones: the batches that were in them count as new. ``index_built`` says that the table had no last-value index, so
-    the run built one, and read ``index_bytes_read`` of data files for it. ``seconds`` is the time the run took.
+    ones: the batches that were in them count as new. ``times_put_in_order`` says that other engines refused the table,
+    since a machine whose clock was behind had changed it, and that the run wrote a version that they read.
+    ``index_built`` says that the table had no last-value index, so the run built one, and read ``index_bytes_read`` of
+    data files for it. ``seconds`` is the time the run took.
     """
 
     partitions_compacted: int
@@ -81,6 +83,7 @@ class MaintainReport(TypedDict):
     objects_kept: int
     objects_outside: int
     batch_id_files_lost: int
+    times_put_in_order: bool
     seconds: float
 
 

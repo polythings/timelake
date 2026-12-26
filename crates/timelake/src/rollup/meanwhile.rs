@@ -204,20 +204,24 @@ async fn counted_before(store: &Arc<FaultyStore>, name: &str, end: i64) -> BTree
 
 /// Maintenance of `iot.r`, by the engine or the shared writer, which doesn't refresh rollups.
 pub(super) async fn run(store: Arc<FaultyStore>, shared: bool) -> Result<()> {
-    run_with(store, shared, MaintainOptions::default()).await
+    run_with(store, shared, MaintainOptions::default()).await.map(|_| ())
 }
 
 /// The steps that `options` says.
-pub(super) async fn run_with(store: Arc<FaultyStore>, shared: bool, options: MaintainOptions) -> Result<()> {
+pub(crate) async fn run_with(
+    store: Arc<FaultyStore>,
+    shared: bool,
+    options: MaintainOptions,
+) -> Result<MaintainReport> {
     let done = without_flush(store, shared, options).await;
     crate::flush().await;
     done
 }
 
 /// The same, and what it writes in the background can go on after that.
-async fn without_flush(store: Arc<FaultyStore>, shared: bool, options: MaintainOptions) -> Result<()> {
+async fn without_flush(store: Arc<FaultyStore>, shared: bool, options: MaintainOptions) -> Result<MaintainReport> {
     if !shared {
-        return raw(&store).await.maintain(options).await.map(|_| ());
+        return raw(&store).await.maintain(options).await.map(|(_, report)| report);
     }
     // On a thread of its own: the shared writer's futures stay on theirs.
     let work = move || {
@@ -225,11 +229,10 @@ async fn without_flush(store: Arc<FaultyStore>, shared: bool, options: MaintainO
             let raw = raw(&store).await;
             let host = SharedHost(raw.lake().storage().clone());
             let state = TableState::load(&host, raw.location()).await.unwrap();
-            timelake_format::maintain::maintain(&host, state, &options).await.unwrap();
-        });
+            timelake_format::maintain::maintain(&host, state, &options).await.unwrap().1
+        })
     };
-    tokio::task::spawn_blocking(work).await.unwrap();
-    Ok(())
+    Ok(tokio::task::spawn_blocking(work).await.unwrap())
 }
 
 /// When a run waits for the other one: before its commit number `n`, to any table, or before its request number `n`.

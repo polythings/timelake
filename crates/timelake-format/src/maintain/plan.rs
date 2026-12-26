@@ -251,6 +251,9 @@ pub struct MaintainReport {
     /// Files with batch ids that another program had deleted, now replaced by empty ones. The batches that were in them
     /// count as new. Only a run by itself looks for them, not the maintenance after an append.
     pub batch_id_files_lost: usize,
+    /// Whether other engines refused the table because its [times went back](crate::times), and this run wrote a
+    /// version that they read. An append does so by itself, and its maintenance doesn't report it.
+    pub times_put_in_order: bool,
     /// Time taken.
     #[serde(rename = "seconds", serialize_with = "seconds")]
     pub duration: Duration,
@@ -270,6 +273,7 @@ impl MaintainReport {
             && self.objects_kept == 0
             && self.objects_outside == 0
             && self.batch_id_files_lost == 0
+            && !self.times_put_in_order
             && self.partitions_taken_for_dropped.is_empty()
             && self.rollups_refreshed == 0
             && self.rollup_rows_skipped == 0

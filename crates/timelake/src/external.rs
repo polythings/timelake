@@ -24,7 +24,7 @@ use crate::maintain::with_own_records;
 use crate::storage::{Storage, base_of};
 use crate::table::{Table, column_history};
 use crate::warehouse::Warehouse;
-use crate::{TableName, TableOptions, property, rollup};
+use crate::{TableName, TableOptions, property, rollup, times};
 
 /// How far the clocks can be apart by which a store gives two files their times. S3 gives whole seconds. Of a table that
 /// gets a commit each second, an expiry leaves about 20 seconds of versions, and the oldest has to be older than this.
@@ -131,7 +131,7 @@ impl Lake {
         properties.remove(property::KEY_FIELD_IDS);
         let gone: Vec<String> =
             metadata.properties().keys().filter(|key| !properties.contains_key(*key)).cloned().collect();
-        let builder = TableMetadataBuilder::new_from_metadata(metadata, None);
+        let builder = times::next(&metadata, None);
         let completed = with_key_ids(builder.set_properties(properties)?.remove_properties(&gone)?.build()?.metadata)?;
         for (key, given) in own {
             let ours = completed.properties().get(key);
@@ -260,7 +260,7 @@ impl Table {
         let Some(version) = older.filter_map(|file| metadata_version(&file.uri)).max() else { return Ok(None) };
         let file = storage.read_opt(&metadata_uri(self.location(), version)).await?;
         // The marker of a table that was dropped before this one isn't metadata.
-        let metadata = file.and_then(|file| serde_json::from_slice::<TableMetadata>(&file).ok());
+        let metadata = file.and_then(|file| times::read(&file).ok()).map(|(metadata, _)| metadata);
         Ok(metadata.filter(|m| m.uuid() == self.metadata().uuid()).map(|m| m.last_sequence_number()))
     }
 

@@ -16,6 +16,10 @@ use crate::catalog::{Catalog, RebasedAppends};
 use crate::error::{Error, Result};
 use crate::guard::{self, NewFiles};
 
+/// How far a snapshot may be before the table's last change. Iceberg for Java and iceberg-rust can't read a table whose
+/// times go back by more.
+const MOST_BEHIND_MS: i64 = 60_000;
+
 /// What a client is told that has to find out by itself whether its rows are in the table.
 const LOOK: &str = "Load the table again and look for the rows. Write them again if they aren't there";
 
@@ -223,7 +227,8 @@ pub(crate) async fn next(
     if commit.is_done(base.metadata()) {
         return Ok(ControlFlow::Break(Nothing::ToDo));
     }
-    let checked = commit.check(base.name(), base.metadata()).and_then(|()| guard::check_request(base, commit));
+    let checked = commit.check(base.name(), base.metadata());
+    let checked = checked.and_then(|()| commit.check_times(base)).and_then(|()| guard::check_request(base, commit));
     let next = match checked.and_then(|()| commit.apply(base.name(), base.metadata_builder())) {
         Ok(Some(next)) => next,
         Ok(None) => return Ok(ControlFlow::Break(Nothing::ToDo)),
@@ -351,6 +356,22 @@ impl Commit {
             }
         }
         self.check_main(name, metadata)
+    }
+
+    /// Errors if a snapshot was made too long before the table's last change, which says that one of the two clocks is
+    /// wrong. If the snapshot goes on top of others, it gets the catalog's time.
+    fn check_times(&self, table: &Table) -> Result<()> {
+        let last = table.metadata().last_updated_ms();
+        let behind = self.snapshots().map(|s| last.saturating_sub(s.timestamp_ms())).max();
+        match behind.filter(|&ms| ms > MOST_BEHIND_MS) {
+            Some(ms) => Err(Error::BadRequest(format!(
+                "{}: the commit's snapshot is from {} seconds before the table's last change, and Iceberg allows 60. Set \
+                 the clock of the client's machine, or, if that is right, that of the machine that changed the table last",
+                table.name(),
+                ms / 1000
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Errors if the commit would drop what another writer committed: moving `main` takes either

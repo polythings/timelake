@@ -40,6 +40,7 @@ use crate::{Chunk, property, summary};
 
 mod expired;
 mod plan;
+mod times;
 mod turn;
 
 pub use expired::*;
@@ -68,13 +69,15 @@ pub async fn maintain<H: Host>(
     table: TableState,
     opts: &MaintainOptions,
 ) -> WriteResult<(TableState, MaintainReport)> {
+    let (table, times_put_in_order) = Box::pin(times::put_in_order(host, table)).await?;
     let lost = if opts.expire { replace_lost_ids(host, &table).await? } else { 0 };
     let (table, mut report) = Box::pin(maintain_this(host, table, opts)).await?;
-    report.batch_id_files_lost = lost;
+    (report.batch_id_files_lost, report.times_put_in_order) = (lost, times_put_in_order);
     Ok((table, report))
 }
 
-/// Like [`maintain`], after an append: without a look at files that nothing but another program deletes.
+/// Like [`maintain`], after an append: without a look at files that nothing but another program deletes, or at the
+/// table's times, which the append has put in order.
 pub(crate) async fn maintain_this<H: Host>(
     host: &H,
     table: TableState,
@@ -834,16 +837,8 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     if !matches!(publish(host, table, &next).await?, Published::Yes) {
         return Ok(Expiry::Lost);
     }
-    // Expiry keeps the current snapshot: its files, index and footers stay.
-    let table = Box::new(TableState {
-        files: table.files.clone(),
-        earlier: table.earlier.clone(),
-        manifest_list: table.manifest_list.clone(),
-        last_values: table.last_values.clone(),
-        footers: table.footers.clone(),
-        batch_ids,
-        ..next
-    });
+    // Expiry keeps the current snapshot.
+    let table = Box::new(TableState { batch_ids, ..next.with_rows_of(table) });
     Ok(Expiry::Published { table, snapshots: ids.len(), outside })
 }
 

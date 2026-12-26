@@ -18,6 +18,10 @@ use crate::{Chunk, format_duration, summary};
 const NO_INDEX: &str = "the table has no last-value index, so queries for the newest rows read the data files: \
      `timelake maintain` builds one";
 
+/// A machine whose clock was behind has changed the table, with Timelake 0.7.0 or another program.
+const OTHERS_REFUSE: &str = "Spark, Trino, and other engines can't read this version, since a machine whose clock was \
+     behind made it, so that its times go back: `timelake maintain` writes one that they read";
+
 /// A table version's contract, size and layout, from [`Table::info`].
 ///
 /// Serializes as `timelake info --json` prints it: the chunk and retention by name (`day`, `90d`), snapshot ids
@@ -207,7 +211,10 @@ impl Table {
             rollup,
             partitions: partitions.into_values().rev().collect(),
             snapshots: snapshots.iter().take(LISTED_SNAPSHOTS).map(|s| SnapshotInfo::from(s.as_ref())).collect(),
-            warnings: no_index.then(|| NO_INDEX.to_string()).into_iter().collect(),
+            warnings: [(no_index, NO_INDEX), (self.others_refuse(), OTHERS_REFUSE)]
+                .into_iter()
+                .filter_map(|(applies, warning)| applies.then(|| warning.to_string()))
+                .collect(),
         })
     }
 }

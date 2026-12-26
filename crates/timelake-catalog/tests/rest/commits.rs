@@ -5,7 +5,7 @@ use timelake::{MaintainOptions, Session};
 use timelake_format::head::Header;
 use timelake_format::layout::{head_uri, hint_uri};
 
-use crate::{TABLE, append, error, foreign, message, query, requirement_main, rows, setup};
+use crate::{Client, TABLE, append, error, foreign, message, query, requirement_main, rows, setup};
 
 #[tokio::test]
 async fn a_foreign_append_and_a_timelake_append_follow_each_other() {
@@ -37,6 +37,31 @@ async fn a_careless_commit_on_an_old_version_is_refused() {
         assert_eq!((status, error(&answer)), refused, "{answer}");
     }
     assert_eq!(rows(&store).await, "|0|1|1.0|");
+}
+
+/// Readers refuse a table whose times go back by more than a minute, so nobody may make one.
+#[tokio::test]
+async fn a_client_whose_clock_is_behind_is_told_so() {
+    let (_table, store, client) = setup().await;
+    let mut commit = foreign::append(&client, &store.lake(), &[(0, 1, 1.0)]).await;
+    let updated = client.get(TABLE).await.1["metadata"]["last-updated-ms"].as_i64().unwrap();
+    for (behind_ms, taken) in [(120_000, false), (30_000, true)] {
+        commit["updates"][0]["snapshot"]["timestamp-ms"] = json!(updated - behind_ms);
+        let (status, answer) = client.post(TABLE, &commit).await;
+        if taken {
+            assert_eq!(status, 200, "{answer}");
+            continue;
+        }
+        assert_eq!((status, error(&answer)), (400, "BadRequestException"), "{answer}");
+        assert!(message(&answer).contains("from 120 seconds before the table's last change"), "{answer}");
+    }
+    assert_eq!(rows(&store).await, "|0|1|1.0|");
+    // On top of other commits it gets the catalog's time.
+    let mut commit = foreign::append(&client, &store.lake(), &[(1, 1, 2.0)]).await;
+    commit["updates"][0]["snapshot"]["timestamp-ms"] = json!(updated - 120_000);
+    let (status, answer) = Client::rebasing(store.lake()).post(TABLE, &commit).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(rows(&store).await, "|0|1|1.0|\n|1|1|2.0|");
 }
 
 /// A transaction with two inserts: one commit with two snapshots, the second on top of the first. What it saw of the

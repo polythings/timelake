@@ -44,9 +44,11 @@ use crate::error::{Error, Result};
 use crate::rollup::Reflects;
 use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
-use crate::{head, lvi, pointers, summary};
+use crate::{head, lvi, pointers, summary, times};
 
 pub(crate) mod batch_ids;
+#[cfg(test)]
+mod clocks;
 #[cfg(test)]
 mod contention;
 #[cfg(test)]
@@ -470,6 +472,7 @@ async fn publish(
     writable(base)?;
     let version = base.version() + 1;
     let uri = metadata_uri(base.location(), version);
+    let metadata = times::in_order(metadata)?;
     let bytes = Bytes::from(serde_json::to_vec(&metadata)?);
     // Built first: metadata this Timelake can't load is never committed.
     let mut table =
@@ -640,7 +643,7 @@ impl<'a> SnapshotWriter<'a> {
             .with_snapshot_id(self.snapshot_id)
             .with_parent_snapshot_id(metadata.current_snapshot_id())
             .with_sequence_number(self.sequence_number)
-            .with_timestamp_ms(chrono::Utc::now().timestamp_millis())
+            .with_timestamp_ms(chrono::Utc::now().timestamp_millis().max(metadata.last_updated_ms()))
             .with_manifest_list(list_uri.clone())
             .with_summary(Summary { operation: operation(self.change), additional_properties: summary.clone() })
             .with_schema_id(metadata.current_schema_id())
