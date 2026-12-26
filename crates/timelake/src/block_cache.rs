@@ -39,8 +39,6 @@ pub(crate) struct CacheConfig {
     pub memory: u64,
     /// The most that one scan uses through the cache, in bytes (see [`CachedForScan`]).
     pub scan: u64,
-    /// Ranges that a scan reads past the cache go into one request if they are at most this many bytes apart.
-    pub gap: u64,
     /// The disk cache: its directory and budget in bytes.
     pub disk: Option<(PathBuf, u64)>,
 }
@@ -865,7 +863,6 @@ mod tests {
             request: 0,
             memory: 1 << 20,
             scan: 1 << 19,
-            gap: 1 << 20,
             disk: dir.map(|d| (d.to_path_buf(), 1 << 20)),
         };
         Cached(Arc::new(CachedStore::new(store.clone(), "memory://".into(), config)))

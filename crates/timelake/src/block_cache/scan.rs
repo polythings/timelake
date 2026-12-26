@@ -15,8 +15,9 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, coalesce_ranges,
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, OBJECT_STORE_COALESCE_DEFAULT,
+    ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    coalesce_ranges,
 };
 
 use super::{Cached, CachedStore, cacheable, is_immutable, slice};
@@ -67,11 +68,12 @@ impl CachedStore {
         let is_cached =
             |range: &Range<u64>| self.blocks_of(std::slice::from_ref(range)).iter().all(|b| blocks.contains_key(b));
         let wanted: Vec<Range<u64>> = ranges.iter().filter(|range| !is_cached(range)).cloned().collect();
-        let fetch = |range: Range<u64>| {
-            self.counters.bytes_fetched.fetch_add(range.end - range.start, Ordering::Relaxed);
-            self.inner.get_range(location, range)
+        let fetch = |range: Range<u64>| self.fetch_past(location, range);
+        let fetched = if wanted.is_empty() {
+            vec![]
+        } else {
+            coalesce_ranges(&wanted, fetch, OBJECT_STORE_COALESCE_DEFAULT).await?
         };
-        let fetched = if wanted.is_empty() { vec![] } else { coalesce_ranges(&wanted, fetch, self.config.gap).await? };
         let mut fetched = fetched.into_iter();
         let bytes = |range: &Range<u64>| {
             if is_cached(range) {
@@ -81,6 +83,18 @@ impl CachedStore {
             }
         };
         Ok(ranges.iter().map(bytes).collect())
+    }
+
+    /// The bytes of `range` from the store, in requests of the configured size at most, sent at once.
+    async fn fetch_past(&self, location: &Path, range: Range<u64>) -> object_store::Result<Bytes> {
+        self.counters.bytes_fetched.fetch_add(range.end - range.start, Ordering::Relaxed);
+        let most = if self.config.request == 0 { u64::MAX } else { self.config.request.max(self.config.block) };
+        if range.end - range.start <= most {
+            return self.inner.get_range(location, range).await;
+        }
+        let starts = (range.start..range.end).step_by(usize::try_from(most).unwrap_or(usize::MAX));
+        let parts = starts.map(|start| self.inner.get_range(location, start..range.end.min(start + most)));
+        Ok(futures::future::try_join_all(parts).await?.concat().into())
     }
 }
 
@@ -176,7 +190,7 @@ mod tests {
             let bytes: Vec<u8> = (0..40).collect();
             store.put(&path(file), bytes.into()).await.unwrap();
         }
-        let config = CacheConfig { block: BLOCK, request: BLOCK, memory: 1 << 20, scan, gap: 1 << 20, disk: None };
+        let config = CacheConfig { block: BLOCK, request: 2 * BLOCK, memory: 1 << 20, scan, disk: None };
         let cache = Arc::new(CachedStore::new(store.clone(), "memory://".into(), config));
         (store, cache)
     }
@@ -212,6 +226,16 @@ mod tests {
         let (_, untouched) = ten_files(0).await;
         scan_all(&store, &CachedForScan::new(untouched.clone())).await;
         assert_eq!(untouched.memory().used, 0);
+    }
+
+    /// A response has a limited rate, so a long range past the cache is read by several requests at once.
+    #[tokio::test]
+    async fn a_long_range_past_the_cache_is_split() {
+        let (store, cache) = ten_files(0).await;
+        let before = store.gets();
+        let ranges = CachedForScan::new(cache).get_ranges(&path(1), &[1..38, 39..40]).await.unwrap();
+        assert_eq!(ranges, [(1..38).collect::<Vec<u8>>(), vec![39]]);
+        assert_eq!(store.gets() - before, 2, "39 bytes in requests of at most 32");
     }
 
     #[tokio::test]
