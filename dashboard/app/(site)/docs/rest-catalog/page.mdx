@@ -181,6 +181,7 @@ Rows that they add to a Timelake table are read and compacted as its own. A comm
 - other partitions, another sort order, and changes to the time column or the series key. Other columns can be added, renamed, dropped, and widened;
 - settings that `timelake alter` refuses, too;
 - rows marked as deleted (merge-on-read), and data files that aren’t Parquet;
+- a commit after which files of the table are gone, and which doesn’t say that it removes them, for instance since the engine made its list of files from an older version;
 - in a table with dedup, removing or rewriting a file while other files may have versions of its rows. Run `timelake maintain` first;
 - deleting rows of a table with [rollups](/docs/rollups), and writing to a rollup.
 
