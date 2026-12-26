@@ -3,12 +3,17 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, TimeDelta};
 use futures::FutureExt;
+use iceberg::spec::{FormatVersion, ManifestList};
 use serde_json::json;
+use timelake::MaintainOptions;
 use tokio::task::JoinHandle;
 
+use crate::expiry::expire_all;
+use crate::foreign::Writes;
 use crate::store::{Fault, FaultyStore};
-use crate::{Client, TABLE, append, error, foreign, options, rows, schema, setup};
+use crate::{Client, TABLE, append, error, foreign, message, options, rows, schema, setup};
 
 /// A commit of `body` through the catalog, in a task of its own.
 fn commit(client: &Client, body: &serde_json::Value) -> JoinHandle<(u16, serde_json::Value)> {
@@ -179,16 +184,183 @@ async fn an_unknown_outcome_is_reported_as_unknown() {
     }
 }
 
-/// A storage error before the write is no unknown outcome: nothing was committed, and the client may repeat it.
+/// A storage error before the write is no unknown outcome: nothing was committed, and the client may repeat it. But rows
+/// can be there from a request before that one.
 #[tokio::test]
 async fn storage_that_doesnt_answer_is_unavailable() {
     let (_, store, client) = setup().await;
-    let body = foreign::append(&client, &store.lake(), &[(1, 1, 2.0)]).await;
-    store.set(Fault::Break);
-    assert_eq!(client.post(TABLE, &body).await.0, 500);
+    let append = foreign::append(&client, &store.lake(), &[(1, 1, 2.0)]).await;
+    let set = json!({
+        "requirements": [],
+        "updates": [{"action": "set-properties", "updates": {"owner": "ada"}}],
+    });
+    store.set(Fault::LandThenBreak);
+    assert_eq!(client.post(TABLE, &append).await.0, 500);
     // The store is still broken: now the table can't even be read.
-    let (status, answer) = client.post(TABLE, &body).await;
+    let (status, answer) = client.post(TABLE, &set).await;
     assert_eq!((status, error(&answer)), (503, "ServiceUnavailableException"), "{answer}");
+    let (status, answer) = client.post(TABLE, &append).await;
+    assert_eq!((status, error(&answer)), (500, "CommitStateUnknownException"), "{answer}");
+    store.set(Fault::None);
+    assert_eq!(client.post(TABLE, &append).await.0, 200);
+    assert_eq!(rows(&store).await, "|1|1|2.0|");
+}
+
+/// An engine sends a commit again, whose answer got lost. The table doesn't have its snapshot any more, and can still
+/// have its rows. Told that the commit failed, the engine would delete their files, or add them once more.
+#[tokio::test]
+async fn a_repeated_commit_isnt_told_that_it_failed() {
+    for says_which in [true, false] {
+        for what in ["expired", "compacted", "dropped", "dropped and created"] {
+            let case = format!("{what}, says which table: {says_which}");
+            let (table, store, client) = setup().await;
+            let mut body = foreign::append(&client, &store.lake(), &[(1, 1, 2.0)]).await;
+            if !says_which {
+                body["requirements"] = json!([]);
+            }
+            assert_eq!(client.post(TABLE, &body).await.0, 200, "{case}");
+            match what {
+                "expired" | "compacted" => {
+                    let table = append(&table, &[(2, 1, 3.0)]).await.unwrap();
+                    if what == "compacted" {
+                        table.maintain(MaintainOptions::default()).await.unwrap();
+                    }
+                    expire_all(&store, &client).await;
+                }
+                _ => assert_eq!(client.delete(TABLE).await.0, 204, "{case}"),
+            }
+            if what == "dropped and created" {
+                store.lake().create_table("iot.r", &schema(), options()).await.unwrap();
+            }
+            let before = client.get(TABLE).await;
+            let (status, answer) = client.post(TABLE, &body).await;
+            assert_eq!((status, error(&answer)), (500, "CommitStateUnknownException"), "{case}: {answer}");
+            assert_eq!(client.get(TABLE).await, before, "{case}");
+        }
+    }
+}
+
+/// An engine that has had a table open for long appends to it. The snapshot with its number has expired, but it had been
+/// there before the engine wrote its files. So it can be told that its commit failed, and try again.
+#[tokio::test]
+async fn a_late_commit_is_a_failure() {
+    let (table, store, client) = setup().await;
+    let (_, loaded) = client.get(TABLE).await;
+    let mut table = table;
+    for row in 0..3 {
+        table = append(&table, &[(row, 1, 1.0)]).await.unwrap();
+    }
+    expire_all(&store, &client).await;
+    let (before, metadata) = (rows(&store).await, serde_json::from_value(loaded["metadata"].clone()).unwrap());
+    let snapshot = foreign::snapshot(&store.lake(), &metadata, &[(9, 9, 9.0)], "append", Writes::Data).await;
+    for asserted in [true, false] {
+        let uuid = json!({"type": "assert-table-uuid", "uuid": metadata.uuid()});
+        let body = json!({
+            "requirements": if asserted { vec![uuid] } else { vec![] },
+            "updates": [
+                {"action": "add-snapshot", "snapshot": snapshot},
+                {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": snapshot["snapshot-id"]},
+            ],
+        });
+        let (status, answer) = client.post(TABLE, &body).await;
+        assert_eq!((status, error(&answer)), (409, "CommitFailedException"), "{answer}");
+
+        // Once the versions before its files are gone, nothing tells any more.
+        let later = store.fork();
+        let version = store.lake().table("iot.r").await.unwrap().version();
+        for old in 1..version {
+            later
+                .lake()
+                .storage()
+                .delete(&format!("memory://test/wh/iot/r/metadata/v{old}.metadata.json"))
+                .await
+                .unwrap();
+        }
+        let client = Client::new(later.lake());
+        assert_eq!(client.post(TABLE, &body).await.0, 409, "the newest version is older, too");
+        append(&later.lake().table("iot.r").await.unwrap(), &[(5, 1, 1.0)]).await.unwrap();
+        later
+            .lake()
+            .storage()
+            .delete(&format!("memory://test/wh/iot/r/metadata/v{version}.metadata.json"))
+            .await
+            .unwrap();
+        let (status, answer) = client.post(TABLE, &body).await;
+        assert_eq!((status, error(&answer)), (500, "CommitStateUnknownException"), "{answer}");
+        assert!(message(&answer).contains("Load the table again"), "{answer}");
+    }
+    assert_eq!(rows(&store).await, before);
+}
+
+/// What the times of the files say of a commit that is sent when the snapshot with its number has expired: 409 is right
+/// only if the commit was never in the table.
+#[tokio::test]
+async fn what_the_times_of_files_say() {
+    // The client writes its manifest 300 ms after a full second. When it was the turn of its manifest list, and of the
+    // table's versions, in ms from that second:
+    for (what, was_committed, list, versions, status) in [
+        ("committed in the same second", true, 310, 900, 500),
+        ("committed in the next one", true, 310, 1_100, 500),
+        ("committed, and the list written again an hour later", true, 3_600_310, 900, 500),
+        ("committed, by clocks that are 10 s apart", true, 310, -9_100, 500),
+        // This is what the clocks of a store mustn't do.
+        ("committed, by clocks that are an hour apart", true, 310, -3_599_100, 409),
+        ("late by less than the clocks can be apart", false, 310, -9_100, 500),
+        ("late by more", false, 310, -11_000, 409),
+        ("late, and the list written again an hour later", false, 3_600_310, -11_000, 409),
+    ] {
+        for in_whole_seconds in [false, true] {
+            let case = format!("{what}, in whole seconds: {in_whole_seconds}");
+            let (table, store, client) = setup().await;
+            let body = foreign::append(&client, &store.lake(), &[(9, 9, 9.0)]).await;
+            if was_committed {
+                assert_eq!(client.post(TABLE, &body).await.0, 200, "{case}");
+            } else {
+                append(&table, &[(1, 1, 1.0)]).await.unwrap();
+            }
+            append(&store.lake().table("iot.r").await.unwrap(), &[(2, 1, 1.0)]).await.unwrap();
+            expire_all(&store, &client).await;
+            let newest = store.lake().table("iot.r").await.unwrap().version();
+
+            let at = |ms: i64| {
+                let ms = if in_whole_seconds { ms.div_euclid(1000) * 1000 } else { ms };
+                DateTime::UNIX_EPOCH + TimeDelta::days(1) + TimeDelta::milliseconds(ms)
+            };
+            let snapshot = &body["updates"][0]["snapshot"];
+            let uri = snapshot["manifest-list"].as_str().unwrap();
+            let path = uri.strip_prefix("memory://test/").unwrap();
+            let read = ManifestList::parse_with_version(&store.read(path).await, FormatVersion::V2).unwrap();
+            store.set_written(uri, at(list));
+            store.set_written(&read.entries()[0].manifest_path, at(300));
+            store.set_written("memory://test/wh/iot/r/metadata/v1.metadata.json", at(-7_200_000));
+            for version in 2..=newest {
+                store.set_written(&format!("memory://test/wh/iot/r/metadata/v{version}.metadata.json"), at(versions));
+            }
+            let (answered, answer) = client.post(TABLE, &body).await;
+            assert_eq!(answered, status, "{case}: {answer}");
+        }
+    }
+}
+
+/// Another commit was first. Its snapshot has the number that this one was to get, so this one was never in the table:
+/// also if the table was dropped since, and its files kept.
+#[tokio::test]
+async fn a_lost_race_is_a_failure() {
+    let (table, store, client) = setup().await;
+    let body = foreign::append(&client, &store.lake(), &[(1, 1, 2.0)]).await;
+    append(&table, &[(2, 1, 3.0)]).await.unwrap();
+    timelake::flush().await;
+    // In a process each that doesn't have the table yet.
+    let before = store.requests();
+    let (status, answer) = Client::new(store.lake()).post(TABLE, &body).await;
+    assert_eq!((status, error(&answer)), (409, "CommitFailedException"), "{answer}");
+    let requests = store.requests() - before;
+    let before = store.requests();
+    assert_eq!(Client::new(store.lake()).get(TABLE).await.0, 200);
+    assert_eq!(requests, store.requests() - before, "as many requests as it takes to load the table");
+    assert_eq!(client.delete(TABLE).await.0, 204);
+    let (status, answer) = client.post(TABLE, &body).await;
+    assert_eq!((status, error(&answer)), (404, "NoSuchTableException"), "{answer}");
 }
 
 /// A client that stops waiting doesn't stop its commit halfway.
