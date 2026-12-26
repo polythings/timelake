@@ -225,7 +225,8 @@ async fn a_batch_that_landed_before_a_column_was_dropped_is_acknowledged() {
     tokio::time::timeout(SOON, flush).await.expect("the pipeline stalls").unwrap().unwrap();
     let done = receipt.committed().await.unwrap();
     assert_eq!((done.rows, done.duplicate, stored(&dir).await), (1, false, 1));
-    assert_eq!(commit(&pipeline, ndjson(&[r#"{"time": "2026-01-01T00:00:03Z"}"#.into()])).await.rejected, 1);
+    // The next one is read into the new schema.
+    assert_eq!(commit(&pipeline, ndjson(&[record("a", 2)])).await.rejected, 1);
 }
 
 /// Rows that were read before a column was dropped, and that have a value for it, never fit the table again, however

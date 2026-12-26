@@ -351,10 +351,9 @@ impl Output for ToPipeline {
         async move {
             // The rules see the stream as a whole. A shard has no part of its own there, since its keys move to
             // others when it is split or merged.
-            let claim: Arc<dyn commit::Claim> = Arc::new(claim);
-            let Name { id, number } = batch;
-            let batch = Batch::from_iter(messages).with_id(id);
-            let batch = Batch { claim: Some(claim), number: Some(number), arrived, ..batch };
+            let (name, held) = (batch.clone(), Arc::new(claim.clone()) as Arc<dyn commit::Claim>);
+            let batch = Batch::from_iter(messages).with_id(batch.id);
+            let batch = Batch { claim: Some(held), number: Some(name.number), arrived, ..batch };
             let done = this.input.commit(batch, in_parts).await;
             if let Some(mut decoding) = this.decoding().filter(|_| matches!(done, Ok(Err(LeftAlone::TooLarge)))) {
                 decoding.last = None;
@@ -363,7 +362,8 @@ impl Output for ToPipeline {
                 Ok(Ok(committed)) => Ok(committed.bytes),
                 Ok(Err(LeftAlone::NotOurs)) => Err(Unsettled::NotOurs),
                 Ok(Err(LeftAlone::TooLarge)) => Err(Unsettled::TooLarge),
-                Ok(Err(LeftAlone::SchemaChanged)) => Err(Unsettled::SchemaChanged),
+                // The pipeline has the new one by now, and the records are still here.
+                Ok(Err(LeftAlone::SchemaChanged)) => this.commit(name, taken, claim).await,
                 Err(_) => Err(Unsettled::Stopped),
             }
         }

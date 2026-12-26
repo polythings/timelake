@@ -254,8 +254,7 @@ mod tests {
             let schema = timelake::parse_schema("device:string, value:double").unwrap();
             let table = lake.create_table("iot.r", &schema, TableOptions::default()).await.unwrap();
             let table = LakeTable::new(table, when, Arc::default());
-            let parts = [Part { id: "one".into(), rows: vec![RecordBatch::new_empty(schema.clone())] }];
-            let judge = async || match table.judge(timelake::Error::Conflict("lost".into()), &parts).await {
+            let judge = async || match table.judge(timelake::Error::Conflict("lost".into())).await {
                 AppendError::Retry(e) => format!("retry: {e}"),
                 AppendError::Never(why) => format!("never: {why}"),
             };
@@ -307,8 +306,7 @@ mod tests {
             let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec![device]))]).unwrap();
             newest = newest.append(&[rows], AppendOptions::default()).await.unwrap().0;
         }
-        let parts = [Part { id: "one".into(), rows: vec![RecordBatch::new_empty(schema)] }];
-        let error = known.judge(timelake::Error::CommitUnknown("the connection broke".into()), &parts).await;
+        let error = known.judge(timelake::Error::CommitUnknown("the connection broke".into())).await;
         assert!(matches!(error, AppendError::Retry(timelake::Error::CommitUnknown(_))), "{error:?}");
         assert_eq!(known.table().unwrap().version(), newest.version());
     }

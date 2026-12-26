@@ -44,8 +44,6 @@ pub(super) enum Unsettled {
     Stopped,
     /// It has several records, which take too much memory together. Nobody has written any of them.
     TooLarge,
-    /// The table's schema has changed since they were read. Nobody has written any of them.
-    SchemaChanged,
 }
 
 /// Whether this process may still write a batch.
@@ -318,7 +316,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
                 tracing::error!(input = %settings.name, "{gap}");
             }
             let settled = output.commit(batch, taken.clone(), claim).await;
-            if !matches!(settled, Err(Unsettled::TooLarge | Unsettled::SchemaChanged)) {
+            if !matches!(settled, Err(Unsettled::TooLarge)) {
                 status.lock().gaps += u64::try_from(taken.gaps.len()).unwrap_or(0);
             }
             Ok((taken, settled))
@@ -424,11 +422,6 @@ impl<S: Stream, O: Output> Follower<S, O> {
                     Ok((taken, Err(Unsettled::TooLarge))) => {
                         room.refuse(taken);
                         state.batch = None;
-                    }
-                    Ok((taken, Err(Unsettled::SchemaChanged))) => {
-                        if let Some(Pending { id, number, .. }) = state.batch.clone() {
-                            committing = self.commit(Name { id, number }, future::ready(Ok(taken)));
-                        }
                     }
                     Ok((_, Err(Unsettled::NotOurs))) => return Left::Lost,
                     Ok((_, Err(Unsettled::Stopped))) => return self.give_up(&held, state, Left::Stopped).await,
