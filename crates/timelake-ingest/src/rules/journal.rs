@@ -25,6 +25,7 @@ use timelake::arrow::error::ArrowError;
 use timelake::arrow::ipc::reader::StreamReader;
 use timelake::arrow::ipc::writer::StreamWriter;
 use timelake_format::layout::ingest_dir;
+use tokio::sync::OwnedMutexGuard;
 
 use super::events::batch_id;
 use super::state::State;
@@ -80,6 +81,8 @@ pub(super) struct Journal {
     counters: Arc<Counters>,
     /// What this process has read or written last, by part. It counts only as long as it is the newest.
     known: Mutex<HashMap<String, Known>>,
+    /// See [`Self::hold`].
+    held: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Journal {
@@ -91,7 +94,7 @@ impl Journal {
         log: Arc<dyn EventLog>,
         counters: Arc<Counters>,
     ) -> Self {
-        Self { objects, folder, table, log, counters, known: Mutex::default() }
+        Self { objects, folder, table, log, counters, known: Mutex::default(), held: Mutex::default() }
     }
 
     /// The states of `pipeline` for `table`, in `<table>/ingest/<pipeline>/rules/<table id>`. With the id, a
@@ -115,6 +118,18 @@ impl Journal {
 
     fn files(&self, part: &str) -> Numbered {
         Numbered::new(self.objects.clone(), self.folder.clone().join(part), EXTENSION)
+    }
+
+    /// Whoever works on the state of `part` holds it, from [`Self::read`] until it is kept or written, and others of this
+    /// process wait. Without that, they would find nothing in the memory meanwhile. They would read the file again, and
+    /// append its events once more, though these are in their table already.
+    pub(super) async fn hold(&self, part: &str) -> OwnedMutexGuard<()> {
+        let one = {
+            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            held.retain(|_, one| Arc::strong_count(one) > 1);
+            held.entry(part.into()).or_default().clone()
+        };
+        one.lock_owned().await
     }
 
     /// The newest state of `part`, whoever stored it. Its events are in their table then.
@@ -210,6 +225,7 @@ impl Journal {
 
     /// Writes the events of the newest state of `part` to their table, if they aren't there yet.
     pub(super) async fn publish(&self, part: &str) -> Result<(), AppendError> {
+        let _held = self.hold(part).await;
         let known = self.read(part).await?;
         self.keep(part, known);
         Ok(())

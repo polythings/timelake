@@ -314,6 +314,8 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
 - **Every incident is raised once and cleared once,** also with several processes on one state, of which any can end or be
   held up at any step (`journal.rs`; `rules/tests.rs` tries it out).
   - Only one process can store the next state. The others have told nobody what they found, and look at their rows again.
+  - Within a process, one look at a time holds the state of a part, from reading it until it is stored. The rows of a
+    commit and the clock can come at the same moment, and one of them would read the state's file again otherwise.
   - The next state doesn't have the events of the one before. So whoever reads a state, a process that starts or one
     that was refused, writes its events to their table before anything else.
   - Events that are in the table already write nothing: they are appended under an id that is made from theirs. The
@@ -873,3 +875,5 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
   again is recorded once (review of #573)
 - 2026-12-25: a stream of which no shard was found is lost from its creation on, and a batch that the rules can't look
   at is counted (second review of #544)
+- 2026-12-26: one look at a time holds a part's state. Two at once appended its events a second time, which wrote nothing,
+  but failed if the events table had been created again in between (found by a test on a busy machine)

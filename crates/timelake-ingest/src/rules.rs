@@ -356,6 +356,7 @@ impl Rules {
 
     /// Goes on from the state that `journal` has of `part`.
     async fn look_from(&self, journal: &Journal, part: &str, look: Look<'_>) -> Result<Looked, AppendError> {
+        let _held = journal.hold(part).await;
         let mut known = journal.read(part).await?;
         let old_files = known.state.whole.files();
         // Rules that are gone are no reason to store anything.
@@ -655,6 +656,7 @@ impl Rules {
             }
         }
         for (part, mut names) in left {
+            let _held = self.journal.hold(&part).await;
             let is_known = self.journal.number(&part) > 0;
             let known = self.journal.read(&part).await?;
             let files = known.state.whole.files();
@@ -708,6 +710,7 @@ impl Rules {
         }
         let mut refused = 0;
         loop {
+            let held = self.journal.hold(MISSING).await;
             let mut known = self.journal.read(MISSING).await?;
             // After the state, which would be about a newer version of the table otherwise. A query takes one that
             // this process has seen some time ago (`version-check-interval`), and this is the newest.
@@ -732,9 +735,11 @@ impl Rules {
             if events.is_empty() && known.state == before {
                 self.journal.keep(MISSING, known);
             } else if self.journal.write(MISSING, known, events).await? {
+                drop(held);
                 self.count_dropped(found.dropped);
                 self.publish(MISSING).await?;
             } else {
+                drop(held);
                 again(MISSING, &mut refused).await?;
                 continue;
             }
