@@ -18,7 +18,7 @@ const LIMIT: Duration = Duration::from_secs(20);
 static OPEN: Mutex<BTreeMap<usize, Entry>> = Mutex::new(BTreeMap::new());
 
 struct Entry {
-    test: Test,
+    test: (Test, u32),
     what: String,
     in_background: bool,
     since: Instant,
@@ -37,10 +37,11 @@ fn open() -> MutexGuard<'static, BTreeMap<usize, Entry>> {
     OPEN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The test that runs on this thread.
-fn this_test() -> Test {
+/// The test that runs on this thread, and which of its processes.
+fn this_test() -> (Test, u32) {
     let thread = || std::thread::current().name().unwrap_or_default().to_string();
-    Handle::try_current().map_or_else(|_| Test::Thread(thread()), |runtime| Test::Runtime(runtime.id()))
+    let test = Handle::try_current().map_or_else(|_| Test::Thread(thread()), |runtime| Test::Runtime(runtime.id()));
+    (test, crate::background::process())
 }
 
 /// One entry of [`OPEN`], until it is dropped.
@@ -125,6 +126,7 @@ fn too_long(start: Instant, now: Instant) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{Op, faulty_lake};
 
     /// Two tests with several threads each, whose names are the same.
     #[test]
@@ -153,5 +155,17 @@ mod tests {
         assert_eq!(too_long(&own, start, 100 * LIMIT), None, "a flush doesn't wait for a write that began after it");
         assert!(too_long(&own, Instant::now(), LIMIT).is_some());
         drop(write);
+    }
+    /// If another test keeps the flush waiting, a request that this one holds isn't to blame: no flush waits for it.
+    #[tokio::test]
+    async fn a_held_request_in_the_foreground_fails_no_flush() {
+        let (lake, store) = faulty_lake();
+        let mut held = store.hold(Op::Get, "none");
+        let read = tokio::spawn(async move { lake.storage().read("memory://test/wh/none").await });
+        held.arrived().await;
+        let start = Instant::now();
+        assert_eq!(too_long(start, start + 100 * LIMIT), None);
+        held.release();
+        assert!(read.await.unwrap().is_err());
     }
 }
