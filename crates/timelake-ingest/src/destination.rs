@@ -7,10 +7,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use timelake::arrow::array::RecordBatch;
 use timelake::{AppendOptions, BatchId, BatchNumber, INDEX_DELETED, Table};
+use tokio::time::Instant;
 
 use crate::config::WhenReplaced;
 use crate::error::Error;
-use crate::maintenance::{Maintenance, Newest};
+use crate::maintenance::Newest;
+use crate::stats::{Counters, add};
 use crate::target::{Inserted, Target};
 
 /// The rows of one client batch, or of all the batches without an id in a flush.
@@ -92,12 +94,12 @@ pub(crate) struct LakeTable {
     /// What to commit on top of.
     table: Arc<Newest>,
     when_replaced: WhenReplaced,
-    maintenance: Arc<Maintenance>,
+    counters: Arc<Counters>,
 }
 
 impl LakeTable {
-    pub(crate) fn new(table: Table, when_replaced: WhenReplaced, maintenance: Arc<Maintenance>) -> Self {
-        Self { table: Arc::new(Newest::new(table)), when_replaced, maintenance }
+    pub(crate) fn new(table: Table, when_replaced: WhenReplaced, counters: Arc<Counters>) -> Self {
+        Self { table: Arc::new(Newest::new(table)), when_replaced, counters }
     }
 
     /// The newest version of the table. `None` if it is another one with the name: the next append says what to do
@@ -152,7 +154,9 @@ impl Destination for LakeTable {
     }
 
     async fn keeps_up(&self) {
-        self.maintenance.keeps_up(&self.table).await;
+        let began = Instant::now();
+        self.counters.maintenance.keeps_up(&self.table).await;
+        self.counters.waiting.add(began.elapsed());
     }
 
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
@@ -160,17 +164,28 @@ impl Destination for LakeTable {
         let batch_ids = parts.iter().map(|part| part.id.clone()).collect();
         let options = AppendOptions { batch_ids, maintain_later: true, ..AppendOptions::default() };
         let rows: Vec<RecordBatch> = parts.iter().flat_map(|part| part.rows.iter().cloned()).collect();
+        let began = Instant::now();
         let (table, result) = match table.append(&rows, options).await {
             Ok(done) => done,
-            Err(timelake::Error::BatchesKnown(ids)) => return Ok(Appended::SomeKnown(ids)),
+            Err(timelake::Error::BatchesKnown(ids)) => {
+                // Its files were written, and the rest of the batches is written anew.
+                self.counters.writing.add(began.elapsed());
+                return Ok(Appended::SomeKnown(ids));
+            }
             Err(e) => return Err(self.judge(e, parts).await),
         };
         if result.commit.index_deleted {
             tracing::warn!(table = %table.name(), "{INDEX_DELETED}");
         }
+        let committing = result.commit.duration;
+        self.counters.writing.add(began.elapsed().saturating_sub(committing));
+        self.counters.committing.add(committing);
+        if !result.commit.duplicate {
+            add(&self.counters.attempts, result.commit.attempts);
+        }
         let version = table.version();
         self.table.set(table);
-        self.maintenance.after(&self.table, result.appended);
+        self.counters.maintenance.after(&self.table, result.appended);
         Ok(if result.commit.duplicate { Appended::AllKnown(version) } else { Appended::Written(version) })
     }
 

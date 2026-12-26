@@ -132,9 +132,11 @@ async fn metrics_are_in_prometheus_text_format() {
     assert_eq!(status, 200);
     let names = |prefix: &str| -> Vec<String> {
         let lines = text.lines().filter_map(|l| l.strip_prefix(prefix));
-        lines.map(|l| l.split(' ').next().unwrap().to_string()).collect()
+        lines.map(|l| l.split([' ', '{']).next().unwrap().to_string()).collect()
     };
-    let values: Vec<String> = names("timelake_ingest_").iter().map(|n| format!("timelake_ingest_{n}")).collect();
+    let mut values: Vec<String> = names("timelake_ingest_").iter().map(|n| format!("timelake_ingest_{n}")).collect();
+    // One of each label.
+    values.dedup();
     assert_eq!(names("# HELP "), names("# TYPE "));
     assert_eq!(names("# TYPE "), values);
     assert!(values.len() >= 10 && !text.contains("iot"));

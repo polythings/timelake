@@ -7,6 +7,7 @@ use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -214,7 +215,7 @@ impl Committer {
         let parts: BTreeSet<Arc<str>> =
             batches.iter().map(|batch| batch.origin.partition.as_deref().unwrap_or(WHOLE).into()).collect();
         for part in parts.into_iter().filter(|part| rules.is_unprepared(part)) {
-            self.persist("store what the rules know before the first rows", || {
+            self.persist_for_rules("store what the rules know before the first rows", || {
                 let (rules, part) = (rules.clone(), part.clone());
                 async move { rules.prepare(&part).await }
             })
@@ -237,7 +238,7 @@ impl Committer {
         let asked: Arc<[BatchId]> = named.collect();
         let mut known = vec![];
         if !asked.is_empty() {
-            let found = self.persist("look for batches that were committed before", || {
+            let found = self.persist_for_rules("look for batches that were committed before", || {
                 let (table, asked) = (self.destination.clone(), asked.clone());
                 async move { table.known(&asked).await }
             });
@@ -300,13 +301,13 @@ impl Committer {
                 ids.dedup();
                 let ids = Arc::<[_]>::from(ids);
                 let rows: Arc<[RecordBatch]> = rows.into_iter().flatten().collect();
-                let watched = self.persist("store what the rules found", || {
+                let watched = self.persist_for_rules("store what the rules found", || {
                     let (rules, part, rows, ids) = (rules.clone(), part.clone(), rows.clone(), ids.clone());
                     async move { rules.watch(&part, &rows, &ids).await }
                 });
                 let (has_events, _) = watched.await?;
                 if has_events {
-                    self.persist("write events", || {
+                    self.persist_for_rules("write events", || {
                         let (rules, part) = (rules.clone(), part.clone());
                         async move { rules.publish(&part).await }
                     })
@@ -341,7 +342,7 @@ impl Committer {
             return Ok(vec![]);
         }
         let (sent, received_at) = (Arc::<[_]>::from(one.batch.rows.clone()), one.batch.origin.received_at);
-        let read = self.persist("read a batch that was committed before", || {
+        let read = self.persist_for_rules("read a batch that was committed before", || {
             let (table, rules, id, sent) = (self.destination.clone(), rules.clone(), one.id.clone(), sent.clone());
             async move {
                 let stored = table.rows(&id).await?;
@@ -508,10 +509,31 @@ impl Committer {
         T: Send + 'static,
         F: Future<Output = Result<T, AppendError>> + Send + 'static,
     {
+        let (done, uncertain, _) = self.persist_timed(what, attempt).await?;
+        Ok((done, uncertain))
+    }
+
+    /// The same for work of the rules on a batch. Its time is [`Spent::judging`](crate::Spent::judging).
+    async fn persist_for_rules<T, F>(&self, what: &str, attempt: impl Fn() -> F) -> Result<(T, bool), String>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, AppendError>> + Send + 'static,
+    {
+        let (done, uncertain, took) = self.persist_timed(what, attempt).await?;
+        self.counters.judging.add(took);
+        Ok((done, uncertain))
+    }
+
+    /// Like [`Self::persist`]. Also returns how long the attempt took that worked.
+    async fn persist_timed<T, F>(&self, what: &str, attempt: impl Fn() -> F) -> Result<(T, bool, Duration), String>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, AppendError>> + Send + 'static,
+    {
         let (mut retry, mut uncertain) = (self.counters.retry(what), false);
         loop {
             match on_blocking_thread(attempt()).await {
-                Some(Ok(done)) => return Ok((done, uncertain)),
+                Some(Ok(done)) => return Ok((done, uncertain, retry.took())),
                 Some(Err(AppendError::Never(why))) => {
                     self.counters.failed();
                     return Err(self.stop(format!("can't {what}: {why}")));

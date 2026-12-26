@@ -37,6 +37,7 @@ Timelake’s own options work with every backend:
 | `timelake_list_prefix` | What a LIST of a table’s versions asks for: `name` (the files whose names start with `metadata/v`) or `directory` (all of `metadata/`, from which Timelake picks the versions). Default `directory` in [S3 directory buckets](#s3-directory-buckets), `name` otherwise. With `directory`, `timelake_freshness_check` can’t be `list`. |
 | `timelake_warm_connections` | How many connections a table’s first load opens ahead of the data reads, with small HEAD requests. Default `0`. |
 | `timelake_request_rate` | How many requests a second go to the store: `adaptive` (no limit until the store throttles), a number (a cap), or `off`. Default `adaptive`. See [trade-offs](#request-options-trade-offs). |
+| `timelake_overwrite_interval` | How long to wait between two writes of a table’s version hint, and between two of its head, which every commit overwrites: a duration such as `1s`. Default `1s` on Cloudflare R2 and Google Cloud Storage, `0s` elsewhere. See [trade-offs](#request-options-trade-offs). |
 | `timelake_cache` | The [block cache](#block-cache): `off`, `memory`, or `disk` (memory and a directory shared by every process on the machine). Default `memory` for object stores and HTTPS, `off` for local disk. |
 | `timelake_cache_dir` | The disk cache's directory. Default `timelake` in the OS cache directory (`~/Library/Caches`, `$XDG_CACHE_HOME` or `~/.cache`, `%LOCALAPPDATA%`). |
 | `timelake_cache_memory_bytes`, `timelake_cache_disk_bytes` | The caches' budgets. Default 268435456 (256 MiB) and 4294967296 (4 GiB). |
@@ -44,6 +45,7 @@ Timelake’s own options work with every backend:
 | `timelake_cache_request_bytes` | The largest GET the cache sends: longer runs of missing blocks are split into parts fetched at once. Default 1048576 (1 MiB); `0` for no limit. More, smaller requests finish sooner when each request streams at a limited rate, as on S3 (about 50–90 MiB/s), at the price of more requests. |
 | `timelake_metadata_cache_bytes` | The most memory a lake object keeps of its tables’ [metadata files](#metadata-cache). Default 268435456 (256 MiB); `0` keeps none. The newest version of each table it loaded, with the list of its data files, is kept in addition. |
 | `timelake_commit_queue` | What becomes of the commits that a lake object makes to the same table at the same time: `on`, `one-by-one`, or `off`. Default `on`: they wait in a queue, and appends that wait go into one commit. With `one-by-one`, each waits for its turn and has a commit of its own, so a snapshot has the rows of one append. Choose that if you want to [roll back](/docs/cli#rollback) single appends: with `on`, going back to the snapshot before an append also takes out the others in its commit. With `off`, they race as those of several processes do, and the ones that lose try again. See [several writers in one process](/docs/architecture#several-writers-in-one-process). |
+| `timelake_background_writes` | When a commit writes its version hint and head: `on`, in the background after it returned, or `off`, before it returns. Default `on`. Use `off` where the host stops the process right after an append, as [AWS Lambda](#aws-lambda-and-hosts-like-it) does. It makes the median append on S3 0.15 seconds instead of 0.08. With `on`, the version hint was behind on all 6 tables whose process was stopped for 17 minutes, and on 2 of them also after that. With `off`, it never was. |
 | `timelake_conditional_write_check` | `on` tests the store's [conditional writes](#conditional-writes-are-required) with the first table that an opened lake creates; `off` trusts the store. Default `on`; the local disk needs no test. |
 | `timelake_local_root` | Write objects under a local directory (see below). |
 
@@ -139,7 +141,48 @@ Then each query reads its data: one GET per run of missing blocks, a few per fil
 
 `Lake.request_stats()` in Python and `timelake sql --stats` count throttled requests.
 
+**`timelake_overwrite_interval`: a duration.** Each commit creates its metadata file, and then overwrites the table’s version hint and its head in the background. Both only save readers requests. Cloudflare R2 and Google Cloud Storage take about one write a second to the same object, and answer more with 429.
+
+- With `1s`, a process writes each of the two at most once a second, always for its newest commit. What was committed in between is skipped. The first commit after a pause is written at once, so a table with less than a commit a second notices nothing. Commits don’t wait.
+- The price: with several commits a second, the hint and the head can be about a second old. Timelake’s readers still find the newest version, with a few more requests. A program that goes by the hint alone, such as DuckDB on the table’s directory over HTTPS, sees the table as it was then. And a program that ends right after a commit can wait up to a second for these two writes (`timelake::flush()` in Rust; the CLI and the Python package call it).
+- With `0s`, each of the two is written again as soon as the write before is done.
+- With `timelake_background_writes=off`, a commit returns after both are written. So with `1s` it waits for up to a second if the process has just written them, and one thread makes about one commit a second.
+- **Why the default is per store:** S3 has no such limit, and a current head saves readers requests there. A longer interval than `0s` saves two PUTs for each commit that is skipped.
+- Each process has an interval of its own, so with several writers the store can still answer with 429. Such an answer to one of these two writes, or to a new version’s metadata file that another writer has just created, doesn’t lower the rate of the lake’s other requests (`timelake_request_rate`). It is counted, and the write is sent again.
+
 **`timelake.head-format=none`** (a table property, for writers). No head: 1 PUT and 2 GETs fewer per commit, and first queries fall back to the metadata chain (3 round trips instead of 1 for `latest`).
+
+### AWS Lambda and hosts like it
+
+Lambda stops a function when its handler returns, and lets it go on with the next call, or never. A commit is done when `append` returns, but its version hint and [head](/docs/architecture#commit-protocol) are written in the background after that, so there they may come minutes later or not at all. After a stop of 17 minutes, 4 of 6 processes found that their requests had failed, and nobody sends them again before the table’s next commit. No rows are lost. What suffers are readers: Timelake finds the newest version anyway, with a few more requests, but engines that go by `version-hint.text`, such as DuckDB, see the older table until then.
+
+So open the lake with `timelake_background_writes=off` there:
+
+```python
+import functools
+import os
+
+import pyarrow as pa
+import timelake
+
+
+@functools.cache
+def table() -> timelake.Table:
+    """Opened by the first call, and kept while the function is warm."""
+    lake = timelake.Lake(os.environ["TIMELAKE_WAREHOUSE"], storage_options={"timelake_background_writes": "off"})
+    return lake.table(os.environ["TIMELAKE_TABLE"])
+
+
+def handler(event, context):
+    rows = pa.Table.from_pylist(event["rows"], schema=table().schema)
+    # A call that is sent again has the same id, and appends nothing the second time.
+    table().append(rows, batch_id=event["id"], maintain=False)
+```
+
+- **What it costs:** time, and no requests. On S3 from the same region, with 100 rows per append, the median append took 150 ms instead of 80, and the 95th percentile 0.64 seconds instead of 0.51.
+- **`on` with `timelake.flush()` at the end of the handler** does the same for a function that commits several times per call, and waits only once. `flush` waits for everything that this process still writes in the background, at most for `timeout` seconds if you set one, and returns what isn't written.
+- **If the store doesn't answer,** a commit with `off` waits for the hint and the head for at most [`commit-timeout`](/docs/settings). It then succeeds, because its rows are in the table: Python warns, and `timelake.flush()` names the objects. Don't append the rows again. The table's next commit writes both objects anew.
+- **Maintenance:** by default some appends also merge small files before they return, which takes longer than the append itself and can run into the function's timeout. `maintain=False` leaves that out. Then run `Table.maintain()` on a schedule, in a [function of its own](/docs/quick-start/aws/checks) with a longer timeout.
 
 ## Block cache
 

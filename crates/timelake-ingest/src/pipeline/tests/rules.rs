@@ -624,22 +624,17 @@ async fn a_table_created_again_begins_without_a_state() {
         commit(&old, ndjson(&hot)).await;
         old.sweep().await.unwrap();
         assert_eq!(events(&dir).await.len(), 3);
-        let (table, aside) = (dir.path().join("iot/r"), dir.path().join("aside"));
         let kept = kept_for_the_table(&dir).join("_all/v1.parquet");
         assert!(kept.is_file());
         if keeps_files {
-            std::fs::rename(&table, &aside).unwrap();
+            lake(&dir).drop_table_keeping_files("iot.r").await.unwrap();
         } else {
             lake(&dir).drop_table("iot.r").await.unwrap();
-            assert!(!kept.exists());
         }
+        assert_eq!(kept.exists(), keeps_files);
         // As if there had been no incidents before.
         lake(&dir).drop_table("iot.r_events").await.unwrap();
         let new = Pipeline::open(config(&dir, &rules)).await.unwrap();
-        if keeps_files {
-            std::fs::rename(aside.join("ingest"), table.join("ingest")).unwrap();
-            assert!(kept.is_file());
-        }
         commit(&new, ndjson(&[reading("a", 5, 90.0)])).await;
         assert_eq!(events(&dir).await, ["5 raised hot a 5 90.0"], "keeps files: {keeps_files}");
         let states = (newest_state(&dir, "_all"), newest_state(&dir, "_missing_data"));
@@ -678,6 +673,18 @@ async fn looking_for_a_batch_does_not_take_another_table_for_the_first_one() {
         assert_eq!((flushed.is_err(), receipt.committed().await.is_err()), (stops, stops), "{when_replaced:?}");
         assert_eq!(stored(&dir).await, if stops { 1 } else { 2 }, "{when_replaced:?}");
     }
+}
+
+/// What the rules do with a batch has a step of its own among the times.
+#[tokio::test]
+async fn the_time_that_the_rules_take_is_counted() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
+    commit(&pipeline, ndjson(&[reading("a", 1, 90.0)])).await;
+    assert_eq!(pipeline.stats().spent.judging, Duration::ZERO);
+    let pipeline = Pipeline::open(config(&dir, HOT)).await.unwrap();
+    commit(&pipeline, ndjson(&[reading("a", 2, 90.0)])).await;
+    assert!(pipeline.stats().spent.judging > Duration::ZERO);
 }
 
 /// The state is what keeps rows from being looked at twice, and has the events, so it is stored before
