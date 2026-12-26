@@ -343,7 +343,9 @@ impl Lake {
         // one and drops a table waits for itself.
         crate::flush().await;
         self.forget(name);
-        self.table_location(name)
+        let location = self.table_location(name);
+        crate::background::forget(&location);
+        location
     }
 
     /// Puts the marker of the table at `location`, which says what becomes of its files. If they are to be deleted, and
@@ -591,8 +593,9 @@ impl Lake {
     }
 
     /// Points the version hint at `version`, unless it names a later one. With the `table` of that version, a later one
-    /// that a dropped table left doesn't count. If the hint changes after it was read, it is read again. A hint that this
-    /// process wrote isn't read, as long as nobody else has written it since.
+    /// that a dropped table left doesn't count. If the hint changes after it was read, it is read again, and it is an error
+    /// if it still names an older version after [`HINT_ATTEMPTS`]. A hint that this process wrote isn't read, as long as
+    /// nobody else has written it since.
     async fn raise_hint_of(&self, location: &str, version: u64, table: Option<&Table>) -> Result<()> {
         let (uri, hint) = (hint_uri(location), Bytes::from(version.to_string()));
         let write = async |stored| {
@@ -610,7 +613,7 @@ impl Lake {
         {
             return Ok(());
         }
-        for _ in 0..HINT_ATTEMPTS {
+        for attempt in 0..=HINT_ATTEMPTS {
             let stored = self.storage().read_prefix_versioned(&uri, MAX_HINT_BYTES).await?;
             if let Some(named) = stored.as_ref().and_then(|(hint, _)| super::parse_hint(hint))
                 && named >= version
@@ -623,11 +626,13 @@ impl Lake {
                     return Ok(());
                 }
             }
-            if write(stored.map(|(_, version)| version)).await? {
-                break;
+            if attempt < HINT_ATTEMPTS && write(stored.map(|(_, version)| version)).await? {
+                return Ok(());
             }
         }
-        Ok(())
+        Err(Error::Conflict(format!(
+            "{uri}: something else was there each of the {HINT_ATTEMPTS} times that version {version} was to be written"
+        )))
     }
 }
 

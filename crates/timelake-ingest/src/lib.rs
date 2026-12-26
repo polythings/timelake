@@ -83,4 +83,4 @@ pub use pipeline::{Input, Pipeline, Reservation, retry_rules};
 pub use receipt::{Committed, Receipt, Rejection};
 #[cfg(feature = "http")]
 pub use service::Service;
-pub use stats::{Stats, StreamStats};
+pub use stats::{Spent, Stats, StreamStats};
