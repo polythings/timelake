@@ -210,6 +210,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- The TypeScript writer stored `NaN` and `Infinity` as null, without an error, since JSON has no such numbers, and an
+  invalid `Date`, too. A `float` or `double` column keeps these numbers now, other columns of numbers refuse them, and an
+  invalid `Date` is an error. `append` with an Arrow IPC stream was never affected.
 - Rollups: 0.7.0 could give the first or last value of the wrong series for a query over several, such as
   `last_value(temp ORDER BY time)` grouped by `time_bucket` alone, if the rollup is per series: it doesn't tell which of
   them read last within a bucket. Such queries read the raw rows now, which takes longer. A query for one series (`WHERE
