@@ -132,8 +132,10 @@ impl Kind {
 pub(super) struct Log {
     batches: Mutex<HashSet<String>>,
     events: Mutex<Vec<(i64, String)>>,
-    keys: Mutex<HashSet<String>>,
-    stories: Mutex<Vec<(i64, String)>>,
+    keys: Mutex<HashSet<(String, String)>>,
+    ids: Mutex<HashSet<String>>,
+    /// The number, the part, what it is, and its time.
+    stories: Mutex<Vec<(i64, String, String, f64)>>,
     versions: Mutex<Vec<String>>,
 }
 
@@ -148,9 +150,27 @@ impl Log {
 
     /// The rule, group, and state of each event, in the order of their numbers, with the reason at the end.
     pub(super) fn story(&self) -> Vec<String> {
+        self.stories_of_parts().into_iter().map(|(_, line)| line).collect()
+    }
+
+    /// The same, each with the part in front.
+    pub(super) fn stories_of_parts(&self) -> Vec<(String, String)> {
         let mut events = self.stories.lock().unwrap().clone();
-        events.sort();
-        events.into_iter().map(|(_, line)| line).collect()
+        events.sort_by_key(|(number, ..)| *number);
+        events.into_iter().map(|(_, part, line, _)| (part, line)).collect()
+    }
+
+    /// The events that aren't later than the one before them of the same rule and group, with both times.
+    pub(super) fn out_of_order(&self) -> Vec<String> {
+        let mut events = self.stories.lock().unwrap().clone();
+        events.sort_by_key(|(number, ..)| *number);
+        let mut newest = std::collections::HashMap::new();
+        let earlier = |(_, part, line, time): (i64, String, String, f64)| {
+            let rule_and_group = line.splitn(3, ' ').take(2).collect::<Vec<_>>().join(" ");
+            let before = newest.insert((part, rule_and_group), time)?;
+            (before >= time).then(|| format!("{line}: {time} after {before}"))
+        };
+        events.into_iter().filter_map(earlier).collect()
     }
 
     /// The rule, group, and state of each event, and the version of the rule.
@@ -166,7 +186,7 @@ impl Log {
     /// The rule, group, and state of each event, in alphabetical order.
     pub(super) fn keys(&self) -> Vec<String> {
         let keys = self.keys.lock().unwrap();
-        let mut keys: Vec<_> = keys.iter().map(|key| key.rsplit_once(' ').unwrap().0.to_string()).collect();
+        let mut keys: Vec<_> = keys.iter().map(|(_, key)| key.rsplit_once(' ').unwrap().0.to_string()).collect();
         keys.sort();
         keys
     }
@@ -225,10 +245,15 @@ impl EventLog for Log {
                 .map(|(row, (.., key))| format!("{} {}", key.rsplit_once(' ').unwrap().0, version(row)));
             self.versions.lock().unwrap().extend(events);
         }
-        for (number, line, key) in rows.iter().flat_map(lines) {
-            let (event, reason) = (key.rsplit_once(' ').unwrap().0, line.rsplit_once(' ').unwrap().1);
-            self.stories.lock().unwrap().push((number, format!("{event} {reason}")));
-            assert!(self.keys.lock().unwrap().insert(key), "one event replaces another: {line}");
+        let parts = rows.iter().flat_map(|rows| {
+            (0..rows.num_rows()).map(|row| ["part", "id"].map(|name| column(rows, name).value(row).to_string()))
+        });
+        for ((number, line, key), [part, id]) in rows.iter().flat_map(lines).zip(parts) {
+            let ((event, time), (_, reason)) = (key.rsplit_once(' ').unwrap(), line.rsplit_once(' ').unwrap());
+            let story = (number, part.clone(), format!("{event} {reason}"), time.parse().unwrap());
+            self.stories.lock().unwrap().push(story);
+            assert!(self.keys.lock().unwrap().insert((part, key)), "one event replaces another: {line}");
+            assert!(self.ids.lock().unwrap().insert(id), "two events with one id: {line}");
             self.events.lock().unwrap().push((number, line));
         }
         Ok(true)

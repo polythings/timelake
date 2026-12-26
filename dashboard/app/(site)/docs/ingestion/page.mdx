@@ -628,7 +628,7 @@ rule_engine:
 
 It is overdue when `after` has passed since a pipeline first saw it in the list. The event has the `reason` `never_sent`, and that time as `since`. A rule with `never_sent: false` leaves such series out.
 
-`retired` takes the same entries as [`for`](#limits-for-some-of-the-series). No rule looks at these series any more, and their open events are cleared.
+`retired` takes the same entries as [`for`](#limits-for-some-of-the-series). No rule looks at these series any more, and their open events are cleared. The event of a group is cleared once all of its series are retired.
 
 ### Rules that change while the pipeline runs
 
@@ -663,7 +663,7 @@ curl -X PUT http://127.0.0.1:9465/rule-sets/north \
   -H "Authorization: Bearer $RULES_TOKEN" -d @north.json
 ```
 
-HTTP needs an address and a token of its own, since whoever sends data shouldn’t be able to change rules:
+HTTP needs an address and a token of its own, since whoever sends data shouldn’t be able to change rules. A blank token, or that of an input, is an error:
 
 ```yaml
 rule_engine:
@@ -694,13 +694,16 @@ rule_engine:
 **What a change does:**
 
 - A rule goes on with what it remembers when its limits change. The newest row of each series is judged at once with the new ones. So an event that is raised stays the same event if the row is still over the new limit, and is cleared if it isn’t, with `reason` `change`. With `on_change: restart`, the rule begins anew.
-- Another column, condition, `per`, or kind of rule always makes it begin anew.
+- Another column, condition, `per`, `while`, or kind of rule always makes it begin anew.
+- A new rule judges the newest row of each series at once, too. With [`while`](#only-while-another-series-allows-it), it begins with the next row of the other series if the pipeline’s rules have never seen one. If no rule looked at rows before and the source has [parts](#what-the-rules-remember), it begins with the next row of each series.
 - If a rule or a setting goes away or is turned off, its open events are cleared.
 - `severity`, `target`, and `params` count from the next event on, and `min_interval` and `settle` at once.
 
 **The YAML file is a rule set, too,** with the name `_file`. It is stored each time a pipeline opens. So if processes have different files, the one that opened last decides for all of them. If two rule sets have a rule of one name, that in the file counts, and otherwise the one whose rule set comes first in the alphabet. Settings can be about rules of any rule set.
 
 **What can’t be used is left out**, and the rest counts: a rule for a column that the table doesn’t have, or a setting for a rule that isn’t there yet. The answer to the change lists it with the reason, and so do the log and `rules show`. `stats().failing_rules` has the rule until then. A mistake in the YAML file is an error when the pipeline opens, unless the rule works with columns that the table had before: then another program has changed the table, and rows matter more than one rule. Open events of such a rule stay open, and it looks at the rows that come once it can be used.
+
+**A setting that can’t be used** isn’t replaced by the rule’s own limits: the rule doesn’t look at its series until the setting is corrected, and open events stay open. **A rule set that can’t be read**, because its file is damaged or a newer Timelake wrote it, ends nothing either. A pipeline that runs goes on with the version it knows, and one that starts leaves the rule set out, as if its files were gone: its rules and settings don’t apply until it can be read.
 
 **Where they are:** in `_timelake/ingest/<namespace>.<table>/<pipeline>/rule-sets/`, at the top of the lake. The credentials of the pipeline, and of whoever changes rules, have to allow reading, writing, listing, and deleting there. Dropping the table leaves its rule sets, and they count for a table that is created again under its name. If the table is gone for good, delete the folder by hand.
 
@@ -710,6 +713,8 @@ rule_engine:
 rule_engine:
   rule_sets: [north, south]
 ```
+
+**Only give the token to programs you trust.** A condition can use every SQL function, also one that makes a very long text, such as `repeat('x', 2000000000)`, and that takes memory [outside of the limits](https://github.com/polythings/timelake/issues/595).
 
 **Rule sets have no secrets.** They are stored in the lake, and `params` go into every event. So `${NAME}` is an error in rules and settings, also in the YAML file.
 

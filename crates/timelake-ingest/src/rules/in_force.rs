@@ -22,9 +22,10 @@ use super::located::widest;
 use super::missing::{Awaited, Missing, MissingData};
 use super::readings::ReadingRule;
 use super::select::{Index, names_with, parsed, rows_with};
-use super::sets::{Content, FILE, Sets, Wrong};
+use super::sets::{Content, FILE, Sets, Wrong, WrongSetting};
+use super::state::State;
 use super::telling::Telling;
-use super::variant::{Variant, Variants, Which, hash};
+use super::variant::{Setting, Variant, Variants, Which, hash};
 use crate::config::{Config, LateRows, LimitsConfig, RuleConfig, RuleKind, SettingConfig, WhileConfig};
 use crate::error::{Error, Result};
 use crate::stats::Counters;
@@ -209,8 +210,11 @@ fn in_order(sets: &Sets) -> impl Iterator<Item = (&str, &Content)> {
     file.into_iter().chain(others).map(|(name, stored)| (name.as_str(), &*stored.content))
 }
 
-/// Settings by the name of their rule, each with the name of its rule set.
-type Settings<'a> = HashMap<&'a str, Vec<(&'a str, &'a SettingConfig)>>;
+/// A setting, with the name of its rule set.
+type OfSet<'a> = (&'a str, Result<&'a SettingConfig, &'a WrongSetting>);
+
+/// Settings by the name of their rule.
+type Settings<'a> = HashMap<&'a str, Vec<OfSet<'a>>>;
 
 /// The settings in `sets`, and all that can't be read.
 fn readable(sets: &Sets) -> (Settings<'_>, Vec<LeftOut>) {
@@ -232,8 +236,12 @@ fn readable(sets: &Sets) -> (Settings<'_>, Vec<LeftOut>) {
         }
         for setting in &content.settings {
             match setting {
-                Ok(setting) => settings.entry(&setting.rule).or_default().push((set, setting)),
-                Err(Wrong { name, why }) => {
+                Ok(setting) => settings.entry(&setting.rule).or_default().push((set, Ok(setting))),
+                Err(setting) => {
+                    let Wrong { name, why } = &setting.wrong;
+                    if let Some(rule) = name {
+                        settings.entry(rule).or_default().push((set, Err(setting)));
+                    }
                     let what = name.as_ref().map_or("a setting".into(), |rule| format!("a setting of {rule:?}"));
                     leave_out(name.clone(), &what, why);
                 }
@@ -282,7 +290,8 @@ impl InForce {
             if owners.contains_key(rule) {
                 continue;
             }
-            left_out.extend(settings.iter().map(|(set, setting)| LeftOut {
+            let readable = settings.iter().filter_map(|(set, setting)| Some((set, setting.ok()?)));
+            left_out.extend(readable.map(|(set, setting)| LeftOut {
                 rule_set: (*set).into(),
                 rule: Some(setting.rule.clone()),
                 what: format!("the {}", setting.name()),
@@ -376,16 +385,57 @@ impl InForce {
         is_group: bool,
         about_missing: bool,
     ) -> Option<&Arc<Variant>> {
+        self.variants(which, is_group, about_missing)?.find(name, which.key.as_deref())
+    }
+
+    /// Whether a setting is for `which` of `name` that can't be used now, so that nobody can say more about it.
+    pub(super) fn is_unclear(&self, which: &Which, name: &str, is_group: bool, about_missing: bool) -> bool {
+        let variants = self.variants(which, is_group, about_missing);
+        variants.is_some_and(|variants| variants.is_unclear(name, which.key.as_deref()))
+    }
+
+    fn variants(&self, which: &Which, is_group: bool, about_missing: bool) -> Option<&Variants> {
         if which.is_while {
             return None;
         }
-        let variants = if about_missing {
+        if about_missing {
             let mut rules = self.missing.iter().flat_map(|missing| &missing.rules);
-            &rules.find(|rule| rule.name == which.rule && rule.per.is_some() == is_group)?.variants
-        } else {
-            &self.readings.iter().find(|rule| rule.name == which.rule && (rule.grouping > 0) == is_group)?.variants
+            return Some(&rules.find(|rule| rule.name == which.rule && rule.per.is_some() == is_group)?.variants);
+        }
+        let mut rules = self.readings.iter();
+        Some(&rules.find(|rule| rule.name == which.rule && (rule.grouping > 0) == is_group)?.variants)
+    }
+
+    /// Of the groups in `state`, those of which every series that is known is retired.
+    pub(super) fn retired_groups(&self, state: &State) -> HashSet<Arc<str>> {
+        let mut retired = HashSet::new();
+        if self.retired.is_empty() || state.groups.is_empty() {
+            return retired;
+        }
+        let is_wanted = |columns: &Vec<String>, name: &Map<String, Value>| name.keys().all(|key| columns.contains(key));
+        let groupings = self.groupings.iter().skip(1);
+        let groupings: Vec<Vec<String>> =
+            groupings.map(|keys| keys.iter().map(|key| self.schema.field(*key).name().clone()).collect()).collect();
+        let part = |name: &Map<String, Value>, columns: &[String]| -> Vec<Option<String>> {
+            columns.iter().map(|column| name.get(column).map(Value::to_string)).collect()
         };
-        variants.find(name, which.key.as_deref())
+        // Whether one of its series is looked at.
+        let mut groups: Vec<HashMap<Vec<Option<String>>, bool>> = vec![HashMap::new(); groupings.len()];
+        for name in state.series.keys() {
+            let (is_retired, name) = (self.is_retired(name), parsed(name));
+            for (columns, groups) in groupings.iter().zip(&mut groups) {
+                *groups.entry(part(&name, columns)).or_default() |= !is_retired;
+            }
+        }
+        for name in state.groups.keys() {
+            let values = parsed(name);
+            let of = groupings.iter().zip(&groups).filter(|(columns, _)| is_wanted(columns, &values));
+            let mut of = of.filter_map(|(columns, groups)| groups.get(&part(&values, columns)));
+            if of.next() == Some(&false) {
+                retired.insert(name.clone());
+            }
+        }
+        retired
     }
 }
 
@@ -403,7 +453,7 @@ struct Compiler<'a> {
 }
 
 /// A rule about missing data: its place, its rule set, its settings, and the columns that its conditions use.
-type AboutMissing<'a> = (usize, &'a str, &'a RuleConfig, &'a [(&'a str, &'a SettingConfig)], BTreeSet<String>);
+type AboutMissing<'a> = (usize, &'a str, &'a RuleConfig, &'a [OfSet<'a>], BTreeSet<String>);
 
 impl Compiler<'_> {
     fn leave_out_rule(
@@ -502,13 +552,14 @@ impl Compiler<'_> {
         Ok((per, self.condition("while.where", &only.filter)?, self.condition("while.when", &only.when)?))
     }
 
-    /// The rule for each series, with its `settings`.
+    /// The rule for each series, with its `settings`. Where one applies that can't be used, the rule doesn't look: its
+    /// own limits aren't those that somebody wants there.
     fn variants(
         &mut self,
         place: usize,
         of: &str,
         rule: &RuleConfig,
-        settings: &[(&str, &SettingConfig)],
+        settings: &[OfSet<'_>],
     ) -> Result<Variants, String> {
         let Source { max_age, limits, series_key, .. } = self.source;
         rule.check(*max_age, limits)?;
@@ -518,21 +569,35 @@ impl Compiler<'_> {
         let keys = self.source.widest(&self.names(rule)?.unwrap_or_else(|| series_key.clone()));
         let (mut variants, mut used, mut left_out) = (vec![], vec![], vec![]);
         for (set, setting) in settings {
+            let setting = match setting {
+                Ok(setting) => setting,
+                Err(WrongSetting { is_for: Some((key, groups)), .. }) => {
+                    variants.push(Setting { key: key.clone(), variant: None });
+                    used.push((*set, None, groups));
+                    continue;
+                }
+                Err(_) => return Err(format!("nobody can tell for what one of its settings in {set} is")),
+            };
             let variant = setting
                 .applied_to(rule, *max_age, limits)
                 .and_then(|rule| Variant::new(&rule, setting.key.as_deref(), place, settle));
             match variant {
                 Ok(variant) => {
                     let version = self.versions([of, *set]);
-                    variants.push(Arc::new(Variant { version, ..variant }));
-                    used.push((*set, *setting));
+                    let variant = Some(Arc::new(Variant { version, ..variant }));
+                    variants.push(Setting { key: setting.key.clone(), variant });
                 }
-                Err(why) => left_out.push((*set, *setting, why)),
+                Err(why) => {
+                    variants.push(Setting { key: setting.key.clone(), variant: None });
+                    left_out.push((*set, *setting, why));
+                }
             }
+            used.push((*set, Some(*setting), &setting.groups));
         }
-        let selectors = used.iter().enumerate().flat_map(|(of, (_, s))| s.groups.iter().map(move |g| (of, g)));
+        let selectors = used.iter().enumerate().flat_map(|(of, (.., groups))| groups.iter().map(move |g| (of, g)));
         let (index, wrong) = Index::new(selectors, &keys);
-        left_out.extend(wrong.into_iter().map(|(of, why)| (used[of].0, used[of].1, format!("for: {why}"))));
+        left_out
+            .extend(wrong.into_iter().filter_map(|(of, why)| Some((used[of].0, used[of].1?, format!("for: {why}")))));
         self.left_out.extend(left_out.into_iter().map(|(set, setting, reason)| LeftOut {
             rule_set: set.into(),
             rule: Some(rule.name.clone()),
@@ -540,11 +605,14 @@ impl Compiler<'_> {
             reason,
         }));
         let own = (!rule.settings_only).then_some(own);
+        let unusable: Vec<_> =
+            variants.iter().map(|setting| setting.variant.is_none().then_some(&setting.key)).collect();
+        let unusable = json!(unusable);
         let variants = Variants::new(own, variants, index);
-        let selectors: Vec<_> = used.iter().map(|(_, setting)| &setting.groups).collect();
+        let selectors: Vec<_> = used.iter().map(|(.., groups)| groups).collect();
         let made: Vec<_> =
             variants.all().map(|v| json!([v.which.key, v.enabled, v.made.limits, v.made.meaning])).collect();
-        self.made.insert(rule.name.clone(), hash(&json!([rule.settings_only, made, selectors])));
+        self.made.insert(rule.name.clone(), hash(&json!([rule.settings_only, made, selectors, unusable])));
         Ok(variants)
     }
 
@@ -554,7 +622,7 @@ impl Compiler<'_> {
         place: usize,
         set: &str,
         rule: &RuleConfig,
-        settings: &[(&str, &SettingConfig)],
+        settings: &[OfSet<'_>],
     ) -> Result<ReadingRule, String> {
         let maybe = |key: &str, sql: &Option<String>| sql.as_ref().map(|sql| self.condition(key, sql)).transpose();
         let (column, conditions) = match &rule.kind {
@@ -656,7 +724,7 @@ impl Compiler<'_> {
         place: usize,
         set: &str,
         rule: &RuleConfig,
-        settings: &[(&str, &SettingConfig)],
+        settings: &[OfSet<'_>],
     ) -> Result<MissingData, String> {
         let filter = self.filter(rule)?;
         let position = |name: &String| self.schema.index_of(name).map_err(|e| e.to_string());

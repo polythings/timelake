@@ -423,6 +423,31 @@ async fn a_batch_that_another_process_commits_meanwhile_is_looked_at_as_the_tabl
     assert_eq!((table.looked_up.load(Ordering::SeqCst), events_and_rows(&dir).await), (1, (1, 1)));
 }
 
+/// A process ends after its first append, and rows of a later one are in the table by the time that another process
+/// looks. They came after the first ones, so they say nothing about what was before.
+#[tokio::test]
+async fn the_first_append_comes_after_the_first_state() {
+    let dir = TempDir::new().unwrap();
+    let gated = "rules: [{name: hot, range: {column: value, max: 80}, \
+                 while: {per: [], where: \"device = 'switch'\", when: value = 1}}]\n";
+    let [one, two] = [("one", reading("a", 1, 90.0)), ("two", reading("switch", 2, 1.0))]
+        .map(|(id, reading)| ndjson(&[reading]).with_id(id));
+    let (pipeline, table) = open_faulty(&dir, gated, Fault::HangAfter).await;
+    let first = pipeline.push(one.clone()).unwrap();
+    reach(pipeline.clone(), table, first).await;
+    assert_eq!(newest_state(&dir, WHOLE), 1);
+    std::mem::forget(pipeline);
+    let mut other = config(&dir, "");
+    other.name = "q".into();
+    commit(&Pipeline::open(other).await.unwrap(), two.clone()).await;
+
+    let pipeline = Pipeline::open(config(&dir, gated)).await.unwrap();
+    for batch in [one, two, ndjson(&[reading("a", 3, 91.0)]).with_id("three")] {
+        commit(&pipeline, batch).await;
+    }
+    assert_eq!(events(&dir).await, ["3 raised hot a 3 91.0"]);
+}
+
 /// The processors make other rows of a batch when it comes again: they go by the clock, or the service has other ones
 /// since it was started again.
 #[tokio::test]

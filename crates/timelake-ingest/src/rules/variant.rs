@@ -104,18 +104,26 @@ impl Variant {
     }
 }
 
+/// The limits of a setting.
+#[derive(Debug)]
+pub(super) struct Setting {
+    pub key: Option<String>,
+    /// `None` if it can't be used.
+    pub variant: Option<Arc<Variant>>,
+}
+
 /// All that a rule is, for one series or another.
 #[derive(Debug)]
 pub(super) struct Variants {
     /// The rule with its own limits, unless it only applies with settings.
     own: Option<Arc<Variant>>,
-    settings: Vec<Arc<Variant>>,
+    settings: Vec<Setting>,
     /// Which of `settings` are for a series or group. They are in the order in which they count.
     index: Index,
 }
 
 impl Variants {
-    pub(super) fn new(own: Option<Arc<Variant>>, settings: Vec<Arc<Variant>>, index: Index) -> Self {
+    pub(super) fn new(own: Option<Arc<Variant>>, settings: Vec<Setting>, index: Index) -> Self {
         Self { own, settings, index }
     }
 
@@ -124,16 +132,28 @@ impl Variants {
         if self.index.is_empty() {
             return self.own.iter().collect();
         }
+        let best = self.closest(name);
+        let own = self.own.iter().filter(|_| !best.contains_key(&None));
+        let settings = best.values().filter_map(|setting| setting.variant.as_ref());
+        own.chain(settings).filter(|variant| variant.enabled).collect()
+    }
+
+    /// The settings that count for `name`, by their keys.
+    fn closest(&self, name: &str) -> BTreeMap<Option<&str>, &Setting> {
         let mut best: BTreeMap<Option<&str>, (Rank, usize)> = BTreeMap::new();
         let name = parsed(name);
         for (of, rank) in self.index.find(&name) {
-            let known = best.entry(self.settings[of].which.key.as_deref()).or_insert((rank, of));
+            let known = best.entry(self.settings[of].key.as_deref()).or_insert((rank, of));
             if (rank, std::cmp::Reverse(of)) > (known.0, std::cmp::Reverse(known.1)) {
                 *known = (rank, of);
             }
         }
-        let own = self.own.iter().filter(|_| !best.contains_key(&None));
-        own.chain(best.values().map(|(_, of)| &self.settings[*of])).filter(|variant| variant.enabled).collect()
+        best.into_iter().map(|(key, (_, of))| (key, &self.settings[of])).collect()
+    }
+
+    /// Whether the setting with this key that counts for `name` can't be used.
+    pub(super) fn is_unclear(&self, name: &str, key: Option<&str>) -> bool {
+        !self.index.is_empty() && self.closest(name).get(&key).is_some_and(|setting| setting.variant.is_none())
     }
 
     /// The one with this key, if it looks at `name`.
@@ -143,6 +163,6 @@ impl Variants {
 
     /// The rule with its own limits and all settings.
     pub(super) fn all(&self) -> impl Iterator<Item = &Arc<Variant>> {
-        self.own.iter().chain(&self.settings)
+        self.own.iter().chain(self.settings.iter().filter_map(|setting| setting.variant.as_ref()))
     }
 }

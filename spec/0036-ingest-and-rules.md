@@ -438,7 +438,9 @@ border: a row that isn't later than it doesn't count, and `stats().rule_skips` s
 `stats().rule_rows_forgotten` counts them. So an occurrence can be left out, if it is older than the 1,000
 newest, and none ever counts twice. A row that came while the condition of `while` wasn't true is remembered as one
 that doesn't count, since it could otherwise count when its batch is sent again after the condition has become true.
-It takes a place among the 1,000 like the others, and 16 bytes before compression. Remembering the ids of batches instead wouldn't do: not every batch has one, and a
+It takes 16 bytes before compression. At most 1,000 of these are remembered besides those that count, and they set no
+border: a real late row still counts, however long the condition wasn't true. So one that is sent again after 1,000
+more of them can count once. Remembering the ids of batches instead wouldn't do: not every batch has one, and a
 sender can cut the same rows differently the second time.
 
 **Which series a row is of** is decided as the table decides it. The state names a series by its key as JSON, which has
@@ -554,8 +556,15 @@ drops the table (D64):
   strict: a mistake in it is an error when the pipeline opens. Only what would work with a schema that the table had
   before is set aside, since another program has changed the table then. A rule that is set aside keeps its open
   incidents, and begins anew otherwise once it can be used.
+- **What can't be read ends nothing** (D69). A rule set whose newest file is damaged, or in the form of a newer Timelake,
+  is treated as one whose files are gone (D65): a process that runs goes on with the version that it knows, and one that
+  starts opens without it, so its settings don't apply there. If another process can read the newer version and has stored a state with it, those that
+  can't leave the rule set to it. A single setting that can't be read or used takes the place it has all the same:
+  the rule doesn't look at its series, whose incidents stay open. The rule's own limits aren't what somebody wants
+  there. If nobody can tell which series the setting is for, that goes for all of the rule. A key of a rule set that a
+  process doesn't know is reported, and the rest counts.
 - **Known and retired series.** `never_sent` counts from when a sweep first saw a series in `series`. A retired one has
-  no events, and its open incidents end.
+  no events, and its open incidents end. Once all known series of a group are retired, so does the group's.
 
 **What a change does.** The state has two hashes for what each rule and setting remembers: one of the limits and times
 that it was made with, and one of the rest that matters. It also has the numbers of the rule sets, and a hash for each
@@ -570,6 +579,9 @@ row:
 3. The newest row of each known series is judged by the rules that changed or are new, going by the last-value index.
    A row that the state doesn't know yet is left to the look that brings it. For `rate_of_change` it is only the row
    to compare with.
+   If no rule looked at rows before, the state knows no series. The newest rows are then taken as seen, so they are judged
+   and later ones are compared with them. That needs a process that runs and whose source has no parts: nothing in the
+   table says through which part a row came, so with parts, a series is judged from its next row on.
 
 The events of all this have the `reason` `change`, and the time of the clock: they are about the change, not about a
 row. That includes what `min_interval` holds for a rule that is gone: nobody waits for the interval any more. **A rule that was away begins anew** if anybody looked meanwhile, since each look with other versions does this
@@ -580,7 +592,10 @@ it. Each row of the rule goes by those that arrived before it, so it doesn't mat
 doesn't know at a change comes from the table, but not from the rows of the commits that are looked at next, which it has
 already. If the newest row of the other series is one of those, the last one that the rules have seen is read by its
 time. Of a series that they have never seen, there is no such time: what its condition was before stays unknown until
-the first of these rows. The same goes for the very first look of a pipeline. If nobody knows whether the condition is true, a row raises and clears
+the first of these rows.
+
+The first rows of a pipeline are in the table before the first look. So before it appends them, the pipeline stores a
+first state for their part, with what the table says then (D68). If nobody knows whether the condition is true, a row raises and clears
 nothing, and a run that isn't an incident yet begins anew. That is so before the first row of the other series, after a
 commit that the rule goes on without, and if the other series comes through another part of the source, whose rows this
 state doesn't see.
@@ -736,6 +751,9 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 | D64 | Rule sets are in `<warehouse>/_timelake/ingest/<namespace>.<table>/<pipeline>/rule-sets/`, by the names of the table and the pipeline. People write them, and nothing can make them again, so they stay if somebody drops the table, and count for one that is created under its name. What the rules remember stays in the table's folder, under its id. One folder `_timelake/` is for everything of Timelake's own that isn't a table's, and namespaces that begin with `_` can't have tables ([spec 3](0003-object-store-catalog.md)). Alternatives: in the table's folder, with or without its id, where dropping it deletes them; only in the YAML file, so that every change is a restart | Accepted |
 | D65 | If the files of a rule set are gone, a pipeline that runs keeps it as it was, and one that starts opens without it. What is remembered of its rules stays, and it is one of `stats().failing_rules`, until the files are back or somebody stores the rule set again, also as an empty one. `rule_engine.rule_sets` names those that have to be there when a pipeline opens. Alternatives: take it for a rule set that was taken away, which clears every open incident; stop, so that no rows are stored; or keep the content in the state, which every commit would write again with all settings | Accepted |
 | D66 | An event says which version of a rule set its rule comes from (`rule_version`, such as `north/v3`), and which one its setting. It is null for the YAML file, which has no version that people know. After a change, an event for older rows has the new version, since that decided it. Alternative: a hash of the rule, which is the same everywhere and says nothing to people | Accepted |
+| D67 | `part` belongs to the series key of the events table and to the ids of events. Each part has a state of its own, and `missing_data` has one beside the others, so two of them can tell of one rule, group, and time: a group whose series come through two parts, or a rule that has become one of another kind. Alternative: a new state takes over the time of the last event, which another process can still write while it is read | Accepted |
+| D68 | Before the first rows of a part are appended, its first state is stored, if a rule has `while`. If the pipeline ends before the rules have looked, its own rows are then no news from before. That is one PUT for each part, once. Alternative: take the condition as unknown at each first look, which would lose what the table knows from other writers | Accepted |
+| D69 | A rule set or a setting that can't be read ends nothing, and the rule's own limits don't replace those of a setting that can't be used. Alternative: go by the rest, which raises and clears by limits that nobody wanted | Accepted |
 
 - **Commit every 10 s by default**, not the 60 s first planned: a sender waits for the commit, and HTTP clients give up
   after about 30 s. It costs six times the commits; `buffer.max_age` changes it.
@@ -759,6 +777,9 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - [#486](https://github.com/polythings/timelake/issues/486) Rules: rows of other writers, and several tables
 - [#490](https://github.com/polythings/timelake/issues/490) Rules: store only what changed of the state
 - [#488](https://github.com/polythings/timelake/issues/488) Rules: show what they wait for, over HTTP, in the command line, and as metrics
+- [#593](https://github.com/polythings/timelake/issues/593) Rules: processes with different buffer.max_age raise and clear events in turns
+- [#594](https://github.com/polythings/timelake/issues/594) Rules: notice a rule set whose files were deleted by hand and stored again
+- [#595](https://github.com/polythings/timelake/issues/595) Rules: a condition in SQL can take all memory
 
 ## History
 
@@ -801,3 +822,5 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
   and D64 to D66
 - 2026-12-25: rows of a lost commit whose times nobody knows can be up to an hour ahead of it, and a commit that comes
   again is recorded once (review of #573)
+- 2026-12-25: after the review of #577: `while` at a change, events that are held, rows sent again, what can't be read,
+  and the first rule that looks at rows; D67 to D69

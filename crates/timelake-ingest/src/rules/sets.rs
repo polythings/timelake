@@ -50,7 +50,7 @@ pub(super) type Sets = BTreeMap<String, Stored>;
 #[derive(Debug, Default)]
 pub(super) struct Content {
     pub rules: Vec<Result<RuleConfig, Wrong>>,
-    pub settings: Vec<Result<SettingConfig, Wrong>>,
+    pub settings: Vec<Result<SettingConfig, WrongSetting>>,
     pub series: Vec<Result<Map<String, Value>, Wrong>>,
     pub retired: Vec<Result<Selector, Wrong>>,
     /// The keys that this Timelake doesn't know: a newer one can have stored it.
@@ -65,6 +65,15 @@ pub(super) struct Wrong {
     /// Its name, if it has one.
     pub name: Option<String>,
     pub why: String,
+}
+
+/// A setting that can't be read.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct WrongSetting {
+    /// With the name of its rule.
+    pub wrong: Wrong,
+    /// Its key, and the series or groups that it is for, if these can be read.
+    pub is_for: Option<(Option<String>, Vec<Selector>)>,
 }
 
 /// A rule set as it is stored, before anybody knows whether its pieces can be read.
@@ -96,10 +105,21 @@ impl Content {
             };
             all.into_iter().map(one).collect()
         }
+        let setting = |value: Value| {
+            #[derive(Deserialize)]
+            struct IsFor {
+                key: Option<String>,
+                #[serde(rename = "for")]
+                groups: Vec<Selector>,
+            }
+            let is_for = IsFor::deserialize(&value).ok().map(|IsFor { key, groups }| (key, groups));
+            let one = each(vec![value], "rule").pop()?;
+            Some(one.map_err(|wrong| WrongSetting { wrong, is_for }))
+        };
         match serde_json::from_slice::<Raw>(file) {
             Ok(Raw { rules, settings, series, retired, others }) => Self {
                 rules: each(rules, "name"),
-                settings: each(settings, "rule"),
+                settings: settings.into_iter().filter_map(setting).collect(),
                 series: each(series, ""),
                 retired: each(retired, ""),
                 unknown: others.into_keys().collect(),
@@ -131,6 +151,21 @@ pub(super) fn check_name(name: &str) -> Result<()> {
         "a rule set's name has 1 to {MAX_NAME} letters, digits, `.`, `_`, and `-`, and begins with a letter or a digit; \
          got {name:?}"
     )))
+}
+
+/// Why nothing of a rule set can be read, by its name, and the number of its newest file.
+pub(super) type Unreadable = BTreeMap<String, (u64, String)>;
+
+/// Those of `sets` that can be read, and the others.
+pub(super) fn split(sets: Sets) -> (Sets, Unreadable) {
+    let mut unreadable = Unreadable::new();
+    let mut readable = sets;
+    readable.retain(|name, stored| {
+        let why = stored.content.unreadable.as_ref();
+        unreadable.extend(why.map(|why| (name.clone(), (stored.number, why.clone()))));
+        why.is_none()
+    });
+    (readable, unreadable)
 }
 
 impl SetStore {

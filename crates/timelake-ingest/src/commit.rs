@@ -2,7 +2,7 @@
 //! acknowledgements. A crash between any two of these leaves batches unacknowledged, never
 //! acknowledged and missing.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -149,11 +149,27 @@ impl Committer {
         add(&self.counters.ignored, batches.iter().map(|b| b.outcome.ignored).sum());
 
         let (with_rows, without): (Vec<_>, Vec<_>) = batches.into_iter().partition(|b| b.outcome.rows > 0);
+        self.prepare(&with_rows).await?;
         let mut committed = self.with_rows_before(without).await?;
         let appended = self.append_all(self.groups(&flush, with_rows), &mut committed).await;
         // What is in the table is looked at and acknowledged, also if nothing can follow it.
         self.watch(committed).await?;
         appended
+    }
+
+    /// Lets the rules store what was before the rows of `batches`, if nobody has yet.
+    async fn prepare(&self, batches: &[Ready]) -> Result<(), String> {
+        let Some(rules) = self.steps.current().rules.clone() else { return Ok(()) };
+        let parts: BTreeSet<Arc<str>> =
+            batches.iter().map(|batch| batch.origin.partition.as_deref().unwrap_or(WHOLE).into()).collect();
+        for part in parts.into_iter().filter(|part| rules.is_unprepared(part)) {
+            self.persist("store what the rules know before the first rows", || {
+                let (rules, part) = (rules.clone(), part.clone());
+                async move { rules.prepare(&part).await }
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     /// Acknowledges `batches`, of which no rows are left. Returns those that the table has rows of: the processors

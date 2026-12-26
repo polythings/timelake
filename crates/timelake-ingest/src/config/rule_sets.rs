@@ -1,7 +1,8 @@
 //! Rule sets: rules, settings of rules for some of the series, and what is known of the series. They are stored in the
 //! lake, where a program can replace them while pipelines run (spec 36).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -38,13 +39,18 @@ pub struct RuleEngineConfig {
 }
 
 impl RuleEngineConfig {
-    pub(super) fn validate(&self) -> Result<()> {
-        match &self.http {
-            Some(http) if http.token.expose().is_empty() => {
-                Err(Error::config("rule_engine.http.token: must not be empty"))
-            }
-            _ => Ok(()),
+    /// `data_tokens` are those of the inputs.
+    pub(super) fn validate<'a>(&self, mut data_tokens: impl Iterator<Item = &'a Secret>) -> Result<()> {
+        let Some(RuleHttpConfig { token, .. }) = &self.http else { return Ok(()) };
+        if token.expose().trim().is_empty() {
+            return Err(Error::config("rule_engine.http.token: must not be blank"));
         }
+        if data_tokens.any(|data| data.expose() == token.expose()) {
+            return Err(Error::config(
+                "rule_engine.http.token: must not be the token of an input, or whoever sends data could change rules",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -329,26 +335,25 @@ impl RuleSet {
             .retain(|setting| !remove.settings.iter().any(|id| setting.is(&id.rule, id.key.as_deref(), &id.groups)));
         self.series.retain(|one| !remove.series.contains(one));
         self.retired.retain(|one| !remove.retired.contains(one));
-        for rule in rules {
-            match self.rules.iter_mut().find(|known| known.name == rule.name) {
-                Some(known) => *known = rule,
-                None => self.rules.push(rule),
-            }
-        }
-        for new in settings {
-            match self.settings.iter_mut().find(|known| known.is(&new.rule, new.key.as_deref(), &new.groups)) {
-                Some(known) => *known = new,
-                None => self.settings.push(new),
-            }
-        }
-        for new in series {
-            if !self.series.contains(&new) {
-                self.series.push(new);
-            }
-        }
-        for new in retired {
-            if !self.retired.contains(&new) {
-                self.retired.push(new);
+        put(&mut self.rules, rules, |rule| rule.name.clone());
+        put(&mut self.settings, settings, SettingConfig::name);
+        put(&mut self.series, series, |one| serde_json::to_string(one).unwrap_or_default());
+        put(&mut self.retired, retired, |one| serde_json::to_string(one).unwrap_or_default());
+    }
+}
+
+/// Puts each of `new` in the place of the one in `all` with the same name, or behind them.
+fn put<T>(all: &mut Vec<T>, new: Vec<T>, name: impl Fn(&T) -> String) {
+    if new.is_empty() {
+        return;
+    }
+    let mut places: HashMap<String, usize> = all.iter().enumerate().map(|(place, one)| (name(one), place)).collect();
+    for one in new {
+        match places.entry(name(&one)) {
+            Entry::Occupied(place) => all[*place.get()] = one,
+            Entry::Vacant(place) => {
+                place.insert(all.len());
+                all.push(one);
             }
         }
     }

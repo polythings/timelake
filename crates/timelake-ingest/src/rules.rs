@@ -31,9 +31,9 @@ mod telling;
 mod variant;
 mod waits;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -53,7 +53,7 @@ use self::located::Located;
 use self::missing::{Missing, Silent};
 use self::readings::{AGAIN, Commit, Found, ReadingRule};
 pub(crate) use self::sets::whole;
-use self::sets::{FILE, SetStore, Sets, check_name};
+use self::sets::{FILE, SetStore, Sets, Unreadable, check_name, split};
 pub(crate) use self::skipped::Otherwise;
 use self::state::{Forgotten, State, Whole};
 use crate::config::{Config, RuleSet};
@@ -84,6 +84,12 @@ pub(crate) struct Rules {
     in_force: RwLock<Arc<InForce>>,
     /// The rule sets that were there and are gone, without anybody having stored an empty one.
     lost_sets: Mutex<BTreeMap<String, u64>>,
+    /// Those whose newest file can't be read. Each is lost as well, but for that of the YAML file.
+    unreadable: Mutex<Unreadable>,
+    /// Whether the first rule that looks at rows has come since this was opened.
+    has_begun: AtomicBool,
+    /// Whether this process has seen rows of a source without parts, and of one with parts.
+    has_seen: [AtomicBool; 2],
     /// Held by whoever reads the rule sets.
     reloading: tokio::sync::Mutex<()>,
     /// How often [`Self::in_force`] has become another one.
@@ -95,6 +101,8 @@ pub(crate) struct Rules {
     due: Mutex<HashMap<String, i64>>,
     /// For each of these parts, the number of the state that this is about.
     looked_at: Mutex<HashMap<String, u64>>,
+    /// The parts that have a state from before this process added rows of theirs to the table.
+    prepared: Mutex<HashSet<String>>,
     /// Since when this process has done what it is time for (µs). Rows that were waiting for that get some time to
     /// arrive. `i64::MIN` before.
     from: AtomicI64,
@@ -166,14 +174,13 @@ impl Rules {
         let own = config.rule_set();
         let look_every = config.rule_engine.look_every;
         let store = SetStore::of(table, &config.name)?;
-        let known = store.load(&Sets::new()).await?;
+        let (known, unreadable) = split(store.load(&Sets::new()).await?);
         if let Some(name) = config.rule_engine.rule_sets.iter().find(|name| !known.contains_key(*name))
             && opening == Opening::First
         {
-            return Err(Error::config(format!(
-                "rule_engine.rule_sets: there is no rule set {name:?} in {}",
-                store.uri()
-            )));
+            let why =
+                unreadable.get(name).map_or("there is no rule set".into(), |(_, why)| format!("{why}: the rule set"));
+            return Err(Error::config(format!("rule_engine.rule_sets: {why} {name:?} in {}", store.uri())));
         }
         let is_wanted = opening == Opening::Beside
             || !own.is_empty()
@@ -181,7 +188,7 @@ impl Rules {
             || look_every.is_some_and(|every| !every.is_zero())
             || config.rule_engine.http.is_some();
         // Those that have rules look at the states anyway.
-        let lost = if is_wanted && opening != Opening::Beside {
+        let mut lost = if is_wanted && opening != Opening::Beside {
             BTreeMap::new()
         } else {
             let wholes = Journal::wholes(table, &config.name).await?;
@@ -195,6 +202,7 @@ impl Rules {
             }
             lost
         };
+        lost.extend(unreadable.iter().filter(|(name, _)| *name != FILE).map(|(name, (last, _))| (name.clone(), *last)));
         if !is_wanted && lost.is_empty() {
             counters.failing_rules(BTreeMap::new());
             return Ok(None);
@@ -207,7 +215,7 @@ impl Rules {
         let events = Events::new(lake.clone(), events, &config.name, table.name(), &source.key_fields())?;
         let stores = match opening {
             Opening::First => !own.is_empty() || known.contains_key(FILE),
-            Opening::Again => !own.is_empty() && !known.contains_key(FILE),
+            Opening::Again => !own.is_empty() && !known.contains_key(FILE) && !unreadable.contains_key(FILE),
             Opening::Beside => false,
         };
         if stores {
@@ -224,7 +232,12 @@ impl Rules {
             }
             store.change(FILE, None, |_| Ok(own.clone())).await?;
         }
-        let in_force = InForce::new(&source, store.load(&known).await?, counters.clone());
+        let (mut sets, unreadable) = split(store.load(&known).await?);
+        if let Some((number, _)) = unreadable.get(FILE) {
+            sets.insert(FILE.into(), sets::Stored { number: *number, ..sets::Stored::of(&own)? });
+        }
+        lost.retain(|name, _| !sets.contains_key(name));
+        let in_force = InForce::new(&source, sets, counters.clone());
         let rules = Self {
             lake: lake.clone(),
             journal: Journal::of(table, &config.name, events.log(), counters.clone())?,
@@ -233,11 +246,15 @@ impl Rules {
             store,
             in_force: RwLock::new(Arc::new(in_force)),
             lost_sets: Mutex::new(lost),
+            unreadable: Mutex::new(unreadable),
+            has_begun: AtomicBool::default(),
+            has_seen: Default::default(),
             reloading: tokio::sync::Mutex::default(),
             changes: AtomicU64::new(0),
             look_every: Some(look_every.unwrap_or(LOOK_EVERY)).filter(|every| !every.is_zero()),
             due: Mutex::default(),
             looked_at: Mutex::default(),
+            prepared: Mutex::default(),
             from: AtomicI64::new(i64::MIN),
             seen: Mutex::default(),
             tried: Mutex::default(),
@@ -265,6 +282,13 @@ impl Rules {
             in_force.left_out.iter().filter(|one| one.rule_set == FILE).cloned().collect()
         };
         let mut wrong = of_file(in_force);
+        if !wrong.is_empty() {
+            // A setting in another rule set can stop a rule of the file. That is no mistake of the file.
+            let mut sets = in_force.sets.clone();
+            sets.retain(|name, _| name == FILE);
+            let alone = of_file(&InForce::new(source, sets, in_force.counters.clone()));
+            wrong.retain(|one| alone.iter().any(|other| (&other.rule, &other.what) == (&one.rule, &one.what)));
+        }
         for schema in if wrong.is_empty() { vec![] } else { table.earlier_schemas()? } {
             let Some(before) = source.with_schema(schema) else { continue };
             let before = of_file(&InForce::new(&before, in_force.sets.clone(), in_force.counters.clone()));
@@ -288,18 +312,26 @@ impl Rules {
     pub(crate) async fn reload(&self) -> Result<bool, AppendError> {
         let _alone = self.reloading.lock().await;
         let known = self.in_force();
-        let mut sets = self.store.load(&known.sets).await?;
+        let (mut sets, unreadable) = split(self.store.load(&known.sets).await?);
+        if let Some((number, _)) = unreadable.get(FILE) {
+            let content = known.sets.get(FILE).map_or_default(|file| file.content.clone());
+            sets.insert(FILE.into(), sets::Stored { number: *number, content });
+        }
         let is_news = {
             let mut lost = lock(&self.lost_sets);
             let before = lost.clone();
             lost.retain(|name, _| !sets.contains_key(name));
+            for (name, (number, _)) in unreadable.iter().filter(|(name, _)| *name != FILE) {
+                lost.insert(name.clone(), *number);
+            }
             for (name, stored) in &known.sets {
                 if !sets.contains_key(name) {
-                    lost.insert(name.clone(), stored.number);
+                    lost.entry(name.clone()).or_insert(stored.number);
                     sets.insert(name.clone(), stored.clone());
                 }
             }
-            *lost != before
+            let before = (before, std::mem::replace(&mut *lock(&self.unreadable), unreadable.clone()));
+            before != (lost.clone(), unreadable)
         };
         let numbers = |sets: &Sets| sets.iter().map(|(name, set)| (name.clone(), set.number)).collect::<Vec<_>>();
         if numbers(&sets) == numbers(&known.sets) {
@@ -315,13 +347,35 @@ impl Rules {
                 e => AppendError::from(timelake::Error::Invalid(e.to_string())),
             })?;
         }
+        if known.readings.is_empty() && !new.readings.is_empty() {
+            self.has_begun.store(true, Ordering::SeqCst);
+        }
+        self.go_by(new);
+        Ok(true)
+    }
+
+    /// Leaves out the rule sets that somebody else knows a newer version of, as the numbers in `newer` say, if this
+    /// process can't read that. Their rules would be undone by one process and done again by the other.
+    async fn step_back(&self, newer: &BTreeMap<String, u64>) {
+        let _alone = self.reloading.lock().await;
+        let known = self.in_force();
+        let mut sets = known.sets.clone();
+        {
+            let lost = lock(&self.lost_sets);
+            sets.retain(|name, stored| !lost.contains_key(name) || newer.get(name).is_none_or(|n| *n <= stored.number));
+        }
+        if sets.len() < known.sets.len() {
+            self.go_by(InForce::new(&self.source, sets, self.counters.clone()));
+        }
+    }
+
+    fn go_by(&self, new: InForce) {
         *self.in_force.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(new);
         // What a rule failed on may be fine for it now.
         lock(&self.tried).clear();
         self.changes.fetch_add(1, Ordering::SeqCst);
         tracing::info!(pipeline = %self.counters.pipeline, "the rules have changed");
         self.report();
-        Ok(true)
     }
 
     /// Says which rules and rule sets don't do all of their work, and why.
@@ -357,12 +411,18 @@ impl Rules {
     }
 
     pub(crate) fn left_out(&self) -> Vec<LeftOut> {
-        let lost = lock(&self.lost_sets).clone();
-        let lost = lost.into_keys().map(|rule_set| LeftOut {
-            rule_set,
-            rule: None,
-            what: "all of it".into(),
-            reason: "its files are gone. What its rules remember waits for them, or for an empty rule set".into(),
+        let unreadable = lock(&self.unreadable).clone();
+        let mut lost: BTreeSet<String> = lock(&self.lost_sets).keys().cloned().collect();
+        lost.extend(unreadable.keys().cloned());
+        let lost = lost.into_iter().map(|rule_set| {
+            let reason = match unreadable.get(&rule_set) {
+                Some((number, why)) => format!(
+                    "its version {number} can't be read: {why}. Until there is another one, a process goes on with the \
+                     version that it knows, and what is open stays open"
+                ),
+                None => "its files are gone. What its rules remember waits for them, or for an empty rule set".into(),
+            };
+            LeftOut { rule_set, rule: None, what: "all of it".into(), reason }
         });
         lost.chain(self.in_force().left_out.iter().cloned()).collect()
     }
@@ -421,6 +481,7 @@ impl Rules {
         rows: &[RecordBatch],
         batches: &[Arc<str>],
     ) -> Result<bool, AppendError> {
+        self.has_seen[usize::from(part != WHOLE)].store(true, Ordering::SeqCst);
         if !self.look_at_rows() {
             return Ok(false);
         }
@@ -460,6 +521,7 @@ impl Rules {
         if self.in_force().is_behind(&known.state.whole, &lost) {
             // Whoever stored the state knows a newer version of a rule set, or one whose files are gone since.
             self.reload().await?;
+            self.step_back(&known.state.whole.rule_sets).await;
         }
         let in_force = self.in_force();
         let lost: Vec<_> =
@@ -478,25 +540,34 @@ impl Rules {
         }
         let before = known.state.whole.clone();
         let mut found = Found::default();
+        // The rows of parts say themselves where they belong, and only the next ones do.
+        let has_seen = || self.has_seen.each_ref().map(|seen| seen.load(Ordering::SeqCst)) == [true, false];
+        let begins = part == WHOLE
+            && self.has_begun.load(Ordering::SeqCst)
+            && has_seen()
+            && !in_force.readings.iter().any(|rule| before.made.contains_key(&*rule.name));
         if in_force.differs_from(&before) {
             if known.state == State::default() {
                 // Nobody has looked at anything. That alone is no reason to store something.
                 in_force.sign(&mut known.state, part == MISSING);
                 let before = known.state.whole.clone();
-                let gated: Vec<_> = in_force.readings.iter().filter(|rule| rule.only_while.is_some()).collect();
+                let first: Vec<_> =
+                    in_force.readings.iter().filter(|rule| begins || rule.only_while.is_some()).collect();
                 // The first rows can be in the table before anybody looks at them, and the clock knows nothing of them.
-                if part != MISSING && !gated.is_empty() && !to_come.is_empty() {
+                if part != MISSING && !first.is_empty() && (begins || !to_come.is_empty()) {
                     let state = &mut known.state;
-                    Box::pin(self.look_at_newest(&in_force, &gated, (part, to_come), state, now, &mut found)).await?;
+                    let newest = (part, to_come, begins);
+                    Box::pin(self.look_at_newest(&in_force, &first, newest, state, now, &mut found)).await?;
                 }
-                drop(gated);
+                drop(first);
                 return Ok(Read { known, in_force, before, found });
             }
             in_force.end_what_is_gone(&mut known.state, part == MISSING, now, &mut found.events);
             let changed = in_force.changed(&before);
             if part != MISSING && !changed.is_empty() {
                 let state = &mut known.state;
-                Box::pin(self.look_at_newest(&in_force, &changed, (part, to_come), state, now, &mut found)).await?;
+                let newest = (part, to_come, begins);
+                Box::pin(self.look_at_newest(&in_force, &changed, newest, state, now, &mut found)).await?;
             }
             drop(changed);
             in_force.sign(&mut known.state, part == MISSING);
@@ -505,13 +576,47 @@ impl Rules {
         Ok(Read { known, in_force, before, found })
     }
 
-    /// Looks at the newest row of each series with the rules `changed`. It is a query, whose future is large, and a look
+    /// Whether [`Self::prepare`] has something to do for `part`.
+    pub(crate) fn is_unprepared(&self, part: &str) -> bool {
+        self.in_force().readings.iter().any(|rule| rule.only_while.is_some()) && !lock(&self.prepared).contains(part)
+    }
+
+    /// Stores a first state of `part` if it has none. That comes before the first rows of this pipeline are in the
+    /// table: if it ended after it had added them, nobody could tell them from what was there before, and the
+    /// conditions of `while` are about that.
+    pub(crate) async fn prepare(&self, part: &str) -> Result<(), AppendError> {
+        let mut refused = 0;
+        loop {
+            let mut known = self.journal.read(part).await?;
+            if known.state != State::default() {
+                self.journal.keep(part, known);
+                break;
+            }
+            let (in_force, mut found) = (self.in_force(), Found::default());
+            in_force.sign(&mut known.state, false);
+            let gated: Vec<_> = in_force.readings.iter().filter(|rule| rule.only_while.is_some()).collect();
+            let (now, state) = (Utc::now().timestamp_micros(), &mut known.state);
+            Box::pin(self.look_at_newest(&in_force, &gated, (part, &[], false), state, now, &mut found)).await?;
+            drop(gated);
+            let events = self.finish(&in_force, part, &mut known.state, &mut found).map_err(timelake::Error::from)?;
+            if self.journal.write(part, known, events).await? {
+                self.publish(part).await?;
+                break;
+            }
+            again(part, &mut refused).await?;
+        }
+        lock(&self.prepared).insert(part.into());
+        Ok(())
+    }
+
+    /// Looks at the newest row of each series with the rules `changed`. If no rule was there when these rows came, it
+    /// `begins` with them. It is a query, whose future is large, and a look
     /// is seldom one after a change: so it is boxed there.
     async fn look_at_newest(
         &self,
         in_force: &InForce,
         changed: &[&ReadingRule],
-        (part, to_come): (&str, &[RecordBatch]),
+        (part, to_come, begins): (&str, &[RecordBatch], bool),
         state: &mut State,
         now: i64,
         found: &mut Found,
@@ -524,6 +629,11 @@ impl Rules {
         let session = Session::new(self.lake.clone());
         let newest = session.latest(self.source.name.clone()).await?;
         let newest = newest.collect().await.map_err(timelake::Error::from)?;
+        if begins {
+            found.changed = true;
+            let begun = guarded(|| in_force.begin_with(&newest, to_come, state, now));
+            begun.map_err(timelake::Error::Invalid)?;
+        }
         // What fails here fails below, too.
         let wanted = guarded(|| in_force.before_the_newest(changed, &newest, state, now)).unwrap_or_default();
         let mut before = vec![];
@@ -846,6 +956,9 @@ impl Rules {
         let (mut parts, rows) = self.journal.list().await?;
         parts.remove(MISSING);
         lock(&self.seen).retain(|part, _| parts.contains_key(part));
+        if !parts.contains_key(WHOLE) && self.has_begun.load(Ordering::SeqCst) {
+            self.look_at_clock(WHOLE, i64::MIN).await?;
+        }
         for (part, newest) in parts {
             let before = lock(&self.seen).insert(part.clone(), Seen { newest, looked: false });
             let before = before.filter(|before| before.newest == newest);
@@ -954,8 +1067,13 @@ impl Rules {
                 continue;
             };
             let newest = missing.newest(&Session::new(self.lake.clone()), &self.source.name).await?;
+            let all = newest.clone();
             let newest = without_retired(&in_force, missing, newest).map_err(timelake::Error::from)?;
             let state = (known.state.series.clone(), known.state.groups.clone());
+            if !in_force.retired.is_empty() {
+                let ended = missing.end_retired_groups([&all, &newest], &mut known.state, now);
+                found.events.extend(ended.map_err(timelake::Error::from)?);
+            }
             let silent = missing.look_at(&newest, &mut known.state, from, Utc::now().timestamp_micros());
             let Silent { events: more, unclear, unwatched, failed } = silent.map_err(timelake::Error::from)?;
             let events = std::mem::take(&mut found.events).into_iter().chain(more).collect();

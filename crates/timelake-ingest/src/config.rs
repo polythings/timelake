@@ -659,7 +659,10 @@ impl Config {
             return Err(Error::config("outputs.events.table: must not be the output table or the dead-letter table"));
         }
         rules::validate(&self.rules, self.buffer.max_age, &self.limits)?;
-        self.rule_engine.validate()?;
+        self.rule_engine.validate(self.inputs.iter().filter_map(|input| match input {
+            InputConfig::Http(http) => http.token.as_ref(),
+            InputConfig::Push(_) => None,
+        }))?;
         self.rule_set().check()?;
         for setting in &self.rule_engine.settings {
             if let Some(rule) = self.rules.iter().find(|rule| rule.name == setting.rule) {
@@ -991,6 +994,21 @@ limits: {max_held_bytes: 134217728}
             assert!(error.contains(named) && error.contains("web"), "{more}: {error}");
         }
         assert!(http(", ack_timeout: 11s").is_ok());
+    }
+
+    #[test]
+    fn whoever_changes_rules_needs_a_token_of_their_own() {
+        let config = |token: &str| {
+            let inputs = "[{type: http, name: web, token: data}, {type: http, name: other, listen: '[::1]:80'}]";
+            let http = format!("{{http: {{token: {token}}}}}");
+            let text = format!("name: p\noutputs: {{table: {{name: iot.r}}}}\ninputs: {inputs}\nrule_engine: {http}");
+            Config::from_yaml_with(&text, vars).map(drop).map_err(|e| e.to_string())
+        };
+        assert_eq!(config("rules"), Ok(()));
+        for (token, why) in [("''", "blank"), ("' '", "blank"), ("data", "token of an input")] {
+            let error = config(token).unwrap_err();
+            assert!(error.contains("rule_engine.http.token") && error.contains(why), "{token}: {error}");
+        }
     }
 
     #[test]

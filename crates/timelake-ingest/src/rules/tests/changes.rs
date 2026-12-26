@@ -768,3 +768,243 @@ async fn a_key_of_a_rule_set_that_nobody_knows_is_left_out_and_reported() {
     one.commit(&[row(1, "a", 10.0)]).await;
     assert_eq!(one.new_events(), ["low x/a raised rows"]);
 }
+
+/// Two states of a pipeline know nothing of each other, and `missing_data` has one of its own. So a rule that becomes one
+/// of another kind can have an event at the time of an earlier one.
+#[tokio::test]
+async fn a_rule_of_another_kind_replaces_no_event_of_the_one_before() {
+    let mut one = Alone::new(HIGH).await;
+    one.set(json!({"rules": [{"name": "r", "missing_data": {"after": "1h"}}]})).await;
+    one.commit(&[row(10, "a", 0.0)]).await;
+    one.settle().await;
+    let r = |kind: &str, limits: serde_json::Value| json!({"rules": [{"name": "r", kind: limits}]});
+    one.set(r("range", json!({"column": "value", "max": 50}))).await;
+    one.commit(&[row(3_610, "a", 60.0)]).await;
+    let mut raised = one.log.lines();
+    raised.retain(|line| line.contains(" raised "));
+    // The log refuses two events with one key and time, or with one id.
+    assert_eq!(raised.len(), 2, "{raised:?}");
+    assert!(raised.iter().all(|line| line.starts_with("3610 raised x/a")), "{raised:?}");
+}
+
+/// If a pipeline ends after its first commits and before it has stored what the rules found, their rows aren't taken
+/// for what was there before.
+#[tokio::test]
+async fn the_first_commits_of_a_process_that_ended_are_not_what_was_before() {
+    for is_there_before in [false, true] {
+        let one = Alone::new(GATED).await;
+        let append = async |id: &str, rows: &[Row]| {
+            let rows = one.kind.rows(rows);
+            let options = AppendOptions { batch_id: Some(id.into()), ..AppendOptions::default() };
+            one.kind.table.append(&rows, options).await.unwrap();
+            rows
+        };
+        if is_there_before {
+            append("other", &[row(1, "switch", 1.0)]).await;
+        }
+        assert!(one.kind.rules.is_unprepared(WHOLE));
+        one.kind.rules.prepare(WHOLE).await.unwrap();
+        assert!(!one.kind.rules.is_unprepared(WHOLE));
+        let first = append("one", &[row(2, "a", 90.0)]).await;
+        let second = append("two", &[row(3, "switch", f64::from(u8::from(!is_there_before)))]).await;
+
+        // Another one goes on.
+        one.kind.rules.journal.forget(WHOLE);
+        one.kind.rules.prepare(WHOLE).await.unwrap();
+        for (id, rows) in [("one", first), ("two", second)] {
+            one.kind.rules.watch(WHOLE, &rows, &[id.into()]).await.unwrap();
+            one.kind.rules.publish(WHOLE).await.unwrap();
+        }
+        let mut raised = one.new_events();
+        raised.retain(|event| event.contains("raised"));
+        assert_eq!(raised.len(), usize::from(is_there_before), "{raised:?}");
+    }
+}
+
+/// Whether the switch goes on or off in the commit in which a change is noticed makes no difference to what came before.
+#[tokio::test]
+async fn a_switch_in_the_commit_of_a_change_is_only_for_the_rows_after_it() {
+    let rule: serde_json::Value = yaml_serde::from_str(GATED).unwrap();
+    for (before, during) in [(0.0, 1.0), (1.0, 0.0)] {
+        let rows = [row(9, "a", 90.0), row(10, "switch", during), row(11, "a", if during > 0.0 { 1.0 } else { 90.0 })];
+        // Off, the first row is no incident. On, it is one, which ends with the switch.
+        let expected = if before > 0.0 { vec!["high x/a raised rows", "high x/a cleared while"] } else { vec![] };
+        for change in ["none", "limits", "another rule", "the rule is new", "the first commit"] {
+            let mut one = Alone::new(if change == "the rule is new" {
+                "{name: low, range: {column: value, min: -1}}"
+            } else {
+                GATED
+            })
+            .await;
+            if change != "the first commit" {
+                one.commit(&[row(1, "switch", before), row(2, "a", 1.0)]).await;
+            }
+            // Only stored: the commit is the first to notice.
+            let set = match change {
+                "limits" => json!({"settings": [{"rule": "high", "for": [{"device": "z"}], "limits": {"max": 4}}]}),
+                "another rule" => json!({"rules": [{"name": "o", "range": {"column": "value", "max": 1e9}}]}),
+                "the rule is new" => json!({"rules": [rule]}),
+                _ => json!({}),
+            };
+            one.kind.set(&set.to_string()).await;
+            one.commit(&rows).await;
+            // Nobody has seen the switch before the first commit, so nothing is known until its next row.
+            let expected = if change == "the first commit" { &[][..] } else { &expected };
+            assert_eq!(one.new_events(), expected, "{change}, from {before}");
+        }
+    }
+}
+
+/// A group has an incident as long as one of its series is looked at.
+#[tokio::test]
+async fn the_incident_of_a_group_ends_with_its_last_series() {
+    let mut one = Alone::new(
+        "{name: group, per: [site], range: {column: value, max: 80}}, \
+         {name: silent, per: [site], missing_data: {after: 1h}}",
+    )
+    .await;
+    one.commit(&[row(1, "b", 1.0), row(2, "a", 90.0)]).await;
+    one.settle().await;
+    let mut raised = one.new_events();
+    raised.sort();
+    assert_eq!(raised, ["group x/* raised rows", "silent x/* raised overdue"]);
+    one.set(json!({"retired": [{"device": "a"}]})).await;
+    assert_eq!(one.new_events(), [""; 0]);
+    one.set(json!({"retired": [{"device": "a"}, {"device": "b"}]})).await;
+    let mut cleared = one.new_events();
+    cleared.sort();
+    assert_eq!(cleared, ["group x/* cleared change", "silent x/* cleared change"]);
+    // A new series of the group begins anew.
+    one.commit(&[row(3, "c", 90.0)]).await;
+    assert_eq!(one.new_events(), ["group x/* raised rows"]);
+}
+
+/// Rows came before the first rule that looks at rows did. The newest of each series is judged at once, as for every
+/// other rule that comes later, and the next ones are compared with it.
+#[tokio::test]
+async fn the_first_rule_that_looks_at_rows_judges_the_newest_ones() {
+    let low = json!({"rules": [{"name": "low", "range": {"column": "value", "min": 50}}]});
+    for part in [WHOLE, "shard-1"] {
+        let mut one = Alone::new("{name: silent, missing_data: {after: 100000d}}").await;
+        let rows = one.kind.rows(&[row(1, "a", 90.0), row(2, "a", 10.0), row(2, "b", 90.0)]);
+        let options = AppendOptions { batch_id: Some("one".into()), ..AppendOptions::default() };
+        one.kind.table.append(&rows, options).await.unwrap();
+        one.kind.rules.watch(part, &rows, &["one".into()]).await.unwrap();
+        one.set(low.clone()).await;
+        if part != WHOLE {
+            // Nobody knows of which part the rows are.
+            assert_eq!(one.new_events(), [""; 0]);
+            continue;
+        }
+        assert_eq!(one.new_events(), ["low x/a raised change"]);
+        one.commit(&[row(1, "b", 10.0), row(3, "a", 90.0)]).await;
+        assert_eq!(one.new_events(), ["low x/a cleared rows"]);
+
+        // The same if they come back after rows that nobody looked at.
+        one.set(json!({})).await;
+        one.commit(&[row(5, "a", 10.0)]).await;
+        one.set(low.clone()).await;
+        assert_eq!(one.new_events(), ["low x/a raised change"]);
+    }
+}
+
+/// Whoever can't read a rule set, or a setting, doesn't know what it says. So nothing ends by it, and nobody goes by
+/// other limits instead.
+#[tokio::test]
+async fn what_nobody_can_read_ends_nothing() {
+    let settings = json!([
+        {"rule": "high", "for": [{"device": "a"}], "limits": {"max": 200}},
+        {"rule": "high", "key": "k", "for": [{"device": "a"}], "limits": {"max": 5}},
+    ]);
+    let set = json!({"rules": [{"name": "low", "range": {"column": "value", "min": 50}}], "settings": settings});
+    let text = set.to_string();
+    let newer_setting = text.replace("\"limits\"", "\"sinks\":[],\"limits\"");
+    for (what, file) in [
+        ("damaged", "{\"rules".to_string()),
+        ("of another form", json!({"rules": {"low": {}}}).to_string()),
+        ("a newer setting", newer_setting.clone()),
+        ("a setting for nobody knows what", newer_setting.replace("\"for\":[", "\"for\":[[],")),
+        ("a limit that nobody knows", text.replace("\"max\":", "\"most\":1,\"max\":")),
+    ] {
+        let mut one = Alone::new(HIGH).await;
+        one.set(set.clone()).await;
+        one.commit(&[row(1, "a", 10.0)]).await;
+        one.commit(&[row(2, "a", 100.0), row(2, "b", 10.0)]).await;
+        let raised = ["high:k x/a raised rows", "low x/a raised rows", "low x/a cleared rows", "low x/b raised rows"];
+        assert_eq!(one.new_events().into_iter().collect::<BTreeSet<_>>(), raised.map(String::from).into(), "{what}");
+        let path = one.kind.folder("_timelake/ingest/iot.r/p/rule-sets/set/v2.json");
+        std::fs::write(&path, &file).unwrap();
+        // Both one that runs and one that starts.
+        one.kind.rules.reload().await.unwrap();
+        one.settle().await;
+        assert_eq!(one.new_events(), [""; 0], "{what}");
+        assert_ne!(one.kind.rules.left_out(), [], "{what}");
+        let other = one.kind.journal(&Arc::default(), &one.log);
+        let journal = std::mem::replace(&mut one.kind.rules.journal, other);
+        let new = Rules::new(&one.kind.lake, &one.kind.config, &Arc::default(), &one.kind.table, Opening::First).await;
+        one.kind.rules = Rules { journal, ..new.unwrap().unwrap() };
+        one.settle().await;
+        // Without the rule set, the limits of its settings are gone, too.
+        let is_whole = !what.contains("setting") && !what.contains("limit");
+        let expected = if is_whole { &["high x/a raised change"][..] } else { &[] };
+        assert_eq!(one.new_events(), expected, "{what}, by one that starts");
+        assert_ne!(one.kind.rules.left_out(), [], "{what}");
+        // Of a series with a setting that can't be used, the rule's own limits say nothing.
+        if !is_whole {
+            one.commit(&[row(3, "a", 101.0), row(3, "b", 60.0)]).await;
+            assert_eq!(one.new_events(), ["low x/b cleared rows"], "{what}");
+        }
+        // Once it can be read, all goes on.
+        std::fs::write(path.with_file_name("v3.json"), &text).unwrap();
+        one.kind.rules.reload().await.unwrap();
+        one.settle().await;
+        assert_eq!(one.kind.rules.left_out(), [], "{what}");
+        one.new_events();
+        one.commit(&[row(4, "a", 1.0)]).await;
+        let events = one.new_events();
+        assert!(events.contains(&"high:k x/a cleared rows".into()), "{what}: {events:?}");
+    }
+}
+
+/// One process can read the newer version of a rule set and has gone by it, and another one can't. It doesn't go back to
+/// the version before, or the two would raise and clear in turns.
+#[tokio::test]
+async fn whoever_cannot_read_a_newer_version_leaves_the_rules_to_others() {
+    let kind = Kind::new(HIGH).await;
+    let (objects, log) = <(Arc<InMemory>, Arc<Log>)>::default();
+    let [one, other] = [kind.process(&objects, &log).await, kind.process(&objects, &log).await];
+    let low = |min: i64| json!({"rules": [{"name": "low", "range": {"column": "value", "min": min}}]}).to_string();
+    let store = async |min| {
+        one.change_set("set", |_| whole("set", low(min).as_bytes())).await.unwrap();
+        one.look_around(false).await.unwrap();
+        one.publish(WHOLE).await.unwrap();
+    };
+    let sees = async |rules: &Rules, time: i64, value| {
+        let (id, rows) = (time.to_string(), kind.rows(&[row(time, "a", value)]));
+        let options = AppendOptions { batch_id: Some(id.clone()), ..AppendOptions::default() };
+        kind.table.append(&rows, options).await.unwrap();
+        rules.watch(WHOLE, &rows, &[id.into()]).await.unwrap();
+        rules.publish(WHOLE).await.unwrap();
+    };
+    store(50).await;
+    other.reload().await.unwrap();
+    sees(&other, 1, 10.0).await;
+    assert_eq!(log.story().len(), 1);
+    store(5).await;
+    assert_eq!(log.story().len(), 2);
+    let path = kind.folder("_timelake/ingest/iot.r/p/rule-sets/set/v2.json");
+    let good = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "{").unwrap();
+    other.reload().await.unwrap();
+    for time in 2..4 {
+        sees(&other, time, 10.0).await;
+        sees(&one, 10 * time, 10.0).await;
+    }
+    assert_eq!(log.story().len(), 2, "{:?}", log.story());
+    assert_ne!(other.left_out(), []);
+    std::fs::write(&path, good).unwrap();
+    other.reload().await.unwrap();
+    assert_eq!(other.left_out(), []);
+    sees(&other, 40, 1.0).await;
+    assert_eq!(log.story().len(), 3, "{:?}", log.story());
+}

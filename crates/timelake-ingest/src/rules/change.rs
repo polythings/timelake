@@ -13,7 +13,7 @@ use super::events::Event;
 use super::in_force::{InForce, While};
 use super::readings::{Found, ReadingRule};
 use super::sets::FILE;
-use super::state::{State, Whole};
+use super::state::{Series, State, Whole};
 use super::variant::{Variant, Which};
 use super::waits::Waits;
 use crate::config::OnChange;
@@ -69,9 +69,12 @@ impl InForce {
     pub(super) fn end_what_is_gone(&self, state: &mut State, about_missing: bool, now: i64, events: &mut Vec<Event>) {
         let is_lost = self.has_lost_a_set(&state.whole);
         let mut gone = vec![];
+        // The state about missing data doesn't have all series; the next look at the newest rows ends these groups.
+        let retired_groups = if about_missing { HashSet::new() } else { self.retired_groups(state) };
         for is_group in [false, true] {
             for (name, series) in state.of(is_group) {
-                let (last, retired) = (series.last, self.is_retired(name));
+                let retired = if is_group { retired_groups.contains(name) } else { self.is_retired(name) };
+                let last = series.last;
                 series.rules.retain(|which, memory| {
                     if !retired && (self.set_aside.contains_key(&which.rule) || is_lost && !self.has(&which.rule)) {
                         // What is open stays so until somebody knows more.
@@ -79,6 +82,9 @@ impl InForce {
                     }
                     if which.is_while {
                         return self.keeps_while(which, memory);
+                    }
+                    if !retired && self.is_unclear(which, name, is_group, about_missing) {
+                        return true;
                     }
                     let variant = self.variant(which, name, is_group, about_missing);
                     if let Some(variant) = variant.filter(|variant| !retired && variant.goes_on(memory)) {
@@ -145,6 +151,29 @@ impl InForce {
             }
         }
         Ok(wanted)
+    }
+
+    /// Takes the rows in `newest` as ones that the rules have seen, unless they are among those `to_come`: nobody had
+    /// rules about rows when they came.
+    pub(super) fn begin_with(
+        &self,
+        newest: &[RecordBatch],
+        to_come: &[RecordBatch],
+        state: &mut State,
+        now: i64,
+    ) -> Result<(), ArrowError> {
+        let to_come = self.flush(to_come, |_| None, now)?.located;
+        let to_come: HashSet<&Arc<str>> = to_come.names.iter().collect();
+        let flush = self.flush(newest, |_| None, now)?;
+        for (row, time) in flush.located.times.iter().enumerate().filter(|(row, _)| flush.timely[*row]) {
+            let name = &flush.located.names[flush.located.series[row]];
+            if let Some(time) = time.filter(|_| !to_come.contains(name)) {
+                let series = state.series.entry(name.clone());
+                let series = series.or_insert_with(|| Series { last: time, ..Series::default() });
+                series.last = series.last.max(time);
+            }
+        }
+        Ok(())
     }
 
     /// Looks at `newest`, the newest row of each series, with the rules `changed`. A row counts only if it is the last

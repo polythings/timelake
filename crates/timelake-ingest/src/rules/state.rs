@@ -554,28 +554,38 @@ impl State {
 
     fn count_occurrences(&self) -> usize {
         let all = self.series.values().chain(self.groups.values()).flat_map(|series| series.rules.values());
-        all.map(|memory| memory.waits.as_ref().map_or(0, |waits| waits.remembered().count())).sum()
+        all.map(|memory| memory.waits.as_ref().map_or(0, |waits| waits.remembered().len() + waits.ignored.len())).sum()
     }
 
     /// Forgets the oldest of the rows that are remembered since each may count only once, until there are at
-    /// most `most`. They don't count from then on. Returns how many are forgotten.
+    /// most `most`. They don't count from then on. Returns how many are forgotten. The first to go are those that don't
+    /// count, about which nobody has to hear.
     pub(super) fn shrink_occurrences(&mut self, most: usize) -> usize {
-        let count = self.count_occurrences();
+        let mut count = self.count_occurrences();
+        if count <= most {
+            return 0;
+        }
+        let extra = (count - most).saturating_add(most / 10);
+        let mut ignored: Vec<i64> = self.waits_mut().flat_map(|waits| &waits.ignored).map(|(time, _)| *time).collect();
+        let border = if ignored.len() <= extra { i64::MAX } else { *ignored.select_nth_unstable(extra - 1).1 };
+        self.waits_mut().for_each(|waits| waits.ignored.retain(|(time, _)| *time > border));
+        count = self.count_occurrences();
         if count <= most {
             return 0;
         }
         let all = self.series.values().chain(self.groups.values()).flat_map(|series| series.rules.values());
         let waits = all.filter_map(|memory| memory.waits.as_ref());
-        let mut times: Vec<i64> = waits.flat_map(|waits| waits.remembered()).collect();
+        let mut times: Vec<i64> = waits.flat_map(|waits| waits.remembered()).copied().collect();
         let extra = (count - most).saturating_add(most / 10).min(count) - 1;
         let (_, border, _) = times.select_nth_unstable(extra);
         let border = *border;
-        for series in self.series.values_mut().chain(self.groups.values_mut()) {
-            for waits in series.rules.values_mut().filter_map(|memory| memory.waits.as_mut()) {
-                waits.forget_up_to(border);
-            }
-        }
+        self.waits_mut().for_each(|waits| waits.forget_up_to(border));
         count - self.count_occurrences()
+    }
+
+    fn waits_mut(&mut self) -> impl Iterator<Item = &mut Waits> {
+        let all = self.series.values_mut().chain(self.groups.values_mut()).flat_map(|series| series.rules.values_mut());
+        all.filter_map(|memory| memory.waits.as_deref_mut())
     }
 
     /// The state for storage, with the id of the `table` it is about, and with `events`, which have
@@ -1331,9 +1341,14 @@ mod tests {
             assert_eq!(waits.times.len(), waits.hashes.len());
             (waits.times, waits.border)
         };
-        state.shrink_occurrences(5);
+        assert_eq!(state.shrink_occurrences(5), 0);
         assert_eq!((times(&state, "a"), times(&state, "b")), ((vec![1, 5, 9], None), (vec![2, 3], None)));
-        state.shrink_occurrences(3);
+        // Those that don't count make place first, and set no border.
+        state.waits_mut().next().unwrap().ignored = vec![(6, 1), (7, 1), (8, 1)];
+        assert_eq!(state.shrink_occurrences(6), 0);
+        assert_eq!(state.waits_mut().next().unwrap().ignored, [(8, 1)]);
+        assert_eq!((times(&state, "a"), times(&state, "b")), ((vec![1, 5, 9], None), (vec![2, 3], None)));
+        assert_eq!(state.shrink_occurrences(3), 2);
         assert_eq!((times(&state, "a"), times(&state, "b")), ((vec![5, 9], Some(2)), (vec![3], Some(2))));
     }
 }

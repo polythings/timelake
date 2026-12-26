@@ -98,7 +98,7 @@ impl Events {
             optional: texts(&OPTIONAL).into_iter().chain(names()).collect(),
             options: TableOptions {
                 time_column: Some("time".into()),
-                series_key: texts(&["pipeline", "source", "rule", "setting"])
+                series_key: texts(&["pipeline", "source", "part", "rule", "setting"])
                     .into_iter()
                     .chain(names())
                     .chain(["state".into()])
@@ -127,12 +127,13 @@ impl Events {
     }
 
     /// The id of each event, and that of its incident. They depend only on what the event is about,
-    /// so one that is found again has the same ids.
-    fn ids(&self, events: &[Event]) -> Vec<(Uuid, Uuid)> {
+    /// so one that is found again has the same ids. The `part` is in them since each part has a state of its own, and
+    /// two can tell of one rule, group, and time.
+    fn ids(&self, part: &str, events: &[Event]) -> Vec<(Uuid, Uuid)> {
         let id = |Event { which, name, told, .. }: &Event| {
             // Not `since`: rows of a group can have the same time, and more than one incident with it.
             let at = told.raised_at;
-            let about = serde_json::json!([self.pipeline, self.source, which.rule, which.key, name, at]);
+            let about = serde_json::json!([self.pipeline, self.source, part, which.rule, which.key, name, at]);
             let incident = Uuid::new_v5(&NAMESPACE, about.to_string().as_bytes());
             (Uuid::new_v5(&incident, state(told).as_bytes()), incident)
         };
@@ -155,7 +156,7 @@ impl Events {
             (event.told.change.time, rule, event.which.clone(), event.name.clone())
         };
         events.sort_by_cached_key(place);
-        let ids = self.ids(&events);
+        let ids = self.ids(part, &events);
         let timestamp = self.schema.field(0).data_type();
         let time = |f: fn(&Change) -> i64| -> ArrayRef {
             let times = TimestampMicrosecondArray::from_iter_values(events.iter().map(|e| f(&e.told.change)));
@@ -347,7 +348,7 @@ mod tests {
     #[test]
     fn only_the_same_event_has_the_same_id() {
         let p = events("p", "a:long");
-        let id = |events: &Events, event: &Event| events.ids(std::slice::from_ref(event))[0];
+        let id = |events: &Events, event: &Event| events.ids("_all", std::slice::from_ref(event))[0];
         let first = event("one", true, 5, 3);
         let (raised, incident) = id(&p, &first);
         let (cleared, same_incident) = id(&p, &event("one", false, 9, 3));

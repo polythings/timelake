@@ -19,7 +19,7 @@ use super::guarded;
 use super::located::{Located, named};
 use super::readings::{AHEAD, at, joined};
 use super::state::{Series, State};
-use super::telling::Told;
+use super::telling::{Telling, Told};
 use super::variant::{Variant, Variants};
 use crate::config::RuleKind;
 
@@ -163,6 +163,37 @@ impl Missing {
         Ok(silent)
     }
 
+    /// Ends what is open of groups that have rows in `all`, those of every series, and none in `newest`, those of the
+    /// series that somebody looks at.
+    pub(super) fn end_retired_groups(
+        &self,
+        [all, newest]: [&[RecordBatch]; 2],
+        state: &mut State,
+        now: i64,
+    ) -> Result<Vec<Event>, ArrowError> {
+        let mut events = vec![];
+        for rule in &self.rules {
+            let Some(per) = &rule.per else { continue };
+            let looked_at: HashSet<Arc<str>> = named(newest, per)?.1.into_iter().collect();
+            for name in named(all, per)?.1.into_iter().filter(|name| !looked_at.contains(name)) {
+                let Some(group) = state.groups.get_mut(&name) else { continue };
+                let last = group.last;
+                for (which, mut memory) in group.rules.extract_if(.., |which, _| which.rule == rule.name) {
+                    let variant = rule.variants.find(&name, which.key.as_deref());
+                    let telling = variant.map_or(Telling { interval: 0 }, |variant| variant.telling);
+                    let mut told = vec![];
+                    telling.forget(&mut memory, last, (now, Reason::Change), &mut told);
+                    state.whole.remember_told(true, &which, &name, &memory);
+                    let event =
+                        |told| Event { which: which.clone(), variant: variant.cloned(), name: name.clone(), told };
+                    events.extend(told.into_iter().map(event));
+                }
+            }
+        }
+        state.groups.retain(|_, group| !group.rules.is_empty());
+        Ok(events)
+    }
+
     /// Adds to `rows` one for each series that is known and isn't in `located`, with the time at which somebody saw
     /// that first, which `state` remembers. Returns their names.
     fn awaited(
@@ -250,6 +281,10 @@ impl MissingData {
             series.rules = others;
             let of_this: BTreeMap<_, Memory> = of_this;
             for (which, mut memory) in of_this {
+                if self.variants.is_unclear(name, which.key.as_deref()) {
+                    series.rules.insert(which, memory);
+                    continue;
+                }
                 if let Some(variant) = self.variants.find(name, which.key.as_deref()) {
                     // The time in the state can be the one of rows that another rule is about.
                     let last = memory.since.unwrap_or(series.last);
@@ -388,7 +423,9 @@ mod tests {
     use timelake::datafusion::common::DFSchema;
 
     use super::super::select::Index;
+    use super::super::variant::Setting;
     use super::*;
+    use crate::config::Selector;
 
     const HOUR: i64 = 3_600_000_000;
     const HOLDS: &str = "{name: silent, min_interval: 10h, missing_data: {after: 2h}}";
@@ -472,6 +509,26 @@ mod tests {
             assert_eq!((events.len(), state.series.len(), state.groups.len()), (0, 0, 0));
             assert_eq!(look(110, &[("a", 105)]).0, [(true, 107 * HOUR + 2)]);
         }
+    }
+
+    /// Nobody can tell what the setting for `a` says, so nothing ends, also if the series leaves the table.
+    #[test]
+    fn an_incident_whose_setting_cannot_be_used_stays() {
+        let (mut missing, mut state) = (missing(), State::default());
+        missing.rules.truncate(1);
+        assert_eq!(look(&missing, &mut state, 100, &[("a", 95)]).0, ["a raised silent 97 95"]);
+        let rule = yaml_serde::from_str("{name: silent, missing_data: {after: 2h}}").unwrap();
+        let own = Arc::new(Variant::new(&rule, None, 0, 0).unwrap());
+        let selector: Selector = serde_json::from_str(r#"{"device": "a"}"#).unwrap();
+        let (index, wrong) = Index::new([(0, &selector)], &missing.schema);
+        assert_eq!(wrong, []);
+        let unusable = Setting { key: None, variant: None };
+        missing.rules[0].variants = Variants::new(Some(own), vec![unusable], index);
+        for newest in [&[("a", 101)][..], &[]] {
+            assert_eq!(look(&missing, &mut state, 102, newest).0, [""; 0]);
+        }
+        missing.rules[0].variants = variants(0, "{name: silent, missing_data: {after: 2h}}");
+        assert_eq!(look(&missing, &mut state, 102, &[("a", 101)]).0, ["a cleared silent 101 95"]);
     }
 
     /// The rows that the incident is about are deleted, then the others.

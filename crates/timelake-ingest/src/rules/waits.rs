@@ -239,8 +239,8 @@ impl Waits {
 
 impl Waits {
     /// Whether the row at `time` with the `hash` is a new one: not if it is remembered, or not later than all that were
-    /// forgotten. It is remembered from now on, and as one that doesn't count if it `is_ignored`. At most `most` are
-    /// remembered. Also returns how many are forgotten for that.
+    /// forgotten. It is remembered from now on, and as one that doesn't count if it `is_ignored`. At most `most` of each
+    /// are remembered. Also returns how many of those that count are forgotten for that.
     pub(super) fn see(&mut self, time: i64, hash: u64, is_ignored: bool, most: usize) -> (bool, usize) {
         let same =
             self.times.partition_point(|other| *other < time)..self.times.partition_point(|other| *other <= time);
@@ -250,31 +250,31 @@ impl Waits {
         }
         if is_ignored {
             self.ignored.insert(place, (time, hash));
-        } else {
-            self.times.insert(same.end, time);
-            self.hashes.insert(same.end, hash);
+            // They set no border: however long the condition isn't true, late rows from before that still count.
+            self.ignored.drain(..self.ignored.len().saturating_sub(most));
+            return (true, 0);
         }
-        let count = self.hashes.len() + self.ignored.len();
+        self.times.insert(same.end, time);
+        self.hashes.insert(same.end, hash);
+        let count = self.hashes.len();
         if count > most {
-            let mut times: Vec<i64> = self.remembered().collect();
-            let (_, border, _) = times.select_nth_unstable(count - most - 1);
-            self.forget_up_to(*border);
+            self.forget_up_to(self.times[count - most - 1]);
         }
         // It can be the oldest one itself.
-        (self.border.is_none_or(|border| time > border), count - self.hashes.len() - self.ignored.len())
+        (self.border.is_none_or(|border| time > border), count - self.hashes.len())
     }
 
-    /// The times of the rows that are remembered since each may count only once.
-    pub(super) fn remembered(&self) -> impl Iterator<Item = i64> + '_ {
-        self.times[..self.hashes.len()].iter().copied().chain(self.ignored.iter().map(|(time, _)| *time))
+    /// The times of the rows that count and are remembered since each may do so only once.
+    pub(super) fn remembered(&self) -> &[i64] {
+        &self.times[..self.hashes.len()]
     }
 
     /// Forgets rows up to the time `border`, if this remembers which ones it has seen. None of them counts any more.
     pub(super) fn forget_up_to(&mut self, border: i64) {
-        if self.remembered().next().is_none() {
+        if self.remembered().is_empty() {
             return;
         }
-        let old = self.times[..self.hashes.len()].partition_point(|time| *time <= border);
+        let old = self.remembered().partition_point(|time| *time <= border);
         self.times.drain(..old);
         self.hashes.drain(..old);
         self.ignored.drain(..self.ignored.partition_point(|(time, _)| *time <= border));
@@ -400,14 +400,22 @@ mod tests {
         assert_eq!((&waits.times[..], waits.border), (&[6, 7][..], Some(5)));
     }
 
-    /// They are remembered besides those that count, and make place with them.
+    /// They are remembered besides those that count, and take no place from them.
     #[test]
     fn rows_that_are_ignored_are_seen_once_too() {
         let mut waits = Waits::default();
         assert!(waits.see(5, 1, true, 3).0 && waits.see(5, 2, false, 3).0 && waits.see(4, 1, true, 3).0);
         assert!(!waits.see(5, 1, false, 3).0 && !waits.see(5, 2, true, 3).0 && !waits.see(4, 1, false, 3).0);
-        assert_eq!(waits.see(6, 1, false, 3), (true, 1));
-        assert_eq!((&waits.times[..], &waits.ignored[..], waits.border), (&[5, 6][..], &[(5, 1)][..], Some(4)));
+        for time in 6..9 {
+            assert_eq!(waits.see(time, 1, true, 3), (true, 0));
+        }
+        assert_eq!(
+            (&waits.times[..], &waits.ignored[..], waits.border),
+            (&[5][..], &[(6, 1), (7, 1), (8, 1)][..], None)
+        );
+        // A late one counts all the same.
+        assert_eq!(waits.see(1, 1, false, 3), (true, 0));
+        assert_eq!(waits.times, [1, 5]);
     }
 
     /// The time of what is held is that of the last event and the interval, and rows can be later than that.
