@@ -7,14 +7,17 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::future::BoxFuture;
-use iceberg::spec::{NestedFieldRef, PrimitiveType, Schema, TableMetadata, TableMetadataBuilder, Type};
+use iceberg::spec::{
+    NestedFieldRef, NullOrder, PartitionField, PrimitiveType, Schema, SortDirection, TableMetadata,
+    TableMetadataBuilder, Transform, Type,
+};
 use object_store::ObjectStore;
 use timelake_format::settings::{self, Level};
 use timelake_format::{Contract, FormatError, INGEST_TIME_COLUMN};
 
 use crate::commit::publish_retrying;
 use crate::error::{Error, Result};
-use crate::lake::{Lake, metadata_of};
+use crate::lake::{Lake, metadata_of, with_key_ids};
 use crate::storage::{Storage, base_of};
 use crate::table::{Table, column_history};
 use crate::warehouse::Warehouse;
@@ -41,20 +44,127 @@ impl Lake {
         schema: Schema,
         properties: HashMap<String, String>,
     ) -> Result<TableMetadata> {
-        let is_setting = |key: &str| key.trim().to_ascii_lowercase().starts_with(settings::PREFIX);
         let (given, others) = properties.into_iter().partition(|(key, _)| is_setting(key));
         let opts = options_of(given, schema.field_by_name(INGEST_TIME_COLUMN).is_some())?;
         let schema = with_required(schema, opts.time_column.as_deref())?;
         metadata_of(name, &self.table_location(name), &schema, &opts, others)
     }
 
-    /// Creates a table whose first version has `metadata`: the table's location, and no snapshots.
+    /// Creates a table whose first version has `metadata`, also with a first snapshot, whose files another engine wrote.
+    /// Whether Timelake can read those is for the caller to check ([`table_to_be`](Self::table_to_be)).
+    ///
+    /// With settings (`timelake.…`) among its properties it has to be laid out as
+    /// [`time_series_metadata`](Self::time_series_metadata) does it for them; what is missing of the properties that such
+    /// a table has is added.
+    ///
+    /// The place has to be reserved for a table with a snapshot ([`reserve_table`](Self::reserve_table)) before its files
+    /// are written. If it isn't, or another process has dropped the name with its files since, the files may be gone, and
+    /// this is an [`Error::NotFound`].
+    ///
+    /// [`Error::CommitUnknown`] means that the table may be there, or was there and its files were kept, so nothing that
+    /// `metadata` references may be deleted. After any other error it isn't there.
     pub async fn create_table_from_metadata(&self, name: &TableName, metadata: TableMetadata) -> Result<Table> {
-        let location = self.table_location(name);
-        if metadata.location() != location || metadata.snapshots().next().is_some() {
-            return Err(Error::invalid(format!("{name}: a new table is at {location}, and has no snapshots")));
-        }
+        let metadata = self.completed(name, metadata)?;
         self.create_table_of(name, metadata).await
+    }
+
+    /// The table that [`create_table_from_metadata`](Self::create_table_from_metadata) would make of `metadata`, for a
+    /// look at what it will be, such as its [`contract`](Table::contract). It isn't in the bucket, and has version 0, so
+    /// it isn't one to write to.
+    pub fn table_to_be(&self, name: &TableName, metadata: TableMetadata) -> Result<Table> {
+        let metadata = self.completed(name, metadata)?;
+        Table::new(self.clone(), name.clone(), self.table_location(name), 0, metadata)
+    }
+
+    /// Reserves the place of a table that another engine creates with its first snapshot. It writes the files first, and
+    /// then asks for the table ([`create_table_from_metadata`](Self::create_table_from_metadata)), whose metadata has this
+    /// `table_uuid`. If the engine never does, [`drop_table`](Self::drop_table) deletes the files.
+    ///
+    /// This puts a small file, as a dropped table leaves one behind. It keeps nobody from creating a table of this name:
+    /// whoever comes first has it. But a drop that would delete the files is noticed when the engine asks for the table.
+    ///
+    /// An error if there is a table ([`Error::AlreadyExists`]), or if there are files of another program.
+    pub async fn reserve_table(&self, name: &TableName, table_uuid: uuid::Uuid) -> Result<()> {
+        self.check_conditional_writes(name).await?;
+        self.reserve(name, &self.table_location(name), &table_uuid.to_string()).await
+    }
+
+    /// Whether the files that were written for a table since [`reserve_table`](Self::reserve_table) are still there, as
+    /// far as drops go. If not, the error is that of [`create_table_from_metadata`](Self::create_table_from_metadata),
+    /// which checks this as well: it is only needed to say why a file is missing, or that the table was there before the
+    /// one that is there now, and its files were kept.
+    pub async fn check_reservation(&self, name: &TableName, table_uuid: uuid::Uuid) -> Result<()> {
+        self.check_reserved(name, &self.table_location(name), &table_uuid.to_string()).await
+    }
+
+    /// `metadata` of a new table with the properties that a table with its settings has. An error if it isn't at the
+    /// table's place, or not laid out as its settings say. That of a plain table stays as it is.
+    fn completed(&self, name: &TableName, metadata: TableMetadata) -> Result<TableMetadata> {
+        let invalid = |why: String| Error::invalid(format!("{name}: {why}"));
+        let location = self.table_location(name);
+        if metadata.location() != location {
+            return Err(invalid(format!("a new table is at {location}, and not at {}", metadata.location())));
+        }
+        let mut properties = metadata.properties().clone();
+        if !properties.keys().any(|key| is_setting(key)) {
+            return Ok(metadata);
+        }
+        // What Timelake sets itself comes back from a program that was given it.
+        let own = [property::FORMAT_VERSION, property::KEY_FIELD_IDS].map(|key| (key, properties.remove(key)));
+        let expected = self.time_series_metadata(name, metadata.current_schema().as_ref().clone(), properties)?;
+        if Layout::of(&metadata) != Layout::of(&expected) {
+            return Err(invalid(
+                "its partitions, its sort order, or the columns that need a value in every row aren't those of a \
+                 Timelake table with its settings"
+                    .into(),
+            ));
+        }
+        let mut properties = expected.properties().clone();
+        // Its columns can have other ids here, if the program added some.
+        properties.remove(property::KEY_FIELD_IDS);
+        let gone: Vec<String> =
+            metadata.properties().keys().filter(|key| !properties.contains_key(*key)).cloned().collect();
+        let builder = TableMetadataBuilder::new_from_metadata(metadata, None);
+        let completed = with_key_ids(builder.set_properties(properties)?.remove_properties(&gone)?.build()?.metadata)?;
+        for (key, given) in own {
+            let ours = completed.properties().get(key);
+            if let Some(given) = given.filter(|given| Some(given) != ours) {
+                let ours = ours.map_or("nothing", String::as_str);
+                return Err(invalid(format!("{key} is set by Timelake itself, to {ours} and not {given}")));
+            }
+        }
+        Ok(completed)
+    }
+}
+
+fn is_setting(key: &str) -> bool {
+    key.trim().to_ascii_lowercase().starts_with(settings::PREFIX)
+}
+
+/// How a table is laid out. Columns go by their names, since the ids can be other ones in another table.
+#[derive(PartialEq)]
+struct Layout<'a> {
+    /// The source column, the transform, and the name of each partition field.
+    partitions: Vec<(Option<&'a str>, Transform, &'a str)>,
+    order: Vec<(Option<&'a str>, Transform, SortDirection, NullOrder)>,
+    /// The columns that need a value in every row.
+    required: Vec<&'a str>,
+    /// How many partition specs and sort orders there are.
+    others: (usize, usize),
+}
+
+impl<'a> Layout<'a> {
+    fn of(metadata: &'a TableMetadata) -> Self {
+        let schema = metadata.current_schema();
+        let (spec, order) = (metadata.default_partition_spec(), metadata.default_sort_order());
+        let column = |id| schema.name_by_field_id(id);
+        let partition = |f: &'a PartitionField| (column(f.source_id), f.transform, f.name.as_str());
+        Self {
+            partitions: spec.fields().iter().map(partition).collect(),
+            order: order.fields.iter().map(|f| (column(f.source_id), f.transform, f.direction, f.null_order)).collect(),
+            required: schema.as_struct().fields().iter().filter(|f| f.required).map(|f| f.name.as_str()).collect(),
+            others: (metadata.partition_specs_iter().count(), metadata.sort_orders_iter().count()),
+        }
     }
 }
 
