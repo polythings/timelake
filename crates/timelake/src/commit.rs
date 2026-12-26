@@ -854,6 +854,7 @@ mod tests {
         store.fail(Op::Put, "version-hint");
         let (t2, _) = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
         assert_eq!((t2.version(), behind().await), (2, vec![hint_uri(t.location())]));
+        assert_eq!(t2.unwritten().into_keys().collect::<Vec<_>>(), [hint_uri(t.location())]);
         store.heal();
         t2.append(&[batch(&[(T0, 2, 1.0)])], no_maintenance()).await.unwrap();
         assert_eq!(behind().await, [""; 0]);
@@ -872,10 +873,12 @@ mod tests {
         let started = Instant::now();
         let (t, _) = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
         assert_eq!((t.version(), started.elapsed().as_secs()), (2, 20));
+        assert_eq!(t.unwritten(), [(hint_uri(t.location()), "not finished yet".to_string())].into());
         held.arrived().await;
         held.release();
         crate::flush().await;
         assert_eq!(lake.storage().read(&hint_uri(t.location())).await.unwrap().as_ref(), b"2");
+        assert!(t.unwritten().is_empty());
     }
 
     /// The commit doesn't wait for the version hint; it is written in the background.
