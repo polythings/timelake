@@ -76,6 +76,16 @@ missing.
 | 8 | [Every commit looks at the list of versions before it reports success](0008-list-after-each-commit.md) | Accepted | 2026-12-23 | High | Partly |
 | 9 | [Commits of one process wait in a queue instead of racing](0009-commit-queue.md) | Accepted | 2026-12-25 | High | None |
 | 10 | [Processes that write to one table don't take turns, and don't commit each other's appends](0010-no-turns-between-processes.md) | Rejected | 2026-12-26 | Medium | Partly |
+| 23 | [Filters are applied while decoding on local disk, and not on object storage](0023-filter-pushdown-by-store.md) | Accepted | 2026-10-17 | High | Partly |
+| 24 | [The block cache is in memory, with blocks and requests of 1 MiB](0024-block-cache-one-mebibyte.md) | Accepted | 2026-10-18 | Medium | In the repository |
+| 25 | [Long lists of series skip pages, and those from joins do so only on object storage](0025-long-in-lists.md) | Accepted | 2026-10-18 | High | Partly |
+| 26 | [Connections aren't opened early](0026-no-early-connections.md) | Rejected | 2026-10-14 | Medium | None |
+| 27 | [Queries don't read ahead](0027-no-read-ahead.md) | Rejected | 2026-12-23 | Medium | None |
+| 28 | [The threshold for giving up partial aggregation stays](0028-partial-aggregation-threshold.md) | Rejected | 2026-12-23 | Medium | None |
+| 29 | [Windows over each series read in series order only within one partition](0029-windows-in-series-order.md) | Accepted | 2026-10-19 | Medium | Partly |
+| 30 | [Files are split among cores only from 10 MiB on](0030-file-splits-ten-mebibytes.md) | Accepted | 2026-10-21 | High | In the repository |
+| 31 | [Queries for the newest rows read the newest partitions first, more of them at a time](0031-newest-first.md) | Accepted | 2026-12-24 | High | None |
+| 32 | [The reader has a table provider of its own, not iceberg-datafusion](0032-own-table-provider.md) | Accepted | 2026-10-20 | Medium | None |
 
 <!-- decisions:end -->
 
