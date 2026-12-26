@@ -1,4 +1,4 @@
-# Experiments of 2026-12-26: many TypeScript writers on S3, and requests that weren't counted (#585)
+# Experiments of 2026-12-26: TypeScript writers on S3 (#585), and values as whole numbers (#608, #55, #609)
 
 ## Writers from TypeScript on one table
 
@@ -61,3 +61,129 @@ hints and heads, and GETs of heads. HEAD, LIST, and POST were right.
 - #570 made the harness's look at the table longer, from about 1 to 2 ms, so more requests fell into it. It sends no
   fewer.
 - Runs with Timelake 0.7.0 or older still miss them: those versions have no way to wait for them.
+
+## Sensor values and counters as whole numbers (#608, #55, #609)
+
+A value such as 21.57 can be stored as a `double`, or as a whole number of hundredths, a `decimal(p,s)` of up to 18
+digits. Parquet has delta encoding for whole numbers: the difference of each value to the one before. Is that smaller and
+faster than a dictionary, which every column but the time has had until now?
+
+**Machine and method:** c8gd.2xlarge (8 cores, 16 GB) that did nothing else, release build at `165f9122`. Each column is
+sorted as Timelake sorts it and written alone by Timelake's own writer: ZSTD 3, pages of 20,000 rows, row groups of
+1,048,576 rows. Bytes are those of the column chunks for each value. Times are the best of five reads with one thread,
+nanoseconds for each value until it is a `double`.
+
+**The data:** TSBS IoT (1.5 million rows), TSBS DevOps (864,000), and the industrial benchmark, IIoT (3.7 million), one
+day of each, and appends of five minutes. Three sets are made up: `meters`, counters of energy; `repeats`, 200 series of
+300 levels with 2 decimals, once with a level that holds for 12 readings on average, once with any level at any time;
+and `calibrated`, below. Runs: `runs/encodings.jsonl`.
+
+### Values that have few decimals
+
+Every value column of the benchmarks has 0 to 5 decimals: TSBS DevOps 0; TSBS IoT 0 or 1, and 5 for the coordinates;
+IIoT 3 (11% of its values fit into 2). Bytes for each value, and nanoseconds to read it, as the mean of all columns:
+
+| Data | `double`, as now | `double`, byte-stream-split | decimal, dictionary | decimal, delta | decimal, the smaller of both |
+|---|---:|---:|---:|---:|---:|
+| TSBS DevOps | 0.80 (1.8) | 0.58 (5.3) | 0.80 (2.3) | 0.36 (2.1) | 0.36 (2.1) |
+| TSBS IoT, readings | 2.36 (3.8) | 2.39 (7.0) | 1.51 (5.8) | 0.92 (3.9) | 0.92 (3.9) |
+| TSBS IoT, diagnostics | 0.68 (3.1) | 0.70 (6.2) | 0.68 (3.7) | 0.75 (4.1) | 0.68 (3.7) |
+| IIoT | 1.88 (3.5) | 5.83 (7.1) | 1.81 (4.2) | 1.31 (2.1) | 1.31 (2.1) |
+| IIoT, five minutes | 3.05 (5.9) | 6.11 (7.4) | 2.55 (6.3) | 2.38 (2.5) | 2.38 (2.5) |
+| meters | 1.30 (6.6) | 0.81 (5.1) | 1.47 (10.1) | 0.36 (2.1) | 0.36 (2.1) |
+| repeats, levels that hold | 0.29 (2.7) | 0.44 (4.6) | 0.29 (3.6) | 0.24 (3.3) | 0.24 (3.3) |
+| repeats, any level | 1.57 (2.0) | 2.28 (7.0) | 1.57 (2.9) | 1.63 (2.1) | 1.57 (2.9) |
+
+- The first measurement in #608, with made-up data, had delta at a half to a third of the dictionary. On the benchmarks'
+  data it is less: 28% smaller for IIoT, 7% in small appends of it, and larger for the diagnostics.
+- A dictionary that falls back to delta instead of plain numbers changes little: most columns never outgrow the
+  dictionary. Byte-stream-split of decimals is smaller in small appends (1.44 instead of 2.38 for IIoT), but takes twice
+  as long to read, and compaction soon writes these rows again.
+- Encoding both ways and keeping the smaller one costs 36 ns for each IIoT value instead of 25.
+- ALP, outside of a file and with ZSTD, is between the two: 1.70 for IIoT, 0.74 for DevOps, 1.54 for TSBS IoT.
+
+### Whole numbers that aren't measurements
+
+Columns made for the rows of IIoT. Bytes for each value. Runs: `runs/integers.jsonl`.
+
+| Column | Dictionary, as now | Delta | The smaller of both |
+|---|---:|---:|---:|
+| a number that counts up in each series | 1.912 | 0.004 | 0.004 |
+| the time a reading was received | 3.675 | 2.717 | 2.717 |
+| ids of 64 random bits, 200 different ones | 1.004 | 8.057 | 1.004 |
+| ids of 64 random bits, all different | 8.281 | 8.057 | 8.057 |
+| a state of 0 to 5 | 0.319 | 0.406 | 0.319 |
+| a quality code, nearly always the same | 0.009 | 0.022 | 0.009 |
+
+Neither is good for all: delta alone makes the 200 ids eight times as large, and a dictionary alone makes the counter 480
+times as large.
+
+### Queries
+
+14.8 million rows of IIoT in one file, local disk, milliseconds, median, first with Timelake and then with DuckDB
+(which reads the Parquet file). Runs: `runs/queries.jsonl`, with two more columns.
+
+| Query | `double` | decimal, dictionary | decimal, delta |
+|---|---:|---:|---:|
+| Size of the column | 54.9 MB | 52.8 MB | 39.0 MB |
+| `sum` | 10.8, 24.9 | 15.0, 26.2 | 8.1, 16.8 |
+| `avg` | 12.5, 27.9 | 12.0, 29.1 | 9.1, 17.0 |
+| `min`, `max` | 15.7, 45.0 | 17.6, 28.5 | 12.8, 14.6 |
+| filter that keeps 1% | 7.2, 12.3 | 7.9, 12.2 | 5.5, 7.2 |
+| one series | 3.8, 5.2 | 3.9, 6.4 | 2.9, 5.8 |
+| `avg`, `min`, `max` by hour, as a rollup computes them | 79.4, 268 | 79.3, 247 | 73.1, 228 |
+| last value of each series | 50.5, 65.2 | 51.0, 68.5 | 46.2, 54.3 |
+| `lag` | 411, 628 | 438, 639 | 443, 629 |
+| `time_weighted_mean` (Timelake only) | 85.3 | 93.4 | 85.6 |
+| `rolling_mean` (Timelake only) | 403 | 428 | 421 |
+| `stddev` | 24.5, 68.3 | 33.1, 84.3 | 29.3, 70.1 |
+| `quantile` | 40.0, 265 | 49.1, 267 | 43.6, 254 |
+
+Functions that compute with a `double` convert each decimal first, which costs up to 5 ms here. None of the functions that
+were tried refuses a decimal. `sum` of decimals is exact, and `avg` has 4 digits more than the column.
+
+### Values with a calibration
+
+Many sensors send whole numbers, and a program multiplies them and adds an offset. The result is a full `double`. Few of
+these are exact decimals, so without rounding there is nothing to store as whole numbers. But a series often has few
+different values, and a dictionary stores those well.
+
+`calibrated` is made up like that: 200 series of 21,000 readings, 1 to 1,000 levels, each series with its own factor of
+0.001 to 0.1 and its own offset. `walk`: a level holds for a few readings and moves by up to 2. `noise`: the levels scatter
+around a slow wave. Bytes for each value. Runs: `runs/calibrated.jsonl` (its times are of a machine that was busy).
+
+| Rounded to | walk: `double`, dictionary | decimal, dictionary | decimal, delta | noise: `double`, dictionary | decimal, dictionary | decimal, delta |
+|---|---:|---:|---:|---:|---:|---:|
+| not rounded | 0.40 | | | 1.07 | | |
+| 4 decimals | 0.39 | 0.38 | 0.33 | 1.05 | 1.04 | 1.30 |
+| 3 decimals | 0.39 | 0.38 | 0.28 | 1.05 | 1.04 | 0.99 |
+| 2 decimals | 0.30 | 0.30 | 0.19 | 0.87 | 0.86 | 0.65 |
+| 1 decimal | 0.11 | 0.11 | 0.07 | 0.47 | 0.47 | 0.31 |
+
+- A `double` that is only rounded gains 2% until the rounding merges levels, and that loses readings: a factor of 0.001
+  needs 3 decimals. As whole numbers, 3 decimals take 30% less for `walk` and 7% less for `noise`.
+- A precision for each series instead of the finest one for all: 0.86 instead of 0.89 bytes for IIoT, 3% less.
+
+**Fewer series in a row group,** without rounding and with the same encoding:
+
+| Series in a row group | walk | noise |
+|---|---:|---:|
+| 1 (21,000 rows) | 0.34 | 0.79 |
+| 4 | 0.37 | 0.91 |
+| 8 | 0.39 | 0.97 |
+| 16 | 0.41 | 1.01 |
+| 50 (1,048,576 rows, as now) | 0.40 | 1.07 |
+
+These are sizes of the whole file. A dictionary for fewer series is smaller, so its numbers take fewer bits: 15% to 26%
+less with one series in each row group. It costs more row groups to plan and read, which isn't measured yet.
+
+### Decisions
+
+1. Whole numbers, decimals of up to 18 digits, and times other than the time column are encoded both ways, and each column
+   chunk keeps the smaller one: setting `integer-encoding`, `dictionary-or-delta` by default.
+2. `double` columns stay as they are. Decimals are for values that are decimals, and for exact sums. They aren't smaller in
+   general.
+3. Declared rounding (#609) is a `decimal` column that rounds what it gets, not a `double` that is rounded before it is
+   stored. It is off unless declared. There is no precision for each series: 3% isn't worth it.
+4. Row groups with fewer series are the best way found to make full doubles smaller. What they cost in queries is to be
+   measured next.
