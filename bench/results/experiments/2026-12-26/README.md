@@ -5,6 +5,7 @@
 `TableWriter` of `@timelake/client`, 0.7.0 against main at [a467aa747](https://github.com/polythings/timelake/commit/a467aa747)
 (#568). `timebench writers` ([`../../../README.md`](../../../README.md)) measures the Python package instead, so the two
 don't compare. The Python package, several writers in one process, and a stopped process: [writers.md](writers.md).
+Days in a time zone, from rollups: [local-days.md](local-days.md).
 
 **Method:** 1 to 16 writers, each a process of its own (Bun) with a device of its own, append 100 rows at a time to one
 table on S3 for 60 s. They begin the next append right after the last one ("none"), or 2 to 6 s after its start ("4 s").

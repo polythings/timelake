@@ -98,6 +98,7 @@ missing.
 | 31 | [Queries for the newest rows read the newest partitions first, more of them at a time](0031-newest-first.md) | Accepted | 2026-12-24 | High | None |
 | 32 | [The reader has a table provider of its own, not iceberg-datafusion](0032-own-table-provider.md) | Accepted | 2026-10-20 | Medium | None |
 | 37 | [The version hint only goes up](0037-hint-only-goes-up.md) | Accepted | 2026-12-26 | High | None |
+| 40 | [Local days come from rollups in UTC](0040-local-days-from-utc-rollups.md) | Accepted | 2026-12-26 | High | In the repository |
 
 <!-- decisions:end -->
 

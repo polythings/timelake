@@ -513,7 +513,14 @@ mod tests {
                 let minutes = if rng.random_bool(0.5) { rng.random_range(0..240) } else { rng.random_range(0..1440) };
                 let b = buckets(name, step, minutes);
                 let from = at("1990-01-01T00:00:00Z") + rng.random_range(0..50 * 365) * 24 * HOUR;
-                let to = from + 90 * 24 * HOUR;
+                // Many short buckets: only the days around a change of the clock, if there is one.
+                let (from, days) = match (step, b.zone.period(from).unwrap().end) {
+                    (Step::Part(..=HOUR), end) => {
+                        (end.map_or(from, |end| end - end.rem_euclid(24 * HOUR) - 24 * HOUR), 4)
+                    }
+                    _ => (from, 90),
+                };
+                let to = from + days * 24 * HOUR;
                 let mut t = from;
                 let mut edges = vec![];
                 while t < to {

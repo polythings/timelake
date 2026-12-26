@@ -248,17 +248,16 @@ async fn a_filter_by_the_day_reads_the_rollup() {
     read_the_rollups(lake, queries).await;
 }
 
-/// If a rollup fits every site, no reading is read, also if there are more sites than readings: the plan can't know that
-/// before it runs.
+/// If a rollup fits every site, no reading is read, also if there are more sites than readings. The
+/// optimizer would then take the readings for the smaller side of the join, and read them first.
 #[tokio::test(flavor = "multi_thread")]
 async fn readings_are_not_read_if_a_rollup_fits_every_site() {
     let (_dir, lake) = lake_with_sites().await;
     let s = session(lake);
-    // Enough for the optimizer to take the readings for the smaller side.
-    const SITES: i64 = 200_000;
     for (start, reads_readings) in [("360", false), ("CASE WHEN n = 3 THEN 375 ELSE 360 END", true)] {
         let sites = format!(
-            "(SELECT n, 'America/Chicago' AS zone, {start} AS start FROM generate_series(0, {SITES}) AS g(n)) s"
+            "(SELECT n, CASE n % 2 WHEN 0 THEN 'America/Chicago' ELSE 'Europe/Berlin' END AS zone, {start} AS start
+              FROM generate_series(0, 200000) AS g(n)) s"
         );
         for join in [
             format!("iot.r r JOIN {sites} ON s.n = r.device"),
