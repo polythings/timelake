@@ -1,10 +1,11 @@
 /**
- * The specs, milestones and background pages (spec/ at the repository root), as scripts/spec_index.py lists them in
- * specs.json, milestones.json and background.json. The roadmap is the milestones.
+ * The specs, milestones, decision records, and background pages (spec/ at the repository root), as scripts/spec_index.py
+ * lists them in specs.json, milestones.json, decisions.json, and background.json. The roadmap is the milestones.
  */
 import { z } from "zod/mini"
 
 import BACKGROUND_LIST from "./background.json"
+import DECISION_LIST from "./decisions.json"
 import MILESTONE_LIST from "./milestones.json"
 import SPEC_LIST from "./specs.json"
 
@@ -29,6 +30,8 @@ const SpecSchema = z.object({
   issues: z.array(z.number()),
   /** The slugs of the milestones it is part of. */
   milestones: z.array(z.string()),
+  /** The numbers of the decision records about it. */
+  decisions: z.array(z.number()),
 })
 export type Spec = z.infer<typeof SpecSchema>
 
@@ -49,12 +52,34 @@ const MilestoneSchema = z.object({
 })
 export type Milestone = z.infer<typeof MilestoneSchema>
 
+const DecisionStatusSchema = z.enum(["accepted", "rejected", "put-off"])
+export type DecisionStatus = z.infer<typeof DecisionStatusSchema>
+
+const DecisionSchema = z.object({
+  number: z.number(),
+  /** The file name without `.md` in spec/decisions/, and the page's path: /spec/decisions/<slug>. */
+  slug: z.string(),
+  title: z.string(),
+  status: DecisionStatusSchema,
+  /** The number of the record that replaces this one. */
+  supersededBy: z.nullable(z.number()),
+  decided: z.string(),
+  confidence: z.enum(["high", "medium", "low"]),
+  /** Whether the raw results behind its numbers are in the repository. */
+  rawData: z.enum(["all", "some", "none"]),
+  summary: z.string(),
+  specs: z.array(z.number()),
+  issues: z.array(z.number()),
+})
+export type Decision = z.infer<typeof DecisionSchema>
+
 /** A page in spec/ that isn't a spec: purpose, architecture, landscape, … */
 const BackgroundPageSchema = z.object({ slug: z.string(), title: z.string(), updated: z.string(), summary: z.string() })
 export type BackgroundPage = z.infer<typeof BackgroundPageSchema>
 
 export const SPECS = z.array(SpecSchema).parse(SPEC_LIST)
 export const MILESTONES = z.array(MilestoneSchema).parse(MILESTONE_LIST)
+export const DECISIONS = z.array(DecisionSchema).parse(DECISION_LIST)
 export const BACKGROUND = z.array(BackgroundPageSchema).parse(BACKGROUND_LIST)
 
 export const AREAS = [...new Set(SPECS.map((s) => s.area))]
@@ -86,6 +111,22 @@ export const MILESTONE_STATUS_MEANING: Record<MilestoneStatus, string> = {
   planned: "Next, in order of priority.",
   exploring: "Ideas being looked into, which may not happen.",
   done: "Built and released.",
+}
+
+export const DECISION_STATUS_LABEL: Record<DecisionStatus, string> = {
+  accepted: "Accepted",
+  rejected: "Rejected",
+  "put-off": "Put off",
+}
+
+export const RAW_DATA_LABEL: Record<Decision["rawData"], string> = {
+  all: "In the repository",
+  some: "Partly in the repository",
+  none: "Not in the repository",
+}
+
+export function decisionByNumber(n: number): Decision | undefined {
+  return DECISIONS.find((d) => d.number === n)
 }
 
 export function specByNumber(n: number): Spec | undefined {

@@ -47,12 +47,13 @@ repos:
         pass_filenames: false
         stages: [pre-push]
 
-      # Specs: the indexes, the roadmap and the website's lists follow the specs' and milestones' front matter.
+      # Specs: the indexes, the roadmap and the website's lists follow the front matter of the specs, milestones,
+      # and decision records.
       - id: spec-index
         name: spec index
         entry: uv run --no-sync python scripts/spec_index.py --check
         language: system
-        files: ^(spec/|scripts/spec_index\.py|dashboard/lib/(spec|milestones|background))
+        files: ^(spec/|scripts/spec_index\.py|dashboard/lib/(spec|milestones|background|decisions))
         pass_filenames: false
 
       # The website's benchmark query descriptions and SQL follow the query files.
