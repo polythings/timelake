@@ -293,22 +293,29 @@ mod tests {
     /// gave up (#690).
     #[tokio::test]
     async fn a_late_write_of_an_older_commit_is_not_the_last() {
-        for name in ["version-hint.text", "timelake-head"] {
+        for (name, e_tags) in [
+            ("version-hint.text", false),
+            ("version-hint.text", true),
+            ("timelake-head", false),
+            ("timelake-head", true),
+        ] {
             let store = Arc::new(FaultyStore::default());
-            store.forget_e_tags();
+            if !e_tags {
+                store.forget_e_tags();
+            }
             let mut table = reopen(&store).create_table("iot.r", &schema(), opts()).await.unwrap();
             crate::flush().await;
             let mut late = store.hold(crate::testing::Op::Put, name);
             table = append(table, 0).await;
             late.arrived().await;
-            for i in 1..4 {
+            for i in 1..12 {
                 table = append(table, i).await;
             }
             // Long enough for a write that doesn't wait for the held one.
             tokio::time::sleep(Duration::from_millis(50)).await;
             late.release();
             crate::flush().await;
-            assert_eq!(named(&table).await, (5, 5), "{name}");
+            assert_eq!(named(&table).await, (13, 13), "{name}, with ETags: {e_tags}");
         }
     }
 
