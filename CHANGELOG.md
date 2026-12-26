@@ -42,6 +42,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   retention drops. PyIceberg reads the files after each write.
 - Benchmarks: results say which build of Timelake they measured, by the SHA-256 of the library and the command line, and
   by its commit if they ran on the machine of the weekly runs. Until a release, all builds have one version.
+- Benchmarks: DuckLake as a system, with its catalog in a DuckDB file, in SQLite, or in PostgreSQL, and with or without
+  small inserts kept in the catalog. Results have the size of the catalog and the CPU time of the whole machine, and the
+  cost counts the catalog's disk. `bench/profiles/lakehouse.toml` runs it beside Timelake and Iceberg.
 - Benchmarks: `timebench reads` sends a stream of small reads (latest values, a machine's last alarms, the last hour, now
   and then a long range) to tables a run left, and reports p50, p90, and p99, requests, and the share served by each
   tier of the cache.
