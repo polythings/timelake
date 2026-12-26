@@ -242,4 +242,4 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
   in PostgreSQL's binary format, and InfluxDB over Arrow Flight. Runs have `clock` in their header, and the charts over
   time show where it changed.
 - 2026-12-26: a third fault (#560): asked over HTTP, InfluxDB now and then gave no answer to four `iiot` queries that it
-  answers in 1.4 to 4 s over Arrow Flight (scale `tiny`). Its timeouts in the published runs are marked.
+  answers in 1.4 to 4.3 s over Arrow Flight (scale `tiny`). Its timeouts in the published runs are marked.

@@ -107,7 +107,7 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   ([#560](https://github.com/polythings/timelake/issues/560)): the first run of some readers includes loading a Python
   library, and every reader's runs but those of Timelake's command line include the check of the answer. And InfluxDB was
   asked over HTTP for Parquet files, where a query now and then gives no answer: four `iiot` queries ran into the time
-  limit in the published runs, and answer in 1.4 to 4 s over Arrow Flight (scale `tiny`).
+  limit in the published runs, and answer in 1.4 to 4.3 s over Arrow Flight (scale `tiny`).
   [`results/faults.json`](results/faults.json) says which readers and queries, and by how much at most on the weekly
   runs' machine; the website marks their results from it. The published times stay as they were measured.
 - Right answers: when the run includes `reference` (first), every other answer is compared with its answer at the

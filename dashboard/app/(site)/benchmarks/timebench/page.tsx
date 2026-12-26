@@ -46,7 +46,7 @@ const FAULT_TEXT: Record<string, { title: string; text: string }> = {
   },
   "influxdb-asked-over-http": {
     title: "InfluxDB may have run into the time limit because of how we asked",
-    text: "This concerns four queries of the industrial benchmark: time-above-limit, time-weighted-avg, uptime, and energy. The benchmark sent InfluxDB's queries over HTTP, and got the answers as Parquet files. Asked like that, each of these queries once gave no answer within 60 s, on the smallest scale. Over Arrow Flight, as InfluxDB's own Python client asks, and as runs with the new clock do, they answered in 1.4 to 4 s every time. We haven't measured that on the scale of the published runs yet. There, these queries ran into the limit of 600 s, and were skipped from then on. The results pages mark them. They are in no ranking, neither for InfluxDB nor, in the means over all queries, for anybody else.",
+    text: "This concerns four queries of the industrial benchmark: time-above-limit, time-weighted-avg, uptime, and energy. The benchmark sent InfluxDB's queries over HTTP, and got the answers as Parquet files. Asked like that on the smallest scale, each of these queries has given no answer within 60 s at least once. In a second test, 5 of 12 tries gave none within 20 s. Over Arrow Flight, as InfluxDB's own Python client asks, and as runs with the new clock do, they answered in 1.4 to 4.3 s every time. We haven't measured that on the scale of the published runs yet. There, these queries ran into the limit of 600 s, and were skipped from then on. The results pages mark them. They are in no ranking, neither for InfluxDB nor, in the means over all queries, for anybody else.",
   },
 }
 
