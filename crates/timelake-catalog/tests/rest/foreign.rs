@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use iceberg::TableUpdate;
 use iceberg::spec::{
-    DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, Literal, ManifestFile, ManifestList,
-    ManifestListWriter, ManifestWriterBuilder, PartitionSpec, Struct, TableMetadata,
+    DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal, ManifestFile,
+    ManifestList, ManifestListWriter, ManifestStatus, ManifestWriterBuilder, PartitionSpec, Struct, TableMetadata,
 };
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use serde_json::{Value, json};
-use timelake::Lake;
 use timelake::arrow::array::RecordBatch;
 use timelake::arrow::datatypes::{Field, Schema};
+use timelake::{Lake, LiveEntry};
 use timelake_format::layout::metadata_uri;
 
 use crate::{Client, T0, TABLE, batch, requirement_main};
@@ -149,7 +149,12 @@ fn with_field_ids(batch: &RecordBatch, metadata: &TableMetadata) -> RecordBatch 
     RecordBatch::try_new(Arc::new(Schema::new(fields)), batch.columns().to_vec()).unwrap()
 }
 
-async fn data_file(lake: &Lake, metadata: &TableMetadata, rows: &[(i64, i32, f64)], writes: Writes) -> DataFile {
+pub(crate) async fn data_file(
+    lake: &Lake,
+    metadata: &TableMetadata,
+    rows: &[(i64, i32, f64)],
+    writes: Writes,
+) -> DataFile {
     let batch = with_field_ids(&batch(rows), metadata);
     let mut writer = ArrowWriter::try_new(vec![], batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
@@ -208,7 +213,13 @@ fn manifest_writer(lake: &Lake, metadata: &TableMetadata, id: i64, writes: Write
     )
 }
 
-async fn manifest(lake: &Lake, metadata: &TableMetadata, id: i64, file: DataFile, writes: Writes) -> ManifestFile {
+pub(crate) async fn manifest(
+    lake: &Lake,
+    metadata: &TableMetadata,
+    id: i64,
+    file: DataFile,
+    writes: Writes,
+) -> ManifestFile {
     let builder = manifest_writer(lake, metadata, id, writes);
     let mut writer = if writes == Writes::Deletes { builder.build_v2_deletes() } else { builder.build_v2_data() };
     writer.add_file(file, -1).unwrap();
@@ -244,6 +255,37 @@ pub(crate) async fn commit_past_the_catalog(lake: &Lake, commit: &Value) {
     lake.storage().write(&metadata_uri(table.location(), table.version() + 1), next.into()).await.unwrap();
 }
 
+/// The manifests in the list of `snapshot`, one of a commit's.
+pub(crate) async fn listed(lake: &Lake, snapshot: &Value) -> Vec<ManifestFile> {
+    let bytes = lake.storage().read(snapshot["manifest-list"].as_str().unwrap()).await.unwrap();
+    ManifestList::parse_with_version(&bytes, FormatVersion::V2).unwrap().consume_entries().into_iter().collect()
+}
+
+/// Gives `snapshot`, one of a commit's to a table with `metadata`, another list, with the manifests `all`.
+pub(crate) async fn list(lake: &Lake, metadata: &TableMetadata, snapshot: &mut Value, all: Vec<ManifestFile>) {
+    let number = |key: &str| snapshot[key].as_i64().unwrap();
+    let list = write_list(lake, metadata, number("snapshot-id"), number("sequence-number"), all).await;
+    snapshot["manifest-list"] = list.into();
+}
+
+/// A manifest of the snapshot `id` that says of older files that they are kept or removed.
+pub(crate) async fn older(
+    lake: &Lake,
+    metadata: &TableMetadata,
+    id: i64,
+    files: impl IntoIterator<Item = (LiveEntry, ManifestStatus)>,
+) -> ManifestFile {
+    let mut writer = manifest_writer(lake, metadata, id, Writes::Data).build_v2_data();
+    for (file, status) in files {
+        let (data_file, sequence) = (file.data_file.as_ref().clone(), file.sequence_number);
+        match status {
+            ManifestStatus::Deleted => writer.add_delete_file(data_file, sequence, Some(sequence)).unwrap(),
+            _ => writer.add_existing_file(data_file, file.snapshot_id, sequence, Some(sequence)).unwrap(),
+        }
+    }
+    writer.write_manifest_file().await.unwrap()
+}
+
 /// A commit that replaces `old` by a file of `rows`, as an engine deletes rows by copy-on-write;
 /// without rows, one that only removes it.
 pub(crate) async fn rewrite(client: &Client, lake: &Lake, old: &str, rows: &[(i64, i32, f64)]) -> Value {
@@ -252,22 +294,16 @@ pub(crate) async fn rewrite(client: &Client, lake: &Lake, old: &str, rows: &[(i6
     let table = lake.table("iot.r").await.unwrap();
     let metadata = table.metadata();
     let snapshot = &mut commit["updates"][0]["snapshot"];
-    let (id, sequence) = (snapshot["snapshot-id"].as_i64().unwrap(), snapshot["sequence-number"].as_i64().unwrap());
+    let id = snapshot["snapshot-id"].as_i64().unwrap();
     // The manifest with the new file, and one that has the old file as removed and keeps the rest.
-    let bytes = lake.storage().read(snapshot["manifest-list"].as_str().unwrap()).await.unwrap();
-    let list = ManifestList::parse_with_version(&bytes, metadata.format_version()).unwrap();
-    let added = list.consume_entries().into_iter().find(|m| m.added_snapshot_id == id && !rows.is_empty());
-    let mut writer = manifest_writer(lake, metadata, id, Writes::Data).build_v2_data();
-    for file in table.files().await.unwrap().iter() {
-        let (data_file, sequence) = (file.data_file.as_ref().clone(), file.sequence_number);
-        if data_file.file_path() == old {
-            writer.add_delete_file(data_file, sequence, Some(sequence)).unwrap();
-        } else {
-            writer.add_existing_file(data_file, file.snapshot_id, sequence, Some(sequence)).unwrap();
-        }
-    }
-    let kept = writer.write_manifest_file().await.unwrap();
-    snapshot["manifest-list"] =
-        write_list(lake, metadata, id, sequence, added.into_iter().chain([kept]).collect()).await.into();
+    let added = listed(lake, snapshot).await.into_iter().find(|m| m.added_snapshot_id == id && !rows.is_empty());
+    let files = table.files().await.unwrap();
+    let kept = files.iter().map(|file| {
+        let is_old = file.data_file.file_path() == old;
+        let status = if is_old { ManifestStatus::Deleted } else { ManifestStatus::Existing };
+        (file.clone(), status)
+    });
+    let kept = older(lake, metadata, id, kept).await;
+    list(lake, metadata, snapshot, added.into_iter().chain([kept]).collect()).await;
     commit
 }

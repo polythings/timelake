@@ -596,9 +596,13 @@ impl Table {
         }
     }
 
+    /// The manifests of `snapshot`, one of this table, with those of delete files.
+    pub async fn all_manifests_at(&self, snapshot: &SnapshotRef) -> Result<Arc<Vec<ManifestFile>>> {
+        self.lake.manifest_list(snapshot.manifest_list(), self.version.metadata.format_version()).await
+    }
+
     async fn manifests_at(&self, snapshot: &SnapshotRef) -> Result<Arc<Vec<ManifestFile>>> {
-        let manifests =
-            self.lake.manifest_list(snapshot.manifest_list(), self.version.metadata.format_version()).await?;
+        let manifests = self.all_manifests_at(snapshot).await?;
         match manifests.iter().find(|m| m.content != ManifestContentType::Data) {
             Some(m) => Err(self.has_deletes(&m.manifest_path)),
             None => Ok(manifests),
@@ -659,13 +663,13 @@ impl Table {
 
     /// All live data files at `snapshot`, also if it has delete files: rows that those delete are still in the files.
     pub(crate) async fn data_files_at(&self, snapshot: &SnapshotRef) -> Result<Vec<LiveEntry>> {
-        let manifests =
-            self.lake.manifest_list(snapshot.manifest_list(), self.version.metadata.format_version()).await?;
+        let manifests = self.all_manifests_at(snapshot).await?;
         let of_data = |m: &&ManifestFile| m.content == ManifestContentType::Data;
         self.live_in(&manifests.iter().filter(of_data).cloned().collect::<Vec<_>>()).await
     }
 
-    async fn live_in(&self, manifests: &[ManifestFile]) -> Result<Vec<LiveEntry>> {
+    /// The files that `manifests`, some of this table's, have as live.
+    pub async fn live_in(&self, manifests: &[ManifestFile]) -> Result<Vec<LiveEntry>> {
         let loaded = futures::future::try_join_all(manifests.iter().map(|m| self.lake.manifest(m))).await?;
         Ok(loaded.iter().flat_map(|es| es.iter().filter(|e| e.status != ManifestStatus::Deleted).cloned()).collect())
     }

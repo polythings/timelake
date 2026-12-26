@@ -357,6 +357,7 @@ What it brings with 1 to 16 clients, and for those that write to the table witho
 - mark rows as deleted (merge-on-read), or add data files that aren't Parquet, are outside the table's directory, are in
   another partitioning or in the partition of another time, or have rows without a required column, as far as the
   manifests say;
+- lose files of the table without saying so (below);
 - with `dedup`, remove or rewrite a file while other files may have versions of its rows. Rows that stay in a rewritten
   file are committed again and would win over later ones, and without a row's newest version an older one would show. In a
   table with insertion times that can also be one committed later: of two writers at once, the first to insert may be the
@@ -366,6 +367,22 @@ What it brings with 1 to 16 clients, and for those that write to the table witho
 - write Timelake's keys into a snapshot's summary, such as a last-value index that doesn't have the new rows;
 - call a snapshot an append that removes files, since rollups and the last-value index go by what a snapshot says it does;
 - expire snapshots that an upgrade keeps for a rollback ([spec 8](0008-format-versions.md)).
+
+**Files of the table that a commit doesn't mention.** A snapshot's manifest list says which files the table has after it,
+the older ones included. An engine that makes the list from an older snapshot than the one it names as its parent, or
+that merges manifests and forgets one, takes rows out of the table, and nothing in its commit says so. So the catalog
+compares the list with that of the parent:
+
+- a manifest that the snapshot didn't write itself has to be in the parent's list, with the same sequence number;
+- if a manifest of the parent isn't in the list, each file in it has to be in one that the snapshot wrote, as kept, with
+  its sequence number, or as removed. No other file can be;
+- the parent has to be in the table, or in the same commit.
+
+An engine that rewrites or merges manifests, or replaces files, says all this, and its commit is accepted. A snapshot
+without a parent, which replaces all rows, has only manifests of its own. An append that goes on top of others gets a
+list from the catalog in any case, so what its own leaves out isn't lost, and it isn't refused. The parent's list and
+manifests are in memory if this process has read or committed that snapshot: an append and a rewrite then take as many
+requests as without the comparison.
 
 For every table, also one without Timelake settings, the UUID, the location, and the format version stay, and the current
 snapshot can't be removed.
@@ -473,8 +490,8 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
 ## Open questions and issues
 
 - [#129](https://github.com/polythings/timelake/issues/129) timelake-catalog: an Iceberg REST catalog service
-- [#502](https://github.com/polythings/timelake/issues/502) Compare a commit's manifest list with its parent's: what it
-  leaves out, and manifests of other snapshots, aren't noticed
+- [#502](https://github.com/polythings/timelake/issues/502) Rows that an engine wrote twice in one commit, and a file
+  that it adds a second time, aren't noticed
 - [#500](https://github.com/polythings/timelake/issues/500) Taking back a table that was dropped without its files
 - [#481](https://github.com/polythings/timelake/issues/481) Maintenance: build the last-value index again after another
   engine's commit
@@ -508,3 +525,4 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
   ([decision 50](decisions/0050-a-writer-asks-a-catalog-to-wait.md)). Not for everybody by default, since an engine that
   replaces rows sends an append, too ([decision 51](decisions/0051-a-client-asks-for-its-appends-to-go-on-top.md)).
 - 2026-12-26: planning scans (decision 60), and why there are no commit events (decision 61).
+- 2026-12-26: a commit has to say what became of every file that the table had.

@@ -3,8 +3,9 @@
 use timelake_format::contract::duration_micros;
 
 use super::telling::Joined;
+use super::variant::Made;
 use super::waits::Waits;
-use crate::config::{ExpectedRule, FlatlineRule, RangeRule, RateRule, SqlRule, TooOftenRule};
+use crate::config::{ExpectedRule, FlatlineRule, RangeRule, RateRule, RuleKind, SqlRule, TooOftenRule};
 
 /// What a rule remembers of a series, or of a group of them.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -23,6 +24,34 @@ pub(super) struct Memory {
     pub waits: Option<Box<Waits>>,
     /// Of a rule with `min_interval`.
     pub joined: Option<Box<Joined>>,
+    /// The rule and limits that all of this comes from.
+    pub made: Made,
+}
+
+impl Memory {
+    /// Forgets what the rows before said of an incident that hasn't begun: some were missed, and they can have said
+    /// something else.
+    pub(super) fn forget_run(&mut self) {
+        if self.raised {
+            return;
+        }
+        (self.since, self.rows, self.before) = (None, 0, None);
+        if let Some(waits) = &mut self.waits {
+            (waits.due, waits.start, waits.answered, waits.aborted) = (None, None, None, None);
+        }
+    }
+
+    /// Whether nothing is remembered.
+    pub(super) fn is_empty(&self) -> bool {
+        let Self { since, raised, rows, before, newest_event, waits, joined, made: _ } = self;
+        !raised
+            && *rows == 0
+            && since.is_none()
+            && before.is_none()
+            && newest_event.is_none()
+            && waits.is_none()
+            && joined.is_none()
+    }
 }
 
 /// A value and its time (µs).
@@ -49,6 +78,10 @@ pub(super) enum Seen {
         expect: bool,
         abort: bool,
     },
+    /// The condition without which the rule doesn't look isn't true.
+    Off,
+    /// Nobody knows whether it is.
+    Unknown,
 }
 
 /// Why there is an event at its time: the column `reason`.
@@ -64,6 +97,12 @@ pub(super) enum Reason {
     Delay,
     /// The series is forgotten, or isn't in the table any more.
     Forgotten,
+    /// The rule or one of its settings has changed, or is gone.
+    Change,
+    /// The condition without which the rule doesn't look (`while`) isn't true any more.
+    While,
+    /// A series that is known has never sent a row.
+    NeverSent,
 }
 
 impl Reason {
@@ -74,6 +113,9 @@ impl Reason {
             Self::Aborted => "aborted",
             Self::Delay => "delay",
             Self::Forgotten => "forgotten",
+            Self::Change => "change",
+            Self::While => "while",
+            Self::NeverSent => "never_sent",
         }
     }
 }
@@ -145,6 +187,21 @@ impl From<&ExpectedRule> for Check {
     }
 }
 
+impl Check {
+    /// What a rule of this kind compares, unless it is about missing data.
+    pub(super) fn of(kind: &RuleKind) -> Option<Self> {
+        match kind {
+            RuleKind::Range(rule) => Some(rule.into()),
+            RuleKind::RateOfChange(rule) => Some(rule.into()),
+            RuleKind::Flatline(rule) => Some(rule.into()),
+            RuleKind::Sql(rule) => Some(rule.into()),
+            RuleKind::TooOften(rule) => Some(rule.into()),
+            RuleKind::Expected(rule) => Some(rule.into()),
+            RuleKind::MissingData(_) => None,
+        }
+    }
+}
+
 /// Whether the condition holds with a reading.
 struct Holds {
     /// It does, since this time at the latest.
@@ -173,8 +230,8 @@ impl Check {
         let Holds { since, clear } = self.holds(memory, time, seen)?;
         // In a group, a row can be older than those before it. No span ends before it begins.
         let until = memory.since.map_or(time, |since| since.max(time)).saturating_add(1);
-        let change =
-            |raised, since, rows| Some(Change { raised, time, since, until, rows: Some(rows), reason: Reason::Rows });
+        let reason = if seen == Seen::Off { Reason::While } else { Reason::Rows };
+        let change = |raised, since, rows| Some(Change { raised, time, since, until, rows: Some(rows), reason });
         if memory.raised {
             memory.rows += 1;
             if !clear || since.is_some() {
@@ -200,6 +257,35 @@ impl Check {
         if memory.raised { change(true, since, memory.rows) } else { None }
     }
 
+    /// What the row at `time`, which the series had before the limits changed, says with the new ones when the clock
+    /// says `now`. It counts as one row, whether it was counted before or not.
+    pub(super) fn again(self, memory: &mut Memory, time: i64, seen: Seen, now: i64) -> Option<Change> {
+        if matches!(self, Self::Rate { .. }) && memory.before.is_some() {
+            // It can't be compared with the one before it any more.
+            return None;
+        }
+        let Holds { since, clear } = self.holds(memory, time, seen)?;
+        let change = |raised, since, rows| {
+            let until = time.saturating_add(1);
+            Some(Change { raised, time: now, since, until, rows: Some(rows), reason: Reason::Change })
+        };
+        if memory.raised {
+            if !clear || since.is_some() {
+                return None;
+            }
+            memory.raised = false;
+            return change(false, memory.since.take().unwrap_or(time), std::mem::take(&mut memory.rows));
+        }
+        let Some(since) = since else {
+            (memory.since, memory.rows) = (None, 0);
+            return None;
+        };
+        memory.rows = memory.rows.max(1);
+        let since = *memory.since.get_or_insert(since);
+        memory.raised = time.saturating_sub(since) >= self.held_for() && memory.rows >= self.count();
+        if memory.raised { change(true, since, memory.rows) } else { None }
+    }
+
     fn held_for(self) -> i64 {
         match self {
             Self::Range { held_for, .. } | Self::Flatline { held_for, .. } | Self::Sql { held_for, .. } => held_for,
@@ -216,6 +302,15 @@ impl Check {
 
     fn holds(self, memory: &mut Memory, time: i64, seen: Seen) -> Option<Holds> {
         let value = match (self, seen) {
+            (_, Seen::Off) => {
+                // What comes once the condition is true again isn't compared with what was before.
+                memory.before = None;
+                return Some(Holds { since: None, clear: true });
+            }
+            (_, Seen::Unknown) => {
+                memory.forget_run();
+                return None;
+            }
             (Self::Sql { .. }, Seen::Condition { when, clear }) => {
                 return Some(Holds { since: when.then_some(time), clear });
             }
