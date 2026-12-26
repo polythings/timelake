@@ -58,8 +58,8 @@ pub struct BatchId {
 /// The number of a batch, for an input that numbers its batches and appends them in that order.
 ///
 /// A table keeps the last number of each input. A batch with that number or a lower one counts as known, also if the
-/// table never had it. So one that is late must not be left behind: append it before those with higher numbers. Numbers
-/// may be left out.
+/// table never had it. So send the next number only after the append of the one before has succeeded: if that one fails
+/// and comes again later, its rows are in no table, and the append says `duplicate`. Numbers may be left out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchNumber {
     /// Whose batches they are: the name of the input.

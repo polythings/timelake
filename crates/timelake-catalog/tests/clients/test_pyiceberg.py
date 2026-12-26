@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -285,6 +286,26 @@ def test_deletes_by_rewriting_files(client: RestCatalog, warehouse: Warehouse) -
     with pytest.raises(BadRequestError, match="timelake maintain"):
         table.delete("device = 1")
     assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 2 ORDER BY time") == [("12.0",), ("11.0",)]
+
+
+def test_a_row_from_the_future_can_be_deleted(client: RestCatalog, warehouse: Warehouse) -> None:
+    """As the page on ingestion says: such a row hides the later readings of its device from ``latest``."""
+    warehouse.append("iot.readings", "time,device,value\n2126-01-01T00:00:00Z,1,99.0\n")
+    warehouse.append("iot.readings", "time,device,value\n2026-01-01T09:00:00Z,1,9.0\n")
+    ahead = "SELECT device, max(time) FROM iot.readings WHERE time > now() + INTERVAL '1 day' GROUP BY device"
+
+    def newest() -> dict[int, float]:
+        lines = warehouse.timelake("latest", "iot.readings", "--format", "json").splitlines()
+        return {row["device"]: row["value"] for row in map(json.loads, lines)}
+
+    assert [device for device, _ in warehouse.rows(ahead)] == ["1"]
+    assert newest() == {1: 99.0, 2: 11.0}
+
+    warehouse.timelake("maintain", "iot.readings")
+    client.load_table("iot.readings").delete("device = 1 and time > '2027-01-01T00:00:00+00:00'")
+    warehouse.timelake("maintain", "iot.readings")
+    assert warehouse.rows(ahead) == []
+    assert newest() == {1: 9.0, 2: 11.0}
 
 
 def test_creates_tables(client: RestCatalog, warehouse: Warehouse) -> None:

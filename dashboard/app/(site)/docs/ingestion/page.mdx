@@ -287,9 +287,52 @@ The service closes its ports as soon as it is told to stop, but a load balancer 
 
 If the pipeline or an input can’t go on, for example because [the table was dropped](#when-the-table-changes), the service exits with the reason. Let the platform start it again.
 
+## Times ahead of the clock
+
+A device with a wrong clock can send a time that is years ahead. If such a row were stored, it would be the newest of its device until that time has come, and hide the readings after it from [latest-row queries](/docs/cli#latest) and [rules](#rules). So a pipeline takes no record whose time is **more than one day ahead of the clock**. It becomes a [dead letter](#dead-letters), and the other records of its batch are stored.
+
+**If the [processors need every record of a batch](#processors), this limit doesn’t apply**, since one wrong clock would reject the records of all other devices in the batch. The log says so when the pipeline opens. A limit that you set for the table applies there, too, and then the whole batch is one dead letter. To leave out only such rows, filter them in the first processor: `SELECT * FROM batch WHERE time < now() + INTERVAL '1 day'`.
+
+**If your data is ahead of the clock, as forecasts are, change the limit.** It is a setting of the output table, and the pipeline follows it from its next commit on. If it refuses every record of its batches, it looks at the table again after each of them. What the table says counts instead of the day, whether it is less, more, or `off` for no limit:
+
+```bash
+timelake alter iot.forecasts --set max-time-ahead=30d
+```
+
+Programs that write to the table without a pipeline have no limit unless the table sets one. With one, an append with a later row is an error, and nothing of it is written.
+
+**How to notice it.** `timelake_ingest_rejected_ahead_records_total`, or `stats().rejected_ahead`, counts these records. The dead letter’s `reason` has the record’s time, the limit, the time that it was compared with, and the name of the setting:
+
+```sql
+SELECT received_at, reason, payload FROM iot.readings_dead_letter WHERE reason LIKE '%max-time-ahead%'
+```
+
+**How to bring the records back.** Raise the limit first, and wait for the pipeline’s next commit, or start it again. Then send the `payload` of these dead letters to the same input again. Don’t send them with the [batch id](#batch-ids) that they came with: the table knows it already, and leaves the batch out. If a payload is a whole batch, all of its records come again. The dead letters stay in their table, so note which ones you have sent.
+
+**Which clock it is.** For records sent over HTTP or with `push`, it is that of the machine that the pipeline runs on, at the moment the batch arrived. If that clock is behind by more than the limit, good records become dead letters. If it is ahead, times that are too late by as much are stored. For a Kinesis stream, it is the time at which the stream got the record, so one that is read again later gets the same answer. A batch that is sent again over HTTP later is compared with the later time, and can pass then.
+
+A new limit doesn’t apply to rows that the pipeline has read already.
+
+### A row that is in the table already
+
+Rows that are in the table stay when you set a limit. This finds the devices that have some:
+
+```sql
+SELECT device, count(*), max(time) FROM iot.readings WHERE time > now() + INTERVAL '1 day' GROUP BY device
+```
+
+Timelake [can’t delete rows itself yet](/docs/limitations). PyIceberg can, through the [REST catalog](/docs/rest-catalog), if the table has no [rollups](/docs/rollups). Run `timelake maintain iot.readings` before it, which leaves one version of each row, and again after it, which builds the last-value index without the deleted rows:
+
+```python
+table = catalog.load_table("iot.readings")
+table.delete("device = 'pump-7' and time > '2027-01-01T00:00:00+00:00'")
+```
+
+In a table with rollups, such a row stays until its time has come, or until Timelake can delete rows ([#16](https://github.com/polythings/timelake/issues/16)).
+
 ## When the table changes
 
-Another program can change the table while the pipeline runs. The pipeline sees a new schema with its next commit. The batches that are sent after that commit was acknowledged are read into it, and those before may be. A field that has no column any more is then what [`unknown_fields`](#decoding) says, as at any other time: the record is a dead letter, or the field is left out.
+Another program can change the table while the pipeline runs. The pipeline sees a new schema with its next commit. The batches that are sent after that commit was acknowledged are read into it, and those before may be. A field that has no column any more is then what [`unknown_fields`](#decoding) says, as at any other time: the record is a dead letter, or the field is left out. The table’s limit for [times ahead of the clock](#times-ahead-of-the-clock) (`max-time-ahead`) is followed the same way.
 
 A batch that was read before may not fit the new schema, because it has a value for a column that was dropped or renamed, or for one that got another type. A new column, or a wider type such as `long` instead of `int`, is no reason. None of the rows of such a batch are stored, and the other batches of the same commit are. It has to be read again, so that its records are judged by the new schema:
 
@@ -649,7 +692,7 @@ A series that is no longer in the table, for example because of its retention, i
 
 At most `limits.max_rule_series` series can have an open event. Of the others, the log says how many there are.
 
-**A row from the future hides the other rows of its series.** The index has only the newest row of each series. If that one is more than an hour ahead of the clock, it doesn’t say when the device was last heard of, so no rule raises an event for it, or for a group that it belongs to. An event that is open stays open, but a row of another series in the group clears it. The log says how many series this is about when there are more of them. It lasts until the time of the row has come: Timelake [can’t delete rows yet](/docs/limitations). A processor keeps such rows out of the table: `SELECT * FROM batch WHERE time < now() + INTERVAL '1 hour'`.
+**A row from the future hides the other rows of its series.** The index has only the newest row of each series. If that one is more than an hour ahead of the clock, it doesn’t say when the device was last heard of, so no rule raises an event for it, or for a group that it belongs to. An event that is open stays open, but a row of another series in the group clears it. The log says how many series this is about when there are more of them. It lasts until the time of the row has come: Timelake [can’t delete rows yet](/docs/limitations). A pipeline [keeps rows out](#times-ahead-of-the-clock) that are more than a day ahead, and the table’s `max-time-ahead` can say less.
 
 ### What the rules remember
 

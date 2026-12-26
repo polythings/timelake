@@ -2533,6 +2533,22 @@ mod tests {
         }
     }
 
+    /// A rollup refuses no bucket for being ahead of the clock: the raw table has taken its rows (#532).
+    #[tokio::test]
+    async fn a_rollup_has_the_buckets_of_rows_from_the_future() {
+        let store = before_retention(&WIDTHS[..2], "3650d", &[2, 0], &[0]).await;
+        let rollup = reopen(&store).table("iot.r_hour").await.unwrap();
+        rollup.set_properties(&[("max-time-ahead", Some("1h"))]).await.unwrap();
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        let future = [days(&[-400], 7, &[1]), days(&[-400], 607, &[1])];
+        t.append(&future, no_maintenance()).await.unwrap();
+        crate::flush().await;
+        let want = complete(&store, "r_hour").await;
+        maintain(&store).await.unwrap();
+        assert_eq!(stored(&store, "r_hour").await, want);
+        check_answers(&store, "a row from the future").await;
+    }
+
     /// A day that another program deleted between others isn't what a retention drops: the days before it still take
     /// late readings.
     #[tokio::test]

@@ -55,6 +55,8 @@ pub(crate) struct Rejected {
     /// with a column the table doesn't have, or if they weren't told apart.
     pub records: usize,
     pub reason: String,
+    /// Whether the reason is a time that is too far ahead of the clock.
+    pub ahead: bool,
     /// The records as they arrived, or as JSON lines if they came as Arrow rows.
     pub payload: Bytes,
 }
@@ -67,7 +69,7 @@ impl Rejected {
 
     /// Everything in `message`, and in what came with it.
     pub(crate) fn whole(message: usize, records: usize, reason: &str, payload: Bytes) -> Self {
-        Self { message, record: None, records, reason: shorten(reason, REASON).into_owned(), payload }
+        Self { message, record: None, records, reason: shorten(reason, REASON).into_owned(), ahead: false, payload }
     }
 
     /// Bytes it takes in memory.
@@ -83,6 +85,8 @@ impl Rejected {
 pub(crate) struct Whole {
     pub records: usize,
     pub reason: String,
+    /// Whether the reason is a time that is too far ahead of the clock.
+    pub ahead: bool,
 }
 
 /// What came of messages.
@@ -196,7 +200,7 @@ impl Decoder {
             } else {
                 self.arrow(first, &alike[0], &mut max_bad, budget, &mut out)
             }
-            .map_err(|reason| Whole { records: count(messages), reason })?;
+            .map_err(|reason| Whole { records: count(messages), reason, ahead: false })?;
             first += alike.len();
         }
         Ok(out)

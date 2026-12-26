@@ -2,6 +2,7 @@
 //! refused by the table later.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use timelake::arrow::array::{Array, ArrayRef, RecordBatch, TimestampMicrosecondArray};
 use timelake::arrow::compute::kernels::zip::zip;
@@ -9,7 +10,8 @@ use timelake::arrow::compute::{is_not_null, max, min};
 use timelake::arrow::datatypes::{Field, FieldRef, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
 use timelake::{Contract, Table, align_batch};
-use timelake_format::rows::{convert, with_ingest_time};
+use timelake_format::property;
+use timelake_format::rows::{convert, newest_time, with_ingest_time};
 
 /// When rows were inserted (µs). Of two copies of a row, the one that was inserted later counts.
 #[derive(Clone, Copy, Debug)]
@@ -45,22 +47,52 @@ impl Inserted<'_> {
     }
 }
 
+/// How far ahead of the clock the time of a row may be if the output table doesn't say it (`max-time-ahead`). Another
+/// writer of the table has no such limit, but a pipeline can put the record aside, where nobody loses it. It has none
+/// either where it could only put aside the whole batch: a device's clock would stop the data of all others.
+const MAX_TIME_AHEAD: Duration = Duration::from_hours(24);
+
+/// Why rows can't be stored.
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    pub reason: String,
+    /// Whether it is a time that is too far ahead of the clock.
+    pub ahead: bool,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self { reason, ahead: false }
+    }
+}
+
 /// What the output table takes.
 #[derive(Clone, Debug)]
 pub(crate) struct Target {
     schema: SchemaRef,
     contract: Contract,
+    /// Whether the table says how far ahead of the clock a time may be, if only that there is no limit.
+    has_limit: bool,
 }
 
 impl Target {
     pub(crate) fn new(table: &Table) -> Self {
-        Self { schema: table.schema(), contract: table.contract().clone() }
+        let mut contract = table.contract().clone();
+        let has_limit = table.metadata().properties().contains_key(property::MAX_TIME_AHEAD);
+        if !has_limit {
+            contract.max_time_ahead = Some(MAX_TIME_AHEAD);
+        }
+        Self { schema: table.schema(), contract, has_limit }
     }
 
     /// Whether this is still what `table` takes.
     pub(crate) fn is_for(&self, table: &Table) -> bool {
-        let rules = |c: &Contract| (c.time_column.clone(), c.chunk, c.ingest_time_column.clone(), c.dedup);
-        self.schema == table.schema() && rules(&self.contract) == rules(table.contract())
+        let rules = |t: &Self| {
+            let c = &t.contract;
+            (c.time_column.clone(), c.chunk, c.ingest_time_column.clone(), c.dedup, c.max_time_ahead, t.has_limit)
+        };
+        let now = Self::new(table);
+        self.schema == now.schema && rules(self) == rules(&now)
     }
 
     /// The table's columns as records have to fill them: without an insertion time, which the
@@ -78,6 +110,33 @@ impl Target {
     /// The time column, if the table is partitioned by it.
     fn partitioned_by(&self) -> Option<&String> {
         self.contract.time_column.as_ref().filter(|_| self.contract.chunk.is_some())
+    }
+
+    /// Whether times are checked: always by the table's limit, and by the pipeline's own if it can reject one record of
+    /// a batch, `by_record`.
+    pub(crate) fn checks_times(&self, by_record: bool) -> bool {
+        by_record || self.has_limit
+    }
+
+    /// [`fit`](Self::fit) for rows that were just read, which refuses those that are too far ahead of the time they were
+    /// inserted (`max-time-ahead`). Nothing checks that again: the answer is the same whenever they are read or committed.
+    pub(crate) fn take(&self, batch: &RecordBatch, inserted: Inserted<'_>) -> Result<RecordBatch, Refusal> {
+        let rows = self.fit(batch, inserted)?;
+        let check = |rows: &RecordBatch, at: i64| {
+            let newest = newest_time(&self.contract, Some(rows)).map_err(|e| e.to_string())?;
+            let ahead = |e: timelake_format::FormatError| Refusal { reason: e.to_string(), ahead: true };
+            newest.map_or(Ok(()), |time| self.contract.check_ahead(time, at).map_err(ahead))
+        };
+        match inserted {
+            Inserted::At(time) => check(&rows, time)?,
+            // One by one only if there can be such a row.
+            Inserted::Each(times) => {
+                if times.iter().min().is_some_and(|&first| check(&rows, first).is_err()) {
+                    times.iter().enumerate().try_for_each(|(row, &time)| check(&rows.slice(row, 1), time))?;
+                }
+            }
+        }
+        Ok(rows)
     }
 
     /// `batch` in the table's schema, with the insertion times `inserted` where it brings none. They order
@@ -129,6 +188,8 @@ pub(crate) fn without_dropped(rows: &RecordBatch, schema: &Schema) -> Result<Rec
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use timelake::arrow::array::TimestampNanosecondArray;
 
     use super::*;
@@ -149,6 +210,29 @@ mod tests {
         for inserted in [Inserted::Each(&[7, 8]), Inserted::At(7)] {
             let refused = fill(vec![Some(3_001), None], inserted).unwrap_err();
             assert!(refused.contains("at"), "{refused}");
+        }
+    }
+
+    /// A stream's record can be read again days later, by another process. It is too far ahead of the clock or not by the
+    /// time at which the stream got it, so the answer is the same each time, and it is one about each row.
+    #[tokio::test]
+    async fn a_row_is_ahead_of_the_time_its_source_got_it() {
+        const HOUR: i64 = 3_600_000_000;
+        let dir = tempfile::TempDir::new().unwrap();
+        let lake = timelake::Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
+        let schema = timelake::parse_schema("time:timestamptz").unwrap();
+        let mut options = timelake::TableOptions { time_column: Some("time".into()), ..Default::default() };
+        options.properties.insert("timelake.max-time-ahead".into(), "1h".into());
+        let target = Target::new(&lake.create_table("iot.r", &schema, options).await.unwrap());
+        let take = |times: [i64; 2], inserted: Inserted<'_>| {
+            let times: ArrayRef = Arc::new(TimestampMicrosecondArray::from(times.to_vec()).with_timezone("UTC"));
+            target.take(&RecordBatch::try_from_iter([("time", times)]).unwrap(), inserted).map(|rows| rows.num_rows())
+        };
+        assert_eq!(take([HOUR, 5 * HOUR], Inserted::Each(&[0, 4 * HOUR])).unwrap(), 2);
+        assert_eq!(take([0, HOUR], Inserted::At(0)).unwrap(), 2);
+        for inserted in [Inserted::Each(&[4 * HOUR, 0]), Inserted::Each(&[0, 0]), Inserted::At(0)] {
+            let refused = take([HOUR, HOUR + 1], inserted).unwrap_err();
+            assert!(refused.ahead && refused.reason.contains("max-time-ahead"), "{refused:?}");
         }
     }
 }

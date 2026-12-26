@@ -412,7 +412,8 @@ pub static SETTINGS: &[Setting] = &[
         since: "0.5.0",
         description: "Inline maintenance rewrites a partition whole (sorted, duplicates removed) once the table holds \
                       data newer than the partition's end by this much and the partition has two small files, \
-                      whether the append touched it or not. `off` leaves it to the size tiers.",
+                      whether the append touched it or not. Rows from the future count as rows of now. `off` leaves \
+                      it to the size tiers.",
     },
     Setting {
         name: "read-dedup",
@@ -612,6 +613,19 @@ pub static SETTINGS: &[Setting] = &[
                       such a snapshot still reads its files. Files that have to wait stay for at least 10 minutes. \
                       Measured with the writers' clocks, which must roughly agree. `off` deletes files as soon as \
                       their snapshots expire.",
+    },
+    Setting {
+        name: "max-time-ahead",
+        kind: Kind::DurationOrOff,
+        default: DefaultValue::Value("off"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "How far ahead of the writer's clock the time of an appended row may be. An append with a later \
+                      row writes nothing and ends with an error that names the row's time; an ingest pipeline puts such \
+                      a record into its dead-letter table and stores the others. `off` takes every time. If it isn't \
+                      set, appends take every time, and ingest pipelines that can reject a \
+                      record alone take times up to one day ahead: tables of \
+                      forecasts need a longer time or `off`. Rows that are in the table stay.",
     },
     Setting {
         name: "batch-id-retention",
@@ -931,6 +945,7 @@ mod tests {
             property::HEAD_INLINE_BYTES,
             property::HEAD_READ_BYTES,
             property::KEEP_SNAPSHOTS_UNTIL,
+            property::MAX_TIME_AHEAD,
             property::BATCH_ID_RETENTION,
             property::MAX_BATCH_IDS,
             property::BATCH_ID_RECORD,
@@ -960,7 +975,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 54, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 55, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

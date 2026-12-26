@@ -37,6 +37,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - A batch can have a number beside its id, for senders that number their batches and append them in that order:
   `append(…, batch_number=("line 1", 42))` in Python, `BatchId::number` in Rust. The table keeps the last number of each
   input without a time limit (`Table.batch_number(input)`). A batch with that number or a lower one is a duplicate.
+- The table setting `max-time-ahead` says how far ahead of the clock the time of a row may be, such as `1h`, against
+  devices with a wrong clock. An append with a later row writes nothing, and its error names the time. An ingest
+  pipeline puts only that record into the dead-letter table, and counts it in `rejected_ahead_records_total`. **Without
+  the setting, a pipeline takes no record that is more than one day ahead,** if it can reject the record
+  alone (its processors don't need every record of a batch): set `max-time-ahead` to more, or to `off`,
+  for tables of forecasts. Other writers have no limit by default
+  ([#532](https://github.com/polythings/timelake/issues/532)).
 - Snapshot summary properties that start with `timelake.ingest.` go on to every later snapshot, through compaction,
   retention, and other writers' appends: for programs that keep their position in a stream in the table. They outlast
   their snapshot, also after commits of other engines.
@@ -745,6 +752,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   left out `realloc`, so the system allocator's growth in place went unused.
 - The WebAssembly reader (the TypeScript client) treated every time column as microseconds: on a `timestamp_ns` column,
   or a Parquet file with millisecond times, time ranges, buckets and pruning gave wrong results without an error.
+- One row with a time far in the future, from a device with a wrong clock, made each append rewrite the whole partition
+  that it wrote to ([#531](https://github.com/polythings/timelake/issues/531)). `compact-cold-after` took the time of that
+  row for how far the data had come, so every partition counted as done. Now rows from the future count as rows of now.
 - A failed write from the TypeScript client (or its compaction) left the multipart upload it had started open, and
   the files it had already finished in the table's directory; S3 and R2 keep and bill such parts. It now aborts the
   upload and deletes the files.

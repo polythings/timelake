@@ -733,6 +733,8 @@ async fn nobody_is_told_before_the_state_is_stored() {
 async fn rows_out_of_order_are_not_looked_at() {
     let dir = TempDir::new().unwrap();
     let pipeline = Pipeline::open(config(&dir, HOT)).await.unwrap();
+    let table = lake(&dir).table("iot.r").await.unwrap();
+    table.set_properties(&[("max-time-ahead", Some("off"))]).await.unwrap();
     commit(&pipeline, ndjson(&[reading("a", 5, 70.0), reading("a", 4, 99.0), reading("a", 5, 99.0)])).await;
     let future = r#"{"time": "2999-01-01T00:00:00Z", "device": "a", "value": 99}"#;
     commit(&pipeline, ndjson(&[future.into(), reading("a", 3, 99.0)])).await;

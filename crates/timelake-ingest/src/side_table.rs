@@ -81,7 +81,13 @@ impl SideTable {
             None => Arc::new(Newest::new(self.open().await?)),
         };
         self.maintenance.keeps_up(&table).await;
-        let options = AppendOptions { batch_id: Some(id.into()), maintain_later: true, ..AppendOptions::default() };
+        // The pipeline has decided what goes in here: nothing is left to refuse.
+        let options = AppendOptions {
+            batch_id: Some(id.into()),
+            maintain_later: true,
+            times_checked: true,
+            ..AppendOptions::default()
+        };
         let (newest, result) = table.get().append(rows, options).await?;
         table.set(newest);
         self.maintenance.after(&table, result.appended);

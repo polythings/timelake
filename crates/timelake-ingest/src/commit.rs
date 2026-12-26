@@ -206,10 +206,16 @@ impl Committer {
         let lost = self.lost(claims).await?;
         let mut position = 0..;
         batches.retain(|batch| !position.next().is_some_and(|i| lost.contains(&i)) || !batch.is_lost());
+        let too_far_ahead = batches.iter().any(|b| b.letters.iter().any(|letter| letter.rejected.ahead));
         self.write_dead_letters(&flush, &mut batches).await?;
         add(&self.counters.ignored, batches.iter().map(|b| b.outcome.ignored).sum());
 
         let (with_rows, without): (Vec<_>, Vec<_>) = batches.into_iter().partition(|b| b.outcome.rows > 0);
+        if too_far_ahead && with_rows.is_empty() {
+            // No append shows whether the table's limit has changed, and without that none might ever come.
+            self.destination.look_again().await;
+            follow(&*self.destination, &self.steps).await.map_err(|why| self.stop(why))?;
+        }
         let mut committed = self.with_rows_before(without).await?;
         let appended = self.append_all(self.groups(&flush, with_rows), &mut committed).await;
         // What is in the table is looked at and acknowledged, also if nothing can follow it.
@@ -553,6 +559,8 @@ impl Committer {
             })
             .await?;
             add(&self.counters.rejected, letters.iter().map(|l| l.rejected.records).sum());
+            let ahead = letters.iter().filter(|l| l.rejected.ahead);
+            add(&self.counters.rejected_ahead, ahead.map(|l| l.rejected.records).sum());
         }
         Ok(())
     }

@@ -31,7 +31,7 @@ use crate::room::Room;
 use crate::rules::Rules;
 use crate::slices::Slices;
 use crate::stats::{Counters, add};
-use crate::target::{Inserted, Target};
+use crate::target::{Inserted, Refusal, Target};
 use crate::transform::{Failure, Rows, Transform};
 
 /// An accepted batch, not decoded yet.
@@ -154,6 +154,13 @@ impl Preparer {
             target
                 .fit(&RecordBatch::new_empty(schema), Inserted::At(0))
                 .map_err(|why| wrong(format!("its rows don't fit {}: {why}", table.name())))?;
+            if !target.checks_times(by_record) {
+                tracing::info!(
+                    pipeline = %counters.pipeline, input = %name, table = %table.name(),
+                    "times ahead of the clock aren't checked, since the processors need every record of a batch, and one \
+                     such time would reject all of them; the table setting max-time-ahead sets a limit all the same"
+                );
+            }
             sources.push(Source { name: name.into(), decoder, by_record });
         }
         Ok(Self {
@@ -232,11 +239,11 @@ impl Preparer {
         }
         // Written last, or their texts would take the room of messages that can be stored.
         let mut budget = Budget::after(taken, room.clone());
-        for (first, Whole { records, reason }) in failed {
+        for (first, Whole { records, reason, ahead }) in failed {
             let text = || messages[first].payload.whole(&mut budget);
             let text = catch_unwind(AssertUnwindSafe(text))
                 .unwrap_or_else(|panic| format!("can't be written: {}", panic_message(&*panic)).into());
-            let rejected = vec![Rejected::whole(0, records, &reason, text)];
+            let rejected = vec![Rejected { ahead, ..Rejected::whole(0, records, &reason, text) }];
             done.push((first, Prepared { rejected, ..Prepared::default() }));
         }
         if in_parts && room.exceeded() {
@@ -267,7 +274,7 @@ impl Preparer {
             tracing::error!(pipeline = %self.counters.pipeline, input = %source.name, id = origin.id, "{reason}");
             add(&self.counters.panics, 1);
             let records = catch_unwind(AssertUnwindSafe(|| decode::count(messages))).unwrap_or(messages.len());
-            Err(Whole { records, reason })
+            Err(Whole { records, reason, ahead: false })
         })
     }
 
@@ -286,7 +293,7 @@ impl Preparer {
         if nothing {
             return Ok(Prepared { rows: vec![], rejected, ignored });
         }
-        let whole = |reason| Whole { records: count, reason };
+        let whole = |reason| Whole { records: count, reason, ahead: false };
         // Those of a source that says when it got them keep that time.
         let known = messages.iter().any(|message| message.inserted.is_some());
         let times: Option<Vec<_>> = known.then(|| {
@@ -297,7 +304,7 @@ impl Preparer {
         let rows = if source.by_record {
             let (rows, failed) = self.each(source, &rows, inserted).await;
             let mut groups = vec![];
-            for (range, reason) in failed {
+            for (range, Refusal { reason, ahead }) in failed {
                 let places = decoded.records_of(range.clone());
                 // A dead letter says where its message is from, so it has records of one only.
                 let alike: Vec<_> = places.chunk_by(|a, b| a.message == b.message).map(<[_]>::to_vec).collect();
@@ -307,18 +314,19 @@ impl Preparer {
                     (_, 1) => together(places.len(), reason),
                     (_, n) => format!("at least one of {} records in {n} messages: {reason}", places.len()),
                 };
-                groups.extend(alike.into_iter().map(|places| (places, reason.clone())));
+                groups.extend(alike.into_iter().map(|places| (places, reason.clone(), ahead)));
             }
-            let places: Vec<_> = groups.iter().map(|(places, _)| &places[..]).collect();
+            let places: Vec<_> = groups.iter().map(|(places, ..)| &places[..]).collect();
             let sent = source.decoder.records_at(messages, &places, &mut budget).map_err(whole)?;
-            for ((places, reason), payload) in groups.iter().zip(sent) {
-                rejected.push(Rejected::new(places[0], places.len(), reason, payload));
+            for ((places, reason, ahead), payload) in groups.iter().zip(sent) {
+                rejected.push(Rejected { ahead: *ahead, ..Rejected::new(places[0], places.len(), reason, payload) });
             }
             rows
         } else if let Some(Rejected { record, reason, .. }) = rejected.first() {
             let position = record.map_or_default(|r| format!("record {r}: "));
             return Err(whole(format!("{position}{reason}; the processors need every record of a batch")));
         } else {
+            let whole = |Refusal { reason, ahead }| Whole { records: count, reason, ahead };
             self.steps(source, rows, inserted).await.map_err(whole)?
         };
         Ok(Prepared { rows: compact(rows), rejected, ignored })
@@ -331,7 +339,7 @@ impl Preparer {
         source: &Source,
         rows: &[RecordBatch],
         inserted: Inserted<'_>,
-    ) -> (Vec<RecordBatch>, Vec<(Range<usize>, String)>) {
+    ) -> (Vec<RecordBatch>, Vec<(Range<usize>, Refusal)>) {
         let rows = Slices::new(rows);
         let (mut done, mut failed) = (vec![], vec![]);
         let mut halves = Halves::new(rows.len(), self.max_bad_records);
@@ -359,7 +367,7 @@ impl Preparer {
         source: &Source,
         rows: Vec<RecordBatch>,
         inserted: Inserted<'_>,
-    ) -> Result<Vec<RecordBatch>, String> {
+    ) -> Result<Vec<RecordBatch>, Refusal> {
         let times = if let Inserted::Each(times) = inserted { Some(times.to_vec()) } else { None };
         let mut rows = Rows { rows, inserted: times };
         if let Some(transform) = &self.transform {
@@ -367,7 +375,7 @@ impl Preparer {
             rows = loop {
                 match transform.apply(rows.clone()).await {
                     Ok(rows) => break rows,
-                    Err(Failure::Rows(reason)) => return Err(reason),
+                    Err(Failure::Rows(reason)) => return Err(reason.into()),
                     Err(Failure::Table(e)) => retry.after(format!("input {:?}: {e}", source.name)).await,
                 }
             };
@@ -377,7 +385,13 @@ impl Preparer {
             let range = first..first + batch.num_rows();
             first = range.end;
             let inserted = rows.inserted.as_ref().map_or(inserted, |times| Inserted::Each(&times[range]));
-            (batch.num_rows() > 0).then(|| self.target.fit(batch, inserted))
+            (batch.num_rows() > 0).then(|| {
+                if self.target.checks_times(source.by_record) {
+                    self.target.take(batch, inserted)
+                } else {
+                    Ok(self.target.fit(batch, inserted)?)
+                }
+            })
         };
         rows.rows.iter().filter_map(fit).collect()
     }
@@ -409,7 +423,7 @@ mod tests {
         let origin = Origin { input: "push".into(), ..Origin::default() };
         let read = async { panic!("out of bounds") };
         let whole = preparer.answer(&preparer.sources[0], &messages, &origin, read).await.unwrap_err();
-        assert_eq!(whole, Whole { records: 2, reason: "reading it panicked: out of bounds".into() });
+        assert_eq!(whole, Whole { records: 2, reason: "reading it panicked: out of bounds".into(), ahead: false });
         assert_eq!(counters.snapshot().panics, 1);
     }
 }

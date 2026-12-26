@@ -190,6 +190,12 @@ fn render(stats: &Stats) -> String {
         ("refused_batches_total", "counter", "Batches refused because the pipeline was full.", stats.refused),
         ("rows_total", "counter", "Rows committed to the output table.", stats.rows),
         ("rejected_records_total", "counter", "Records written to the dead-letter table.", stats.rejected),
+        (
+            "rejected_ahead_records_total",
+            "counter",
+            "Rejected records whose time is too far ahead of the clock (max-time-ahead).",
+            stats.rejected_ahead,
+        ),
         ("ignored_records_total", "counter", "Records left out because no field has a column.", stats.ignored),
         (
             "duplicate_batches_total",
@@ -272,15 +278,16 @@ fn render(stats: &Stats) -> String {
         ("held_batches", "gauge", "Batches accepted and not committed yet.", gauge(stats.held_batches)),
         ("held_bytes", "gauge", "Bytes of the batches not committed yet.", gauge(stats.held_bytes)),
     ];
-    let mut out = String::new();
-    for (name, kind, help, value) in metrics {
-        let name = format!("timelake_ingest_{name}");
-        // Writing to a string can't fail.
-        let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n");
-    }
+    let mut out: String = metrics.map(without_labels).concat();
     of_steps(stats, &mut out);
     of_inputs(stats, &mut out);
     out
+}
+
+/// A metric that has one value.
+fn without_labels((name, kind, help, value): (&str, &str, &str, u64)) -> String {
+    let name = format!("timelake_ingest_{name}");
+    format!("# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n")
 }
 
 /// The values of a metric, each with its labels.

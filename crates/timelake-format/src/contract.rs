@@ -258,6 +258,8 @@ pub struct Contract {
     pub format_version: FormatVersion,
     /// No snapshot expires before this time (milliseconds since the epoch).
     pub keep_snapshots_until: Option<i64>,
+    /// Appended rows may be this far ahead of the clock (`None`: any).
+    pub max_time_ahead: Option<Duration>,
     /// The table knows a batch id this long after its commit, even if the snapshot has expired (`None`:
     /// only as long as the snapshot is kept).
     pub batch_id_retention: Option<Duration>,
@@ -355,6 +357,7 @@ impl Contract {
             head_read_bytes: p.number(property::HEAD_READ_BYTES, Self::DEFAULT_HEAD_READ_BYTES)?,
             format_version: p.get(property::FORMAT_VERSION).map_or(Ok(FormatVersion::UNVERSIONED), str::parse)?,
             keep_snapshots_until: p.optional_number(property::KEEP_SNAPSHOTS_UNTIL)?,
+            max_time_ahead: p.get(property::MAX_TIME_AHEAD).map_or(Ok(None), parse_duration_or_off)?,
             batch_id_retention: p.duration_or_off(property::BATCH_ID_RETENTION, Self::DEFAULT_BATCH_ID_RETENTION)?,
             max_batch_ids: p.number(property::MAX_BATCH_IDS, Self::DEFAULT_MAX_BATCH_IDS)?,
             rollups: p.list(property::ROLLUPS),
@@ -528,6 +531,23 @@ impl Contract {
     /// `now_ms`, and may expire.
     pub fn snapshot_cutoff_ms(&self, now_ms: i64) -> i64 {
         now_ms.saturating_sub(duration_millis(self.snapshot_retention))
+    }
+
+    /// An error if the table doesn't take a row with the time `time`, because it is too far ahead of `now`, the time of
+    /// the append or when the row arrived (both in µs since the epoch).
+    pub fn check_ahead(&self, time: i64, now: i64) -> Result<()> {
+        let Some(max) = self.max_time_ahead else { return Ok(()) };
+        if time <= now.saturating_add(duration_micros(max)) {
+            return Ok(());
+        }
+        let utc = |micros| {
+            chrono::DateTime::from_timestamp_micros(micros)
+                .map_or_else(|| format!("{micros}µs"), |t| t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+        };
+        let (time, max, now) = (utc(time), format_duration(max), utc(now));
+        Err(FormatError::new(format!(
+            "a row's time is {time}, more than {max} ahead of {now}: too far for max-time-ahead, a setting of the table"
+        )))
     }
 
     /// Whether the table has a time column.
@@ -759,6 +779,29 @@ mod tests {
     fn duration_overflow_is_an_error() {
         assert!(parse_duration("99999999999999999y").is_err());
         assert!(parse_duration("99999999999999999999s").is_err());
+    }
+
+    #[test]
+    fn rows_can_be_as_far_ahead_as_the_setting_says() {
+        let of = |s: Option<&str>| {
+            Contract::from_properties(&props(&s.map(|s| (property::MAX_TIME_AHEAD, s)).into_iter().collect::<Vec<_>>()))
+        };
+        for any in [None, Some("off")] {
+            of(any).unwrap().check_ahead(i64::MAX, i64::MIN).unwrap();
+        }
+        let hour = of(Some("1h")).unwrap();
+        for time in [i64::MIN, 0, 7, HOUR_MICROS + 7] {
+            hour.check_ahead(time, 7).unwrap();
+        }
+        assert_eq!(
+            hour.check_ahead(2 * HOUR_MICROS, 7).unwrap_err().to_string(),
+            "a row's time is 1970-01-01T02:00:00Z, more than 1h ahead of 1970-01-01T00:00:00.000007Z: too far for \
+             max-time-ahead, a setting of the table"
+        );
+        // A time that no calendar has, and a limit that no clock can add.
+        assert!(hour.check_ahead(i64::MAX, 7).unwrap_err().to_string().contains(&format!("{}µs", i64::MAX)));
+        of(Some("300000y")).unwrap().check_ahead(i64::MAX, 7).unwrap();
+        assert!(of(Some("soon")).is_err());
     }
 
     #[test]

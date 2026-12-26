@@ -82,7 +82,10 @@ pub(crate) trait Destination: fmt::Debug + Send + Sync {
     /// others: its append had other parts, too, or the table's history doesn't have that commit any more.
     async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError>;
 
-    /// The table as the last append left it, if this is one.
+    /// Finds out what others have changed in the table since the last append. If that fails, the next append does.
+    async fn look_again(&self) {}
+
+    /// The table as this was last seen, if it is one.
     fn table(&self) -> Option<Table>;
 }
 
@@ -156,7 +159,10 @@ impl Destination for LakeTable {
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
         let table = self.table.get();
         let batch_ids = parts.iter().map(|part| part.id.clone()).collect();
-        let options = AppendOptions { batch_ids, maintain_later: true, ..AppendOptions::default() };
+        // Checked when they were read. Since then the setting can be another one, or the clock was set back, and one row
+        // would fail this append for good.
+        let options =
+            AppendOptions { batch_ids, maintain_later: true, times_checked: true, ..AppendOptions::default() };
         let schema = table.schema();
         let rows = parts.iter().flat_map(|part| &part.rows).map(|rows| without_dropped(rows, &schema));
         let rows = rows.collect::<Result<Vec<_>, _>>().map_err(|e| AppendError::Never(e.to_string()))?;
@@ -225,6 +231,10 @@ impl Destination for LakeTable {
         }
     }
 
+    async fn look_again(&self) {
+        let _ = self.newest().await;
+    }
+
     fn table(&self) -> Option<Table> {
         Some(self.table.get())
     }
@@ -235,10 +245,11 @@ mod tests {
     use std::collections::HashMap;
 
     use tempfile::TempDir;
-    use timelake::arrow::array::StringArray;
+    use timelake::arrow::array::{StringArray, TimestampMicrosecondArray};
     use timelake::{Lake, TableOptions};
 
     use super::*;
+    use crate::side_table::{Needs, SideTable};
 
     /// A failure that isn't about the table is tried again. The rows of a dropped table have
     /// nowhere to go, and one created again under its name may be for something else.
@@ -309,5 +320,37 @@ mod tests {
         let error = known.judge(timelake::Error::CommitUnknown("the connection broke".into())).await;
         assert!(matches!(error, AppendError::Retry(timelake::Error::CommitUnknown(_))), "{error:?}");
         assert_eq!(known.table().unwrap().version(), newest.version());
+    }
+
+    /// The time of a row is checked when it is read. By its append, the table's limit can be a new one, and the clock can
+    /// have been set back: an append that refused the row then would do so each time (#532).
+    #[tokio::test]
+    async fn an_append_refuses_no_row_for_its_time() {
+        let dir = TempDir::new().unwrap();
+        let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
+        let schema = timelake::parse_schema("time:timestamptz, device:string").unwrap();
+        let options = || {
+            let time_column = Some("time".into());
+            let mut options = TableOptions { time_column, dedup: Some(false), ..TableOptions::default() };
+            options.properties.insert("timelake.max-time-ahead".into(), "1h".into());
+            options
+        };
+        let in_a_century = chrono::Utc::now().timestamp_micros() + 100 * 365 * 86_400_000_000;
+        let time = TimestampMicrosecondArray::from(vec![in_a_century]).with_timezone("UTC");
+        let device = StringArray::from(vec!["a"]);
+        let columns =
+            vec![timelake::arrow::compute::cast(&time, schema.field(0).data_type()).unwrap(), Arc::new(device)];
+        let rows = vec![RecordBatch::try_new(schema.clone(), columns).unwrap()];
+
+        let table = lake.create_table("iot.r", &schema, options()).await.unwrap();
+        table.append(&rows, AppendOptions::default()).await.unwrap_err();
+        let output = LakeTable::new(table, WhenReplaced::Stop, Arc::default());
+        output.append(&[Part { id: "one".into(), rows: rows.clone() }]).await.unwrap();
+
+        let name = "iot.r_dead_letter".parse().unwrap();
+        lake.create_table(&name, &schema, options()).await.unwrap();
+        let (optional, dedup) = (vec![], "");
+        let needs = Needs { key: "", schema, optional, options: options(), follows: false, dedup };
+        assert!(SideTable::new(lake, name, needs, Arc::default()).append("one", &rows).await.unwrap());
     }
 }

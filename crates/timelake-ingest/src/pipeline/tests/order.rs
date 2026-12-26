@@ -152,8 +152,10 @@ async fn the_message_that_the_source_got_last_counts() {
                 processors:\n  - sql: SELECT time, device, CAST(text AS DOUBLE) AS value FROM batch\n";
     let sorted = "processors:\n  - sql: SELECT * FROM batch ORDER BY value DESC\n  \
                   - sql: SELECT * FROM batch WHERE value <> 2\n";
+    // The time of the readings, in µs.
+    let new_year = 1_767_225_600_000_000_i64;
     let message = |(text, inserted): (String, i64)| Message {
-        inserted: Some(inserted),
+        inserted: Some(new_year + inserted),
         ..Message::new(Payload::Json(text.into()))
     };
     let number = |(value, inserted)| message((reading(value), inserted));
