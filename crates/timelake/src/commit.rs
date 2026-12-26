@@ -400,14 +400,13 @@ async fn publish(
 /// probe past a stale hint, so a failed update doesn't turn a committed snapshot into an error (the
 /// caller would delete files the snapshot uses).
 fn update_hint(table: &Table) -> JoinHandle<()> {
-    let (lake, name, version) = (table.lake().clone(), table.name().clone(), table.version());
-    let uri = hint_uri(table.location());
-    background::spawn(uri.clone(), async move {
-        // A newer commit from this process writes its own hint.
-        if lake.has_newer(&name, version) {
+    let table = table.clone();
+    background::spawn(hint_uri(table.location()), async move {
+        // A newer commit from this process writes its own hint. One of another process may have done so already.
+        if table.lake().has_newer(table.name(), table.version()) {
             return Ok(());
         }
-        lake.storage().write(&uri, Bytes::from(version.to_string())).await
+        table.lake().raise_hint_to(&table).await
     })
 }
 
@@ -713,8 +712,8 @@ mod tests {
 
     use super::*;
     use crate::storage::Storage;
-    use crate::testing::{Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, schema};
-    use crate::{AppendOptions, Lake};
+    use crate::testing::{Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, reopen_hint_lookup, schema};
+    use crate::{AppendOptions, Error, Lake};
 
     /// Manifests and the last-value index are written concurrently; if one fails, the files the
     /// other wrote are removed too.
@@ -889,6 +888,60 @@ mod tests {
         let hint = lake.storage().read(&hint_uri(t.location())).await.unwrap();
         assert_eq!(hint.as_ref(), b"2");
         assert!(store.paths().await.iter().any(|p| p.ends_with("v2.metadata.json")));
+    }
+
+    /// The hint of a commit arrives after that of a newer one, which another process made in the meantime.
+    #[tokio::test]
+    async fn a_late_hint_leaves_a_newer_one() {
+        let (lake, store) = faulty_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        crate::flush().await;
+        let mut slow = store.hold(Op::Put, "version-hint");
+        t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+        slow.arrived().await;
+        let other = reopen(&store).table("iot.r").await.unwrap();
+        let (newest, _) = other.append(&[batch(&[(T0, 2, 2.0)])], no_maintenance()).await.unwrap();
+        let hint = async || String::from_utf8(lake.storage().read(&hint_uri(t.location())).await.unwrap().to_vec());
+        while hint().await.unwrap() != newest.version().to_string() {
+            tokio::task::yield_now().await;
+        }
+        slow.release();
+        crate::flush().await;
+        let lookup = [reopen(&store), reopen_hint_lookup(&store)];
+        let seen =
+            [lookup[0].table("iot.r").await.unwrap().version(), lookup[1].table("iot.r").await.unwrap().version()];
+        assert_eq!((hint().await.unwrap(), seen), ("3".to_string(), [3, 3]));
+    }
+
+    /// A hint that a dropped table left, above every version of this one, isn't taken for a newer one.
+    #[tokio::test]
+    async fn a_hint_that_was_left_over_is_replaced() {
+        let (lake, store) = faulty_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        crate::flush().await;
+        lake.storage().write(&hint_uri(t.location()), "9".into()).await.unwrap();
+        let (t, _) = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        assert_eq!(lake.storage().read(&hint_uri(t.location())).await.unwrap().as_ref(), b"2");
+        // Nor one that nobody can read.
+        lake.storage().write(&hint_uri(t.location()), "?".into()).await.unwrap();
+        t.append(&[batch(&[(T0, 2, 1.0)])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        assert_eq!(lake.storage().read(&hint_uri(t.location())).await.unwrap().as_ref(), b"3");
+        drop(store);
+    }
+
+    /// The same on a store without `ETag`s, where the hint can't be written with a condition.
+    #[tokio::test]
+    async fn the_hint_is_written_without_e_tags() {
+        let (lake, store) = faulty_lake();
+        store.forget_e_tags();
+        let mut t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        for n in 0..3 {
+            t = t.append(&[batch(&[(T0 + n, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+        }
+        crate::flush().await;
+        assert_eq!(lake.storage().read(&hint_uri(t.location())).await.unwrap().as_ref(), b"4");
     }
 
     /// A writer that keeps losing the commit race gives up with a conflict and leaves nothing behind.

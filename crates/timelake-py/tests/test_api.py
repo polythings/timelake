@@ -2,6 +2,8 @@
 
 import datetime as dt
 import json
+import sys
+import warnings
 from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import quote, urlparse
@@ -681,7 +683,7 @@ def hint_of(table: timelake.Table) -> Path:
 
 def test_flush(table: timelake.Table) -> None:
     table.append(readings())
-    assert timelake.flush() == {"complete": True, "unfinished": 0, "failed": {}}
+    assert timelake.flush() == {"complete": True, "unfinished": [], "failed": {}}
     assert hint_of(table).read_text() == str(table.version)
     assert timelake.flush(timeout=5)["complete"]
     for timeout in (-1.0, float("nan"), float("inf")):
@@ -697,12 +699,30 @@ def test_flush_reports_a_write_that_failed(table: timelake.Table) -> None:
     (hint / "in the way").mkdir(parents=True)
     assert table.append(readings())["rows"] == 300
     report = timelake.flush()
-    assert (report["complete"], report["unfinished"]) == (False, 0)
+    assert (report["complete"], report["unfinished"]) == (False, [])
     assert [uri.endswith("version-hint.text") for uri in report["failed"]] == [True], report
     (hint / "in the way").rmdir()
     hint.rmdir()
     table.append(readings(minutes=1))
     assert timelake.flush()["complete"]
+
+
+def test_a_commit_whose_hint_failed_warns_and_does_not_raise(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its rows are there: a program that saw an error and appended them again would double them."""
+    lake = timelake.Lake(str(tmp_path / "waits"), storage_options={"timelake_background_writes": "off"})
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", series_key=["device"], dedup=False)
+    hint = hint_of(table)
+    hint.unlink()
+    (hint / "in the way").mkdir(parents=True)
+    with pytest.warns(UserWarning, match=r"the commit is done, but .*version-hint\.text"):
+        assert table.append(readings())["rows"] == 300
+    raised: list[object] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda caught: raised.append(caught.exc_value))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert table.append(readings())["rows"] == 300
+    assert [type(error) for error in raised] == [UserWarning]
+    assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 600}]
 
 
 def test_commits_can_wait_for_their_hint(tmp_path: Path) -> None:

@@ -2,7 +2,7 @@
 //! metadata is written; updating the version hint and the head after that are only shortcuts for
 //! readers, so a commit doesn't wait for them (spec 2, P4).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -13,13 +13,13 @@ use tokio::task::JoinHandle;
 use crate::error::Result;
 
 /// The background writes of this process.
-static WRITES: Mutex<Writes> = Mutex::new(Writes { started: 0, open: BTreeSet::new(), failed: BTreeMap::new() });
+static WRITES: Mutex<Writes> = Mutex::new(Writes { started: 0, open: BTreeMap::new(), failed: BTreeMap::new() });
 static FINISHED: Notify = Notify::const_new();
 
 struct Writes {
     started: u64,
-    /// The numbers of those that haven't finished, and weren't dropped.
-    open: BTreeSet<u64>,
+    /// The objects of those that haven't finished, and weren't dropped, by number.
+    open: BTreeMap<u64, String>,
     /// The objects whose last write failed, with the number of that write and its error.
     failed: BTreeMap<String, (u64, String)>,
 }
@@ -31,8 +31,9 @@ fn writes() -> MutexGuard<'static, Writes> {
 /// What [`flush`] has found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Flushed {
-    /// The writes from before the call that aren't finished: 0 unless the time was up. They go on.
-    pub unfinished: usize,
+    /// The URIs of the objects whose writes from before the call aren't finished: none unless the time was up. They go
+    /// on.
+    pub unfinished: Vec<String>,
     /// The objects whose last write failed, by their URI, with the error. The commits are safe: a version hint or a head
     /// is behind until the next commit of its table writes it again.
     pub failed: BTreeMap<String, String>,
@@ -41,7 +42,7 @@ pub struct Flushed {
 impl Flushed {
     /// Whether everything is written.
     pub fn complete(&self) -> bool {
-        self.unfinished == 0 && self.failed.is_empty()
+        self.unfinished.is_empty() && self.failed.is_empty()
     }
 }
 
@@ -55,11 +56,11 @@ struct Open {
 
 impl Open {
     #[track_caller]
-    fn start() -> Self {
+    fn start(uri: String) -> Self {
         let mut writes = writes();
         let number = writes.started;
         writes.started += 1;
-        writes.open.insert(number);
+        writes.open.insert(number, uri);
         Self {
             number,
             #[cfg(test)]
@@ -91,7 +92,7 @@ impl Drop for Open {
 /// want to wait can: the write goes on if it stops.
 #[track_caller]
 pub(crate) fn spawn(uri: String, write: impl Future<Output = Result<()>> + Send + 'static) -> JoinHandle<()> {
-    let open = Open::start();
+    let open = Open::start(uri.clone());
     tokio::spawn(async move {
         let result = write.await;
         open.end(uri, result);
@@ -121,7 +122,7 @@ pub async fn flush_within(limit: Duration) -> Flushed {
 fn found(started: u64) -> Flushed {
     let writes = writes();
     Flushed {
-        unfinished: writes.open.range(..started).count(),
+        unfinished: writes.open.range(..started).map(|(_, uri)| uri.clone()).collect(),
         failed: writes.failed.iter().map(|(uri, (_, error))| (uri.clone(), error.clone())).collect(),
     }
 }
@@ -132,7 +133,7 @@ async fn finished(started: u64) {
     let watch = crate::testing::waits::Watch::new(|| FINISHED.notify_waiters());
     loop {
         let finished = FINISHED.notified();
-        if writes().open.first().is_none_or(|&oldest| oldest >= started) {
+        if writes().open.first_key_value().is_none_or(|(&oldest, _)| oldest >= started) {
             return;
         }
         #[cfg(test)]
@@ -141,9 +142,21 @@ async fn finished(started: u64) {
     }
 }
 
+/// What isn't written below `location`, by URI, with the reason: a write that failed, or one that still goes on.
+pub(crate) fn unwritten(location: &str) -> BTreeMap<String, String> {
+    let writes = writes();
+    let failed = writes.failed.iter().map(|(uri, (_, error))| (uri.clone(), error.clone()));
+    let open = writes.open.values().map(|uri| (uri.clone(), "not finished yet".to_string()));
+    failed.chain(open).filter(|(uri, _)| is_below(uri, location)).collect()
+}
+
+fn is_below(uri: &str, location: &str) -> bool {
+    uri.strip_prefix(location).is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Leaves out what is known of failed writes below `location`, whose table is being dropped.
 pub(crate) fn forget(location: &str) {
-    writes().failed.retain(|uri, _| !uri.strip_prefix(location).is_some_and(|rest| rest.starts_with('/')));
+    writes().failed.retain(|uri, _| !is_below(uri, location));
 }
 
 #[cfg(test)]
@@ -178,14 +191,14 @@ mod tests {
         drop(after);
     }
 
-    /// When the time is up, a flush says how many of the writes before it are still open.
+    /// When the time is up, a flush names the writes before it that are still open.
     #[tokio::test]
     async fn a_flush_ends_when_its_time_is_up() {
         let open = held();
         let limit = Duration::from_millis(20);
-        assert!(flush_within(limit).await.unfinished >= 1);
+        assert!(flush_within(limit).await.unfinished.contains(&"held".to_string()));
         open.send(()).unwrap();
-        assert_eq!(flush().await.unfinished, 0);
+        assert_eq!(flush().await.unfinished, Vec::<String>::new());
     }
 
     /// An earlier write that ends later says nothing about the object any more.

@@ -94,13 +94,14 @@ class CacheStats(TypedDict):
 class FlushReport(TypedDict):
     """What became of the version hints and heads that commits write in the background.
 
-    ``complete``: all of them are written. ``unfinished`` counts those that were still being written when the time was
-    up. ``failed`` has the error of each object whose last write failed, by its URI. The table's rows are safe, and its
-    next commit writes the object again. Until then, engines that go by the version hint may read an older version.
+    ``complete``: all of them are written. ``unfinished`` has the URIs of those that were still being written when the
+    time was up. ``failed`` has the error of each object whose last write failed, by its URI. The table's rows are
+    safe, and its next commit writes the object again. Until then, engines that go by the version hint may read an older
+    version.
     """
 
     complete: bool
-    unfinished: int
+    unfinished: list[str]
     failed: dict[str, str]
 
 

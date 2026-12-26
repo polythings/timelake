@@ -275,6 +275,7 @@ impl Lake {
         };
         let lake = self.inner.clone();
         let table = run(py, async move { lake.create_table(&name, &schema, options).await })?;
+        warn_unwritten(py, &table);
         Ok(Table::new(table))
     }
 
@@ -405,6 +406,9 @@ impl Table {
                 Err(err) => (from, Err(err)),
             })
         })?;
+        if done.is_ok() {
+            warn_unwritten(py, &table);
+        }
         self.advance(&table.clone(), table);
         Ok(done)
     }
@@ -613,11 +617,28 @@ struct UpgradeSummary {
     keep_snapshots_until_ms: Option<i64>,
 }
 
+/// Warns about a version hint or a head that a commit should have waited for. The commit is done: a program that turns
+/// warnings into errors must not take it for one that failed, and send its rows again.
+fn warn_unwritten(py: Python<'_>, table: &timelake::Table) {
+    let unwritten = table.unwritten();
+    if unwritten.is_empty() {
+        return;
+    }
+    let what: Vec<_> = unwritten.iter().map(|(uri, why)| format!("{uri} ({why})")).collect();
+    let message = format!("the commit is done, but this isn't written: {}", what.join(", ")).replace('\0', "");
+    let warned = CString::new(message)
+        .map_err(PyErr::from)
+        .and_then(|message| PyErr::warn(py, &py.get_type::<PyUserWarning>(), &message, 1));
+    if let Err(err) = warned {
+        err.write_unraisable(py, None);
+    }
+}
+
 /// `timelake.flush` result.
 #[derive(IntoPyObject)]
 struct FlushSummary {
     complete: bool,
-    unfinished: usize,
+    unfinished: Vec<String>,
     failed: BTreeMap<String, String>,
 }
 
