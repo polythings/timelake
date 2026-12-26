@@ -42,7 +42,7 @@ const FAULT_TEXT: Record<string, { title: string; text: string }> = {
   },
   "answer-checked-while-timed": {
     title: "The answer was checked while the clock ran",
-    text: "This concerns first runs and repeats. The harness adds up the columns of each answer, to compare it with the right one. Timelake's command line stopped the clock before that, all other readers after. How long it took depends on the size of the answer, and on its form: TimescaleDB and QuestDB returned Python rows, the others Arrow tables. The values of an answer are its rows times its columns. The largest answer, high-cpu-all of TSBS DevOps, has 21 million: the check took 10.8 s of the 13 to 14 s measured for TimescaleDB.",
+    text: "This concerns first runs and repeats. The harness adds up the columns of each answer, to compare it with the right one. Timelake's command line stopped the clock before that, all other readers after. How long it took depends on the size of the answer, and on its form: TimescaleDB and QuestDB returned Python rows, the others Arrow tables. For these two, making those rows took part of the time as well. The values of an answer are its rows times its columns. The largest answer, high-cpu-all of TSBS DevOps, has 21 million. With the old clock, TimescaleDB took 12.8 s for an answer like it, and with the new one 0.9 s.",
   },
   "influxdb-asked-over-http": {
     title: "InfluxDB may have run into the time limit because of how we asked",
@@ -334,7 +334,7 @@ function ClockEffect() {
       </p>
       <p className="text-muted-foreground">
         What the lists above say are upper limits. Here, loading a library took up to 141 ms where they say 142
-        together, and up to 124 ms where they say 177.
+        together, and up to 127 ms where they say 177.
       </p>
       <p className="text-muted-foreground">
         One reader isn&apos;t in the table, since the results pages don&apos;t show it: the reference, DuckDB on plain
