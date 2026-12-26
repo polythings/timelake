@@ -178,6 +178,7 @@ impl Preparer {
         let Accepted { input, batch, received_at, mut share, reply, .. } = batch;
         let Batch { messages, id, partition, number, arrived, claim, too_large } = batch;
         let source = &self.sources[input];
+        let began = Instant::now();
         let origin = Origin { input: source.name.clone(), id, partition, number, arrived, received_at, claim };
         let origin = Arc::new(origin);
         let in_parts = too_large.is_some();
@@ -196,6 +197,7 @@ impl Preparer {
         share.resize(held(&rows) + letters.iter().map(Letter::size).sum::<usize>());
         let mut ready = Ready::new(origin, rows, letters, ignored, share, reply);
         ready.unread = unread;
+        self.counters.decoding.add(began.elapsed());
         ready
     }
 
