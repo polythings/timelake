@@ -46,18 +46,16 @@ A rollup of 30 minutes fits all three sites: Kolkata is 5:30 ahead of UTC. [Whic
 
 ## A report per site and day
 
-```sql
-SELECT s.site, local_date(r.time, s.zone, s.day_start) AS day,
-       time_bucket(INTERVAL '1 day', r.time, s.zone, s.day_start) AS starts,
-       count(*) AS n, first(r.time, r.kwh) AS opening, last(r.time, r.kwh) AS closing
-FROM factory.energy r JOIN factory.sites s ON r.machine = s.machine
-WHERE r.time >= '2026-03-06 00:00:00' AND r.time < '2026-03-10 00:00:00'
-GROUP BY s.site, s.machine, day, starts
-HAVING local_date(r.time, s.zone, s.day_start) BETWEEN '2026-03-07' AND '2026-03-08'
-ORDER BY s.site, day;
-```
-
-```text
+```console
+$ timelake sql "
+    SELECT s.site, local_date(r.time, s.zone, s.day_start) AS day,
+           time_bucket(INTERVAL '1 day', r.time, s.zone, s.day_start) AS starts,
+           count(*) AS n, first(r.time, r.kwh) AS opening, last(r.time, r.kwh) AS closing
+    FROM factory.energy r JOIN factory.sites s ON r.machine = s.machine
+    WHERE r.time >= '2026-03-06 00:00:00' AND r.time < '2026-03-10 00:00:00'
+    GROUP BY s.site, s.machine, day, starts
+    HAVING local_date(r.time, s.zone, s.day_start) BETWEEN '2026-03-07' AND '2026-03-08'
+    ORDER BY s.site, day"
 +---------+------------+---------------------+-----+---------+---------+
 | site    | day        | starts              | n   | opening | closing |
 +---------+------------+---------------------+-----+---------+---------+
@@ -80,21 +78,19 @@ The time range is a day wider on each side than the two dates, since the days of
 
 The first reading of a day can come long after its start, or not at all. Many reports want the value that was there when the day started: the last one before it. That is the closing value of the day before:
 
-```sql
-WITH days AS (
-  SELECT s.machine, s.site, local_date(r.time, s.zone, s.day_start) AS day,
-         last(r.time, r.kwh) AS closing
-  FROM factory.energy r JOIN factory.sites s ON r.machine = s.machine
-  WHERE r.time >= '2026-03-05 00:00:00' AND r.time < '2026-03-11 00:00:00'
-  GROUP BY s.machine, s.site, day
-), report AS (
-  SELECT site, day, lag(closing) OVER (PARTITION BY machine ORDER BY day) AS at_start, closing AS at_end FROM days
-)
-SELECT site, day, at_start, at_end, round(at_end - at_start, 2) AS change
-FROM report WHERE day BETWEEN '2026-03-07' AND '2026-03-08' ORDER BY site, day;
-```
-
-```text
+```console
+$ timelake sql "
+    WITH days AS (
+      SELECT s.machine, s.site, local_date(r.time, s.zone, s.day_start) AS day,
+             last(r.time, r.kwh) AS closing
+      FROM factory.energy r JOIN factory.sites s ON r.machine = s.machine
+      WHERE r.time >= '2026-03-05 00:00:00' AND r.time < '2026-03-11 00:00:00'
+      GROUP BY s.machine, s.site, day
+    ), report AS (
+      SELECT site, day, lag(closing) OVER (PARTITION BY machine ORDER BY day) AS at_start, closing AS at_end FROM days
+    )
+    SELECT site, day, at_start, at_end, round(at_end - at_start, 2) AS change
+    FROM report WHERE day BETWEEN '2026-03-07' AND '2026-03-08' ORDER BY site, day"
 +---------+------------+----------+--------+--------+
 | site    | day        | at_start | at_end | change |
 +---------+------------+----------+--------+--------+
@@ -113,21 +109,19 @@ Ask for a day more than the report has, as here, and leave it out at the end. If
 
 `time_buckets` with a site’s zone and start makes the list of its days. With `unnest`, that is a table to join the report with:
 
-```sql
-WITH days AS (
-  SELECT s.site, s.machine, unnest(time_buckets(INTERVAL '1 day', TIMESTAMP '2026-03-11 12:00:00',
-         TIMESTAMP '2026-03-13 12:00:00', s.zone, s.day_start)) AS starts
-  FROM factory.sites s
-), report AS (
-  SELECT s.machine, time_bucket(INTERVAL '1 day', r.time, s.zone, s.day_start) AS starts, count(*) AS n
-  FROM factory.energy r JOIN factory.sites s ON r.machine = s.machine
-  WHERE r.time >= '2026-03-10 00:00:00' GROUP BY s.machine, starts
-)
-SELECT d.site, d.starts, coalesce(r.n, 0) AS n
-FROM days d LEFT JOIN report r ON r.machine = d.machine AND r.starts = d.starts ORDER BY d.site, d.starts;
-```
-
-```text
+```console
+$ timelake sql "
+    WITH days AS (
+      SELECT s.site, s.machine, unnest(time_buckets(INTERVAL '1 day', TIMESTAMP '2026-03-11 12:00:00',
+             TIMESTAMP '2026-03-13 12:00:00', s.zone, s.day_start)) AS starts
+      FROM factory.sites s
+    ), report AS (
+      SELECT s.machine, time_bucket(INTERVAL '1 day', r.time, s.zone, s.day_start) AS starts, count(*) AS n
+      FROM factory.energy r JOIN factory.sites s ON r.machine = s.machine
+      WHERE r.time >= '2026-03-10 00:00:00' GROUP BY s.machine, starts
+    )
+    SELECT d.site, d.starts, coalesce(r.n, 0) AS n
+    FROM days d LEFT JOIN report r ON r.machine = d.machine AND r.starts = d.starts ORDER BY d.site, d.starts"
 +---------+----------------------+-----+
 | site    | starts               | n   |
 +---------+----------------------+-----+

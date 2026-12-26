@@ -284,7 +284,12 @@ fn origin(third: &ScalarValue) -> DfResult<Option<ScalarValue>> {
         return Ok(None);
     }
     let nanos = DataType::Timestamp(TimeUnit::Nanosecond, None);
-    ScalarValue::from(text).cast_to(&nanos).map(Some).or_else(|_| plan_err!("{}", unknown(text)))
+    ScalarValue::from(text).cast_to(&nanos).map(Some).or_else(|_| {
+        plan_err!(
+            "'{text}' is neither a time zone of the IANA database, such as 'America/Chicago', nor a time that a bucket \
+             starts at, such as '2026-01-05'"
+        )
+    })
 }
 
 /// Whether arguments of these types are a width, a time, and an optional origin, as `date_bin` takes them.

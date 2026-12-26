@@ -304,7 +304,13 @@ async fn wrong_clocks_are_explained() {
     let s = session(lake);
     let at = "TIMESTAMP '2026-03-08 12:00:00'";
     let cases = [
-        (format!("time_bucket(INTERVAL '1 day', {at}, 'America/Chicgo')"), "unknown time zone 'America/Chicgo'"),
+        (
+            format!("time_bucket(INTERVAL '1 day', {at}, 'America/Chicgo')"),
+            "'America/Chicgo' is neither a time zone of the IANA database, such as 'America/Chicago', nor a time",
+        ),
+        (format!("time_bucket(INTERVAL '1 day', {at}, '2026-13-45')"), "'2026-13-45' is neither a time zone"),
+        (format!("time_bucket(INTERVAL '1 day', {at}, '')"), "'' is neither a time zone"),
+        (format!("time_bucket(INTERVAL '1 day', {at}, 'America/Chicgo', 360)"), "unknown time zone 'America/Chicgo'"),
         (format!("time_bucket(INTERVAL '1 day', {at}, 'UTC', 1440)"), "0 to 1439 minutes"),
         (format!("time_bucket(INTERVAL '1 day', {at}, 'UTC', INTERVAL '24 hours')"), "0 to 1439 minutes"),
         (format!("time_bucket(INTERVAL '1 day', {at}, 'UTC', INTERVAL '90 seconds')"), "a whole minute"),
