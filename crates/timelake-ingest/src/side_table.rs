@@ -1,11 +1,12 @@
 //! A table that the pipeline writes beside the output table: the dead letters, and the rules'
 //! events. One that is there already has to have its columns.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use timelake::arrow::array::RecordBatch;
 use timelake::arrow::datatypes::{DataType, SchemaRef};
 use timelake::{AppendOptions, Lake, Table, TableName, TableOptions, widens};
+use tokio::sync::Mutex;
 
 use crate::destination::AppendError;
 use crate::error::{Error, Result};
@@ -16,7 +17,8 @@ pub(crate) struct SideTable {
     lake: Lake,
     name: TableName,
     needs: Needs,
-    /// `None` before the first append, and after one that failed.
+    /// `None` before the first append, and after one that failed. Locked for the whole of an append: a look for missing
+    /// data writes events beside the commits, and two appends that each open the table would count its commits apart.
     table: Mutex<Option<Arc<Newest>>>,
     maintenance: Arc<Maintenance>,
 }
@@ -73,8 +75,8 @@ impl SideTable {
     pub(crate) async fn append(&self, id: &str, rows: &[RecordBatch]) -> Result<bool, AppendError> {
         // Put back once it has worked. After a failure the table is looked up again: it may have
         // been changed or dropped.
-        let known = self.table.lock().unwrap_or_else(PoisonError::into_inner).take();
-        let table = match known {
+        let mut known = self.table.lock().await;
+        let table = match known.take() {
             Some(table) => table,
             None => Arc::new(Newest::new(self.open().await?)),
         };
@@ -83,7 +85,7 @@ impl SideTable {
         let (newest, result) = table.get().append(rows, options).await?;
         table.set(newest);
         self.maintenance.after(&table, result.appended);
-        *self.table.lock().unwrap_or_else(PoisonError::into_inner) = Some(table);
+        *known = Some(table);
         Ok(!result.commit.duplicate)
     }
 
@@ -160,5 +162,33 @@ impl Needs {
             }
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use tempfile::TempDir;
+    use timelake::arrow::array::{ArrayRef, Int64Array};
+
+    use super::*;
+
+    /// The events of a commit, and those of missing data that is found meanwhile.
+    #[tokio::test]
+    async fn two_appends_at_once_are_counted_together() {
+        let dir = TempDir::new().unwrap();
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+        let rows = [RecordBatch::try_from_iter([("v", values)]).unwrap()];
+        let options = TableOptions { dedup: Some(false), ..TableOptions::default() };
+        let (key, schema) = ("outputs.events.table", rows[0].schema());
+        let needs =
+            Needs { key, schema, optional: vec!["v".into()], options, follows: false, dedup: "rows are missing" };
+        let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
+        let maintenance = Arc::new(Maintenance::default());
+        let table = SideTable::new(lake, "a.events".parse().unwrap(), needs, maintenance.clone());
+        let (one, other) = tokio::join!(table.append("1", &rows), table.append("2", &rows));
+        assert!(one.unwrap() && other.unwrap());
+        assert_eq!(maintenance.commits_behind(), 2);
     }
 }
