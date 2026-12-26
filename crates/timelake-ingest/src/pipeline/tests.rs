@@ -19,6 +19,7 @@ use crate::config::EpochUnit;
 use crate::destination::{AppendError, Appended, Part};
 use crate::payload::{Message, Payload};
 use crate::receipt::Committed;
+use crate::stats::FIRST_RETRY;
 
 mod changes;
 #[cfg(feature = "kinesis")]
@@ -338,6 +339,32 @@ async fn two_processes_write_a_redelivered_batch_once() {
     assert_eq!(stored(&dir).await, 10);
 }
 
+/// Pipelines that share a lake object commit together, though each batch brings the time of its arrival as its insertion
+/// time. Each pipeline has its own answers, also for a batch that is sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelines_on_one_lake_share_commits() {
+    let (dir, mut pipelines) = (TempDir::new().unwrap(), vec![]);
+    let lake = lake(&dir);
+    for i in 0..8 {
+        let config = Config { name: format!("p{i}"), ..config(&dir, "") };
+        pipelines.push(Pipeline::open_in(&lake, config).await.unwrap());
+    }
+    for (round, new) in [0, 1, 2, 3, 4, 4].into_iter().zip([true, true, true, true, true, false]) {
+        let batch = |i: usize| ndjson(&[record(&format!("d{i}"), round)]).with_id(format!("{round}"));
+        let receipts: Vec<_> = pipelines.iter().enumerate().map(|(i, p)| p.push(batch(i)).unwrap()).collect();
+        future::try_join_all(pipelines.iter().map(Pipeline::flush)).await.unwrap();
+        for receipt in receipts {
+            let done = receipt.committed().await.unwrap();
+            assert_eq!((done.rows, done.duplicate), (usize::from(new), !new), "round {round}");
+        }
+    }
+    assert_eq!(stored(&dir).await, 40);
+    let table = lake.table("iot.r").await.unwrap();
+    let shared =
+        table.metadata().snapshots().any(|s| s.summary().additional_properties.contains_key("timelake.appends"));
+    assert!(shared, "no two appends waited for each other");
+}
+
 /// The other process sends the batch again after the snapshot that recorded its id expired.
 #[tokio::test]
 async fn two_processes_write_a_batch_redelivered_after_expiry_once() {
@@ -512,7 +539,7 @@ async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) -> (Pipeline,
     let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
     let when_replaced = config.outputs.table.when_replaced;
     let destination = Arc::new(Faulty {
-        table: LakeTable::new(table.clone(), when_replaced, counters.maintenance.clone()),
+        table: LakeTable::new(table.clone(), when_replaced, counters.clone()),
         fault,
         attempts: AtomicUsize::new(0),
         reached: Semaphore::new(0),
@@ -644,6 +671,8 @@ async fn failed_commits_are_tried_again() {
     assert_eq!(receipt.committed().await.unwrap().rows, 1);
     let stats = pipeline.stats();
     assert_eq!((stats.failures, stats.failing, stats.commits, stats.rejected), (2, None, 1, 0));
+    // At least the shortest waits after both of them.
+    assert!((FIRST_RETRY * 3 / 2..SOON).contains(&stats.spent.failing), "{:?}", stats.spent);
     assert_eq!((table.attempts.load(Ordering::SeqCst), stored(&dir).await), (3, 1));
 }
 

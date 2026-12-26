@@ -3,7 +3,7 @@ number: 36
 title: Ingestion and rules
 area: Services
 status: in-progress
-updated: 2026-12-25
+updated: 2026-12-26
 versions: [unreleased]
 related: [2, 11, 14, 37, 42]
 issues: [48, 109, 110, 113, 270, 426, 482, 483, 484, 485, 486, 488, 490, 492, 493]
@@ -11,7 +11,7 @@ issues: [48, 109, 110, 113, 270, 426, 482, 483, 484, 485, 486, 488, 490, 492, 49
 
 # 36. Ingestion and rules
 
-**In progress** · updated 2026-12-25 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-26 · versions unreleased · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 11](0011-appends.md), [spec 14](0014-hot-tier.md), [spec 37](0037-data-to-events.md), [spec 42](0042-edge-gateway.md)
 
 ## Summary
@@ -299,7 +299,9 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   those sent this time come before the first later one of their series.
   - They come from the files that the commit wrote, not from the table as it is now. Those are there as long as the
     commit's snapshot, also after a compaction. If the rules look at rows, or would if the table had their columns, each
-    batch with an id is an append of its own, so these files have no rows of other batches.
+    batch with an id is an append of its own, so these files have no rows of other batches. The exception is a commit
+    with appends of other pipelines that share the lake object ([spec 2](0002-commits.md)): it counts as an append with
+    other batches (below).
   - A process without such rules appends many batches at once: before the pipeline got its first one, or while others
     run with it already. If one of those batches comes again, its rows aren't read, since the table doesn't tell the
     rows of one append apart. The rules would see rows of other batches with it, and in the state of its part of the
@@ -892,3 +894,5 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-25: a process that can't read a stream any more lets another one take over (#554)
 - 2026-12-26: one look at a time holds a part's state. Two at once appended its events a second time, which wrote nothing,
   but failed if the events table had been created again in between (found by a test on a busy machine)
+- 2026-12-26: metrics of the time that a batch takes in each step, that failed attempts cost, and of the attempts that
+  its commit needed ([#615](https://github.com/polythings/timelake/issues/615))
