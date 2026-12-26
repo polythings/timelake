@@ -283,6 +283,15 @@ makes the one conditional write of `vN+1.metadata.json`. The version hint is upd
 243 ms on S3 from a laptop, and the whole v0 ingest 1,307 → 795 s
 ([`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md)).
 
+**The hint only goes up (2026-12-26, #588).** It used to be written without a condition. If that request was slow, and
+another process committed in the meantime, the late one put the older number back, until the table's next commit.
+Timelake's readers noticed. DuckDB counted 1 row of 2, and failed once that version's file was gone. Now the hint is
+read first, and replaced only if it is unchanged (`If-Match`), as the head is, with up to five tries. One that names a
+later version stays, unless a table that was dropped without a marker left it. A lake object remembers the `ETag` of the
+hint that it wrote last, and tries with that first. So a single writer reads its table's hint once, and each commit after
+one of another process takes a GET more, in the background. Nobody waits for it.
+- The shared writer has no such write (#589).
+
 ### How long a writer keeps trying (2026-12-25)
 
 Only one writer can commit the version after N. One that lost waits 5 to 50 ms for each attempt so far, at most ten times
@@ -433,6 +442,8 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 ## Open questions and issues
 
 - [#39](https://github.com/polythings/timelake/issues/39) Commit: specify how each pair of concurrent operations resolves
+- [#588](https://github.com/polythings/timelake/issues/588) A late version hint can replace a newer one
+- [#589](https://github.com/polythings/timelake/issues/589) Shared writer: a late version hint or head can replace a newer one
 - [#563](https://github.com/polythings/timelake/issues/563) Commits: appends that wait in the queue could go into one commit
 
 ## History
@@ -470,3 +481,4 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   without a time limit (#48).
 - 2026-12-25: commits of one lake object to the same table wait in a queue instead of racing (`timelake_commit_queue`).
 - 2026-12-25: both also hold after another engine's expiry or rollback, if it goes through the REST catalog (#558).
+- 2026-12-26: the version hint is written only if it is unchanged, so it never goes back to an older version (#588).
