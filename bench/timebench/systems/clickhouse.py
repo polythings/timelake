@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING, Any, override
 
 import pyarrow as pa
 
-from timebench.systems import Runner, System, database_name, package_versions, server_versions
+from timebench.exporters import pieces_of, write_bytes
+from timebench.systems import Exporter, Runner, System, database_name, package_versions, server_versions
 from timebench.targets import Tuning
 
 if TYPE_CHECKING:
@@ -79,6 +80,7 @@ class ClickHouse(System):
     name = "clickhouse"
     title = "ClickHouse"
     readers = ("clickhouse",)
+    exporters = ("clickhouse",)
     libraries = ("clickhouse_connect",)
     server = True
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
@@ -170,3 +172,17 @@ class ClickHouse(System):
         client = connect(place.config, state["database"])
         settings = {"final": 1} if state.get("final") else {}
         return lambda sql: client.query_arrow(sql, settings=settings)
+
+    @override
+    @classmethod
+    def open_exporter(cls, reader: str, place: Place, state: dict[str, Any]) -> Exporter:
+        """The server makes the file, and this process passes it on."""
+        client = connect(place.config, state["database"])
+        settings = {"output_format_parquet_compression_method": "zstd", "date_time_output_format": "iso"}
+        formats = {"parquet": "Parquet", "csv": "CSVWithNames"}
+
+        def write(select: str, destination: str, file_format: str) -> None:
+            with client.raw_stream(select, settings=settings, fmt=formats[file_format]) as answer:
+                write_bytes(place, destination, pieces_of(answer))
+
+        return write
