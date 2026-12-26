@@ -297,7 +297,7 @@ SELECT * FROM iot.readings WHERE device_id = 'pump-7' ORDER BY time DESC LIMIT 1
 
 Rewritten to the index when the table has a series key, the filters (if any) reference only series key columns, and the limit is 1. Without a filter it returns the newest row of the whole table. A filter on any other column (for example `temp > 80`) keeps the normal scan, because the latest matching row may not be the latest row.
 
-Both rewrites need a last-value index, which every append maintains. After another engine commits to a table, it has none, and Timelake’s own appends don’t start one. These queries, and `latest`, stay right then, but read the data files, which takes longer, until `timelake upgrade` builds an index again ([#481](https://github.com/polythings/timelake/issues/481)). Check with `EXPLAIN`: a rewritten query reads an in-memory source instead of Parquet files:
+Both rewrites need a last-value index, which every append maintains. After another engine commits to a table or deletes the index, it has none, and Timelake’s own appends don’t start one. These queries, and `latest`, stay right then, but read the data files, which takes longer, until `timelake maintain` or `timelake upgrade` builds an index again. `timelake info` says if a table has none. Check with `EXPLAIN`: a rewritten query reads an in-memory source instead of Parquet files:
 
 ```console
 $ timelake sql "EXPLAIN SELECT * FROM iot.readings WHERE device_id = 'pump-1' ORDER BY time DESC LIMIT 1"
@@ -364,7 +364,7 @@ Files, row groups, and data read are the query's own. The caches and the store a
 
 ## Limits
 
-Settings of a session bound what its queries may use. None is on by default. A query past a limit ends with an error that names the setting; it never returns part of its answer.
+Settings of a session bound what its queries may use. Only `max-query-depth` is on by default. A query past a limit ends with an error that names the setting; it never returns part of its answer.
 
 | Setting | Default | What it limits |
 | --- | --- | --- |
@@ -372,6 +372,7 @@ Settings of a session bound what its queries may use. None is on by default. A q
 | `spill-to-disk` | `true` | Whether a query at the memory limit writes to temporary files or fails. |
 | `query-timeout` | `off` | How long a query may run, loading its tables and planning included. |
 | `max-time-buckets` | no limit | How many time buckets a query may group by, or `time_buckets` may make (10 million if this isn’t set). |
+| `max-query-depth` | 500 | How deep a query may be: about 500 operators that work on each other’s result, or 80 joins. |
 
 ```sql
 SET timelake.memory_limit = 1073741824;  -- 1 GiB
@@ -383,6 +384,10 @@ On the CLI they are `--set memory-limit=1073741824`; in Python `Lake(…, settin
 - **`memory-limit`** is off because the right number depends on what else the process does. Set it where running out of memory ends the process: on a serverless function, or in a service with other work. It doesn’t count the [block cache](/docs/storage#block-cache) and the [metadata cache](/docs/storage#metadata-cache), which have budgets of their own (256 MiB each by default), the batches a scan is decoding, the rows of the `PARTITION BY` group that a window function works on, the buckets of `time_buckets` (8 bytes each), or the result. Each partition of a query needs some memory before it can spill, so a query runs in at most one partition per 16 MiB of the limit: a low limit makes queries slower as well as smaller.
 - **`spill-to-disk`** uses the system’s temporary directory (`TMPDIR`). Sorts and aggregations can spill; some joins can’t, the [ASOF join](#asof-join) among them, and fail at the limit.
 - **`max-time-buckets`** is checked before any data is read. `time_bucket(INTERVAL '1 second', time)` over a year is 31 million groups for each series, usually a width in the wrong unit. The count comes from the query’s time filter and the time its files span, and is at most their number of rows. So the count can be far above the buckets that a query returns, for example with a filter on one series of many. That is why it is off by default. With 10,000,000, one-second buckets over 115 days still pass.
+- **`max-query-depth`** is checked before a query runs. It’s on because each level takes some of a thread’s stack, and a thread that has none left ends the whole process, not only the query. The default is half of what a thread with 2 MB can run (100 in a debug build of the Rust library, where a level takes more).
+  - Each operator in another one is a level, so a chain such as `a + b + c` has two. A join, a `GROUP BY`, or a filter on the result of another one is four. Common table expressions and views that read each other count like that, too.
+  - So a query can have about 490 `AND`s, or 80 joins. `UNION`s count little: 1,900 `UNION ALL`s are possible. Lists such as `device IN (…)` don’t count, and long chains of `OR` in `WHERE` and `HAVING` hardly do. A chain with more than 65,536 operators and keywords is an error with any limit.
+  - A higher limit needs threads with a larger stack. In Rust, set Tokio’s `thread_stack_size`. For the command line and the Python package, set the environment variable `RUST_MIN_STACK` (in bytes, `2097152` by default), and see to the stack of the thread that starts the query as well: `ulimit -s`, or `threading.stack_size()` for a thread that Python started.
 
 ## Joins with plain tables
 

@@ -24,6 +24,7 @@ use crate::TableName;
 use crate::background;
 use crate::error::Result;
 use crate::lake::Lake;
+use crate::maintain::is_not_found;
 use crate::storage::VersionedWrite;
 use crate::table::{LiveEntry, Table};
 use crate::{footer, lvi};
@@ -81,7 +82,12 @@ pub(crate) async fn write(table: &Table) -> Result<()> {
     let json = serde_json::to_string(table.metadata())?;
     let mut head = HeadBuilder::new(table.version(), codec.as_ref(), json, &files, contract.head_inline_bytes)?;
     if let Some(index) = table.last_value_index() {
-        head.last_values(&lvi::read(table, &index).await?)?;
+        match lvi::read(table, &index).await {
+            Ok(index) => _ = head.last_values(&index)?,
+            // Another program deleted it (#555). Readers need the head without it as well.
+            Err(e) if is_not_found(&e) => {}
+            Err(e) => return Err(e),
+        }
     }
     add_footers(table, &uri, &footer_order(&files), &mut head).await?;
     write_if_newer(table, &uri, Bytes::from(head.finish()?)).await
