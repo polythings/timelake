@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import datetime as dt
+import io
+import itertools
 import json
 import subprocess
 import sys
@@ -19,7 +21,7 @@ import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
 import pytest
 
-from timebench import harness, waits
+from timebench import harness, waits, worker
 from timebench.config import BenchConfig
 from timebench.cost import PRICES, phase_cost, query_cost, requests_cost, storage_month
 from timebench.live import Commit, Prober, lag
@@ -39,7 +41,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
 
     from timebench.results import MemoryRecord
-    from timebench.worker import Job
+    from timebench.worker import ClientResult, Job
 
 START = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
 SCHEMA = pa.schema([("time", pa.timestamp("us", tz="UTC")), ("device", pa.int32()), ("value", pa.float64())])
@@ -179,7 +181,7 @@ def test_a_run_ingests_maintains_and_queries(system: str, config: BenchConfig) -
 
 
 class Clock:
-    """Stands in for ``time``: only moves when something says how long it takes."""
+    """Stands in for ``time``: only moves when something says how long it takes, by powers of two to be exact."""
 
     def __init__(self) -> None:
         self.now = 0.0
@@ -187,6 +189,14 @@ class Clock:
     def perf_counter(self) -> float:
         """Seconds."""
         return self.now
+
+    def monotonic(self) -> float:
+        """Seconds."""
+        return self.now
+
+    def time(self) -> float:
+        """Seconds since 1970, as another process would know them."""
+        return 1024 + self.now
 
     def process_time(self) -> float:
         """No CPU time."""
@@ -197,11 +207,31 @@ class Clock:
         self.now += seconds
 
 
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    """The time of the harness, of a worker in this process, and of these tests."""
+    clock = Clock()
+    for module in (harness, worker, sys.modules[__name__]):
+        monkeypatch.setattr(module, "time", clock)
+    return clock
+
+
+def slow_appends(system: System, clock: Clock, seconds: float, monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Lets every append of a system take that long; when they start is added to the list."""
+    started: list[float] = []
+
+    def append(_table: str, _data: pa.Table) -> None:
+        started.append(clock.now)
+        clock.sleep(seconds)
+
+    monkeypatch.setattr(system, "append", append)
+    return started
+
+
 @pytest.mark.parametrize("linux", [True, False])
 def test_the_slowest_commits_say_what_the_machine_waited_for(
-    linux: bool, monkeypatch: pytest.MonkeyPatch, config: BenchConfig
+    linux: bool, clock: Clock, monkeypatch: pytest.MonkeyPatch, config: BenchConfig
 ) -> None:
-    clock = Clock()
     spec = harness.RunSpec(config=config, workload=Tiny(), target=Target("local"), systems=["parquet"])
     system = spec.system("parquet")
     disk = 0.0
@@ -217,7 +247,6 @@ def test_the_slowest_commits_say_what_the_machine_waited_for(
         memory: MemoryRecord = {"dirty_bytes": 5, "writeback_bytes": 0, "free_bytes": 9}
         return waits.Reading("/proc/pressure", {"disk": disk}, memory) if linux else None
 
-    monkeypatch.setattr(harness, "time", clock)
     monkeypatch.setattr(waits, "read", read)
     monkeypatch.setattr(system, "append", append)
     done, _ = harness.ingest(spec, system, lambda _stage: None)
@@ -533,51 +562,56 @@ def test_tsbs_arrivals_hold_each_window_of_every_table(tmp_path: Path, monkeypat
     ]
 
 
-def test_ingest_seconds_leave_out_resetting_the_last_run(monkeypatch: pytest.MonkeyPatch, config: BenchConfig) -> None:
+def test_ingest_seconds_leave_out_resetting_the_last_run(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, config: BenchConfig
+) -> None:
     """How long deleting the previous run's tables takes depends on what that run left, not on this system."""
     spec = harness.RunSpec(config=config, workload=Tiny(), target=Target("local"), systems=["parquet"], checkpoints=())
     system = spec.system("parquet")
-    reset = system.reset
-
-    def slow_reset() -> None:
-        time.sleep(2)
-        reset()
-
-    monkeypatch.setattr(system, "reset", slow_reset)
+    slow_appends(system, clock, 0.25, monkeypatch)
+    monkeypatch.setattr(system, "reset", lambda: clock.sleep(2))
     done, _ = harness.ingest(spec, system, lambda _: None)
     assert done["status"] == "ok", done
-    assert done["seconds"] < 2
+    assert done["seconds"] == (1 + 48) * 0.25  # the devices, then the hours
 
 
-def test_ingest_seconds_leave_out_reading_the_source(monkeypatch: pytest.MonkeyPatch, config: BenchConfig) -> None:
+def test_ingest_seconds_leave_out_reading_the_source(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, config: BenchConfig
+) -> None:
     """Loading and splitting the generated files is the harness's work, not the system's."""
     workload = Tiny()
-    workload.arrival_pause = 0.05  # 2.4 s over 48 arrivals
+    workload.arrival_pause = 0.5
     initial = workload.initial
 
     def slow_initial() -> Iterator[Batch]:
-        time.sleep(1)
+        clock.sleep(1)
         yield from initial()
 
     monkeypatch.setattr(workload, "initial", slow_initial)
     spec = harness.RunSpec(
         config=config, workload=workload, target=Target("local"), systems=["parquet"], checkpoints=()
     )
-    done, _ = harness.ingest(spec, spec.system("parquet"), lambda _: None)
+    slow_appends(system := spec.system("parquet"), clock, 0.25, monkeypatch)
+    done, _ = harness.ingest(spec, system, lambda _: None)
     assert done["status"] == "ok", done
-    assert done["seconds"] < 1.5
+    assert done["seconds"] == (1 + 48) * 0.25
+    assert clock.now == 1 + 48 * 0.5 + (1 + 48) * 0.25
 
 
-def test_paced_arrivals_read_their_data_while_they_wait(config: BenchConfig) -> None:
+def test_paced_arrivals_read_their_data_while_they_wait(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, config: BenchConfig
+) -> None:
     """With ``--pace``, arrivals are ``pace`` seconds apart; reading the next one fits in that wait."""
     workload = Tiny()
-    workload.hours, workload.arrival_pause = 6, 0.1
+    workload.hours, workload.arrival_pause = 6, 0.25
     spec = harness.RunSpec(
-        config=config, workload=workload, target=Target("local"), systems=["parquet"], checkpoints=(), pace=0.2
+        config=config, workload=workload, target=Target("local"), systems=["parquet"], checkpoints=(), pace=1
     )
-    done, _ = harness.ingest(spec, spec.system("parquet"), lambda _: None)
+    started = slow_appends(system := spec.system("parquet"), clock, 0.5, monkeypatch)
+    done, _ = harness.ingest(spec, system, lambda _: None)
     assert done["status"] == "ok", done
-    assert 0.95 <= done["seconds"] < 1.4  # 5 gaps of 0.2 s between the 6 arrivals, and their commits
+    assert [later - earlier for earlier, later in itertools.pairwise(started[1:])] == [1] * 5
+    assert done["seconds"] == 0.5 + 5 + 0.5  # the devices, 5 gaps between the 6 arrivals, and the last one's commit
 
 
 def test_ingest_requests_leave_out_the_checkpoint_queries(monkeypatch: pytest.MonkeyPatch, config: BenchConfig) -> None:
@@ -642,14 +676,9 @@ def test_requests_in_the_background_count(monkeypatch: pytest.MonkeyPatch, confi
     assert harness.maintain(system)["requests"] == 2
 
 
-class SlowInTheBackground(Gate):
-    """Takes its time with the requests that a commit of Timelake leaves to the background."""
-
-    @override
-    def admit(self, method: str, key: str, body: bytes, *, listing: bool) -> tuple[Request, Fate]:
-        if file_kind(key) in {"hint", "head"}:
-            time.sleep(0.2)
-        return super().admit(method, key, body, listing=listing)
+def hold_the_background(request: Request) -> Fate:
+    """Holds the writes that a commit of Timelake leaves to the background."""
+    return Fate.HOLD if request.method == "PUT" and file_kind(request.key) in {"hint", "head"} else Fate.SERVE
 
 
 def test_timelake_finishes_the_requests_of_its_commits(config: BenchConfig) -> None:
@@ -657,7 +686,7 @@ def test_timelake_finishes_the_requests_of_its_commits(config: BenchConfig) -> N
     import timelake
 
     spec = harness.RunSpec(config=config, workload=Tiny(), target=Target("local"), systems=["timelake"])
-    server = Server(bucket := Bucket(), SlowInTheBackground())
+    server = Server(bucket := Bucket(), gate := Gate())
 
     def newest_hint() -> str:
         return next((body.decode() for key, body in bucket.objects.items() if file_kind(key) == "hint"), "")
@@ -666,14 +695,18 @@ def test_timelake_finishes_the_requests_of_its_commits(config: BenchConfig) -> N
         lake = timelake.Lake(f"s3://{BUCKET}/lake", storage_options=server.options())
         table = lake.create_table("tiny.readings", SCHEMA, time_column="time", series_key=["device"])
         for value in range(3):
+            if value == 2:
+                gate.open(hold_the_background)
             table.append(pa.table({"time": [START], "device": [1], "value": [float(value)]}, schema=SCHEMA))
         assert newest_hint() != str(table.version)
+        threading.Timer(0.2, gate.open).start()
         spec.system("timelake").finish_requests()
         assert newest_hint() == str(table.version)
         written = [(request.kind, status) for request, status in server.gate.served if request.method == "PUT"]
         assert written.count(("PUT v", 200)) == table.version
         assert ("PUT head", 200) in written
     finally:
+        gate.open()
         server.close()
 
 
@@ -849,72 +882,54 @@ def test_concurrent_clients_start_together_once_all_are_open(
     assert (record["queries"], record["qps"]) == (3, 3.0)
 
 
-def test_a_client_counts_only_the_queries_that_finished_in_time(
-    monkeypatch: pytest.MonkeyPatch, config: BenchConfig
-) -> None:
-    """qps is queries per second over the measured seconds: one still running at the end isn't in them."""
-    import io
+def client_of_slow_queries(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, config: BenchConfig, *, start: float, seconds: float
+) -> tuple[ClientResult, list[float]]:
+    """Runs a client from ``start`` on for ``seconds``, whose queries take a quarter of a second; when they started."""
+    ran: list[float] = []
 
-    from timebench import worker
+    def query(_sql: str) -> None:
+        ran.append(clock.now)
+        clock.sleep(0.25)
 
     class Fake:
         libraries = ()
 
         @classmethod
         def open_reader(cls, *_: object) -> object:
-            return lambda _sql: time.sleep(0.2)
+            return query
 
     monkeypatch.setattr(worker, "systems", lambda: {"fake": Fake})
     monkeypatch.setattr(Place, "load_state", lambda _: {})
-    monkeypatch.setattr(sys, "stdin", io.StringIO(f"{time.time()}\n"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(f"{clock.time() + start}\n"))
     job: Job = {
         "target": "local",
         "dataset": "d",
         "system": "fake",
         "reader": "r",
         "tuning": Tuning.TUNED,
-        "seconds": 0.3,
+        "seconds": seconds,
         "queries": [{"name": "q", "sql": "x"}],
     }
-    out = worker.client(job, config)
-    assert len(out["latencies"]) == 2  # started at 0 and 0.2 s
-    assert out["finished"] == 1
+    return worker.client(job, config), ran
+
+
+def test_a_client_counts_only_the_queries_that_finished_in_time(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, config: BenchConfig
+) -> None:
+    """qps is queries per second over the measured seconds: one still running at the end isn't in them."""
+    out, ran = client_of_slow_queries(clock, monkeypatch, config, start=0, seconds=0.625)
+    assert ran == [0, 0.25, 0.5]
+    assert out["latencies"] == [("q", 0.25)] * 3
+    assert out["finished"] == 2
 
 
 def test_a_client_runs_its_queries_from_the_shared_start_for_the_given_seconds(
-    monkeypatch: pytest.MonkeyPatch, config: BenchConfig
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, config: BenchConfig
 ) -> None:
-    import io
-
-    from timebench import worker
-
-    ran: list[float] = []
-
-    class Fake:
-        libraries = ()
-
-        @classmethod
-        def open_reader(cls, *_: object) -> object:
-            return lambda _sql: (ran.append(time.time()), time.sleep(0.01))
-
-    monkeypatch.setattr(worker, "systems", lambda: {"fake": Fake})
-    monkeypatch.setattr(Place, "load_state", lambda _: {})
-    start_at = time.time() + 0.5
-    monkeypatch.setattr(sys, "stdin", io.StringIO(f"{start_at}\n"))
-    job: Job = {
-        "target": "local",
-        "dataset": "d",
-        "system": "fake",
-        "reader": "r",
-        "tuning": Tuning.TUNED,
-        "seconds": 0.3,
-        "queries": [{"name": "q", "sql": "x"}],
-    }
-    out = worker.client(job, config)
-    assert ran
-    assert min(ran) >= start_at
-    assert max(ran) <= start_at + 0.3
-    assert len(out["latencies"]) == len(ran)
+    out, ran = client_of_slow_queries(clock, monkeypatch, config, start=2, seconds=0.75)
+    assert ran == [2, 2.25, 2.5]  # none starts at the end, 2.75
+    assert out["finished"] == len(out["latencies"]) == 3
 
 
 def test_questdb_commits_reuse_one_client(monkeypatch: pytest.MonkeyPatch, config: BenchConfig) -> None:

@@ -13,6 +13,7 @@ issues: [15, 136, 616]
 
 **Done** · updated 2026-12-26 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 12](0012-late-data-and-dedup.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md)
+· decision records: [A rollup that another program rewrote is out of use until it is created again](decisions/0021-rollup-out-of-use.md)
 
 ## Summary
 
@@ -278,11 +279,8 @@ one recomputes the same buckets.
     or older created, and for all whose raw table another program has compacted since. The alternative, to compute what
     there is and leave the rest, is what 0.7.0 does: rows that were rolled back stay, and late readings replace buckets
     of dropped partitions, both without a word.
-  - **Rejected:** to tell from the raw table whether partitions are missing (#409). By their age, files of late readings
-    can look like all others, as above. The rollup's counts tell more, but readings of another device, or copies of the
-    same reading, can make up for those that were dropped. In a model of random orders of commits by all kinds of
-    programs, each of these rules lost buckets. The one above lost none in 30,000, nor in 12,000 with rollbacks to
-    snapshots of any branch.
+  - Why not to tell from the raw table whether partitions are missing (#409): some buckets are lost then
+    ([decision 21](decisions/0021-rollup-out-of-use.md)).
   - The number, and the record of a refresh, are those of one raw table. If that is dropped and created again under its
     name, they say nothing about the new one: #427.
   - The first commit of a new rollup says that it reflects nothing, if there are more. So one whose first refresh stopped
