@@ -104,5 +104,5 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0020-numbered-series-sort": () => import("@spec/decisions/0020-numbered-series-sort.md"),
   "0021-rollup-out-of-use": () => import("@spec/decisions/0021-rollup-out-of-use.md"),
   "0022-own-rest-catalog": () => import("@spec/decisions/0022-own-rest-catalog.md"),
-  "0033-hint-only-goes-up": () => import("@spec/decisions/0033-hint-only-goes-up.md"),
+  "0037-hint-only-goes-up": () => import("@spec/decisions/0037-hint-only-goes-up.md"),
 }

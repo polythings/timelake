@@ -273,8 +273,8 @@
     "issues": [105, 129]
   },
   {
-    "number": 33,
-    "slug": "0033-hint-only-goes-up",
+    "number": 37,
+    "slug": "0037-hint-only-goes-up",
     "title": "The version hint only goes up",
     "status": "accepted",
     "supersededBy": null,
