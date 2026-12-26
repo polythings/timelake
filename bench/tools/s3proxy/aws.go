@@ -210,6 +210,10 @@ func (p *awsProxy) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
 		r.TransferEncoding = nil
 	}
+	if r.ContentLength == 0 {
+		// An object of 0 bytes: Go sends a body that it can't tell to be empty in chunks, which S3 refuses.
+		r.Body = http.NoBody
+	}
 	for _, h := range []string{"Authorization", "X-Amz-Date", "X-Amz-Security-Token", "X-Amz-S3session-Token"} {
 		r.Header.Del(h)
 	}
