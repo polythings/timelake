@@ -144,7 +144,9 @@ If the commit fails, each append tries again alone, in the same order and before
 
 The commit runs on the [Tokio](https://tokio.rs) runtime of the append whose turn it was. If a Rust program has several runtimes, and that one stops or stands still, the others go on without it after 5 seconds, or, if the new version is already on its way to the store, get the unknown outcome after 30. The Python package has one runtime for all threads.
 
-All of this is about threads and tasks that append through one lake object. Several processes race for the next version, each with its own queue. The service [`timelake-ingest`](/docs/ingestion) runs one pipeline, which puts the batches that wait into one append and makes one append at a time, so it has nothing to join.
+All of this is about threads and tasks that append through one lake object. The service [`timelake-ingest`](/docs/ingestion) runs one pipeline, which puts the batches that wait into one append and makes one append at a time, so it has nothing to join.
+
+**Several processes** race for the next version, each with its own queue. A table on S3 takes about 8 commits a second from them, however many they are, and a process that has just committed often wins again, so a few appends wait long. With 8 processes that append without a pause, half of the appends took less than 0.1 seconds, but one in twenty more than 6, and the longest took 26. So let few processes write to a table, with many tasks or threads each: 8 writers in one process made 28 appends a second, and one in twenty took more than 0.5 seconds. Where the writers have to be processes of their own, collect more rows for each append, and append less often.
 
 Measured on S3 with a table of 1,000 files and appends of 100 rows, for one process (times in ms, `off` → `on`):
 
