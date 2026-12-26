@@ -114,12 +114,14 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog.
   It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
   Engines list, load, create, and drop namespaces and tables through it, and commit to tables, while Timelake's own
-  writers commit to the same bucket. A commit after which Timelake couldn't read or write the table is refused with the
-  reason, such as one with row-level deletes. An engine is told that its commit failed only if no table needs the files
-  that it wrote, also when a proxy sends the commit twice. If an engine expires snapshots, the table still knows their
-  batches, so one that is sent again isn't written twice. The program listens on this machine only unless told
-  otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines
-  reach it. In the repository, not on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+  writers commit to the same bucket. A client that has a table's newest version isn't sent it again (`If-None-Match`,
+  which DuckDB uses), and `--max-age` saves the look for a newer version. A commit after which Timelake couldn't read or
+  write the table is refused with the reason, such as one with row-level deletes. An engine is told that its commit
+  failed only if no table needs the files that it wrote, also when a proxy sends the commit twice. If an engine expires
+  snapshots, the table still knows their batches, so one that is sent again isn't written twice. The program listens on
+  this machine only unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or
+  `--allow-anonymous` where other machines reach it. In the repository, not on crates.io yet ([spec
+  32](https://timelake.dev/spec/0032-rest-catalog)).
 - A table can be dropped without its files, as `DROP TABLE` in most engines does, and they ask the REST catalog for it:
   `timelake drop --keep-files`, `drop_table(…, keep_files=True)` in Python, and `Lake::drop_table_keeping_files` in Rust.
   A new table under the name has nothing to do with the files, and `timelake drop` deletes them, before or after
@@ -211,6 +213,14 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - The TypeScript writer stored `NaN` and `Infinity` as null, without an error, since JSON has no such numbers, and an
   invalid `Date`, too. A `float` or `double` column keeps these numbers now, other columns of numbers refuse them, and an
   invalid `Date` is an error. `append` with an Arrow IPC stream was never affected.
+- Rollups: 0.7.0 could give the first or last value of the wrong series for a query over several, such as
+  `last_value(temp ORDER BY time)` grouped by `time_bucket` alone, if the rollup is per series: it doesn't tell which of
+  them read last within a bucket. Such queries read the raw rows now, which takes longer. A query for one series (`WHERE
+  device = 3`) reads the rollup, now also if it doesn't group by the device, and with any aggregate. In the small
+  industrial benchmark, a 30-day trend of one tag reads 1.1 MB in 5 requests that way, and 4.3 MB in 8 before. A rollup
+  of first or last values that groups by fewer columns than another rollup of the same table can have wrong values
+  stored. Drop all such rollups of the table first, then create them again: a rollup is computed from a narrower one if
+  it can be.
 - The version hint of a slow writer could replace that of a newer commit by another process, until the table's next
   commit ([#588](https://github.com/polythings/timelake/issues/588)). Timelake's readers noticed, but DuckDB read the
   older version, without the newest rows. The hint is now written only if it hasn't changed since this process wrote or

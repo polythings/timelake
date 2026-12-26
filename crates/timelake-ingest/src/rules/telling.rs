@@ -171,7 +171,8 @@ impl Telling {
         };
         if let Some(Open { since, periods, rows }) = open {
             let rows = (memory.rows > 0).then_some(memory.rows + rows);
-            let until = last.saturating_add(1);
+            // The rows that it was about can be gone from the table, so that only older ones are left.
+            let until = since.max(last).saturating_add(1);
             let change = Change { raised: false, time: last, since, until, rows, reason: Reason::Forgotten };
             out.push(told(memory, change, None, periods));
         }
@@ -237,6 +238,17 @@ mod tests {
         assert_eq!(events(20, &[(1, 3), (5, 6), (8, 60)], 100)[2..], ["21 raised 5 x2", "60 cleared 5 x2"]);
         // One that ends before anybody heard of it.
         assert_eq!(events(20, &[(1, 3), (5, 6)], 20).len(), 2);
+    }
+
+    /// The state can know an older row by then: the one that it is about was corrected.
+    #[test]
+    fn what_is_forgotten_does_not_end_before_it_began() {
+        let (telling, mut out) = (Telling { interval: 0 }, vec![]);
+        for last in [5, 20] {
+            let mut memory = Memory { raised: true, since: Some(10), ..Memory::default() };
+            telling.forget(&mut memory, last, &mut out);
+        }
+        assert_eq!(out.iter().map(|told| told.change.until).collect::<Vec<_>>(), [11, 21]);
     }
 
     #[test]
