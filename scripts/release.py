@@ -186,7 +186,7 @@ def main() -> None:
     run("prek", "run", "--all-files", "--hook-stage", "pre-push")
 
     run("git", "add", "-A")
-    run("git", "commit", "-m", f"Release {tag}")
+    run("git", "commit", "-m", f"chore(release): {tag}")
     run("git", "tag", "-a", tag, "-m", f"Timelake {args.version}")
     if args.push:
         run("git", "push", "origin", "main")

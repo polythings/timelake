@@ -33,6 +33,7 @@ use futures::future::try_join_all;
 use iceberg::spec::TableMetadata;
 use timelake_format::commit::{COMMITTED_AND_KEPT, Dropped, MAX_ATTEMPTS, Put, VersionId};
 use timelake_format::layout::{head_uri, hint_uri, is_timelakes, metadata_uri, metadata_version};
+use uuid::Uuid;
 
 use super::{Lake, Versions};
 use crate::TableName;
@@ -516,7 +517,7 @@ impl Lake {
         // Listed after the files (see the module's documentation).
         let versions = self.listed_versions(location).await?;
         if versions.keys().next_back() > marker.as_ref() {
-            files.retain(|file| marker.is_some() || is_timelakes(location, &file.uri));
+            files.retain(|file| marker.is_some() || is_own(location, &file.uri));
             return self.left_beside_the_next(name, location, marker, files).await;
         }
         if let Some(marker) = marker {
@@ -526,7 +527,7 @@ impl Lake {
                 let what = "there is no such table, but files of another program, which stay, such as";
                 return Err(Error::invalid(format!("{name}: {what} {}", file.uri)));
             }
-            files.retain(|file| is_timelakes(location, &file.uri));
+            files.retain(|file| is_own(location, &file.uri));
         }
         let hint = hint_uri(location);
         let (mut versions, mut others) = (vec![], vec![]);
@@ -695,7 +696,18 @@ fn check_files(name: &TableName, table_uuid: &str, has_files: bool, markers: &Ma
 /// an underscore don't: those of file managers do, and other programs don't read them as data.
 fn is_foreign(location: &str, uri: &str) -> bool {
     let hidden = uri.rsplit('/').next().is_some_and(|name| name.starts_with(['.', '_']));
-    !hidden && !is_timelakes(location, uri)
+    !hidden && !is_own(location, uri)
+}
+
+/// Whether the file at `uri` has a name that Timelake gives to a file of the table at `location`.
+fn is_own(location: &str, uri: &str) -> bool {
+    // The rows that a rule of an ingestion pipeline has to look at again, in a folder beside its numbered files.
+    let beside = uri.rsplit_once("/rows/").filter(|(_, name)| {
+        let id = name.strip_suffix(".arrows").and_then(|id| Uuid::parse_str(id).ok().zip(Some(id)));
+        id.is_some_and(|(uuid, id)| uuid.to_string() == id)
+    });
+    is_timelakes(location, uri)
+        || beside.is_some_and(|(folder, _)| is_timelakes(location, &format!("{folder}/v1.json")))
 }
 
 #[cfg(test)]

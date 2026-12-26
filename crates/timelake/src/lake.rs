@@ -322,6 +322,22 @@ impl Lake {
         self.load(&name.try_into()?).await
     }
 
+    /// The current version of a table, or one that this process found to be the current one within the last `max_age`,
+    /// by a load, a query, or a commit of its own. Then the storage isn't asked, and what others have done since isn't
+    /// seen: newer versions, and also that the table was dropped.
+    pub async fn table_within<N>(&self, name: N, max_age: Duration) -> Result<Table>
+    where
+        N: TryInto<TableName>,
+        Error: From<N::Error>,
+    {
+        let name = name.try_into()?;
+        let seen = self.caches().tables.get(&name).filter(|seen| seen.asked.elapsed() < max_age);
+        match seen {
+            Some(Seen { version, .. }) => Ok(Table::cached(self.clone(), version)),
+            None => self.load(&name).await,
+        }
+    }
+
     /// Loads the current version. A version this process already has is confirmed with two
     /// requests at once ([`freshness`]); otherwise the table comes from its head when that is
     /// current (see [`Lake::start_load`]), or through the metadata chain.
@@ -333,7 +349,12 @@ impl Lake {
         {
             return Ok(self.reuse(known, asked));
         }
-        Ok(self.reuse(self.load_cold(name).await?, asked))
+        let loaded = self.load_cold(name).await;
+        if matches!(loaded, Err(Error::NotFound(_))) {
+            // It was dropped since it was seen here.
+            self.forget(name);
+        }
+        Ok(self.reuse(loaded?, asked))
     }
 
     /// Loads the current version of a table this process doesn't know, or not any more.
