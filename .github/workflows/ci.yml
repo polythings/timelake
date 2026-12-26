@@ -25,7 +25,10 @@ jobs:
   rust:
     name: Rust (engine, CLI, Python bindings)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      # The tests compute for longer than the compiler takes to optimize. Debug assertions and overflow checks stay on.
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
     services:
       rustfs: # an S3-compatible server on localhost, for the tests of commits on S3
         image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
