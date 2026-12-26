@@ -24,6 +24,9 @@ if subprocess.run(['aws', 's3', 'ls', f'{root}/ready'], capture_output=True).ret
     open('ready', 'w').write('1'); run('aws', 's3', 'cp', '--only-show-errors', 'ready', f'{root}/ready')
     print('made in', round(time.time() - t), 's')
 print(run('./' + builds[0], '-w', lake, 'info', 'tenants.readings').stdout[-1500:])
+def match_in(pattern, text):
+    m = re.search(pattern, text)
+    return m if m else sys.exit(f'{pattern} is not in: {text[-800:]}')
 SETS = json.loads(os.environ.get('SETS') or '{"default": []}')
 CUSTOMERS = os.environ.get('CUSTOMERS', 'c099').split(',')
 got, firsts, lost = {}, {}, {}
@@ -48,7 +51,7 @@ for turn in range(rounds):
         with concurrent.futures.ThreadPoolExecutor(PAR) as pool: rs = list(pool.map(one, range(PAR)))
         r = rs[turn % PAR]
         wall = time.time() - t
-        m = re.search(r'TIME ([\d.]+) ([\d.]+) ([\d.]+) (\d+)', r.stderr)
+        m = match_in(r'TIME ([\d.]+) ([\d.]+) ([\d.]+) (\d+)', r.stderr)
         found = [(float(a) - t, b) for a, b in re.findall(r'MARK ([\d.]+) (.*)', r.stderr)]
         marks = [m for m in found if not m[1].startswith('REQ')]
         reqs = [(at, *b.split(' ', 3)[1:]) for at, b in found if b.startswith('REQ')]

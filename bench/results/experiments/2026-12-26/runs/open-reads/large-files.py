@@ -6,6 +6,9 @@ def run(*a):
     r = subprocess.run(a, capture_output=True, text=True)
     if r.returncode: sys.exit(f'{a}: {r.stdout[-500:]} {r.stderr[-1500:]}')
     return r
+def found(pattern, text):
+    m = re.search(pattern, text)
+    return m if m else sys.exit(f'{pattern} is not in: {text[-800:]}')
 lake = f'{root}/lake'
 if subprocess.run(['aws', 's3', 'ls', f'{root}/ready'], capture_output=True).returncode:
     out = []
@@ -34,7 +37,7 @@ for turn in range(rounds):
         before = nstat(); t = time.time()
         r = run('/usr/bin/time', '-f', 'TIME %e %U %S %M', './' + build, '-w', lake, *[x for s in options for x in ('-o', s)], 'sql', SQL[q], '--stats')
         w = time.time() - t; after = nstat()
-        got.setdefault((q, name), []).append((w, int(re.search(r'requests: (\d+)', r.stderr + r.stdout)[1]), int(re.search(r'TIME \S+ \S+ \S+ (\d+)', r.stderr)[1]) / 1024, after['TcpActiveOpens'] - before['TcpActiveOpens'], after['TcpRetransSegs'] - before['TcpRetransSegs']))
+        got.setdefault((q, name), []).append((w, int(found(r'requests: (\d+)', r.stderr + r.stdout)[1]), int(found(r'TIME \S+ \S+ \S+ (\d+)', r.stderr)[1]) / 1024, after['TcpActiveOpens'] - before['TcpActiveOpens'], after['TcpRetransSegs'] - before['TcpRetransSegs']))
 for (q, name) in itertools.product(SQL, SETS):
     v = got[q, name]; w = sorted(x[0] for x in v)
     print(f'{q:16} {name:22} p50 {statistics.median(w):5.2f} s  p95 {w[min(len(w) - 1, int(len(w) * .95))]:5.2f}  max {w[-1]:5.2f}  peak {statistics.median(x[2] for x in v):5.0f} MiB  {v[0][1]:5} requests, {statistics.median(x[3] for x in v):5.0f} connections, {sum(x[4] for x in v):5} segments sent again, {sum(x > 4 for x in w)} of {len(w)} over 4 s')

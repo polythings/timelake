@@ -145,6 +145,7 @@ that took longer than 1.4 s. The files are in [`runs/open-reads`](runs/open-read
 - `look-ups.txt`, by `look-ups.py`: a sum over large files, with its connections, its name look-ups, and what the network dropped. "Most packets in 1 s"
   counts questions and answers.
 - `one-limit-or-two.txt`: an export from 365 small files, one and four at once, with a limit on footers, on open reads, or both, 15 runs.
+- `one-limit-one-processor.txt`: the same with one processor, 10 runs.
 - `large-files.txt`, by `large-files.py`: sums over six files of 189 MB, by the limit and the largest request, 8 runs.
 - `share.txt`: a limit of 32 footers, with and without a share of the cache for each scan, 15 runs.
 

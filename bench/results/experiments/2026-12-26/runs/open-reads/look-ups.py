@@ -12,6 +12,7 @@ def nstat():
     return {l.split()[0]: int(l.split()[1]) for l in out.splitlines() if l and l[0] != '#'}
 seen = []
 def listen():
+    assert sys.platform == 'linux'
     s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.ntohs(3)); s.setsockopt(socket.SOL_SOCKET, 33, 64 << 20)  # SO_RCVBUFFORCE
     while True:
         p, addr = s.recvfrom(2048); now = time.time()

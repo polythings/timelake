@@ -61,6 +61,16 @@ resolver, and drops more. The slow runs sent about 1,300 within a second. "Dropp
 | 128 open reads | 0.80 / 5.21 | 0.87 / 5.22 | 0.89 / 5.21 |
 | 32 footers and 64 open reads | 0.61 / 0.63 | 0.65 / 0.74 | 0.72 / 0.83 |
 
+**With one processor,** 10 runs, p50 / slowest in s:
+
+| | One export | Four equal ones at once |
+|---|---:|---:|
+| As on main | 1.30 / 1.33 | 2.15 / 2.21 |
+| 32 footers | 0.97 / 1.15 | 1.82 / 1.89 |
+| 32 open reads | 1.04 / 1.07 | 1.86 / 1.91 |
+| **64 open reads** | 0.99 / 1.03 | 1.82 / 1.84 |
+| 128 open reads | 1.12 / 1.15 | 1.95 / 1.98 |
+
 **Large files,** 8 runs, p50 in s / requests / peak memory in MiB:
 
 | Open reads, largest request | Sum of 1 column | Sum of 3 columns |
