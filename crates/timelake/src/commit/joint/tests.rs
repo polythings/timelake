@@ -714,24 +714,31 @@ async fn the_others_stay_with_a_commit_that_is_slow() {
     }
 }
 
-/// If it fails after another append has overtaken it, its appends go on alone, and come after that one.
+/// Another append that overtakes a slow commit is in the table before the appends of that one, whether that one succeeds
+/// or fails and they go on alone. A batch that both have is there once.
 #[tokio::test(start_paused = true)]
-async fn a_slow_commit_that_was_overtaken_fails() {
-    let mut line = Line::new(opts()).await;
-    for device in 1..4 {
-        line.row(device, no_maintenance()).await;
+async fn a_slow_commit_that_was_overtaken() {
+    for fails in [false, true] {
+        let mut line = Line::new(opts()).await;
+        for device in 1..4 {
+            line.row(device, batch_id(&device.to_string())).await;
+        }
+        let mut held = line.store.hold(Op::Put, "/snap-");
+        line.turn = None;
+        let (_, path) = held.arrived().await;
+        if fails {
+            line.store.fail(Op::Put, &path);
+        }
+        let (table, began) = (line.table.clone(), Instant::now());
+        let (_, later) = table.append(&[batch(&[row(4)])], batch_id("2")).await.unwrap();
+        assert_eq!((later.commit.version, began.elapsed().as_secs()), (2, (STUCK_AFTER + 2 * BEAT).as_secs()));
+        held.release();
+        let (store, done) = line.go().await;
+        let commits: Vec<_> = done.iter().map(|done| &done.as_ref().unwrap().1.commit).collect();
+        assert_eq!(commits.iter().map(|commit| commit.duplicate).collect::<Vec<_>>(), [false, true, false], "{fails}");
+        assert!(commits[0].version > 2 && commits[2].version > 2, "{fails} {commits:?}");
+        assert_eq!(devices(&store).await, [1, 3, 4], "{fails}");
     }
-    let mut held = line.store.hold(Op::Put, "/snap-");
-    line.turn = None;
-    let (_, path) = held.arrived().await;
-    line.store.fail(Op::Put, &path);
-    let (table, began) = (line.table.clone(), Instant::now());
-    let (_, later) = table.append(&[batch(&[row(4)])], no_maintenance()).await.unwrap();
-    assert_eq!((later.commit.version, began.elapsed().as_secs()), (2, (STUCK_AFTER + 2 * BEAT).as_secs()));
-    held.release();
-    let (store, done) = line.go().await;
-    assert!(versions(&done).iter().all(|version| *version > 2), "{done:?}");
-    assert_eq!(devices(&store).await, [1, 2, 3, 4]);
 }
 
 /// The turn comes to an append whose commit another one has found slow. If that commit stands still from then on, the
