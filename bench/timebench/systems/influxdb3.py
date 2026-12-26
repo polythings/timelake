@@ -195,6 +195,20 @@ class InfluxDB3(System):
         return {"objects": n, "bytes": size, "data_files": n, "data_bytes": size, "expiring_bytes": 0}
 
     @override
+    def unanswered(self, sql: str) -> str | None:
+        text = sql.replace("'", "''")
+        known = sql_client(self.url, self.database, timeout=10)(
+            "SELECT phase, running, end2end_duration FROM system.queries"
+            f" WHERE query_text = '{text}' ORDER BY issue_time DESC LIMIT 1"
+        )
+        if not known.num_rows:
+            return "it doesn't know the query"
+        if known["running"][0].as_py():
+            return "running"
+        seconds = pc.divide(known["end2end_duration"].cast(pa.duration("ns")).cast(pa.int64()), 1e9)[0].as_py()
+        return f"ended after {seconds:.1f} s ({known['phase'][0].as_py()})"
+
+    @override
     @classmethod
     def version(cls, place: Place) -> dict[str, str]:
         def ask() -> dict[str, str]:
@@ -243,8 +257,11 @@ def request(
     return data
 
 
-def sql_client(url: str, database: str) -> Callable[[str], pa.Table]:
-    """Connects to the server at ``url``: a function that runs SQL there and takes the answer in Arrow batches."""
+def sql_client(url: str, database: str, timeout: float | None = None) -> Callable[[str], pa.Table]:
+    """Connects to the server at ``url``: a function that runs SQL there and takes the answer in Arrow batches.
+
+    ``timeout``: the most seconds that an answer may take.
+    """
     from pyarrow import flight
 
     address = urllib.parse.urlsplit(url)
@@ -253,6 +270,6 @@ def sql_client(url: str, database: str) -> Callable[[str], pa.Table]:
 
     def query(sql: str) -> pa.Table:
         ticket = json.dumps({"database": database, "sql_query": sql, "query_type": "sql"})
-        return client.do_get(flight.Ticket(ticket.encode())).read_all()
+        return client.do_get(flight.Ticket(ticket.encode()), flight.FlightCallOptions(timeout=timeout)).read_all()
 
     return query
