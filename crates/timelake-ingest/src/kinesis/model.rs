@@ -287,6 +287,18 @@ impl Sent {
         Self { records: taken.records.iter().map(one).collect(), gaps: taken.gaps.clone() }
     }
 
+    /// Whether one of `others` says that all of this is lost with its stream.
+    fn is_lost_by<'a>(&self, mut others: impl Iterator<Item = &'a Self>) -> bool {
+        others.any(|other| {
+            other.gaps.iter().filter(|gap| gap.shard.is_none()).any(|whole| {
+                let records = self.records.iter().all(|(_, _, arrived_at, _)| covers(whole, *arrived_at));
+                let is_there =
+                    |gap| other.gaps.contains(gap) || [gap.times.0, gap.times.1].iter().all(|at| covers(whole, *at));
+                records && self.gaps.iter().all(is_there)
+            })
+        })
+    }
+
     /// Whether it says of all it lacks that it can be missing.
     fn accounts_for(&self, other: &Self) -> bool {
         other.records.difference(&self.records).all(|(shard, _, arrived_at, _)| {
@@ -350,7 +362,9 @@ impl Table {
             // Another process can have made smaller batches of one that was too large for it, while this one stood
             // still.
             let comes_in_parts = taken.records.len() > self.least.lock().unwrap().unwrap_or(usize::MAX);
-            assert!(number(id) > last || comes_in_parts, "batch {id} came after number {last}");
+            // Or it was given up because its stream is gone, and a later one says so.
+            let is_given_up = now.is_lost_by(sent.values());
+            assert!(number(id) > last || comes_in_parts || is_given_up, "batch {id} came after number {last}");
         }
         sent.insert(id.into(), now);
         if self.knows(id) {
