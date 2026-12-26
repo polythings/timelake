@@ -144,7 +144,7 @@ Then each query reads its data: one GET per run of missing blocks, a few per fil
 
 ### AWS Lambda and hosts like it
 
-Lambda stops a function when its handler returns, and lets it go on with the next call, or never. A commit is done when `append` returns, but its version hint and [head](/docs/architecture#commit-protocol) are written in the background after that, so there they may come minutes later or not at all. No rows are lost. What suffers are readers: Timelake finds the newest version anyway, with a few more requests, but engines that go by `version-hint.text`, such as DuckDB, see the older table until then.
+Lambda stops a function when its handler returns, and lets it go on with the next call, or never. A commit is done when `append` returns, but its version hint and [head](/docs/architecture#commit-protocol) are written in the background after that, so there they may come minutes later or not at all. After a stop of 17 minutes, 4 of 6 processes found that their requests had failed, and nobody sends them again before the table’s next commit. No rows are lost. What suffers are readers: Timelake finds the newest version anyway, with a few more requests, but engines that go by `version-hint.text`, such as DuckDB, see the older table until then.
 
 So open the lake with `timelake_background_writes=off` there:
 

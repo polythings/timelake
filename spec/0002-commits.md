@@ -297,6 +297,12 @@ one of another process takes a GET more, in the background. Nobody waits for it.
 `Table::unwritten` names what isn't written, and Python warns. `flush` waits for all that a process still writes, and
 returns the same. `on` stays the default, since `off` costs time in each commit and gives readers of Timelake nothing.
 
+Tried on S3 with processes that were stopped (SIGSTOP) as soon as `append` had returned. With `on`, the hint was behind on
+each of 11 tables during the stop, and with `off` on none of 11. After at least 8 seconds, the process went on, and both
+were written. After 17 minutes, the requests of 4 processes out of 6 had failed. The hint of 2 tables stayed behind until
+the next commit; for the other 2, another process had committed meanwhile. No late write replaced a newer hint, and all
+rows were there each time.
+
 ### How long a writer keeps trying (2026-12-25)
 
 Only one writer can commit the version after N. One that lost waits 5 to 50 ms for each attempt so far, at most ten times
