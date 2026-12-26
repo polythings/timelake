@@ -13,7 +13,7 @@ issues: [33, 44, 55, 74, 76, 131]
 
 **In progress** · updated 2026-12-24 · versions 0.1.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 4](0004-table-contract.md), [spec 12](0012-late-data-and-dedup.md), [spec 19](0019-compaction.md), [spec 21](0021-reader.md), [spec 23](0023-filter-pushdown.md)
-· decision records: [Data files stay Parquet, and Vortex waits until Iceberg has it](decisions/0001-vortex-waits-for-iceberg.md), [ZSTD at level 3 is the default codec](decisions/0005-zstd-level-3.md), [Floats are written with a dictionary, and with byte-stream-split where it gets too large](decisions/0006-floats-in-dictionaries.md), [Tables are partitioned by day unless told otherwise](decisions/0007-day-partitions.md)
+· decision records: [Data files stay Parquet, and Vortex waits until Iceberg has it](decisions/0001-vortex-waits-for-iceberg.md), [ZSTD at level 3 is the default codec](decisions/0005-zstd-level-3.md), [Floats are written with a dictionary, and with byte-stream-split where it gets too large](decisions/0006-floats-in-dictionaries.md), [Tables are partitioned by day unless told otherwise](decisions/0007-day-partitions.md), [Customers share a table, with the customer first in the series key](decisions/0043-customer-first-in-the-key.md)
 
 ## Summary
 
