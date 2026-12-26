@@ -457,6 +457,7 @@ async fn whatever_the_rules_become_each_incident_is_raised_and_cleared_once() {
 
 #[tokio::test]
 #[ignore = "takes minutes"]
+// 150 of them find events that replace others since `min_interval` holds them and the rule changes.
 async fn whatever_the_rules_become_with_many_seeds() {
     Box::pin(any_change(1_000..1_800)).await;
 }

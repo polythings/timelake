@@ -884,14 +884,16 @@ async fn the_incident_of_a_group_ends_with_its_last_series() {
 #[tokio::test]
 async fn the_first_rule_that_looks_at_rows_judges_the_newest_ones() {
     let low = json!({"rules": [{"name": "low", "range": {"column": "value", "min": 50}}]});
-    for part in [WHOLE, "shard-1"] {
+    for parts in [&[WHOLE][..], &["shard-1"], &[WHOLE, "shard-1"]] {
         let mut one = Alone::new("{name: silent, missing_data: {after: 100000d}}").await;
         let rows = one.kind.rows(&[row(1, "a", 90.0), row(2, "a", 10.0), row(2, "b", 90.0)]);
         let options = AppendOptions { batch_id: Some("one".into()), ..AppendOptions::default() };
         one.kind.table.append(&rows, options).await.unwrap();
-        one.kind.rules.watch(part, &rows, &["one".into()]).await.unwrap();
+        for part in parts {
+            one.kind.rules.watch(part, &rows, &["one".into()]).await.unwrap();
+        }
         one.set(low.clone()).await;
-        if part != WHOLE {
+        if parts != [WHOLE] {
             // Nobody knows of which part the rows are.
             assert_eq!(one.new_events(), [""; 0]);
             continue;
