@@ -166,19 +166,20 @@ Full results: [`bench/results/BASELINE.md`](../bench/results/BASELINE.md).
   - Lance reads stale versions on S3 Express One Zone (unsorted listings); Timelake doesn't.
 
 ### Beside DuckLake (2026-12-26)
-Tuned tables on S3, one run each on a c8gd.2xlarge in the bucket's region; DuckLake is its best and worst form. All answers were right, but for the known duplicates of the Iceberg baseline and of plain DuckDB on Timelake's tables before maintenance.
+Tuned tables on S3 on a c8gd.2xlarge in the bucket's region; DuckLake is its best and worst form. TSBS IoT is the range of [five runs](../bench/results/experiments/2026-12-26/README.md), IIoT a single run. All answers were right, but for the known duplicates of the Iceberg baseline and of plain DuckDB on Timelake's tables before maintenance.
 
 | | TSBS IoT: Timelake | DuckLake | IIoT: Timelake | DuckLake |
 |---|---:|---:|---:|---:|
-| Commit, median | 89 ms | 36 to 77 ms | 91 ms | 235 to 586 ms |
-| Commit, 95th percentile | 257 ms | 49 to 93 ms | 343 ms | 445 to 1,248 ms |
-| Requests during ingest | 8,933 | 60 to 1,111 | 4,807 | 341 |
+| Commit, median | 89 to 92 ms | 35 to 77 ms | 91 ms | 235 to 586 ms |
+| Commit, 95th percentile | 230 to 274 ms | 49 to 93 ms | 343 ms | 445 to 1,248 ms |
+| Requests during ingest | 8,930 | 60 to 1,111 | 4,807 | 341 |
 | Stored after maintenance, without what is deleted within the hour | 56 MB | 25 to 39 MB | 54 MB | 89 to 100 MB |
-| First runs of the queries, before maintenance (geometric mean) | 103 ms | 113 to 168 ms | 161 ms | 207 to 347 ms |
-| The same after maintenance | 104 ms | 123 to 130 ms | 120 ms | 204 to 211 ms |
-| After maintenance, with DuckDB as the reader of both | 183 ms | 123 to 130 ms | 314 ms | 204 to 211 ms |
+| Data files of the current versions | 23 MB | 25 MB | not measured | not measured |
+| First runs of the queries, before maintenance (geometric mean) | 103 to 108 ms | 103 to 189 ms | 161 ms | 207 to 347 ms |
+| The same after maintenance | 99 to 112 ms | 109 to 130 ms | 120 ms | 204 to 211 ms |
+| After maintenance, with DuckDB as the reader of both | 178 to 189 ms | 109 to 130 ms | 314 ms | 204 to 211 ms |
 
-- **Where Timelake is behind:** the time and the requests of a commit where rows don't repeat ([#691](https://github.com/polythings/timelake/issues/691)), the space of coordinates ([#692](https://github.com/polythings/timelake/issues/692)), kept snapshots ([measured](../bench/results/experiments/2026-12-26/stored-bytes.md)), and first runs of plain DuckDB on S3. With its own reader, it is behind DuckLake's best form on 8 of the 17 queries, and by more than a quarter on 4 that read many trucks (`avg-load`, `breakdown-frequency`, `stationary-trucks`, and `fleet-last-hour-avg`: [#695](https://github.com/polythings/timelake/issues/695)).
+- **Where Timelake is behind:** the time and the requests of a commit where rows don't repeat ([#691](https://github.com/polythings/timelake/issues/691)), the space of coordinates ([#692](https://github.com/polythings/timelake/issues/692)), kept snapshots (100, where tuned DuckLake keeps one; with one, Timelake stores 24 MB: [measured](../bench/results/experiments/2026-12-26/stored-bytes.md)), and first runs of plain DuckDB on S3. With its own reader, it is behind DuckLake's best form on 8 of the 17 queries, and by more than a quarter on 4 that read many trucks (`avg-load`, `breakdown-frequency`, `stationary-trucks`, and `fleet-last-hour-avg`: [#695](https://github.com/polythings/timelake/issues/695)).
 - **Where it is ahead:** rows that can arrive twice (DuckLake has no keys and needs a `MERGE`), queries with its own reader, most of all on local disk (13 against 44 to 47 ms), and a commit on local disk (3.5 against 10 to 36 ms).
 - **What doesn't compare:** DuckLake needs a database for its catalog, which the run has on the same machine. With a DuckDB file as the catalog, nothing else can read the tables while they are written.
 

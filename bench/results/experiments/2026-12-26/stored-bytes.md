@@ -23,8 +23,16 @@ them the small files that were merged since. DuckLake's tuned maintenance delete
 default form keeps them all and takes 73 MB. What Timelake keeps is as large as the last 100 commits, so it doesn't grow
 with the table: with industrial IoT data, whose files are larger, Timelake keeps 54 MB and DuckLake 89 MB.
 
-**Decided:** the benchmark goes on counting history, since it is stored and paid for, and the website says so next to
-the number. Timelake's default of 100 snapshots stays: nothing here says that it is wrong, and it costs a fixed amount.
+**With one snapshot, like DuckLake:** a run with `max-snapshots=1` and `min-snapshots=1` stores 24.2 MB, of which 22.7
+MB are the current data files (TSBS IoT small on S3, 576 commits; with 100 snapshots 56.0 MB). DuckLake stores 25.2 to
+38.6 MB, of which 24.7 MB are data files. So with the same history, Timelake takes no more space. The commits were as
+fast in the median (90 ms), with a p95 of 530 instead of 230 to 274 ms, and the queries the same; that is one run:
+`runs/20261226T140040Z-tsbs-iot-small-aws-s3-lakehouse-one-snapshot.jsonl`. A reader that still uses an older version
+has only the hour until its files are deleted.
+
+**Decided:** the benchmark shows the current data files beside what is stored. It goes on counting history, since that is
+stored and paid for, and the website says so next to the number. Timelake's default of 100 snapshots stays: nothing here
+says that it is wrong, and it costs a fixed amount.
 
 **How sure:** the byte counts are exact and the same in the tuned and the default form. **What would change it:** tables
 that stay small and get many commits, of which someone has thousands. There, history is most of what is stored.

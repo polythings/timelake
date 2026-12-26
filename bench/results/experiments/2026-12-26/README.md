@@ -1,4 +1,4 @@
-# Experiments of 2026-12-26: many TypeScript writers on S3, requests that weren't counted (#585), DuckLake's checkpoints (#644)
+# Experiments of 2026-12-26: many TypeScript writers on S3, requests that weren't counted (#585), DuckLake's checkpoints and repeated runs (#644)
 
 ## Writers from TypeScript on one table
 
@@ -95,5 +95,35 @@ for a quarter more ingest time, and that is what a reader of fresh data sees.
 **How sure:** the difference between none and 100 is far larger than what runs differ by; between 500 and 100 there is one
 run each, in a fixed order, so the smaller differences may be chance. **What would change it:** other sizes of commits, a
 catalog on another machine, or a checkpoint that runs beside the writer instead of in its turn.
+
+## Timelake beside DuckLake, repeated (#644)
+
+One run doesn't tell a difference of a few percent from chance, so TSBS IoT small on S3 (576 commits, tuned) ran five
+times on 2026-12-26 with the same settings, three times beside Iceberg, and once beside Delta Lake, too, on a c8gd.2xlarge in
+the bucket's region that did nothing else. The first run has another build of Timelake than the others (their
+checksums are in the runs). The systems took their turns in the same order. The table has the lowest and
+the highest of the five runs.
+
+| | Timelake | DuckLake, DuckDB file | … files | DuckLake, PostgreSQL | … files |
+|---|--:|--:|--:|--:|--:|
+| Commit p50, ms | 89 to 92 | 75 to 77 | 39 to 44 | 74 to 77 | 35 to 37 |
+| Commit p95, ms | 230 to 274 | 85 to 89 | 57 to 70 | 86 to 93 | 49 to 53 |
+| Requests during ingest | 8,926 to 8,933 | 60 | 1,111 | 60 | 1,111 |
+| 17 queries before the maintenance, first run, ms | 103 to 108 | 103 to 118 | 105 to 120 | 156 to 189 | 107 to 116 |
+| 17 queries after it, first run, ms | 99 to 112 | 110 to 130 | 110 to 127 | 109 to 123 | 119 to 129 |
+| The same, DuckDB on Timelake's tables, ms | 178 to 189 | | | | |
+| Stored after the maintenance, MB | 56.0 | 38.6 | 33.3 | 25.2 | 25.2 |
+| Data files of the current versions, MB | 22.7 | 24.7 | 24.7 | 24.7 | 24.7 |
+
+- **Holds in every run:** the times and requests of a commit, the queries of plain DuckDB, and the stored bytes.
+- **Holds, but is small:** Timelake's queries after the maintenance are faster than those of DuckLake's best form in each
+  run, by 4 to 15%. DuckLake's fastest run (109 ms) is faster than Timelake's slowest (112 ms), so one run each could
+  have said the opposite.
+- **Doesn't hold:** before the maintenance, Timelake and DuckLake with a DuckDB file are the same.
+
+Runs: `20261226T090341Z` and `20261226T142338Z` in `../../runs`, and `20261226T102442Z`, `20261226T140317Z`, and
+`20261226T141051Z` in `runs`, all `…-tsbs-iot-small-aws-s3-lakehouse.jsonl`. The last one was cut off after half an hour,
+before DuckLake with PostgreSQL and files, which has four runs. **Don't use the numbers of Delta Lake in `20261226T102442Z`:** the
+adapter opened the table anew for each commit, which no writer would do.
 
 Why Timelake stores more than DuckLake on TSBS IoT: [stored-bytes.md](stored-bytes.md).
