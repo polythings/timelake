@@ -58,9 +58,13 @@ LAYOUTS = ("customer", "device", "tables")
 
 def sizes(devices: int) -> list[int]:
     """The devices of each customer, largest first; at least one each."""
+    largest = round(devices * LARGEST)
     shares = 1 / np.arange(2, CUSTOMERS + 1)
-    rest = np.floor(shares / shares.sum() * devices * (1 - LARGEST)).astype(int).clip(min=1)
-    return [devices - int(rest.sum()), *rest.tolist()]
+    exact = shares / shares.sum() * (devices - largest)
+    rest = np.floor(exact).astype(int).clip(min=1)
+    # What rounding down left goes to those that lost the most by it.
+    rest[np.argsort(rest - exact, kind="stable")[: devices - largest - rest.sum()]] += 1
+    return [largest, *sorted(rest.tolist(), reverse=True)]
 
 
 class Tenants(Workload):

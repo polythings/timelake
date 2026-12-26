@@ -687,6 +687,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   query and taking its whole answer, for every reader, and the published times up to then are marked (#560).
 - Benchmarks: InfluxDB is asked over Arrow Flight. Over HTTP, some of its queries now and then got no answer. The
   published runs in which that may have made a query run into the time limit are marked (#560).
+- Benchmarks: `timebench export` writes all rows of one of 100 customers to Parquet and CSV, with the customer in the
+  series key, as an ordinary column, or with a table of its own, while appends and queries go on (#612).
 - Benchmarks: ClickHouse's answer to TSBS IoT `avg-daily-driving-session` is right; the query relied on `lead` giving
   NULL at a series' edge, which ClickHouse doesn't. QuestDB commits reuse one client instead of connecting each time.
   S3 Tables maintenance that never compacted is an error, not ok. Lance's maintenance on the local S3 target goes

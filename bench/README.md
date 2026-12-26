@@ -14,6 +14,7 @@ timebench lives here for now and may move to its own repository: only its Timela
 | **Weekly regression run** on a fixed AWS instance | `.github/workflows/bench-weekly.yml` → `infra/weekly.sh` | `results/runs/` |
 | **The Kinesis quick start on AWS**, end to end, every row checked | `e2e/kinesis.py` | `results/e2e/` |
 | **A stream of small reads** on the tables of a run | `uv run timebench reads …` | `results/reads/` |
+| **All rows of one customer** to files, out of a table with 100 | `uv run timebench export …` | `results/exports/` |
 | **Many writers** on one table, every row checked | `uv run timebench writers …` | `results/writers/` |
 | **Phase 0 engine comparison**: DuckDB, DataFusion, Polars, Iceberg and Vortex over static files | `run.py` | [`results/BASELINE.md`](results/BASELINE.md), [`OBJECT_STORAGE.md`](results/OBJECT_STORAGE.md), [`VORTEX.md`](results/VORTEX.md) |
 | **Beside the last release**, on the same tables: a check, not a benchmark | `uv run timebench compat` | printed; [below](#beside-the-last-release) |
@@ -297,6 +298,48 @@ the tables, their state, and each table's live files and rows.
 
 The answers of the systems are compared read by read: on IIoT, Iceberg's differ where a gateway sent rows twice, since
 PyIceberg's appends keep both. Results go in `results/reads/`.
+
+## All data of one customer
+```bash
+uv run timebench run tenants --param layout=customer --systems timelake --checkpoints maintained   # the tables
+uv run timebench export --param layout=customer --systems timelake
+```
+A company with customers has to hand over all data of one of them some day, and to delete it
+([#612](https://github.com/polythings/timelake/issues/612)). The workload `tenants` has 100 customers: the largest has a
+fifth of the devices, and the r-th largest of the others a number in proportion to 1 / r. A device sends a reading of four
+values every 10 minutes for a year. `small` has 2,000 devices and 105 million rows, `standard` ten times as many.
+A device's id doesn't tell whose it is.
+
+The layout matters most, so it's a parameter:
+
+| `layout` | Tables | Series key | Partitions |
+|---|---|---|---|
+| `customer` | one | customer, device | a day |
+| `device` | one, the customer an ordinary column | device | a day |
+| `tables` | one per customer | device | a month: a day of a small customer is a few hundred rows |
+
+**Export:** `timebench export` writes all rows of the smallest, the 50th, and the largest customer to one Parquet file
+(zstd) and one CSV file on the target, each in a new process, three times (`--runs`). Timelake writes them with its own
+engine (`COPY (SELECT …) TO …`), and DuckDB from the same Iceberg tables. The time goes from the command until the file is
+there. The reader has been opened before. Beside the exports, the next reading of every device is appended every 5
+seconds (`--pace`), and one open reader asks for a device's latest value and a customer's last week. Both are also timed for a
+minute before the first export, so the results say how much slower they get.
+
+Every file is read afterwards. It must have all rows of the customer's history and none of another customer, with the
+sums that the generator noted. "Needed" is the customer's share, by rows, of the bytes of the table's data files.
+
+**Delete** isn't built yet ([spec 17](../spec/0017-deletes.md), [spec 18](../spec/0018-gdpr-erasure.md)). On the same
+tables, with the same three customers and the same appends and queries beside it, it will measure:
+
+- The time until no query shows a row of the customer: of the table, its rollups, and its latest values, in a reader that
+  was open before and in a new one.
+- The time until the rows are gone from storage. After it, every object under the table's prefix is read, older versions
+  of the table included, and searched for the customer's name and the ids of its devices: Parquet columns and their
+  statistics, manifests, the last-value index, and rollups. None may be left. The same goes for a reader's cache on disk.
+- The bytes and rows written anew against the bytes that the customer had, the requests, and their price.
+- How much slower appends and queries are meanwhile, and whether an append fails.
+- What the others have: the rows and sums of the 99 other customers and of their rollups are those that the generator noted.
+- A reading of the customer that arrives after the delete: whether it shows, and what the system says about it.
 
 ## Many writers on one table
 ```bash
