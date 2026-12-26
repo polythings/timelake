@@ -583,10 +583,15 @@ pub fn encode<'a>(ids: impl IntoIterator<Item = &'a str>) -> WriteResult<Vec<u8>
 
 /// Reads the file of one append's ids.
 pub fn decode(file: Bytes) -> WriteResult<HashSet<String>> {
-    let mut out = HashSet::new();
+    Ok(decode_in_order(file)?.into_iter().collect())
+}
+
+/// [`decode`], in the order in which the ids were written.
+pub fn decode_in_order(file: Bytes) -> WriteResult<Vec<String>> {
+    let mut out = vec![];
     for batch in ParquetRecordBatchReaderBuilder::try_new(file)?.build()? {
         for id in ids(&batch?)? {
-            out.insert(id.ok_or_else(corrupt)?.to_string());
+            out.push(id.ok_or_else(corrupt)?.to_string());
         }
     }
     Ok(out)

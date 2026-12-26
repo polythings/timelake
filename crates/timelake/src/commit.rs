@@ -55,7 +55,7 @@ mod put;
 pub(crate) mod queue;
 mod verify;
 
-pub(crate) use joint::{APPENDS, Append, Appended, append};
+pub(crate) use joint::{APPEND_SIZES, APPENDS, Append, Appended, Size, append};
 pub(crate) use put::{PutResult, put_version};
 pub(crate) use verify::{BaseFile, dropped, find, has_expired, look, remove_own};
 use verify::{Confirmed, confirm, look_ahead, replaced, unless_deleted};

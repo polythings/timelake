@@ -7,7 +7,8 @@ use std::sync::Arc;
 use futures::StreamExt;
 use iceberg::spec::{SnapshotRef, TableMetadataBuilder};
 use timelake_format::batch_ids::{
-    BatchId, BatchIdRecord, Committed, Known, Leaving, Limits, Lost, NextRecord, READS_AT_ONCE, Sources, Wanted, decode,
+    BatchId, BatchIdRecord, Committed, Known, Leaving, Limits, Lost, NextRecord, READS_AT_ONCE, Sources, Wanted,
+    decode, decode_in_order,
 };
 use timelake_format::history::Commit;
 use timelake_format::ingest_state::IngestState;
@@ -164,6 +165,11 @@ pub(crate) async fn find(table: &Table, ids: &[String]) -> Result<HashMap<String
 pub(crate) fn remember(table: &Table, uri: &str, batches: &[BatchId]) {
     let ids = MetadataFile::BatchIds(Arc::new(batches.iter().map(|batch| batch.id.clone()).collect()));
     table.lake().caches().metadata.insert(uri.to_string(), ids);
+}
+
+/// The ids in the file `uri` of one commit, as it has them.
+pub(crate) async fn in_order(table: &Table, uri: &str) -> Result<Vec<String>> {
+    Ok(decode_in_order(table.lake().storage().read(uri).await?)?)
 }
 
 async fn ids_in(table: &Table, uri: &str) -> Result<Arc<HashSet<String>>> {
