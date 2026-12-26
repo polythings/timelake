@@ -30,6 +30,7 @@ use crate::commit::{BaseFile, dropped, look};
 use crate::contract::{Chunk, Contract, TableOptions, format_duration};
 use crate::error::{Error, Result};
 use crate::head::{self, Codecs, HeadCodec};
+use crate::pointers::{self, Pointers};
 use crate::property;
 use crate::schema::{UTC, normalize_schema};
 use crate::settings::{self, Level};
@@ -104,6 +105,7 @@ struct LakeInner {
     root: String,
     warning: Option<String>,
     caches: Caches,
+    pointers: Pointers,
     head_codecs: Codecs,
     commit_queues: Queues,
 }
@@ -129,6 +131,7 @@ impl Lake {
                 caches: Caches::new(storage.metadata_cache_bytes()),
                 storage,
                 root: root.to_string(),
+                pointers: Pointers::default(),
                 warning,
                 head_codecs: Codecs::default(),
                 commit_queues: Queues::default(),
@@ -159,6 +162,10 @@ impl Lake {
 
     pub(crate) fn caches(&self) -> &Caches {
         &self.inner.caches
+    }
+
+    pub(crate) fn pointers(&self) -> &Pointers {
+        &self.inner.pointers
     }
 
     /// Adds a codec for head objects (see [`crate::head`]), or replaces the one with the same name.
@@ -286,7 +293,7 @@ impl Lake {
             Error::CommitUnknown(format!("{name}: the table was created, but its version hint can't be written ({e})"))
         })?;
         self.remember(&table, asked);
-        crate::commit::written(&table, [head::update(&table)]).await;
+        crate::commit::written(&table, [pointers::update_head(&table)]).await;
         if storage.can_list() {
             // The index only serves readers that can't list; a stale one is repaired by the next
             // create, drop or `write_tables_index`, so it must not fail the create.

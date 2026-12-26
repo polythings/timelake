@@ -427,5 +427,18 @@
     "summary": "The hint is replaced only if it is unchanged, and only by a later number ([#600](https://github.com/polythings/timelake/pull/600)). It costs a single writer nothing, and no commit waits for it. Other engines can't be sent back to an old version by a late request any more.",
     "specs": [2, 3],
     "issues": [588, 589]
+  },
+  {
+    "number": 39,
+    "slug": "0039-one-overwrite-a-second",
+    "title": "On R2 and Google Cloud Storage, a process overwrites the hint and the head at most once a second",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "Both. Leaving the rate alone lets one writer append more than ten times as often, and the interval saves the refused requests, about 130 in 15 seconds. The price is that the hint and the head can be a second old while commits go on. Timelake's readers find the newest version anyway.",
+    "specs": [2, 3],
+    "issues": [469]
   }
 ]

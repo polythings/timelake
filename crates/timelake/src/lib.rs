@@ -38,6 +38,7 @@ mod info;
 mod lake;
 mod lvi;
 mod maintain;
+mod pointers;
 mod query;
 mod ranges;
 mod rate_limit;

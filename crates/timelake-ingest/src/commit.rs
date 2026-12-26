@@ -391,7 +391,7 @@ impl Committer {
         // Whether an attempt may have landed whose outcome isn't known. It had all of these groups, and those besides
         // that are left to another process since.
         let mut uncertain = false;
-        let mut refused = self.counters.retry("append rows");
+        let mut refused = None;
         // Before the claims are looked at: this can take as long as a merge.
         self.destination.keeps_up().await;
         while !groups.is_empty() {
@@ -450,7 +450,8 @@ impl Committer {
                     let before = batches(&groups);
                     groups = self.give_back(groups, uncertain, committed).await?;
                     if batches(&groups) == before {
-                        refused.after("the table's schema was another one for a moment".to_owned()).await;
+                        let refused = refused.get_or_insert_with(|| self.counters.retry("append rows"));
+                        refused.after("the table's schema was another one for a moment").await;
                     }
                 }
             }

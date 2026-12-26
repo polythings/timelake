@@ -108,6 +108,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timelake-ingest` goes on when another program drops a column, or changes its type, while batches are on their way
   ([docs](https://timelake.dev/docs/ingestion#when-the-table-changes)). A batch that doesn't fit the table any more is
   read again: from the stream, or its sender gets 503 (`WaitError::SchemaChanged` in Rust) and sends it again.
+- `timelake-ingest` counts the time that each step of its batches takes, as `timelake_ingest_seconds_total` with a
+  `step` (decode, write, commit, wait, maintain, and failed) and `Stats::spent`, and the tries that its commits needed
+  ([docs](https://timelake.dev/docs/ingestion#as-a-service)).
 - `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
   told to stop, it commits what it holds and answers the requests that wait for it.
 - Rules in `timelake-ingest` ([docs](https://timelake.dev/docs/ingestion#rules)): a value over or under a limit with
@@ -238,6 +241,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   older version, without the newest rows. The hint is now written only if it hasn't changed since this process wrote or
   read it, which takes one more GET for a commit after one of another process. The WebAssembly writer still has this fault
   ([#589](https://github.com/polythings/timelake/issues/589)).
+- A table with several commits a second slowed down all requests of its lake on Cloudflare R2 and Google Cloud Storage.
+  They take about one write a second to the same object, and every commit overwrites the version hint and the head. Now a
+  process writes each of the two at most once a second there (new storage option `timelake_overwrite_interval`), and a
+  429 for one of them, or for a new version that another writer has just created, no longer lowers the request rate
+  ([#469](https://github.com/polythings/timelake/issues/469)).
 - A `decimal` column compared with a number such as `1234567.89` missed equal rows without an error, with `=`, `IN`, and
   `BETWEEN`, and `>` found a row that is equal ([#541](https://github.com/polythings/timelake/issues/541)). Such a number
   is a `double` for DataFusion, whose cast to a decimal has other last digits. It's now compared as it's written, up to

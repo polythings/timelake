@@ -1,0 +1,63 @@
+//! Not for a commit: appends of 1 and 4 writers for some seconds against a store that takes one write a second per key.
+#![allow(clippy::all, missing_docs)]
+pub mod common;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use common::{T0, batch, opts, schema};
+use timelake::{AppendOptions, Lake};
+fn open(url: &str) -> Lake {
+    let mut options = HashMap::from([
+        ("aws_endpoint".to_string(), "http://127.0.0.1:59261".to_string()),
+        ("aws_allow_http".to_string(), "true".to_string()),
+        ("aws_region".to_string(), "us-east-1".to_string()),
+    ]);
+    for pair in std::env::var("OPTIONS").unwrap_or_default().split_whitespace() {
+        let (k, v) = pair.split_once('=').unwrap();
+        options.insert(k.into(), v.into());
+    }
+    Lake::open(url, options).unwrap()
+}
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn r2_sim() {
+    let seconds: u64 = std::env::var("SECONDS_EACH").unwrap().parse().unwrap();
+    let name = std::env::var("NAME").unwrap();
+    for writers in [1, 4] {
+        let url = format!("s3://{}/{name}-{writers}-{}", std::env::var("BUCKET").unwrap(), std::process::id());
+        open(&url).create_table("iot.readings", &schema(), opts()).await.unwrap();
+        timelake::flush().await;
+        let started = Instant::now();
+        let tasks: Vec<_> = (0..writers).map(|w: i64| { let url = url.clone(); tokio::spawn(async move {
+            let lake = open(&url);
+            let mut table = lake.table("iot.readings").await.unwrap();
+            let (mut took, mut gave_up) = (vec![], 0);
+            let mut i = 0;
+            while started.elapsed() < Duration::from_secs(seconds) {
+                i += 1;
+                let rows = batch(T0 + (w * 1_000_000 + i) * 1_000_000, 1, 1, 5, |_, _| 1.0);
+                let at = Instant::now(); let mut tried = 0;
+                match table.append(std::slice::from_ref(&rows), AppendOptions::default()).await {
+                    Ok((t, r)) => { table = t; tried = r.commit.attempts; }
+                    Err(_) => { gave_up += 1; table = lake.table("iot.readings").await.unwrap(); }
+                }
+                took.push((at.elapsed().as_millis(), tried));
+            }
+            (took, gave_up, lake.storage().request_stats())
+        }) }).collect();
+        let (mut took, mut gave_up, mut throttled, mut requests, mut puts) = (vec![], 0, 0, 0, 0);
+        for t in tasks { let (t, g, s) = t.await.unwrap(); took.extend(t); gave_up += g; throttled += s.throttled; requests += s.total(); puts += s.put; }
+        let all = started.elapsed().as_secs_f64();
+        let flushing = Instant::now();
+        timelake::flush().await;
+        let flushed = flushing.elapsed().as_millis();
+        took.sort_unstable();
+        let at = |share: f64| took[((took.len() as f64 * share) as usize).min(took.len() - 1)].0;
+        let lake = open(&url);
+        let table = lake.table("iot.readings").await.unwrap();
+        let hint = lake.storage().read(&format!("{}/metadata/version-hint.text", table.location())).await.unwrap();
+        let rows: u64 = table.files().await.unwrap().iter().map(|f| f.data_file.record_count()).sum();
+        let written = (took.len() - gave_up) * 5;
+        println!("R2 rows {rows} of {written}, {gave_up} appends with an error: {}", if rows as usize == written { "right" } else { "CHECK" });
+        println!("R2 {name}: {writers} writers, {} appends in {all:.1} s, {:.2} a second, p50 {} p95 {} max {} ms after {} attempts, {gave_up} gave up; {throttled} throttled of {requests} requests, {puts} PUT; flush {flushed} ms; version {}, hint {}", took.len(), took.len() as f64 / all, at(0.5), at(0.95), took[took.len() - 1].0, took[took.len() - 1].1, table.version(), String::from_utf8_lossy(&hint));
+    }
+}

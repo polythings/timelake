@@ -24,7 +24,7 @@ use crate::http::HttpServer;
 #[cfg(feature = "kinesis")]
 use crate::kinesis::KinesisReader;
 use crate::pipeline::Pipeline;
-use crate::stats::Stats;
+use crate::stats::{Spent, Stats};
 
 /// How long the last answers may take once the pipeline has ended, as far as the time to stop allows.
 const ANSWERS: Duration = Duration::from_secs(5);
@@ -204,6 +204,7 @@ fn render(stats: &Stats) -> String {
             stats.returned,
         ),
         ("commits_total", "counter", "Commits of rows to the output table.", stats.commits),
+        ("commit_attempts_total", "counter", "Attempts to make these commits.", stats.attempts),
         ("events_total", "counter", "Events of rules written to the events table.", stats.events),
         (
             "rule_skipped_rows_total",
@@ -277,12 +278,28 @@ fn render(stats: &Stats) -> String {
         // Writing to a string can't fail.
         let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n");
     }
+    of_steps(stats, &mut out);
     of_inputs(stats, &mut out);
     out
 }
 
 /// The values of a metric, each with its labels.
 type Values = Vec<(String, f64)>;
+
+/// The time spent in each step.
+fn of_steps(stats: &Stats, out: &mut String) {
+    let Spent { decoding, writing, committing, waiting, maintaining, failing } = stats.spent;
+    let steps = [
+        ("decode", decoding),
+        ("write", writing),
+        ("commit", committing),
+        ("wait", waiting),
+        ("maintain", maintaining),
+        ("failed", failing),
+    ];
+    let values = steps.iter().map(|(step, time)| (format!("step=\"{step}\""), time.as_secs_f64())).collect();
+    labelled([("seconds_total", "counter", "Time that the batches took in each step.", values)], out);
+}
 
 /// The metrics that each input has for itself.
 fn of_inputs(stats: &Stats, out: &mut String) {
@@ -299,7 +316,7 @@ fn of_inputs(stats: &Stats, out: &mut String) {
             .iter()
             .map(move |(shard, behind)| (format!("{},shard=\"{shard}\"", of(input)), behind.as_secs_f64()))
     });
-    let metrics: [(&str, &str, &str, Values); 5] = [
+    let metrics = [
         ("connected", "gauge", "1 while the service that the input reads from answers.", connected.collect()),
         ("stream_reading", "gauge", "1 while this process reads the stream, and not another.", reading.collect()),
         (
@@ -316,6 +333,11 @@ fn of_inputs(stats: &Stats, out: &mut String) {
             stalled.collect(),
         ),
     ];
+    labelled(metrics, out);
+}
+
+/// Writes metrics that have a value for each of some labels.
+fn labelled<const N: usize>(metrics: [(&str, &str, &str, Values); N], out: &mut String) {
     for (name, kind, help, values) in metrics {
         if values.is_empty() {
             continue;

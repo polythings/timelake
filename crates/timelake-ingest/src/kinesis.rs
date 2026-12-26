@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::{self, BoxFuture};
+use tokio::time::Instant;
 
 use self::api::Api;
 use self::follow::{Claim, Follower, Output, Settings, Unsettled};
@@ -284,7 +285,13 @@ impl ToPipeline {
                     data,
                 };
                 let Decoding { decoder, done, .. } = &mut *decoder.lock().unwrap_or_else(PoisonError::into_inner);
-                match done.entry(source.clone()).or_insert_with(|| decoder.decode(&record)).clone() {
+                let decode = || {
+                    let began = Instant::now();
+                    let decoded = decoder.decode(&record);
+                    self.input.decoded(began.elapsed());
+                    decoded
+                };
+                match done.entry(source.clone()).or_insert_with(decode).clone() {
                     Ok(payload) => Message::new(payload),
                     Err(why) => Message { unusable: Some(why), ..Message::new(Payload::Raw(data.clone())) },
                 }

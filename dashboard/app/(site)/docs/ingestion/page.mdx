@@ -266,6 +266,17 @@ At `service.listen`, `127.0.0.1:9464` by default, it answers:
 - **`/ready`** with 200 while the pipeline can commit, and with 503 while a table or a stream can’t be read or written, or the service is stopping
 - **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, events of [rules](#rules), rules that lack a column, failures, what the pipeline holds, and [for each stream](/docs/ingestion/kinesis#metrics) how far the table is behind it
 
+To see what limits a pipeline, compare how fast `timelake_ingest_seconds_total` rises for each `step`:
+
+- **`decode`**: making rows of the records, a decoder of your own included
+- **`write`**: writing the rows to files. An append that found some of its batches in the table is here as a whole, before the others are written anew
+- **`commit`**: committing them, with all tries. `timelake_ingest_commit_attempts_total` minus `timelake_ingest_commits_total` is how often another writer committed first. The tries of an append that failed aren’t counted, not even if its commit was made and only the answer got lost
+- **`wait`**: waiting before a commit because [maintenance is behind](#compaction-after-a-commit)
+- **`maintain`**: maintenance of all tables, which runs beside the other steps
+- **`failed`**: reads and writes of tables that failed, and the waits before they were tried again. An append that failed is only here, and not in `write` or `commit`, so look at this step before you compare two runs
+
+A step that takes close to a second per second is the limit, unless several batches go through it at once, as can happen with `decode`. A library has the same numbers in `stats().spent` and `stats().attempts`.
+
 These paths need no token, and show no data and nothing of the configuration.
 
 **Stopping:** on SIGTERM or Ctrl-C the service takes no new requests, commits what it holds, and answers the requests that wait for it. That takes `shutdown_timeout` at most, and a second more for the last answers. If batches are left then, they weren’t acknowledged, and the service exits with an error. Keep the timeout below the time that the platform waits before it kills the process, 30 s by default in Kubernetes and 10 s for `docker stop`. A second signal ends the service at once, and so does a signal while it is still opening the table.
@@ -278,13 +289,13 @@ If the pipeline or an input can’t go on, for example because [the table was dr
 
 Another program can change the table while the pipeline runs. The pipeline sees a new schema with its next commit. The batches that are sent after that commit was acknowledged are read into it, and those before may be. A field that has no column any more is then what [`unknown_fields`](#decoding) says, as at any other time: the record is a dead letter, or the field is left out.
 
-A batch that was read before may not fit the new schema, because it has a value for a column that was dropped or renamed, or because a column changed its type. Nothing is stored of its rows then. It has to be read again, so that its records are judged by the new schema:
+A batch that was read before may not fit the new schema, because it has a value for a column that was dropped or renamed, or for one that got another type. A new column, or a wider type such as `long` instead of `int`, is no reason. None of the rows of such a batch are stored, and the other batches of the same commit are. It has to be read again, so that its records are judged by the new schema:
 
 - **[A Kinesis input](/docs/ingestion/kinesis)** still has the records, and does that by itself.
 - **A client of the [HTTP input](#http)** gets the answer 503, and sends the batch again.
-- **In a library**, `Receipt::committed` returns `WaitError::SchemaChanged`. Push the batch again: the pipeline has no copy of it, only the rows it made.
+- **In a library**, `Receipt::committed` returns `WaitError::SchemaChanged`. Push the batch again, with the same id if it has one. The pipeline goes on, but has no copy of the batch, only the rows that it made of it.
 
-If some records of the batch were rejected the first time, they can be in the dead-letter table twice, as after a crash.
+A record that doesn’t fit the new schema either is a dead letter then, so a batch comes again only if the table has been changed once more. If some of its records were rejected the first time, they can be in the dead-letter table twice, as after a crash. `timelake_ingest_returned_batches_total` and `stats().returned` count the batches that were given back.
 
 The pipeline stops, instead of trying again, when it can’t store anything any more:
 

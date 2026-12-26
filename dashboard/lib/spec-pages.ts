@@ -116,4 +116,5 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0031-newest-first": () => import("@spec/decisions/0031-newest-first.md"),
   "0032-own-table-provider": () => import("@spec/decisions/0032-own-table-provider.md"),
   "0037-hint-only-goes-up": () => import("@spec/decisions/0037-hint-only-goes-up.md"),
+  "0039-one-overwrite-a-second": () => import("@spec/decisions/0039-one-overwrite-a-second.md"),
 }

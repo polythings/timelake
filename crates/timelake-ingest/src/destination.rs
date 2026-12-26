@@ -7,10 +7,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use timelake::arrow::array::RecordBatch;
 use timelake::{AppendOptions, BatchId, BatchNumber, INDEX_DELETED, Table};
+use tokio::time::Instant;
 
 use crate::config::WhenReplaced;
 use crate::error::Error;
-use crate::maintenance::{Maintenance, Newest};
+use crate::maintenance::Newest;
+use crate::stats::{Counters, add};
 use crate::target::{Target, without_dropped};
 
 /// The rows of one client batch, or of all the batches without an id in a flush.
@@ -94,12 +96,12 @@ pub(crate) struct LakeTable {
     /// What to commit on top of.
     table: Arc<Newest>,
     when_replaced: WhenReplaced,
-    maintenance: Arc<Maintenance>,
+    counters: Arc<Counters>,
 }
 
 impl LakeTable {
-    pub(crate) fn new(table: Table, when_replaced: WhenReplaced, maintenance: Arc<Maintenance>) -> Self {
-        Self { table: Arc::new(Newest::new(table)), when_replaced, maintenance }
+    pub(crate) fn new(table: Table, when_replaced: WhenReplaced, counters: Arc<Counters>) -> Self {
+        Self { table: Arc::new(Newest::new(table)), when_replaced, counters }
     }
 
     /// The newest version of the table. `None` if it is another one with the name: the next append says what to do
@@ -146,7 +148,9 @@ impl Destination for LakeTable {
     }
 
     async fn keeps_up(&self) {
-        self.maintenance.keeps_up(&self.table).await;
+        let began = Instant::now();
+        self.counters.maintenance.keeps_up(&self.table).await;
+        self.counters.waiting.add(began.elapsed());
     }
 
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
@@ -156,9 +160,14 @@ impl Destination for LakeTable {
         let schema = table.schema();
         let rows = parts.iter().flat_map(|part| &part.rows).map(|rows| without_dropped(rows, &schema));
         let rows = rows.collect::<Result<Vec<_>, _>>().map_err(|e| AppendError::Never(e.to_string()))?;
+        let began = Instant::now();
         let (table, result) = match table.append(&rows, options).await {
             Ok(done) => done,
-            Err(timelake::Error::BatchesKnown(ids)) => return Ok(Appended::SomeKnown(ids)),
+            Err(timelake::Error::BatchesKnown(ids)) => {
+                // Its files were written, and the rest of the batches is written anew.
+                self.counters.writing.add(began.elapsed());
+                return Ok(Appended::SomeKnown(ids));
+            }
             Err(e) => {
                 let error = self.judge(e).await;
                 // One that may have landed is reported as that. The next attempt finds that the rows don't fit, too.
@@ -167,15 +176,25 @@ impl Destination for LakeTable {
                 let target = Target::new(&self.table.get());
                 let mut rows = parts.iter().flat_map(|part| &part.rows);
                 let is_unfit = is_unwritten && rows.any(|rows| target.takes(rows).is_err());
-                return if is_unfit { Ok(Appended::Unfit) } else { Err(error) };
+                if !is_unfit {
+                    return Err(error);
+                }
+                self.counters.writing.add(began.elapsed());
+                return Ok(Appended::Unfit);
             }
         };
         if result.commit.index_deleted {
             tracing::warn!(table = %table.name(), "{INDEX_DELETED}");
         }
+        let committing = result.commit.duration;
+        self.counters.writing.add(began.elapsed().saturating_sub(committing));
+        self.counters.committing.add(committing);
+        if !result.commit.duplicate {
+            add(&self.counters.attempts, result.commit.attempts);
+        }
         let version = table.version();
         self.table.set(table);
-        self.maintenance.after(&self.table, result.appended);
+        self.counters.maintenance.after(&self.table, result.appended);
         Ok(if result.commit.duplicate { Appended::AllKnown(version) } else { Appended::Written(version) })
     }
 

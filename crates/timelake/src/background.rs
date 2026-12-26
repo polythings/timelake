@@ -10,8 +10,6 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::error::Result;
-
 /// The background writes of this process.
 static WRITES: Mutex<Writes> = Mutex::new(Writes { started: 0, open: BTreeMap::new(), failed: BTreeMap::new() });
 static FINISHED: Notify = Notify::const_new();
@@ -82,7 +80,7 @@ impl Open {
     }
 
     /// Notes how the write of `uri` ended, unless a later one of it has failed.
-    fn end(self, uri: String, result: Result<()>) {
+    fn end<E: ToString>(self, uri: String, result: Result<(), E>) {
         let (failed, object) = (&mut writes().failed, (self.process, uri));
         if failed.get(&object).is_some_and(|(later, _)| *later > self.number) {
             return;
@@ -132,13 +130,27 @@ pub(crate) fn is_current() -> bool {
     IN_BACKGROUND.try_with(|()| ()).is_ok()
 }
 
+/// `work` of background writes that a task of its own does: tests see it as part of them.
+#[cfg(not(test))]
+pub(crate) fn part_of_writes<F: Future>(work: F) -> F {
+    work
+}
+
+/// `work` of background writes that a task of its own does: tests see it as part of them.
+#[cfg(test)]
+pub(crate) fn part_of_writes<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    IN_BACKGROUND.scope((), PROCESS.scope(process(), work))
+}
+
 /// Runs `write`, which writes the object `uri`, on the current Tokio runtime, without waiting for it. A caller that does
 /// want to wait can: the write goes on if it stops.
 #[track_caller]
-pub(crate) fn spawn(uri: String, write: impl Future<Output = Result<()>> + Send + 'static) -> JoinHandle<()> {
+pub(crate) fn spawn<E: ToString + Send + 'static>(
+    uri: String,
+    write: impl Future<Output = Result<(), E>> + Send + 'static,
+) -> JoinHandle<()> {
     let open = Open::start(uri.clone());
-    #[cfg(test)]
-    let write = IN_BACKGROUND.scope((), PROCESS.scope(open.process, write));
+    let write = part_of_writes(write);
     tokio::spawn(async move {
         let result = write.await;
         open.end(uri, result);
@@ -223,7 +235,7 @@ mod tests {
         let (done, wait) = oneshot::channel();
         spawn("held".to_string(), async move {
             drop(wait.await);
-            Ok(())
+            Ok::<_, String>(())
         });
         done
     }
