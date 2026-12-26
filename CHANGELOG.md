@@ -109,7 +109,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
   Engines list, load, create, and drop namespaces and tables through it, and commit to tables, while Timelake's own
   writers commit to the same bucket. A commit after which Timelake couldn't read or write the table is refused with the
-  reason, such as one with row-level deletes. The program listens on this machine only unless told otherwise, and needs
+  reason, such as one with row-level deletes. If an engine expires snapshots, the table still knows their batches, so
+  one that is sent again isn't written twice. The program listens on this machine only unless told otherwise, and needs
   a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines reach it. In the
   repository, not on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
 - A table can be dropped without its files, as `DROP TABLE` in most engines does, and they ask the REST catalog for it:
@@ -686,6 +687,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   query and taking its whole answer, for every reader, and the published times up to then are marked (#560).
 - Benchmarks: InfluxDB is asked over Arrow Flight. Over HTTP, some of its queries now and then got no answer. The
   published runs in which that may have made a query run into the time limit are marked (#560).
+- Benchmarks: if a query runs into the time limit, the run records what InfluxDB's server says of it: still running, or
+  ended after how long. A client that hangs no longer looks like a slow server. The other servers follow (#581).
 - Benchmarks: ClickHouse's answer to TSBS IoT `avg-daily-driving-session` is right; the query relied on `lead` giving
   NULL at a series' edge, which ClickHouse doesn't. QuestDB commits reuse one client instead of connecting each time.
   S3 Tables maintenance that never compacted is an error, not ok. Lance's maintenance on the local S3 target goes

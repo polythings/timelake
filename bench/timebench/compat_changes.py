@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, override
 
 import pyarrow as pa
 from pyiceberg.catalog.noop import NoopCatalog
-from pyiceberg.io.pyarrow import ArrowScan, PyArrowFileIO
+from pyiceberg.io.pyarrow import ArrowScan
 from pyiceberg.table import CommitTableResponse, Table
 from pyiceberg.table.metadata import TableMetadataUtil
 from pyiceberg.table.update import update_table_metadata
@@ -292,7 +292,7 @@ class Folder(NoopCatalog):
     def __init__(self, server: Server, bucket: Bucket, folder: str) -> None:
         super().__init__("folder")
         self.bucket, self.folder = bucket, folder
-        self.io = PyArrowFileIO(server.pyiceberg_properties())
+        self.io = server.file_io
 
     def table(self, id_: str = "") -> Table:
         """The newest version of the table."""

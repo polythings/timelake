@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, override
 
@@ -109,6 +110,17 @@ class Timelake(System):
         waiting = [uri for path in lists for uri in json.loads(self.place.read(path))["files"]]
         paths = {*lists, *(uri.removeprefix(f"{self.lake.location}/") for uri in waiting)}
         return {**super().stats(), "expiring_bytes": sum(files.get(path, 0) for path in paths)}
+
+    @override
+    def finish_requests(self) -> float:
+        """A commit returns before its version hint and head are written."""
+        from timelake import _timelake
+
+        start = time.perf_counter()
+        # Versions up to 0.7.0 have no such function.
+        if flush := getattr(_timelake, "flush_background_writes", None):
+            flush()
+        return time.perf_counter() - start
 
     @override
     def partition_files(self) -> int | None:
