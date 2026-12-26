@@ -147,7 +147,7 @@ One process reads the stream, and any others wait. So a rolling update can start
 
 - When the process that reads is told to stop, it commits what it has begun and gives up its place. The next one goes on within a third of `takeover_after`, which is 10 s by default.
 - When it ends otherwise, another one takes over after `takeover_after`. The clocks of the machines aren’t compared.
-- When it can’t reach the stream any more, it keeps its place for now, and has to be restarted ([#554](https://github.com/polythings/timelake/issues/554)). [Its metrics](#metrics) say so.
+- When it can’t read any of the shards for `takeover_after`, for example since its credentials have expired, it gives up its place, too, and waits like any other. It tries at least every 30 s, so that can be up to 30 s later. With `takeover_after: never` it keeps it. If only some of the shards can’t be read, it goes on with the others, and [its metrics](#metrics) say so.
 
 With other inputs in the same pipeline, such as HTTP, only the Kinesis input waits, and the others go on in each process.
 

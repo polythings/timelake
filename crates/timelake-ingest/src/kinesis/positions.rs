@@ -283,6 +283,10 @@ impl Journal {
         Self { files, start, me, takeover_after, clock }
     }
 
+    pub(super) fn takeover_after(&self) -> Option<Duration> {
+        self.takeover_after
+    }
+
     /// The newest file.
     pub(super) async fn newest(&self) -> Result<Version> {
         self.files.newest().await
