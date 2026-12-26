@@ -226,6 +226,7 @@ impl Commit {
         Self {
             requirements: self.requirements.iter().filter(|r| **r != TableRequirement::NotExist).cloned().collect(),
             updates: self.updates.iter().filter(|u| !is_definition(u)).cloned().collect(),
+            rebase: self.rebase,
         }
     }
 }

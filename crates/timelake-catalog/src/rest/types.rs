@@ -285,8 +285,8 @@ impl CommitTable {
         table_name(&namespace.path(), name)
     }
 
-    pub(super) fn commit(self) -> Commit {
-        Commit { requirements: self.requirements, updates: self.updates }
+    pub(super) fn commit(self, rebase: Option<bool>) -> Commit {
+        Commit { requirements: self.requirements, updates: self.updates, rebase }
     }
 }
 

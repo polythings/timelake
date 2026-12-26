@@ -6,7 +6,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// Why the catalog didn't do what it was asked, by the answer that the Iceberg REST API has for it
 /// ([`Error::status`] and [`Error::kind`]). The texts are for clients: they have no answer of the
 /// storage service in them, which can repeat what it was sent.
-#[derive(Debug, ThisError)]
+#[derive(Clone, Debug, ThisError)]
 #[non_exhaustive]
 pub enum Error {
     /// The request can't be read, or asks for something that can't be here.

@@ -20,6 +20,7 @@
 
 #![warn(missing_docs)]
 
+mod append;
 mod catalog;
 mod commit;
 mod create;
@@ -29,7 +30,7 @@ mod namespace;
 mod rest;
 mod service;
 
-pub use catalog::Catalog;
+pub use catalog::{Catalog, RebasedAppends};
 pub use commit::Commit;
 pub use create::NewTable;
 pub use error::{Error, Result};

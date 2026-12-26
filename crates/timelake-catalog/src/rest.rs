@@ -37,6 +37,10 @@ const ENDPOINTS: [&str; 12] = [
     "POST /v1/{prefix}/transactions/commit",
 ];
 
+/// The header by which a client says that its appends can go on top of commits that came before them (`true`), or that they
+/// can't. It isn't part of the Iceberg REST API.
+const REBASE_APPENDS: &str = "timelake-rebase-appends";
+
 /// The most that a request can hold. A commit has no rows, and grows with a table's columns and with the snapshots that it
 /// expires.
 pub(crate) const MAX_REQUEST_BYTES: usize = 8 << 20;
@@ -167,17 +171,29 @@ async fn drop_table(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// What a client says in [`REBASE_APPENDS`].
+fn rebase(headers: &HeaderMap) -> Result<Option<bool>, Error> {
+    let Some(said) = headers.get(REBASE_APPENDS) else { return Ok(None) };
+    match said.as_bytes() {
+        said if said.eq_ignore_ascii_case(b"true") => Ok(Some(true)),
+        said if said.eq_ignore_ascii_case(b"false") => Ok(Some(false)),
+        _ => Err(Error::BadRequest(format!("the header {REBASE_APPENDS} is true or false"))),
+    }
+}
+
 async fn commit(
     State(catalog): State<Catalog>,
     path: InPath,
+    headers: HeaderMap,
     Read(Json(change)): Read<Json<CommitTable>>,
 ) -> Result<LoadTable, Failure> {
     let name = in_path(path)?;
-    Ok(LoadTable::of(&catalog.commit(&name, change.commit()).await?, LoadQuery::default())?)
+    Ok(LoadTable::of(&catalog.commit(&name, change.commit(rebase(&headers)?)).await?, LoadQuery::default())?)
 }
 
 async fn commit_transaction(
     State(catalog): State<Catalog>,
+    headers: HeaderMap,
     Read(Json(transaction)): Read<Json<CommitTransaction>>,
 ) -> NoContent {
     let Ok([change]) = <[CommitTable; 1]>::try_from(transaction.table_changes) else {
@@ -186,7 +202,7 @@ async fn commit_transaction(
         return Err(Error::Unsupported(why.into()).into());
     };
     let name = change.name()?;
-    catalog.commit(&name, change.commit()).await?;
+    catalog.commit(&name, change.commit(rebase(&headers)?)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

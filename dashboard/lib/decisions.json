@@ -455,6 +455,32 @@
     "issues": [612]
   },
   {
+    "number": 50,
+    "slug": "0050-a-writer-asks-a-catalog-to-wait",
+    "title": "A writer that comes too late asks the catalog to wait",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "some",
+    "summary": "Those who come too late ask. Without that, maintenance took 33 to 43 seconds for a run or failed, and another writer waited for up to 48 seconds. With it, a run of maintenance took 5.6 seconds at most, and an append of the other writer 4.9. It costs nothing while nobody asks, since the catalog finds the requests in a listing that it does anyway. A fixed pause slows down every version of every table, and 250 ms weren't enough for an expiry. Maintenance inside the catalog doesn't help other writers, and one of its runs failed as well.",
+    "specs": [2, 32],
+    "issues": [129]
+  },
+  {
+    "number": 51,
+    "slug": "0051-a-client-asks-for-its-appends-to-go-on-top",
+    "title": "The catalog puts an append on top of others only if its client asks for it",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "A client has to ask for it. Whether an append may go on top of others depends on what the client did before it, and a commit doesn't say that: PyIceberg's `overwrite` and Spark's `MERGE` send the same as an `INSERT` if they find no rows to replace. After a 409 they look again. If the catalog had put them on top, two programs that load the same day at once would both have their rows in the table, without an error. A header is something that PyIceberg, DuckDB, and all that uses Iceberg for Java can send by configuration alone. The catalog never hands it out itself. `all` is there for warehouses whose clients only add rows and can't send a header, and the docs name the statements that it breaks. With 16 writers that ask for it, there are 11 times as many appends as without, and nobody gives up. What it means for those that write without the catalog is [decision 50](0050-a-writer-asks-a-catalog-to-wait.md).",
+    "specs": [32],
+    "issues": [129]
+  },
+  {
     "number": 52,
     "slug": "0052-batches-read-again",
     "title": "A batch that doesn't fit a changed table is read again",

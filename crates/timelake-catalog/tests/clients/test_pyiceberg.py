@@ -40,6 +40,9 @@ SCHEMA = pa.schema(
     ]
 )
 
+# In the configuration of a client that does nothing but add rows.
+REBASE = {"header.Timelake-Rebase-Appends": "true"}
+
 
 def readings(*rows: tuple[int, int, float]) -> pa.Table:
     """Rows of `(minutes after 2026-01-01, device, value)`."""
@@ -211,6 +214,65 @@ def test_appends_while_timelake_appends_and_maintains(client: RestCatalog, wareh
     rows = client.load_table("iot.readings").scan(row_filter="device >= 10").to_arrow()
     rows = rows.sort_by([("device", "ascending"), ("time", "ascending")]).to_pylist()
     assert [(str(r["device"]), str(r["time"].minute), str(r["value"])) for r in rows] == expected
+
+
+def test_many_writers_with_one_try_each(catalog: str, warehouse: Warehouse) -> None:
+    """They say that their appends can go on top of others. Otherwise most of these commits are refused."""
+    writers, commits = 6, 5
+    once = RestCatalog("timelake", uri=catalog).load_table("iot.readings").transaction()
+    once.set_properties({"commit.retry.num-retries": "0"}).commit_transaction()
+
+    def write(device: int) -> None:
+        client = RestCatalog("timelake", uri=catalog, **REBASE)
+        table = client.load_table("iot.readings")
+        for minute in range(commits):
+            table.append(readings((minute, device, float(minute))))
+        with table.transaction() as change:
+            for minute in (commits, commits + 1):
+                change.append(readings((minute, device, float(minute))))
+
+    devices = range(10, 10 + writers)
+    with ThreadPoolExecutor(writers) as threads:
+        assert list(threads.map(write, devices)) == [None] * writers
+    expected = [(str(d), str(m), f"{m}.0") for d in devices for m in range(commits + 2)]
+    columns = "device, date_part('minute', time) AS minute, value"
+    query = f"SELECT {columns} FROM iot.readings WHERE device >= 10 ORDER BY device, time"  # noqa: S608  # no input
+    assert warehouse.rows(query) == expected
+    table = RestCatalog("timelake", uri=catalog).load_table("iot.readings")
+    assert table.current_snapshot().summary["total-records"] == str(4 + len(expected))
+    assert len(table.scan(row_filter="device >= 10").to_arrow()) == len(expected)
+    warehouse.timelake("maintain", "iot.readings")
+    assert warehouse.rows(query) == expected
+
+
+def test_two_load_the_same_day(client: RestCatalog, warehouse: Warehouse) -> None:
+    """Each replaces the rows of a day that has none yet. PyIceberg commits that as an append."""
+    day = "time >= '2026-01-03T00:00:00+00:00' and time < '2026-01-04T00:00:00+00:00'"
+    midnight = 2 * 24 * 60
+    first, second = client.load_table("iot.readings"), client.load_table("iot.readings")
+    first.overwrite(readings((midnight, 7, 1.0)), day)
+    # After the 409 it looks for rows that it would have had to replace.
+    with pytest.raises(ValidationException, match="Added data files were found"):
+        second.overwrite(readings((midnight + 1, 7, 2.0)), day)
+    assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 7") == [("1.0",)]
+    second.refresh().overwrite(readings((midnight + 1, 7, 2.0)), day)
+    assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 7") == [("2.0",)]
+
+
+@pytest.mark.parametrize(
+    ("setting", "says"), [("rebasing_all", {}), ("catalog", REBASE)], ids=["for everybody", "since it asked"]
+)
+def test_two_load_the_same_day_on_top_of_each_other(
+    warehouse: Warehouse, request: pytest.FixtureRequest, setting: str, says: dict[str, str]
+) -> None:
+    """Nobody looks, and the day has the rows of both. So the catalog doesn't do this unless it is asked to."""
+    day = "time >= '2026-01-03T00:00:00+00:00' and time < '2026-01-04T00:00:00+00:00'"
+    midnight = 2 * 24 * 60
+    client = RestCatalog("timelake", uri=request.getfixturevalue(setting), **says)
+    first, second = client.load_table("iot.readings"), client.load_table("iot.readings")
+    first.overwrite(readings((midnight, 7, 1.0)), day)
+    second.overwrite(readings((midnight + 1, 7, 2.0)), day)
+    assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 7 ORDER BY time") == [("1.0",), ("2.0",)]
 
 
 def test_deletes_by_rewriting_files(client: RestCatalog, warehouse: Warehouse) -> None:
