@@ -251,8 +251,10 @@ impl MissingData {
             let of_this: BTreeMap<_, Memory> = of_this;
             for (which, mut memory) in of_this {
                 if let Some(variant) = self.variants.find(name, which.key.as_deref()) {
+                    // The time in the state can be the one of rows that another rule is about.
+                    let last = memory.since.unwrap_or(series.last);
                     let mut told = vec![];
-                    variant.telling.forget(&mut memory, series.last, (series.last, Reason::Forgotten), &mut told);
+                    variant.telling.forget(&mut memory, last, (last, Reason::Forgotten), &mut told);
                     silent.events.extend(told.into_iter().map(|told| Event::of(variant, name, told)));
                 }
                 whole.remember_told(is_group, &which, name, &memory);
@@ -326,7 +328,8 @@ fn compare(
     let has_sent = newest.any.is_some();
     let is_late = now.saturating_sub(last) > after;
     let ends = memory.since.and_then(|since| {
-        let until = last.saturating_add(1);
+        // The row that it is about can have been corrected, so that an older one is the newest.
+        let until = last.max(since).saturating_add(1);
         let change = |time, reason| Change { raised: false, time, since, until, rows: None, reason };
         // Only a row says so. What the state knows of a group can be from another rule, which is about other rows.
         let is_heard = newest.heard().is_some_and(|heard| heard > since);
@@ -470,6 +473,57 @@ mod tests {
             assert_eq!((events.len(), state.series.len(), state.groups.len()), (0, 0, 0));
             assert_eq!(look(110, &[("a", 105)]).0, [(true, 107 * HOUR + 2)]);
         }
+    }
+
+    /// The rows that the incident is about are deleted, then the others.
+    #[test]
+    fn an_incident_does_not_end_before_it_began_when_its_rows_are_gone() {
+        let (mut missing, mut state) = (missing(), State::default());
+        missing.rules.truncate(1);
+        let mut look = |now, newest: &[(&str, i64)]| {
+            let events = look_at(&missing, &mut state, now, newest).events;
+            events.iter().map(|event| event.told.change).map(|it| (it.raised, it.since, it.until)).collect::<Vec<_>>()
+        };
+        assert_eq!(look(100, &[("a", 95)]), [(true, 95 * HOUR, 97 * HOUR)]);
+        assert_eq!(look(101, &[("a", 90)]), []);
+        assert_eq!(look(102, &[]), [(false, 95 * HOUR, 95 * HOUR + 1)]);
+    }
+
+    /// The row from which it was counted is corrected, and the one before isn't old enough.
+    #[test]
+    fn an_incident_does_not_end_before_it_began_when_its_row_is_corrected() {
+        let (mut missing, mut state) = (missing(), State::default());
+        missing.rules.truncate(1);
+        let mut look = |now, last| {
+            let events = look_at(&missing, &mut state, now, &[("a", last)]).events;
+            events.iter().map(|event| event.told.change).map(|it| (it.raised, it.since, it.until)).collect::<Vec<_>>()
+        };
+        // This process's clock is ahead.
+        assert_eq!(look(100, 95), [(true, 95 * HOUR, 97 * HOUR)]);
+        assert_eq!(look(96, 94), [(false, 95 * HOUR, 95 * HOUR + 1)]);
+    }
+
+    /// Rules share the time of a group's newest row, and it can be the one of a row that only the other is about.
+    #[test]
+    fn an_incident_whose_rows_are_gone_ends_as_if_no_other_rule_was_there() {
+        let (context, columns) = (SessionContext::new().state(), DFSchema::try_from(missing().schema).unwrap());
+        let events = |rules: usize| {
+            let (mut missing, mut state) = (missing(), State::default());
+            missing.rules.truncate(rules);
+            missing.rules.iter_mut().for_each(|rule| rule.per = Some(vec![]));
+            missing.rules[0].filter = Some(Condition::new(&context, &columns, "device = 'a'").unwrap());
+            let mut look = |now, newest: &[(&str, i64)]| look_at(&missing, &mut state, now, newest).events;
+            let mut events = look(100, &[("a", 95), ("b", 95)]);
+            events.extend(look(130, &[("a", 95), ("b", 101)]));
+            events.extend(look(131, &[]));
+            assert_eq!(events.len(), 2 * rules);
+            events
+                .into_iter()
+                .filter(|event| &*event.which.rule == "silent")
+                .map(|event| event.told.change)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(events(2), events(1));
     }
 
     /// Another machine's clock was ahead when it found the event, and nobody waits until that time has come.

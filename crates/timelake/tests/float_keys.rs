@@ -11,9 +11,9 @@ use arrow::array::{Float64Array, Int32Array, RecordBatch, TimestampMicrosecondAr
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow::util::pretty::pretty_format_batches;
-use common::{DAY, T0, no_maintenance, opts, temp_lake};
+use common::{DAY, T0, no_maintenance, opts, session, temp_lake};
 use timelake::datafusion::prelude::SessionContext;
-use timelake::{Lake, Session, TableOptions};
+use timelake::{Lake, TableOptions};
 
 /// The key's values.
 const LEVELS: [f64; 7] = [-0.0, 0.0, -1.5, 2.5, f64::NAN, f64::INFINITY, 1e-300];
@@ -94,7 +94,7 @@ async fn assert_answers(lake: &Lake, rows: &Rows, what: &str) {
     }
     let mut wrong = vec![];
     for (partitions, strategy) in [(1, "merge"), (2, "merge"), (3, "keys-first"), (8, "merge")] {
-        let session = Session::new(lake.clone());
+        let session = session(lake.clone());
         session.sql(&format!("SET datafusion.execution.target_partitions = {partitions}")).await.unwrap();
         session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
         session.sql(&format!("SET datafusion.execution.batch_size = {BATCH_ROWS}")).await.unwrap();

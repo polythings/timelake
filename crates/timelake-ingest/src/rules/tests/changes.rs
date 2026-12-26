@@ -561,11 +561,11 @@ async fn changes_at_any_moment(seeds: std::ops::Range<u64>) {
 
 #[tokio::test]
 async fn whatever_changes_when_the_newest_rows_and_the_last_limits_say_what_is_open() {
-    changes_at_any_moment(0..25).await;
+    Box::pin(changes_at_any_moment(0..25)).await;
 }
 
 #[tokio::test]
 #[ignore = "takes minutes"]
 async fn whatever_changes_with_many_seeds() {
-    changes_at_any_moment(1_000..1_600).await;
+    Box::pin(changes_at_any_moment(1_000..1_600)).await;
 }

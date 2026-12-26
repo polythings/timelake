@@ -5,8 +5,11 @@ import Link from "next/link"
 import { BackLink } from "@/components/back-link"
 import { Badge } from "@/components/ui/badge"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { READERS, SYSTEM_INFO, systemLabel } from "@/lib/bench-systems"
+import { type Affected, EVERY, type Fault, type Phase } from "@/lib/bench-faults"
+import { READERS, SYSTEM_INFO, engineLabel, systemLabel, systemOf } from "@/lib/bench-systems"
 import { BENCHMARKS, type Status } from "@/lib/benchmark-catalog"
+import { FAULTS, REFERENCE } from "@/lib/benchmarks"
+import { formatCompact, formatTime } from "@/lib/format"
 import { REPO_URL } from "@/lib/site"
 
 export const metadata: Metadata = {
@@ -20,11 +23,120 @@ const STATUS: Record<Status, { label: string; variant: "default" | "secondary" |
   "not planned": { label: "Not planned", variant: "outline" },
 }
 
+/** The machine of the weekly runs. */
+const BENCH_MACHINE = "c8gd.2xlarge"
+
 function H2({ id, children }: { id?: string; children: React.ReactNode }) {
   return (
     <h2 id={id} className="scroll-mt-20 text-xl font-semibold tracking-tight">
       {children}
     </h2>
+  )
+}
+
+/** What a fault does, by its id in the list that the benchmark keeps. */
+const FAULT_TEXT: Record<string, { title: string; text: string }> = {
+  "import-while-timed": {
+    title: "A library was loaded while the clock ran",
+    text: "This concerns first runs only. After each query, the harness looks at the first value of the answer. If that is a time with a time zone, PyArrow, which holds the answer, first loads another library (pandas), once per process. InfluxDB's answers load it whatever their first value is.",
+  },
+  "answer-checked-while-timed": {
+    title: "The answer was checked while the clock ran",
+    text: "This concerns first runs and repeats. The harness adds up the columns of each answer, to compare it with the right one. Timelake's command line stops the clock before that, all other readers stopped it after. How long it took depends on the size of the answer, and on its form: TimescaleDB and QuestDB return Python rows, the others Arrow tables. The values of an answer are its rows times its columns. The largest answer, high-cpu-all of TSBS DevOps, has 21 million: the check took 10.8 s of the 13 to 14 s measured for TimescaleDB.",
+  },
+}
+
+/** Where a fault's times were measured, as the results pages call it. */
+const PHASES: Record<Phase, string> = { query: "Queries", live: "While ingesting" }
+
+const workloadName = (id: string) => (id === EVERY ? "All" : (BENCHMARKS.find((b) => b.workload === id)?.name ?? id))
+
+/** By how much a fault's times are too high at most, on the machine of the weekly runs. */
+function AtMost({ upTo }: { upTo: Affected["up_to_ms"][string] | undefined }) {
+  if (upTo === undefined) return "Not measured yet"
+  if (typeof upTo === "number") return formatTime(upTo / 1000)
+  return upTo.map(([values, ms]) => (
+    <span key={values} className="block whitespace-nowrap">
+      {formatTime(ms / 1000)} up to {formatCompact(values)} values
+    </span>
+  ))
+}
+
+function FaultTable({ fault }: { fault: Fault }) {
+  return (
+    <div className="overflow-x-auto">
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>Benchmark</TableHead>
+            <TableHead>Results</TableHead>
+            <TableHead>Read by</TableHead>
+            <TableHead>Queries</TableHead>
+            <TableHead>Too high by at most</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {fault.affected.map((a) => (
+            <TableRow key={[a.phase, a.workload, ...a.reader].join()} className="align-top">
+              <TableCell className="font-medium">{workloadName(a.workload)}</TableCell>
+              <TableCell className="text-muted-foreground">{PHASES[a.phase]}</TableCell>
+              <TableCell className="min-w-44 whitespace-normal text-muted-foreground">
+                {a.reader
+                  .filter((r) => systemOf(r) !== REFERENCE)
+                  .map((r) => engineLabel(r))
+                  .join(", ")}
+              </TableCell>
+              <TableCell className="min-w-44 whitespace-normal text-muted-foreground">
+                {a.query.includes(EVERY) ? "All" : a.query.join(", ")}
+              </TableCell>
+              <TableCell className="text-muted-foreground">
+                <AtMost upTo={a.up_to_ms[BENCH_MACHINE]} />
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </div>
+  )
+}
+
+/** Which times the harness's faults made too high, from the list that the benchmark keeps. */
+function TooLong() {
+  if (FAULTS.length === 0) return null
+  const issues = [...new Set(FAULTS.map((f) => f.issue))]
+  return (
+    <section className="space-y-4">
+      <H2 id="too-long">Times that were measured too long</H2>
+      <div className="space-y-3 text-muted-foreground">
+        <p>
+          Two faults of our benchmark favour Timelake: it measured the queries of all other readers too long, and
+          Timelake&apos;s right. We keep the published times as they were measured. The results pages mark them, and
+          leave out how many times slower a system is, and which of two is faster, where these faults could change that.
+          Details, and the fix:{" "}
+          {issues.map((issue) => (
+            <a key={issue} className="underline underline-offset-4" href={`${REPO_URL}/issues/${issue}`}>
+              #{issue}
+            </a>
+          ))}
+          .
+        </p>
+        <p>
+          The numbers here are for the machine of the weekly runs. On others, we haven&apos;t measured them. While data
+          arrives, Timelake is read like the others, so there its times are too high as well. With several clients at
+          once, every client also checks each answer before it sends its next query. That makes all queries per second
+          too low, most of all those of TimescaleDB and QuestDB, by an amount that we haven&apos;t measured yet.
+        </p>
+      </div>
+      {FAULTS.map((fault) => (
+        <div key={fault.id} className="space-y-3">
+          <h3 className="font-medium">{FAULT_TEXT[fault.id]?.title ?? fault.id}</h3>
+          <p className="text-muted-foreground">
+            In all runs since {fault.from}. {FAULT_TEXT[fault.id]?.text}
+          </p>
+          <FaultTable fault={fault} />
+        </div>
+      ))}
+    </section>
   )
 }
 
@@ -100,7 +212,11 @@ export default function TimebenchPage() {
             <span className="text-foreground">First run.</span> Each query runs in a fresh process, once, then twice
             more. The first run loads table metadata, file footers, and data from storage: the latency a new dashboard,
             job, or serverless function sees. The ranked lists show first runs; the results pages also show the best
-            repeat.
+            repeat. Many times were{" "}
+            <a className="underline underline-offset-4" href="#too-long">
+              measured too long
+            </a>
+            , and the pages mark them.
           </li>
           <li>
             <span className="text-foreground">Geometric mean.</span> A benchmark&apos;s time is the geometric mean over
@@ -142,6 +258,8 @@ export default function TimebenchPage() {
           </li>
         </ul>
       </section>
+
+      <TooLong />
 
       <section className="space-y-3">
         <H2 id="systems">Systems</H2>

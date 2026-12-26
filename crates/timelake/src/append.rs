@@ -8,17 +8,22 @@ use arrow::array::RecordBatch;
 use futures::StreamExt;
 use iceberg::spec::{DataFile, ManifestStatus, Snapshot};
 
-use crate::commit::{Change, CommitInfo, batch_ids, commit, rows_writable};
+use crate::commit::{Change, CommitInfo, batch_ids, commit, rebase, rows_writable};
 use crate::error::{Error, Result};
-use crate::maintain::{MaintainOptions, MaintainReport};
+use crate::maintain::{Appended, MaintainOptions, MaintainReport};
 use crate::query::all_rows;
 use crate::storage::Uploads;
 use crate::summary;
 use crate::table::{LiveEntry, Table};
+use timelake_format::AutoMaintainBy;
 use timelake_format::batch_ids::{BatchId, Named, distinct};
-use timelake_format::rows::{PartitionRows, sort_and_split};
+use timelake_format::maintain::{Maintains, PastCommit};
+use timelake_format::rows::{PartitionRows, latest_of_sorted, newest_time, sort_and_split};
 
 use crate::write::{row_groups, write_partition, writer_properties};
+
+#[cfg(test)]
+mod turns;
 
 /// How many partitions an append writes at once.
 const CONCURRENT_PARTITION_WRITES: usize = 8;
@@ -38,6 +43,9 @@ pub struct AppendOptions {
     pub batch_ids: Vec<BatchId>,
     /// Override the table's `timelake.auto-maintain`.
     pub maintain: Option<bool>,
+    /// Leave the inline maintenance, if this append is to have any, to a later [`Table::maintain_after`]. Other writers
+    /// count on it, as they do if the append runs the maintenance itself.
+    pub maintain_later: bool,
     /// Extra snapshot summary properties. Those whose names start with `timelake.ingest.` are the state of an
     /// ingestion: every later snapshot has them, too, until an append sets a new value.
     pub properties: HashMap<String, String>,
@@ -59,11 +67,13 @@ pub struct AppendResult {
     /// here means the append is committed but maintenance failed: don't retry the append (without
     /// a batch id it would write the rows twice); run [`Table::maintain`] later instead.
     pub maintenance: Option<Result<MaintainReport>>,
+    /// What [`Table::maintain_after`] has to know of this append. Empty if it's one without maintenance.
+    pub appended: Appended,
 }
 
 impl AppendResult {
     fn nothing(commit: CommitInfo) -> Self {
-        Self { rows: 0, files: 0, bytes: 0, commit, maintenance: None }
+        Self { rows: 0, files: 0, bytes: 0, commit, maintenance: None, appended: Appended::default() }
     }
 }
 
@@ -78,7 +88,8 @@ impl Table {
         let rows = partitions.iter().flat_map(|(_, b)| b).map(RecordBatch::num_rows).sum();
         let touched: HashSet<Option<i32>> = partitions.iter().map(|(p, _)| *p).collect();
         // Each partition is sorted: its last row per series is its newest (no second sort).
-        let latest = timelake_format::rows::latest_of_sorted(&self.schema(), self.contract(), &partitions)?;
+        let latest = latest_of_sorted(&self.schema(), self.contract(), &partitions)?;
+        let newest = newest_time(self.contract(), latest.as_ref())?;
         let uploads = Uploads::default();
         let files = match self.write_partitions(partitions, &uploads).await {
             Ok(files) => files,
@@ -103,6 +114,10 @@ impl Table {
             batch_ids::remember(self, &uri, &batch_ids);
             paths.push(uri);
         }
+        let maintains = opts.maintain.unwrap_or(self.contract().auto_maintain);
+        if maintains && self.contract().auto_maintain_by == AutoMaintainBy::OneAppend {
+            props.extend(Maintains::All.summary(newest));
+        }
         let committed = commit(self, Change::Append { files, latest, batch_ids }, props, uploads).await;
         if !matches!(&committed, Ok((_, info)) if !info.duplicate) && !matches!(committed, Err(Error::CommitUnknown(_)))
         {
@@ -115,14 +130,13 @@ impl Table {
             return Ok((table, AppendResult::nothing(info)));
         }
 
-        let mut result = AppendResult { rows, files: n_files, bytes, commit: info, maintenance: None };
-        if !opts.maintain.unwrap_or(table.contract().auto_maintain) {
+        let own = table.metadata().snapshot_by_id(info.snapshot_id).map_or(0, |s| s.sequence_number());
+        let appended = if maintains { Appended::new(own, touched) } else { Appended::default() };
+        let mut result = AppendResult { rows, files: n_files, bytes, commit: info, maintenance: None, appended };
+        if !maintains || opts.maintain_later {
             return Ok((table, result));
         }
-        let snapshot_times = table.metadata().snapshots().map(|s| s.timestamp_ms());
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let opts = MaintainOptions::inline(table.contract(), snapshot_times, touched, now_ms);
-        match table.maintain_this(opts).await {
+        match table.maintain_what_is_due(result.appended.clone()).await {
             Ok((maintained, report)) => {
                 result.maintenance = (!report.is_noop()).then_some(Ok(report));
                 Ok((maintained, result))
@@ -132,6 +146,26 @@ impl Table {
                 Ok((table, result))
             }
         }
+    }
+
+    /// Runs the maintenance after appends that were made with [`AppendOptions::maintain_later`], on the table's newest
+    /// version: what each of them would have done itself. If the appends of several writers find the same due, one does
+    /// it (`timelake.auto-maintain-by`), so there is often nothing to do. Returns the new version. After an error, it can
+    /// be called again with the same `appended`, also joined with later ones.
+    pub async fn maintain_after(&self, appended: &Appended) -> Result<(Table, MaintainReport)> {
+        if appended.is_empty() {
+            return Ok((self.clone(), MaintainReport::default()));
+        }
+        rebase(self, None).await?.maintain_what_is_due(appended.clone()).await
+    }
+
+    /// [`Table::maintain_after`], on this version.
+    async fn maintain_what_is_due(&self, appended: Appended) -> Result<(Table, MaintainReport)> {
+        let snapshots = self.metadata().snapshots();
+        let commits = snapshots
+            .map(|s| PastCommit::new(s.sequence_number(), s.timestamp_ms(), &s.summary().additional_properties));
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.maintain_this(MaintainOptions::inline(self.contract(), commits, appended, now_ms)).await
     }
 
     /// Which of the batches `ids` ([`AppendOptions::batch_ids`]) this version of the table has, as an append looks for

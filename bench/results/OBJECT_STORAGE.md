@@ -3,6 +3,7 @@
 > **Run:** 2026-10-11, same machine, data, and engine versions as [BASELINE.md](BASELINE.md).
 > **Storage:** RustFS 1.0.1 (Docker, local volume), read through `tools/s3proxy`. The proxy adds **0 ms or 20 ms time-to-first-byte per request** (≈ S3 standard in-region) and counts requests and bytes. Bandwidth is not throttled (real S3 per-connection throughput is lower), so these numbers are *optimistic* for S3.
 > **First** = first run in a fresh process (no in-process caches; the realistic case for serverless and Lambda readers). **Best** = best of 3 repeats in the same process.
+> **First runs of DuckDB over Parquet files and Iceberg tables are too high** ([#560](https://github.com/polythings/timelake/issues/560)): the script loaded PyArrow, which takes DuckDB's answer, inside the measured time. Repeated on the same laptop on 2026-12-25, busy with other work, with the same versions, that took 125 to 250 ms. It favours the other engines. Lance's first runs and all repeats don't have it.
 
 ## Summary (geometric means, seconds)
 

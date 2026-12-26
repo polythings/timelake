@@ -34,6 +34,7 @@ use super::variant::Which;
 use super::*;
 
 mod changes;
+mod histories;
 mod kinds;
 mod limits;
 mod lost;
