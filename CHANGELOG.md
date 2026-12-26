@@ -18,8 +18,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   100 commits by any writer. The settings `batch-id-retention` and `max-batch-ids` change that. The ids of expired
   snapshots are in one file that writers read and queries don't. If another program deletes such a file, appends with an
   id fail and name it, until `timelake maintain` has put an empty one in its place (`batch_id_files_lost`). Exclude
-  `metadata/batch-ids-*` when another engine removes orphan files, and `metadata/lvi-*` too: without the last-value index
-  and the head, every append fails ([#555](https://github.com/polythings/timelake/issues/555)).
+  `metadata/batch-ids-*` when another engine removes orphan files, and `metadata/lvi-*` too, the last-value index.
+- `timelake maintain` builds a last-value index for a table that has none, since another engine has committed or has
+  deleted it. Before, only `timelake upgrade` did. It reads the series key and the time of every row, and says how much
+  that was. `--no-index` (`index=False` in Python) leaves the table as it is: where another engine commits often, each run
+  would read them again. `timelake info` has a warning for a table without an index.
 - A batch can have a number beside its id, for senders that number their batches and append them in that order:
   `append(…, batch_number=("line 1", 42))` in Python, `BatchId::number` in Rust. The table keeps the last number of each
   input without a time limit (`Table.batch_number(input)`). A batch with that number or a lower one is a duplicate.
@@ -40,6 +43,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Limits for queries, as session settings, all off by default: `memory-limit` with `spill-to-disk` (a query that needs
   more memory uses temporary files, or fails with an error instead of taking the process down), `query-timeout`, and
   `max-time-buckets` (a query for more time buckets fails before it reads data). `Error::LimitExceeded` in Rust.
+- A query that is too deep is an error, and no longer ends the whole process: thousands of `a + b + …`, `UNION`s, or
+  common table expressions that read each other used up the stack of the thread. The setting `max-query-depth` limits the
+  levels of the plan, 500 by default. Longer queries run than before, since they're parsed and planned with a stack of the
+  size they need: 5,000 `OR`s, or 1,900 `UNION ALL`s. Rules of `timelake-ingest` go by the limit, too (#559).
+  In Rust, `Statement::Sql` holds an `Arc` now, and `Session::expression`, `plan_query`, and `with_stack_for` are new:
+  they plan a condition, plan a query, and go down a plan, each with the stack that it needs.
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
   compares every row with what was sent. One case lets a writer wait while another commits 150 times.
 - Storage option `timelake_request_rate`: when the store throttles (429 or 503), all requests of the lake slow down, and
@@ -116,7 +125,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a table's
   newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
   `Lake::time_series_metadata` makes the first metadata of a table out of an Iceberg schema and properties, and
-  `Lake::create_table_from_metadata` creates a table with it.
+  `Lake::create_table_from_metadata` creates a table with it, also with a first snapshot. `Lake::reserve_table`
+  reserves its place before its files are written, so that a drop beside it is noticed, and `Lake::check_reservation`
+  says whether a missing file is one that such a drop has deleted.
   `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.
 - `timelake import` and `append` say how many rows the table's `retention` dropped after their commits, and how to keep
   them ([#477](https://github.com/polythings/timelake/issues/477)). A load of old data into a table with a retention
@@ -193,6 +204,15 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A `decimal` column compared with a number such as `1234567.89` missed equal rows without an error, with `=`, `IN`, and
+  `BETWEEN`, and `>` found a row that is equal ([#541](https://github.com/polythings/timelake/issues/541)). Such a number
+  is a `double` for DataFusion, whose cast to a decimal has other last digits. It's now compared as it's written, up to
+  15 digits. Computed numbers, and columns that are `double`, still need a `CAST`
+  ([docs](https://timelake.dev/docs/querying#decimals)).
+- If another program deleted the last-value index and the head, which Iceberg's metadata doesn't name, every append failed
+  from then on, and so did queries for the newest rows. Both go on now. The append says so (`index_deleted`, in
+  TypeScript `indexDeleted`), and the queries read the data files until `timelake maintain` has built an index
+  ([#555](https://github.com/polythings/timelake/issues/555)).
 - A batch that is sent again counts as written only if the newest version of the table has it. A process that had the
   table open answered from its own version: also after another one had dropped the table, or taken the batch out with a
   rollback.
@@ -667,6 +687,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Benchmarks: concurrent dashboard clients start together once all have opened their readers, so queries per second
   counts clients that overlap. A/B reader settings apply to probes and dashboard clients too, not only the measured
   queries.
+- Benchmarks: every query was timed too long but those of Timelake's command line, which favoured Timelake: the time
+  included a check of the answer, and in many first runs the loading of a Python library. The clock now covers sending a
+  query and taking its whole answer, for every reader, and the published times up to then are marked (#560).
+- Benchmarks: InfluxDB is asked over Arrow Flight. Over HTTP, some of its queries now and then got no answer. The
+  published runs in which that may have made a query run into the time limit are marked (#560).
 - Benchmarks: ClickHouse's answer to TSBS IoT `avg-daily-driving-session` is right; the query relied on `lead` giving
   NULL at a series' edge, which ClickHouse doesn't. QuestDB commits reuse one client instead of connecting each time.
   S3 Tables maintenance that never compacted is an error, not ok. Lance's maintenance on the local S3 target goes
@@ -880,7 +905,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   metadata through [lakekit](https://github.com/polythings/lakekit), a separate project for table formats without I/O of
   their own, and both writers, the engine's included, take a data file's Iceberg statistics from it. The files they
   write are the same as before, except that a column's bounds or null count are left out when a row group doesn't give
-  them exactly (they would cover only part of the file). The writer takes the time and random numbers from
+  them exactly (they would cover only part of the file). PyIceberg and DuckDB read them, which is now tested after
+  every commit of the JavaScript writer. The writer takes the time and random numbers from
   [loko](https://github.com/polythings/loko)'s JavaScript implementations; a host without `crypto.getRandomValues` is
   now an error instead of falling back to `Math.random`.
 - Built on DataFusion 55.2 and Arrow and Parquet 59 (from DataFusion 54.1 and Arrow 58), and the Python package on

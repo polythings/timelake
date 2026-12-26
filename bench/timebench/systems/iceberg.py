@@ -34,6 +34,7 @@ class Iceberg(System):
     name = "iceberg"
     title = "Iceberg (PyIceberg)"
     readers = ("duckdb",)
+    libraries = ("pyiceberg.catalog.sql", "pyiceberg.catalog.rest", "pyiceberg.io.pyarrow", "duckdb")
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
 
     def __init__(self, place: Place, namespace: str) -> None:

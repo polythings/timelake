@@ -21,7 +21,7 @@ use timelake::datafusion::execution::context::SQLOptions;
 use timelake::datafusion::execution::session_state::{SessionState, SessionStateBuilder};
 use timelake::datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Sort, SortExpr, TableSource, Union};
 use timelake::datafusion::prelude::{DataFrame, SessionContext, ident};
-use timelake::{Lake, Session};
+use timelake::{Error, Lake, Session};
 
 use crate::config::ProcessorConfig;
 
@@ -155,8 +155,15 @@ impl Transform {
         let with_numbers = with_record_numbers(&rows)?;
         context.register_table(BATCH, Arc::new(MemTable::try_new(rows[0].schema(), vec![rows])?))?;
         let only_queries = SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
-        let (state, written) = context.sql_with_options(query, only_queries).await?.into_parts();
-        let (plan, numbered) = in_order_of_records(&written, &with_numbers, numbers)?;
+        let state = context.state();
+        let written = timelake::plan_query(&state, query).await.map_err(|e| match e {
+            // Not an error of the lake, which would go away.
+            Error::LimitExceeded(why) => DataFusionError::Plan(why),
+            e => e.into(),
+        })?;
+        only_queries.verify_plan(&written)?;
+        let ordered = timelake::with_stack_for(&written, || in_order_of_records(&written, &with_numbers, numbers))??;
+        let (plan, numbered) = ordered;
         Ok(Planned { written, frame: DataFrame::new(state, plan), numbered })
     }
 }
@@ -400,6 +407,23 @@ mod tests {
                 let transform = Transform::new(&lake, &[ProcessorConfig::Sql((*query).into())]);
                 assert_eq!(transform.output(schema.clone()).await.unwrap().1, expected, "{query}");
             }
+        }
+    }
+
+    /// Not one that ends the process, nor one that comes again with each batch.
+    #[tokio::test]
+    async fn a_query_that_is_too_deep_is_refused_when_the_pipeline_opens() {
+        let dir = TempDir::new().unwrap();
+        let lake = Lake::open(&dir.path().display().to_string(), std::collections::HashMap::new()).unwrap();
+        let schema = timelake::parse_schema("device:string, value:double").unwrap();
+        let sums = |n| format!("SELECT device, value{} AS value FROM batch", " + 1".repeat(n));
+        let unions = |n| vec!["SELECT * FROM batch"; n].join(" UNION ALL ");
+        for (fits, too_deep) in [(sums(50), sums(5_000)), (unions(200), unions(5_000))] {
+            let transform = Transform::new(&lake, &[ProcessorConfig::Sql(fits)]);
+            transform.output(schema.clone()).await.unwrap();
+            let transform = Transform::new(&lake, &[ProcessorConfig::Sql(too_deep)]);
+            let Err(Failure::Rows(why)) = transform.output(schema.clone()).await else { panic!("not refused") };
+            assert!(why.contains("more than timelake.max_query_depth"), "{why}");
         }
     }
 

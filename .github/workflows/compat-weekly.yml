@@ -45,6 +45,7 @@ jobs:
         run: |
           {
             echo '**Wrong, without an issue:**'; echo '```'; grep -A 1 '^WRONG' compat.txt || echo none; echo '```'
+            echo '**Not finished:**'; echo '```'; grep '^NOT FINISHED' compat.txt || echo none; echo '```'
             echo '<details><summary>Everything</summary>'; echo; echo '```'; cat compat.txt; echo '```'; echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
 

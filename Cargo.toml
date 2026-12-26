@@ -21,8 +21,8 @@ timelake-format = { path = "crates/timelake-format", version = "0.7.0" }
 timelake-service = { path = "crates/timelake-service" }
 # Iceberg manifests, manifest lists, metadata, the Arrow schema and file statistics without I/O of their own
 # (github.com/polythings/lakekit), shared with the WASM reader and writer.
-lakekit-core = "0.1.1"
-lakekit-iceberg = { version = "0.1.1", default-features = false }
+lakekit-core = "0.1.2"
+lakekit-iceberg = { version = "0.1.2", default-features = false }
 # loko's store, clock, and random services, as lakekit uses them.
 loko-store = "0.2"
 loko-clock = "0.2"
@@ -31,6 +31,7 @@ loko-random = "0.2"
 # iceberg 0.10.1 with only its Arrow version raised (github.com/polythings/iceberg-rust), library name `iceberg`.
 iceberg = { package = "polythings-iceberg", version = "0.59.0", git = "https://github.com/polythings/iceberg-rust", rev = "f2a9c27715efeddaf92f697216c49c157a215a02" }
 datafusion = "55.2"
+stacker = "0.1.25"
 arrow = { version = "59.3", features = ["prettyprint", "ipc_compression"] }
 parquet = { version = "59.3", features = ["async", "object_store"] }
 object_store = { version = "0.13.2", features = ["aws", "gcp", "azure", "http"] }

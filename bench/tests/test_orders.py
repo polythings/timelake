@@ -2,21 +2,24 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import threading
+import time
 import urllib.error
 import urllib.request
 from itertools import permutations
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import pytest
 from pyarrow import fs
+from pyiceberg.io.pyarrow import PyArrowFileIO
 
 from timebench import orders
-from timebench.s3_memory import BUCKET, Bucket, Fate, Gate, Request, Server
+from timebench.s3_memory import BUCKET, CLIENT_LIMIT, Answer, Bucket, Fate, Gate, Request, Server
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
 
 
 @pytest.fixture
@@ -95,11 +98,32 @@ def test_an_object_comes_in_parts_and_in_chunks(server: Server) -> None:
         access_key=options["aws_access_key_id"],
         secret_key=options["aws_secret_access_key"],
         region=options["aws_region"],
+        connect_timeout=CLIENT_LIMIT,
+        request_timeout=CLIENT_LIMIT,
     )
     data = bytes(range(256)) * 50_000  # more than the first part, which is at least 5 MiB, holds
     with files.open_output_stream(f"{BUCKET}/a/day=1/file") as out:
         out.write(data)
     assert ask(server, "GET", "a/day=1/file")[1] == data
+
+
+def test_pyiceberg_waits_for_a_slow_server() -> None:
+    """On a busy machine an answer can take longer than the 3 seconds that PyArrow waits by itself."""
+
+    class Slow(Bucket):
+        @override
+        def answer(self, request: Request, query: Mapping[str, str], headers: Mapping[str, str]) -> Answer:
+            if request.method == "HEAD":
+                time.sleep(5)
+            return super().answer(request, query, headers)
+
+    bucket = Slow()
+    bucket.restore({"a": b"four"})
+    server = Server(bucket)
+    try:
+        assert len(PyArrowFileIO(server.pyiceberg_properties()).new_input(f"s3://{BUCKET}/a")) == 4
+    finally:
+        server.close()
 
 
 def test_the_gate_decides_what_happens_to_a_request(server: Server, gate: Gate) -> None:
@@ -268,11 +292,23 @@ def test_an_open_bug_explains_only_what_follows_from_it() -> None:
     assert not BUG.explains(result)
 
 
+def test_answers_that_differ_only_in_numbers_are_one() -> None:
+    results = [orders.Result("purger", f"order {n}") for n in range(3)]
+    for n, result in enumerate(results[:2]):
+        result.told("drop", {"error": f"v{n + 9} of 0b5c1f7a-19d4-4f0e-9d3e-5a1b2c3d4e{n}f is there"})
+    results[2].told("drop", {"ok": None})
+    assert orders.told(results).splitlines() == [
+        "purger               drop: 2 x vN of N is there (first: order 0)",
+        "purger               drop: 1 x ok (first: order 2)",
+    ]
+
+
 @pytest.mark.parametrize(
     "js", [False, pytest.param(True, marks=pytest.mark.skipif(shutil.which("bun") is None, reason="needs Bun"))]
 )
 def test_no_order_of_events_loses_or_doubles_a_row(*, js: bool) -> None:
     options = orders.Options(quick=True, js=js)
+    assert options.catalog or not os.environ.get("CI"), "build it first: cargo build -p timelake-catalog"
     results = [result for _, group in orders.run(options) for result in group]
     assert {r.group for r in results} == set(options.possible())
     assert not [r for r in results if r.wrong], orders.table(results)
