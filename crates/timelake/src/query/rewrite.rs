@@ -1,22 +1,25 @@
 //! Answers latest-row queries from the last-value index: the newest row per series
 //! (`ROW_NUMBER() OVER (PARTITION BY <series key> ORDER BY <time> DESC) = 1`) and the newest row
-//! (`ORDER BY <time> DESC LIMIT 1`, filtered on the series key).
+//! (`ORDER BY <time> DESC LIMIT 1`). What stands between them and the scan may only pick series, or ask for a newest time
+//! that isn't before some time ([`newest_sources`]).
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{Column, ScalarValue};
+use datafusion::common::{Column, DFSchema, ScalarValue};
+use datafusion::config::ConfigOptions;
 use datafusion::datasource::provider_as_source;
-use datafusion::error::{DataFusionError, Result as DfResult};
+use datafusion::error::Result as DfResult;
 use datafusion::logical_expr::expr::{Sort, WindowFunction};
 use datafusion::logical_expr::utils::{conjunction, split_conjunction};
 use datafusion::logical_expr::{
-    BinaryExpr, Expr, Filter, LogicalPlan, Operator, Projection, TableScan, Window, WindowFunctionDefinition,
+    BinaryExpr, Expr, Filter, Join, JoinType, LogicalPlan, Operator, Projection, TableScan, Window,
+    WindowFunctionDefinition,
 };
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 
-use super::provider::{Kind, TimelakeProvider, scan_under};
+use super::provider::{Kind, TimelakeProvider};
+use super::settings::READ_DEDUP;
 use crate::table::Table;
 
 /// The optimizer rule. Runs after DataFusion's own rules, so filters are already pushed into scans.
@@ -28,9 +31,10 @@ impl OptimizerRule for LatestRewrite {
         "timelake_latest_rewrite"
     }
 
-    fn rewrite(&self, plan: LogicalPlan, _config: &dyn OptimizerConfig) -> DfResult<Transformed<LogicalPlan>> {
+    fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> DfResult<Transformed<LogicalPlan>> {
+        let options = config.options();
         plan.transform_down(|node| {
-            let rewritten = match rewrite_row_number(&node)? {
+            let rewritten = match rewrite_row_number(&node, &options)? {
                 Some(new) => Some(new),
                 None => rewrite_top1(&node)?,
             };
@@ -47,12 +51,182 @@ fn indexed_table(scan: &TableScan) -> Option<(Table, String)> {
     (p.kind() == Kind::Data && table.index_by_series().is_some()).then(|| (table.clone(), time_column))
 }
 
-/// `scan` reading the last-value index instead of the data files.
-fn latest_scan(scan: &TableScan, table: Table) -> LogicalPlan {
+/// `scan` reading the last-value index instead of the data files. That takes no filters, so they are above it.
+fn latest_scan(scan: &TableScan, table: Table) -> DfResult<LogicalPlan> {
     let mut s = scan.clone();
     s.source = provider_as_source(Arc::new(TimelakeProvider::latest(table)));
-    s.filters = vec![];
-    LogicalPlan::TableScan(s)
+    let filters = std::mem::take(&mut s.filters);
+    let index = LogicalPlan::TableScan(s);
+    Ok(match conjunction(filters) {
+        Some(predicate) => LogicalPlan::Filter(Filter::try_new(predicate, Arc::new(index))?),
+        None => index,
+    })
+}
+
+/// What a column of a plan has to do with the rows of the table that is scanned under it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Origin {
+    /// This column of the series key.
+    Key(String),
+    /// The time.
+    Time,
+    /// Another value of the row.
+    Row,
+    /// The same for all rows of a series: a constant, something made of the key, or a value of another table.
+    Series,
+}
+
+/// A plan whose rows are those of a table, or of some of its series, and of no series without its newest row if it has any.
+struct NewestSource<'a> {
+    scan: &'a TableScan,
+    table: Table,
+    /// Where each column of the plan comes from.
+    origins: Vec<Origin>,
+    /// Whether a row of the table can be there more than once, as a join with a list does it.
+    repeats: bool,
+}
+
+impl NewestSource<'_> {
+    /// Where the values of `e` over the columns of `schema` come from.
+    fn origin(&self, schema: &DFSchema, e: &Expr) -> Origin {
+        let of = |c: &Column| schema.maybe_index_of_column(c).map_or(Origin::Row, |i| self.origins[i].clone());
+        match e {
+            Expr::Column(c) => of(c),
+            Expr::Alias(a) => self.origin(schema, &a.expr),
+            e if e.is_volatile() || contains_subquery(e) => Origin::Row,
+            e if e.column_refs().into_iter().all(|c| matches!(of(c), Origin::Key(_) | Origin::Series)) => {
+                Origin::Series
+            }
+            _ => Origin::Row,
+        }
+    }
+
+    fn same_in_series(&self, schema: &DFSchema, e: &Expr) -> bool {
+        matches!(self.origin(schema, e), Origin::Key(_) | Origin::Series)
+    }
+
+    /// Whether `predicate` holds for the newest row of a series if it holds for any of them: it says something of the
+    /// series, or that the time isn't before one.
+    fn keeps_newest(&self, schema: &DFSchema, predicate: &Expr) -> bool {
+        split_conjunction(predicate).into_iter().all(|e| {
+            let Expr::BinaryExpr(BinaryExpr { left, op, right }) = e else { return self.same_in_series(schema, e) };
+            let since = |time: &Expr, from: &Expr| {
+                self.origin(schema, time) == Origin::Time && self.same_in_series(schema, from)
+            };
+            match op {
+                Operator::Gt | Operator::GtEq if since(left, right) => true,
+                Operator::Lt | Operator::LtEq if since(right, left) => true,
+                _ => self.same_in_series(schema, e),
+            }
+        })
+    }
+}
+
+/// The tables that `plan` has rows of, if they have a last-value index, and if the plan leaves out the newest row of a
+/// series only together with all others. Then the newest rows of the plan are those that it has with the index in place of
+/// one of these tables. A join can have two.
+fn newest_sources(plan: &LogicalPlan) -> Vec<NewestSource<'_>> {
+    match plan {
+        LogicalPlan::TableScan(scan) => scanned_source(scan).into_iter().collect(),
+        LogicalPlan::SubqueryAlias(alias) => newest_sources(&alias.input),
+        LogicalPlan::Projection(p) => {
+            let mut sources = newest_sources(&p.input);
+            for source in &mut sources {
+                source.origins = p.expr.iter().map(|e| source.origin(p.input.schema(), e)).collect();
+            }
+            sources
+        }
+        LogicalPlan::Filter(f) => {
+            let mut sources = newest_sources(&f.input);
+            sources.retain(|source| source.keeps_newest(f.input.schema(), &f.predicate));
+            sources
+        }
+        LogicalPlan::Join(join) => {
+            let (of_left, of_right) = match join.join_type {
+                JoinType::Inner => (true, true),
+                JoinType::LeftSemi | JoinType::LeftAnti => (true, false),
+                JoinType::RightSemi | JoinType::RightAnti => (false, true),
+                _ => (false, false),
+            };
+            let left = if of_left { newest_sources(&join.left) } else { vec![] };
+            let right = if of_right { newest_sources(&join.right) } else { vec![] };
+            let left = left.into_iter().filter_map(|source| joined_source(join, source, true));
+            left.chain(right.into_iter().filter_map(|source| joined_source(join, source, false))).collect()
+        }
+        _ => vec![],
+    }
+}
+
+fn scanned_source(scan: &TableScan) -> Option<NewestSource<'_>> {
+    let (table, time) = indexed_table(scan).filter(|_| scan.fetch.is_none())?;
+    let key = &table.contract().series_key;
+    let origin = |name: &String| match name {
+        name if key.contains(name) => Origin::Key(name.clone()),
+        name if *name == time => Origin::Time,
+        _ => Origin::Row,
+    };
+    let schema = &scan.projected_schema;
+    let origins = schema.fields().iter().map(|f| origin(f.name())).collect();
+    let source = NewestSource { scan, table, origins, repeats: false };
+    scan.filters.iter().all(|f| source.keeps_newest(schema, f)).then_some(source)
+}
+
+/// `source`, the left or the right side of `join`, after the join, if that picks series, as by a list of them, or adds the
+/// values of another table to them.
+fn joined_source<'a>(join: &Join, source: NewestSource<'a>, is_left: bool) -> Option<NewestSource<'a>> {
+    let columns = source.origins.len();
+    let other = if is_left { &join.right } else { &join.left };
+    let others = vec![Origin::Series; other.schema().fields().len()];
+    let before = if is_left { 0 } else { others.len() };
+    // The columns that the conditions see.
+    let origins = if is_left { [source.origins, others].concat() } else { [others, source.origins].concat() };
+    let mut both = NewestSource { origins, ..source };
+    let schema = join.left.schema().join(join.right.schema()).ok()?;
+    let own_first = |(l, r): &(Expr, Expr)| if is_left { (l.clone(), r.clone()) } else { (r.clone(), l.clone()) };
+    let on: Vec<(Expr, Expr)> = join.on.iter().map(own_first).collect();
+    // An anti join keeps what doesn't meet the condition, so one on the time could keep older rows only.
+    let anti = matches!(join.join_type, JoinType::LeftAnti | JoinType::RightAnti);
+    let meets = |filter| if anti { both.same_in_series(&schema, filter) } else { both.keeps_newest(&schema, filter) };
+    if !on.iter().all(|(own, _)| both.same_in_series(&schema, own)) || !join.filter.as_ref().is_none_or(meets) {
+        return None;
+    }
+    if join.join_type != JoinType::Inner {
+        both.origins = both.origins[before..before + columns].to_vec();
+        return Some(both);
+    }
+    // A column that is equal to one of the key is that one.
+    for (own, other) in &on {
+        if let (key @ Origin::Key(_), Expr::Column(other)) = (both.origin(&schema, own), other)
+            && let Some(i) = schema.maybe_index_of_column(other)
+        {
+            both.origins[i] = key;
+        }
+    }
+    both.repeats = true;
+    Some(both)
+}
+
+fn contains_subquery(e: &Expr) -> bool {
+    let subquery = |e: &Expr| {
+        Ok(matches!(
+            e,
+            Expr::Exists(_) | Expr::InSubquery(_) | Expr::ScalarSubquery(_) | Expr::OuterReferenceColumn(..)
+        ))
+    };
+    e.exists(subquery).unwrap_or(true)
+}
+
+/// `plan` with the last-value index in place of the scan of `source`, which is in it.
+fn with_index(plan: &LogicalPlan, source: &NewestSource<'_>) -> DfResult<LogicalPlan> {
+    if let LogicalPlan::TableScan(scan) = plan {
+        return if std::ptr::eq(scan, source.scan) {
+            latest_scan(scan, source.table.clone())
+        } else {
+            Ok(plan.clone())
+        };
+    }
+    let inputs = plan.inputs().into_iter().map(|input| with_index(input, source)).collect::<DfResult<Vec<_>>>()?;
+    if inputs.is_empty() { Ok(plan.clone()) } else { plan.with_new_exprs(plan.expressions(), inputs) }
 }
 
 /// An integer literal 1 (`rn = 1`). Other types, such as the string `'1'`, are not rewritten.
@@ -97,8 +271,8 @@ fn split_rn_equals_one(predicate: &Expr, is_rn: impl Fn(&Column) -> bool) -> (Op
     (rn, others)
 }
 
-/// `Filter(rn = 1) ← [Projection] ← Window(row_number() PARTITION BY series ORDER BY time DESC) ← Scan`
-fn rewrite_row_number(node: &LogicalPlan) -> DfResult<Option<LogicalPlan>> {
+/// `Filter(rn = 1) ← [Projection] ← Window(row_number() PARTITION BY series ORDER BY time DESC) ← rows of the table`
+fn rewrite_row_number(node: &LogicalPlan, options: &ConfigOptions) -> DfResult<Option<LogicalPlan>> {
     let LogicalPlan::Filter(filter) = node else { return Ok(None) };
     let Some((window, projections)) = window_under(&filter.input) else { return Ok(None) };
     // `rn = 1` on the window's output, possibly AND-ed with other predicates, kept in a filter above.
@@ -107,21 +281,19 @@ fn rewrite_row_number(node: &LogicalPlan) -> DfResult<Option<LogicalPlan>> {
     if others.iter().any(|e| e.column_refs().iter().any(|c| c.name == rn.name)) {
         return Ok(None);
     }
-    let LogicalPlan::TableScan(scan) = window.input.as_ref() else { return Ok(None) };
-    if !scan.filters.is_empty() || scan.fetch.is_some() {
-        return Ok(None);
-    }
-    let Some((table, time_column)) = indexed_table(scan) else { return Ok(None) };
-    if !is_newest_per_series(window, &table, &time_column) {
-        return Ok(None);
+    let mut sources = newest_sources(&window.input).into_iter();
+    let Some(source) = sources.find(|source| is_newest_per_series(window, source, options)) else { return Ok(None) };
+    let input = with_index(&window.input, &source)?;
+    if source.repeats {
+        // Of the copies of a newest row, one is still to be picked.
+        return replace_input_of_window(node, input).map(Some);
     }
     // Window → Projection(input columns…, 1 AS <window column>) over the index scan.
-    let index_scan = latest_scan(scan, table);
-    let mut exprs: Vec<Expr> = scan.projected_schema.columns().into_iter().map(Expr::Column).collect();
+    let mut exprs: Vec<Expr> = window.input.schema().columns().into_iter().map(Expr::Column).collect();
     let (qualifier, field) = window.schema.qualified_field(window.schema.fields().len() - 1);
     exprs.push(Expr::Literal(ScalarValue::UInt64(Some(1)), None).alias_qualified(qualifier.cloned(), field.name()));
     let mut rebuilt =
-        LogicalPlan::Projection(Projection::try_new_with_schema(exprs, Arc::new(index_scan), window.schema.clone())?);
+        LogicalPlan::Projection(Projection::try_new_with_schema(exprs, Arc::new(input), window.schema.clone())?);
     // Rebuild the projections between filter and window on top, keeping the other predicates.
     for p in projections.iter().rev() {
         rebuilt = LogicalPlan::Projection(Projection::try_new_with_schema(
@@ -162,79 +334,48 @@ fn names_window_output(rn: &Column, window: &Window, projections: &[&Projection]
     rn.name == *output || projections.iter().any(|p| p.expr.iter().any(aliased))
 }
 
-/// Whether the window is only `row_number() OVER (PARTITION BY <series key> ORDER BY <time> DESC)`.
-fn is_newest_per_series(window: &Window, table: &Table, time_column: &str) -> bool {
+/// Whether the window is only `row_number() OVER (PARTITION BY <series key> ORDER BY <time> DESC)`. It can have further
+/// columns: to partition by, those that are the same in a series, and to order by, any if a series has one row at a time.
+fn is_newest_per_series(window: &Window, source: &NewestSource<'_>, options: &ConfigOptions) -> bool {
     let [window_expr] = window.window_expr.as_slice() else { return false };
     let Expr::WindowFunction(wf) = window_expr.clone().unalias() else { return false };
     let WindowFunction { fun, params } = wf.as_ref();
     if !matches!(fun, WindowFunctionDefinition::WindowUDF(u) if u.name() == "row_number") {
         return false;
     }
-    let partition_by: Option<Vec<&str>> = params
-        .partition_by
-        .iter()
-        .map(|e| match e {
-            Expr::Column(c) => Some(c.name.as_str()),
-            _ => None,
-        })
-        .collect();
-    partition_by == Some(table.contract().series_key.iter().map(String::as_str).collect())
-        && matches!(params.order_by.as_slice(), [Sort { expr: Expr::Column(c), asc: false, .. }] if c.name == time_column)
+    let schema = window.input.schema();
+    let by: Vec<Origin> = params.partition_by.iter().map(|e| source.origin(schema, e)).collect();
+    let contract = source.table.contract();
+    let whole_key = contract.series_key.iter().all(|name| by.contains(&Origin::Key(name.clone())));
+    let series = whole_key && by.iter().all(|origin| matches!(origin, Origin::Key(_) | Origin::Series));
+    let [Sort { expr, asc: false, .. }, then @ ..] = params.order_by.as_slice() else { return false };
+    let one_row_at_a_time = contract.dedup && READ_DEDUP.of(options, contract);
+    series && source.origin(schema, expr) == Origin::Time && (then.is_empty() || one_row_at_a_time)
 }
 
-/// `Limit(1) ← Sort(time DESC) ← [Filter on series key] ← Scan(filters on series key)`
+/// `node` with `input` in place of that of the window under it.
+fn replace_input_of_window(node: &LogicalPlan, input: LogicalPlan) -> DfResult<LogicalPlan> {
+    let below = match node {
+        LogicalPlan::Window(_) => input,
+        other => replace_input_of_window(other.inputs()[0], input)?,
+    };
+    node.with_new_exprs(node.expressions(), vec![below])
+}
+
+/// `Limit(1) ← Sort(time DESC) ← rows of the table`: the newest of the newest rows of its series.
 fn rewrite_top1(node: &LogicalPlan) -> DfResult<Option<LogicalPlan>> {
     let LogicalPlan::Sort(sort) = node else { return Ok(None) };
+    let [Sort { expr, asc: false, .. }] = sort.expr.as_slice() else { return Ok(None) };
     if sort.fetch != Some(1) {
         return Ok(None);
     }
-    let mut filters: Vec<&Expr> = vec![];
-    let scan = scan_under(&sort.input, |node| match node {
-        LogicalPlan::Filter(f) if filters.is_empty() => {
-            filters.push(&f.predicate);
-            Some(&f.input)
-        }
-        _ => None,
-    });
-    let Some(scan) = scan else { return Ok(None) };
-    if scan.fetch.is_some() {
-        return Ok(None);
-    }
-    let Some((table, time_column)) = indexed_table(scan) else { return Ok(None) };
-    match sort.expr.as_slice() {
-        [Sort { expr: Expr::Column(c), asc: false, .. }] if c.name == time_column => {}
-        _ => return Ok(None),
-    }
-    // Every filter must only reference series key columns: then the newest matching row is the
-    // newest among those series' newest rows.
-    let key: HashSet<&str> = table.contract().series_key.iter().map(String::as_str).collect();
-    let only_keys = |e: &Expr| e.column_refs().iter().all(|c| key.contains(c.name.as_str()));
-    if key.is_empty() || !filters.iter().all(|e| only_keys(e)) || !scan.filters.iter().all(only_keys) {
-        return Ok(None);
-    }
-    let scan_filters = conjunction(scan.filters.iter().cloned());
-    let index_scan = latest_scan(scan, table);
-    // The index scan doesn't take pushed-down filters: re-apply them above it.
-    let input = match scan_filters {
-        Some(predicate) if filters.is_empty() => LogicalPlan::Filter(Filter::try_new(predicate, Arc::new(index_scan))?),
-        _ => index_scan,
+    // Without a series key, the index has the newest row of the table, but nobody relies on it for that yet.
+    let is_newest = |source: &NewestSource<'_>| {
+        !source.table.contract().series_key.is_empty() && source.origin(sort.input.schema(), expr) == Origin::Time
     };
-    let replaced = replace_scan(&sort.input, input)?;
-    Ok(Some(node.with_new_exprs(node.expressions(), vec![replaced])?))
-}
-
-/// Replaces the single table scan under `plan` with `new`.
-fn replace_scan(plan: &LogicalPlan, new: LogicalPlan) -> DfResult<LogicalPlan> {
-    match plan {
-        LogicalPlan::TableScan(_) => Ok(new),
-        other => {
-            let [input] = other.inputs()[..] else {
-                return Err(DataFusionError::Internal("unexpected plan shape".into()));
-            };
-            let child = replace_scan(input, new)?;
-            other.with_new_exprs(other.expressions(), vec![child])
-        }
-    }
+    let Some(source) = newest_sources(&sort.input).into_iter().find(is_newest) else { return Ok(None) };
+    let input = with_index(&sort.input, &source)?;
+    Ok(Some(node.with_new_exprs(node.expressions(), vec![input])?))
 }
 
 #[cfg(test)]
@@ -243,7 +384,7 @@ mod tests {
 
     use super::*;
     use crate::query::Session;
-    use crate::testing::{T0, answer, batch, faulty_lake, opts, schema};
+    use crate::testing::{T0, answer, batch, faulty_lake, no_maintenance, opts, schema};
     use crate::{AppendOptions, Lake};
 
     #[test]
@@ -312,6 +453,199 @@ mod tests {
         ];
         for (sql, rewritten) in cases {
             assert_eq!(reads_index(&s, &sql).await, rewritten, "{sql}");
+        }
+    }
+
+    const HOUR: i64 = 3_600_000_000;
+
+    /// A table with the readings of two days, and the time it starts at. A newest reading can be in any file:
+    /// - Devices 0 to 5 have their newest one 40 to 45 hours after the start, in the middle of older ones that came later.
+    /// - Device 1 has its newest one twice, and others were sent again, too.
+    /// - Device 0 had a newer one, whose file another program has deleted.
+    /// - Device 6 had rows only before the start, in a day that the retention has dropped.
+    /// - Devices 8 and 9 came when the table had no index, and after it was built again. Device 7 has no rows.
+    async fn lake_with_late_rows() -> (Lake, i64) {
+        use crate::commit::{Change, commit};
+        use crate::storage::Uploads;
+        use crate::testing::{append_without_index, away_from_midnight, change_metadata};
+
+        away_from_midnight().await;
+        let (lake, _store) = faulty_lake();
+        let now = chrono::Utc::now().timestamp_micros();
+        let start = now - now.rem_euclid(24 * HOUR) - 48 * HOUR;
+        let mut t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let some = |append: i32| {
+            let rows = (0..60).map(|i| {
+                let hour = i64::from((i * 5 + append * 11) % 40);
+                (start + hour * HOUR, (i * 7 + append) % 6, f64::from(append * 100 + i))
+            });
+            batch(&rows.collect::<Vec<_>>())
+        };
+        for append in 0..6 {
+            t = t.append(&[some(append)], no_maintenance()).await.unwrap().0;
+        }
+        let newest: Vec<_> = (0..6).map(|d| (start + (40 + i64::from(d)) * HOUR, d, 10.0)).collect();
+        let day_before = (start - 24 * HOUR, 6, 1.0);
+        for rows in [&newest[..], &[(newest[1].0, 1, 800.0), day_before], &[(start + 46 * HOUR, 0, 1.0)]] {
+            t = t.append(&[batch(rows)], no_maintenance()).await.unwrap().0;
+        }
+        let removed = t.files().await.unwrap().iter().max_by_key(|f| f.sequence_number).unwrap().clone();
+        let deleted = Change::Replace { removed: vec![removed], added: vec![], sequence_numbers: vec![] };
+        let t = commit(&t, deleted, std::collections::HashMap::new(), Uploads::default()).await.unwrap().0;
+        change_metadata(&t, |metadata| {
+            for snapshot in metadata["snapshots"].as_array_mut().unwrap() {
+                snapshot["summary"].as_object_mut().unwrap().retain(|name, _| !name.starts_with("timelake."));
+            }
+        })
+        .await;
+        let t = lake.table("iot.r").await.unwrap();
+        let t = append_without_index(&t, &[batch(&[(start + 30 * HOUR, 8, 1.0), (start + 44 * HOUR, 8, 2.0)])]).await;
+        assert_eq!(t.last_value_index(), None);
+        let t = t.set_properties(&[("timelake.retention", Some("1d"))]).await.unwrap();
+        let options = crate::MaintainOptions { compact: false, ..Default::default() };
+        let (mut t, report) = t.maintain(options).await.unwrap();
+        assert!(report.rows_dropped > 0 && report.index_built, "{report:?}");
+        for append in 6..12 {
+            t = t.append(&[some(append)], no_maintenance()).await.unwrap().0;
+        }
+        t.append(&[batch(&[(start + 41 * HOUR, 9, 1.0)])], no_maintenance()).await.unwrap();
+        (lake, start)
+    }
+
+    /// The time `hours` after `start`, in SQL.
+    fn after(start: i64, hours: i64) -> String {
+        format!("to_timestamp_micros({})", start + hours * HOUR)
+    }
+
+    /// What the table has, whichever way it is read.
+    #[tokio::test]
+    async fn the_newest_rows_are_the_right_ones() {
+        let (lake, start) = lake_with_late_rows().await;
+        let s = Session::new(lake);
+        for one in ["rn = 1", "rn < 2"] {
+            let sql = |filter: &str| {
+                format!(
+                    "SELECT concat_ws(' ', device, (to_unixtime(time) - {}) / 3600, value) AS row FROM {} WHERE {one} \
+                     ORDER BY device",
+                    start / 1_000_000,
+                    ROW_NUMBER.replace("iot.r", &format!("iot.r WHERE {filter}"))
+                )
+            };
+            for (filter, expected) in [
+                ("device IN (0, 1, 6, 7, 8, 9)".to_string(), &["0 40 10.0", "1 41 800.0", "8 44 2.0", "9 41 1.0"][..]),
+                (format!("time >= {}", after(start, 43)), &["3 43 10.0", "4 44 10.0", "5 45 10.0", "8 44 2.0"]),
+                (format!("time > {} AND device < 9", after(start, 43)), &["4 44 10.0", "5 45 10.0", "8 44 2.0"]),
+                (format!("time > {}", after(start, 45)), &[]),
+            ] {
+                assert_eq!(reads_index(&s, &sql(&filter)).await, one == "rn = 1");
+                let found = answer(&s, &sql(&filter)).await.unwrap();
+                let rows: Vec<_> = found.lines().filter_map(|l| l.strip_prefix("| ")).skip(1).collect();
+                let rows: Vec<_> = rows.iter().map(|row| row.trim_end_matches(['|', ' '])).collect();
+                assert_eq!(rows, expected, "{one}, {filter}");
+            }
+        }
+    }
+
+    /// Another table with devices, two of them twice, one that has no rows, and times.
+    fn list_of_devices(s: &Session) {
+        crate::testing::memory_table(s, "list", batch(&[(T0, 1, 1.0), (T0, 3, 2.0), (T0, 3, 3.0), (T0, 7, 4.0)]));
+    }
+
+    /// For each form, `@R` is the table, and `@N` the condition on the row number. The rows are those of a scan.
+    #[tokio::test]
+    async fn the_newest_rows_of_some_series_come_from_the_index() {
+        let (lake, start) = lake_with_late_rows().await;
+        let ago = after(start, 42);
+        // A list of devices with a time and an index of its own.
+        let devices = lake.create_table("iot.devices", &schema(), opts()).await.unwrap();
+        devices.append(&[batch(&[(T0, 2, 1.0), (T0, 5, 2.0), (T0 + 1, 5, 3.0)])], no_maintenance()).await.unwrap();
+        let s = Session::new(lake);
+        list_of_devices(&s);
+        let numbered = |from: &str, by: &str, order: &str| {
+            format!(
+                "SELECT device, time, value FROM (SELECT r.device, r.time, r.value, \
+                 ROW_NUMBER() OVER (PARTITION BY {by} ORDER BY {order}) AS rn FROM {from}) WHERE @N ORDER BY 1, 2, 3"
+            )
+        };
+        let by_device = |from: &str| numbered(from, "r.device", "r.time DESC");
+        let joined = "iot.r JOIN memory.t.list l ON r.device = l.device";
+        let forms = [
+            (by_device("iot.r WHERE device = 3"), true),
+            (by_device("iot.r WHERE device IN (0, 2, 7)"), true),
+            (
+                by_device(
+                    "iot.r WHERE device IN (0, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22)",
+                ),
+                true,
+            ),
+            (by_device("iot.r WHERE device BETWEEN 1 AND 4 OR device % 5 = 0"), true),
+            (by_device(&format!("iot.r WHERE time >= {ago}")), true),
+            (by_device(&format!("iot.r WHERE {ago} < time AND device IN (1, 2, 5)")), true),
+            (by_device("iot.r WHERE time >= now() - INTERVAL '30 days'"), true),
+            (by_device("iot.r WHERE device IN (SELECT device FROM memory.t.list)"), true),
+            (by_device("iot.r WHERE device NOT IN (SELECT device FROM memory.t.list)"), true),
+            (by_device("iot.r WHERE EXISTS (SELECT 1 FROM memory.t.list l WHERE l.device = r.device)"), true),
+            (by_device(joined), true),
+            (by_device("memory.t.list l JOIN iot.r ON r.device = l.device AND r.time >= l.time"), true),
+            (by_device("iot.devices l JOIN iot.r ON r.device = l.device"), true),
+            (by_device("iot.r JOIN iot.devices l ON r.device = l.device AND r.time > l.time"), true),
+            (numbered(joined, "l.device", "r.time DESC"), true),
+            (numbered(joined, "l.device, l.value", "r.time DESC"), true),
+            (numbered("iot.r WHERE device < 4", "r.device", "r.time DESC, r._ingest_ts DESC, r.value"), true),
+            (by_device("(SELECT device, time, value FROM iot.r WHERE device > 1) r WHERE r.device < 5"), true),
+            // The newest row that meets the condition can be an older one of the series.
+            (by_device("iot.r WHERE value < 700"), false),
+            (by_device(&format!("iot.r WHERE time < {ago}")), false),
+            (by_device(&format!("iot.r WHERE time >= {ago} AND time < now()")), false),
+            (by_device(&format!("iot.r WHERE time >= {ago} OR device = 1")), false),
+            (by_device("iot.r WHERE device = 1 OR value < 700"), false),
+            (by_device("iot.r JOIN memory.t.list l ON r.device = l.device AND r.value < l.value * 300"), false),
+            (by_device("iot.r JOIN memory.t.list l ON r.device = CAST(l.value AS INT) AND r.value > 700"), false),
+            (
+                by_device(&format!(
+                    "iot.r WHERE NOT EXISTS \
+                     (SELECT 1 FROM memory.t.list l WHERE l.device = r.device AND r.time > {ago})"
+                )),
+                false,
+            ),
+            (numbered("iot.r WHERE device < 4", "r.device, r.value", "r.time DESC"), false),
+            (numbered("iot.r WHERE device < 4", "r.device", "r.value DESC"), false),
+            (numbered(joined, "l.value", "r.time DESC, r.device"), false),
+        ];
+        for (sql, from_index) in forms {
+            let by_index = sql.replace("@N", "rn = 1");
+            assert_eq!(reads_index(&s, &by_index).await, from_index, "{by_index}");
+            let by_scan = sql.replace("@N", "rn < 2");
+            assert!(!reads_index(&s, &by_scan).await, "{by_scan}");
+            assert_eq!(answer(&s, &by_index).await.unwrap(), answer(&s, &by_scan).await.unwrap(), "{by_index}");
+        }
+    }
+
+    /// The same for the newest row of some series together. A second column to sort by keeps the scan.
+    #[tokio::test]
+    async fn the_newest_row_of_some_series_comes_from_the_index() {
+        let (lake, start) = lake_with_late_rows().await;
+        let ago = after(start, 42);
+        // A list of devices with a time and an index of its own.
+        let devices = lake.create_table("iot.devices", &schema(), opts()).await.unwrap();
+        devices.append(&[batch(&[(T0, 2, 1.0), (T0, 5, 2.0), (T0 + 1, 5, 3.0)])], no_maintenance()).await.unwrap();
+        let s = Session::new(lake);
+        list_of_devices(&s);
+        let forms = [
+            ("iot.r WHERE device IN (0, 2, 7)".to_string(), true),
+            (format!("iot.r WHERE device = 1 AND time >= {ago}"), true),
+            ("iot.r WHERE device = 7".into(), true),
+            ("iot.r WHERE time >= now()".into(), true),
+            ("iot.r WHERE device IN (SELECT device FROM memory.t.list)".into(), true),
+            ("iot.r JOIN memory.t.list l ON r.device = l.device".into(), true),
+            (format!("iot.r WHERE device = 1 AND time < {ago}"), false),
+            ("iot.r WHERE device = 1 AND value < 700".into(), false),
+        ];
+        for (from, from_index) in forms {
+            let by_index = format!("SELECT r.time FROM {from} ORDER BY r.time DESC LIMIT 1");
+            assert_eq!(reads_index(&s, &by_index).await, from_index, "{by_index}");
+            let by_scan = format!("SELECT max(r.time) AS time FROM {from} HAVING max(r.time) IS NOT NULL");
+            assert_eq!(answer(&s, &by_index).await.unwrap(), answer(&s, &by_scan).await.unwrap(), "{by_index}");
         }
     }
 

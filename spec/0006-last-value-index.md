@@ -3,15 +3,15 @@ number: 6
 title: Last-value index
 area: Tables and storage
 status: in-progress
-updated: 2026-12-25
+updated: 2026-12-26
 versions: [0.1.0, 0.5.0, unreleased]
 related: [4, 7, 12, 19, 21]
-issues: [19, 57, 119, 120, 288, 290, 361, 366, 481, 555]
+issues: [19, 57, 119, 120, 288, 290, 361, 366, 481, 555, 618]
 ---
 
 # 6. Last-value index
 
-**In progress** · updated 2026-12-25 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
+**In progress** · updated 2026-12-26 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 4](0004-table-contract.md), [spec 7](0007-table-head.md), [spec 12](0012-late-data-and-dedup.md), [spec 19](0019-compaction.md), [spec 21](0021-reader.md)
 
 ## Summary
@@ -88,8 +88,19 @@ hundreds of thousands of series; making its cost per commit independent of the s
   wrong index counts ([spec 19](0019-compaction.md) has the like for compaction). A mark that says that an index is by
   this key and these columns comes with #57.
 - **Reads:** the Timelake reader rewrites latest-row queries (`ROW_NUMBER() … = 1`, `ORDER BY time DESC LIMIT 1` per
-  series, `timelake latest`) onto the index. v0: 12 requests instead of 1,700–3,600 on S3; with the head, a cold
+  series, `timelake latest`) onto the index, also for some of the series (#618, below). v0: 12 requests instead of 1,700–3,600 on S3; with the head, a cold
   `latest` takes one round trip.
+- **The newest rows of some series (#618).** The index can stand in for the table wherever a query needs only the newest
+  row of each series, and what is between leaves that row out only together with all others of its series. So these may
+  be there: filters and join conditions on the series key and on values of other tables, inner, semi, and anti joins by
+  them, and a lower bound for the time, except in an anti join, which keeps the rows that don't meet it. The rule
+  (`query/rewrite.rs`) follows each column from the scan up through projections, aliases, and joins, and gives up at
+  anything else. The filters are then applied to the rows of the index, a scan in memory. If a join can have a row more
+  than once, the window stays above it, to pick one. Before, any filter in the subquery led to a scan that grows with the
+  table.
+  Aggregates with the same meaning (`last_value`, `last`, or `max(time)` per series, `DISTINCT ON`) still scan. They read
+  the data files so far, and must not lose the series that an older Timelake left out of an index, so they wait for the mark that says that it is complete (#57,
+  #290). An upper bound for the time needs older rows (#72).
 - **Scale** (measured 2026-10-18, [the milestone "Millions of series"](milestones/millions-of-series.md)): 1.8 MB and
   0.15 s of a 4.5 s commit at 400k series, 3.4 s at 10M in memory. After the merge, what remains (~80 ms at 1M series)
   is encoding the whole index, about 1.5 s a commit at 10M series. Options: index deltas per commit, merged by readers
@@ -110,6 +121,7 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - [#288](https://github.com/polythings/timelake/issues/288) Last-value index: fit fields added inside a struct column by another engine
 - [#290](https://github.com/polythings/timelake/issues/290) Last-value index: rebuild it in tables that lost series to retention
 - [#481](https://github.com/polythings/timelake/issues/481) Maintenance: build the last-value index again after another engine's commit
+- [#618](https://github.com/polythings/timelake/issues/618) Query: the newest row of some series doesn't use the last-value index
 - [#361](https://github.com/polythings/timelake/issues/361) An index that timelake upgrade built isn't sorted, so latest gives a series twice after an append
 
 ## History
@@ -128,3 +140,4 @@ hundreds of thousands of series; making its cost per commit independent of the s
   had only the rows from then on.
 - 2026-12-25: appends and queries go on without an index that another program deleted (#555), and `maintain` builds one
   that is missing (#481).
+- 2026-12-26: queries for the newest rows of some series, or of those with rows since some time, read it too (#618).

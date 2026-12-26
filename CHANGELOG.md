@@ -843,6 +843,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   seconds instead of 12. The median rises if there are more commits than the table takes, since each waits for its turn: from
   0.1 seconds to 0.7 with those 8, and from 0.9 to 2.7 with 32 writers that each append once a second. Nothing changes
   with one writer per process. The new storage option `timelake_commit_queue=off` turns the queue off.
+- The newest rows of some series come from the last-value index, as those of all series do, and no longer from a scan:
+  `ROW_NUMBER() OVER (PARTITION BY <series key> ORDER BY time DESC) = 1` over a table with filters on the series key, a
+  join with a list of series, or a lower bound for the time (`time >= now() - INTERVAL '2 hours'`). The same for
+  `ORDER BY time DESC LIMIT 1` with a join or a lower bound (#618).
 - With several writers on a table, one append does the maintenance that is due. Before, each writer merged the same files
   at the same time, and one of the merges could be committed. If the append whose turn it is fails or its process ends,
   another one takes over after 16 appends or 10 minutes. Nothing changes with one writer. On S3 with 8 writers that
