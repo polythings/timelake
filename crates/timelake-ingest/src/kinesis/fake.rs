@@ -28,6 +28,13 @@ pub(super) struct Faults {
     pub old_list: f64,
 }
 
+/// Which calls the permissions of a process lack.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Denied {
+    pub describe: bool,
+    pub list: bool,
+}
+
 #[derive(Debug)]
 pub(super) struct FakeStream {
     clock: Clock,
@@ -37,7 +44,8 @@ pub(super) struct FakeStream {
 #[derive(Debug)]
 struct State {
     id: String,
-    created_at: i64,
+    /// When each stream was made that had this name (ms), of which the last one is there.
+    created: Vec<i64>,
     retention: Duration,
     /// What had arrived before this time was deleted before the retention was changed, and stays so.
     deleted: i64,
@@ -47,9 +55,13 @@ struct State {
     list_age: i64,
     /// The shard into which nobody may get a pointer.
     refused: Option<String>,
+    /// The calls that nobody may make.
+    denied: Denied,
     /// Whether the stream is deleted, and there isn't another one yet.
     is_deleted: bool,
     shards: Vec<FakeShard>,
+    /// The shards of the streams that were there before.
+    before: Vec<Vec<FakeShard>>,
     /// The last sequence number, and one before the first.
     sequence: u128,
     begins: u128,
@@ -83,6 +95,10 @@ impl State {
         shard.shard.hashes.unwrap()
     }
 
+    fn created_at(&self) -> i64 {
+        *self.created.last().unwrap()
+    }
+
     fn kept_since(&self, now: i64) -> i64 {
         self.deleted.max(now - millis(self.retention))
     }
@@ -97,14 +113,16 @@ impl FakeStream {
         let now = clock.now();
         let mut state = State {
             id: format!("arn/{now}"),
-            created_at: now,
+            created: vec![now],
             retention,
             deleted: i64::MIN,
             shortest: retention,
             refused: None,
+            denied: Denied::default(),
             is_deleted: false,
             list_age: 5_000,
             shards: vec![],
+            before: vec![],
             // Of different lengths, since they are numbers and no texts.
             sequence: 97,
             begins: 97,
@@ -148,6 +166,11 @@ impl FakeStream {
         self.lock().refused = shard.map(Into::into);
     }
 
+    /// Allows nobody to make these calls.
+    pub(super) fn deny(&self, denied: Denied) {
+        self.lock().denied = denied;
+    }
+
     /// Deletes the stream.
     pub(super) fn delete(&self) {
         self.lock().is_deleted = true;
@@ -160,13 +183,23 @@ impl FakeStream {
         let shards = state.shards.iter().filter(|s| s.closed_at.is_none()).map(|s| s.shard.hashes.unwrap());
         let shards: Vec<_> = shards.collect();
         state.id = format!("{} again", state.id);
-        state.created_at = now;
+        state.created.push(now);
         state.sequence += 1;
         (state.is_deleted, state.begins) = (false, state.sequence);
-        state.shards.clear();
+        let before = std::mem::take(&mut state.shards);
+        state.before.push(before);
         for hashes in shards {
             state.open(hashes, vec![], now);
         }
+    }
+
+    pub(super) fn id(&self) -> String {
+        self.lock().id.clone()
+    }
+
+    /// When each stream was made that had this name (ms), of which the last one is there.
+    pub(super) fn created(&self) -> Vec<i64> {
+        self.lock().created.clone()
     }
 
     /// The time (ms) before which everything is deleted.
@@ -174,12 +207,13 @@ impl FakeStream {
         self.lock().kept_since(self.clock.now())
     }
 
-    /// Whether `shard` is `other`, or was made from it.
-    pub(super) fn comes_from(&self, shard: &str, other: &str) -> bool {
+    /// Whether `shard` is `other`, or was made from it, in the stream that was made at `created_at` (ms).
+    pub(super) fn comes_from(&self, created_at: i64, shard: &str, other: &str) -> bool {
         let state = self.lock();
         let mut before = vec![shard.to_string()];
+        let stream = state.created.iter().position(|at| *at == created_at).unwrap();
         // Each is listed after those that it was made from.
-        for shard in state.shards.iter().rev() {
+        for shard in state.before.get(stream).unwrap_or(&state.shards).iter().rev() {
             if before.contains(&shard.shard.id) {
                 before.extend(shard.shard.parents.clone());
             }
@@ -261,12 +295,15 @@ impl FakeStream {
         if state.is_deleted {
             return Err(Problem::Other("DescribeStreamSummary: ResourceNotFoundException (HTTP 400)".into()));
         }
+        if state.denied.describe {
+            return Err(Problem::Other("DescribeStreamSummary: AccessDeniedException (HTTP 400)".into()));
+        }
         if state.fails(chance) {
             return Err(Problem::Other("an error of the service".into()));
         }
         Ok(Description {
             id: state.id.clone(),
-            created_at: state.created_at,
+            created_at: state.created_at(),
             retention: state.retention,
             shortest_retention: state.shortest,
         })
@@ -279,6 +316,9 @@ impl FakeStream {
         state.lists += 1;
         if state.is_deleted {
             return Err(Problem::Other("ListShards: ResourceNotFoundException (HTTP 400)".into()));
+        }
+        if state.denied.list {
+            return Err(Problem::Other("ListShards: AccessDeniedException (HTTP 400)".into()));
         }
         if state.fails(other) {
             return Err(Problem::Other("an error of the service".into()));
@@ -313,7 +353,7 @@ impl FakeStream {
         }
         let chance = state.faults.expired;
         let made = if state.fails(chance) { now - 2 * POINTER } else { now };
-        Ok(format!("{made} {} {shard} {}", state.created_at, serde_json::to_string(from).unwrap()))
+        Ok(format!("{made} {} {shard} {}", state.created_at(), serde_json::to_string(from).unwrap()))
     }
 
     pub(super) fn read(&self, pointer: &str) -> Result<Read, Problem> {
@@ -328,7 +368,7 @@ impl FakeStream {
         if state.is_deleted {
             return Err(Problem::NoShard);
         }
-        if of.parse::<i64>().unwrap() != state.created_at {
+        if of.parse::<i64>().unwrap() != state.created_at() {
             return Err(Problem::Other("GetRecords: InvalidArgumentException of another stream (HTTP 400)".into()));
         }
         if state.fails(busy) {

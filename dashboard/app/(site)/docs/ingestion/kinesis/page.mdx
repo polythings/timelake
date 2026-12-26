@@ -135,7 +135,7 @@ The files belong to the names of the pipeline and the input, and to the table. I
 
 ### A stream that is created again
 
-A stream that was deleted and created again under its name is another stream, which the input tells by the time of its creation. What was read of the first one is still stored, and the new one is read from its beginning. What nobody had read of the first one is lost, and is [reported](#records-that-were-lost) once for the whole stream, since nobody can know what that was. With `on_gap: stop`, the pipeline stops there.
+A stream that was deleted and created again under its name is another stream, which the input tells by the time of its creation. What was read of the first one is still stored, and the new one is read from its beginning. What nobody had read of the first one is lost, and is [reported](#records-that-were-lost) once for the whole stream, since nobody can know what that was. If the pipeline hadn’t found any shard of it, for example because it may not list them, that is everything since the stream was created. If the stream is created again once more before the report is stored, the same loss can be reported twice. With `on_gap: stop`, the pipeline stops there.
 
 ### Where it begins
 

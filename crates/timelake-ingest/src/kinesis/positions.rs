@@ -148,6 +148,8 @@ struct File {
     format: u32,
     /// The id of the stream, since the input can be given another one.
     stream: String,
+    /// When that was made (ms). What it got since then is lost with it if nobody has read any of its shards.
+    made_at: i64,
     /// The process that reads. `None` if it has given up.
     reader: Option<String>,
     /// Where the shards began that were there when the stream was read for the first time.
@@ -162,12 +164,12 @@ impl File {
     /// again, whether it has reached the table or not.
     fn next(self, described: &Described) -> Self {
         let (made_at, kept) = (described.stream.created_at, Kept::of_the_next(described));
-        let State { shards, kept: known, batches, batch, lacks_shards } = self.state;
+        let State { shards, batches, batch, lacks_shards, .. } = self.state;
         let mut state = State { batches, ..State::new(kept) };
         let (begins, start) = match self.start {
             From::Time(begins) if begins > made_at => (begins, self.start),
             From::Time(begins) => (begins, From::Oldest),
-            _ => (known.since, From::Oldest),
+            _ => (self.made_at, From::Oldest),
         };
         let unread = shards.values().filter(|position| lacks_shards || !position.ended);
         let from = unread.map(Position::read_until).min().unwrap_or(begins);
@@ -177,7 +179,7 @@ impl File {
             let Name { id, number } = state.name();
             state.batch = Some(Pending { id, number, shards: Shards::new(), gaps });
         }
-        Self { stream: described.stream.id.clone(), reader: None, start, state, ..self }
+        Self { stream: described.stream.id.clone(), made_at, reader: None, start, state, ..self }
     }
 }
 
@@ -323,7 +325,8 @@ impl Journal {
         let from = kept.since.saturating_add(millis(BEGIN));
         let is_late = self.start == From::Oldest && from > stream.created_at;
         let start = if is_late { From::Time(from) } else { self.start.clone() };
-        File { format: FORMAT, stream: stream.id.clone(), reader: None, start, state: State::new(kept) }
+        let (made_at, state) = (stream.created_at, State::new(kept));
+        File { format: FORMAT, stream: stream.id.clone(), made_at, reader: None, start, state }
     }
 
     /// The file `version`, if it is there.
@@ -453,14 +456,17 @@ mod tests {
         let held = waits(&first, "s").await;
         let position = Position::new(From::After("7".into()), 50_000, 0);
         let shards = Shards::from([("shard".into(), position)]);
-        let batch = Pending { id: "8".into(), number: 8, shards: shards.clone(), gaps: vec![] };
+        let gaps = vec![Gap::whole(10_000, 20_000)];
+        let batch = Pending { id: "8".into(), number: 8, shards: shards.clone(), gaps: gaps.clone() };
         let state = State { shards, batches: 8, batch: Some(batch), ..held.state().clone() };
         first.give_up(&held, state.clone()).await.unwrap();
         assert_eq!(waits(&first, "s").await.state().shards, state.shards);
-        // Nobody can read the batch again that was on its way, and what comes before it may not be in the table.
+        // Nobody can read the batch again that was on its way, and what comes before it may not be in the table, nor
+        // what the batch says is missing.
         let state = waits(&second, "s again").await.file.state;
         assert_eq!((state.shards, state.batches), (Shards::new(), 9));
         let batch = state.batch.unwrap();
-        assert_eq!((batch.number, batch.shards, batch.gaps), (9, Shards::new(), vec![Gap::whole(40_000, 100_000)]));
+        let gaps = [gaps, vec![Gap::whole(40_000, 100_000)]].concat();
+        assert_eq!((batch.number, batch.shards, batch.gaps), (9, Shards::new(), gaps));
     }
 }

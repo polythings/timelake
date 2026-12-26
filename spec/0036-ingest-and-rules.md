@@ -212,13 +212,16 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     that is older than 24 hours, the shortest time there is. Then it is asked for a record that was read before: the
     last one of the shard, or of another one, since it deletes by age. If it still has that one, nothing after it is
     missing. If it doesn't, records *may* be lost, which is a gap, too.
-  - **A stream that is deleted and created again** is another one, known by the time of its creation. Kinesis refuses the
-    sequence numbers and the pointers of the first one, but has a place for every time, in shards of the same names. So
-    each new pointer is followed by a look at the stream, or records of the second one would count as those of the
+  - **A stream that is deleted and created again** is another one, known by the time of its creation. Kinesis refuses
+    the sequence numbers and the pointers of the first one, but has a place for every time, in shards of the same names.
+    So each new pointer is followed by a look at the stream, or records of the second one would count as those of the
     first, and would be there twice. A refused call asks for the list of shards, which finds the other stream: at once
     the first time, and then after waits that grow to 30 s. The first batch of the new stream has no records and says
     what is lost of the one before: all that arrived between the last read and the new stream's creation, with the batch
-    that was on its way. The numbers of the batches go on, as the table is the same. The new stream is read from its
+    that was on its way. If nobody had found a shard of the stream before, that begins with its creation, which is in
+    the files: what it has deleted since then says nothing of what was in it. That batch can be replaced in the same way
+    before it is stored, or before anybody knows that it was. The next one has its gaps, too, so a loss can be reported
+    twice, but not left out. The numbers of the batches go on, as the table is the same. The new stream is read from its
     beginning also with `start: newest`, which is the time of the first process, and what it has deleted by then is a
     gap like any other.
   - **A gap covers too much rather than too little.** Where nobody saw when a loss began or ended, its report has the
