@@ -122,6 +122,20 @@ def test_creates_tables(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse
     duck.execute("DROP SCHEMA lake.lab")
 
 
+def test_a_created_table_rounds_what_timelake_writes(
+    duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Warehouse
+) -> None:
+    """The setting is for Timelake's writers. DuckDB rounds the double times 100, which is 100.49999999999999."""
+    attach(duck, catalog)
+    settings = "'timelake.time-column' = 'time', 'timelake.round-decimals' = 'true'"
+    duck.execute(f"CREATE TABLE lake.iot.prices (time TIMESTAMPTZ, price DECIMAL(10,2)) WITH ({settings})")
+    duck.execute("INSERT INTO lake.iot.prices VALUES (TIMESTAMPTZ '2026-01-01 00:00:00+00', 1.005::DOUBLE)")
+    warehouse.append("iot.prices", "time,price\n2026-01-01T00:01:00Z,1.005\n")
+    query = "SELECT price FROM iot.prices ORDER BY time"
+    assert warehouse.rows(query) == [("1.00",), ("1.01",)]
+    assert text(duck.execute(query.replace("iot.", "lake.iot.")).fetchall()) == [("1.00",), ("1.01",)]
+
+
 def test_a_create_that_is_rolled_back(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Warehouse) -> None:
     attach(duck, catalog)
     for end in ("ROLLBACK", "COMMIT"):

@@ -90,6 +90,7 @@ missing.
 | 33 | [Whole numbers are written with a dictionary or as differences, whichever is smaller](0033-whole-numbers-dictionary-or-delta.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 34 | [ALP for doubles waits until DuckDB can read it](0034-alp-waits.md) | Put off | 2026-12-26 | Medium | In the repository |
 | 35 | [Row groups keep 1,048,576 rows, however many series they hold](0035-row-groups-of-a-million-rows.md) | Accepted | 2026-12-26 | Medium | In the repository |
+| 36 | [Declared rounding is a decimal column that rounds what it gets, and only if the table asks for it](0036-rounding-in-decimal-columns.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 37 | [The version hint only goes up](0037-hint-only-goes-up.md) | Accepted | 2026-12-26 | High | None |
 
 <!-- decisions:end -->

@@ -191,6 +191,7 @@ fn render(stats: &Stats) -> String {
         ("rows_total", "counter", "Rows committed to the output table.", stats.rows),
         ("rejected_records_total", "counter", "Records written to the dead-letter table.", stats.rejected),
         ("ignored_records_total", "counter", "Records left out because no field has a column.", stats.ignored),
+        ("rounded_values_total", "counter", "Values rounded to the decimals of their column.", stats.rounded),
         ("duplicate_batches_total", "counter", "Batches that were in the table already.", stats.duplicates),
         ("commits_total", "counter", "Commits of rows to the output table.", stats.commits),
         ("events_total", "counter", "Events of rules written to the events table.", stats.events),

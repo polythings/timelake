@@ -149,6 +149,7 @@ class _AppendResult(TypedDict):
     rows: int
     files: int
     bytes: int
+    rounded: int
     version: int
     commit_ms: float
     attempts: int
@@ -164,6 +165,7 @@ class AppendResult(_AppendResult, total=False):
     ``Table.maintain()`` later instead of retrying the append). Both are there when only the refresh of a rollup
     failed: ``maintenance`` says what the rest of the run did. ``version`` is the append's when maintenance failed, also
     if a part of it committed. A skipped duplicate batch reports 0 rows, files and bytes with ``duplicate`` set.
+    ``rounded`` is how many values were rounded to the decimals of their column, with the setting ``round-decimals``.
     ``index_deleted`` says that another program had deleted the table's last-value index, so queries for the newest rows
     read the data files until ``Table.maintain()`` has built one. Later appends don't report it again.
     """

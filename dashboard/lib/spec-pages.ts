@@ -107,5 +107,6 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0033-whole-numbers-dictionary-or-delta": () => import("@spec/decisions/0033-whole-numbers-dictionary-or-delta.md"),
   "0034-alp-waits": () => import("@spec/decisions/0034-alp-waits.md"),
   "0035-row-groups-of-a-million-rows": () => import("@spec/decisions/0035-row-groups-of-a-million-rows.md"),
+  "0036-rounding-in-decimal-columns": () => import("@spec/decisions/0036-rounding-in-decimal-columns.md"),
   "0037-hint-only-goes-up": () => import("@spec/decisions/0037-hint-only-goes-up.md"),
 }

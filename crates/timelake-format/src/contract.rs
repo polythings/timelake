@@ -285,6 +285,8 @@ pub struct Contract {
     pub float_encoding: FloatEncoding,
     /// How data files encode integer, decimal, and timestamp columns.
     pub integer_encoding: IntegerEncoding,
+    /// Whether numbers with more decimals than their column are rounded, instead of refused.
+    pub round_decimals: bool,
     /// Iceberg's `write.parquet.compression-codec` and `-level` (ZSTD 3 when unset). Iceberg's own
     /// properties, which other engines set too: an invalid one fails writes, never reads.
     pub compression: std::result::Result<Compression, CompressionError>,
@@ -373,6 +375,7 @@ impl Contract {
                 .transpose()?,
             float_encoding: p.choice(property::FLOAT_ENCODING, FloatEncoding::Dictionary)?,
             integer_encoding: p.choice(property::INTEGER_ENCODING, IntegerEncoding::DictionaryOrDelta)?,
+            round_decimals: p.flag(property::ROUND_DECIMALS, false)?,
             compression: Compression::parse(p.get(property::COMPRESSION_CODEC), p.get(property::COMPRESSION_LEVEL)),
         })
     }
@@ -830,6 +833,7 @@ mod tests {
             (WINDOW_SERIES_ORDER, "yes"),
             (FLOAT_ENCODING, "plain"),
             (INTEGER_ENCODING, "plain"),
+            (ROUND_DECIMALS, "half-even"),
             (COMPACT_COLD_AFTER, "never"),
         ] {
             assert!(Contract::from_properties(&props(&[kv])).is_err(), "{kv:?}");

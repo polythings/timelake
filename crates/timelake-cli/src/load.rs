@@ -10,6 +10,7 @@ use timelake::arrow::array::{Array, ArrayRef, RecordBatch, StringArray};
 use timelake::arrow::compute::concat_batches;
 use timelake::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use timelake::datafusion::prelude::SessionContext;
+use timelake::rounding::{self, Rounded};
 use timelake::text::{Misfit, is_read_as, parse};
 use timelake::{
     AppendOptions, AppendResult, BatchId, Chunk, Contract, Error, INDEX_DELETED, Lake, MaintainReport, Table,
@@ -214,7 +215,7 @@ pub(crate) async fn load_files(destination: Destination<'_>, paths: &[String], a
 /// Makes the table's types of the text of CSV files.
 struct Converter {
     schema: SchemaRef,
-    series_key: Vec<String>,
+    contract: Contract,
     /// The types of the columns are only guessed.
     is_guessed: bool,
 }
@@ -224,13 +225,15 @@ struct Converted {
     batch: RecordBatch,
     /// The columns that lose the zeros at the start of a number, each with the message about the first one.
     without_zeros: Vec<(String, String)>,
+    /// How many numbers were rounded.
+    rounded: u64,
 }
 
 impl Converter {
     /// `rows` of the `file` came before the `batch`.
     fn convert(&self, file: &str, rows: usize, batch: &RecordBatch) -> Result<Converted> {
         let mut columns: Vec<(String, ArrayRef, bool)> = vec![];
-        let mut without_zeros = vec![];
+        let (mut without_zeros, mut rounded) = (vec![], 0);
         for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
             let name = field.name();
             let Some((_, to)) = self.schema.column_with_name(name) else {
@@ -245,7 +248,16 @@ impl Converter {
             {
                 bail!(misfit(row, &unlike_guess(to.data_type())));
             }
-            let parsed = if is_read_as(to.data_type()) {
+            let parsed = if rounding::is_rounded(&self.contract, name, to.data_type()) {
+                let texts: ArrayRef = Arc::new(values.clone());
+                let decimals = rounding::round(&texts, to.data_type())?.map_err(|Misfit(row)| {
+                    anyhow!(misfit(row, &format!("can't be rounded to {}, the table's type", to.data_type())))
+                })?;
+                decimals.map_or(texts, |Rounded { column, changed }| {
+                    rounded += changed;
+                    column
+                })
+            } else if is_read_as(to.data_type()) {
                 parse(&values, to.data_type())?.map_err(|Misfit(row)| {
                     let changed =
                         || format!("can't be stored as {}, the table's type, without changing it", to.data_type());
@@ -257,7 +269,7 @@ impl Converter {
             if to.data_type().is_numeric()
                 && let Some(row) = first(&values, text::begins_with_zero)
             {
-                if self.series_key.contains(name) {
+                if self.contract.series_key.contains(name) {
                     bail!(misfit(
                         row,
                         "would lose its zeros, since the table has this part of the series key as a number",
@@ -268,7 +280,7 @@ impl Converter {
             }
             columns.push((name.clone(), parsed, true));
         }
-        Ok(Converted { batch: RecordBatch::try_from_iter_with_nullable(columns)?, without_zeros })
+        Ok(Converted { batch: RecordBatch::try_from_iter_with_nullable(columns)?, without_zeros, rounded })
     }
 }
 
@@ -292,6 +304,8 @@ struct Loader<'a> {
     started: Instant,
     pending: Vec<RecordBatch>,
     pending_rows: usize,
+    /// How many values were rounded to the decimals of their column.
+    rounded: u64,
     /// The rows of the load in earlier commits.
     earlier_rows: usize,
     /// How many files the rows so far are from, their size, and the last one's name.
@@ -310,11 +324,8 @@ struct Loader<'a> {
 impl<'a> Loader<'a> {
     fn new(destination: Destination<'a>, args: &'a LoadArgs) -> Result<Self> {
         let (schema, contract) = destination.shape()?;
-        let converter = Converter {
-            schema: schema.clone(),
-            series_key: contract.series_key.clone(),
-            is_guessed: destination.is_guessed(),
-        };
+        let converter =
+            Converter { schema: schema.clone(), contract: contract.clone(), is_guessed: destination.is_guessed() };
         Ok(Self {
             converter: Arc::new(converter),
             ahead: Limits::default(),
@@ -325,6 +336,7 @@ impl<'a> Loader<'a> {
             started: Instant::now(),
             pending: vec![],
             pending_rows: 0,
+            rounded: 0,
             earlier_rows: 0,
             read: (0, 0, String::new()),
             without_zeros: HashSet::new(),
@@ -355,7 +367,8 @@ impl<'a> Loader<'a> {
         let batches = file.read(ctx).await?.map(move |batch| batch.with_context(|| of.clone())).boxed();
         let convert = move |rows, batch: RecordBatch| converter.convert(&name, rows, &batch);
         let mut batches = Ahead::new(batches, self.ahead, convert);
-        while let Some(Converted { batch, without_zeros }) = batches.next().await? {
+        while let Some(Converted { batch, without_zeros, rounded }) = batches.next().await? {
+            self.rounded += rounded;
             for (column, message) in without_zeros {
                 if self.without_zeros.insert(column) {
                     eprintln!("  {message}");
@@ -367,14 +380,16 @@ impl<'a> Loader<'a> {
     }
 
     /// `batch` with the table's columns. The append adds the insertion time where it is missing.
-    fn fit(&self, batch: &RecordBatch) -> Result<RecordBatch> {
+    fn fit(&mut self, batch: &RecordBatch) -> Result<RecordBatch> {
+        let (batch, rounded) = rounding::round_batch(batch, &self.schema, &self.contract)?;
+        self.rounded += rounded;
         let given = batch.schema();
         let is_ingest_time = |name: &str| self.contract.ingest_time_column.as_deref() == Some(name);
         let fields = self.schema.fields().iter().filter_map(|field| match field.name() {
             name if !is_ingest_time(name) => Some(field.clone()),
             name => given.column_with_name(name).map(|_| Arc::new(field.as_ref().clone().with_nullable(true))),
         });
-        Ok(timelake::align_batch(batch, &Arc::new(Schema::new(fields.collect::<Vec<_>>())))?)
+        Ok(timelake::align_batch(&batch, &Arc::new(Schema::new(fields.collect::<Vec<_>>())))?)
     }
 
     /// Adds rows of `file`, and appends them whenever they are enough for a commit. Each one ends at a multiple of
@@ -492,8 +507,12 @@ impl<'a> Loader<'a> {
             1 => ", skipped 1 duplicate batch".to_owned(),
             n => format!(", skipped {n} duplicate batches"),
         };
+        let rounded = match self.rounded {
+            0 => String::new(),
+            n => format!(", rounded {n} values"),
+        };
         println!(
-            "{}: appended {} rows in {} commits{skipped}, {secs:.2}s ({:.0} rows/s) → v{}",
+            "{}: appended {} rows in {} commits{skipped}{rounded}, {secs:.2}s ({:.0} rows/s) → v{}",
             table.name(),
             self.rows,
             self.commits,

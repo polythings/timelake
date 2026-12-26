@@ -312,6 +312,19 @@
     "issues": [635]
   },
   {
+    "number": 36,
+    "slug": "0036-rounding-in-decimal-columns",
+    "title": "Declared rounding is a decimal column that rounds what it gets, and only if the table asks for it",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "A decimal column that rounds, off by default. A `double` that is only rounded gains 2% until the rounding makes two readings one, while the decimal is smaller at the same precision and sums exactly. Rounding is half away from zero, on the shortest decimal text of the number, once, before anything else sees the row, and with one implementation for all writers. Every append counts the values it changed. NaN, infinity, and numbers with too many digits stay errors. Decimals for each series aren't worth 3%.",
+    "specs": [11],
+    "issues": [609]
+  },
+  {
     "number": 37,
     "slug": "0037-hint-only-goes-up",
     "title": "The version hint only goes up",

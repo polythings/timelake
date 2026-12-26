@@ -31,7 +31,7 @@ const LIMIT: usize = 16 << 20;
 
 fn decoder(yaml: &str) -> Decoder {
     let config: DecodeConfig = yaml_serde::from_str(yaml).unwrap();
-    Decoder::new("test", &config, timelake::parse_schema(SCHEMA).unwrap(), &LimitsConfig::default()).unwrap()
+    Decoder::new("test", &config, timelake::parse_schema(SCHEMA).unwrap(), |_| false, &LimitsConfig::default()).unwrap()
 }
 
 /// Limits with so many bad records.
@@ -254,7 +254,7 @@ fn fields_are_renamed_filled_and_ignored_as_configured() {
     assert_eq!(out.rejected[0].reason, "column \"value\" has two values in the record");
     let config = |yaml: &str| {
         let config: DecodeConfig = yaml_serde::from_str(yaml).unwrap();
-        Decoder::new("in", &config, timelake::parse_schema(SCHEMA).unwrap(), &LimitsConfig::default())
+        Decoder::new("in", &config, timelake::parse_schema(SCHEMA).unwrap(), |_| false, &LimitsConfig::default())
             .unwrap_err()
             .to_string()
     };
@@ -283,7 +283,8 @@ fn rows_take_the_memory_they_need() {
 fn required_columns_need_a_value() {
     let table =
         Schema::new(vec![Field::new("device", DataType::Utf8, false), Field::new("count", DataType::Int64, true)]);
-    let d = Decoder::new("test", &DecodeConfig::default(), Arc::new(table), &LimitsConfig::default()).unwrap();
+    let d =
+        Decoder::new("test", &DecodeConfig::default(), Arc::new(table), |_| false, &LimitsConfig::default()).unwrap();
     let out = json(&d, r#"[{"count": 1}, {"device": null}, {"device": "a"}, {"device": "a", "device": "b"}]"#);
     let reasons: Vec<_> = out.rejected.iter().map(|r| r.reason.as_str()).collect();
     assert_eq!(
@@ -690,7 +691,7 @@ fn run_ends() -> DataType {
 #[test]
 fn rows_that_were_not_told_apart_are_rejected_together() {
     let config: DecodeConfig = yaml_serde::from_str("{}").unwrap();
-    let d = Decoder::new("test", &config, timelake::parse_schema(SCHEMA).unwrap(), &bad(1)).unwrap();
+    let d = Decoder::new("test", &config, timelake::parse_schema(SCHEMA).unwrap(), |_| false, &bad(1)).unwrap();
     // Once 4..6 and 6..8 both failed there are two bad rows, one more than are looked for.
     let counts = Int64Array::from(vec![0, 1, 2, 3, i64::MAX, 5, 6, i64::MAX]);
     let batch = RecordBatch::try_from_iter([("count", Arc::new(counts) as ArrayRef)]).unwrap();
@@ -706,7 +707,7 @@ fn rows_that_were_not_told_apart_are_rejected_together() {
 #[test]
 fn bad_rows_are_counted_over_all_record_batches() {
     let config: DecodeConfig = yaml_serde::from_str("{}").unwrap();
-    let d = Decoder::new("test", &config, timelake::parse_schema(SCHEMA).unwrap(), &bad(2)).unwrap();
+    let d = Decoder::new("test", &config, timelake::parse_schema(SCHEMA).unwrap(), |_| false, &bad(2)).unwrap();
     // One bad row in each. The third one fails as a whole, and the last one has none.
     let batches: Vec<_> = [i64::MAX, i64::MAX, i64::MAX, 4]
         .map(|last| {

@@ -469,6 +469,18 @@
   },
   {
     "default": {
+      "value": "false"
+    },
+    "description": "Round a number that has more decimals than its decimal column, instead of refusing it: half away from zero, on the number as it is written, so 2.675 becomes 2.68 and -2.675 becomes -2.68 in a `decimal(10,2)`. Each append reports how many values that changed. NaN, infinity, and numbers with too many digits before the point are still errors. The series key and decimals inside of structs, lists, and maps are never rounded. Applies to appends from then on.",
+    "kind": "boolean",
+    "levels": ["table"],
+    "name": "round-decimals",
+    "property": "timelake.round-decimals",
+    "since": "0.8.0",
+    "sql": "timelake.round_decimals"
+  },
+  {
+    "default": {
       "derived": "20,000; 8,192 when written from WebAssembly"
     },
     "description": "Rows per Parquet data page in the files written. Smaller pages make compaction from a Worker use less memory (it holds a page per column of each file it merges: 8,192 rows peaked at 77 MiB merging 24 TSBS files, 20,000 at 123 MiB) and page pruning finer, at a few percent more bytes (TSBS: +3.6%) and slower scans below about 8,000 rows.",

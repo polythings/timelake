@@ -16,9 +16,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use timelake::align_batch;
-use timelake::arrow::array::RecordBatch;
+use timelake::arrow::array::{ArrayRef, RecordBatch};
 use timelake::arrow::compute::concat_batches;
-use timelake::arrow::datatypes::SchemaRef;
+use timelake::arrow::datatypes::{Field, SchemaRef};
+use timelake::rounding;
 
 use crate::config::{DecodeConfig, EpochUnit, LimitsConfig, UnknownFields};
 use crate::error::{Error, Result};
@@ -96,6 +97,8 @@ pub(crate) struct Decoded {
     pub rejected: Vec<Rejected>,
     /// Records left out because nothing in them has a column, as `unknown_fields: ignore` wants it.
     pub ignored: usize,
+    /// How many values were rounded to the decimals of their column.
+    pub rounded: u64,
 }
 
 impl Decoded {
@@ -127,13 +130,21 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
-    /// A decoder into `config.schema`, or else into `table`, the columns of the output table.
-    pub(crate) fn new(input: &str, config: &DecodeConfig, table: SchemaRef, limits: &LimitsConfig) -> Result<Self> {
+    /// A decoder into `config.schema`, or else into `table`, the columns of the output table. Numbers for those that
+    /// `rounds` names are rounded.
+    pub(crate) fn new(
+        input: &str,
+        config: &DecodeConfig,
+        table: SchemaRef,
+        rounds: impl Fn(&str) -> bool,
+        limits: &LimitsConfig,
+    ) -> Result<Self> {
         let invalid = |key: &str, why: String| Error::config(format!("input {input:?}: decode.{key}: {why}"));
         let schema: SchemaRef = match &config.schema {
             Some(s) => timelake::parse_schema(s).map_err(|e| invalid("schema", e.to_string()))?,
             None => table,
         };
+        let rounded = schema.fields().iter().map(|f| config.schema.is_none() && rounds(f.name())).collect();
         let mut fields: HashMap<String, usize> =
             schema.fields().iter().enumerate().map(|(i, f)| (f.name().clone(), i)).collect();
         for (from, to) in &config.rename {
@@ -149,7 +160,7 @@ impl Decoder {
             defaults[i] = Some(owned(value));
         }
         let (unknown_fields, time_unit) = (config.unknown_fields, config.time_unit);
-        let layout = Layout { schema, fields: Arc::new(fields), unknown_fields, time_unit, defaults };
+        let layout = Layout { schema, fields: Arc::new(fields), unknown_fields, time_unit, defaults, rounded };
         // The values of `set` are the same in every record: find one that doesn't fit now.
         for c in 0..layout.defaults.len() {
             layout.constant(c, 1).map_err(|why| invalid("set", why))?;
@@ -228,15 +239,17 @@ impl Decoder {
         let mut records =
             Records { rows, nesting: &self.nesting, join_lines: self.join_lines, budget, out, over: None };
         for (position, message) in (first..).zip(messages) {
-            let before = (records.rows.len(), records.out.records.len(), records.out.rejected.len());
+            let before =
+                (records.rows.len(), records.out.records.len(), records.out.rejected.len(), records.out.rounded);
             let time = message.inserted.unwrap_or(received_at);
             let read = self.layout(message).and_then(|layout| records.read(position, &message.payload, &layout, time));
             if let Err(reason) = read {
                 // Some of its records may have been read. That is JSON, so none were joined or ignored.
-                let (rows, fitting, rejected) = before;
+                let (rows, fitting, rejected, rounded) = before;
                 records.rows.leave_out(rows);
                 records.out.records.truncate(fitting);
                 records.out.rejected.truncate(rejected);
+                records.out.rounded = rounded;
                 records.out.rejected.push(Rejected::whole(position, 1, &reason, message.payload.whole(records.budget)));
             }
             if let Some(over) = records.over.take() {
@@ -325,8 +338,9 @@ fn arrow_batch(
     for (range, reason) in failed {
         reject(&batch.slice(range.start, range.len()), place(range.start), &together(range.len(), reason))?;
     }
+    out.rounded += fitting.iter().map(|(_, (_, rounded))| rounded).sum::<u64>();
     out.records.extend(fitting.iter().flat_map(|(range, _)| range.clone().map(place)));
-    out.rows.extend(joined(fitting.into_iter().map(|(_, rows)| rows).collect()));
+    out.rows.extend(joined(fitting.into_iter().map(|(_, (rows, _))| rows).collect()));
     Ok(())
 }
 
@@ -346,10 +360,11 @@ impl Layout {
         columns.into_iter().fold(0, usize::saturating_add)
     }
 
-    /// `batch` with its columns renamed, defaults added and types converted to the input's schema.
-    fn columns(&self, batch: &RecordBatch) -> Result<RecordBatch, String> {
+    /// `batch` with its columns renamed, defaults added and types converted to the input's schema. Also
+    /// how many values were rounded.
+    fn columns(&self, batch: &RecordBatch) -> Result<(RecordBatch, u64), String> {
         let input = batch.schema();
-        let mut columns = vec![None; self.schema.fields().len()];
+        let (mut columns, mut rounded) = (vec![None; self.schema.fields().len()], 0);
         for (i, field) in input.fields().iter().enumerate() {
             match self.fields.get(field.name()) {
                 Some(&c) if columns[c].is_some() => {
@@ -361,8 +376,18 @@ impl Layout {
             }
         }
         for (c, column) in columns.iter_mut().enumerate() {
-            if column.is_none() {
-                *column = self.constant(c, batch.num_rows())?;
+            match column {
+                Some(given) if self.rounded[c] => {
+                    let field = self.schema.field(c);
+                    let (rounded_column, changed) = rounded_to(given, field)?;
+                    (*given, rounded) = (rounded_column, rounded + changed);
+                }
+                Some(_) => {}
+                None => {
+                    if let Some((constant, changed)) = self.constant(c, batch.num_rows())? {
+                        (*column, rounded) = (Some(constant), rounded + changed);
+                    }
+                }
             }
         }
         let named = self.schema.fields().iter().zip(columns);
@@ -371,8 +396,18 @@ impl Layout {
             return Err("none of its columns are the table's".into());
         }
         let renamed = RecordBatch::try_from_iter_with_nullable(named).map_err(|e| e.to_string())?;
-        align_batch(&renamed, &self.schema).map_err(|e| e.to_string())
+        let rows = align_batch(&renamed, &self.schema).map_err(|e| e.to_string())?;
+        Ok((rows, rounded))
     }
+}
+
+/// The numbers of `given` as decimals of `field`, and how many of them were rounded.
+fn rounded_to(given: &ArrayRef, field: &Field) -> Result<(ArrayRef, u64), String> {
+    let rounded = rounding::round(given, field.data_type()).map_err(|e| e.to_string())?;
+    let rounded = rounded.map_err(|_| {
+        format!("column {:?}: a value can't be rounded to {}, the table's type", field.name(), field.data_type())
+    })?;
+    Ok(rounded.map_or_else(|| (given.clone(), 0), |rounded| (rounded.column, rounded.changed)))
 }
 
 /// Builds rows of records that came as text.
@@ -455,7 +490,8 @@ impl Records<'_, '_> {
             return;
         }
         match row.and_then(|row| self.rows.push(&row)) {
-            Ok(()) => {
+            Ok(rounded) => {
+                self.out.rounded += rounded;
                 if records > 1 {
                     self.out.joined.insert(self.out.records.len(), places.collect());
                 }

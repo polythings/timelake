@@ -2,6 +2,7 @@
 //! down while a commit is held at a chosen step: whatever wasn't written then never is.
 
 use std::collections::HashSet;
+use std::panic::Location;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
@@ -75,14 +76,24 @@ fn ndjson(lines: &[String]) -> Batch {
     Payload::Ndjson(lines.join("\n").into()).into()
 }
 
-/// Pushes `batch` and commits it.
-async fn commit(pipeline: &Pipeline, batch: Batch) -> Committed {
-    let receipt = pipeline.push(batch).unwrap();
-    tokio::time::timeout(SOON, pipeline.flush())
-        .await
-        .unwrap_or_else(|_| panic!("the commit doesn't end: {:?}", pipeline.stats()))
-        .unwrap();
-    receipt.committed_within(SOON).await.unwrap()
+/// Pushes `batch` and commits it. If that takes too long or fails, the error names the line that asked for it.
+#[track_caller]
+fn commit(pipeline: &Pipeline, batch: Batch) -> impl Future<Output = Committed> {
+    let asked = Location::caller();
+    async move {
+        let receipt = pipeline.push(batch).unwrap();
+        flushed(pipeline, asked).await.unwrap_or_else(|e| panic!("the flush of {asked}: {e}"));
+        receipt.committed_within(SOON).await.unwrap_or_else(|e| panic!("the batch of {asked}: {e}"))
+    }
+}
+
+/// Commits what `pipeline` holds. If that isn't over [`SOON`], the panic says which line `asked`, how long it waited, and
+/// what the pipeline holds.
+async fn flushed(pipeline: &Pipeline, asked: &Location<'_>) -> Result<(), WaitError> {
+    let since = Instant::now();
+    tokio::time::timeout(SOON, pipeline.flush()).await.unwrap_or_else(|_| {
+        panic!("the commit of {asked} doesn't end, after {:?}: {:?}", since.elapsed(), pipeline.stats())
+    })
 }
 
 /// The first column of a query's only row, over a lake opened anew.
@@ -1025,13 +1036,81 @@ async fn batches_without_rows_are_acknowledged() {
             let done = commit(&pipeline, batch).await;
             assert_eq!(
                 done,
-                Committed { rows: 0, rejected: 0, rejections: vec![], ignored: 0, duplicate: false, bytes: 0 },
+                Committed {
+                    rows: 0,
+                    rejected: 0,
+                    rejections: vec![],
+                    ignored: 0,
+                    rounded: 0,
+                    duplicate: false,
+                    bytes: 0
+                },
                 "{more}"
             );
         }
         assert_eq!((pipeline.stats().commits, pipeline.stats().held_batches), (0, 0));
     }
     assert_eq!(stored(&dir).await, 0);
+}
+
+/// Numbers for a decimal column are rounded as every writer does it (`fixtures/rounding.csv`), however they come: as
+/// numbers or text in JSON, or in Arrow columns, and also after a processor.
+#[tokio::test]
+async fn numbers_are_rounded_to_the_decimals_of_their_column() {
+    let time = |s: usize| format!("2026-01-01T00:00:{s:02}Z");
+    let cases = include_str!("../../../../fixtures/rounding.csv").lines().skip(1);
+    let cases: Vec<[&str; 3]> = cases.map(|line| line.split(',').collect::<Vec<_>>().try_into().unwrap()).collect();
+    let lines = |quote: &str| {
+        let record = |(s, [number, decimals, _]): (usize, &[&str; 3])| {
+            format!("{{\"time\": \"{}\", \"d{decimals}\": {quote}{number}{quote}}}", time(s))
+        };
+        ndjson(&cases.iter().enumerate().map(record).collect::<Vec<_>>())
+    };
+    let arrow = || {
+        let times: Vec<_> = (0..cases.len()).map(|s| i64::try_from(s).unwrap() * 1_000_000).collect();
+        let mut columns = vec![(
+            "time".to_owned(),
+            Arc::new(TimestampMicrosecondArray::from(times).with_timezone("UTC")) as ArrayRef,
+        )];
+        for d in ["0", "1", "2", "3"] {
+            let value = |[number, decimals, _]: &[&str; 3]| (*decimals == d).then(|| number.parse::<f64>().unwrap());
+            columns.push((format!("d{d}"), Arc::new(cases.iter().map(value).collect::<Float64Array>())));
+        }
+        Batch::from(Payload::Arrow(vec![
+            RecordBatch::try_from_iter_with_nullable(columns.into_iter().map(|(name, column)| (name, column, true)))
+                .unwrap(),
+        ]))
+    };
+    let as_doubles = "inputs: [{type: push, name: a, decode: {schema: 'time:timestamptz, d0:double, d1:double, d2:double, d3:double'}}]\n\
+                      processors: [{sql: SELECT * FROM batch}]";
+    let refused = cases.iter().filter(|[.., rounded]| rounded.is_empty()).count();
+    let changed = |[number, _, rounded]: &&[&str; 3]| {
+        !rounded.is_empty() && number.parse::<f64>().unwrap().to_bits() != rounded.parse::<f64>().unwrap().to_bits()
+    };
+    let changed = u64::try_from(cases.iter().filter(changed).count()).unwrap();
+    for (more, batch) in [("", lines("\"")), ("", arrow()), (as_doubles, arrow())] {
+        let dir = TempDir::new().unwrap();
+        let schema = timelake::parse_schema(
+            "time:timestamptz, d0:decimal(18,0), d1:decimal(18,1), d2:decimal(18,2), d3:decimal(18,3)",
+        );
+        let options = TableOptions {
+            time_column: Some("time".into()),
+            properties: [("timelake.round-decimals".to_owned(), "true".to_owned())].into(),
+            ..TableOptions::default()
+        };
+        lake(&dir).create_table("iot.r", &schema.unwrap(), options).await.unwrap();
+        let yaml = format!("name: p\nwarehouse: {}\noutputs: {{table: {{name: iot.r}}}}\n{more}", dir.path().display());
+        let pipeline = Pipeline::open(Config::from_yaml_with(&yaml, |_| None).unwrap()).await.unwrap();
+        let done = commit(&pipeline, batch).await;
+        assert_eq!((done.rejected, done.rows, done.rounded), (refused, cases.len() - refused, changed), "{done:?}");
+        assert_eq!(pipeline.stats().rounded, changed);
+        let sql = "SELECT coalesce(CAST(d0 AS VARCHAR), CAST(d1 AS VARCHAR), CAST(d2 AS VARCHAR), CAST(d3 AS VARCHAR)) \
+                   FROM iot.r ORDER BY time";
+        let stored = Session::new(lake(&dir)).sql(sql).await.unwrap().collect().await.unwrap();
+        let stored = stored.iter().flat_map(|b| b.column(0).as_string_view().iter().flatten());
+        let expected = cases.iter().map(|[.., rounded]| *rounded).filter(|rounded| !rounded.is_empty());
+        assert_eq!(stored.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+    }
 }
 
 /// A configuration that can't work is refused when the pipeline opens, with the reason.

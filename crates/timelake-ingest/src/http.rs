@@ -294,6 +294,7 @@ struct Answer {
     rows: usize,
     rejected: usize,
     ignored: usize,
+    rounded: u64,
     duplicate: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rejections: Vec<AnsweredRejection>,
@@ -312,6 +313,7 @@ impl From<Committed> for Answer {
             rows: done.rows,
             rejected: done.rejected,
             ignored: done.ignored,
+            rounded: done.rounded,
             duplicate: done.duplicate,
             rejections: rejections.collect(),
         }

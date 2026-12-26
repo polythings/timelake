@@ -218,6 +218,8 @@ pub(crate) struct Layout {
     pub time_unit: Option<EpochUnit>,
     /// Values of columns a record doesn't have.
     pub defaults: Vec<Option<Value<'static>>>,
+    /// Whether numbers with more decimals than a column has are rounded, for each column.
+    pub rounded: Vec<bool>,
 }
 
 impl Layout {
@@ -302,16 +304,16 @@ impl Layout {
         Ok(stored.then_some(row))
     }
 
-    /// Column `c`'s default in each of `rows` rows, if it has one.
-    pub(crate) fn constant(&self, c: usize, rows: usize) -> Result<Option<ArrayRef>, String> {
+    /// Column `c`'s default in each of `rows` rows, if it has one, and how many of them were rounded.
+    pub(crate) fn constant(&self, c: usize, rows: usize) -> Result<Option<(ArrayRef, u64)>, String> {
         let Some(value) = &self.defaults[c] else { return Ok(None) };
         let field = self.schema.field(c).clone().with_nullable(true);
-        let alone = Self { schema: Arc::new(Schema::new(vec![field])), ..self.clone() };
-        let mut built = Rows::new(&alone);
+        let alone = Self { schema: Arc::new(Schema::new(vec![field])), rounded: vec![self.rounded[c]], ..self.clone() };
+        let (mut built, mut rounded) = (Rows::new(&alone), 0);
         for _ in 0..rows {
-            built.push(std::slice::from_ref(value))?;
+            rounded += built.push(std::slice::from_ref(value))?;
         }
-        Ok(Some(built.finish().map_err(|e| e.to_string())?.column(0).clone()))
+        Ok(Some((built.finish().map_err(|e| e.to_string())?.column(0).clone(), rounded)))
     }
 }
 
@@ -327,14 +329,17 @@ pub(crate) struct Rows<'l> {
 
 impl<'l> Rows<'l> {
     pub(crate) fn new(layout: &'l Layout) -> Self {
-        let columns = layout.schema.fields().iter().map(|f| Column::new(f.data_type())).collect();
+        let columns = layout.schema.fields().iter().zip(&layout.rounded);
+        let columns = columns.map(|(f, rounds)| Column::new(f.data_type(), *rounds)).collect();
         Self { layout, columns, fits: vec![], width: layout.row_width() }
     }
 
-    /// Adds one record with a value for each column, or says why it doesn't fit.
-    pub(crate) fn push(&mut self, row: &[Value<'_>]) -> Result<(), String> {
+    /// Adds one record with a value for each column, or says why it doesn't fit. How many of its values were rounded.
+    pub(crate) fn push(&mut self, row: &[Value<'_>]) -> Result<u64, String> {
         let mut columns = self.columns.iter_mut().zip(self.layout.schema.fields()).zip(row);
-        let result = columns.try_for_each(|((column, field), value)| column.push(field, value, self.layout.time_unit));
+        let result = columns.try_fold(0, |rounded, ((column, field), value)| {
+            Ok(rounded + u64::from(column.push(field, value, self.layout.time_unit)?))
+        });
         self.fits.push(result.is_ok());
         // Columns without a value for this record, because it is null or an earlier one failed.
         let rows = self.fits.len();
@@ -380,21 +385,31 @@ pub(crate) fn readable(data_type: &DataType) -> bool {
 
 struct Column {
     data_type: DataType,
+    /// Whether a number with more decimals than the column has is rounded.
+    rounds: bool,
     values: Values,
 }
 
 impl Column {
-    fn new(data_type: &DataType) -> Self {
-        Self { data_type: data_type.clone(), values: Values::new(data_type) }
+    fn new(data_type: &DataType, rounds: bool) -> Self {
+        Self { data_type: data_type.clone(), rounds, values: Values::new(data_type) }
     }
 
-    fn push(&mut self, field: &FieldRef, value: &Value<'_>, unit: Option<EpochUnit>) -> Result<(), String> {
+    /// Adds `value`, and says whether it was rounded.
+    fn push(&mut self, field: &FieldRef, value: &Value<'_>, unit: Option<EpochUnit>) -> Result<bool, String> {
         let name = field.name();
         if *value == Value::Null {
             // The padding of a finished record is the null.
-            return if field.is_nullable() { Ok(()) } else { Err(format!("column {name:?} has no value")) };
+            return if field.is_nullable() { Ok(false) } else { Err(format!("column {name:?} has no value")) };
         }
-        self.values.push(&self.data_type, value, unit).map_err(|why| format!("column {name:?}: {value} {why}"))
+        let pushed = match &mut self.values {
+            Values::Decimal(b) if self.rounds => rounded_decimal(value, &self.data_type).map(|(number, is_exact)| {
+                b.append_value(number);
+                !is_exact
+            }),
+            values => values.push(&self.data_type, value, unit).map(|()| false),
+        };
+        pushed.map_err(|why| format!("column {name:?}: {value} {why}"))
     }
 
     fn finish(self) -> Result<ArrayRef, ArrowError> {
@@ -560,6 +575,15 @@ fn decimal(value: &Value<'_>, data_type: &DataType) -> Result<i128, String> {
     }
     validate_decimal_precision(n.value, *precision, *scale).map_err(|_| format!("has more than {precision} digits"))?;
     Ok(n.value)
+}
+
+/// The nearest decimal of the column, and whether it's the number itself.
+fn rounded_decimal(value: &Value<'_>, data_type: &DataType) -> Result<(i128, bool), String> {
+    let DataType::Decimal128(precision, scale) = data_type else { return Err("isn't a decimal column's".into()) };
+    let rounded = timelake::text::rounded(number(value)?, i64::from(*scale));
+    let (number, is_exact) = rounded.ok_or("isn't a number, or has too many digits")?;
+    validate_decimal_precision(number, *precision, *scale).map_err(|_| format!("has more than {precision} digits"))?;
+    Ok((number, is_exact))
 }
 
 fn text<'v>(value: &'v Value<'_>, what: &str) -> Result<&'v str, String> {

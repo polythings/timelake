@@ -130,6 +130,43 @@ test("values are written as they are, or not at all", async () => {
   expect(rows).toEqual([{ time, price: "1.23", n: 2, name: "5" }])
 })
 
+interface RoundingCase {
+  number: string
+  decimals: string
+  rounded: string
+}
+
+// The same cases as in the tests of the Rust crates.
+test("numbers are rounded to the decimals of their column, if the table wants it", async () => {
+  const file = readFileSync(path.join(import.meta.dir, "../../../fixtures/rounding.csv"), "utf8")
+  const cases = file
+    .trim()
+    .split("\n")
+    .slice(1)
+    .map((line): RoundingCase => {
+      const [number = "", decimals = "", rounded = ""] = line.split(",")
+      return { number, decimals, rounded }
+    })
+  const schema = "time:timestamptz,d0:decimal(18,0),d1:decimal(18,1),d2:decimal(18,2),d3:decimal(18,3)"
+  fx.cli("create", "iot.rounded", "--schema", schema, "--time-column", "time", "--prop", "timelake.round-decimals=true")
+  const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.rounded")
+  const fitting = cases.filter((c) => c.rounded)
+  const rows = fitting.flatMap((c, i) => [
+    { time: 2 * i, [`d${c.decimals}`]: Number(c.number) },
+    { time: 2 * i + 1, [`d${c.decimals}`]: c.number },
+  ])
+  const changed = fitting.filter((c) => Number(c.rounded) !== Number(c.number))
+  expect(await writer.append(rows)).toMatchObject({ rows: rows.length, rounded: 2 * changed.length })
+  const values = fx.sql(
+    `SELECT coalesce(CAST(d0 AS VARCHAR), CAST(d1 AS VARCHAR), CAST(d2 AS VARCHAR), CAST(d3 AS VARCHAR)) AS value
+     FROM iot.rounded ORDER BY time`,
+  )
+  expect(values).toEqual(fitting.flatMap((c) => [{ value: c.rounded }, { value: c.rounded }]))
+  for (const c of cases.filter((other) => !other.rounded))
+    for (const value of [Number(c.number), c.number])
+      await expect(writer.append([{ time: 0, [`d${c.decimals}`]: value }])).rejects.toThrow(/can't be rounded/)
+})
+
 test("NaN, infinity, and invalid Dates never become null", async () => {
   const schema = "time:timestamptz,value:double,n:long,price:decimal(10,2),seen:timestamptz"
   fx.cli("create", "iot.nan", "--schema", schema, "--time-column", "time")

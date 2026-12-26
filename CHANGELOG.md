@@ -14,6 +14,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   chunk: int, long, decimal columns of up to 18 digits, and times other than the time column. A number that counts up
   takes almost no space (1.9 → 0.004 bytes a row), and the IIoT readings as decimals take 28% less. `double` columns stay
   as they are, and so do existing files. The setting `integer-encoding` chooses one of the two (#55, #608).
+- The table setting `round-decimals` rounds a number that has more decimals than its decimal column, instead of refusing
+  it: half away from zero, on the number as it is written, so 2.675 becomes 2.68 in a `decimal(10,2)`. It is off by
+  default. The engine, the command line, the TypeScript writer, and the ingestion round alike and say how many values
+  that changed: `rounded` in an append's result, in a batch's receipt, and in `Stats`. NaN, infinity, and numbers with
+  too many digits before the point are still errors (#609).
 - An append can carry the ids of several batches: `append(…, batch_ids=[…])` in Python, `batchIds` in JavaScript,
   `AppendOptions::batch_ids` in Rust. They are committed with the rows, all or none, in one commit. If the table has them
   all, the append is a duplicate. If it has some, nothing is written, and the error names those (`BatchesKnownError`,

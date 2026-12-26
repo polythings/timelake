@@ -15,6 +15,7 @@ use crate::footer;
 use crate::iceberg::{DataFile, partition_values};
 use crate::layout::{data_file_uri, partition_dir};
 use crate::maintain::{Appended, MaintainOptions, MaintainReport, Maintains, PastCommit, maintain_this};
+use crate::rounding::round_batches;
 use crate::rows::{latest_of_sorted, newest_time, sort_and_split};
 use crate::store::{Host, Upload, uuid_v4, uuid_v7};
 use crate::table::TableState;
@@ -51,6 +52,9 @@ pub struct AppendReport {
     pub files: usize,
     /// Bytes of data files committed.
     pub bytes: u64,
+    /// Values that were rounded to the decimals of their column, with the setting `round-decimals`. Those of rows that
+    /// a later one in the append replaces count, too.
+    pub rounded: u64,
     /// The commit.
     pub commit: CommitInfo,
     /// Inline maintenance after the commit: `None` if it didn't run or had nothing to do. An
@@ -66,7 +70,8 @@ pub async fn append<H: Host>(
     opts: &AppendOptions,
 ) -> WriteResult<(TableState, AppendReport)> {
     let now_us = host.now_ms().saturating_mul(1000);
-    let partitions = sort_and_split(&table.schema, &table.contract, batches, now_us)?;
+    let (batches, rounded) = round_batches(batches, &table.schema, &table.contract)?;
+    let partitions = sort_and_split(&table.schema, &table.contract, &batches, now_us)?;
     let rows: usize = partitions.iter().flat_map(|(_, b)| b).map(RecordBatch::num_rows).sum();
     let touched: HashSet<Option<i32>> = partitions.iter().map(|(p, _)| *p).collect();
     let latest = latest_of_sorted(&table.schema, &table.contract, &partitions)?;
@@ -123,7 +128,7 @@ pub async fn append<H: Host>(
     }
     table.footers.extend(footers);
     table.write_pointers(host).await;
-    let mut report = AppendReport { rows, files: n_files, bytes, commit: info, maintenance: None };
+    let mut report = AppendReport { rows, files: n_files, bytes, rounded, commit: info, maintenance: None };
     if !maintains {
         return Ok((table, report));
     }

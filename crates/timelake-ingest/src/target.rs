@@ -9,6 +9,7 @@ use timelake::arrow::compute::{is_not_null, max, min};
 use timelake::arrow::datatypes::{Field, FieldRef, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
 use timelake::{Contract, Table, align_batch};
+use timelake_format::rounding::{is_rounded, round_batch};
 use timelake_format::rows::{convert, with_ingest_time};
 
 /// When rows were inserted (µs). Of two copies of a row, the one that was inserted later counts.
@@ -59,7 +60,8 @@ impl Target {
 
     /// Whether this is still what `table` takes.
     pub(crate) fn is_for(&self, table: &Table) -> bool {
-        let rules = |c: &Contract| (c.time_column.clone(), c.chunk, c.ingest_time_column.clone(), c.dedup);
+        let rules =
+            |c: &Contract| (c.time_column.clone(), c.chunk, c.ingest_time_column.clone(), c.dedup, c.round_decimals);
         self.schema == table.schema() && rules(&self.contract) == rules(table.contract())
     }
 
@@ -75,21 +77,29 @@ impl Target {
         Arc::new(Schema::new(self.schema.fields().iter().map(field).collect::<Vec<_>>()))
     }
 
+    /// Whether numbers with more decimals than the table's column `name` are rounded.
+    pub(crate) fn rounds(&self, name: &str) -> bool {
+        self.schema.field_with_name(name).is_ok_and(|f| is_rounded(&self.contract, name, f.data_type()))
+    }
+
     /// The time column, if the table is partitioned by it.
     fn partitioned_by(&self) -> Option<&String> {
         self.contract.time_column.as_ref().filter(|_| self.contract.chunk.is_some())
     }
 
     /// `batch` in the table's schema, with the insertion times `inserted` where it brings none. They order
-    /// copies of a row, however its commit is delayed.
-    pub(crate) fn fit(&self, batch: &RecordBatch, inserted: Inserted<'_>) -> Result<RecordBatch, String> {
+    /// copies of a row, however its commit is delayed. Also how many of its values were rounded.
+    pub(crate) fn fit(&self, batch: &RecordBatch, inserted: Inserted<'_>) -> Result<(RecordBatch, u64), String> {
         let stamped = match &self.contract.ingest_time_column {
             Some(column) => &inserted.fill(batch, column).map_err(|e| e.to_string())?,
             None => batch,
         };
+        let rounded = self.contract.round_decimals.then(|| round_batch(stamped, &self.schema, &self.contract));
+        let rounded = rounded.transpose().map_err(|e| e.to_string())?;
+        let (stamped, changed) = rounded.as_ref().map_or((stamped, 0), |(rows, changed)| (rows, *changed));
         let rows = align_batch(stamped, &self.schema).map_err(|e| e.to_string())?;
         self.check_times(&rows)?;
-        Ok(rows)
+        Ok((rows, changed))
     }
 
     /// Errs on a time no partition holds: the append would fail, and with it every other row.

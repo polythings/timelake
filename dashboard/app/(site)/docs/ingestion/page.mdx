@@ -167,7 +167,7 @@ curl http://127.0.0.1:8080/ingest --data-binary @readings.ndjson \
 ```
 
 ```json
-{"rows": 1000, "rejected": 0, "ignored": 0, "duplicate": false}
+{"rows": 1000, "rejected": 0, "ignored": 0, "rounded": 0, "duplicate": false}
 ```
 
 | Setting | Default | |
@@ -349,7 +349,7 @@ By default records have the table’s columns. `decode` changes how an input rea
 | `join_lines` | `true` (default) or `false`: whether lines of [line protocol](#influxdb-line-protocol) with the same measurement, tags, and time become one row |
 | `time_unit` | `s`, `ms`, `us` or `ns`: the unit of times given as numbers. Without it they are rejected |
 
-A value that a column can’t hold is rejected instead of being changed. `3.0` fits an `int` column and `3.7` doesn’t; `1.005` doesn’t fit a `decimal(6,2)`. Text is read as a number, a time (RFC 3339, UTC unless it says otherwise), a date, a UUID, or base64 bytes, as the column needs. A date is only a date: `2026-01-01T23:00:00-05:00` doesn’t fit a `date` column, since the day depends on the time zone. A time of day needs a colon, so `1345` isn’t one. Objects and arrays fit only string columns, as their JSON text.
+A value that a column can’t hold is rejected instead of being changed. `3.0` fits an `int` column and `3.7` doesn’t; `1.005` doesn’t fit a `decimal(6,2)`, unless the table has [`round-decimals`](/docs/settings) on, which makes it `1.01`. Text is read as a number, a time (RFC 3339, UTC unless it says otherwise), a date, a UUID, or base64 bytes, as the column needs. A date is only a date: `2026-01-01T23:00:00-05:00` doesn’t fit a `date` column, since the day depends on the time zone. A time of day needs a colon, so `1345` isn’t one. Objects and arrays fit only string columns, as their JSON text.
 
 Two kinds of values are rounded:
 

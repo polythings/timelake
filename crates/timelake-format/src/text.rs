@@ -83,21 +83,77 @@ fn decimals(text: &dyn Array, precision: u8, scale: i8) -> Result<ArrayRef, Arro
 
 /// `number` times ten to the power of `scale`. None if that isn't a whole number, or `number` isn't one in digits.
 pub fn scaled(number: &str, scale: i64) -> Option<i128> {
-    let number = number.trim_ascii();
-    let (digits, exponent) = match number.split_once(['e', 'E']) {
-        Some((digits, exponent)) => (digits, exponent.parse::<i64>().ok()?),
-        None => (number, 0),
-    };
-    let unsigned = digits.strip_prefix(['+', '-']).unwrap_or(digits);
-    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-    if whole.is_empty() && fraction.is_empty() {
+    let number = Number::parse(number)?;
+    let power = number.power(scale)?;
+    // 19 digits fit into 64 bits. Nearly every number has fewer, and is read several times as fast as with 128 bits.
+    let value = if number.len() <= 19 { moved_u64(number.digits(), power)? } else { moved(number.digits(), power)? };
+    Some(if number.negative { -value } else { value })
+}
+
+/// `number` times ten to the power of `scale`, rounded half away from zero to a whole number, and whether it was one
+/// already. None if `number` isn't one in digits, or is too large.
+///
+/// ```
+/// use timelake_format::text::rounded;
+///
+/// assert_eq!(rounded("2.675", 2), Some((268, false)));
+/// assert_eq!(rounded("-2.675", 2), Some((-268, false)));
+/// assert_eq!(rounded("2.6749", 2), Some((267, false)));
+/// assert_eq!(rounded("2.50", 1), Some((25, true)));
+/// assert_eq!(rounded("NaN", 2), None);
+/// ```
+pub fn rounded(number: &str, scale: i64) -> Option<(i128, bool)> {
+    if let Some(value) = scaled(number, scale) {
+        return Some((value, true));
+    }
+    let number = Number::parse(number)?;
+    // With no digits to drop, it's too large, or isn't a number.
+    let dropped = u64::try_from(number.power(scale)?.checked_neg()?).ok().filter(|dropped| *dropped > 0)?;
+    if !number.digits().all(|digit| digit.is_ascii_digit()) {
         return None;
     }
-    let power = exponent.checked_add(scale)?.checked_sub(i64::try_from(fraction.len()).ok()?)?;
-    let all = whole.bytes().chain(fraction.bytes());
-    // 19 digits fit into 64 bits. Nearly every number has fewer, and is read several times as fast as with 128 bits.
-    let value = if whole.len() + fraction.len() <= 19 { moved_u64(all, power)? } else { moved(all, power)? };
-    Some(if digits.starts_with('-') { -value } else { value })
+    let length = u64::try_from(number.len()).ok()?;
+    let Some(kept) = length.checked_sub(dropped).and_then(|kept| usize::try_from(kept).ok()) else {
+        return Some((0, false));
+    };
+    let is_up = number.digits().nth(kept).is_some_and(|digit| digit >= b'5');
+    let value = moved(number.digits().take(kept), 0)?.checked_add(is_up.into())?;
+    Some((if number.negative { -value } else { value }, false))
+}
+
+/// The parts of a number's text. Whether they have digits only isn't checked.
+struct Number<'t> {
+    negative: bool,
+    whole: &'t str,
+    fraction: &'t str,
+    exponent: i64,
+}
+
+impl<'t> Number<'t> {
+    fn parse(number: &'t str) -> Option<Self> {
+        let number = number.trim_ascii();
+        let (digits, exponent) = match number.split_once(['e', 'E']) {
+            Some((digits, exponent)) => (digits, exponent.parse::<i64>().ok()?),
+            None => (number, 0),
+        };
+        let unsigned = digits.strip_prefix(['+', '-']).unwrap_or(digits);
+        let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        let is_empty = whole.is_empty() && fraction.is_empty();
+        (!is_empty).then(|| Self { negative: digits.starts_with('-'), whole, fraction, exponent })
+    }
+
+    fn len(&self) -> usize {
+        self.whole.len() + self.fraction.len()
+    }
+
+    fn digits(&self) -> impl Iterator<Item = u8> + 't {
+        self.whole.bytes().chain(self.fraction.bytes())
+    }
+
+    /// The power of ten that the digits, as one whole number, are multiplied by to be this one times `10^scale`.
+    fn power(&self, scale: i64) -> Option<i64> {
+        self.exponent.checked_add(scale)?.checked_sub(i64::try_from(self.fraction.len()).ok()?)
+    }
 }
 
 /// The number that `digits` make, times ten to the power of `power`, if it's a whole one. For at most 19 digits.

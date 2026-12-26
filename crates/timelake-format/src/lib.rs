@@ -62,6 +62,8 @@ pub mod nested;
 pub mod order;
 pub mod rollup;
 #[cfg(feature = "write")]
+pub mod rounding;
+#[cfg(feature = "write")]
 pub mod rows;
 pub mod settings;
 #[cfg(feature = "write")]
@@ -139,6 +141,8 @@ pub mod property {
     /// How data files encode integer, decimal, and timestamp columns: `dictionary-or-delta` (default), `dictionary`, or
     /// `delta`.
     pub const INTEGER_ENCODING: &str = "timelake.integer-encoding";
+    /// Whether numbers with more decimals than their column are rounded, instead of refused.
+    pub const ROUND_DECIMALS: &str = "timelake.round-decimals";
     /// Windows over each series in time order read the series merged in order: `auto` (default), `true` or `false`.
     pub const WINDOW_SERIES_ORDER: &str = "timelake.window-series-order";
     /// Signal aggregates of the same readings in one query compute one state (default true).

@@ -290,6 +290,7 @@ struct JsAppendReport {
     rows: usize,
     files: usize,
     bytes: u64,
+    rounded: u64,
     version: u64,
     /// As a string: snapshot ids don't fit a JavaScript number.
     snapshot_id: String,
@@ -425,6 +426,7 @@ impl Writer {
                 rows: report.rows,
                 files: report.files,
                 bytes: report.bytes,
+                rounded: report.rounded,
                 version: report.commit.version,
                 snapshot_id: report.commit.snapshot_id.to_string(),
                 attempts: report.commit.attempts,

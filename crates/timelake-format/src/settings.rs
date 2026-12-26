@@ -709,6 +709,18 @@ pub static SETTINGS: &[Setting] = &[
                       states with a dictionary. Applies to files written from then on.",
     },
     Setting {
+        name: "round-decimals",
+        kind: Kind::Boolean,
+        default: DefaultValue::Value("false"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "Round a number that has more decimals than its decimal column, instead of refusing it: half away \
+                      from zero, on the number as it is written, so 2.675 becomes 2.68 and -2.675 becomes -2.68 in a \
+                      `decimal(10,2)`. Each append reports how many values that changed. NaN, infinity, and numbers with \
+                      too many digits before the point are still errors. The series key and decimals inside of structs, \
+                      lists, and maps are never rounded. Applies to appends from then on.",
+    },
+    Setting {
         name: "data-page-rows",
         kind: Kind::PositiveCount,
         default: DefaultValue::Derived("20,000; 8,192 when written from WebAssembly"),
@@ -936,6 +948,7 @@ mod tests {
             property::DATA_PAGE_ROWS,
             property::FLOAT_ENCODING,
             property::INTEGER_ENCODING,
+            property::ROUND_DECIMALS,
             property::MEMORY_LIMIT,
             property::SPILL_TO_DISK,
             property::QUERY_TIMEOUT,
@@ -944,7 +957,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 53, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 54, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

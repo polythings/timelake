@@ -148,6 +148,8 @@ export interface AppendReport {
   /** Data files and their bytes. */
   files: number
   bytes: number
+  /** Values rounded to the decimals of their column, with the table setting `round-decimals`. */
+  rounded: number
   /** The table version after the commit. */
   version: number
   /** The snapshot, as a string (it doesn't fit a JavaScript number). */
