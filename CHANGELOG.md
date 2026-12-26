@@ -233,6 +233,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- `timelake-ingest`: a pipeline whose table was dropped with its files kept, and created again together with its events
+  table, no longer writes the old table's last events into the new events table
+  ([#704](https://github.com/polythings/timelake/issues/704)).
 - The TypeScript writer stored `NaN` and `Infinity` as null, without an error, since JSON has no such numbers, and an
   invalid `Date`, too. A `float` or `double` column keeps these numbers now, other columns of numbers refuse them, and an
   invalid `Date` is an error. `append` with an Arrow IPC stream was never affected.

@@ -640,11 +640,42 @@ async fn a_table_created_again_begins_without_a_state() {
         let states = (newest_state(&dir, "_all"), newest_state(&dir, "_missing_data"));
         assert_eq!(states, (1, 0));
 
-        old.sweep().await.unwrap();
+        // Each finds out anew that the table is another one, and none writes the old events again: the first one after a
+        // failure would write them to the new table.
+        for _ in 0..3 {
+            old.sweep().await.unwrap();
+            assert_eq!(events(&dir).await, ["5 raised hot a 5 90.0"], "keeps files: {keeps_files}");
+        }
         assert!(old.push(ndjson(&[reading("a", 20, 20.0)])).is_err() || old.flush().await.is_err());
         assert_eq!((newest_state(&dir, "_all"), newest_state(&dir, "_missing_data")), states);
         commit(&new, ndjson(&[reading("a", 6, 20.0)])).await;
         assert_eq!(events(&dir).await, ["5 raised hot a 5 90.0", "6 cleared hot a 5 20.0"]);
+    }
+}
+
+/// A table and its events table are dropped and created again, and pipelines for the old one still run: the one that found
+/// its incidents, and one that only sees the states that this one stored. None writes an old event into the new
+/// events table, however often they look, and also not after a failure.
+#[tokio::test]
+async fn a_new_events_table_gets_no_events_of_the_old_table() {
+    let dir = TempDir::new().unwrap();
+    let rules = format!("{HOT}  - {{name: silent, missing_data: {{after: 2h}}}}\n");
+    let old = Pipeline::open(config(&dir, &rules)).await.unwrap();
+    let other = Pipeline::open(config(&dir, &rules)).await.unwrap();
+    commit(&old, ndjson(&[reading("a", 10, 90.0)]).with_partition("p")).await;
+    old.sweep().await.unwrap();
+    assert_eq!(events(&dir).await.len(), 2);
+    lake(&dir).drop_table_keeping_files("iot.r").await.unwrap();
+    lake(&dir).drop_table("iot.r_events").await.unwrap();
+    let new = Pipeline::open(config(&dir, &rules)).await.unwrap();
+    commit(&new, ndjson(&[reading("b", 5, 90.0)])).await;
+    for _ in 0..4 {
+        for pipeline in [&old, &other] {
+            // The clock goes on after a failure, so this does, too.
+            let swept = pipeline.sweep().await;
+            assert_eq!(events(&dir).await, ["5 raised hot b 5 90.0"], "{swept:?}");
+            swept.unwrap();
+        }
     }
 }
 

@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-26
 versions: [unreleased]
 related: [2, 11, 14, 37, 42]
-issues: [48, 109, 110, 113, 270, 426, 482, 483, 484, 485, 486, 488, 490, 492, 493]
+issues: [48, 109, 110, 113, 270, 426, 482, 483, 484, 485, 486, 488, 490, 492, 493, 704]
 ---
 
 # 36. Ingestion and rules
@@ -963,3 +963,5 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-26: metrics of the time that a batch takes in each step, that failed attempts cost, and of the attempts that
   its commit needed ([#615](https://github.com/polythings/timelake/issues/615))
 - 2026-12-26: the work of the rules on a batch is a step of its own in these metrics, `rules`
+- 2026-12-26: a process writes the events of a stored state once, also if it has to read that state again, and looks by the
+  clock leave alone the states of a table that was replaced ([#704](https://github.com/polythings/timelake/issues/704))
