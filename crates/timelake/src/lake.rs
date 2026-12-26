@@ -286,7 +286,7 @@ impl Lake {
             Error::CommitUnknown(format!("{name}: the table was created, but its version hint can't be written ({e})"))
         })?;
         self.remember(&table, asked);
-        head::update(&table);
+        crate::commit::written(&table, [head::update(&table)]).await;
         if storage.can_list() {
             // The index only serves readers that can't list; a stale one is repaired by the next
             // create, drop or `write_tables_index`, so it must not fail the create.

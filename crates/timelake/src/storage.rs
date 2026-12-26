@@ -77,6 +77,8 @@ pub struct Storage {
     metadata_cache_bytes: u64,
     /// Whether the commits of a lake on this store wait in a queue.
     commit_queue: bool,
+    /// Whether a commit returns before its version hint and head are written.
+    background_writes: bool,
     /// Whether conditional writes need no test: one passed, the option is `off`, or the files are on the local disk.
     /// Clones share it.
     conditional_writes_trusted: Arc<AtomicBool>,
@@ -167,6 +169,11 @@ pub(crate) struct Listed {
 /// queue (spec 2): `on` (the default) or `off`. With `off`, they race as those of several processes do: one of them is
 /// committed, and the others try again.
 pub const COMMIT_QUEUE_OPTION: &str = "timelake_commit_queue";
+
+/// Storage option choosing whether a commit leaves the version hint and the table's head to the background (spec 2):
+/// `on` (the default) or `off`. With `off`, it returns after they are written, for hosts that stop a process as soon as
+/// it has answered, as AWS Lambda does.
+pub const BACKGROUND_WRITES_OPTION: &str = "timelake_background_writes";
 
 /// Storage option mapping a warehouse URL onto a local directory (see [`Storage::open`]).
 pub const LOCAL_ROOT_OPTION: &str = "timelake_local_root";
@@ -524,7 +531,13 @@ impl Storage {
     pub fn open(url: &Url, mut options: HashMap<String, String>) -> Result<Self> {
         let metadata_cache_bytes = take_bytes(&mut options, METADATA_CACHE_BYTES_OPTION, DEFAULT_METADATA_CACHE_BYTES)?;
         let commit_queue = take_switch(&mut options, COMMIT_QUEUE_OPTION)?.unwrap_or(true);
-        Ok(Self { metadata_cache_bytes, commit_queue, ..Self::open_store(url, options, ReqwestConnector::default())? })
+        let background_writes = take_switch(&mut options, BACKGROUND_WRITES_OPTION)?.unwrap_or(true);
+        Ok(Self {
+            metadata_cache_bytes,
+            commit_queue,
+            background_writes,
+            ..Self::open_store(url, options, ReqwestConnector::default())?
+        })
     }
 
     pub(crate) fn open_store(
@@ -586,6 +599,7 @@ impl Storage {
             requests: Arc::default(),
             metadata_cache_bytes: DEFAULT_METADATA_CACHE_BYTES,
             commit_queue: true,
+            background_writes: true,
             conditional_writes_trusted: Arc::default(),
             upload_buffer: UPLOAD_BUFFER,
         })
@@ -604,6 +618,11 @@ impl Storage {
     /// Whether the commits of a lake on this store wait in a queue (see [`COMMIT_QUEUE_OPTION`]).
     pub(crate) fn commit_queue(&self) -> bool {
         self.commit_queue
+    }
+
+    /// Whether a commit returns before its version hint and head are written (see [`BACKGROUND_WRITES_OPTION`]).
+    pub(crate) fn background_writes(&self) -> bool {
+        self.background_writes
     }
 
     /// The requests sent to the store since it was opened, by any query, append or maintenance: retries included, and
@@ -630,6 +649,13 @@ impl Storage {
     #[cfg(test)]
     pub(crate) fn without_commit_queue(mut self) -> Self {
         self.commit_queue = false;
+        self
+    }
+
+    /// This store as `timelake_background_writes=off` would open it.
+    #[cfg(test)]
+    pub(crate) fn without_background_writes(mut self) -> Self {
+        self.background_writes = false;
         self
     }
 

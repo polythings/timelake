@@ -673,3 +673,43 @@ def test_cache_stats(tmp_path: Path, table: timelake.Table) -> None:
     assert stats["misses"] > 0
     assert stats["memory_hits"] > 0
     assert timelake.Lake(str(tmp_path / "other")).cache_stats() is None, "off on local disk"
+
+
+def hint_of(table: timelake.Table) -> Path:
+    return Path(table.location) / "metadata" / "version-hint.text"
+
+
+def test_flush(table: timelake.Table) -> None:
+    table.append(readings())
+    assert timelake.flush() == {"complete": True, "unfinished": 0, "failed": {}}
+    assert hint_of(table).read_text() == str(table.version)
+    assert timelake.flush(timeout=5)["complete"]
+    for timeout in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="timeout"):
+            timelake.flush(timeout=timeout)
+
+
+def test_flush_reports_a_write_that_failed(table: timelake.Table) -> None:
+    """The commit is safe, and the next one writes the hint again."""
+    timelake.flush()
+    hint = hint_of(table)
+    hint.unlink()
+    (hint / "in the way").mkdir(parents=True)
+    assert table.append(readings())["rows"] == 300
+    report = timelake.flush()
+    assert (report["complete"], report["unfinished"]) == (False, 0)
+    assert [uri.endswith("version-hint.text") for uri in report["failed"]] == [True], report
+    (hint / "in the way").rmdir()
+    hint.rmdir()
+    table.append(readings(minutes=1))
+    assert timelake.flush()["complete"]
+
+
+def test_commits_can_wait_for_their_hint(tmp_path: Path) -> None:
+    lake = timelake.Lake(str(tmp_path / "waits"), storage_options={"timelake_background_writes": "off"})
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", series_key=["device"])
+    for minutes in range(1, 6):
+        table.append(readings(minutes=minutes), maintain=False)
+        assert hint_of(table).read_text() == str(table.version)
+    with pytest.raises(ValueError, match="timelake_background_writes must be on or off"):
+        timelake.Lake(str(tmp_path / "other"), storage_options={"timelake_background_writes": "no"})

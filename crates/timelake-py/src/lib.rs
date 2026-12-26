@@ -2,10 +2,11 @@
 //!
 //! Every call that does I/O runs on one shared Tokio runtime with the GIL released.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use arrow_array::ffi_stream::ArrowArrayStreamReader;
 use arrow_pyarrow::{FromPyArrow, IntoPyArrow};
@@ -612,10 +613,29 @@ struct UpgradeSummary {
     keep_snapshots_until_ms: Option<i64>,
 }
 
+/// `timelake.flush` result.
+#[derive(IntoPyObject)]
+struct FlushSummary {
+    complete: bool,
+    unfinished: usize,
+    failed: BTreeMap<String, String>,
+}
+
 /// Waits for the version hints and heads that this process's commits still write in the background. Also runs at exit.
 #[pyfunction]
-fn flush_background_writes(py: Python<'_>) {
-    py.detach(|| runtime().block_on(timelake::flush()));
+#[pyo3(signature = (timeout=None))]
+fn flush(py: Python<'_>, timeout: Option<f64>) -> PyResult<FlushSummary> {
+    let limit = timeout.map(Duration::try_from_secs_f64).transpose();
+    let limit = limit.map_err(|e| PyValueError::new_err(format!("timeout: {e}")))?;
+    let flushed = py.detach(|| {
+        runtime().block_on(async {
+            match limit {
+                Some(limit) => timelake::flush_within(limit).await,
+                None => timelake::flush().await,
+            }
+        })
+    });
+    Ok(FlushSummary { complete: flushed.complete(), unfinished: flushed.unfinished, failed: flushed.failed })
 }
 
 #[pymodule]
@@ -626,7 +646,7 @@ fn timelake_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("BatchesKnownError", m.py().get_type::<BatchesKnownError>())?;
     m.add("ConflictError", m.py().get_type::<ConflictError>())?;
     m.add("RollupError", m.py().get_type::<RollupError>())?;
-    let flush = wrap_pyfunction!(flush_background_writes, m)?;
+    let flush = wrap_pyfunction!(flush, m)?;
     m.py().import("atexit")?.call_method1("register", (&flush,))?;
     m.add_function(flush)?;
     Ok(())

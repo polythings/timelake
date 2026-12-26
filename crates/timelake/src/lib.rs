@@ -54,7 +54,7 @@ mod widen;
 mod write;
 
 pub use append::{AppendOptions, AppendResult};
-pub use background::flush;
+pub use background::{Flushed, flush, flush_within};
 pub use cache::MetadataCacheStats;
 pub use commit::CommitInfo;
 pub use error::{Error, Result};

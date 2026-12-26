@@ -341,7 +341,9 @@ impl Lake {
         // one and drops a table waits for itself.
         crate::flush().await;
         self.forget(name);
-        self.table_location(name)
+        let location = self.table_location(name);
+        crate::background::forget(&location);
+        location
     }
 
     /// Puts the marker of the table at `location`, which says what becomes of its files. If they are to be deleted, and
