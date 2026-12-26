@@ -13,6 +13,7 @@ issues: [54, 67, 464, 515]
 
 **Done** · updated 2026-12-25 · versions 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Writes from JavaScript](milestones/javascript-writes.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 5](0005-file-layout.md), [spec 12](0012-late-data-and-dedup.md), [spec 14](0014-hot-tier.md), [spec 15](0015-backfill.md), [spec 19](0019-compaction.md)
+· decision records: [Loads check every value, though that takes longer](decisions/0019-exact-values.md), [Appends sort rows by numbered series](decisions/0020-numbered-series-sort.md)
 
 ## Summary
 

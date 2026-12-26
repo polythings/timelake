@@ -74,8 +74,19 @@ missing.
 | 6 | [Floats are written with a dictionary, and with byte-stream-split where it gets too large](0006-floats-in-dictionaries.md) | Accepted | 2026-10-19 | High | Partly |
 | 7 | [Tables are partitioned by day unless told otherwise](0007-day-partitions.md) | Accepted | 2026-10-19 | Low | None |
 | 8 | [Every commit looks at the list of versions before it reports success](0008-list-after-each-commit.md) | Accepted | 2026-12-23 | High | Partly |
-| 9 | [Commits of one process wait in a queue instead of racing](0009-commit-queue.md) | Accepted | 2026-12-25 | High | None |
+| 9 | [Commits of one process wait in a queue instead of racing](0009-commit-queue.md) | Accepted | 2026-12-25 | High | Partly |
 | 10 | [Processes that write to one table don't take turns, and don't commit each other's appends](0010-no-turns-between-processes.md) | Rejected | 2026-12-26 | Medium | Partly |
+| 12 | [A writer gives up after a time, not after a number of attempts](0012-commit-timeout.md) | Accepted | 2026-12-25 | Medium | None |
+| 13 | [Timelake has a commit layer of its own on iceberg-rust's types](0013-own-commit-layer.md) | Accepted | 2026-10-11 | High | None |
+| 14 | [Ids of batches are in files of their own, not in the table's metadata](0014-batch-ids-in-files.md) | Accepted | 2026-12-25 | Medium | None |
+| 15 | [A dropped table leaves a last version as its marker](0015-drop-leaves-a-version.md) | Accepted | 2026-12-24 | Medium | None |
+| 16 | [One append does the maintenance that several writers find due](0016-maintenance-in-turns.md) | Accepted | 2026-12-24 | Medium | None |
+| 17 | [Appends merge files of similar size](0017-size-tiered-compaction.md) | Accepted | 2026-10-12 | Medium | Partly |
+| 18 | [Compaction merges sorted files as a stream](0018-streaming-merge.md) | Accepted | 2026-10-17 | High | None |
+| 19 | [Loads check every value, though that takes longer](0019-exact-values.md) | Accepted | 2026-12-25 | High | In the repository |
+| 20 | [Appends sort rows by numbered series](0020-numbered-series-sort.md) | Accepted | 2026-12-25 | High | In the repository |
+| 21 | [A rollup that another program rewrote is out of use until it is created again](0021-rollup-out-of-use.md) | Accepted | 2026-12-24 | High | None |
+| 22 | [The REST catalog is a crate of its own, not an extension of another one](0022-own-rest-catalog.md) | Accepted | 2026-12-23 | High | None |
 | 23 | [Filters are applied while decoding on local disk, and not on object storage](0023-filter-pushdown-by-store.md) | Accepted | 2026-10-17 | High | Partly |
 | 24 | [The block cache is in memory, with blocks and requests of 1 MiB](0024-block-cache-one-mebibyte.md) | Accepted | 2026-10-18 | Medium | In the repository |
 | 25 | [Long lists of series skip pages, and those from joins do so only on object storage](0025-long-in-lists.md) | Accepted | 2026-10-18 | High | Partly |
@@ -86,6 +97,7 @@ missing.
 | 30 | [Files are split among cores only from 10 MiB on](0030-file-splits-ten-mebibytes.md) | Accepted | 2026-10-21 | Medium | Partly |
 | 31 | [Queries for the newest rows read the newest partitions first, more of them at a time](0031-newest-first.md) | Accepted | 2026-12-24 | High | None |
 | 32 | [The reader has a table provider of its own, not iceberg-datafusion](0032-own-table-provider.md) | Accepted | 2026-10-20 | Medium | None |
+| 37 | [The version hint only goes up](0037-hint-only-goes-up.md) | Accepted | 2026-12-26 | High | None |
 
 <!-- decisions:end -->
 

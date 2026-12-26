@@ -25,6 +25,18 @@ outputs:
 
 Run it [as a service](/docs/ingestion#as-a-service). To append with a Lambda function instead, see [Kinesis and Lambda](/docs/quick-start/aws/kinesis).
 
+## What to set up
+
+1. **The stream.** Any data stream works, provisioned or on demand. Its retention has to be longer than the longest time for which the pipeline can be down: what the stream deletes before that is read is lost. The default is 24 hours.
+2. **Permissions.** Four calls on the stream ([the policy](#permissions)), and [those for the lake’s bucket](/docs/storage/stores#aws-s3). There is no other service to set up, such as a DynamoDB table.
+3. **The table.** Create it before, or let the pipeline do it with `create`, as above. The names of the columns are those of the records’ fields, unless [`decode`](/docs/ingestion#decoding) says otherwise.
+4. **The configuration.** One file, as above. `timelake-ingest --check pipeline.yaml` finds mistakes in it without opening the lake.
+5. **One process**, which ECS, Kubernetes, or systemd starts again when it ends. [A second one](#more-than-one-process) can stand by. Set an alarm for the [metrics](#metrics) that say how far it is behind.
+
+**After a crash**, the next process goes on where the table is. It reads the records again that were on their way to the table, and the table doesn’t store a batch that it has a second time ([the cases in which it does](#when-rows-are-written-twice)). It begins after `takeover_after`, 30 s by default, since a process that has crashed can’t give up its place. With `takeover_after: never`, for a pipeline that has only one process, it begins at once. The records wait in the stream until then.
+
+**Records that are compressed as a whole**, for example JSON packed with gzip, can’t be read by configuration yet ([issue 619](https://github.com/polythings/timelake/issues/619)). They need [a decoder](#a-decoder-of-your-own) of a few lines in Rust. A compressed message in a field of another one can be read, with [`envelope`](/docs/ingestion#records-inside-a-message).
+
 | Setting | Default | |
 |---|---|---|
 | `stream` | | The stream’s name, or its ARN if another account has it |
@@ -147,7 +159,7 @@ One process reads the stream, and any others wait. So a rolling update can start
 
 - When the process that reads is told to stop, it commits what it has begun and gives up its place. The next one goes on within a third of `takeover_after`, which is 10 s by default.
 - When it ends otherwise, another one takes over after `takeover_after`. The clocks of the machines aren’t compared.
-- When it can’t reach the stream any more, it keeps its place for now, and has to be restarted ([#554](https://github.com/polythings/timelake/issues/554)). [Its metrics](#metrics) say so.
+- When it can’t read any of the shards for `takeover_after`, for example since its credentials have expired, it gives up its place, too, and waits like any other. It tries at least every 30 s, so that can be up to 30 s later. With `takeover_after: never` it keeps it. If only some of the shards can’t be read, it goes on with the others, and [its metrics](#metrics) say so.
 
 With other inputs in the same pipeline, such as HTTP, only the Kinesis input waits, and the others go on in each process.
 
@@ -226,7 +238,7 @@ When a call to the stream has failed for a minute, for one shard or for all, for
 
 ## A decoder of your own
 
-A Rust program can read formats that the pipeline doesn’t know. The decoder gets each record with its shard, its partition key, and its time of arrival, and returns the rows, for example as JSON or as Arrow batches. It gets the records of a partition key one after the other in their order, so it can keep what an earlier one says about later ones. After a restart, a new decoder goes on where the table is.
+A Rust program can read formats that the pipeline doesn’t know. The decoder gets each record with its shard, its partition key, and its time of arrival, and returns the rows, for example as JSON or as Arrow batches. It gets the records of a partition key one after the other in their order, so it can keep what an earlier one says about later ones. After a restart, a new decoder goes on where the table is. If another process has read the stream in between, a decoder that waited meanwhile can get records a second time: those that weren’t in the table when it took over.
 
 ```rust
 use serde_json::json;
