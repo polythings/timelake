@@ -3777,7 +3777,7 @@ async fn both_writers_refuse_rows_too_far_ahead_of_the_clock() {
         set(None).await;
         assert_eq!(append_at(70 * minute).await, Ok(2), "shared: {shared}");
         timelake::flush().await;
-        assert_eq!(scalar_i64(&Session::new(open(dir.path())), "SELECT count(*) FROM iot.r").await, 6);
+        assert_eq!(scalar_i64(&session(open(dir.path())), "SELECT count(*) FROM iot.r").await, 6);
     }
 }
 
