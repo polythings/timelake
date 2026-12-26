@@ -1124,7 +1124,8 @@ fn day(age: i64) -> i32 {
     i32::try_from(days_ago(age) / DAY).unwrap()
 }
 
-/// The next snapshot of `table`, as JSON, if another program adds a file with deletes for `file`.
+/// The next snapshot of `table`, as JSON, if another program adds a file with deletes for `file`. It deletes by device,
+/// and its other columns are those of one row, so the bounds of its time don't tell which rows it deletes.
 async fn snapshot_with_deletes(table: &Table, file: &LiveEntry, partitioned: bool) -> Value {
     let (storage, metadata) = (table.lake().storage(), table.metadata());
     let (id, parent) = (4711, metadata.current_snapshot().unwrap());
@@ -1135,8 +1136,12 @@ async fn snapshot_with_deletes(table: &Table, file: &LiveEntry, partitioned: boo
         PartitionSpec::unpartition_spec().with_spec_id(9)
     };
     let mut deletes = DataFileBuilder::default();
+    let device = metadata.current_schema().field_id_by_name("device");
     deletes
-        .content(DataContentType::PositionDeletes)
+        .content(DataContentType::EqualityDeletes)
+        .equality_ids(device.map(|id| vec![id]))
+        .lower_bounds(file.data_file.lower_bounds().clone())
+        .upper_bounds(file.data_file.lower_bounds().clone())
         .file_path(format!("{}/data/deletes.parquet", table.location()))
         .file_format(file.data_file.file_format())
         .partition(if partitioned { file.data_file.partition().clone() } else { iceberg::spec::Struct::empty() })
