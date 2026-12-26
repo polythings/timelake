@@ -17,7 +17,7 @@ use timelake_format::layout::{metadata_prefix, metadata_uri, metadata_version};
 use timelake_format::settings::{self, Level};
 use timelake_format::{Contract, FormatError, INGEST_TIME_COLUMN};
 
-use crate::commit::publish_retrying;
+use crate::commit::publish_for_clients;
 use crate::error::{Error, Result};
 use crate::lake::{Lake, metadata_of, with_key_ids};
 use crate::maintain::with_own_records;
@@ -235,33 +235,33 @@ impl Table {
         self.next_metadata()
     }
 
-    /// Whether the table had given the sequence number of `snapshot` to another one before the files of `snapshot` were
-    /// written. Then `snapshot` was never in the table, also if the one with its number has expired. `false` if nothing
-    /// tells any more.
+    /// The last sequence number that the table had given before the files of `snapshot` were written. So `snapshot` never
+    /// had that number in this table, or a lower one, also if those that had them have expired. `None` if nothing tells any
+    /// more.
     ///
     /// It goes by the times that the store gave the files: those of `snapshot`, and the metadata file of a version. A
     /// version with `snapshot` is written after both its manifest list and its manifest. So a version that is older than
     /// both doesn't have it, and one that is older than only one of them may: a client can send a file again.
-    pub async fn gave_number_before(&self, snapshot: &Snapshot) -> Result<bool> {
-        let (storage, number) = (self.lake().storage(), snapshot.sequence_number());
+    pub async fn last_number_before(&self, snapshot: &Snapshot) -> Result<Option<i64>> {
+        let storage = self.lake().storage();
         let list = match self.lake().manifest_list(snapshot.manifest_list(), self.metadata().format_version()).await {
-            Err(Error::NotFound(_)) => return Ok(false),
+            Err(Error::NotFound(_)) => return Ok(None),
             list => list?,
         };
         let own = list.iter().find(|m| m.added_snapshot_id == snapshot.snapshot_id());
-        let Some(own) = own else { return Ok(false) };
+        let Some(own) = own else { return Ok(None) };
         let files = [snapshot.manifest_list(), &own.manifest_path].map(|uri| storage.last_modified(uri));
         let written = futures::future::try_join_all(files).await?;
-        let Some(written) = written.into_iter().collect::<Option<Vec<_>>>() else { return Ok(false) };
-        let Some(written) = written.into_iter().min() else { return Ok(false) };
+        let Some(written) = written.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None) };
+        let Some(written) = written.into_iter().min() else { return Ok(None) };
         let versions = storage.list_prefix_all(&metadata_prefix(self.location())).await?.into_iter();
         let older = versions.filter(|file| written - file.last_modified > CLOCKS_AGREE);
         // The newest one that is older has the highest number.
-        let Some(version) = older.filter_map(|file| metadata_version(&file.uri)).max() else { return Ok(false) };
+        let Some(version) = older.filter_map(|file| metadata_version(&file.uri)).max() else { return Ok(None) };
         let file = storage.read_opt(&metadata_uri(self.location(), version)).await?;
         // The marker of a table that was dropped before this one isn't metadata.
         let metadata = file.and_then(|file| serde_json::from_slice::<TableMetadata>(&file).ok());
-        Ok(metadata.is_some_and(|m| m.uuid() == self.metadata().uuid() && m.last_sequence_number() >= number))
+        Ok(metadata.filter(|m| m.uuid() == self.metadata().uuid()).map(|m| m.last_sequence_number()))
     }
 
     /// Commits the metadata that `next` makes of the table's newest version, for example with a snapshot whose files
@@ -282,7 +282,7 @@ impl Table {
         mut next: impl for<'a> FnMut(&'a Table) -> BoxFuture<'a, Result<ControlFlow<R, TableMetadata>>>,
     ) -> Result<(Table, Option<R>)> {
         let reason = Arc::new(Mutex::new(None));
-        let published = publish_retrying(self, |base| {
+        let published = publish_for_clients(self, |base| {
             let (next, reason) = (next(base), reason.clone());
             Box::pin(async move {
                 match next.await? {

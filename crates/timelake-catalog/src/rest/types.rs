@@ -17,6 +17,7 @@ use crate::commit::Commit;
 use crate::create::NewTable;
 use crate::error::{Error, Result};
 use crate::namespace::{Properties, can_have_tables};
+use crate::plan::{Scan, ScannedFile};
 
 /// Separates the levels of a namespace in a path.
 const LEVELS: char = '\u{1f}';
@@ -251,6 +252,91 @@ impl CreateTable {
     }
 }
 
+/// A scan to plan. What the client only hints at (`select`, `stats-fields`, `min-rows-requested`) isn't read.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) struct PlanScan {
+    snapshot_id: Option<i64>,
+    start_snapshot_id: Option<i64>,
+    end_snapshot_id: Option<i64>,
+    filter: Option<Value>,
+    case_sensitive: Option<bool>,
+    #[serde(default)]
+    use_snapshot_schema: bool,
+}
+
+impl PlanScan {
+    pub(super) fn scan(self) -> Result<Scan> {
+        if self.start_snapshot_id.or(self.end_snapshot_id).is_some() {
+            let why = "This catalog doesn't plan incremental scans (start-snapshot-id, end-snapshot-id)";
+            return Err(Error::Unsupported(why.into()));
+        }
+        Ok(Scan {
+            snapshot_id: self.snapshot_id,
+            filter: self.filter,
+            case_sensitive: self.case_sensitive.unwrap_or(true),
+            use_snapshot_schema: self.use_snapshot_schema,
+        })
+    }
+}
+
+/// The plan of a scan, complete.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) struct Planned<'a> {
+    status: &'static str,
+    /// The API asks for one. Nothing is kept under it.
+    plan_id: uuid::Uuid,
+    file_scan_tasks: Vec<FileScanTask<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct FileScanTask<'a> {
+    data_file: ScanFile<'a>,
+    /// What the client has to filter the file's rows by. A client may take a file without it for one whose rows are all
+    /// wanted, as `PyIceberg` does when it counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    residual_filter: Option<&'a Value>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+struct ScanFile<'a> {
+    content: &'static str,
+    file_path: &'a str,
+    file_format: String,
+    spec_id: i32,
+    partition: &'a [Value],
+    file_size_in_bytes: u64,
+    record_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    split_offsets: Option<&'a [i64]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sort_order_id: Option<i32>,
+}
+
+impl<'a> Planned<'a> {
+    pub(super) fn of(files: &'a [ScannedFile], scan: &'a Scan) -> Self {
+        let task = |ScannedFile { file, spec_id, partition }: &'a ScannedFile| FileScanTask {
+            data_file: ScanFile {
+                content: "data",
+                file_path: file.file_path(),
+                file_format: file.file_format().to_string(),
+                spec_id: *spec_id,
+                partition,
+                file_size_in_bytes: file.file_size_in_bytes(),
+                record_count: file.record_count(),
+                split_offsets: file.split_offsets(),
+                sort_order_id: file.sort_order_id(),
+            },
+            residual_filter: scan.filter.as_ref(),
+        };
+        let file_scan_tasks = files.iter().map(task).collect();
+        Self { status: "completed", plan_id: uuid::Uuid::now_v7(), file_scan_tasks }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct DropQuery {
     /// Whether the table's files are to be deleted. The specification has no default: `false`, as they can't be brought
@@ -285,8 +371,8 @@ impl CommitTable {
         table_name(&namespace.path(), name)
     }
 
-    pub(super) fn commit(self) -> Commit {
-        Commit { requirements: self.requirements, updates: self.updates }
+    pub(super) fn commit(self, rebase: Option<bool>) -> Commit {
+        Commit { requirements: self.requirements, updates: self.updates, rebase }
     }
 }
 

@@ -14,6 +14,8 @@ const PROGRAMS: Record<string, { label: string; reads: (system: string, reader: 
   duckdb: { label: "DuckDB", reads: (_, reader) => reader === "duckdb" },
   datafusion: { label: "DataFusion", reads: (_, reader) => reader === "datafusion" },
   pylance: { label: "Lance", reads: (system) => system === "lance" },
+  deltalake: { label: "Delta Lake (delta-rs)", reads: (system) => system === "delta" },
+  paimon: { label: "Paimon", reads: (system) => system === "paimon" },
   ducklake: { label: "DuckLake", reads: (system) => system.startsWith("ducklake") },
   timescaledb: { label: "TimescaleDB", reads: (system) => system === "timescaledb" },
   clickhouse: { label: "ClickHouse", reads: (system) => system === "clickhouse" },

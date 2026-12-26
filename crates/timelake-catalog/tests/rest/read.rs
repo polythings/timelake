@@ -139,7 +139,7 @@ async fn the_rest_of_the_api_is_not_supported() {
         ("GET", &format!("{namespace}/functions")),
         ("GET", &format!("{namespace}/views")),
         ("GET", &format!("{namespace}/views/v")),
-        ("POST", &format!("{table}/plan")),
+        ("GET", &format!("{table}/plan/1")),
         ("POST", &format!("{table}/tasks")),
         ("GET", &format!("{table}/credentials")),
         ("POST", &format!("{table}/metrics")),

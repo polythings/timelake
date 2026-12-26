@@ -18,7 +18,18 @@ import importlib
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, LiteralString, Protocol, TypeAlias, TypedDict, cast, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    LiteralString,
+    NotRequired,
+    Protocol,
+    TypeAlias,
+    TypedDict,
+    cast,
+    runtime_checkable,
+)
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -159,6 +170,7 @@ class SpecState(TypedDict):
 
     time_column: str | None
     series_key: list[str]
+    dedup: NotRequired[bool]
 
 
 class System(ABC):
@@ -264,7 +276,10 @@ class System(ABC):
     def saved_specs(self) -> dict[str, SpecState]:
         """The tables' specs for ``state``: this process's, or as an earlier process saved them."""
         if self.specs:
-            return {n: {"time_column": s.time_column, "series_key": list(s.series_key)} for n, s in self.specs.items()}
+            return {
+                n: {"time_column": s.time_column, "series_key": list(s.series_key), "dedup": s.dedup}
+                for n, s in self.specs.items()
+            }
         return self.place.load_state().get("specs", {})
 
     def stats(self) -> StorageStats:
@@ -447,6 +462,7 @@ def pg_runner(conn: psycopg.Connection) -> Runner:
 def systems() -> dict[str, type[System]]:
     """All systems by name."""
     from timebench.systems.clickhouse import ClickHouse
+    from timebench.systems.delta import Delta
     from timebench.systems.ducklake import (
         DuckLake,
         DuckLakeFiles,
@@ -458,6 +474,7 @@ def systems() -> dict[str, type[System]]:
     from timebench.systems.iceberg import Iceberg, S3Tables
     from timebench.systems.influxdb3 import InfluxDB3
     from timebench.systems.lance import Lance
+    from timebench.systems.paimon import Paimon
     from timebench.systems.parquet import ParquetFiles
     from timebench.systems.questdb import QuestDB
     from timebench.systems.reference import Reference
@@ -471,11 +488,13 @@ def systems() -> dict[str, type[System]]:
             Timelake,
             Iceberg,
             S3Tables,
+            Delta,
             DuckLake,
             DuckLakeFiles,
             DuckLakeSqlite,
             DuckLakeSqliteFiles,
             DuckLakePostgres,
+            Paimon,
             DuckLakePostgresFiles,
             Lance,
             ParquetFiles,

@@ -74,7 +74,9 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   | `timelake` | `Table.append` per commit, inline compaction | `Table.maintain()` | the workload's rollups, tuned queries | `timelake` (the CLI), `duckdb` |
   | `iceberg` | PyIceberg `append`, `day(time)` partitions | binpack rewrite (S3 Tables' default) | sort order on (series key, time), compaction sorts | `duckdb` |
   | `s3tables` | the same, through S3 Tables' REST endpoint (AWS only) | its managed compaction (waits up to 6 h) | sort order, compaction strategy `sort` | `duckdb` |
+  | `delta` | `write_deltalake` append per commit with delta-rs (a merge where rows repeat) | none: nothing runs any by itself | day partitions, zstd, `optimize.z_order()` by (series key, time), a checkpoint of the log, and `vacuum()` | `duckdb` |
   | `ducklake` | `INSERT` per commit through DuckDB (`MERGE INTO` where rows repeat); inserts of up to 10 rows stay in the catalog | `CHECKPOINT` | `epoch_day(time)` partitions, sorted by (series key, time), zstd, inserts of up to 100,000 rows stay in the catalog, a `CHECKPOINT` every 100 commits, old snapshots and files deleted at maintenance | `duckdb` |
+  | `paimon` | a commit per batch through the Java API, as its Flink sink does, with one JVM; a primary key where rows repeat | compaction of small files | `_day` partitions of one bucket, whose files the writer keeps clustered by (series key, time) while it ingests; deletion vectors where rows repeat; a full compaction, and old snapshots deleted | `duckdb` (the community extension `paimon`) |
   | `lance` | `write_dataset(mode="append")` | none | `compact_files()`, `cleanup_old_versions()`, B-tree on the series key, zone map on time | `duckdb`, `datafusion` |
   | `parquet` | a Parquet file per commit under `day=…/` | none | one sorted file per day | `duckdb`, `datafusion` |
   | `timescaledb` | `COPY` per commit into hypertables (via a staging table and `ON CONFLICT DO NOTHING` where rows repeat) | `ANALYZE` | (series, time) index, columnstore at maintenance, continuous aggregates | `postgres` |
@@ -82,6 +84,10 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   | `questdb` | QWP (`questdb.connect().dataframe`) into WAL tables, `DEDUP UPSERT KEYS` where rows repeat | none (waits for the WAL) | indexed series symbol, materialized views | `questdb` (PGWire) |
   | `influxdb3` | line protocol over HTTP, 4 concurrent requests | none (Core has no compaction) | query file limit raised, last value cache | `influxdb3` (SQL over Arrow Flight) |
   | `reference` | a local Parquet file per commit | none | the same | `duckdb`, rows that arrived twice removed |
+
+  Paimon needs a JVM to write. `infra/jvm.sh` puts a JDK, Maven, and the writer (`tools/jvmwriter`) into `.bin/jvm`; it
+  works only on Linux and isn't needed for the tests. The time that the JVM takes to start is `jvm_start_s` of the
+  ingest record and in no other number. A run has `paimon` only if it names it.
 
   DuckLake keeps its metadata in a SQL database, so it has a form per database: `ducklake` in a DuckDB file,
   `ducklake-sqlite`, and `ducklake-postgres`, whose server runs on the machine of the run (`infra/servers.sh`, port
@@ -105,7 +111,7 @@ uv run timebench history --workload tsbs-iot                  # one line per run
 - **Reusing tables** (`--reuse`): query the tables an earlier run left on the target, at the given checkpoints, and run
   the concurrent dashboards if asked, without ingesting (servers start as in a full run). `TIMEBENCH_TIMELAKE_OPTIONS=key=value,...` adds storage
   options to Timelake's readers, to compare settings on the same tables (`timelake_cache=off`), and
-  `TIMEBENCH_TIMELAKE_SETTINGS=key=value,...` session settings of the CLI reader
+  `TIMEBENCH_TIMELAKE_SETTINGS=key=value,...` session settings of them
   (`timelake.filter_pushdown=true`). `TIMEBENCH_TIMELAKE_TABLE_SETTINGS=max-snapshots=1,...` creates the tables with
   other settings, so it needs an ingest. The run file records all three (`reader_settings`, `reader_options`,
   `table_settings`). Such A/B runs go
@@ -186,6 +192,8 @@ should be none. `tests/test_clock.py` checks both for every reader and every kin
 | Timelake: queries at the checkpoints | Timelake's command line, a new process per query | reading the tables' metadata and data; the answer as Arrow batches in the process's memory | nothing is read from the tables | empty caches |
 | Timelake: probes, dashboards, `reads` | Python, in the process | the same, and handing the answer to Python as an Arrow table | nothing is read from the tables | empty caches (dashboards and `reads`: what their own earlier queries left) |
 | DuckDB on Iceberg tables (`iceberg`, `s3tables`, `timelake`) | Python, in a new process per query | the answer as an Arrow table | the current metadata file of every table is looked up and read | no data, at most the metadata that was read before |
+| DuckDB on Delta tables | the same | the same | the tables are attached, and a view of each leaves out the partition column | no data |
+| DuckDB on Paimon tables | the same | the same | the extension is loaded, and each table gets a view. The tables' metadata is read while the clock runs | no data |
 | DuckDB on DuckLake tables | the same | the same | the catalog is attached: a file or a database on the same machine. The tables' metadata is read while the clock runs | no data |
 | DuckDB or DataFusion on Lance tables | the same | the same | every table is opened: its newest manifest is read | Lance's caches with those manifests |
 | DuckDB or DataFusion on Parquet files (`parquet`, `reference`) | the same | the same | the files are listed, and their columns are read from one file of each table (DuckDB) or from all of them (DataFusion) | no data; DataFusion keeps the listing, DuckDB lists the files again in every run |
@@ -388,6 +396,10 @@ minute before the first export, so the results say how much slower they get.
 
 Every file is read afterwards. It must have all rows of the customer's history and none of another customer, with the
 sums that the generator noted. "Needed" is the customer's share, by rows, of the bytes of the table's data files.
+
+`uv run python -m timebench.ranges customer` counts the requests and bytes of such a read with several settings of the block cache, against a
+store in memory: no bucket, and no times. `INFLUXDB_OPTIONS` adds options to InfluxDB's server for one run
+(`INFLUXDB_OPTIONS="--wal-files-per-snapshot 100" infra/servers.sh up influxdb3`).
 
 **What a layout costs besides:** `--appends N` first appends the next N readings of all devices one after another and counts
 their requests, with the maintenance that comes with a commit. With a table per customer, that is 100 commits for each

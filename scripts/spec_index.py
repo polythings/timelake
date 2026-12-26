@@ -426,8 +426,13 @@ def pages_ts(
 ) -> str:
     """The website's imports of each page's Markdown, rendered at build time."""
 
+    def line(slug: str, path: str) -> str:
+        """A page's import as oxfmt writes it: on two lines if it is too long for one."""
+        key, page = f"  {ts_key(slug)}: () =>", f'import("@spec/{path}"),'
+        return f"{key} {page}" if len(key) + 1 + len(page) <= 120 else f"{key}\n    {page}"
+
     def record(name: str, paths: list[tuple[str, str]]) -> str:
-        imports = "\n".join(f'  {ts_key(slug)}: () => import("@spec/{path}"),' for slug, path in paths)
+        imports = "\n".join(line(slug, path) for slug, path in paths)
         return f"export const {name}: Record<string, () => Promise<{{ default: MDXContent }}>> = {{\n{imports}\n}}\n"
 
     pages = [(s["slug"], f"{s['slug']}.md") for s in specs_] + [(b["slug"], f"{b['slug']}.md") for b in background_]
