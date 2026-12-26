@@ -29,6 +29,7 @@ import pyarrow.dataset as pads
 
 from timebench import BENCH, meta
 from timebench.cost import PRICES, requests_cost
+from timebench.harness import Requests
 from timebench.results import CLOCK, MAINTAINED, append_jsonl
 from timebench.s3 import BUCKET, PROBE_PROXY
 from timebench.systems import systems
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
+    from timebench.results import IngestRecord
     from timebench.systems import Runner, System
     from timebench.targets import Place
     from timebench.worker import ExportJob, ExportResult
@@ -62,6 +64,10 @@ class Options:
     """Seconds between two appends beside the exports; 0 = nothing else goes on."""
     before: float = 60
     """Seconds of appends and queries alone, before the first export."""
+    appends: int = 0
+    """Readings of all devices appended before that, one after another, to count their requests."""
+    drop: bool = False
+    """At the end, drop the tables of the customers that were exported: only where each has its own."""
 
 
 class Beside(TypedDict):
@@ -332,6 +338,62 @@ def arrived(system: System, workload: Tenants) -> int:
     return (int(seconds) - START) // STEP + 1 - workload.end
 
 
+def counted_appends(system: System, traffic: Traffic, count: int) -> Mapping[str, object]:
+    """What it takes to append the next ``count`` readings of all devices, a commit per table and reading.
+
+    The maintenance that comes with a commit counts too.
+    """
+    took: list[float] = []
+    requests = Requests(system)
+    with requests.counting():
+        for _ in range(count):
+            batches = traffic.workload.later(traffic.arrived)
+            traffic.arrived += 1
+            start = time.perf_counter()
+            for table, rows in batches:
+                system.append(table, rows)
+            took.append(time.perf_counter() - start)
+    return {
+        "kind": "appends",
+        "system": system.name,
+        "count": count,
+        "commits": count * len(traffic.workload.tables),
+        "p50_ms": round(float(np.median(took)) * 1000, 1),
+        **priced(requests.total(), system),
+    }
+
+
+def dropped(system: System, workload: Tenants) -> Iterator[Mapping[str, object]]:
+    """Drops the exported customers' tables, and looks at what is left of them and of the others."""
+    names = set(system.table_stats() or {})
+    for size, customer in workload.chosen.items():
+        table = workload.table_of(customer)
+        theirs = {name for name in names if name.startswith(table)}
+        requests = Requests(system)
+        start = time.perf_counter()
+        with requests.counting():
+            system.drop(table)
+            seconds = time.perf_counter() - start
+        names -= theirs
+        left = [path for path in system.place.files() if any(f"{name}/" in path for name in theirs)]
+        yield {
+            "kind": "drop",
+            "system": system.name,
+            "customer": size,
+            "tables": len(theirs),
+            "seconds": round(seconds, 3),
+            "left": left,
+            "others": "ok" if set(system.table_stats() or {}) == names else "wrong",
+            **priced(requests.total(), system),
+        }
+
+
+def priced(spent: IngestRecord, system: System) -> Mapping[str, object]:
+    """Counted requests with their price (nothing if they aren't counted)."""
+    prices = PRICES.get(system.place.target.name)
+    return {**spent, "dollars": requests_cost(spent["kinds"], 0, prices)} if prices and "kinds" in spent else {**spent}
+
+
 def of_system(place: Place, workload: Tenants, options: Options) -> Iterator[Mapping[str, object]]:
     """All exports out of one system's tables, with what went on beside them."""
     system = systems()[place.system](place, workload.namespace)
@@ -345,6 +407,8 @@ def of_system(place: Place, workload: Tenants, options: Options) -> Iterator[Map
     size = system.live_bytes()
     rows = (workload.end + traffic.arrived) * len(workload.owners)
     yield {"kind": "tables", "system": system.name, "bytes": size, "rows": rows, "arrived": traffic.arrived}
+    if options.appends:
+        yield counted_appends(system, traffic, options.appends)
     traffic.start()
     began = time.time()
     try:
@@ -361,11 +425,16 @@ def of_system(place: Place, workload: Tenants, options: Options) -> Iterator[Map
         traffic.finish()
     if traffic.errors:
         yield {"kind": "beside", "system": system.name, "errors": traffic.errors}
+    if options.drop:
+        yield from dropped(system, workload)
 
 
 def run(workload: Tenants, places: Sequence[Place], options: Options, label: str = "") -> Path:
     """Exports out of the tables of each place; returns the results file."""
     target, config = places[0].target, places[0].config
+    if options.drop and workload.layout != "tables":
+        msg = "only the layout with a table per customer (--param layout=tables) has one to drop"
+        raise SystemExit(msg)
     workload.prepare()
     started = dt.datetime.now(dt.UTC)
     path = RESULTS / f"{started:%Y%m%dT%H%M%SZ}-{workload.dataset}-{target.name}.jsonl"

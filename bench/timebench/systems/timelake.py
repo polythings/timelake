@@ -143,6 +143,12 @@ class Timelake(System):
         return {name: {"files": info["files"], "rows": info["rows"]} for name, info in infos.items()}
 
     @override
+    def drop(self, table: str) -> None:
+        if self.tuned:  # its rollup (tunings/tenants/timelake.sql)
+            self.lake.drop_table(f"{self.namespace}.{table}_1d")
+        self.lake.drop_table(f"{self.namespace}.{table}")
+
+    @override
     def live_bytes(self) -> int:
         return sum(self.lake.table(f"{self.namespace}.{name}").info()["bytes"] for name in self.specs)
 

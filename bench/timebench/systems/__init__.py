@@ -271,6 +271,11 @@ class System(ABC):
         """Files and rows of each table's current version, for systems that can tell."""
         return None
 
+    def drop(self, table: str) -> None:
+        """Drops a table with its precomputed ones, its files included."""
+        msg = f"dropping a table of {self.name} isn't measured yet"
+        raise NotImplementedError(msg)
+
     def live_bytes(self) -> int:
         """The size of the data that the tables' current versions have."""
         stats = self.stats()

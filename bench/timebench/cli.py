@@ -192,7 +192,7 @@ def cmd_export(args: argparse.Namespace, config: BenchConfig) -> None:
         set_proxy(config.proxy, "mibps", f"v={args.mibps}")
     workload = Tenants(args.scale, **cast("dict[str, Any]", parse_params(args.param)))
     places = [Place(target, workload.dataset, s, args.tuning, config=config) for s in args.systems.split(",")]
-    options = export.Options(tuple(args.formats.split(",")), args.runs, args.pace, args.before)
+    options = export.Options(tuple(args.formats.split(",")), args.runs, args.pace, args.before, args.appends, args.drop)
     path = export.run(workload, places, options, args.label)
     print(f"{path}\n\n{export.table(path)}")
     if failed := [r for r in read_jsonl(path) if r["kind"] == "beside" or r.get("status", "ok") != "ok"]:
@@ -317,6 +317,10 @@ def add_export(commands: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     e.add_argument("--runs", type=int, default=3, help="exports of each customer and format, each in a new process")
     e.add_argument("--pace", type=float, default=5, help="seconds between two appends beside them; 0 = nothing beside")
     e.add_argument("--before", type=float, default=60, help="seconds of appends and queries alone before the first")
+    e.add_argument("--appends", type=int, default=0, help="readings appended before that, to count their requests")
+    e.add_argument(
+        "--drop", action="store_true", help="at the end, drop the exported customers' tables (layout=tables)"
+    )
     e.add_argument("--ttfb-ms", type=int, default=0, help="latency the proxy adds per request (local object stores)")
     e.add_argument("--mibps", type=int, default=0, help="throughput cap per response the proxy applies, 0 for none")
     e.add_argument("--label", default="", help="free text recorded with the run")

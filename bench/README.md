@@ -340,7 +340,12 @@ minute before the first export, so the results say how much slower they get.
 Every file is read afterwards. It must have all rows of the customer's history and none of another customer, with the
 sums that the generator noted. "Needed" is the customer's share, by rows, of the bytes of the table's data files.
 
-**Delete** isn't built yet ([spec 17](../spec/0017-deletes.md), [spec 18](../spec/0018-gdpr-erasure.md)). On the same
+**What a layout costs besides:** `--appends N` first appends the next N readings of all devices one after another and counts
+their requests, with the maintenance that comes with a commit. With a table per customer, that is 100 commits for each
+reading. `--drop` drops the three customers' tables at the end and counts what that takes. It looks at what is left: a
+marker and the version hint of each table, so its name stays in the bucket, and none of its data.
+
+**Delete** of one customer out of a table with others isn't built yet ([spec 17](../spec/0017-deletes.md), [spec 18](../spec/0018-gdpr-erasure.md)). On the same
 tables, with the same three customers and the same appends and queries beside it, it will measure:
 
 - The time until no query shows a row of the customer: of the table, its rollups, and its latest values, in a reader that

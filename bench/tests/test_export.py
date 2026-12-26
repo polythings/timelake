@@ -129,6 +129,18 @@ def test_exports_out_of_timelake(config: BenchConfig, layout: str) -> None:
     before = next(r["beside"] for r in records if r["kind"] == "before")
     assert {"latest", "week"} <= set(before)  # an append to 100 tables can take longer than that
     assert all(r["needed_bytes"] > 0 for r in exports)
+    if layout == "tables":
+        options = replace(options, runs=0, pace=0, appends=1, drop=True, formats=())
+        ends = read_jsonl(export.run(workload, [place], options))
+        assert [r["commits"] for r in ends if r["kind"] == "appends"] == [CUSTOMERS]
+        drops = [r for r in ends if r["kind"] == "drop"]
+        assert [(r["customer"], r["tables"], r["others"]) for r in drops] == [
+            (size, 2, "ok") for size in ("small", "middle", "largest")
+        ]
+        # A marker and the version hint of each table: its name stays, and no data.
+        assert all(len(r["left"]) == 4 for r in drops)
+        assert not [path for r in drops for path in r["left"] if not path.endswith((".json", "version-hint.text"))]
+        return
     # The next export goes on where the appends of this one ended.
     again = read_jsonl(export.run(workload, [place], replace(options, pace=0, formats=("csv",))))
     assert next(r["arrived"] for r in again if r["kind"] == "tables") > 0
