@@ -759,10 +759,12 @@ async fn a_batch_that_goes_back_is_looked_at_once_it_is_stored() {
     assert_eq!(receipt.committed().await, Err(WaitError::SchemaChanged));
     assert_eq!((stored(&dir).await, events(&dir).await), (0, vec![]));
     assert_eq!((pipeline.stats().returned, pipeline.stats().events), (1, 0));
+    assert!(!state_file(&dir, "_all", 1).exists(), "a state knows of rows that aren't stored");
 
-    for batch in [first.clone(), second] {
+    for (batch, number) in [first.clone(), second].into_iter().zip(1..) {
         let done = commit(&pipeline, batch).await;
         assert_eq!((done.rows, done.duplicate), (1, false));
+        assert!(state_file(&dir, "_all", number).exists() && !state_file(&dir, "_all", number + 1).exists());
     }
     assert_eq!(events(&dir).await, expected);
     // Once more, now that they have seen it.
