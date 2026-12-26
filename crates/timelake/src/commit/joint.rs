@@ -103,9 +103,10 @@ pub(crate) async fn append(table: &Table, append: Append, data: &Uploads) -> Res
         };
         match seat.answer().await {
             Answer::Committed(committed) => {
-                let Committed { table, snapshot_id, attempts: made, maintains } = *committed;
+                let Committed { table, snapshot_id, attempts: made, index_deleted, maintains } = *committed;
                 let (version, duration) = (table.version(), attempts.started.elapsed());
-                let info = CommitInfo { snapshot_id, version, attempts: made, duration, duplicate: false };
+                let info =
+                    CommitInfo { snapshot_id, version, attempts: made, duration, duplicate: false, index_deleted };
                 return Ok(Appended { table, info, maintains });
             }
             Answer::Unknown(why) => return Err(Error::CommitUnknown(why)),
@@ -303,6 +304,8 @@ struct Committed {
     table: Table,
     snapshot_id: i64,
     attempts: usize,
+    /// See [`CommitInfo::index_deleted`].
+    index_deleted: bool,
     /// See [`Appended::maintains`].
     maintains: Option<HashSet<Option<i32>>>,
 }
@@ -390,6 +393,7 @@ struct Done {
     table: Table,
     snapshot_id: i64,
     attempts: usize,
+    index_deleted: bool,
     members: Vec<usize>,
 }
 
@@ -537,7 +541,9 @@ impl Joint {
             match attempt {
                 Ok(Attempt::Committed(table)) => {
                     let (snapshot_id, attempts, members) = (writer.snapshot_id, attempts.made, there.clone());
-                    return Ok(Some(Done { table: *table, snapshot_id, attempts, members }));
+                    let (before, after) = (base.last_value_index(), table.last_value_index());
+                    let index_deleted = new.change.lost_index(before.as_deref(), after.as_deref());
+                    return Ok(Some(Done { table: *table, snapshot_id, attempts, index_deleted, members }));
                 }
                 Ok(Attempt::Lost(newest)) => {
                     let there = self.begin(members);
@@ -585,12 +591,12 @@ impl Done {
     /// Tells the `members` that are in the commit. Of those that do maintenance, one does it, for the partitions of all, and
     /// only that one: the last one whose caller is still there, since it has waited the least.
     fn tell(self, members: &mut [Member]) {
-        let Self { table, snapshot_id, attempts, members: there } = self;
+        let Self { table, snapshot_id, attempts, index_deleted, members: there } = self;
         let mut partitions = Some(there.iter().flat_map(|&n| members[n].offer.append.partitions.clone()).collect());
         for number in there.into_iter().rev() {
             let member = &mut members[number];
             let maintains = partitions.take_if(|_| member.offer.append.maintains);
-            let committed = Committed { table: table.clone(), snapshot_id, attempts, maintains };
+            let committed = Committed { table: table.clone(), snapshot_id, attempts, index_deleted, maintains };
             if let Some(Answer::Committed(committed)) = member.tell(Answer::Committed(Box::new(committed))) {
                 partitions = partitions.or(committed.maintains);
             }

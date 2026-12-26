@@ -52,7 +52,8 @@ class MaintainReport(TypedDict):
     gave up before it published, or by a writer with an outdated version.
     ``objects_outside`` counts files no snapshot uses any more that are in another store than the table: they are left
     alone. ``batch_id_files_lost`` counts files with batch ids that another program had deleted, now replaced by empty
-    ones: the batches that were in them count as new. ``seconds`` is the time the run took.
+    ones: the batches that were in them count as new. ``index_built`` says that the table had no last-value index, so
+    the run built one, and read ``index_bytes_read`` of data files for it. ``seconds`` is the time the run took.
     """
 
     partitions_compacted: int
@@ -70,6 +71,8 @@ class MaintainReport(TypedDict):
     rollups_refreshed: int
     rollup_rows: int
     rollup_rows_skipped: int
+    index_built: bool
+    index_bytes_read: int
     snapshots_expired: int
     objects_deleted: int
     objects_waiting: int
@@ -150,6 +153,7 @@ class _AppendResult(TypedDict):
     commit_ms: float
     attempts: int
     duplicate: bool
+    index_deleted: bool
 
 
 class AppendResult(_AppendResult, total=False):
@@ -160,6 +164,8 @@ class AppendResult(_AppendResult, total=False):
     ``Table.maintain()`` later instead of retrying the append). Both are there when only the refresh of a rollup
     failed: ``maintenance`` says what the rest of the run did. ``version`` is the append's when maintenance failed, also
     if a part of it committed. A skipped duplicate batch reports 0 rows, files and bytes with ``duplicate`` set.
+    ``index_deleted`` says that another program had deleted the table's last-value index, so queries for the newest rows
+    read the data files until ``Table.maintain()`` has built one. Later appends don't report it again.
     """
 
     maintenance: MaintainReport
@@ -219,7 +225,7 @@ class TableInfo(TypedDict):
 
     ``format_version`` is Iceberg's, ``timelake_format_version`` the table format's. ``retention`` is a duration
     such as ``"90d"``. ``partitions`` are newest first; ``snapshots`` are the newest 50, newest first, of
-    ``snapshot_count``.
+    ``snapshot_count``. ``warnings`` say what is wrong with the table, and what to do.
     """
 
     name: str
@@ -245,3 +251,4 @@ class TableInfo(TypedDict):
     rollup: RollupInfo | None
     partitions: list[PartitionInfo]
     snapshots: list[SnapshotInfo]
+    warnings: list[str]

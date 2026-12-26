@@ -6,6 +6,7 @@ use arrow::array::AsArray;
 use arrow::compute::concat_batches;
 use arrow::datatypes::Float64Type;
 use timelake_format::batch_ids::BatchNumber;
+use timelake_format::layout::head_uri;
 use timelake_format::rows::with_ingest_time;
 use timelake_format::{property, summary};
 use tokio::runtime::Runtime;
@@ -32,7 +33,10 @@ struct Line {
 impl Line {
     async fn new(options: TableOptions) -> Self {
         let (lake, store) = faulty_lake();
-        let table = lake.create_table("iot.r", &schema(), options).await.unwrap();
+        Self::of(lake.create_table("iot.r", &schema(), options).await.unwrap(), store).await
+    }
+
+    async fn of(table: Table, store: Arc<FaultyStore>) -> Self {
         crate::flush().await;
         let turn = Some(table.lake().commit_queues().turn_of(&table));
         Self { store, table, turn, appends: vec![] }
@@ -630,6 +634,26 @@ async fn a_caller_that_gives_up_leaves_the_maintenance_to_later_appends() {
         crate::flush().await;
         assert_eq!(devices(&store).await, (1..=2 + appends).collect::<Vec<_>>());
     }
+}
+
+/// If the file of the last-value index was deleted, the commit goes on without one, and each append hears that.
+#[tokio::test]
+async fn each_append_hears_that_the_index_was_deleted() {
+    let (lake, store) = faulty_lake();
+    let table = table_with(&lake, opts(), 0..1).await;
+    crate::flush().await;
+    for uri in [table.last_value_index().unwrap(), head_uri(table.location())] {
+        table.lake().storage().delete(&uri).await.unwrap();
+    }
+    let mut line = Line::of(reopen(&store).table("iot.r").await.unwrap(), store).await;
+    line.row(1, no_maintenance()).await;
+    line.row(2, no_maintenance()).await;
+    let (store, done) = line.go().await;
+    let done: Vec<_> = done.into_iter().map(Result::unwrap).collect();
+    let told: Vec<_> = done.iter().map(|(_, result)| (result.commit.version, result.commit.index_deleted)).collect();
+    assert_eq!(told, [(3, true), (3, true)]);
+    assert!(done[0].0.last_value_index().is_none());
+    assert_eq!(devices(&store).await, [0, 1, 2]);
 }
 
 /// The append that is to do the maintenance can leave it to a later call, as one alone can. It is for the partitions that

@@ -18,8 +18,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   100 commits by any writer. The settings `batch-id-retention` and `max-batch-ids` change that. The ids of expired
   snapshots are in one file that writers read and queries don't. If another program deletes such a file, appends with an
   id fail and name it, until `timelake maintain` has put an empty one in its place (`batch_id_files_lost`). Exclude
-  `metadata/batch-ids-*` when another engine removes orphan files, and `metadata/lvi-*` too: without the last-value index
-  and the head, every append fails ([#555](https://github.com/polythings/timelake/issues/555)).
+  `metadata/batch-ids-*` when another engine removes orphan files, and `metadata/lvi-*` too, the last-value index.
+- `timelake maintain` builds a last-value index for a table that has none, since another engine has committed or has
+  deleted it. Before, only `timelake upgrade` did. It reads the series key and the time of every row, and says how much
+  that was. `--no-index` (`index=False` in Python) leaves the table as it is: where another engine commits often, each run
+  would read them again. `timelake info` has a warning for a table without an index.
 - A batch can have a number beside its id, for senders that number their batches and append them in that order:
   `append(…, batch_number=("line 1", 42))` in Python, `BatchId::number` in Rust. The table keeps the last number of each
   input without a time limit (`Table.batch_number(input)`). A batch with that number or a lower one is a duplicate.
@@ -196,6 +199,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- If another program deleted the last-value index and the head, which Iceberg's metadata doesn't name, every append failed
+  from then on, and so did queries for the newest rows. Both go on now. The append says so (`index_deleted`, in
+  TypeScript `indexDeleted`), and the queries read the data files until `timelake maintain` has built an index
+  ([#555](https://github.com/polythings/timelake/issues/555)).
 - A batch that is sent again counts as written only if the newest version of the table has it. A process that had the
   table open answered from its own version: also after another one had dropped the table, or taken the batch out with a
   rollback.
