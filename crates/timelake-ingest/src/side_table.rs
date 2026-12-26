@@ -170,7 +170,7 @@ mod tests {
     use std::collections::HashMap;
 
     use tempfile::TempDir;
-    use timelake::arrow::array::{ArrayRef, Int64Array};
+    use timelake::arrow::array::Int64Array;
 
     use super::*;
 
@@ -178,10 +178,9 @@ mod tests {
     #[tokio::test]
     async fn two_appends_at_once_are_counted_together() {
         let dir = TempDir::new().unwrap();
-        let values: ArrayRef = Arc::new(Int64Array::from(vec![1]));
-        let rows = [RecordBatch::try_from_iter([("v", values)]).unwrap()];
+        let (key, schema) = ("outputs.events.table", timelake::parse_schema("v:long").unwrap());
+        let rows = [RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))]).unwrap()];
         let options = TableOptions { dedup: Some(false), ..TableOptions::default() };
-        let (key, schema) = ("outputs.events.table", rows[0].schema());
         let needs =
             Needs { key, schema, optional: vec!["v".into()], options, follows: false, dedup: "rows are missing" };
         let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();

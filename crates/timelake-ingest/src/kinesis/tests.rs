@@ -507,7 +507,6 @@ async fn records_that_take_too_much_memory_together_are_stored() {
     let has_written: Change = |file| {
         file["state"]["batches"] = 2.into();
         file["state"]["batch"]["number"] = 2.into();
-        file["state"]["batch"]["id"] = "2-again".into();
     };
     for change in [None, Some(has_written)] {
         let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
