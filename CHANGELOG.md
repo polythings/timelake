@@ -198,6 +198,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A `decimal` column compared with a number such as `1234567.89` missed equal rows without an error, with `=`, `IN`, and
+  `BETWEEN`, and `>` found a row that is equal ([#541](https://github.com/polythings/timelake/issues/541)). Such a number
+  is a `double` for DataFusion, whose cast to a decimal has other last digits. It's now compared as it's written, up to
+  15 digits. Computed numbers, and columns that are `double`, still need a `CAST`
+  ([docs](https://timelake.dev/docs/querying#decimals)).
 - If another program deleted the last-value index and the head, which Iceberg's metadata doesn't name, every append failed
   from then on, and so did queries for the newest rows. Both go on now. The append says so (`index_deleted`, in
   TypeScript `indexDeleted`), and the queries read the data files until `timelake maintain` has built an index
