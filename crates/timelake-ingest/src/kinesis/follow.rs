@@ -317,7 +317,12 @@ impl<S: Stream, O: Output> Follower<S, O> {
         let mut room = Room::new(&self.settings);
         let mut committing = self.commit_again(stream, &state, held.start());
         // The table has a higher number if somebody has deleted the files, or put old ones back.
-        state.batches = state.batches.max(self.output.last_number().await);
+        let last = tokio::select! {
+            last = self.output.last_number() => last,
+            // The table can be out of reach. Whoever reads next stores the batch that is on its way.
+            () = &mut stop => return self.give_up(&held, state, Left::Stopped).await,
+        };
+        state.batches = state.batches.max(last);
         let mut reporter = Reporter::new(self.settings.clone(), self.clock.clone(), self.status.clone());
         let (mut since, mut stopping, mut replaced) = (None, false, false);
         loop {

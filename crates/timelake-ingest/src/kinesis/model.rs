@@ -309,6 +309,8 @@ fn number(id: &str) -> u64 {
 /// A table that remembers ids for some time only, and the number of the last batch for good.
 #[derive(Debug, Default)]
 struct Table {
+    /// Nobody can reach it.
+    is_away: AtomicBool,
     /// Bytes that a record takes as a row, besides a few.
     row: AtomicUsize,
     /// The most records that fit in one batch, if there is a limit, and the least that this ever was.
@@ -396,6 +398,9 @@ impl Output for Writer {
         let (steps, table) = (self.steps.clone(), self.table.clone());
         async move {
             steps.step().await;
+            while table.is_away.load(Ordering::Relaxed) {
+                tokio::time::sleep(SECOND).await;
+            }
             let last = table.last();
             steps.step().await;
             last
@@ -841,6 +846,33 @@ async fn a_process_can_be_harmed_at_any_step() {
     }
     // It has looked whether the batch is still its own, and writes it when the table has forgotten the id.
     assert!(stood_before_the_table > 0);
+}
+
+/// A process is told to stop while it can't reach the table. It ends, and the next one goes on at once with the batch
+/// that was on its way.
+#[tokio::test(start_paused = true)]
+async fn a_process_can_stop_while_the_table_is_out_of_reach() {
+    let mut on_its_way = 0;
+    for at in 0..40 {
+        let world = World::new(1, Duration::from_hours(24), 1);
+        world.put("a");
+        world.process(&[(at, Harm::Ends)], None, 0.0);
+        tokio::time::sleep(5 * SECOND).await;
+        world.table.is_away.store(true, Ordering::Relaxed);
+        let second = world.process(&[], None, 0.0);
+        tokio::time::sleep(2 * TAKEOVER).await;
+        second.stop.notify_one();
+        let ended = tokio::time::timeout(5 * SECOND, second.task).await;
+        ended.expect("it waits for the table").unwrap().unwrap();
+        on_its_way += u32::from(!world.newest().await.unwrap()["state"]["batch"].is_null());
+        world.table.is_away.store(false, Ordering::Relaxed);
+        let (third, began) = (world.process(&[], None, 0.0), Instant::now());
+        world.settle().await;
+        assert!(began.elapsed() < TAKEOVER, "{at}: {:?}", began.elapsed());
+        assert_eq!(world.check(), 0, "{at}");
+        world.stop(vec![third]).await;
+    }
+    assert!(on_its_way > 0);
 }
 
 /// A stream of 4 minutes that is older than that has deleted records before anybody asked. That is no gap,
