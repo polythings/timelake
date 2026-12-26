@@ -217,6 +217,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- The TypeScript writer stored `NaN` and `Infinity` as null, without an error, since JSON has no such numbers, and an
+  invalid `Date`, too. A `float` or `double` column keeps these numbers now, other columns of numbers refuse them, and an
+  invalid `Date` is an error. `append` with an Arrow IPC stream was never affected.
 - The version hint of a slow writer could replace that of a newer commit by another process, until the table's next
   commit ([#588](https://github.com/polythings/timelake/issues/588)). Timelake's readers noticed, but DuckDB read the
   older version, without the newest rows. The hint is now written only if it hasn't changed since this process wrote or
