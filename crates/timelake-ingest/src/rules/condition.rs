@@ -7,9 +7,9 @@ use timelake::arrow::datatypes::DataType;
 use timelake::datafusion::common::DFSchema;
 use timelake::datafusion::common::tree_node::TreeNode;
 use timelake::datafusion::error::DataFusionError;
-use timelake::datafusion::execution::session_state::SessionState;
 use timelake::datafusion::logical_expr::{Expr, ExprSchemable, Volatility};
 use timelake::datafusion::physical_expr::PhysicalExpr;
+use timelake::{Error, Session};
 
 /// A condition on the columns of a row.
 #[derive(Debug)]
@@ -20,19 +20,30 @@ pub(super) struct Condition {
 
 impl Condition {
     /// The condition `sql` on rows of `schema`.
-    pub(super) fn new(state: &SessionState, schema: &DFSchema, sql: &str) -> Result<Self, String> {
+    pub(super) fn new(session: &Session, schema: &DFSchema, sql: &str) -> Result<Self, String> {
         let failed = |e: DataFusionError| format!("{sql:?}: {}", e.strip_backtrace());
-        let expr = state.create_logical_expr(sql, schema).map_err(failed)?;
+        let expr = session.expression(sql, schema).map_err(|e| match e {
+            Error::DataFusion(e) => failed(e),
+            e => format!("{sql:?}: {e}"),
+        })?;
         if let Some(function) = changing_function(&expr) {
             return Err(format!(
                 "{sql:?}: {function} gives another result each time, and a rule is about the times and values of rows"
             ));
         }
-        let physical = state.create_physical_expr(expr.clone(), schema).map_err(failed)?;
+        let physical = session.context().state().create_physical_expr(expr.clone(), schema).map_err(failed)?;
         match expr.get_type(schema).map_err(failed)? {
             DataType::Boolean => Ok(Self { expr, physical }),
             other => Err(format!("{sql:?} is a value of the type {other}, not a condition")),
         }
+    }
+
+    /// The condition `sql` in a session of its own, for tests.
+    #[cfg(test)]
+    pub(super) fn alone(schema: &DFSchema, sql: &str) -> Result<Self, String> {
+        let folder = tempfile::tempdir().unwrap();
+        let lake = timelake::Lake::open(folder.path().to_str().unwrap(), std::collections::HashMap::new()).unwrap();
+        Self::new(&Session::new(lake), schema, sql)
     }
 
     /// The columns it is about.
@@ -91,7 +102,6 @@ fn changing_function(expr: &Expr) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use timelake::arrow::array::{Array, Int64Array, StringArray};
-    use timelake::datafusion::prelude::SessionContext;
 
     use super::*;
 
@@ -104,7 +114,7 @@ mod tests {
 
     fn condition(sql: &str) -> Result<Condition, String> {
         let schema = DFSchema::try_from(rows().schema()).unwrap();
-        Condition::new(&SessionContext::new().state(), &schema, sql)
+        Condition::alone(&schema, sql)
     }
 
     /// A row the condition fails on counts for nothing, and takes no other row with it.

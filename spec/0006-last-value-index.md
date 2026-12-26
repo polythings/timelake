@@ -56,13 +56,14 @@ hundreds of thousands of series; making its cost per commit independent of the s
     ingestion, `index_deleted` in what an append returns, and `warnings` in `timelake info`.
   - A missing file of batch ids stays an error ([spec 11](0011-appends.md)), since going on could double rows.
 - **`maintain` builds a missing index** (#481), after compaction, so that it reads the merged files. To know whether the
-  index is there, each run sends one request more, also one that has nothing else to do. It has the bytes read
-  in its report (`index_built`, `index_bytes_read`), and is switched off by `--no-index`. It reads the keys and times of
-  the whole table, and then the newest rows, so the maintenance in an append leaves it alone. Where another engine commits
-  often, each scheduled run does that again. If others commit before the index is there, or data files expire before they
-  are read, it goes on from the newest version, at most 10 times. Then the run ends with an error once its expiry is done,
-  and the table stays without an index. Going on from the last snapshot with an index, and reading only the files
-  added since, is open.
+  index is there, each run sends one request more, also one that has nothing else to do. It has the bytes read in its
+  report (`index_built`, `index_bytes_read`), and is switched off by `--no-index`. It reads the keys and times of the
+  whole table, and then the newest rows, so the maintenance in an append leaves it alone. It does so too if the head
+  still has the index inline, from which the next append would write the file: that is slow, but right. Where another
+  engine commits often, each scheduled run does that again. If others commit before the index is there, or data files
+  expire before they are read, it goes on from the newest version, at most 10 times. Then the run ends with an error
+  once its expiry is done, and the table stays without an index. Going on from the last snapshot with an index, and
+  reading only the files added since, is open.
 - **Size.** The index has one row per series that has rows in the table. When retention drops partitions, the series
   whose newest row was in them leave the index in the same commit, so with a retention the index is bounded by the
   series seen within it, however many come and go. Without one it grows with every series ever seen, as the table does.

@@ -556,9 +556,13 @@ async fn batches_are_found_with_their_append() {
         Some(devices)
     };
     assert_eq!(devices(&reopened, current(&first)).await.unwrap(), [1, 2, 3]);
-    let of_a_batch = reopened.rows_of_batch("2").await.unwrap().unwrap();
-    assert_eq!(of_a_batch.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+    // Of a batch that came with others, nobody can tell which rows are its own. No file says so.
+    let before = store.gets();
+    assert!(reopened.rows_of_batch("2").await.unwrap().is_none());
     assert!(reopened.rows_of_batch("7").await.unwrap().is_none());
+    assert_eq!(store.gets(), before);
+    let of_one = reopened.rows_of_batch("4").await.unwrap().unwrap();
+    assert_eq!(of_one.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
 
     // The table still knows the batches of expired snapshots, but not which rows were theirs.
     let t = append(&reopened, 9).await.unwrap();

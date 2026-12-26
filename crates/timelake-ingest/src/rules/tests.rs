@@ -29,8 +29,13 @@ use timelake::arrow::datatypes::TimestampMicrosecondType;
 use timelake::{AppendOptions, TableOptions};
 
 use super::journal::EventLog;
-use super::state::State;
 use super::*;
+
+mod kinds;
+mod limits;
+mod outcomes;
+mod review;
+mod skipped;
 
 /// The id of the table, for the journals.
 const TABLE: &str = "t";
@@ -135,6 +140,8 @@ struct Seen {
     states: Vec<(HashMap<String, i64>, Vec<String>)>,
     /// The ids of the events that somebody was told are in their table.
     written: HashSet<String>,
+    /// What the process was doing that stored each of `states` ([`GatedStore::doing`]).
+    looks: Vec<usize>,
 }
 
 /// A process's way to the store.
@@ -146,6 +153,8 @@ struct GatedStore {
     faults: Arc<Faults>,
     objects: Arc<dyn ObjectStore>,
     seen: Arc<Mutex<Seen>>,
+    /// What its process is doing now, as a number that a test gives it.
+    doing: Arc<AtomicUsize>,
 }
 
 impl fmt::Display for GatedStore {
@@ -181,6 +190,7 @@ impl ObjectStore for GatedStore {
                 let name: HashMap<String, String> = serde_json::from_str(name).unwrap();
                 (name["device"].clone(), series.last)
             };
+            self.seen.lock().unwrap().looks.push(self.doing.load(Ordering::SeqCst));
             let ids = events.iter().flat_map(|rows| column(rows, "id").iter().flatten().map(String::from));
             self.seen.lock().unwrap().states.push((state.series.iter().map(last).collect(), ids.collect()));
         }
@@ -338,7 +348,8 @@ impl Fixture {
         let folder = lake.storage().path(&format!("{}/ingest/p/rules", table.location())).unwrap();
         let (gate, faults) = (gate.clone(), Faults::new(0, 0.0));
         let (id, objects) = (table.metadata().uuid().to_string(), lake.storage().object_store());
-        let objects = GatedStore { table: id.clone(), gate, faults, objects, seen: Arc::default() };
+        let objects =
+            GatedStore { table: id.clone(), gate, faults, objects, seen: Arc::default(), doing: Arc::default() };
         rules.journal = Journal::new(Arc::new(objects), folder, id, rules.events.log(), Arc::default());
         rules
     }
@@ -420,6 +431,11 @@ impl Process<'_> {
     }
 }
 
+/// The time of the clock.
+fn now() -> i64 {
+    Utc::now().timestamp_micros()
+}
+
 /// Tries until the events of the newest state are in their table.
 async fn published(journal: &Journal) {
     while let Err(e) = journal.publish(WHOLE).await {
@@ -441,7 +457,15 @@ impl<'f> World<'f> {
         let (gate, taken) = (Arc::<Gate>::default(), Arc::<Mutex<Option<usize>>>::default());
         let (objects, faults, seen) = (self.objects.clone(), self.faults.clone(), self.seen.clone());
         let table = TABLE.into();
-        let objects = GatedStore { table, gate: gate.clone(), faults: faults.clone(), objects, seen: seen.clone() };
+        let (gate_of_store, faults_of_store, seen_by_store) = (gate.clone(), faults.clone(), seen.clone());
+        let objects = GatedStore {
+            table,
+            gate: gate_of_store,
+            faults: faults_of_store,
+            objects,
+            seen: seen_by_store,
+            doing: Arc::default(),
+        };
         let log = GatedLog { gate: gate.clone(), faults, log, seen };
         let journal = Journal::new(Arc::new(objects), self.folder.clone(), TABLE.into(), Arc::new(log), Arc::default());
         let work = {
@@ -453,7 +477,7 @@ impl<'f> World<'f> {
                     *taken.lock().unwrap() = Some(batch);
                     let rows = self.fixture.rows(&self.batches[batch]);
                     let events = loop {
-                        match self.fixture.rules.look(&journal, WHOLE, &rows).await {
+                        match self.fixture.rules.look(&journal, WHOLE, &rows, &[], now()).await {
                             Ok(Looked::Stored { events }) => break events,
                             Ok(Looked::Refused) | Err(AppendError::Retry(_)) => {}
                             Err(e) => panic!("{e:?}"),
@@ -694,11 +718,30 @@ async fn whatever_happens_to_two_processes_every_incident_is_raised_and_cleared_
     histories(0..600).await;
 }
 
-/// `cargo test --release -p timelake-ingest --lib -- --ignored many_histories`
-#[tokio::test]
-#[ignore = "takes minutes"]
-async fn many_histories() {
-    histories(1_000..50_000).await;
+/// Parts that run side by side: `cargo test --release -p timelake-ingest --lib -- --ignored many_histories`
+macro_rules! many_histories {
+    ($($name:ident: $seeds:expr,)*) => {
+        mod many_histories {
+            $(
+                #[tokio::test]
+                #[ignore = "takes minutes"]
+                async fn $name() {
+                    super::histories($seeds).await;
+                }
+            )*
+        }
+    };
+}
+
+many_histories! {
+    part_1: 1_000..7_000,
+    part_2: 7_000..13_000,
+    part_3: 13_000..19_000,
+    part_4: 19_000..25_000,
+    part_5: 25_000..31_000,
+    part_6: 31_000..37_000,
+    part_7: 37_000..43_000,
+    part_8: 43_000..50_000,
 }
 
 /// The same with files on a disk, and with an events table that each process opens for itself.
@@ -716,9 +759,7 @@ async fn the_events_table_has_every_incident_once() {
         history(&world, &mut rng, log).await;
         let expected = world.expected();
         assert_ne!(expected, []);
-        let session = Session::new(fixture.lake.clone());
-        let rows = session.sql("SELECT device, time, state, since FROM iot.r_events").await.unwrap();
-        let mut rows: Vec<_> = rows.collect().await.unwrap().iter().flat_map(told).collect();
+        let mut rows = fixture.events().await;
         rows.sort();
         assert_eq!(rows, expected, "history {seed}");
     }

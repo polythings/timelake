@@ -13,13 +13,14 @@ use datafusion::sql::sqlparser::dialect::Dialect;
 use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 
 use super::asof;
+use super::depth::{self, MaxDepth};
 use crate::error::{Error, Result};
 
 /// One SQL statement, as [`Session::parse`](super::Session::parse) splits a script.
 #[derive(Clone, Debug)]
 pub enum Statement {
     /// A statement DataFusion plans: queries, `SET`, `SHOW`, `EXPLAIN` and the rest.
-    Sql(Box<DfStatement>),
+    Sql(Arc<DfStatement>),
     /// A statement about a rollup.
     Rollup(RollupStatement),
 }
@@ -92,9 +93,18 @@ pub(super) fn only<T>(items: impl IntoIterator<Item = T>) -> Option<T> {
     items.next().is_none().then_some(first)
 }
 
-/// Splits `sql` into statements at semicolons outside literals and comments.
-pub(super) fn parse(sql: &str, dialect: &dyn Dialect, recursion_limit: usize) -> Result<Vec<Statement>> {
-    let tokens = Tokenizer::new(dialect, sql).tokenize_with_location().map_err(|e| Error::invalid(e.to_string()))?;
+pub(super) fn tokens(sql: &str, dialect: &dyn Dialect) -> Result<Vec<TokenWithSpan>> {
+    Tokenizer::new(dialect, sql).tokenize_with_location().map_err(|e| Error::invalid(e.to_string()))
+}
+
+/// Splits `sql` into statements at semicolons outside literals and comments. An error if one is deeper than `max_depth`.
+pub(super) fn parse(
+    sql: &str,
+    dialect: &dyn Dialect,
+    recursion_limit: usize,
+    max_depth: MaxDepth,
+) -> Result<Vec<Statement>> {
+    let tokens = tokens(sql, dialect)?;
     let offsets = LineOffsets::new(sql);
     let mut out = vec![];
     for piece in tokens.split(|t| t.token == Token::SemiColon) {
@@ -105,18 +115,20 @@ pub(super) fn parse(sql: &str, dialect: &dyn Dialect, recursion_limit: usize) ->
             continue;
         }
         let text = &sql[offsets.at(first.span.start)..offsets.at(last.span.end)];
-        let tokens =
-            Tokenizer::new(dialect, text).tokenize_with_location().map_err(|e| Error::invalid(e.to_string()))?;
-        let statements = DFParserBuilder::new(asof::with_match_conditions(tokens).map_err(Error::invalid)?)
-            .with_dialect(dialect)
-            .with_recursion_limit(recursion_limit)
-            .build()?
-            .parse_statements()?;
-        let Some(mut s) = only(statements) else {
-            return Err(Error::invalid(format!("can't parse {text:?} as one statement")));
-        };
-        asof::rewrite_statement(&mut s).map_err(Error::invalid)?;
-        out.push(Statement::Sql(Box::new(s)));
+        let tokens = self::tokens(text, dialect)?;
+        let tokens = asof::with_match_conditions(tokens).map_err(Error::invalid)?;
+        let statement = depth::parsing(max_depth.check_tokens(&tokens)?, || {
+            let mut parser =
+                DFParserBuilder::new(tokens).with_dialect(dialect).with_recursion_limit(recursion_limit).build()?;
+            let Some(mut statement) = only(parser.parse_statements()?) else {
+                return Err(Error::invalid(format!("can't parse {text:?} as one statement")));
+            };
+            depth::balance(&mut statement);
+            max_depth.check_statement(&statement)?;
+            asof::rewrite_statement(&mut statement).map_err(Error::invalid)?;
+            Ok(Statement::Sql(Arc::new(statement)))
+        });
+        out.push(statement?);
     }
     Ok(out)
 }
@@ -293,7 +305,7 @@ mod tests {
     use super::*;
 
     fn parse(sql: &str) -> Vec<Statement> {
-        super::parse(sql, &GenericDialect {}, 50).unwrap()
+        super::parse(sql, &GenericDialect {}, 50, MaxDepth(50)).unwrap()
     }
 
     #[test]
@@ -346,7 +358,7 @@ mod tests {
         for bad in
             ["CREATE MATERIALIZED ROLLUP r", "DROP MATERIALIZED ROLLUP r extra", "CREATE MATERIALIZED ROLLUP r AS"]
         {
-            assert!(super::parse(bad, &GenericDialect {}, 50).is_err(), "{bad}");
+            assert!(super::parse(bad, &GenericDialect {}, 50, MaxDepth(50)).is_err(), "{bad}");
         }
     }
 }

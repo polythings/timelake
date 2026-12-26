@@ -168,3 +168,21 @@ fn a_mistake_in_the_configuration_ends_it() {
     assert!(Program::start(right).ended().success());
     assert!(!dir.path().join("lake").exists());
 }
+
+/// Whoever has removed what a rule failed on calls it with the pipeline's own configuration, also in its container.
+#[test]
+fn rules_look_again_at_what_they_failed_on() {
+    let dir = TempDir::new().unwrap();
+    let rules = "rules: [{name: high, range: {column: value, max: 5}}]\n";
+    let retry = |more: &str, args: &[&str]| {
+        let mut command = command(&dir, &format!("{}{more}", local(&dir)));
+        command.args(["rules", "retry"]).args(args);
+        Program::start(command)
+    };
+    assert!(retry(rules, &[]).ended().success());
+    let file = dir.path().join("pipeline.yaml");
+    assert!(retry(rules, &["--forget", file.to_str().unwrap()]).ended().success());
+    let mut without = retry("", &[]);
+    without.logged("rules: the pipeline has none");
+    assert_eq!(without.ended().code(), Some(1));
+}
