@@ -118,7 +118,12 @@ export const DOCS_NAV: { title: string; items: DocsLink[] }[] = [
       { href: "/docs/typescript", label: "TypeScript client" },
       { href: "/docs/querying", label: "Querying" },
       { href: "/docs/rollups", label: "Rollups" },
-      { href: "/docs/ingestion", label: "Ingestion" },
+      {
+        href: "/docs/ingestion",
+        label: "Ingestion",
+        items: [{ href: "/docs/ingestion/kinesis", label: "Kinesis input" }],
+      },
+      { href: "/docs/rest-catalog", label: "REST catalog" },
       { href: "/docs/settings", label: "Settings" },
       {
         href: "/docs/storage",

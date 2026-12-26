@@ -290,12 +290,12 @@ read first, and replaced only if it is unchanged (`If-Match`), as the head is, w
 later version stays, unless a table that was dropped without a marker left it. A lake object remembers the `ETag` of the
 hint that it wrote last, and tries with that first. So a single writer reads its table's hint once, and each commit after
 one of another process takes a GET more, in the background. Nobody waits for it.
+- The shared writer has no such write (#589).
 
-A host that stops a process between calls, as AWS Lambda does, stops these writes too. With the storage option
+**A host that stops a process between calls,** as AWS Lambda does, stops these writes too. With the storage option
 `timelake_background_writes=off`, a commit waits for them, at most for `commit-timeout`, and succeeds in any case:
 `Table::unwritten` names what isn't written, and Python warns. `flush` waits for all that a process still writes, and
 returns the same. `on` stays the default, since `off` costs time in each commit and gives readers of Timelake nothing.
-- The shared writer has no such write (#589).
 
 ### How long a writer keeps trying (2026-12-25)
 
