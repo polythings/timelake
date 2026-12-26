@@ -13,6 +13,7 @@ issues: [130, 291, 295, 318]
 
 **In progress** · updated 2026-12-25 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Data lifecycle](milestones/data-lifecycle.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 5](0005-file-layout.md), [spec 9](0009-settings.md), [spec 10](0010-supplemental-timestamps.md), [spec 12](0012-late-data-and-dedup.md)
+· decision records: [No hidden column with an id of the series](decisions/0004-no-hidden-series-id.md)
 
 ## Summary
 
@@ -54,8 +55,7 @@ Tables) into a Timelake table. It validates the contract, sets `timelake.*` prop
 re-lay out the data. This is the main migration path from "S3 Tables + Glue".
 
 **Internal series ID:** Timelake computes a stable 64-bit hash of `series_key` for indexing and bucketing, kept in
-indexes only, not as a column (Q4, decided 2026-10-18: a hidden `_series_id` column was measured and decided against,
-[spec 24](0024-in-list-pruning.md)).
+indexes only, not as a column (Q4, [decision 4](decisions/0004-no-hidden-series-id.md)).
 
 ### Partitions another program changed
 

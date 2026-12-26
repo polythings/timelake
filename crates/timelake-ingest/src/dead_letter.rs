@@ -13,6 +13,7 @@ use crate::decode::Rejected;
 use crate::destination::AppendError;
 use crate::error::Result;
 use crate::side_table::{Needs, SideTable};
+use crate::stats::Counters;
 
 /// The table's columns. `encoding` says how `payload` holds the record: `text`, or `base64` for
 /// bytes that aren't UTF-8.
@@ -43,7 +44,7 @@ pub(crate) struct DeadLetters {
 }
 
 impl DeadLetters {
-    pub(crate) fn new(lake: Lake, name: TableName, pipeline: String) -> Result<Self> {
+    pub(crate) fn new(lake: Lake, name: TableName, counters: &Counters) -> Result<Self> {
         let needs = Needs {
             key: "outputs.dead_letter.table",
             schema: timelake::parse_schema(SCHEMA)?,
@@ -59,7 +60,8 @@ impl DeadLetters {
             follows: false,
             dedup: "it would keep one of the records rejected together",
         };
-        Ok(Self { pipeline, table: SideTable::new(lake, name, needs) })
+        let table = SideTable::new(lake, name, needs, counters.maintenance.clone());
+        Ok(Self { pipeline: counters.pipeline.clone(), table })
     }
 
     /// Errs if the table exists and wouldn't keep every record with its reason.

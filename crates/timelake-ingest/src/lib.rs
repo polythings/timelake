@@ -53,6 +53,7 @@ mod halves;
 mod http;
 #[cfg(feature = "kinesis")]
 mod kinesis;
+mod maintenance;
 mod memory;
 mod numbered;
 mod payload;
@@ -82,4 +83,4 @@ pub use pipeline::{Input, Pipeline, Reservation, retry_rules};
 pub use receipt::{Committed, Receipt, Rejection};
 #[cfg(feature = "http")]
 pub use service::Service;
-pub use stats::{Stats, StreamStats};
+pub use stats::{Spent, Stats, StreamStats};

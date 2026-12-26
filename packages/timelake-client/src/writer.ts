@@ -282,10 +282,16 @@ function rootOf(warehouse: string): string {
 /**
  * Rows as newline-delimited JSON: Dates as ISO strings (as JSON does), bigints as exact number
  * literals. `JSON.rawJSON` (ES2025) writes the digits; without it, a bigint beyond 2^53 is an error.
+ *
+ * JSON has no NaN, infinity, or invalid Date, and `JSON.stringify` makes them null. The numbers are written as their
+ * names, which a column of floats reads and other columns of numbers refuse. An invalid Date is an error.
  */
 function rowsJson(rows: readonly Record<string, unknown>[]): string {
   const { rawJSON } = JSON as { rawJSON?: (text: string) => unknown }
-  const replacer = (key: string, v: unknown) => {
+  // A function with `this`, since JSON has already turned a Date into its text when it calls this.
+  function replacer(this: Record<string, unknown>, key: string, v: unknown): unknown {
+    if (typeof v === "number" && !Number.isFinite(v)) return String(v)
+    if (v === null && this[key] instanceof Date) throw new RangeError(`${key}: invalid Date`)
     if (typeof v !== "bigint") return v
     if (rawJSON) return rawJSON(v.toString())
     const n = Number(v)

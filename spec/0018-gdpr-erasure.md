@@ -3,15 +3,17 @@ number: 18
 title: GDPR erasure
 area: Writing
 status: planned
-updated: 2026-10-11
+updated: 2026-12-26
 versions: []
 related: [17, 35]
+issues: [353]
 ---
 
 # 18. GDPR erasure
 
-**Planned** · updated 2026-10-11 · milestones: [Data lifecycle](milestones/data-lifecycle.md), [Technical preview](milestones/technical-preview.md)
+**Planned** · updated 2026-12-26 · milestones: [Data lifecycle](milestones/data-lifecycle.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 17](0017-deletes.md), [spec 35](0035-multitenancy.md)
+· decision records: [Customers share a table, with the customer first in the series key](decisions/0043-customer-first-in-the-key.md)
 
 ## Summary
 
@@ -48,6 +50,7 @@ A logical delete hides data but is not erasure: the bytes still exist in the ori
 | Catalog and reader caches | Invalidate; local caches have a bounded TTL |
 | Ingest state checkpoints | Remove per-series state |
 | **Bucket versioning / replication** | Purge must also delete non-current object versions and replicas, or the job fails loudly. |
+| Names of dropped tables | A drop leaves a marker and the version hint in the table's directory, so its name and its namespace's stay. Give tables names that don't identify anybody; removing the directory for good is open ([#353](https://github.com/polythings/timelake/issues/353)) |
 | User backups outside Timelake | Out of scope; documented |
 
 **Audit without leaking personal data:** Erasure audit records store the request ID and a *salted hash* of the subject identifier, never the raw identifier or predicate values. (Ordinary logical-delete audits, [spec 17](0017-deletes.md), store the predicate as-is.)
@@ -69,10 +72,11 @@ A logical delete hides data but is not erasure: the bytes still exist in the ori
 
 ## Open questions and issues
 
-None open.
+[#353](https://github.com/polythings/timelake/issues/353): what a drop leaves, and what each name in the lake costs.
 
 ## History
 
 - 2026-10-11: D8 accepted (SPEC.md §9.3); Q11 and Q13 resolved
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 14; specs regrouped one per feature, with milestones on the roadmap.
+- 2026-12-26: names of dropped tables stay in the bucket, measured in [#612](https://github.com/polythings/timelake/issues/612).

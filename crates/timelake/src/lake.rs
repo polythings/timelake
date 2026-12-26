@@ -30,6 +30,7 @@ use crate::commit::{BaseFile, dropped, look};
 use crate::contract::{Chunk, Contract, TableOptions, format_duration};
 use crate::error::{Error, Result};
 use crate::head::{self, Codecs, HeadCodec};
+use crate::pointers::{self, Pointers};
 use crate::property;
 use crate::schema::{UTC, normalize_schema};
 use crate::settings::{self, Level};
@@ -104,6 +105,7 @@ struct LakeInner {
     root: String,
     warning: Option<String>,
     caches: Caches,
+    pointers: Pointers,
     head_codecs: Codecs,
     commit_queues: Queues,
 }
@@ -129,6 +131,7 @@ impl Lake {
                 caches: Caches::new(storage.metadata_cache_bytes()),
                 storage,
                 root: root.to_string(),
+                pointers: Pointers::default(),
                 warning,
                 head_codecs: Codecs::default(),
                 commit_queues: Queues::default(),
@@ -159,6 +162,10 @@ impl Lake {
 
     pub(crate) fn caches(&self) -> &Caches {
         &self.inner.caches
+    }
+
+    pub(crate) fn pointers(&self) -> &Pointers {
+        &self.inner.pointers
     }
 
     /// Adds a codec for head objects (see [`crate::head`]), or replaces the one with the same name.
@@ -286,7 +293,7 @@ impl Lake {
             Error::CommitUnknown(format!("{name}: the table was created, but its version hint can't be written ({e})"))
         })?;
         self.remember(&table, asked);
-        head::update(&table);
+        crate::commit::written(&table, [pointers::update_head(&table)]).await;
         if storage.can_list() {
             // The index only serves readers that can't list; a stale one is repaired by the next
             // create, drop or `write_tables_index`, so it must not fail the create.
@@ -322,6 +329,22 @@ impl Lake {
         self.load(&name.try_into()?).await
     }
 
+    /// The current version of a table, or one that this process found to be the current one within the last `max_age`,
+    /// by a load, a query, or a commit of its own. Then the storage isn't asked, and what others have done since isn't
+    /// seen: newer versions, and also that the table was dropped.
+    pub async fn table_within<N>(&self, name: N, max_age: Duration) -> Result<Table>
+    where
+        N: TryInto<TableName>,
+        Error: From<N::Error>,
+    {
+        let name = name.try_into()?;
+        let seen = self.caches().tables.get(&name).filter(|seen| seen.asked.elapsed() < max_age);
+        match seen {
+            Some(Seen { version, .. }) => Ok(Table::cached(self.clone(), version)),
+            None => self.load(&name).await,
+        }
+    }
+
     /// Loads the current version. A version this process already has is confirmed with two
     /// requests at once ([`freshness`]); otherwise the table comes from its head when that is
     /// current (see [`Lake::start_load`]), or through the metadata chain.
@@ -333,7 +356,12 @@ impl Lake {
         {
             return Ok(self.reuse(known, asked));
         }
-        Ok(self.reuse(self.load_cold(name).await?, asked))
+        let loaded = self.load_cold(name).await;
+        if matches!(loaded, Err(Error::NotFound(_))) {
+            // It was dropped since it was seen here.
+            self.forget(name);
+        }
+        Ok(self.reuse(loaded?, asked))
     }
 
     /// Loads the current version of a table this process doesn't know, or not any more.
