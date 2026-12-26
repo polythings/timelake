@@ -34,7 +34,6 @@ use timelake_format::head::{Header, MAX_HEADER};
 use timelake_format::iceberg::Entry;
 use timelake_format::layout::{head_uri, metadata_uri};
 use timelake_format::maintain::Owner;
-use tokio::task::JoinHandle;
 
 /// Attempts to replace a head that other writers keep changing. Each time, one of them has written its own, which can be
 /// older than this one, but is newer than the one before. So a writer is only late as often as others write at that time.

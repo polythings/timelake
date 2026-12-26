@@ -43,7 +43,7 @@ use crate::cache::MetadataFile;
 use crate::error::{Error, Result};
 use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
-use crate::{lvi, pointers};
+use crate::{head, lvi, pointers};
 
 pub(crate) mod batch_ids;
 #[cfg(test)]
