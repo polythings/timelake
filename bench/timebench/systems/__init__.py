@@ -297,6 +297,13 @@ class System(ABC):
         """System-specific fields of the maintenance record."""
         return {}
 
+    def unanswered(self, sql: str) -> str | None:  # noqa: ARG002 (for the systems that have a server)
+        """What the server says of a query whose client is still waiting: running, or finished after how long.
+
+        None without a server, or where it isn't asked. It has to come back in some seconds, whatever the server does.
+        """
+        return None
+
     @classmethod
     def current_state(cls, place: Place) -> dict[str, Any]:
         """What ingest left for the readers, with the answers of the catalog, if the system has one."""

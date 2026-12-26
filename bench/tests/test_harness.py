@@ -686,13 +686,37 @@ def test_a_query_notes_the_requests_made_before_its_first_run(
     monkeypatch.setattr(harness, "counted", lambda _: True)
     spec = harness.RunSpec(config=config, workload=Tiny(), target=Target("local"), systems=["parquet"])
 
-    def worker(*_: object, **__: object) -> subprocess.CompletedProcess[str]:
+    def worker(*_: object) -> subprocess.CompletedProcess[str]:
         proxy.bump(12)
         return subprocess.CompletedProcess([], 0, json.dumps({"times": [0.2, 0.1], "rows": 1, "requests": [5, 1]}), "")
 
-    monkeypatch.setattr(subprocess, "run", worker)
+    monkeypatch.setattr(harness, "answered", worker)
     record = harness.measure(spec, spec.system("parquet"), "duckdb", Tiny().queries()[0], harness.At("ingested", None))
     assert (record["status"], record["requests"], record["setup_requests"]) == ("ok", [5, 1], 6)
+
+
+@pytest.mark.parametrize(
+    ("says", "server"), [("running", "running"), (None, None), (ConnectionError("refused"), "no answer: refused")]
+)
+def test_a_query_without_an_answer_has_the_word_of_its_server(
+    says: str | Exception | None, server: str | None, config: BenchConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client that hangs must not look like a server that is slow."""
+    spec = harness.RunSpec(config=config, workload=Tiny(), target=Target("local"), systems=["parquet"], timeout=0.5)
+    system, query = spec.system("parquet"), Tiny().queries()[0]
+    asked = []
+
+    def unanswered(sql: str) -> str | None:
+        asked.append(sql)
+        if isinstance(says, Exception):
+            raise says
+        return says
+
+    monkeypatch.setattr(system, "unanswered", unanswered)
+    monkeypatch.setattr(harness, "command", lambda _: [sys.executable, "-c", "import time; time.sleep(60)"])
+    record = harness.measure(spec, system, "duckdb", query, harness.At("ingested", None))
+    assert (record["status"], record.get("server")) == ("timeout", server)
+    assert asked == [query.sql_for("duckdb", system.tuning, None)]
 
 
 def test_maintenance_requests_leave_out_reading_the_state_and_storage(
