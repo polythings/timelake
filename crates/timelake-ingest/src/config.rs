@@ -952,18 +952,25 @@ fn from_optional_text<'de, D: Deserializer<'de>, T: FromStr<Err: fmt::Display>>(
 fn duration_or_never<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
     match String::deserialize(d)?.as_str() {
         "never" => Ok(None),
-        text => timelake::parse_duration(text).map(Some).map_err(de::Error::custom),
+        text => parse_duration(text).map(Some),
     }
 }
 
-/// `10s`, `5m`, `90d`.
+/// `250ms`, and what the settings of a table take: `10s`, `5m`, `90d`.
+fn parse_duration<E: de::Error>(text: &str) -> Result<Duration, E> {
+    match text.trim().strip_suffix("ms").and_then(|number| number.trim_end().parse().ok()) {
+        Some(millis) => Ok(Duration::from_millis(millis)),
+        None => timelake::parse_duration(text).map_err(E::custom),
+    }
+}
+
 fn duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
-    timelake::parse_duration(&String::deserialize(d)?).map_err(de::Error::custom)
+    parse_duration(&String::deserialize(d)?)
 }
 
 fn optional_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
     let text = Option::<String>::deserialize(d)?;
-    text.map(|s| timelake::parse_duration(&s).map_err(de::Error::custom)).transpose()
+    text.map(|s| parse_duration(&s)).transpose()
 }
 
 /// A number of bytes, or text with a unit: `512KiB`, `128MiB`, `1GiB`.
@@ -1046,6 +1053,17 @@ limits: {max_held_bytes: 134217728}
         for yaml in examples {
             let config = Config::from_yaml_with(&format!("{FULL}{yaml}"), vars);
             assert_ne!(config.unwrap_or_else(|e| panic!("{e}: {yaml}")).rules.len(), 0);
+        }
+    }
+
+    #[test]
+    fn durations_can_be_milliseconds() {
+        let of = |text: &str| parse_duration::<de::value::Error>(text).map_err(|e| e.to_string());
+        for (text, millis) in [("250ms", 250), (" 40 ms ", 40), ("2s", 2_000), ("1m", 60_000)] {
+            assert_eq!(of(text), Ok(Duration::from_millis(millis)), "{text}");
+        }
+        for wrong in ["ms", "1.5ms", "-1ms", "1 mms", ""] {
+            assert!(of(wrong).is_err(), "{wrong}");
         }
     }
 

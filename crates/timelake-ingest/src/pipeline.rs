@@ -17,13 +17,13 @@ use tokio::time::Instant;
 #[cfg(feature = "kinesis")]
 use crate::commit::numbered;
 use crate::commit::{Committer, Seen};
-use crate::config::{Config, TableConfig};
+use crate::config::{Config, InputConfig, TableConfig};
 use crate::dead_letter::DeadLetters;
 #[cfg(feature = "kinesis")]
 use crate::destination::AppendError;
 use crate::destination::{Destination, LakeTable};
 use crate::error::{Error, PushError, Result, WaitError, panic_message};
-use crate::functions::{Commits, Follower, Tables, follow};
+use crate::functions::{Commits, Follower, Inputs, Tables, begin, follow};
 use crate::gauge::{Gauge, Share};
 use crate::payload::Batch;
 use crate::prepare::{Accepted, Steps};
@@ -177,14 +177,20 @@ impl Shared {
         self.functions.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Starts the functions of `config` beside the commits to `table`.
-    fn start_functions(
+    /// Starts the functions of `config` beside the commits to `table`. One that has never run begins with the rows that
+    /// are committed from now on.
+    async fn start_functions(
         self: &Arc<Self>,
         lake: &Lake,
         config: &Config,
         table: &Table,
         commits: &Arc<Commits>,
     ) -> Result<()> {
+        // Nobody else has the pipeline yet, so nothing has arrived since then.
+        let opened = self.counters.committed_until.load(Ordering::Acquire);
+        for function in &config.functions {
+            begin(table, &config.name, &function.name, opened).await?;
+        }
         let (ended, is_ended) = watch::channel(false);
         let worker = self.ended.clone();
         tokio::spawn(async move {
@@ -194,8 +200,10 @@ impl Shared {
             // Whoever subscribes later sees it, too.
             ended.closed().await;
         });
+        let streams = config.inputs.iter().filter(|input| matches!(input, InputConfig::Kinesis(_)));
+        let streams: Vec<_> = streams.map(|input| input.name().to_string()).collect();
         for function in &config.functions {
-            let shared = Arc::downgrade(self);
+            let (shared, streams) = (Arc::downgrade(self), streams.clone());
             let follower = Follower {
                 lake: lake.clone(),
                 tables: Tables::of(config, function)?,
@@ -204,7 +212,14 @@ impl Shared {
                 commits: commits.clone(),
                 status: self.counters.function(&function.name),
                 table: table.clone(),
-                complete_until: Arc::new(move || Weak::upgrade(&shared).map(|shared| shared.complete_until())),
+                inputs: Arc::new(move || {
+                    let Some(shared) = Weak::upgrade(&shared) else {
+                        // Nobody reads the streams any more.
+                        return (!streams.is_empty()).then_some(Inputs::Elsewhere);
+                    };
+                    let Some(streams) = shared.counters.streams_until(&streams) else { return Some(Inputs::Elsewhere) };
+                    Some(Inputs::Complete { pushed: shared.complete_until(), streams })
+                }),
                 ended: is_ended.clone(),
             };
             self.functions().push(tokio::spawn(follow(follower)));
@@ -260,7 +275,7 @@ impl Pipeline {
         let destination = Arc::new(destination.with_commits(commits.clone()));
         let pipeline = Self::start(lake, config.clone(), &table, destination, counters).await?;
         if let Some(commits) = commits {
-            pipeline.shared.start_functions(lake, &config, &table, &commits)?;
+            pipeline.shared.start_functions(lake, &config, &table, &commits).await?;
         }
         Ok(pipeline)
     }
@@ -290,6 +305,9 @@ impl Pipeline {
             }
         };
         let (sender, queue) = mpsc::unbounded_channel();
+        // What arrives from now on gets a later time.
+        let opened = chrono::Utc::now().timestamp_micros();
+        counters.committed_until.store(opened, Ordering::Release);
         let (wanted, gauge) = (Arc::new(Notify::new()), Gauge::new(config.limits.clone()));
         let committer = Committer {
             pipeline: config.name,
@@ -326,7 +344,7 @@ impl Pipeline {
         let shared = Shared {
             inputs: steps.current().inputs().collect(),
             steps,
-            queue: Mutex::new(Some(Queue { sender, last_received: 0 })),
+            queue: Mutex::new(Some(Queue { sender, last_received: opened })),
             wanted,
             worker: stop,
             ended,

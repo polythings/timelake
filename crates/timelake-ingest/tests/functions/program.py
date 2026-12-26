@@ -38,6 +38,14 @@ def rolling(rows: tl.Rows, out: tl.Out) -> None:
         out.row(times[i], mean=round(float(some.mean()), 9), count=len(some))
 
 
+@tl.function(per=["room"], reads=["value"], state={"seen": int, "sum": float}, rows={"seen": int, "sum": float})
+def counts(rows: tl.Rows, state: tl.State, out: tl.Out) -> None:
+    """How many rows there were, and the sum of their values."""
+    state.seen = (state.seen or 0) + len(rows)
+    state.sum = (state.sum or 0.0) + float(rows["value"].sum())
+    out.row(out.now, seen=state.seen, sum=state.sum)
+
+
 @tl.function(per=["room"], reads=["value"])
 def fails(rows: tl.Rows, _state: tl.State, _out: tl.Out) -> None:
     """Fails on a value that the tests send."""

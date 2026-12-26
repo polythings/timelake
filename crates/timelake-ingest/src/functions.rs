@@ -18,7 +18,8 @@ use crate::config::{Config, FunctionConfig};
 use crate::error::{Error, Result};
 
 pub(crate) use self::feed::Commits;
-pub(crate) use self::follow::{Follower, Status, follow};
+pub(crate) use self::follow::{Follower, Inputs, Status, follow};
+pub(crate) use self::journal::begin;
 pub(crate) use self::outputs::Tables;
 pub use self::replay::{Replay, Replayed};
 pub use self::shape::Order;

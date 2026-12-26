@@ -43,6 +43,10 @@ pub struct FunctionConfig {
     /// arrive late find the ones around them there and not in the table.
     #[serde(default, deserialize_with = "duration")]
     pub keep: Duration,
+    /// After how long without a result of the process that runs the function another process of the same pipeline goes
+    /// on with it (default 30 s). A process that starts goes on with it at once.
+    #[serde(default = "default_takeover_after", deserialize_with = "duration")]
+    pub takeover_after: Duration,
 }
 
 fn default_python() -> PathBuf {
@@ -65,10 +69,14 @@ fn default_settle() -> Duration {
     Duration::from_secs(1)
 }
 
+fn default_takeover_after() -> Duration {
+    Duration::from_secs(30)
+}
+
 /// Checks the names, and the limits.
 pub(super) fn validate(functions: &[FunctionConfig]) -> Result<()> {
     let mut names = BTreeSet::new();
-    for FunctionConfig { name, timeout, max_rows, look_every, .. } in functions {
+    for FunctionConfig { name, timeout, max_rows, look_every, takeover_after, .. } in functions {
         let invalid = |why: &str| Err(Error::config(format!("functions: {name:?}: {why}")));
         let is_name = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !is_name {
@@ -77,9 +85,12 @@ pub(super) fn validate(functions: &[FunctionConfig]) -> Result<()> {
         if !names.insert(name) {
             return invalid("it is there twice");
         }
-        for (key, zero) in
-            [("timeout", timeout.is_zero()), ("max_rows", *max_rows == 0), ("look_every", look_every.is_zero())]
-        {
+        for (key, zero) in [
+            ("timeout", timeout.is_zero()),
+            ("max_rows", *max_rows == 0),
+            ("look_every", look_every.is_zero()),
+            ("takeover_after", takeover_after.is_zero()),
+        ] {
             if zero {
                 return invalid(&format!("{key}: must be more than 0"));
             }

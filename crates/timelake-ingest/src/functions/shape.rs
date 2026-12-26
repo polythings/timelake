@@ -72,8 +72,9 @@ pub(super) struct Shape {
     pub table: TableName,
 }
 
-pub(super) fn time_type() -> DataType {
-    DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+/// The type of a time, as tables have it.
+fn time_type() -> DataType {
+    DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()))
 }
 
 /// The fields of `columns`, which any row can be without.

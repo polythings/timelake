@@ -4,9 +4,10 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use object_store::ObjectStore;
 use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt, PutMode};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use timelake::Table;
 use timelake::arrow::array::{ArrayRef, AsArray, RecordBatch, StructArray, new_null_array};
 use timelake::arrow::compute::{concat_batches, filter_record_batch, is_not_null};
@@ -26,6 +27,9 @@ use crate::numbered::{Numbered, Version};
 /// The key in the file's metadata of what isn't about a group ([`Whole`]), as JSON.
 const WHOLE: &str = "timelake.function-state";
 const VERSION: u32 = 1;
+
+/// The file that says where the function began, beside the numbered ones.
+const BEGIN: &str = "begin.json";
 
 /// How far a function is with its table.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,10 +67,31 @@ pub(super) struct Stored {
     pub events: RecordBatch,
 }
 
+/// Where a function began.
+#[derive(Debug, Deserialize)]
+struct Begin {
+    version: u32,
+    position: Position,
+}
+
+/// Lets `function` begin after what `table` has at the time `now` (µs), whichever process gets to run it first, and
+/// whenever that is. One that has begun already isn't changed.
+pub(crate) async fn begin(table: &Table, pipeline: &str, function: &str, now: i64) -> timelake::Result<()> {
+    let position = Position { snapshot: table.metadata().current_snapshot_id(), clock: now, until: now };
+    let text = json!({"version": VERSION, "position": position}).to_string();
+    let Journal { objects, begin, .. } = Journal::of(table, pipeline, function)?;
+    match objects.put_opts(&begin, text.into(), PutMode::Create.into()).await {
+        Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// The files of one function, for one table.
 #[derive(Debug)]
 pub(super) struct Journal {
     files: Numbered,
+    objects: Arc<dyn ObjectStore>,
+    begin: Path,
     table: String,
     version: Version,
 }
@@ -84,7 +109,25 @@ impl Journal {
     }
 
     fn new(objects: Arc<dyn ObjectStore>, folder: Path, table: String) -> Self {
-        Self { files: Numbered::new(objects, folder, "parquet"), table, version: Version::default() }
+        let begin = folder.clone().join(BEGIN);
+        Self {
+            files: Numbered::new(objects.clone(), folder, "parquet"),
+            objects,
+            begin,
+            table,
+            version: Version::default(),
+        }
+    }
+
+    /// Where the function began.
+    pub(super) async fn began(&self) -> Result<Position, String> {
+        let read = async { self.objects.get(&self.begin).await?.bytes().await };
+        let text = read.await.map_err(|e| e.to_string())?;
+        let Begin { version, position } = serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", self.begin))?;
+        if version != VERSION {
+            return Err(format!("{} has version {version}, and this Timelake reads {VERSION}", self.begin));
+        }
+        Ok(position)
     }
 
     /// The newest file, whoever wrote it, if there is one.

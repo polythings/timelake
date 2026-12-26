@@ -269,17 +269,23 @@ impl Groups {
     /// far as that isn't in memory.
     pub(super) fn missing(&mut self, arranged: &Arranged) -> Vec<Missing> {
         let Some(back) = self.shape.told.recent else { return vec![] };
+        let is_metric = self.shape.told.kind == Kind::Metric;
         let mut missing = vec![];
-        for (group, rows) in &arranged.groups {
-            let times = || rows.iter().map(|row| row.time);
-            let (Some(first), Some(newest)) = (times().min(), times().max()) else { continue };
-            let newest = self.group(*group).kept.iter().map(|row| row.time).max().unwrap_or(i64::MIN).max(newest);
-            let from = if self.shape.told.kind == Kind::Metric { first } else { newest };
+        for (number, rows) in &arranged.groups {
+            let Some(first) = rows.first() else { continue };
+            let group = self.group(*number);
+            let from = if is_metric {
+                first.time
+            } else {
+                // The rows that arrived first look back the furthest: those after them have a row that is as new.
+                let first = rows.iter().take_while(|row| row.clock == first.clock);
+                first.chain(&group.kept).map(|row| row.time).max().unwrap_or(i64::MIN)
+            };
             let after = from.saturating_sub(back);
             // Nobody knows yet how new the newest row of the table is.
-            let until = self.all[*group].complete_after.unwrap_or(i64::MAX);
+            let until = group.complete_after.unwrap_or(i64::MAX);
             if after < until {
-                missing.push(Missing { group: *group, after, until });
+                missing.push(Missing { group: *number, after, until });
             }
         }
         missing

@@ -326,6 +326,29 @@ impl Counters {
         self.functions.lock().unwrap_or_else(PoisonError::into_inner).entry(name.into()).or_default().clone()
     }
 
+    /// Until when (µs) the table has all that the streams of the inputs `names` got: `i64::MIN` if nobody knows, since
+    /// one can't be read. `None` while another process reads one.
+    #[cfg(feature = "kinesis")]
+    pub(crate) fn streams_until(&self, names: &[String]) -> Option<i64> {
+        let streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = i64::MAX;
+        for name in names {
+            let StreamNow { reads, failing, complete_until, .. } = &*streams.get(name)?.lock();
+            if !reads && failing.is_none() {
+                return None;
+            }
+            let until = complete_until.values().min().map_or(i64::MIN, |until| until.saturating_mul(1_000));
+            all = all.min(until);
+        }
+        Some(all)
+    }
+
+    #[cfg(not(feature = "kinesis"))]
+    #[expect(clippy::unused_self, reason = "as with an input that reads a stream")]
+    pub(crate) fn streams_until(&self, _names: &[String]) -> Option<i64> {
+        Some(i64::MAX)
+    }
+
     /// Where the input `name` reports how far it is with its stream.
     #[cfg(feature = "kinesis")]
     pub(crate) fn stream(&self, name: &str) -> Arc<StreamStatus> {

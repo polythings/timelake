@@ -1,9 +1,12 @@
 //! Functions on incoming data, with real Python processes: what they do with rows as they arrive is what a replay of the
 //! table comes to.
 //!
-//! The interpreter is `TIMELAKE_TEST_PYTHON`, or that of the repository's environment (`uv sync`).
+//! They are left out unless you run them with `-- --ignored`. The interpreter is `TIMELAKE_TEST_PYTHON`, or that of the
+//! repository's environment (`uv sync`).
 
-use std::collections::HashMap;
+#![expect(clippy::unwrap_used, reason = "test code")]
+
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -20,17 +23,16 @@ fn python() -> PathBuf {
     std::env::var_os("TIMELAKE_TEST_PYTHON").map_or(own, PathBuf::from)
 }
 
-fn config(functions: &[&str], more: &str) -> Config {
+fn yaml(functions: &[&str], more: &str) -> String {
     let program = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/functions/program.py");
-    let functions: String = functions
-        .iter()
-        .map(|name| {
-            let (program, python) = (program.display(), python());
-            format!("  - {{name: {name}, program: {program}, python: {}, settle: 0s, {more}}}\n", python.display())
-        })
-        .collect();
-    let yaml = format!(
+    let functions = functions.iter().map(|name| {
+        let (program, python) = (program.display(), python());
+        format!("  - {{name: {name}, program: {program}, python: {}, settle: 0s, {more}}}\n", python.display())
+    });
+    let functions = functions.collect::<Vec<_>>().concat();
+    format!(
         "name: plant
+buffer: {{max_age: 40ms}}
 functions:
 {functions}
 outputs:
@@ -41,10 +43,11 @@ outputs:
       time_column: time
       series_key: [room, tag]
 "
-    );
-    let mut config = Config::from_yaml(&yaml).unwrap();
-    config.buffer.max_age = Duration::from_millis(40);
-    config
+    )
+}
+
+fn config(functions: &[&str], more: &str) -> Config {
+    Config::from_yaml(&yaml(functions, more)).unwrap()
 }
 
 fn lake(dir: &TempDir) -> Lake {
@@ -71,6 +74,7 @@ impl Source {
                 }
                 _ => (now - late - self.random.random_range(0..100_000), series),
             };
+            let time = if self.corrects { time } else { self.new_time(time, series) };
             self.sent.push((time, series));
             let time = chrono::DateTime::from_timestamp_micros(time).unwrap().to_rfc3339();
             let value: f64 = self.random.random();
@@ -78,6 +82,14 @@ impl Source {
             format!(r#"{{"time": "{time}", "room": "r{room}", "tag": "t{tag}", "value": {value}}}"#)
         });
         rows.collect::<Vec<_>>().join("\n")
+    }
+
+    /// `time`, or the next one at which the series has no row yet.
+    fn new_time(&self, mut time: i64, series: usize) -> i64 {
+        while self.sent.contains(&(time, series)) {
+            time += 1;
+        }
+        time
     }
 
     async fn send(&mut self, pipeline: &Pipeline, batches: usize) {
@@ -105,8 +117,11 @@ async fn contents(lake: &Lake, name: &str) -> String {
 }
 
 fn same(live: &str, replayed: &str) {
-    let different = live.lines().zip(replayed.lines()).find(|(a, b)| a != b);
-    assert!(live == replayed, "{} and {} lines, first {different:#?}", live.lines().count(), replayed.lines().count());
+    let only = |one: &str, other: &str| {
+        let other: HashSet<_> = other.lines().collect();
+        one.lines().filter(|line| !other.contains(line)).take(20).collect::<Vec<_>>().join("\n")
+    };
+    assert!(live == replayed, "only live:\n{}\nonly replayed:\n{}", only(live, replayed), only(replayed, live));
 }
 
 async fn replay(lake: &Lake, config: &Config, function: &str, order: Order) -> (Replayed, String, String) {
@@ -121,6 +136,7 @@ async fn replay(lake: &Lake, config: &Config, function: &str, order: Order) -> (
 
 /// Commits, restarts, timers, and rows that come late.
 #[tokio::test]
+#[ignore = "needs Python with PyArrow and NumPy"]
 async fn a_replay_comes_to_what_the_function_did() {
     for seed in 0..3 {
         let dir = TempDir::new().unwrap();
@@ -150,8 +166,35 @@ async fn a_replay_comes_to_what_the_function_did() {
     }
 }
 
+/// Rows of two arrivals are committed together after a restart. The first ones look back from their own time, which is
+/// further than the last ones do.
+#[tokio::test]
+#[ignore = "needs Python with PyArrow and NumPy"]
+async fn each_arrival_looks_back_from_its_own_rows() {
+    let dir = TempDir::new().unwrap();
+    let (lake, mut config) = (lake(&dir), config(&["smoothed"], ""));
+    config.buffer.max_age = Duration::from_millis(500);
+    let start = chrono::Utc::now();
+    let send = |pipeline: &Pipeline, millis: i64| {
+        let time = (start + chrono::TimeDelta::milliseconds(millis)).to_rfc3339();
+        let row = format!(r#"{{"time": "{time}", "room": "r", "tag": "t", "value": 0.1}}"#);
+        pipeline.push(Payload::Ndjson(row.into())).unwrap();
+    };
+    for sent in [vec![0], vec![1_900, 2_300, 5_000]] {
+        let pipeline = Pipeline::open_in(&lake, config.clone()).await.unwrap();
+        for millis in sent {
+            send(&pipeline, millis);
+        }
+        pipeline.close(Duration::from_secs(20)).await.unwrap();
+    }
+    let seen = "SELECT seen FROM iot.readings_smoothed ORDER BY time";
+    let expected = "+------+\n| seen |\n+------+\n| 1    |\n| 2    |\n| 2    |\n| 1    |\n+------+";
+    assert_eq!(pretty_format_batches(&query(&lake, seen).await).unwrap().to_string(), expected);
+}
+
 /// Rows that come late or replace others change the results of a metric that were stored before.
 #[tokio::test]
+#[ignore = "needs Python with PyArrow and NumPy"]
 async fn a_metric_is_what_all_rows_come_to() {
     for seed in 0..3 {
         let dir = TempDir::new().unwrap();
@@ -194,8 +237,55 @@ fn means(rows: &[RecordBatch]) -> Vec<(i64, i64)> {
     all
 }
 
+/// How many rows of each room the function has counted, and how many there are.
+async fn counted(lake: &Lake) -> [String; 2] {
+    let counted =
+        "SELECT room, max(seen) AS n, round(last_value(sum ORDER BY seen), 6) AS sum FROM iot.readings_counts";
+    let stored = "SELECT room, count(*) AS n, round(sum(value), 6) AS sum FROM iot.readings";
+    let [counted, stored] = [counted, stored].map(|sql| format!("{sql} GROUP BY room ORDER BY room"));
+    let text = |rows: Vec<RecordBatch>| pretty_format_batches(&rows).unwrap().to_string();
+    [text(query(lake, &counted).await), text(query(lake, &stored).await)]
+}
+
+/// Two processes of one pipeline write at the same time, and one of them has the function: it gets the rows of both,
+/// each once, also when the other one goes on with it.
+#[tokio::test]
+#[ignore = "needs Python with PyArrow and NumPy"]
+async fn processes_take_turns_with_a_function() {
+    let dir = TempDir::new().unwrap();
+    let (lake, config) = (lake(&dir), config(&["counts"], "takeover_after: 300ms, look_every: 100ms"));
+    let mut source = Source { random: StdRng::seed_from_u64(7), corrects: false, sent: vec![] };
+    let mut last: Option<Pipeline> = None;
+    for _ in 0..5 {
+        let next = Pipeline::open_in(&lake, config.clone()).await.unwrap();
+        for _ in 0..10 {
+            source.send(&next, 2).await;
+            if let Some(last) = &last {
+                source.send(last, 2).await;
+            }
+        }
+        if let Some(last) = last.replace(next) {
+            last.close(Duration::from_secs(20)).await.unwrap();
+        }
+    }
+    let last = last.unwrap();
+    let mut both = counted(&lake).await;
+    for _ in 0..200 {
+        if both[0] == both[1] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        both = counted(&lake).await;
+    }
+    assert_eq!(both[0], both[1]);
+    last.close(Duration::from_secs(20)).await.unwrap();
+    let stats = &last.stats().functions["counts"];
+    assert_eq!((stats.failures, &stats.failing), (0, &None), "{stats:?}");
+}
+
 /// The rows are stored whatever a function does, and it goes on once it is repaired.
 #[tokio::test]
+#[ignore = "needs Python with PyArrow and NumPy"]
 async fn a_function_that_fails_or_hangs_stops_nothing_else() {
     let dir = TempDir::new().unwrap();
     let (lake, config) = (lake(&dir), config(&["fails", "hangs", "smoothed"], "timeout: 1s"));
@@ -231,4 +321,94 @@ async fn a_function_that_fails_or_hangs_stops_nothing_else() {
     };
     smoothed().await;
     let _ = pipeline.close(Duration::from_secs(3)).await;
+}
+
+/// The program is killed again and again, at any point. What it stored and wrote is what it would have come to without
+/// that, and nothing is there twice.
+#[cfg(all(unix, feature = "service"))]
+#[tokio::test]
+#[ignore = "needs Python with PyArrow and NumPy"]
+async fn a_program_that_is_killed_goes_on_where_it_was() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    struct Program(Child);
+    impl Drop for Program {
+        fn drop(&mut self) {
+            // An error means that it has ended.
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("pipeline.yaml");
+    let config = yaml(&["smoothed", "counts"], "keep: 1s");
+    let service = format!(
+        "{config}warehouse: {}\ninputs: [{{type: http, name: web, listen: '127.0.0.1:0'}}]\nservice: {{listen: \
+         '127.0.0.1:0'}}\n",
+        dir.path().join("lake").display()
+    );
+    std::fs::write(&file, service).unwrap();
+    let start = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_timelake-ingest"));
+        command.env("TIMELAKE_INGEST_CONFIG", &file).env("RUST_LOG", "info").stderr(Stdio::piped());
+        let mut program = Program(command.spawn().unwrap());
+        let mut lines = BufReader::new(program.0.stderr.take().unwrap()).lines().map_while(Result::ok);
+        let address = lines.find_map(|line| {
+            let (_, rest) = line.split_once("listen=")?;
+            rest.split(' ').next().map(str::to_string)
+        });
+        // Whoever writes to a pipe that nobody reads stands still.
+        std::thread::spawn(move || lines.for_each(drop));
+        (program, format!("http://{}/ingest", address.unwrap()))
+    };
+
+    let mut source = Source { random: StdRng::seed_from_u64(1), corrects: false, sent: vec![] };
+    let client = reqwest::Client::new();
+    let (mut program, mut url) = start();
+    let mut kills = 0;
+    for number in 0..150 {
+        let batch = source.batch();
+        let kill = source.random.random_bool(0.1).then(|| Duration::from_millis(source.random.random_range(0..150)));
+        loop {
+            let request = client.post(&url).header("Content-Type", "application/x-ndjson");
+            let request = request.header("Idempotency-Key", number.to_string()).body(batch.clone()).send();
+            let answer = async { request.await.ok().map(|answer| answer.status().as_u16()) };
+            let answer = match kill.filter(|_| kills <= number / 5) {
+                // Whether it was answered or not, it is sent again to the next process: that is what the id is for.
+                Some(after) => {
+                    let _ = tokio::time::timeout(after, answer).await;
+                    kills += 1;
+                    drop(program);
+                    (program, url) = start();
+                    None
+                }
+                None => answer.await,
+            };
+            match answer {
+                Some(200) => break,
+                None => {}
+                Some(status) => panic!("{status}"),
+            }
+        }
+    }
+    assert!(kills > 5, "{kills}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(program);
+
+    let lake = Lake::open(&dir.path().join("lake").display().to_string(), HashMap::new()).unwrap();
+    let config = Config::from_yaml(&config).unwrap();
+    // What the last process didn't come to.
+    let pipeline = Pipeline::open_in(&lake, config.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    pipeline.close(Duration::from_secs(20)).await.unwrap();
+    let [functions, stored] = counted(&lake).await;
+    assert_eq!(functions, stored);
+    let (replayed, rows, events) = replay(&lake, &config, "smoothed", Order::Arrival).await;
+    assert_eq!(replayed.seen, source.sent.len());
+    same(&contents(&lake, "iot.readings_smoothed").await, &rows);
+    let live = query(&lake, "SELECT * FROM iot.readings_events WHERE rule = 'smoothed'").await;
+    assert_ne!(live.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    same(&contents(&lake, "iot.readings_events").await, &events);
 }

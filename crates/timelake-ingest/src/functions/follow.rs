@@ -20,14 +20,23 @@ use crate::commit::on_blocking_thread;
 use crate::config::FunctionConfig;
 use crate::stats::{Backoff, Counters};
 
-/// After how long another process that has gone on with the function counts as ended.
-const STANDS_BY: Duration = Duration::from_secs(30);
+/// After how long without an error the next one is tried again as fast as the first.
+const RECOVERED: Duration = Duration::from_secs(30);
+
+/// How often to look whether this process reads the pipeline's streams.
+const LOOK_FOR_STREAMS: Duration = Duration::from_millis(200);
 
 /// How long to wait for a batch that is being committed when it is time to call a function.
 const AGAIN: Duration = Duration::from_millis(50);
 
-/// Up to when everything that has arrived is committed (µs). `None` once the pipeline has ended.
-pub(crate) type CompleteUntil = Arc<dyn Fn() -> Option<i64> + Send + Sync>;
+/// How far the inputs are.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Inputs {
+    /// What arrived until a time (µs) is committed: one for what was pushed to the pipeline, and one for its streams.
+    Complete { pushed: i64, streams: i64 },
+    /// Another process reads a stream of the pipeline, so that one runs the functions, too.
+    Elsewhere,
+}
 
 /// What a function's status is, for [`Stats`](crate::Stats).
 #[derive(Debug, Default)]
@@ -53,7 +62,8 @@ pub(crate) struct Follower {
     pub status: Arc<Status>,
     /// The table when the pipeline was opened.
     pub table: Table,
-    pub complete_until: CompleteUntil,
+    /// `None` once the pipeline has ended.
+    pub inputs: Arc<dyn Fn() -> Option<Inputs> + Send + Sync>,
     /// Is `true` once the pipeline has ended.
     pub ended: watch::Receiver<bool>,
 }
@@ -64,6 +74,8 @@ enum End {
     Closed,
     /// Another process has gone on with the function.
     Taken,
+    /// Another process will.
+    Elsewhere,
 }
 
 impl Follower {
@@ -72,9 +84,15 @@ impl Follower {
         let name = &self.function.name;
         let mut backoff = Backoff::default();
         loop {
+            while matches!((self.inputs)(), Some(Inputs::Elsewhere)) {
+                if self.sleep(LOOK_FOR_STREAMS).await {
+                    return;
+                }
+            }
             let begun = Instant::now();
             let why = match self.session().await {
                 Ok(End::Closed) => return,
+                Ok(End::Elsewhere) => continue,
                 Ok(End::Taken) => {
                     tracing::info!(function = %name, "another process has gone on with the function");
                     if self.stand_by().await {
@@ -84,7 +102,7 @@ impl Follower {
                 }
                 Err(why) => why,
             };
-            if begun.elapsed() > STANDS_BY {
+            if begun.elapsed() > RECOVERED {
                 backoff = Backoff::default();
             }
             let wait = backoff.next();
@@ -110,7 +128,7 @@ impl Follower {
     async fn stand_by(&self) -> bool {
         let mut last = None;
         loop {
-            if self.sleep(STANDS_BY).await {
+            if self.sleep(self.function.takeover_after).await {
                 return true;
             }
             let now = match Journal::of(&self.table, &self.counters.pipeline, &self.function.name) {
@@ -129,38 +147,41 @@ impl Follower {
         let table = self.table.refresh().await.map_err(text)?;
         let mut journal = Journal::of(&table, &self.counters.pipeline, &self.function.name).map_err(text)?;
         let stored = journal.read().await?;
-        let is_new = stored.is_none() && table.metadata().current_snapshot_id().is_none();
-        let since = is_new.then_some(i64::MIN);
+        let position = match &stored {
+            Some(stored) => stored.position,
+            None => journal.began().await?,
+        };
+        // It gets every row that a table without any has later.
+        let since = (stored.is_none() && position.snapshot.is_none()).then_some(i64::MIN);
         let mut engine = Engine::start(&self.function, &table, Order::Arrival, since).await?;
         let results = Results::new(&self.lake, self.tables.clone(), &self.counters, &engine.shape, &table);
         let results = results.map_err(text)?;
         results.create_tables().await.map_err(text)?;
-        let position = if let Some(stored) = stored {
+        if let Some(stored) = &stored {
             // The process that stored it may have ended before it got to this.
             results.append(stored.id, &stored.rows, &stored.events).await?;
-            engine.restore(&stored)?;
-            stored.position
+            engine.restore(stored)?;
         } else {
-            let now = chrono::Utc::now().timestamp_micros();
-            let position = Position { snapshot: table.metadata().current_snapshot_id(), clock: now, until: now };
             let [rows, events] = results.joined(&Made::default()).map_err(text)?;
             let stored = Stored { position, next: 1, id: Uuid::new_v4(), states: engine.states()?, rows, events };
             if !journal.write(&stored).await? {
                 return Ok(End::Taken);
             }
             engine.next = 1;
-            position
-        };
+        }
         self.status.change(|status| status.failing = None);
         let mut session = Session { of: self, engine, results, journal, position, table };
         loop {
             // First, so that what was committed until then is seen.
             let is_last = *self.ended.borrow();
-            let complete = (self.complete_until)().unwrap_or_else(|| chrono::Utc::now().timestamp_micros());
+            let inputs = (self.inputs)().unwrap_or(Inputs::Complete { pushed: i64::MAX, streams: i64::MAX });
+            let Inputs::Complete { pushed, streams } = inputs else { return Ok(End::Elsewhere) };
             let looked = Instant::now();
+            // Whoever gives a row its time can have another clock than this process, if it isn't this one.
+            let others =
+                streams.min(chrono::Utc::now().timestamp_micros()).saturating_sub(micros(self.function.settle));
             session.look(&mut newest).await?;
-            let settled = chrono::Utc::now().timestamp_micros() - micros(self.function.settle);
-            if !session.catch_up(complete.min(settled)).await? {
+            if !session.catch_up(pushed.min(others)).await? {
                 return Ok(End::Taken);
             }
             if is_last {

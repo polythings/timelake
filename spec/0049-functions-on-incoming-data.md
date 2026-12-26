@@ -70,7 +70,8 @@ A complete example with a metric, a detector, and a control loop with a set poin
 - **`out.wake(at)`** asks for a call without rows at a time, one for each group: "nothing for 30 seconds" is a wake that each
   row moves. It comes before rows that arrived later, and after those that arrived until then: a function is called for
   a time only once everything that this pipeline had accepted by then is committed, and `settle` (1 s) later, for rows of
-  other processes. Schedules, windows, and missing data for a whole table are kinds of rules
+  other processes. With a stream as input, that also holds for all that the stream had by then, so a call doesn't come
+  too early while the pipeline catches up. Schedules, windows, and missing data for a whole table are kinds of rules
   ([#577](https://github.com/polythings/timelake/pull/577)), whose events a function can read as rows.
 
 ### Results
@@ -91,8 +92,13 @@ A complete example with a metric, a detector, and a control loop with a set poin
   table's version. Then the rows and the events are appended under an id from the file, and only then can the next file
   be written. A process that starts writes the results of the last file first; the tables know the id if they have
   them. So nothing is repeated or left out after a crash, and rows and events of one call are stored both or not at all.
+- **A function begins with the rows that are committed after a pipeline was first opened with it.** A small file beside the
+  others, `begin.json`, says so before the pipeline takes anything in. So nothing is left out if the program takes long
+  to start, or if the process ends before that. A replay has the rows before.
 - **Two processes with one pipeline's name:** of two that write the same number, one is refused. It stands by, and takes over
   when the other hasn't written for 30 s.
+- **The process that reads the pipeline's streams runs its functions, too.** The others wait: they can't know what is
+  still in the stream.
 - **What a function remembers has declared columns** (D73), so it can be read with any Parquet reader, and never runs code when
   it is loaded, as pickled objects would. If a function's columns change, its state is refused: another name begins anew.
 - The whole state is written each time: 1.2 MB for 100,000 groups with 6 columns. Writing only what changed is open.
