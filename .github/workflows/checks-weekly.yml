@@ -42,7 +42,9 @@ jobs:
       # No list of tables here: one that is added later runs, too.
       - name: This version and the last release on the same tables
         shell: bash # with pipefail
-        run: uv run --no-sync timebench compat | tee compat.txt
+        # They wait for the store more than they compute: 8 at once take a quarter less time on 4 cores than 4. 16 save
+        # little more, for twice the processes.
+        run: uv run --no-sync timebench compat --jobs 8 | tee compat.txt
       - name: What was wrong
         if: ${{ !cancelled() }}
         run: |

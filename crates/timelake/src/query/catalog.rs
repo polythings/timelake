@@ -133,7 +133,10 @@ mod tests {
         let query = "SELECT max(value) FROM iot.r WHERE device = 1";
         for head_format in ["arrow", "none"] {
             let (lake, store) = faulty_lake();
-            let properties = [("timelake.head-format".into(), head_format.into())].into();
+            // Only the store's time is paused. If planning 20 queries takes a busy machine longer than the interval, the
+            // later ones check for a newer version.
+            let interval = ("timelake.version-check-interval".into(), "1h".into());
+            let properties = [("timelake.head-format".into(), head_format.into()), interval].into();
             let table = lake.create_table("iot.r", &schema(), TableOptions { properties, ..opts() }).await.unwrap();
             for day in 0..3 {
                 let rows = [(T0 + day * 86_400_000_000, 1, 1.0)];

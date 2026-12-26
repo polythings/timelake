@@ -126,6 +126,7 @@ export const DOCS_NAV: { title: string; items: DocsLink[] }[] = [
           { href: "/docs/ingestion/mqtt", label: "MQTT input" },
         ],
       },
+      { href: "/docs/rest-catalog", label: "REST catalog" },
       { href: "/docs/settings", label: "Settings" },
       {
         href: "/docs/storage",

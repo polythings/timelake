@@ -41,10 +41,13 @@ uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 http-body-util.workspace = true
 object_store.workspace = true
 parquet.workspace = true
+rand.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 
 [lints]
