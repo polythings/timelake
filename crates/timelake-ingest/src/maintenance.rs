@@ -6,8 +6,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use timelake::{Appended, Table};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::commit::on_blocking_thread;
+use crate::stats::Timer;
 
 /// The newest version of a table that this process knows, to append to.
 #[derive(Debug)]
@@ -62,6 +64,8 @@ pub(crate) struct Maintenance {
     tables: Mutex<Vec<Behind>>,
     /// An append asks for maintenance, or a run has ended.
     changed: Notify,
+    /// The time that all runs took.
+    pub spent: Timer,
 }
 
 impl Default for Maintenance {
@@ -73,7 +77,7 @@ impl Default for Maintenance {
 
 impl Maintenance {
     pub(crate) fn new(most: usize) -> Self {
-        Self { most, tables: Mutex::default(), changed: Notify::new() }
+        Self { most, tables: Mutex::default(), changed: Notify::new(), spent: Timer::default() }
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Behind>> {
@@ -159,7 +163,9 @@ impl Maintenance {
                 all
             });
             let name = newest.name().clone();
+            let began = Instant::now();
             let done = on_blocking_thread(async move { newest.maintain_after(&todo).await }).await;
+            self.spent.add(began.elapsed());
             let why = match done {
                 Some(Ok((maintained, _))) => {
                     table.advance(maintained);

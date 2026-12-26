@@ -471,6 +471,15 @@ impl Rules {
         self.journal.is_for(table)
     }
 
+    /// Whether the table was dropped and another one has the name. The states can still be there, also some of other
+    /// processes, and their events don't belong into the table that is there for the new one's.
+    async fn is_replaced(&self) -> Result<bool, AppendError> {
+        match self.lake.table(&self.source.name).await {
+            Err(timelake::Error::NotFound(_)) => Ok(false),
+            table => Ok(!self.is_for(&table?)),
+        }
+    }
+
     /// Looks at committed `rows`, in the order they arrived, and stores what the rules found and what
     /// they remember. `part` is the partition of the source that the rows came from, and `batches` are the ids
     /// that they were appended under. Returns whether there are events, which [`Rules::publish`] has to write
@@ -966,6 +975,9 @@ impl Rules {
     }
 
     async fn look_around_at(&self, idle: bool, now: DateTime<Utc>) -> Result<(), AppendError> {
+        if self.is_replaced().await? {
+            return Ok(());
+        }
         let (mut parts, rows) = self.journal.list().await?;
         parts.remove(MISSING);
         lock(&self.seen).retain(|part, _| parts.contains_key(part));
@@ -1051,6 +1063,9 @@ impl Rules {
     /// so that nothing is reported for the time in which the pipeline didn't run. Returns the table instead if it has
     /// another schema by now, which these rules may not work with.
     pub(crate) async fn sweep(&self, from: i64) -> Result<Option<Table>, AppendError> {
+        if self.is_replaced().await? {
+            return Ok(None);
+        }
         let mut refused = 0;
         loop {
             let held = self.journal.hold(MISSING).await;

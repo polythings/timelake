@@ -88,4 +88,4 @@ pub use rule_sets::{Changed, RuleSets, Version};
 pub use rules::LeftOut;
 #[cfg(feature = "http")]
 pub use service::Service;
-pub use stats::{Stats, StreamStats};
+pub use stats::{Spent, Stats, StreamStats};
