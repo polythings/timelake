@@ -42,6 +42,8 @@ updates:
       - { dependency-name: "apache-avro", update-types: [version-update:semver-major, version-update:semver-minor] }
       - { dependency-name: "pyo3", update-types: [version-update:semver-major, version-update:semver-minor] }
       - { dependency-name: "pythonize", update-types: [version-update:semver-major, version-update:semver-minor] }
+      # Only tests use it, in the version that object_store has: another one would be compiled beside it for nothing.
+      - { dependency-name: "reqwest", update-types: [version-update:semver-major, version-update:semver-minor] }
       # Until Arrow moves (#193): arrow-ipc 59 is built on flatbuffers 25 and zstd 0.13. Timelake's code for flatbuffers
       # doesn't compile with another version, and another zstd would be a second one in every binary.
       - { dependency-name: "flatbuffers", update-types: [version-update:semver-major] }
