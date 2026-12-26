@@ -460,7 +460,7 @@
     "title": "Ingestion and rules",
     "area": "Services",
     "status": "in-progress",
-    "updated": "2026-12-25",
+    "updated": "2026-12-26",
     "versions": ["unreleased"],
     "summary": "A library-first pipeline for ingestion with in-stream rules (thresholds, flatlines, heartbeats, anomalies), deployable embedded, on Lambda, as a container or at the edge, writing alarms to an events table and real-time sinks.",
     "related": [2, 11, 14, 37, 42],

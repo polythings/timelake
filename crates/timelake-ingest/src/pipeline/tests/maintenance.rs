@@ -1,7 +1,6 @@
 //! Maintenance after the commits, which nobody waits for unless it is too far behind.
 
 use super::*;
-use crate::maintenance::Maintenance;
 
 const SHORT: Duration = Duration::from_millis(300);
 
@@ -18,14 +17,15 @@ async fn files(dir: &TempDir) -> usize {
     lake(dir).table("iot.r").await.unwrap().info().await.unwrap().files
 }
 
-/// A pipeline whose maintenance only runs if the test runs it.
-async fn held(dir: &TempDir) -> (Pipeline, Arc<Maintenance>) {
+/// A pipeline whose maintenance only runs if the test runs it, and what its output table counts.
+async fn held(dir: &TempDir) -> (Pipeline, Arc<Counters>) {
     let (lake, config) = (lake(dir), small(dir));
     let table = open_table(&lake, &config.outputs.table).await.unwrap();
-    let maintenance = Arc::new(Maintenance::new(config.limits.max_commits_behind));
-    let destination = Arc::new(LakeTable::new(table.clone(), config.outputs.table.when_replaced, maintenance.clone()));
-    let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
-    (Pipeline::start(&lake, config, &table, destination, counters).await.unwrap(), maintenance)
+    let counters = || Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
+    let (of_the_table, counters) = (counters(), counters());
+    let when_replaced = config.outputs.table.when_replaced;
+    let destination = Arc::new(LakeTable::new(table.clone(), when_replaced, of_the_table.clone()));
+    (Pipeline::start(&lake, config, &table, destination, counters).await.unwrap(), of_the_table)
 }
 
 /// The rows are in the table, so their senders are told, whatever comes after that. Only when the table has got too
@@ -33,7 +33,8 @@ async fn held(dir: &TempDir) -> (Pipeline, Arc<Maintenance>) {
 #[tokio::test]
 async fn a_sender_does_not_wait_for_maintenance() {
     let dir = TempDir::new().unwrap();
-    let (pipeline, maintenance) = held(&dir).await;
+    let (pipeline, counters) = held(&dir).await;
+    let maintenance = counters.maintenance.clone();
     for s in 0..2 {
         assert_eq!(commit(&pipeline, ndjson(&[record("a", s)])).await.rows, 1);
     }
@@ -50,6 +51,11 @@ async fn a_sender_does_not_wait_for_maintenance() {
     // The first two were merged, and the third with them, or not yet.
     assert!(maintenance.commits_behind() == 0 && files(&dir).await <= 2);
     runs.abort();
+    let Stats { attempts, spent, .. } = counters.snapshot();
+    assert_eq!(attempts, 3);
+    assert!((SHORT..SOON).contains(&spent.waiting), "{spent:?}");
+    assert!(spent.writing.min(spent.committing).min(spent.maintaining) > Duration::ZERO, "{spent:?}");
+    assert!(pipeline.stats().spent.decoding > Duration::ZERO);
 }
 
 /// A process ends after its senders were told, and before the merge that its appends were to be followed by. Nothing is

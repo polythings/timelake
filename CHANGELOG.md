@@ -100,6 +100,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timelake-ingest` acknowledges a batch once it is committed, and merges small files after that. The next batches are
   committed meanwhile, until a table is `limits.max_commits_behind` (16) commits behind
   ([docs](https://timelake.dev/docs/ingestion#compaction-after-a-commit)).
+- `timelake-ingest` counts the time that each step of its batches takes, as `timelake_ingest_seconds_total` with a
+  `step` (decode, write, commit, wait, and maintain) and `Stats::spent`, and the tries that its commits needed
+  ([docs](https://timelake.dev/docs/ingestion#as-a-service)).
 - `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
   told to stop, it commits what it holds and answers the requests that wait for it.
 - Rules in `timelake-ingest` ([docs](https://timelake.dev/docs/ingestion#rules)): a value over or under a limit with

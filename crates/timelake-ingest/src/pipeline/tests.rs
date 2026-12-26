@@ -512,7 +512,7 @@ async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) -> (Pipeline,
     let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
     let when_replaced = config.outputs.table.when_replaced;
     let destination = Arc::new(Faulty {
-        table: LakeTable::new(table.clone(), when_replaced, counters.maintenance.clone()),
+        table: LakeTable::new(table.clone(), when_replaced, counters.clone()),
         fault,
         attempts: AtomicUsize::new(0),
         reached: Semaphore::new(0),
