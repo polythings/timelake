@@ -446,7 +446,15 @@ impl Rules {
 
     /// The newest state of `part` that `journal` has, as the rules in force go on from it, and these rules. If the state
     /// was made with others, some events come of that, and something else to store than what was `before`.
-    async fn read(&self, journal: &Journal, part: &str, now: i64) -> Result<Read, AppendError> {
+    ///
+    /// `to_come` are the rows that they look at next. The table has them already.
+    async fn read(
+        &self,
+        journal: &Journal,
+        part: &str,
+        to_come: &[RecordBatch],
+        now: i64,
+    ) -> Result<Read, AppendError> {
         let mut known = journal.read(part).await?;
         let lost = lock(&self.lost_sets).clone();
         if self.in_force().is_behind(&known.state.whole, &lost) {
@@ -476,8 +484,10 @@ impl Rules {
                 in_force.sign(&mut known.state, part == MISSING);
                 let before = known.state.whole.clone();
                 let gated: Vec<_> = in_force.readings.iter().filter(|rule| rule.only_while.is_some()).collect();
-                if part != MISSING && !gated.is_empty() {
-                    Box::pin(self.look_at_newest(&in_force, &gated, part, &mut known.state, now, &mut found)).await?;
+                // The first rows can be in the table before anybody looks at them, and the clock knows nothing of them.
+                if part != MISSING && !gated.is_empty() && !to_come.is_empty() {
+                    let state = &mut known.state;
+                    Box::pin(self.look_at_newest(&in_force, &gated, (part, to_come), state, now, &mut found)).await?;
                 }
                 drop(gated);
                 return Ok(Read { known, in_force, before, found });
@@ -485,7 +495,8 @@ impl Rules {
             in_force.end_what_is_gone(&mut known.state, part == MISSING, now, &mut found.events);
             let changed = in_force.changed(&before);
             if part != MISSING && !changed.is_empty() {
-                Box::pin(self.look_at_newest(&in_force, &changed, part, &mut known.state, now, &mut found)).await?;
+                let state = &mut known.state;
+                Box::pin(self.look_at_newest(&in_force, &changed, (part, to_come), state, now, &mut found)).await?;
             }
             drop(changed);
             in_force.sign(&mut known.state, part == MISSING);
@@ -500,7 +511,7 @@ impl Rules {
         &self,
         in_force: &InForce,
         changed: &[&ReadingRule],
-        part: &str,
+        (part, to_come): (&str, &[RecordBatch]),
         state: &mut State,
         now: i64,
         found: &mut Found,
@@ -510,10 +521,18 @@ impl Rules {
         if !self.is_for(&table) {
             return Ok(());
         }
-        let newest = Session::new(self.lake.clone()).latest(self.source.name.clone()).await?;
+        let session = Session::new(self.lake.clone());
+        let newest = session.latest(self.source.name.clone()).await?;
         let newest = newest.collect().await.map_err(timelake::Error::from)?;
+        // What fails here fails below, too.
+        let wanted = guarded(|| in_force.before_the_newest(changed, &newest, state, now)).unwrap_or_default();
+        let mut before = vec![];
+        for (only, times) in wanted {
+            before.extend(self.source.rows_at(&session, &only.filter, &times).await?);
+        }
         let old = state.clone();
-        match guarded(|| in_force.look_at_newest(changed, &newest, part == WHOLE, state, now)) {
+        let rows = (&*newest, &*before, to_come);
+        match guarded(|| in_force.look_at_newest(changed, rows, part == WHOLE, state, now)) {
             Ok(more) => {
                 found.events.extend(more.events);
                 found.failed += more.failed;
@@ -559,7 +578,8 @@ impl Rules {
 
     /// Goes on from the state that `journal` has of `part`.
     async fn look_from(&self, journal: &Journal, part: &str, look: Look<'_>) -> Result<Looked, AppendError> {
-        let Read { mut known, mut in_force, before, found: mut changes } = self.read(journal, part, look.now).await?;
+        let Read { mut known, mut in_force, before, found: mut changes } =
+            self.read(journal, part, look.rows, look.now).await?;
         let old_files = before.files();
         // A name of its own: whoever removes a file must not remove one that another process refers to.
         let file = Uuid::new_v4().to_string();
@@ -573,7 +593,7 @@ impl Rules {
                 // The state can be half of what it should be. It is read again, and nothing of this look counts.
                 tracing::error!(pipeline = %self.counters.pipeline, part, "the rules can't look at a commit: {reason}");
                 let events;
-                (known, in_force, changes, events) = self.read_again(journal, part, look.now).await?;
+                (known, in_force, changes, events) = self.read_again(journal, part, look.rows, look.now).await?;
                 changes.failed += look.rows.iter().map(RecordBatch::num_rows).sum::<usize>();
                 if look.retry == Some(Otherwise::Forget) {
                     for skipped in std::mem::take(&mut known.state.whole.skipped) {
@@ -639,9 +659,10 @@ impl Rules {
         &self,
         journal: &Journal,
         part: &str,
+        to_come: &[RecordBatch],
         now: i64,
     ) -> Result<(Known, Arc<InForce>, Found, Vec<RecordBatch>), AppendError> {
-        let Read { mut known, in_force, mut found, .. } = self.read(journal, part, now).await?;
+        let Read { mut known, in_force, mut found, .. } = self.read(journal, part, to_come, now).await?;
         let events = std::mem::take(&mut found.events);
         let events = self.events.rows(part, events, &mut known.state.whole).map_err(timelake::Error::from)?;
         Ok((known, in_force, found, events))
@@ -906,7 +927,7 @@ impl Rules {
         let mut refused = 0;
         loop {
             let now = Utc::now().timestamp_micros();
-            let Read { mut known, in_force, before, mut found } = self.read(&self.journal, MISSING, now).await?;
+            let Read { mut known, in_force, before, mut found } = self.read(&self.journal, MISSING, &[], now).await?;
             // After the state, which would be about a newer version of the table otherwise. A query takes one that
             // this process has seen some time ago (`version-check-interval`), and this is the newest.
             let table = self.lake.table(&self.source.name).await?;

@@ -11,7 +11,8 @@ use timelake::arrow::array::{ArrayRef, RecordBatch, new_null_array};
 use timelake::arrow::compute::cast;
 use timelake::arrow::datatypes::{Field, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
-use timelake::datafusion::common::DFSchema;
+use timelake::datafusion::common::{DFSchema, ScalarValue};
+use timelake::datafusion::logical_expr::{Expr, ident, lit};
 use timelake::{Lake, Session, Table, TableName};
 use timelake_format::contract::duration_micros;
 
@@ -165,6 +166,29 @@ impl Source {
         other.set_schema(schema).ok().map(|()| other)
     }
 
+    /// The rows of the table with one of `times` (µs) that `filter` is true for.
+    pub(super) async fn rows_at(
+        &self,
+        session: &Session,
+        filter: &Condition,
+        times: &BTreeSet<i64>,
+    ) -> timelake::Result<Vec<RecordBatch>> {
+        let data_type = self.schema.field(self.time).data_type();
+        let time = |time: &i64| ScalarValue::TimestampMicrosecond(Some(*time), Some("UTC".into())).cast_to(data_type);
+        let times = times.iter().map(time).collect::<Result<Vec<_>, _>>()?;
+        let column = || ident(self.schema.field(self.time).name());
+        // The range leaves out files, and there can be too many times in the list for that.
+        let range = times
+            .first()
+            .zip(times.last())
+            .map(|(first, last)| column().between(lit(first.clone()), lit(last.clone())));
+        let is_one = column().in_list(times.iter().cloned().map(lit).collect(), false);
+        let table =
+            session.sql(&format!("SELECT * FROM \"{}\".\"{}\"", self.name.namespace(), self.name.name())).await?;
+        let rows = table.filter(range.into_iter().fold(is_one, Expr::and).and(filter.expr()))?;
+        Ok(rows.collect().await?)
+    }
+
     /// The columns of the series key.
     pub(super) fn key_fields(&self) -> Vec<Arc<Field>> {
         self.keys.iter().map(|key| self.schema.fields()[*key].clone()).collect()
@@ -198,6 +222,9 @@ fn readable(sets: &Sets) -> (Settings<'_>, Vec<LeftOut>) {
         };
         if let Some(why) = &content.unreadable {
             leave_out(None, "all of it", why);
+        }
+        for key in &content.unknown {
+            leave_out(None, &format!("the key {key:?}"), "this version of Timelake doesn't know it");
         }
         for Wrong { name, why } in content.rules.iter().filter_map(|rule| rule.as_ref().err()) {
             let what = name.as_ref().map_or("a rule".into(), |name| format!("the rule {name:?}"));

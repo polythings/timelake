@@ -81,8 +81,8 @@ impl Telling {
             let open = (!change.raised).then_some(Open { since: change.since, periods: 1, rows: 0 });
             Box::new(Joined { last: i64::MIN, open, held: None })
         });
-        if self.ends(&joined).is_some_and(|ends| change.time >= ends) {
-            self.release(memory, &mut joined, out);
+        if let Some(ends) = self.ends(&joined).filter(|ends| change.time >= *ends) {
+            Self::release(memory, &mut joined, (ends, Reason::Delay), out);
         }
         if change.raised {
             if joined.last > i64::MIN && change.time < joined.last.saturating_add(self.interval) {
@@ -121,7 +121,9 @@ impl Telling {
     /// Lets out what is held.
     pub(super) fn over(self, memory: &mut Memory, out: &mut Vec<Told>) {
         if let Some(mut joined) = memory.joined.take() {
-            self.release(memory, &mut joined, out);
+            if let Some(ends) = self.ends(&joined) {
+                Self::release(memory, &mut joined, (ends, Reason::Delay), out);
+            }
             memory.joined = Some(joined);
         }
     }
@@ -137,19 +139,19 @@ impl Telling {
         }
     }
 
-    /// When the time is over for which `joined` holds something.
+    /// When the time is over for which `joined` holds something: not before what it holds, whose interval can have been a
+    /// longer one.
     fn ends(self, joined: &Joined) -> Option<i64> {
-        joined.held.as_ref().map(|_| joined.last.saturating_add(self.interval))
+        joined.held.as_ref().map(|held| joined.last.saturating_add(self.interval).max(held.until))
     }
 
-    fn release(self, memory: &mut Memory, joined: &mut Joined, out: &mut Vec<Told>) {
-        let Some(time) = self.ends(joined) else { return };
+    fn release(memory: &mut Memory, joined: &mut Joined, (time, reason): (i64, Reason), out: &mut Vec<Told>) {
         let Some(held) = joined.held.take() else { return };
         let Held { since, until, periods, rows, last_rows, value, is_open, .. } = held;
         // Rules that don't count rows have none here.
         let of = |raised| {
             let rows = (rows > 0).then_some(rows);
-            Change { raised, time, since, until, rows, reason: Reason::Delay }
+            Change { raised, time, since, until, rows, reason }
         };
         let raised = told(memory, of(true), value, periods);
         joined.last = raised.change.time;
@@ -164,7 +166,14 @@ impl Telling {
     /// The events with which everything ends that went out, and what is held goes out: the rule forgets `memory` for
     /// this `reason`, at `time`. What is open is about rows up to `last`.
     pub(super) fn forget(self, memory: &mut Memory, last: i64, (time, reason): (i64, Reason), out: &mut Vec<Told>) {
-        self.over(memory, out);
+        if let Some(mut joined) = memory.joined.take() {
+            if let Some(ends) = self.ends(&joined) {
+                // A change is about no row, and nobody waits for the interval any more.
+                let when = if reason == Reason::Change { (time, reason) } else { (ends, Reason::Delay) };
+                Self::release(memory, &mut joined, when, out);
+            }
+            memory.joined = Some(joined);
+        }
         let open = match memory.joined.as_deref() {
             Some(joined) => joined.open,
             None => memory.raised.then(|| Open { since: memory.since.unwrap_or(last), periods: 1, rows: 0 }),

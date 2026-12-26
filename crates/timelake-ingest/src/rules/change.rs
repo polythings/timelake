@@ -2,7 +2,7 @@
 //! new, and limits that are other ones. The state says which rule sets it was made with, so this is done once for each
 //! part of the source, by whoever stores its next state (spec 36).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use timelake::arrow::array::RecordBatch;
@@ -10,7 +10,7 @@ use timelake::arrow::error::ArrowError;
 
 use super::check::{Change, Check, Memory, Reason};
 use super::events::Event;
-use super::in_force::InForce;
+use super::in_force::{InForce, While};
 use super::readings::{Found, ReadingRule};
 use super::sets::FILE;
 use super::state::{State, Whole};
@@ -119,12 +119,42 @@ impl InForce {
         rule.and_then(|rule| rule.only_while.as_ref()).is_some_and(|only| only.made == memory.made.meaning)
     }
 
+    /// For each of the rules `changed` with a condition on another series that nothing is known of yet: the times (µs) of
+    /// the rows to read for it. They are the last ones that the rules have seen of series whose row in `newest` is later:
+    /// that one is still to come.
+    pub(super) fn before_the_newest<'a>(
+        &self,
+        changed: &[&'a ReadingRule],
+        newest: &[RecordBatch],
+        state: &State,
+        now: i64,
+    ) -> Result<Vec<(&'a While, BTreeSet<i64>)>, ArrowError> {
+        let mut wanted = vec![];
+        let flush = self.flush(newest, |name| state.last(name), now)?;
+        for only in changed.iter().filter_map(|rule| rule.only_while.as_ref()) {
+            let (of_rows, names) = flush.named(only.grouping);
+            let is_known = |row: &usize| {
+                state.groups.get(&names[of_rows[*row]]).is_some_and(|group| group.rules.contains_key(&only.which))
+            };
+            let last = |row: usize| Some(state.series.get(&flush.located.names[flush.located.series[row]])?.last);
+            let rows = (0..of_rows.len()).filter(|row| !is_known(row));
+            let times: BTreeSet<i64> =
+                rows.filter_map(|row| last(row).filter(|last| flush.located.times[row] > Some(*last))).collect();
+            if !times.is_empty() {
+                wanted.push((only, times));
+            }
+        }
+        Ok(wanted)
+    }
+
     /// Looks at `newest`, the newest row of each series, with the rules `changed`. A row counts only if it is the last
-    /// one that the rules have seen of its series: a later one is still to come.
+    /// one that the rules have seen of its series: a later one is still to come. The conditions on other series also go
+    /// by the rows `before` those ([`Self::before_the_newest`]), and by those of series that the rules haven't seen,
+    /// unless they are among the rows `to_come`.
     pub(super) fn look_at_newest(
         &self,
         changed: &[&ReadingRule],
-        newest: &[RecordBatch],
+        (newest, before, to_come): (&[RecordBatch], &[RecordBatch], &[RecordBatch]),
         is_whole: bool,
         state: &mut State,
         now: i64,
@@ -133,16 +163,24 @@ impl InForce {
         if newest.iter().all(|rows| rows.num_rows() == 0) {
             return Ok(found);
         }
-        let flush = self.flush(newest, |name| state.last(name), now)?;
+        let count: usize = newest.iter().map(RecordBatch::num_rows).sum();
+        let flush = self.flush(&[newest, before].concat(), |name| state.last(name), now)?;
+        let to_come = self.flush(to_come, |_| None, now)?.located;
+        let to_come: HashSet<(&str, Option<i64>)> =
+            to_come.series.iter().zip(&to_come.times).map(|(series, time)| (&*to_come.names[*series], *time)).collect();
         let (names, times) = (&flush.located.names, &flush.located.times);
         let series = |state: &State, row: usize| state.series.get(&names[flush.located.series[row]]).cloned();
         let timely: Vec<usize> = (0..times.len()).filter(|row| flush.timely[*row]).collect();
-        // Another series can be one of another part of the source, whose rows don't come here.
-        let is_known = |row: &usize| is_whole || series(state, *row).is_some();
-        let of_while: Vec<usize> = timely.iter().copied().filter(is_known).collect();
+        let has_come = |row: &usize| match series(state, *row) {
+            Some(series) => times[*row] <= Some(series.last),
+            // It can be one of another part of the source, whose rows don't come here.
+            None => is_whole && !to_come.contains(&(&*names[flush.located.series[*row]], times[*row])),
+        };
+        let of_while: Vec<usize> = timely.iter().copied().filter(has_come).collect();
         for rule in changed {
             let last = |row: usize| Some(series(state, row)?.last_of(&rule.name));
-            let order: Vec<usize> = timely.iter().copied().filter(|row| last(*row) == times[*row]).collect();
+            let order = timely.iter().copied().filter(|row| *row < count && last(*row) == times[*row]);
+            let order: Vec<usize> = order.collect();
             Self::go_on_with_other_limits(rule, state);
             let is_on = match &rule.only_while {
                 None => None,
@@ -284,7 +322,8 @@ impl Waits {
         let old = memory.clone();
         let waits = old.waits.as_deref()?;
         // What ended before has been told.
-        let known = Self { ended: waits.ended, border: waits.border, ..Self::default() };
+        let ignored = waits.ignored.clone();
+        let known = Self { ended: waits.ended, border: waits.border, ignored, ..Self::default() };
         let mut again = Memory { waits: Some(Box::new(known)), ..Memory::default() };
         for (i, time) in waits.times.iter().enumerate() {
             let known = again.waits.get_or_insert_default();

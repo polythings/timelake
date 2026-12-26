@@ -53,6 +53,8 @@ pub(super) struct Content {
     pub settings: Vec<Result<SettingConfig, Wrong>>,
     pub series: Vec<Result<Map<String, Value>, Wrong>>,
     pub retired: Vec<Result<Selector, Wrong>>,
+    /// The keys that this Timelake doesn't know: a newer one can have stored it.
+    pub unknown: Vec<String>,
     /// Why nothing of it can be read.
     pub unreadable: Option<String>,
 }
@@ -73,6 +75,8 @@ struct Raw {
     settings: Vec<Value>,
     series: Vec<Value>,
     retired: Vec<Value>,
+    #[serde(flatten)]
+    others: BTreeMap<String, Value>,
 }
 
 impl Stored {
@@ -93,11 +97,12 @@ impl Content {
             all.into_iter().map(one).collect()
         }
         match serde_json::from_slice::<Raw>(file) {
-            Ok(Raw { rules, settings, series, retired }) => Self {
+            Ok(Raw { rules, settings, series, retired, others }) => Self {
                 rules: each(rules, "name"),
                 settings: each(settings, "rule"),
                 series: each(series, ""),
                 retired: each(retired, ""),
+                unknown: others.into_keys().collect(),
                 unreadable: None,
             },
             Err(e) => Self { unreadable: Some(e.to_string()), ..Self::default() },
@@ -105,8 +110,13 @@ impl Content {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        let Self { rules, settings, series, retired, unreadable } = self;
-        rules.is_empty() && settings.is_empty() && series.is_empty() && retired.is_empty() && unreadable.is_none()
+        let Self { rules, settings, series, retired, unknown, unreadable } = self;
+        rules.is_empty()
+            && settings.is_empty()
+            && series.is_empty()
+            && retired.is_empty()
+            && unknown.is_empty()
+            && unreadable.is_none()
     }
 }
 

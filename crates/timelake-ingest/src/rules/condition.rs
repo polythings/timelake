@@ -51,6 +51,11 @@ impl Condition {
         self.expr.column_refs().into_iter().map(|column| column.name.clone())
     }
 
+    /// The condition as a part of a query of the table.
+    pub(super) fn expr(&self) -> Expr {
+        self.expr.clone()
+    }
+
     /// Whether the condition is true for each of `rows`. Where it fails, for example because it
     /// divides by zero, it is null. Also returns for how many rows that is.
     pub(super) fn evaluate(&self, rows: &RecordBatch) -> (BooleanArray, usize) {

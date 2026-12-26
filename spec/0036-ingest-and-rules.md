@@ -343,6 +343,7 @@ Every rule can also have:
   only while it is true, and an open incident is cleared when it no longer is. Before the first such row it is false.
 - `min_interval`: at most one event `raised` for each rule and group in that time. What comes meanwhile is in the next
   one, which says how many incidents it stands for. If the last of them is over, its `cleared` follows at once.
+  With a shorter interval, what is held goes out when that one is over, but not before the end of what it is about.
 - `settle`: how long a verdict of the clock waits for rows that are delivered late, by default twice
   `buffer.max_age`. It is a setting of the rule and not of a kind (D54), since `min_interval` waits as well.
 - `severity`, `target`, `params`, `sinks`, `enabled`, `on_change`, and `table`.
@@ -435,7 +436,9 @@ for all could never be reached, so that is an error when the pipeline opens. The
 has it, also for a batch that is sent again. Beyond that limit, the time of the newest one that was forgotten is the
 border: a row that isn't later than it doesn't count, and `stats().rule_skips` says so. The log says when rows begin to be forgotten, and
 `stats().rule_rows_forgotten` counts them. So an occurrence can be left out, if it is older than the 1,000
-newest, and none ever counts twice. Remembering the ids of batches instead wouldn't do: not every batch has one, and a
+newest, and none ever counts twice. A row that came while the condition of `while` wasn't true is remembered as one
+that doesn't count, since it could otherwise count when its batch is sent again after the condition has become true.
+It takes a place among the 1,000 like the others, and 16 bytes before compression. Remembering the ids of batches instead wouldn't do: not every batch has one, and a
 sender can cut the same rows differently the second time.
 
 **Which series a row is of** is decided as the table decides it. The state names a series by its key as JSON, which has
@@ -569,12 +572,15 @@ row:
    to compare with.
 
 The events of all this have the `reason` `change`, and the time of the clock: they are about the change, not about a
-row. **A rule that was away begins anew** if anybody looked meanwhile, since each look with other versions does this
+row. That includes what `min_interval` holds for a rule that is gone: nobody waits for the interval any more. **A rule that was away begins anew** if anybody looked meanwhile, since each look with other versions does this
 first (D57).
 
 **`while`** (D59) remembers for each group the newest row for which its `where` is true, and whether `when` was true for
 it. Each row of the rule goes by those that arrived before it, so it doesn't matter how batches are cut. What the state
-doesn't know at a change comes from the table. If nobody knows whether the condition is true, a row raises and clears
+doesn't know at a change comes from the table, but not from the rows of the commits that are looked at next, which it has
+already. If the newest row of the other series is one of those, the last one that the rules have seen is read by its
+time. Of a series that they have never seen, there is no such time: what its condition was before stays unknown until
+the first of these rows. The same goes for the very first look of a pipeline. If nobody knows whether the condition is true, a row raises and clears
 nothing, and a run that isn't an incident yet begins anew. That is so before the first row of the other series, after a
 commit that the rule goes on without, and if the other series comes through another part of the source, whose rows this
 state doesn't see.

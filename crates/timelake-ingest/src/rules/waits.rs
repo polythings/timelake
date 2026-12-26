@@ -19,6 +19,9 @@ pub(super) struct Waits {
     pub times: Vec<i64>,
     /// Of a rule with `late_rows: count`: what tells the row at each of `times` from others.
     pub hashes: Vec<u64>,
+    /// Besides, in the order of their times: the rows that came while the condition on another series wasn't true. They
+    /// don't count, and neither do they if they are sent again once it is.
+    pub ignored: Vec<(i64, u64)>,
     /// Rows up to this time don't count, since those that did are forgotten.
     pub border: Option<i64>,
     /// When the last incident of rows that came too often ended.
@@ -235,32 +238,46 @@ impl Waits {
 }
 
 impl Waits {
-    /// Whether the row at `time` with the `hash` counts: not if it is one that is remembered, or not later
-    /// than all that were forgotten. At most `most` are remembered. Also returns how many are forgotten for that.
-    pub(super) fn see(&mut self, time: i64, hash: u64, most: usize) -> (bool, usize) {
+    /// Whether the row at `time` with the `hash` is a new one: not if it is remembered, or not later than all that were
+    /// forgotten. It is remembered from now on, and as one that doesn't count if it `is_ignored`. At most `most` are
+    /// remembered. Also returns how many are forgotten for that.
+    pub(super) fn see(&mut self, time: i64, hash: u64, is_ignored: bool, most: usize) -> (bool, usize) {
         let same =
             self.times.partition_point(|other| *other < time)..self.times.partition_point(|other| *other <= time);
+        let Err(place) = self.ignored.binary_search(&(time, hash)) else { return (false, 0) };
         if self.border.is_some_and(|border| time <= border) || self.hashes[same.clone()].contains(&hash) {
             return (false, 0);
         }
-        self.times.insert(same.end, time);
-        self.hashes.insert(same.end, hash);
-        let count = self.times.len();
-        if let Some(last) = self.times.len().checked_sub(most + 1) {
-            self.forget_up_to(self.times[last]);
+        if is_ignored {
+            self.ignored.insert(place, (time, hash));
+        } else {
+            self.times.insert(same.end, time);
+            self.hashes.insert(same.end, hash);
+        }
+        let count = self.hashes.len() + self.ignored.len();
+        if count > most {
+            let mut times: Vec<i64> = self.remembered().collect();
+            let (_, border, _) = times.select_nth_unstable(count - most - 1);
+            self.forget_up_to(*border);
         }
         // It can be the oldest one itself.
-        (self.border.is_none_or(|border| time > border), count - self.times.len())
+        (self.border.is_none_or(|border| time > border), count - self.hashes.len() - self.ignored.len())
+    }
+
+    /// The times of the rows that are remembered since each may count only once.
+    pub(super) fn remembered(&self) -> impl Iterator<Item = i64> + '_ {
+        self.times[..self.hashes.len()].iter().copied().chain(self.ignored.iter().map(|(time, _)| *time))
     }
 
     /// Forgets rows up to the time `border`, if this remembers which ones it has seen. None of them counts any more.
     pub(super) fn forget_up_to(&mut self, border: i64) {
-        if self.hashes.is_empty() {
+        if self.remembered().next().is_none() {
             return;
         }
-        let old = self.times.partition_point(|time| *time <= border);
+        let old = self.times[..self.hashes.len()].partition_point(|time| *time <= border);
         self.times.drain(..old);
         self.hashes.drain(..old);
+        self.ignored.drain(..self.ignored.partition_point(|(time, _)| *time <= border));
         self.border = self.border.max(Some(border));
     }
 }
@@ -268,7 +285,8 @@ impl Waits {
 impl Check {
     /// Drops what can't matter any more of a rule that will only see rows later than `last`.
     pub(super) fn tidy(self, memory: &mut Memory, last: i64) {
-        if !memory.raised {
+        // What is held has a time from before the rows that came meanwhile.
+        if !memory.raised && memory.joined.is_none() {
             memory.newest_event = memory.newest_event.filter(|time| *time > last);
         }
         let Some(waits) = memory.waits.as_deref_mut() else { return };
@@ -371,15 +389,37 @@ mod tests {
     #[test]
     fn each_row_is_seen_once_and_old_ones_not_at_all() {
         let mut waits = Waits::default();
-        assert!(waits.see(5, 1, 3).0 && waits.see(5, 2, 3).0 && waits.see(4, 1, 3).0);
-        assert!(!waits.see(5, 1, 3).0 && !waits.see(5, 2, 3).0 && !waits.see(4, 1, 3).0);
+        assert!(waits.see(5, 1, false, 3).0 && waits.see(5, 2, false, 3).0 && waits.see(4, 1, false, 3).0);
+        assert!(!waits.see(5, 1, false, 3).0 && !waits.see(5, 2, false, 3).0 && !waits.see(4, 1, false, 3).0);
         // The oldest ones make place, and don't count again.
-        assert!(waits.see(6, 1, 3).0);
+        assert!(waits.see(6, 1, false, 3).0);
         assert_eq!((&waits.times[..], &waits.hashes[..], waits.border), (&[5, 5, 6][..], &[1, 2, 1][..], Some(4)));
-        assert!(!waits.see(4, 9, 3).0 && !waits.see(1, 9, 3).0);
+        assert!(!waits.see(4, 9, false, 3).0 && !waits.see(1, 9, false, 3).0);
         // Those with the time of the border go together.
-        assert!(waits.see(7, 1, 3).0);
+        assert!(waits.see(7, 1, false, 3).0);
         assert_eq!((&waits.times[..], waits.border), (&[6, 7][..], Some(5)));
+    }
+
+    /// They are remembered besides those that count, and make place with them.
+    #[test]
+    fn rows_that_are_ignored_are_seen_once_too() {
+        let mut waits = Waits::default();
+        assert!(waits.see(5, 1, true, 3).0 && waits.see(5, 2, false, 3).0 && waits.see(4, 1, true, 3).0);
+        assert!(!waits.see(5, 1, false, 3).0 && !waits.see(5, 2, true, 3).0 && !waits.see(4, 1, false, 3).0);
+        assert_eq!(waits.see(6, 1, false, 3), (true, 1));
+        assert_eq!((&waits.times[..], &waits.ignored[..], waits.border), (&[5, 6][..], &[(5, 1)][..], Some(4)));
+    }
+
+    /// The time of what is held is that of the last event and the interval, and rows can be later than that.
+    #[test]
+    fn the_time_of_the_last_event_is_known_as_long_as_one_is_held() {
+        let check = Check::TooOften { count: 2, within: 5 };
+        for joined in [None, Some(Box::default())] {
+            let expected = joined.is_some().then_some(7);
+            let mut memory = Memory { newest_event: Some(7), joined, ..Memory::default() };
+            check.tidy(&mut memory, 10);
+            assert_eq!(memory.newest_event, expected);
+        }
     }
 
     #[test]

@@ -125,10 +125,19 @@ impl Signals {
 
     /// What `row` says, if it says anything.
     pub(super) fn seen(&self, row: usize) -> Option<Seen> {
+        self.seen_if(row, self.is_on.as_ref().map_or(Some(true), |is_on| is_on[row]))
+    }
+
+    /// Whether `row` would say something to a rule that counts rows or waits for them if the condition of another series
+    /// had been true.
+    fn is_ignored(&self, row: usize) -> bool {
+        self.is_on.is_some() && self.seen(row).is_none() && self.seen_if(row, Some(true)).is_some()
+    }
+
+    fn seen_if(&self, row: usize, is_on: Option<bool>) -> Option<Seen> {
         if self.counts.as_ref().is_some_and(|counts| at(counts, row) != Some(true)) {
             return None;
         }
-        let is_on = self.is_on.as_ref().map_or(Some(true), |is_on| is_on[row]);
         if is_on != Some(true) && !self.check.counts_rows() {
             return Some(if is_on.is_none() { Seen::Unknown } else { Seen::Off });
         }
@@ -545,17 +554,18 @@ impl InForce {
         let Look { rule, variant, signals, hashes, times, now } = *look;
         let (mut changes, mut told) = (vec![], vec![]);
         for &row in of_group {
-            let (Some(time), Some(seen)) = (times[row], signals.seen(row)) else { continue };
+            let (Some(time), seen) = (times[row], signals.seen(row)) else { continue };
             if let Some(hash) = hashes.get(row).copied().flatten() {
                 let waits = memory.waits.get_or_insert_default();
                 let is_old = waits.border.is_some_and(|border| time <= border);
-                let (is_news, forgotten) = waits.see(time, hash, self.most_occurrences);
+                let (is_news, forgotten) = waits.see(time, hash, seen.is_none(), self.most_occurrences);
                 outcome.forgotten += forgotten;
                 if !is_news {
                     outcome.too_old.extend(is_old.then_some(row));
                     continue;
                 }
             }
+            let Some(seen) = seen else { continue };
             rule.check_of(variant).next(memory, time, seen, now, &mut changes);
             for change in changes.drain(..) {
                 variant.telling.tell(memory, change, signals.value(row), now, &mut told);
@@ -564,12 +574,12 @@ impl InForce {
         outcome.events.extend(told.drain(..).map(|told| Event::of(variant, name, told)));
     }
 
-    /// For each row of `order` that says something, what tells it from others: a hash of all its values, but not
+    /// For each row of `order` that says something, or would if a condition on another series was true, what tells it from others: a hash of all its values, but not
     /// of the time at which it was inserted. A row that is sent again has another one of these.
     fn hashes(&self, rows: &[RecordBatch], order: &[usize], signals: &Signals) -> Result<Vec<Option<u64>>, ArrowError> {
         let mut says = vec![false; rows.iter().map(RecordBatch::num_rows).sum()];
         for row in order {
-            says[*row] = signals.seen(*row).is_some();
+            says[*row] = signals.seen(*row).is_some() || signals.is_ignored(*row);
         }
         let mut hashes = vec![None; says.len()];
         let mut first = 0;
@@ -829,7 +839,10 @@ impl ReadingRule {
     /// It is about rows up to `last`.
     pub(super) fn adopt(&self, memory: &mut Memory, border: Option<i64>, last: Option<i64>) {
         if !self.counts_late_rows {
-            memory.waits.iter_mut().for_each(|waits| waits.hashes.clear());
+            if let Some(waits) = &mut memory.waits {
+                waits.hashes.clear();
+                waits.ignored.clear();
+            }
             return;
         }
         let waits = memory.waits.get_or_insert_with(|| Box::new(Waits { border, ..Waits::default() }));

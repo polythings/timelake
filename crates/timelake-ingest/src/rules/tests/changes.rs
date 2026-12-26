@@ -223,6 +223,187 @@ async fn a_new_rule_knows_the_condition_of_the_other_series_from_the_table() {
     assert_eq!(one.new_events(), ["gated x/a cleared while"]);
 }
 
+/// The table has the rows of a commit before the rules look at them. What the switch says there isn't what it said
+/// before, and the last row before is still in the table.
+#[tokio::test]
+async fn a_change_that_a_commit_finds_out_about_goes_by_the_condition_before_its_rows() {
+    let limits = json!({"settings": [{"rule": "high", "for": [{"device": "c"}], "limits": {"max": 70}}]});
+    let other = json!({"rules": [{"name": "other", "range": {"column": "value", "max": 1000}}]});
+    let gated: serde_json::Value = yaml_serde::from_str(GATED).unwrap();
+    // The rows of the commit, and what comes of them if the switch was on before, and if nobody knows.
+    let both = |state: [&str; 2]| state.map(|state| format!("high x/a {state}")).to_vec();
+    let turns_on = [row(9, "a", 90.0), row(10, "switch", 1.0), row(11, "a", 10.0)];
+    let turns_off = [row(9, "a", 90.0), row(10, "switch", 0.0), row(11, "a", 90.0)];
+    for (was, rows, expected) in [(0.0, turns_on, vec![]), (1.0, turns_off, both(["raised rows", "cleared while"]))] {
+        for (rules, change) in
+            [(GATED, json!({})), (GATED, limits.clone()), (GATED, other.clone()), (HIGH, json!({"rules": [gated]}))]
+        {
+            let is_new = rules == HIGH;
+            let rules = if is_new { "{name: first, range: {column: value, max: 1000}}" } else { rules };
+            let mut one = Alone::new(rules).await;
+            one.commit(&[row(1, "switch", was), row(2, "a", 10.0)]).await;
+            one.kind.set(&change.to_string()).await;
+            one.commit(&rows).await;
+            assert_eq!(one.new_events(), expected, "{was} {change}");
+        }
+        // Nobody knows what it was before the first row that the rules see.
+        let mut one = Alone::new(GATED).await;
+        one.commit(&rows).await;
+        assert_eq!(one.new_events(), [""; 0], "{was}");
+        one.commit(&[row(12, "switch", 1.0), row(13, "a", 90.0)]).await;
+        assert_eq!(one.new_events(), ["high x/a raised rows"]);
+    }
+}
+
+/// A look at the clock between the first append and the look at its rows knows nothing of them.
+#[tokio::test]
+async fn the_clock_does_not_learn_a_condition_from_rows_that_nobody_has_looked_at() {
+    let one = Alone::new(GATED).await;
+    let rows = one.kind.rows(&[row(1, "a", 90.0), row(2, "switch", 1.0), row(3, "a", 10.0)]);
+    let options = AppendOptions { batch_id: Some("b".into()), ..AppendOptions::default() };
+    one.kind.table.append(&rows, options).await.unwrap();
+    one.kind.look(&one.kind.rules.journal, &[], 5).await;
+    one.kind.rules.watch(WHOLE, &rows, &["b".into()]).await.unwrap();
+    one.kind.rules.publish(WHOLE).await.unwrap();
+    assert_eq!(one.new_events(), [""; 0]);
+}
+
+/// Whether a change is noticed by the clock before a commit or by the commit makes no difference, as long as no row
+/// from before the change is an incident. What the switch does in the commit is the same for both.
+async fn conditions_at_a_change(seeds: std::ops::Range<u64>) {
+    const DEVICES: [&str; 4] = ["a", "b", "switch", "other"];
+    let mut count = 0;
+    for seed in seeds {
+        let mut stories = vec![];
+        for is_noticed_before in [true, false] {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut one = Alone::new("{name: first, range: {column: value, max: 1000}}").await;
+            let mut time = 0;
+            for step in 0..12 {
+                let some = (0..rng.random_range(1..8)).map(|_| {
+                    let device = DEVICES[rng.random_range(0..DEVICES.len())];
+                    (device, if device == "switch" || device == "other" { 0..2 } else { 0..100 })
+                });
+                let some: Vec<_> = some.collect();
+                let rows: Vec<Row> = some
+                    .into_iter()
+                    .map(|(device, values)| {
+                        time += 1;
+                        row(time, device, f64::from(rng.random_range(values)))
+                    })
+                    .collect();
+                one.commit(&rows).await;
+                if step == 11 || rng.random_bool(0.3) {
+                    continue;
+                }
+                time += 1;
+                one.commit(&[row(time, "a", 0.0), row(time, "b", 0.0)]).await;
+                let switch = ["switch", "other"][rng.random_range(0..2)];
+                let rule = |name: &str, max: u32| {
+                    json!({
+                        "name": name, "where": "device IN ('a', 'b')", "range": {"column": "value", "max": max},
+                        "while": {"per": ["site"], "where": format!("device = '{switch}'"), "when": "value = 1"},
+                    })
+                };
+                let rules: Vec<_> = ["one", "two"].into_iter().filter(|_| rng.random_bool(0.7)).collect();
+                let rules: Vec<_> =
+                    rules.into_iter().map(|name| rule(name, [30, 60][rng.random_range(0..2)])).collect();
+                one.kind.set(&json!({"rules": rules}).to_string()).await;
+                if is_noticed_before {
+                    one.settle().await;
+                }
+            }
+            stories.push(one.new_events());
+        }
+        count += stories[0].iter().filter(|event| event.ends_with("while") || event.ends_with("rows")).count();
+        assert_eq!(stories[0], stories[1], "{seed}");
+    }
+    assert!(count > 0);
+}
+
+#[tokio::test]
+async fn it_does_not_matter_who_notices_a_change_first() {
+    Box::pin(conditions_at_a_change(0..20)).await;
+}
+
+#[tokio::test]
+#[ignore = "takes minutes"]
+async fn it_does_not_matter_who_notices_a_change_first_with_many_seeds() {
+    Box::pin(conditions_at_a_change(1_000..2_000)).await;
+}
+
+/// What `min_interval` holds goes out with the change that takes the rule away, at the time of the clock. With a shorter
+/// interval it goes out when that is over, and no earlier than what it is about.
+#[tokio::test]
+async fn an_event_that_is_held_replaces_none_when_the_rule_changes() {
+    let low = |more: serde_json::Value| {
+        let mut rule = json!({"name": "low", "min_interval": "1m", "range": {"column": "value", "min": 50}});
+        rule.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({"rules": [rule]})
+    };
+    let retired = json!({"rules": low(json!({}))["rules"], "retired": [{"device": "a"}]});
+    for (then, reason) in [
+        (json!({}), "change"),
+        (low(json!({"enabled": false})), "change"),
+        (retired, "change"),
+        (low(json!({"where": "device <> 'b'"})), "change"),
+        (low(json!({"min_interval": "0s"})), "delay"),
+        (low(json!({"min_interval": "1s"})), "delay"),
+    ] {
+        let mut one = Alone::new(HIGH).await;
+        one.set(low(json!({}))).await;
+        // The third one is held until 170.
+        for (time, value) in [(110, 0.0), (112, 60.0), (141, 0.0)] {
+            one.commit(&[row(time, "a", value)]).await;
+        }
+        assert_eq!(one.new_events(), ["low x/a raised rows", "low x/a cleared rows"]);
+        let before = Utc::now().timestamp_micros();
+        one.set(then.clone()).await;
+        one.commit(&[row(142, "a", 0.0)]).await;
+        // Once rows that are on their way have had their time.
+        one.kind.look(&one.kind.rules.journal, &[], (before - START) / SECOND + 3_600).await;
+        one.kind.rules.publish(WHOLE).await.unwrap();
+        let events = one.log.lines();
+        let (time, held) = events.get(2).unwrap_or_else(|| panic!("{then}: {events:?}")).split_once(' ').unwrap();
+        assert!(held.starts_with("raised") && held.ends_with(reason), "{then}: {events:?}");
+        let time: f64 = time.parse().unwrap();
+        match reason {
+            "change" => assert!(time * 1e6 >= (before - START) as f64 - 1e6, "{then}: {events:?}"),
+            _ => assert_eq!(time.trunc(), 141.0, "{then}: {events:?}"),
+        }
+    }
+}
+
+/// Rows that came while the switch was off don't count, also if they are sent again once it is on.
+#[tokio::test]
+async fn a_commit_that_is_sent_again_after_the_condition_has_become_true_counts_as_it_did() {
+    let gate = "late_rows: count, while: {per: [site], where: device = 'switch', when: value = 1}";
+    for rule in [
+        "too_often: {when: device <> 'switch', count: 2, within: 1h}",
+        "settle: 0s, expected: {start: device <> 'switch', expect: value = 7, within: 1s}",
+    ] {
+        let mut one = Alone::new(&format!("{{name: one, {gate}, {rule}}}")).await;
+        one.commit(&[row(1, "switch", 0.0)]).await;
+        let off = [row(2, "a", 1.0), row(3, "a", 1.0), row(4, "a", 1.0)];
+        one.commit(&off).await;
+        one.commit(&[row(5, "switch", 1.0)]).await;
+        // The state is read again, and has them.
+        one.kind.rules.journal.forget(WHOLE);
+        for _ in 0..2 {
+            one.kind.rules.watch(WHOLE, &one.kind.rows(&off), &["b2".into()]).await.unwrap();
+        }
+        one.settle().await;
+        assert_eq!(one.new_events(), [""; 0], "{rule}");
+        one.commit(&[row(6, "a", 1.0), row(7, "a", 1.0)]).await;
+        one.settle().await;
+        assert_eq!(
+            one.new_events(),
+            if rule.starts_with("too") { ["one x/a raised rows"; 1] } else { ["one x/a raised overdue"; 1] },
+            "{rule}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_known_series_that_never_sends_is_missing_until_it_does_or_is_retired() {
     let mut one =
@@ -568,4 +749,22 @@ async fn whatever_changes_when_the_newest_rows_and_the_last_limits_say_what_is_o
 #[ignore = "takes minutes"]
 async fn whatever_changes_with_many_seeds() {
     Box::pin(changes_at_any_moment(1_000..1_600)).await;
+}
+
+/// What a newer Timelake has stored under a key of its own is no reason to leave out the rest, but it is reported.
+#[tokio::test]
+async fn a_key_of_a_rule_set_that_nobody_knows_is_left_out_and_reported() {
+    let mut one = Alone::new(HIGH).await;
+    let folder = one.kind.folder("_timelake/ingest/iot.r/p/rule-sets/set");
+    std::fs::create_dir_all(&folder).unwrap();
+    let set =
+        json!({"schedules": [{"name": "night"}], "rules": [{"name": "low", "range": {"column": "value", "min": 50}}]});
+    std::fs::write(folder.join("v1.json"), set.to_string()).unwrap();
+    one.kind.rules.reload().await.unwrap();
+    let left_out = one.kind.rules.left_out();
+    let [LeftOut { rule_set, rule: None, what, reason }] = &left_out[..] else { panic!("{left_out:?}") };
+    assert_eq!((&**rule_set, &**what), ("set", "the key \"schedules\""));
+    assert!(reason.contains("doesn't know"), "{reason}");
+    one.commit(&[row(1, "a", 10.0)]).await;
+    assert_eq!(one.new_events(), ["low x/a raised rows"]);
 }

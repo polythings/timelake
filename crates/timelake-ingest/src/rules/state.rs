@@ -554,7 +554,7 @@ impl State {
 
     fn count_occurrences(&self) -> usize {
         let all = self.series.values().chain(self.groups.values()).flat_map(|series| series.rules.values());
-        all.map(|memory| memory.waits.as_ref().map_or(0, |waits| waits.hashes.len())).sum()
+        all.map(|memory| memory.waits.as_ref().map_or(0, |waits| waits.remembered().count())).sum()
     }
 
     /// Forgets the oldest of the rows that are remembered since each may count only once, until there are at
@@ -565,8 +565,8 @@ impl State {
             return 0;
         }
         let all = self.series.values().chain(self.groups.values()).flat_map(|series| series.rules.values());
-        let waits = all.filter_map(|memory| memory.waits.as_ref()).filter(|waits| !waits.hashes.is_empty());
-        let mut times: Vec<i64> = waits.flat_map(|waits| waits.times.iter().copied()).collect();
+        let waits = all.filter_map(|memory| memory.waits.as_ref());
+        let mut times: Vec<i64> = waits.flat_map(|waits| waits.remembered()).collect();
         let extra = (count - most).saturating_add(most / 10).min(count) - 1;
         let (_, border, _) = times.select_nth_unstable(extra);
         let border = *border;
@@ -840,6 +840,8 @@ fn own_fields() -> Vec<Field> {
         Field::new("held_value", DataType::Float64, true),
         Field::new_list("times", Field::new_list_field(time_type(), true), true),
         Field::new_list("hashes", Field::new_list_field(DataType::Int64, true), true),
+        // The time (µs) and the hash of each, one after the other.
+        Field::new_list("ignored", Field::new_list_field(DataType::Int64, true), true),
     ];
     first.into_iter().chain(numbers).chain(last).collect()
 }
@@ -882,6 +884,10 @@ fn columns(rows: &[Row<'_>]) -> Result<Vec<ArrayRef>, ArrowError> {
         value(|memory| held(memory)?.value),
         list(|waits| waits.times.clone(), &time_type())?,
         list(|waits| waits.hashes.iter().map(|hash| hash.cast_signed()).collect(), &DataType::Int64)?,
+        list(
+            |waits| waits.ignored.iter().flat_map(|(time, hash)| [*time, hash.cast_signed()]).collect(),
+            &DataType::Int64,
+        )?,
     ]);
     Ok(columns)
 }
@@ -901,6 +907,7 @@ struct Columns {
     held_value: Option<Float64Array>,
     times: Option<ListArray>,
     hashes: Option<ListArray>,
+    ignored: Option<ListArray>,
 }
 
 impl Columns {
@@ -932,6 +939,7 @@ impl Columns {
             held_value: value("held_value")?.cloned(),
             times: list("times")?.cloned(),
             hashes: list("hashes")?.cloned(),
+            ignored: list("ignored")?.cloned(),
         })
     }
 
@@ -962,6 +970,11 @@ impl Columns {
             }
             let waits = waits_mut(&mut memory);
             (waits.times, waits.hashes) = (times, hashes);
+        }
+        let ignored = list(&self.ignored)?;
+        if !ignored.is_empty() {
+            let pairs = ignored.as_chunks().0.iter();
+            waits_mut(&mut memory).ignored = pairs.map(|&[time, hash]| (time, hash.cast_unsigned())).collect();
         }
         Ok(memory)
     }
@@ -1008,6 +1021,7 @@ mod tests {
             arrived: 2,
             times: vec![3, 4, 4],
             hashes: vec![u64::MAX, 0, 1 << 63],
+            ignored: vec![(1, 1 << 63), (5, 0)],
             border: Some(5),
             ended: Some(6),
             start: Some(7),
