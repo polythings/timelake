@@ -326,6 +326,18 @@ fn session_settings_take_any_spelling() {
     assert!(fails(&warehouse, &["sql", "--set", "nope=1", "SELECT 1"]).contains("unknown setting"));
 }
 
+/// Not a process that ends without a word.
+#[test]
+fn a_query_that_is_too_deep_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let sum = |terms: usize| format!("SELECT 1{} AS sum", " + 1".repeat(terms));
+    let error = fails(dir.path(), &["sql", &sum(10_000)]);
+    assert!(error.contains("more than timelake.max_query_depth"), "{error}");
+    let limit = ["--set", "timelake.max_query_depth=20"];
+    fails(dir.path(), &[&["sql", &sum(30)][..], &limit].concat());
+    assert!(timelake(dir.path(), &["sql", &sum(30)]).0.contains("31"));
+}
+
 #[test]
 fn options_are_checked_when_parsed() {
     let dir = tempfile::tempdir().unwrap();
