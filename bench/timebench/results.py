@@ -126,6 +126,8 @@ class QueryRecord(TypedDict, total=False):
     status: str
     """``ok``, ``error``, ``timeout``, or ``skipped`` (it timed out at an earlier checkpoint)."""
     error: str
+    server: str
+    """For a query that ran into the time limit: what its server said of it, before its client was stopped."""
     times: list[float]
     """Seconds per run: the first run, then the repeats."""
     rows: int | None

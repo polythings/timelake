@@ -6,12 +6,14 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use chrono::TimeDelta;
 use futures::future::BoxFuture;
 use iceberg::spec::{
-    NestedFieldRef, NullOrder, PartitionField, PrimitiveType, Schema, SortDirection, TableMetadata,
+    NestedFieldRef, NullOrder, PartitionField, PrimitiveType, Schema, Snapshot, SortDirection, TableMetadata,
     TableMetadataBuilder, Transform, Type,
 };
 use object_store::ObjectStore;
+use timelake_format::layout::{metadata_prefix, metadata_uri, metadata_version};
 use timelake_format::settings::{self, Level};
 use timelake_format::{Contract, FormatError, INGEST_TIME_COLUMN};
 
@@ -23,6 +25,10 @@ use crate::storage::{Storage, base_of};
 use crate::table::{Table, column_history};
 use crate::warehouse::Warehouse;
 use crate::{TableName, TableOptions, property, rollup};
+
+/// How far the clocks can be apart by which a store gives two files their times. S3 gives whole seconds. Of a table that
+/// gets a commit each second, an expiry leaves about 20 seconds of versions, and the oldest has to be older than this.
+const CLOCKS_AGREE: TimeDelta = TimeDelta::seconds(10);
 
 impl Lake {
     /// Opens (or initializes) a warehouse at `location`, a URL such as `memory://name/warehouse`, on a store that the
@@ -227,6 +233,35 @@ impl Table {
     /// metadata log.
     pub fn metadata_builder(&self) -> TableMetadataBuilder {
         self.next_metadata()
+    }
+
+    /// Whether the table had given the sequence number of `snapshot` to another one before the files of `snapshot` were
+    /// written. Then `snapshot` was never in the table, also if the one with its number has expired. `false` if nothing
+    /// tells any more.
+    ///
+    /// It goes by the times that the store gave the files: those of `snapshot`, and the metadata file of a version. A
+    /// version with `snapshot` is written after both its manifest list and its manifest. So a version that is older than
+    /// both doesn't have it, and one that is older than only one of them may: a client can send a file again.
+    pub async fn gave_number_before(&self, snapshot: &Snapshot) -> Result<bool> {
+        let (storage, number) = (self.lake().storage(), snapshot.sequence_number());
+        let list = match self.lake().manifest_list(snapshot.manifest_list(), self.metadata().format_version()).await {
+            Err(Error::NotFound(_)) => return Ok(false),
+            list => list?,
+        };
+        let own = list.iter().find(|m| m.added_snapshot_id == snapshot.snapshot_id());
+        let Some(own) = own else { return Ok(false) };
+        let files = [snapshot.manifest_list(), &own.manifest_path].map(|uri| storage.last_modified(uri));
+        let written = futures::future::try_join_all(files).await?;
+        let Some(written) = written.into_iter().collect::<Option<Vec<_>>>() else { return Ok(false) };
+        let Some(written) = written.into_iter().min() else { return Ok(false) };
+        let versions = storage.list_prefix_all(&metadata_prefix(self.location())).await?.into_iter();
+        let older = versions.filter(|file| written - file.last_modified > CLOCKS_AGREE);
+        // The newest one that is older has the highest number.
+        let Some(version) = older.filter_map(|file| metadata_version(&file.uri)).max() else { return Ok(false) };
+        let file = storage.read_opt(&metadata_uri(self.location(), version)).await?;
+        // The marker of a table that was dropped before this one isn't metadata.
+        let metadata = file.and_then(|file| serde_json::from_slice::<TableMetadata>(&file).ok());
+        Ok(metadata.is_some_and(|m| m.uuid() == self.metadata().uuid() && m.last_sequence_number() >= number))
     }
 
     /// Commits the metadata that `next` makes of the table's newest version, for example with a snapshot whose files

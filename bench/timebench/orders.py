@@ -27,7 +27,6 @@ from itertools import count, product, takewhile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast, override
 
-from pyiceberg.io.pyarrow import PyArrowFileIO
 from pyiceberg.table.metadata import TableMetadataUtil
 
 from timebench import meta
@@ -496,7 +495,7 @@ class Orders:
         self.writers: list[Process] = []
         self.states: dict[str, State] = {}
         self.known_steps: dict[str, Steps] = {}
-        self.file_io = PyArrowFileIO(self.direct.pyiceberg_properties())
+        self.file_io = self.direct.file_io
         self.in_manifests: dict[str, set[str]] = {}
         self.save("fresh", None, 4)
 

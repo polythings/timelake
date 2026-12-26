@@ -278,6 +278,13 @@ class System(ABC):
         """
         return 0.0
 
+    def finish_requests(self) -> float:
+        """Waits for the requests that commits have left to the background, for systems that do so.
+
+        Returns the seconds it waited.
+        """
+        return 0.0
+
     def partition_files(self) -> int | None:
         """The most live files of one time partition, for systems that can tell."""
         return None
@@ -289,6 +296,13 @@ class System(ABC):
     def maintain_extras(self) -> IngestRecord:
         """System-specific fields of the maintenance record."""
         return {}
+
+    def unanswered(self, sql: str) -> str | None:  # noqa: ARG002 (for the systems that have a server)
+        """What the server says of a query whose client is still waiting: running, or finished after how long.
+
+        None without a server, or where it isn't asked. It has to come back in some seconds, whatever the server does.
+        """
+        return None
 
     @classmethod
     def current_state(cls, place: Place) -> dict[str, Any]:

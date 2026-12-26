@@ -110,6 +110,11 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   limit in the published runs, and answer in 1.4 to 4.3 s over Arrow Flight (scale `tiny`).
   [`results/faults.json`](results/faults.json) says which readers and queries, and by how much at most on the weekly
   runs' machine; the website marks their results from it. The published times stay as they were measured.
+- **Timelake's ingest requests and uploaded bytes are too low** in runs before `clock: 2`, by up to 0.75% and 1.0% in
+  `iiot tiny`; other workloads and other lakes weren't measured
+  ([#585](https://github.com/polythings/timelake/pull/585)). Runs with Timelake 0.7.0 or older still miss some, since
+  those versions have no way to wait for them. Numbers:
+  [`results/experiments/2026-12-26`](results/experiments/2026-12-26/README.md).
 - Right answers: when the run includes `reference` (first), every other answer is compared with its answer at the
   same checkpoint: the same row count and, per column, the same sum (timestamps in epoch seconds) within 1e-6. Each
   query record gets `correct`, and the `end` record lists the wrong ones.
@@ -118,7 +123,8 @@ uv run timebench history --workload tsbs-iot                  # one line per run
 - On S3 targets every request goes through the proxy, which counts requests (by kind, in AWS mode) and bytes for
   ingest, maintenance and each query run. With `--ttfb-ms` it adds a fixed delay per request (local stores).
 - A failing system or query is recorded and the run goes on. `--timeout` (600 s; the reference gets
-  `--reference-timeout`, 1800 s) caps each query process, first run and repeats together. A query that timed out on a
+  `--reference-timeout`, 1800 s) caps each query process, first run and repeats together. The record of a query that
+  timed out has what its server says of it just then (`server`, so far only for InfluxDB). A query that timed out on a
   system's reader is recorded as `skipped` at that system's later checkpoints instead of running again
   (`--no-skip-after-timeout` runs it anyway). Profiles set the same as `timeout`, `reference_timeout` and
   `skip_after_timeout`.
@@ -210,9 +216,12 @@ uv run timebench gate latest             # fails if a count differs; --update ma
 ```
 The setting makes that true for a query's second run, too: if the first one took longer than `version-check-interval`
 (1 s by default), the second one would look for a newer version of each table.
+A commit of Timelake returns before its version hint and head are written. Before the harness stops counting, to look at
+the table's files after every tenth commit, or at the end of a stage, it waits for those requests, so that they count
+wherever they fall.
 Queries must take exactly the baseline's requests; other counts may be 2% off, or 3 requests or 4 KB where that is more.
-In four CI runs of one commit, the requests of ingest differed by 0.3%. Fewer than that fails too: commit the new baseline with the change that explains it. The run
-file and the counts are in the CI job's log and artifact, so a baseline can be updated without running it here.
+Fewer than that fails too: commit the new baseline with the change that explains it. The run file and the counts are in
+the CI job's log and artifact, so a baseline can be updated without running it here.
 
 ### Results
 `results/runs/<started>-<workload>-<scale>-<target>.jsonl`, one per run: a `run` record (commit, uncommitted changes,
@@ -344,6 +353,32 @@ unknown", [#317](https://github.com/polythings/timelake/issues/317)) was sent ag
 [#330](https://github.com/polythings/timelake/pull/330) none fails. The files are in `results/writers/`; there, `label`
 says which Timelake ran. `commit` and `versions` don't: the builds were unpacked beside the installed package. Runs since
 2026-12-24 say it in `build`.
+
+**Rows per second by size of the batch** (2026-12-26, main at b42378466, a c8gd.2xlarge with 8 cores that ran nothing else;
+closed loop, 20 s per case, no batch sent twice, one run of each). Every row was there once in all 18 cases, and no append
+gave up.
+
+| Rows per append | Writers | Local disk: rows/s | p50, p95 of an append | S3: rows/s | p50, p95 of an append | S3: slowest append | S3: requests per append |
+|--:|--:|--:|--:|--:|--:|--:|--:|
+| 5,000 | 1 | 320,000 | 3 ms, 104 ms | 47,000 | 76 ms, 205 ms | 1.2 s | 13 |
+| 5,000 | 4 | 492,000 | 4 ms, 277 ms | 46,000 | 78 ms, 1.8 s | 12.2 s | 31 |
+| 5,000 | 16 | 327,000 | 20 ms, 1.1 s | 42,000 | 80 ms, 16.5 s | 23.5 s | 97 |
+| 50,000 | 1 | 1,950,000 | 6 ms, 175 ms | 403,000 | 78 ms, 343 ms | 1.2 s | 13 |
+| 50,000 | 4 | 1,881,000 | 8 ms, 705 ms | 391,000 | 83 ms, 2.3 s | 11.4 s | 33 |
+| 50,000 | 16 | 1,782,000 | 131 ms, 2.2 s | 399,000 | 88 ms, 10.6 s | 18.5 s | 105 |
+| 500,000 | 1 | 5,364,000 | 42 ms, 241 ms | 2,611,000 | 114 ms, 388 ms | 1.1 s | 14 |
+| 500,000 | 4 | 6,659,000 | 92 ms, 1.0 s | 2,846,000 | 118 ms, 2.9 s | 5.1 s | 36 |
+| 500,000 | 16 | 3,515,000 | 210 ms, 11.8 s | 3,028,000 | 682 ms, 7.6 s | 13.8 s | 102 |
+
+- On S3, a table takes 5 to 9 commits per second whatever is in them, so rows per second grow almost with the batch.
+- More writers add little on S3: up to 16% with batches of 500,000 rows, and nothing below. They cost requests, 13 per append with one
+  writer and about 100 with 16, and they make single appends slow. Half of all appends take 80 ms, because the writer that
+  has just committed knows the newest version and wins again. The others try up to 38 times.
+- These rows are the easiest there are: a time, a series, and a value that is the same for the whole batch, so the files
+  are small. Real rows are wider and compress less, and a table takes fewer of them per second.
+
+The request counts can be slightly too low ([#585](https://github.com/polythings/timelake/pull/585)). The files name a commit
+that isn't in the repository, a copy of b42378466 on the machine.
 
 `TIMEBENCH_PROXY`, `TIMEBENCH_PROXY_ADMIN`, and `TIMEBENCH_S3_SETUP` (the store itself) give other addresses than
 `localhost:29100`, `localhost:29101`, and `localhost:29000`, so that runs can share a machine.

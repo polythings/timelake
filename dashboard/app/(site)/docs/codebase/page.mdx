@@ -105,7 +105,7 @@ Tests live next to the code (`#[cfg(test)]` modules, with test storage in `testi
 2. `write_partition` (`write.rs`): encode each day's rows as Parquet under `data/time_day=…/`, several days at a time, each row group's columns on threads of their own. Each file comes back with its path, size, row count, and min/max per column; its upload waits in an `Uploads` queue (a large file's earlier parts are already sent).
 3. `latest_of_sorted` (`timelake_format::rows`): the newest row of each series in the new data.
 4. `commit` (`commit.rs`): waits until other commits of the same lake object to this table are done. Then a `SnapshotWriter` prepares a manifest for the new files, the merged last-value index, and the manifest list, then uploads them and the data files at once. With more than eight manifests, the old ones are merged into one so reads stay quick.
-5. `publish` (`commit.rs`): `write_if_absent(vN+1.metadata.json)`. If the file already exists, another writer won: delete every file this attempt wrote, reload, and retry. On success, update `version-hint.text` and the head in the background (`background.rs`, `head/`).
+5. `publish` (`commit.rs`): `write_if_absent(vN+1.metadata.json)`. If the file already exists, another writer won: delete every file this attempt wrote, reload, and retry. On success, update `version-hint.text` and the head in the background, unless those there are newer (`background.rs`, `head/`).
 6. Back in `append`: if inline maintenance is on, run size-tiered compaction on the days this append touched, and expire old snapshots in batches, unless it's another writer's turn. If that fails, the append still succeeded: the error is returned in the result, not raised.
 
 ## Follow a query through the code

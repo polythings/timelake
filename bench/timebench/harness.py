@@ -93,7 +93,7 @@ class RunSpec:
     """Only these queries (by name)."""
     runs: int = 2
     """Repeat runs per query after the first run."""
-    timeout: int = 600
+    timeout: float = 600
     """Seconds per query process (all its runs)."""
     reference_timeout: int = 1800
     """``timeout`` for the reference system, whose answers the checks need."""
@@ -636,7 +636,7 @@ def maintain(system: System) -> IngestRecord:
         start = time.perf_counter()
         with requests.counting():
             system.maintain()
-        seconds = time.perf_counter() - start
+            seconds = time.perf_counter() - start
         state = {**system.place.load_state(), **system.state(), "phase": MAINTAINED}
         system.place.save_state(state)
         out.update(status="ok", seconds=round(seconds, 2))
@@ -680,9 +680,14 @@ def priced(r: IngestRecord, system: System) -> IngestRecord:
 
 
 class Requests:
-    """The S3 requests of one phase through the counting proxy, where the system's traffic is counted."""
+    """The S3 requests of one phase through the counting proxy, where the system's traffic is counted.
+
+    Whenever counting stops, it waits for the requests that commits have left to the background, which count too. How
+    many of them had been made by then would depend on the machine.
+    """
 
     def __init__(self, system: System) -> None:
+        self.system = system
         self.proxy = system.place.config.proxy if counted(system) else None
         self.spent: list[IngestRecord] = []
         self._since: ProxyStats | None = None
@@ -729,6 +734,7 @@ class Requests:
 
     def _close(self) -> None:
         if self.proxy and self._since is not None:
+            self.system.finish_requests()
             after = self.proxy.stats()
             spent: IngestRecord = {
                 "requests": after["requests"] - self._since["requests"],
@@ -752,6 +758,31 @@ def query_record(system: str, reader: str, query: Query, at: At) -> QueryRecord:
     }
 
 
+def answered(
+    cmd: list[str], sql: str, timeout: float, env: dict[str, str], unanswered: Callable[[], None]
+) -> subprocess.CompletedProcess[str]:
+    """Runs a reader's process on a query. ``unanswered`` is called when its time is over, before it is stopped."""
+    pipe = subprocess.PIPE
+    with subprocess.Popen(cmd, stdin=pipe, stdout=pipe, stderr=pipe, text=True, env=env) as proc:
+        try:
+            stdout, stderr = proc.communicate(sql, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            unanswered()
+            raise
+        finally:
+            proc.kill()  # nothing, if it has ended
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+def server_says(system: System, sql: str) -> QueryRecord:
+    """What a system's server knows of a query without an answer: a client that hangs isn't a slow server."""
+    try:
+        said = system.unanswered(sql)
+    except Exception as e:  # noqa: BLE001 (that the server doesn't answer this either is what the record should say)
+        said = f"no answer: {e}"[:300]
+    return {"server": said} if said else {}
+
+
 def measure(spec: RunSpec, system: System, reader: str, query: Query, at: At) -> QueryRecord:
     """Runs one query in a fresh process: its record, with ``status`` ok, error or timeout."""
     out = query_record(system.name, reader, query, at)
@@ -767,10 +798,7 @@ def measure(spec: RunSpec, system: System, reader: str, query: Query, at: At) ->
     before = proxy.stats() if proxy else None
     timeout = spec.reference_timeout if system.name == REFERENCE else spec.timeout
     try:
-        # A failing query is a result to record, not a reason to stop: no check=True.
-        proc = subprocess.run(
-            cmd, input=sql, capture_output=True, text=True, timeout=timeout, check=False, env=spec.config.environ()
-        )
+        proc = answered(cmd, sql, timeout, spec.config.environ(), lambda: out.update(server_says(system, sql)))
     except subprocess.TimeoutExpired:
         return {**out, "status": "timeout"}
     try:
