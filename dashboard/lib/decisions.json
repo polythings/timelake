@@ -453,5 +453,31 @@
     "summary": "Customers share a table, and the customer comes first in the series key. Appends then cost the same for one customer as for a hundred, while a table for each multiplies commits, and with them requests, by the number of customers. The customer as an ordinary column gains little when loading, and reading one device's latest value takes far longer. A table per customer is right where customers are exported or deleted often, or have to be apart: with their own retention, access, or region. Its names then mustn't tell who the customer is, since they stay in the bucket after a drop ([spec 18](../0018-gdpr-erasure.md)).",
     "specs": [5, 18, 35],
     "issues": [612]
+  },
+  {
+    "number": 47,
+    "slug": "0047-footers-in-turns",
+    "title": "A scan reads 32 footers at a time, and has a share of the block cache",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "The queries of a lake read at most 32 footers at the same time, and each scan has half of the block cache's budget. Together that takes the export from 0.86 to 0.64 s, its slowest run from 5.2 to 0.7 s, its memory from 467 to 245 MiB, and its requests from 846 to 596. 32 has the same median as 48 to 96 and the smallest spread. More files at once than partitions gains nothing once the footers are limited, so that isn't built. Ranges are still merged up to 1 MiB apart: the time is the same, and in the same region requests cost money and bytes don't.",
+    "specs": [22],
+    "issues": [636, 671]
+  },
+  {
+    "number": 48,
+    "slug": "0048-newest-row-from-the-index",
+    "title": "The newest row of some series comes from the last-value index",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "The index answers it if every condition keeps a series' newest row or drops the whole series. The time then depends on the number of series asked for, and hardly on the history.",
+    "specs": [6],
+    "issues": [618]
   }
 ]

@@ -3,6 +3,23 @@
 Measurements for the steps of the performance plan ([the milestone "Fast first queries on object storage"](../../spec/milestones/fast-first-queries.md)), newest first. Each step is
 measured from a laptop (M1 Pro) over the internet, against the numbers before it.
 
+## Footers in turns, and a share of the cache for each scan (2026-12-26, #671, #636)
+
+Decision: in ([record 47](../../spec/decisions/0047-footers-in-turns.md) has the setup, the other ways, and what is open). An export of one
+customer from 365 files on S3 (c8gd.2xlarge in the same region, 40 new processes for each case, in turns):
+
+| Case | p50, s | p95 | Max | CPU, s | Peak, MiB | GETs | Segments sent again, all runs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Before: all through the cache, all footers at once | 0.86 | 5.23 | 5.24 | 1.44 | 467 | 846 | 266 |
+| The same, 64 footers | 0.70 | 0.88 | 0.89 | 1.26 | 434 | 825 | 3 |
+| Share of the cache, all footers at once | 0.75 | 0.96 | 1.02 | 1.24 | 281 | 596 | 14 |
+| Share, 96 footers | 0.63 | 0.84 | 0.86 | 1.19 | 262 | 596 | 10 |
+| Share, 64 footers | 0.64 | 0.79 | 0.80 | 1.15 | 250 | 596 | 5 |
+| Share, 48 footers | 0.63 | 0.74 | 0.77 | 1.14 | 248 | 596 | 1 |
+| **Share, 32 footers** | 0.64 | 0.70 | 0.70 | 1.11 | 245 | 596 | 1 |
+| Share, 24 footers | 0.68 | 0.75 | 0.82 | 1.08 | 242 | 596 | 0 |
+| Share, 16 footers | 0.82 | 0.85 | 0.86 | 1.07 | 241 | 596 | 0 |
+
 ## The newest row of some series from the index (2026-12-26, #618)
 
 Decision: in. A query for the newest rows of some series reads the last-value index if every condition keeps a series'

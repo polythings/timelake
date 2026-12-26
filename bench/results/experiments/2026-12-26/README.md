@@ -61,3 +61,17 @@ hints and heads, and GETs of heads. HEAD, LIST, and POST were right.
 - #570 made the harness's look at the table longer, from about 1 to 2 ms, so more requests fell into it. It sends no
   fewer.
 - Runs with Timelake 0.7.0 or older still miss them: those versions have no way to wait for them.
+
+## Footers in turns, and a share of the cache for each scan (#671, #636)
+
+An export of one customer from 365 files on S3. The setup and the conclusions are in
+[record 47](../../../../spec/decisions/0047-footers-in-turns.md). "First byte" is the time until a request was answered, "segments sent again" and
+"lost SYNs" are the machine's TCP counters, and lines with "start" are the times of a run that took longer than 1.4 s.
+
+- [`limit.txt`](runs/footers/limit.txt): how many footers at once, 40 runs of each case. "main" has everything in the cache, "share" a share for the scan.
+- [`limit-and-files.txt`](runs/footers/limit-and-files.txt): the same with more files at once than partitions, 30 runs. "as it is" has a share and no
+  limit.
+- [`distance.txt`](runs/footers/distance.txt): ranges up to 16 KiB, 64 KiB, 256 KiB, or 1 MiB apart in one request ("gap"), with 8, 32, and 64
+  partitions, 7 runs, medians.
+- [`partitions.txt`](runs/footers/partitions.txt): with 64 partitions instead of 32, 60 runs. This build didn't log requests, so its "errors 0"
+  says nothing.

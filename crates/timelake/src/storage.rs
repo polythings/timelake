@@ -39,6 +39,7 @@ use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Semaphore;
 use url::Url;
 
 pub use crate::block_cache::CacheStats;
@@ -70,6 +71,8 @@ pub struct Storage {
     check: FreshnessCheck,
     /// Connections opened ahead of a cold table load (P3); 0 for local stores.
     warm_connections: usize,
+    /// One permit for each footer that queries may read at the same time (see [`FOOTER_READS_OPTION`]).
+    footer_reads: Arc<Semaphore>,
     /// How a cold table load finds the newest version.
     version_lookup: VersionLookup,
     /// The time between two writes of the same object.
@@ -218,6 +221,17 @@ pub const LIST_PREFIX_OPTION: &str = "timelake_list_prefix";
 /// about 20 ms on cold scans and nothing on point queries.
 pub const WARM_CONNECTIONS_OPTION: &str = "timelake_warm_connections";
 
+/// Storage option: how many footers of data files the queries of a lake read at the same time (default 32; 0: no limit).
+/// Each read needs a connection, and a new one costs a look-up of the store's name and a handshake. On S3, a query that
+/// read the footers of 365 files all at once was slower than with this limit (spec 22).
+///
+/// The background task that writes a table's head has a limit of its own, which is lower: nobody waits for it.
+pub const FOOTER_READS_OPTION: &str = "timelake_footer_reads";
+
+/// Storage option: how many reads of data a lake may have open at the same time (0: no limit): requests for a range of a
+/// data file, footers included, until the last byte is there. Reads of metadata and writes aren't held back.
+pub const OPEN_READS_OPTION: &str = "timelake_open_reads";
+
 /// Storage option limiting how many requests a second go to the store (spec 22): `adaptive` (the default), `off`, or a
 /// number. `adaptive` sets no limit until the store answers a request with 429 or 503, which ask for fewer: then half
 /// the rate they went at, raised by 5% of that rate each second without another such answer, and lifted at twice that
@@ -258,6 +272,8 @@ pub const METADATA_CACHE_BYTES_OPTION: &str = "timelake_metadata_cache_bytes";
 /// the same version and one loses its rows.
 pub const CONDITIONAL_WRITE_CHECK_OPTION: &str = "timelake_conditional_write_check";
 
+const DEFAULT_FOOTER_READS: usize = 32;
+const DEFAULT_OPEN_READS: usize = 128;
 const DEFAULT_CACHE_MEMORY_BYTES: u64 = 256 << 20;
 const DEFAULT_CACHE_DISK_BYTES: u64 = 4 << 30;
 const DEFAULT_CACHE_BLOCK_BYTES: u64 = 1 << 20;
@@ -428,10 +444,9 @@ impl Backend {
         base: &str,
         options: &HashMap<String, String>,
         http: impl HttpConnector,
-        rate: RequestRate,
+        requests: Arc<Requests>,
     ) -> Result<Self> {
         let bucket = url.host_str().unwrap_or_default();
-        let requests = Arc::new(Requests::new(rate));
         let counting = RequestConnector::new(http, requests.clone());
         let plain = |store: Arc<dyn ObjectStore>| Self {
             store,
@@ -601,7 +616,7 @@ impl Storage {
             return Ok(storage);
         }
         let Backend { store, once, lister, endpoint, requests } =
-            Backend::open(url, &base, &options, http, read.request_rate)?;
+            Backend::open(url, &base, &options, http, Arc::new(Requests::new(read.request_rate, read.open_reads)))?;
         let listable = !matches!(scheme, "http" | "https");
         let endpoint = endpoint.or_else(|| options.get("endpoint").cloned());
         let (store, cached) = with_cache(store, &base, endpoint.as_deref(), cache);
@@ -622,6 +637,7 @@ impl Storage {
         if scheme != "file" && scheme != "memory" {
             storage.warm_connections = read.warm_connections;
         }
+        storage.footer_reads = Arc::new(Semaphore::new(read.footer_reads));
         Ok(storage)
     }
 
@@ -638,6 +654,7 @@ impl Storage {
             disk: None,
             check: FreshnessCheck::Head,
             warm_connections: 0,
+            footer_reads: Arc::new(Semaphore::new(DEFAULT_FOOTER_READS)),
             version_lookup: VersionLookup::List,
             overwrite_interval: Duration::ZERO,
             cache: None,
@@ -792,6 +809,11 @@ impl Storage {
     /// The Parquet file at `uri`, of `size` bytes, for parquet's async reader.
     pub(crate) fn parquet_file(&self, uri: &str, size: u64) -> Result<ParquetFile> {
         Ok(ParquetFile { store: self.store.clone(), path: self.path(uri)?, size })
+    }
+
+    /// The permits for reading footers, which all queries of the lake share.
+    pub(crate) fn footer_reads(&self) -> &Semaphore {
+        &self.footer_reads
     }
 
     /// Reads a whole object.
@@ -1543,6 +1565,10 @@ struct ReadOptions {
     list_prefix: Option<ListPrefix>,
     /// Connections to open ahead of a cold load.
     warm_connections: usize,
+    /// Footers that queries read at the same time.
+    footer_reads: usize,
+    /// Reads of data that may be open at the same time; 0 for no limit.
+    open_reads: usize,
     request_rate: RequestRate,
     overwrite_interval: Option<Duration>,
 }
@@ -1550,17 +1576,26 @@ struct ReadOptions {
 impl ReadOptions {
     /// The reader's options among `options`, which loses them.
     fn take(options: &mut HashMap<String, String>) -> Result<Self> {
-        let warm_connections = match options.remove(WARM_CONNECTIONS_OPTION) {
-            Some(n) => n.trim().parse().map_err(|_| {
-                Error::config(format!("{WARM_CONNECTIONS_OPTION} must be a non-negative integer, got {n:?}"))
-            })?,
-            None => 0,
+        let mut take_number = |option: &str, default: usize| match options.remove(option) {
+            Some(n) => n
+                .trim()
+                .parse()
+                .map_err(|_| Error::config(format!("{option} must be a non-negative integer, got {n:?}"))),
+            None => Ok(default),
         };
+        let warm_connections = take_number(WARM_CONNECTIONS_OPTION, 0)?;
+        let footer_reads = match take_number(FOOTER_READS_OPTION, DEFAULT_FOOTER_READS)? {
+            0 => Semaphore::MAX_PERMITS,
+            n => n.min(Semaphore::MAX_PERMITS),
+        };
+        let open_reads = take_number(OPEN_READS_OPTION, DEFAULT_OPEN_READS)?;
         Ok(Self {
             freshness_check: take_option(options, FRESHNESS_CHECK_OPTION)?,
             version_lookup: take_option(options, VERSION_LOOKUP_OPTION)?.unwrap_or(VersionLookup::List),
             list_prefix: take_option(options, LIST_PREFIX_OPTION)?,
             warm_connections,
+            footer_reads,
+            open_reads,
             request_rate: take_option(options, REQUEST_RATE_OPTION)?.unwrap_or_default(),
             overwrite_interval: options
                 .remove(OVERWRITE_INTERVAL_OPTION)
@@ -1966,14 +2001,9 @@ mod tests {
     #[tokio::test]
     async fn requests_are_counted_for_a_bucket_from_the_options() {
         for (url, options) in stores() {
-            let backend = Backend::open(
-                &Url::parse(url).unwrap(),
-                url,
-                &options,
-                server_with_credentials(),
-                RequestRate::default(),
-            )
-            .unwrap();
+            let backend =
+                Backend::open(&Url::parse(url).unwrap(), url, &options, server_with_credentials(), Arc::default())
+                    .unwrap();
             backend.store.get(&Path::from("a.parquet")).await.unwrap();
             assert_eq!(backend.requests.stats().get, 1, "{url}");
         }
@@ -2369,6 +2399,14 @@ mod tests {
         let fast = Storage::open(&Url::parse("s3://b").unwrap(), HashMap::from([("aws_region".into(), "x".into())]));
         let fast = fast.unwrap();
         assert_eq!((fast.warm_connections, fast.version_lookup), (0, VersionLookup::List));
+
+        let footers = |n: &str| {
+            let options = HashMap::from([(FOOTER_READS_OPTION.to_string(), n.to_string())]);
+            Storage::open(&Url::parse("memory://").unwrap(), options).map(|s| s.footer_reads().available_permits())
+        };
+        assert_eq!(footers("3").unwrap(), 3);
+        assert_eq!(footers("0").unwrap(), Semaphore::MAX_PERMITS, "no limit");
+        assert!(footers("-1").is_err());
         let lookup = HashMap::from([(VERSION_LOOKUP_OPTION.to_string(), "sometimes".to_string())]);
         let err = Storage::open(&Url::parse("memory://").unwrap(), lookup).unwrap_err().to_string();
         assert_eq!(err, "timelake_version_lookup must be list or hint, got \"sometimes\"");
