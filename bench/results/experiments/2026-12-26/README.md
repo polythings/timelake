@@ -44,7 +44,8 @@ measured. Times in ms, of the appends that didn't give up, over all rounds:
   seven of the ten cases, by up to 37% in that one, since more of them are writes and
   listings, which cost more than reads. That isn't intended: #591.
 
-Many clients that append through the REST catalog: [catalog-appends.md](catalog-appends.md).
+Many clients that append through the REST catalog: [catalog-appends.md](catalog-appends.md). Who finds the
+files for a query, the client or the catalog: [catalog-plans.md](catalog-plans.md).
 
 ## Requests that weren't counted (#585)
 

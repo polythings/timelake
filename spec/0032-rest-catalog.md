@@ -13,7 +13,7 @@ issues: [129]
 
 **In progress** · updated 2026-12-26 · versions unreleased · milestones: [Any engine can attach](milestones/any-engine.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 3](0003-object-store-catalog.md), [spec 7](0007-table-head.md), [spec 27](0027-rollups.md), [spec 34](0034-snowflake.md), [spec 35](0035-multitenancy.md)
-· decision records: [The REST catalog is a crate of its own, not an extension of another one](decisions/0022-own-rest-catalog.md), [A writer that comes too late asks the catalog to wait](decisions/0050-a-writer-asks-a-catalog-to-wait.md), [The catalog puts an append on top of others only if its client asks for it](decisions/0051-a-client-asks-for-its-appends-to-go-on-top.md)
+· decision records: [The REST catalog is a crate of its own, not an extension of another one](decisions/0022-own-rest-catalog.md), [A writer that comes too late asks the catalog to wait](decisions/0050-a-writer-asks-a-catalog-to-wait.md), [The catalog puts an append on top of others only if its client asks for it](decisions/0051-a-client-asks-for-its-appends-to-go-on-top.md), [The catalog plans a scan for a client that asks, and doesn't tell clients to ask](decisions/0060-the-catalog-plans-scans-if-asked.md), [The catalog doesn't announce commits](decisions/0061-the-catalog-announces-no-commits.md)
 
 ## Summary
 
@@ -21,7 +21,7 @@ issues: [129]
 Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans
 with Timelake's indexes. Built: the part of the API for reading and changing tables, as a library and a program over the
 object-store catalog ([spec 3](0003-object-store-catalog.md)), with the metadata of tables cached, and appends that wait
-for each other committed together. To come: scan planning, and commit events.
+for each other committed together. It plans scans by the bounds of columns. To come: planning with more than those.
 
 ## Design
 
@@ -33,7 +33,7 @@ catalog. What a catalog we control *does* optimize is everything around those:
 | **Commit throughput** | Queues commits per table server-side and can coalesce concurrent append-only commits into one snapshot. No retry storms from optimistic concurrency (OCC) conflicts. | Writers retry on conflict; need a single committer per table |
 | **Metadata latency** | Caches table metadata, manifests, and Puffin indexes in memory | Every reader re-fetches from object storage |
 | **Server-side scan planning** | Implements the Iceberg REST scan-planning endpoints using our series/time indexes, so any engine that delegates planning gets Timelake pruning | Engines only use min/max statistics |
-| **Maintenance triggers** | Emits commit events that drive compaction and rollup refresh as work arrives, with no polling or schedules | Cron schedules |
+| **Maintenance triggers** | None: it doesn't see the commits of Timelake's own writers ([why](decisions/0061-the-catalog-announces-no-commits.md)) | The same: maintenance after appends, notifications of the bucket, or a schedule |
 | **Timelake state** | Stores hot-tier watermarks, retention policies, delete audit log, tenant configuration; keeps rollup definitions in memory (below) | Stored in table properties / snapshot summaries (works, but slower to query) |
 | **Security / multitenancy** | AuthN/Z, scoped credential vending (STS / presigned URLs), per-tenant quotas ([spec 35](0035-multitenancy.md)); not in the first versions (below) | Whatever the third-party catalog offers |
 
@@ -106,7 +106,8 @@ looks at the bucket, as any other Timelake process does, unless it is told not t
 | | Idempotency keys: not offered. A repeated commit is recognized by its snapshots |
 | Creating a table, also with its first commit (`stage-create`) | |
 | Dropping a table, with its files or without | |
-| | Renaming, views, functions, scan planning, metrics reports, `oauth/tokens`: not listed, 406 |
+| Planning a scan, in one answer | An incremental scan (`start-snapshot-id`): 406 |
+| | Renaming, views, functions, metrics reports, `oauth/tokens`: not listed, 406 |
 | | Credentials for clients (`X-Iceberg-Access-Delegation`): none are sent. A client brings its own ([spec 35](0035-multitenancy.md)) |
 
 - **What isn't supported** is 406 `UnsupportedOperationException`, the API's answer for an operation that a server doesn't
@@ -392,6 +393,32 @@ Files of batch IDs and last-value indexes that only those snapshots had are put 
 Timelake, since the engine doesn't know them. Data files and manifests are the engine's to delete. Spark does it in the
 same command. PyIceberg doesn't, and Timelake doesn't look for them.
 
+### Planning a scan
+
+An engine that plans a scan itself reads the snapshot's manifest list and its manifests from the bucket. It can ask the
+catalog for the list of files instead (`POST …/plan`), and needs one request for it. The catalog has the manifests of the
+newest snapshot in memory, as its engine does. PyIceberg asks if its property `scan-planning-mode` is `server`; by default
+it plans itself, and so does every other client, since the catalog doesn't tell them to ask. [Decision
+60](decisions/0060-the-catalog-plans-scans-if-asked.md) has what it saves, and why it isn't for everybody.
+
+- **The answer is complete:** all files with their partition, size, and row count, and nothing to come back for. The
+  `plan-id` means nothing. Column statistics are left out.
+- **Files are left out** by the bounds and null counts of their columns, with the code that Timelake's own queries use: by
+  comparisons, lists of values, prefixes, and nulls, of a column of the types `boolean`, `int`, `long`, `double`,
+  `date`, `timestamp`, `timestamptz`, and `string`.
+- **What the catalog doesn't understand costs time, and no rows.** The client filters the rows of every file itself, so a
+  condition that says nothing about files is taken for one that is true: a function of a column, a field inside one, an
+  unknown name, or a value that isn't one of the column's type. So is the opposite of a value (`!=`). `NOT` is taken down
+  to the comparisons first, as the opposite of "true for all" would leave out everything.
+- **The filter goes back to the client with every file** (`residual-filter`). PyIceberg takes a file that comes without
+  one for one whose rows all count.
+- **An older snapshot** has its own files. A name in the filter is the column that has it now, or, with
+  `use-snapshot-schema`, the one that had it then. PyIceberg 0.12 sends the old names and doesn't say so. So if a snapshot
+  is named and the two differ, the condition leaves out nothing.
+- **A table with rows marked as deleted** (merge-on-read), which only another engine can make, is 406: the client can
+  plan it itself. A snapshot that isn't there is 400.
+- To come: planning with the last-value index, and with Bloom filters in Parquet files.
+
 ### Dropping tables
 
 A drop is the engine's ([spec 3](0003-object-store-catalog.md)): it puts a marker as the table's next version, so it and
@@ -480,3 +507,4 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
   client but one still gets 409. Other writers can ask the catalog to wait
   ([decision 50](decisions/0050-a-writer-asks-a-catalog-to-wait.md)). Not for everybody by default, since an engine that
   replaces rows sends an append, too ([decision 51](decisions/0051-a-client-asks-for-its-appends-to-go-on-top.md)).
+- 2026-12-26: planning scans (decision 60), and why there are no commit events (decision 61).

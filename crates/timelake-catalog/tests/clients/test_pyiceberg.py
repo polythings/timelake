@@ -28,6 +28,7 @@ from requests.adapters import HTTPAdapter
 
 if TYPE_CHECKING:
     from conftest import Warehouse
+    from pyiceberg.table import Table
     from requests import PreparedRequest, Response
     from urllib3 import BaseHTTPResponse
 
@@ -375,3 +376,53 @@ def test_what_timelake_relies_on_stays(client: RestCatalog, warehouse: Warehouse
         ("2.5", ""),
         ("9.0", "new"),
     ]
+
+
+def test_scans_planned_by_the_catalog(client: RestCatalog, warehouse: Warehouse, catalog: str) -> None:
+    """PyIceberg plans a scan itself, or asks the catalog (`scan-planning-mode`). It gets the same rows."""
+    old = client.load_table("iot.readings").metadata.current_snapshot_id
+    for minute in range(3):
+        warehouse.append(
+            "iot.readings", f"time,device,value\n2026-01-0{minute + 2}T00:00:00Z,{minute + 5},{minute}.5\n"
+        )
+    own = client.load_table("iot.readings")
+    asking = RestCatalog("timelake", uri=catalog, **{"scan-planning-mode": "server"}).load_table("iot.readings")
+    order = [("time", "ascending"), ("device", "ascending")]
+    filters = {
+        "device = 2": 2,
+        "device != 2": 5,
+        "device in (1, 5)": 2,
+        "value > 1.0 and value < 3": 3,
+        "not (value > 1.0)": 1,
+        "value is null or device = 6": 1,
+        "time >= '2026-01-03T00:00:00+00:00'": 2,
+        "device > 100": 0,
+    }
+    for row_filter, most in filters.items():
+        planned = {task.file.file_path for task in asking.scan(row_filter=row_filter).plan_files()}
+        assert planned <= {task.file.file_path for task in own.scan().plan_files()}
+        assert len(planned) <= most, row_filter
+        rows = own.scan(row_filter=row_filter).to_arrow().sort_by(order)
+        assert asking.scan(row_filter=row_filter).to_arrow().sort_by(order) == rows
+        # It takes a file that comes without a filter for one whose rows all count.
+        assert asking.scan(row_filter=row_filter).count() == rows.num_rows
+    assert asking.scan(snapshot_id=old).to_arrow().num_rows == 4
+    assert asking.scan(row_filter="device = 2", snapshot_id=old, selected_fields=("value",)).to_arrow().num_rows == 2
+
+
+def test_plans_of_a_table_with_two_partitionings(client: RestCatalog, catalog: str) -> None:
+    """A table of PyIceberg's own: each file is planned with the partitioning that it was written in."""
+    table = client.create_table("iot.plain", SCHEMA)
+    table.append(readings((0, 1, 1.0), (1, 2, 2.0)))
+    with table.update_spec() as spec:
+        spec.add_identity("device")
+    table.append(readings((2, 1, 3.0), (3, 2, 4.0)))
+    asking = RestCatalog("timelake", uri=catalog, **{"scan-planning-mode": "server"}).load_table("iot.plain")
+
+    def files(table: Table, row_filter: str) -> set[tuple[str, int, str, int]]:
+        tasks = [task.file for task in table.scan(row_filter=row_filter).plan_files()]
+        return {(file.file_path, file.spec_id, str(file.partition), file.record_count) for file in tasks}
+
+    assert files(asking, "value > 0") == files(client.load_table("iot.plain"), "value > 0")
+    assert len(files(asking, "device = 2")) == 2
+    assert asking.scan(row_filter="device = 2").to_arrow()["value"].to_pylist() == [4.0, 2.0]
