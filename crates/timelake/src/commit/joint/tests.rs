@@ -580,12 +580,12 @@ async fn those_that_leave_keep_their_places() {
     }
 }
 
-/// The same with a commit that moves for a while first. Then the turn comes to one after the other before each has seen
-/// for long enough that it stands still.
+/// The same with a commit that moves once more after it has lost its turn. The turn comes to one after the other then,
+/// before each has seen for 5 seconds that the commit stands still.
 #[tokio::test(start_paused = true)]
 async fn those_that_leave_a_commit_that_moved_keep_their_places() {
     let Stopped { line, runtime, first, held } = Stopped::after("/snap-", &["3", "x"], Duration::ZERO).await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(STUCK_AFTER + BEAT).await;
     let moved = thread::spawn(move || {
         runtime.block_on(async { tokio::time::sleep(BEAT + BEAT / 5).await });
         runtime
