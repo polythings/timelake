@@ -1149,9 +1149,8 @@ async fn every_batch_is_there_once() {
 /// attempt could begin in between, and take an append that nobody waits for: the seat is held up between the two.
 #[test]
 fn a_caller_that_gives_up_ends_its_waiting_first() {
-    let state = Mutex::new(State { sent: true, ..State::default() });
-    let joint =
-        Arc::new(Joint { table: "iot.r".to_string(), beats: AtomicU64::new(0), attempts: AtomicUsize::new(0), state });
+    let joint = Arc::new(Joint::default());
+    joint.state().sent = true;
     let (answers, answer) = oneshot::channel();
     let seat = Seat { joint: Arc::clone(&joint), number: 0, answer, place: None };
     let held = joint.state();

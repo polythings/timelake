@@ -411,7 +411,7 @@ impl Drop for Seat {
 }
 
 /// A commit of several appends, as its task and those appends see it.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Joint {
     /// The table's name.
     table: String,
@@ -473,14 +473,7 @@ impl Joint {
         if behind.is_empty() {
             return Err(turn);
         }
-        let (table, state) = (base.name().to_string(), Mutex::default());
-        let joint = Arc::new(Self {
-            table,
-            beats: AtomicU64::new(0),
-            is_slow: AtomicBool::new(false),
-            attempts: AtomicUsize::new(0),
-            state,
-        });
+        let joint = Arc::new(Self { table: base.name().to_string(), ..Self::default() });
         let member = |number, offer, place: Place| {
             let (answer, answered) = oneshot::channel();
             let member = Member { offer, answer: Some(answer), place: place.number() };
