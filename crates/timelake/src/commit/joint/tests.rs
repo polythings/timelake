@@ -444,6 +444,20 @@ async fn give_up(append: Appending) {
     assert!(append.await.unwrap_err().is_cancelled());
 }
 
+/// Appends a row of `device` on a runtime of its own, which stops once so many appends wait.
+fn append_and_stop(table: &Table, device: i32, waiting: usize) -> (Runtime, Appending) {
+    let table = table.clone();
+    let stopped = thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let own = table.clone();
+        let options = batch_id(&device.to_string());
+        let append = runtime.spawn(async move { own.append(&[batch(&[row(device)])], options).await });
+        runtime.block_on(ready(&table, waiting));
+        (runtime, append)
+    });
+    stopped.join().unwrap()
+}
+
 /// The first of three appends is on a runtime that stops during the commit of all three, at a request that is held.
 struct Stopped {
     line: Line,
@@ -461,15 +475,7 @@ impl Stopped {
     /// The same, with these batches behind the commit, one in each append, which have waited for some time then.
     async fn after(at: &str, behind: &[&str], waited: Duration) -> Self {
         let mut line = Line::new(opts()).await;
-        let table = line.table.clone();
-        let first = thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            let waiting = table.clone();
-            let first = runtime.spawn(async move { waiting.append(&[batch(&[row(1)])], batch_id("1")).await });
-            runtime.block_on(ready(&table, 1));
-            (runtime, first)
-        });
-        let (runtime, first) = first.join().unwrap();
+        let (runtime, first) = append_and_stop(&line.table, 1, 1);
         for device in 2..4 {
             let (table, rows) = (line.table.clone(), [batch(&[row(device)])]);
             let options = batch_id(&device.to_string());
@@ -511,6 +517,42 @@ async fn the_others_leave_a_commit_that_stands_still() {
     let (_, late) = Stopped::goes_on(runtime, first).unwrap();
     assert_eq!((late.commit.version, late.commit.attempts), (4, 2));
     assert_eq!(devices(&store).await, [1, 2, 3]);
+}
+
+/// An append that was committed with others needs no turn any more, so those behind don't wait for its runtime.
+#[tokio::test(start_paused = true)]
+async fn the_next_does_not_wait_for_those_that_are_committed() {
+    let mut line = Line::new(opts()).await;
+    line.row(1, batch_id("1")).await;
+    let (runtime, stopped) = append_and_stop(&line.table, 2, 2);
+    // The batch is in the commit already, so this one waits behind it.
+    let (table, rows) = (line.table.clone(), [batch(&[row(3)])]);
+    line.appends.push(tokio::spawn(async move { table.append(&rows, batch_id("1")).await }));
+    line.ready(3).await;
+    let started = Instant::now();
+    let (store, done) = line.go().await;
+    assert!(started.elapsed() < STUCK_AFTER, "{:?}", started.elapsed());
+    assert!(done[1].as_ref().unwrap().1.commit.duplicate);
+    assert_eq!(Stopped::goes_on(runtime, stopped).unwrap().1.commit.version, 2);
+    assert_eq!(devices(&store).await, [1, 2]);
+}
+
+/// A commit whose turn has gone to another one takes nobody along who waits behind that.
+#[tokio::test(start_paused = true)]
+async fn without_the_turn_a_commit_takes_nobody_along() {
+    let mut line = Line::new(opts()).await;
+    line.row(1, no_maintenance()).await;
+    let turn = line.turn.take().unwrap();
+    let mut held = line.store.hold(Op::Put, "/snap-");
+    held.arrived().await;
+    let (table, rows) = (line.table.clone(), [batch(&[row(2)])]);
+    line.appends.push(tokio::spawn(async move { table.append(&rows, no_maintenance()).await }));
+    line.ready(1).await;
+    assert!(turn.those_behind(|_| true).is_empty());
+    held.release();
+    let (store, done) = line.go().await;
+    assert_eq!(versions(&done), [2, 3]);
+    assert_eq!(devices(&store).await, [1, 2]);
 }
 
 /// Those that leave are still before an append that came after them, however long each has waited. It has a batch of
