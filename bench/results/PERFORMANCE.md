@@ -3,23 +3,13 @@
 Measurements for the steps of the performance plan ([the milestone "Fast first queries on object storage"](../../spec/milestones/fast-first-queries.md)), newest first. Each step is
 measured from a laptop (M1 Pro) over the internet, against the numbers before it.
 
-## Footers in turns (2026-12-26, #671)
+## At most 64 reads of data open at once (2026-12-26, #671, #713)
 
-Decision: a limit of 32 is in, and a share of the block cache for each scan isn't: it slowed down four equal queries ([record
-47](../../spec/decisions/0047-footers-in-turns.md) has the setup, that case, and the other ways). An export of one
-customer from 365 files on S3 (c8gd.2xlarge in the same region, 40 new processes for each case, in turns):
-
-| Case | p50, s | p95 | Max | CPU, s | Peak, MiB | GETs | Segments sent again, all runs |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Before: all through the cache, all footers at once | 0.86 | 5.23 | 5.24 | 1.44 | 467 | 846 | 266 |
-| The same, 64 footers | 0.70 | 0.88 | 0.89 | 1.26 | 434 | 825 | 3 |
-| Share of the cache, all footers at once | 0.75 | 0.96 | 1.02 | 1.24 | 281 | 596 | 14 |
-| Share, 96 footers | 0.63 | 0.84 | 0.86 | 1.19 | 262 | 596 | 10 |
-| Share, 64 footers | 0.64 | 0.79 | 0.80 | 1.15 | 250 | 596 | 5 |
-| Share, 48 footers | 0.63 | 0.74 | 0.77 | 1.14 | 248 | 596 | 1 |
-| **Share, 32 footers** | 0.64 | 0.70 | 0.70 | 1.11 | 245 | 596 | 1 |
-| Share, 24 footers | 0.68 | 0.75 | 0.82 | 1.08 | 242 | 596 | 0 |
-| Share, 16 footers | 0.82 | 0.85 | 0.86 | 1.07 | 241 | 596 | 0 |
+Decision: in. Scans that opened hundreds of connections to S3 at once sent more name look-ups than AWS takes from a network
+interface, and waited 5 s for those that got lost. With 64 open reads, an export from 365 small files took 0.60 s instead
+of 0.86 at the median, and 0.66 instead of 5.21 in the slowest of 15 runs. A sum of three columns of six files of 189 MB took
+0.81 s instead of 5.24. A separate limit on footers and a share of the block cache for each scan were measured and left
+out. [Record 47](../../spec/decisions/0047-open-reads.md) has the setup, all the numbers, and the reasons.
 
 ## The newest row of some series from the index (2026-12-26, #618)
 

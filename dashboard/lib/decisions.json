@@ -456,16 +456,16 @@
   },
   {
     "number": 47,
-    "slug": "0047-footers-in-turns",
-    "title": "The queries of a lake read 32 footers at a time",
+    "slug": "0047-open-reads",
+    "title": "A lake has at most 64 reads of data open at the same time",
     "status": "accepted",
     "supersededBy": null,
     "decided": "2026-12-26",
     "confidence": "medium",
     "rawData": "all",
-    "summary": "The queries of a lake read at most 32 footers at the same time (`timelake_footer_reads`). 32 has about the same median as 48 to 96, the smallest spread, and is at least as good with 1 and 2 processors. One limit for all queries and one for each scan differ by less than the spread, so there is one for all, which also holds with many queries.",
+    "summary": "**A lake has at most 64 reads of data open at the same time.** 64 was the best number for both kinds of table. 128 had runs of 5 s again, and with 32 the export was as slow as on main at the median. Reads of table metadata and writes don't wait, so a commit doesn't wait behind a scan.",
     "specs": [22],
-    "issues": [636, 671]
+    "issues": [636, 671, 713]
   },
   {
     "number": 50,

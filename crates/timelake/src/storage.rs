@@ -39,7 +39,6 @@ use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Semaphore;
 use url::Url;
 
 pub use crate::block_cache::CacheStats;
@@ -71,8 +70,6 @@ pub struct Storage {
     check: FreshnessCheck,
     /// Connections opened ahead of a cold table load (P3); 0 for local stores.
     warm_connections: usize,
-    /// One permit for each footer that queries may read at the same time (see [`FOOTER_READS_OPTION`]).
-    footer_reads: Arc<Semaphore>,
     /// How a cold table load finds the newest version.
     version_lookup: VersionLookup,
     /// The time between two writes of the same object.
@@ -227,15 +224,12 @@ pub const LIST_PREFIX_OPTION: &str = "timelake_list_prefix";
 /// about 20 ms on cold scans and nothing on point queries.
 pub const WARM_CONNECTIONS_OPTION: &str = "timelake_warm_connections";
 
-/// Storage option: how many footers of data files the queries of a lake read at the same time (default 32; 0: no limit).
-/// Each read needs a connection, and a new one costs a look-up of the store's name and a handshake. On S3, a query that
-/// read the footers of 365 files all at once was slower than with this limit (spec 22).
+/// Storage option: how many reads of data a lake may have open at the same time (default 64; 0: no limit): requests for a
+/// range of a data file, footers included, until the last byte is there. Reads of metadata and writes aren't held back.
 ///
-/// The background task that writes a table's head has a limit of its own, which is lower: nobody waits for it.
-pub const FOOTER_READS_OPTION: &str = "timelake_footer_reads";
-
-/// Storage option: how many reads of data a lake may have open at the same time (0: no limit): requests for a range of a
-/// data file, footers included, until the last byte is there. Reads of metadata and writes aren't held back.
+/// Each open read has a connection of its own, and a new one looks up the store's name. A network interface on AWS may
+/// send 1,024 packets a second to the resolver. A query with some hundred new connections went past that, lost packets,
+/// and waited five seconds for its second try (spec 22).
 pub const OPEN_READS_OPTION: &str = "timelake_open_reads";
 
 /// Storage option limiting how many requests a second go to the store (spec 22): `adaptive` (the default), `off`, or a
@@ -278,8 +272,7 @@ pub const METADATA_CACHE_BYTES_OPTION: &str = "timelake_metadata_cache_bytes";
 /// the same version and one loses its rows.
 pub const CONDITIONAL_WRITE_CHECK_OPTION: &str = "timelake_conditional_write_check";
 
-const DEFAULT_FOOTER_READS: usize = 32;
-const DEFAULT_OPEN_READS: usize = 128;
+const DEFAULT_OPEN_READS: usize = 64;
 const DEFAULT_CACHE_MEMORY_BYTES: u64 = 256 << 20;
 const DEFAULT_CACHE_DISK_BYTES: u64 = 4 << 30;
 const DEFAULT_CACHE_BLOCK_BYTES: u64 = 1 << 20;
@@ -640,7 +633,6 @@ impl Storage {
         if scheme != "file" && scheme != "memory" {
             storage.warm_connections = read.warm_connections;
         }
-        storage.footer_reads = Arc::new(Semaphore::new(read.footer_reads));
         Ok(storage)
     }
 
@@ -657,7 +649,6 @@ impl Storage {
             disk: None,
             check: FreshnessCheck::Head,
             warm_connections: 0,
-            footer_reads: Arc::new(Semaphore::new(DEFAULT_FOOTER_READS)),
             version_lookup: VersionLookup::List,
             overwrite_interval: Duration::ZERO,
             cache: None,
@@ -825,11 +816,6 @@ impl Storage {
     /// The Parquet file at `uri`, of `size` bytes, for parquet's async reader.
     pub(crate) fn parquet_file(&self, uri: &str, size: u64) -> Result<ParquetFile> {
         Ok(ParquetFile { store: self.store.clone(), path: self.path(uri)?, size })
-    }
-
-    /// The permits for reading footers, which all queries of the lake share.
-    pub(crate) fn footer_reads(&self) -> &Semaphore {
-        &self.footer_reads
     }
 
     /// Reads a whole object.
@@ -1581,8 +1567,6 @@ struct ReadOptions {
     list_prefix: Option<ListPrefix>,
     /// Connections to open ahead of a cold load.
     warm_connections: usize,
-    /// Footers that queries read at the same time.
-    footer_reads: usize,
     /// Reads of data that may be open at the same time; 0 for no limit.
     open_reads: usize,
     request_rate: RequestRate,
@@ -1600,17 +1584,12 @@ impl ReadOptions {
             None => Ok(default),
         };
         let warm_connections = take_number(WARM_CONNECTIONS_OPTION, 0)?;
-        let footer_reads = match take_number(FOOTER_READS_OPTION, DEFAULT_FOOTER_READS)? {
-            0 => Semaphore::MAX_PERMITS,
-            n => n.min(Semaphore::MAX_PERMITS),
-        };
         let open_reads = take_number(OPEN_READS_OPTION, DEFAULT_OPEN_READS)?;
         Ok(Self {
             freshness_check: take_option(options, FRESHNESS_CHECK_OPTION)?,
             version_lookup: take_option(options, VERSION_LOOKUP_OPTION)?.unwrap_or(VersionLookup::List),
             list_prefix: take_option(options, LIST_PREFIX_OPTION)?,
             warm_connections,
-            footer_reads,
             open_reads,
             request_rate: take_option(options, REQUEST_RATE_OPTION)?.unwrap_or_default(),
             overwrite_interval: options
@@ -2430,13 +2409,15 @@ mod tests {
         let fast = fast.unwrap();
         assert_eq!((fast.warm_connections, fast.version_lookup), (0, VersionLookup::List));
 
-        let footers = |n: &str| {
-            let options = HashMap::from([(FOOTER_READS_OPTION.to_string(), n.to_string())]);
-            Storage::open(&Url::parse("memory://").unwrap(), options).map(|s| s.footer_reads().available_permits())
+        let open_reads = |n: Option<&str>| {
+            let mut options = n.map(|n| (OPEN_READS_OPTION.to_string(), n.to_string())).into_iter().collect();
+            ReadOptions::take(&mut options).map(|read| read.open_reads)
         };
-        assert_eq!(footers("3").unwrap(), 3);
-        assert_eq!(footers("0").unwrap(), Semaphore::MAX_PERMITS, "no limit");
-        assert!(footers("-1").is_err());
+        assert_eq!((open_reads(None).unwrap(), open_reads(Some("3")).unwrap()), (64, 3));
+        assert_eq!(
+            open_reads(Some("-1")).unwrap_err().to_string(),
+            "timelake_open_reads must be a non-negative integer, got \"-1\""
+        );
         let lookup = HashMap::from([(VERSION_LOOKUP_OPTION.to_string(), "sometimes".to_string())]);
         let err = Storage::open(&Url::parse("memory://").unwrap(), lookup).unwrap_err().to_string();
         assert_eq!(err, "timelake_version_lookup must be list or hint, got \"sometimes\"");

@@ -48,10 +48,10 @@ impl ScanFiles {
         Self { files, used, footers: Mutex::default(), opened: Arc::default() }
     }
 
-    /// Gets the footers of `files`, data files of `table`, as many at once as the lake allows: before planning, which
-    /// prunes with them, and before the scan's partitions, which would each read the footers of the files they share.
-    /// `prefetch` is how many bytes of a file's end are read first. Those it has already aren't read again. An error if a
-    /// file doesn't tell which of its columns is one that the scan uses.
+    /// Gets the footers of `files`, data files of `table`, all at once: before planning, which prunes with them, and
+    /// before the scan's partitions, which would each read the footers of the files they share. `prefetch` is how
+    /// many bytes of a file's end are read first. Those it has already aren't read again. An error if a file doesn't tell
+    /// which of its columns is one that the scan uses.
     pub(super) async fn read_footers(
         &self,
         table: &Table,
@@ -61,9 +61,7 @@ impl ScanFiles {
         let paths = files.map(|file| Ok((table.lake().storage().path(file.data_file.file_path())?, file)));
         let mut missing = paths.collect::<Result<Vec<_>>>()?;
         missing.retain(|(path, _)| self.footer(path).is_none());
-        let at_once = table.lake().storage().footer_reads();
         let reads = missing.into_iter().map(|(path, file)| async move {
-            let _permit = at_once.acquire().await;
             let footer = footer::read(table, file, prefetch).await?;
             footer.check_known(&self.used, file.data_file.file_path())?;
             Ok::<_, Error>((path, Arc::clone(footer.metadata())))
@@ -135,8 +133,6 @@ impl AsyncFileReader for OpenFile {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use crate::cache::MetadataFile;
     use crate::testing::{
@@ -205,24 +201,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// The queries of a lake share the permits for reading footers.
-    #[tokio::test]
-    async fn footers_wait_for_a_permit() {
-        let store = three_files(false).await;
-        let lake = reopen(&store);
-        let permits = lake.storage().footer_reads();
-        let all = u32::try_from(permits.available_permits()).unwrap();
-        let others = permits.acquire_many(all).await.unwrap();
-        let session = Session::new(lake.clone());
-        let mut query = Box::pin(ask(&session, &store));
-        assert!(tokio::time::timeout(Duration::from_millis(100), &mut query).await.is_err(), "it waits");
-        let reads = store.gets();
-        drop(others);
-        query.await;
-        assert!(store.gets() >= reads + DAYS, "it read no footer without a permit");
-        assert_eq!(permits.available_permits(), all as usize, "each one is given back");
     }
 
     /// Sessions of one lake share the footers.

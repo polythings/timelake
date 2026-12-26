@@ -914,9 +914,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
-- The queries of a lake on object storage read at most 32 footers at the same time, instead of all that a query needs
-  (#671). On S3, an export of one customer from 365 files took up to 5.2 seconds before, and less than a second with
-  such a limit. The new storage option `timelake_footer_reads` changes it.
+- A lake has at most 64 reads of data open at the same time on object storage (#671, #713). On S3, queries that opened
+  hundreds of connections at once sent more name look-ups than AWS takes, and waited 5 seconds for those that got lost. A
+  sum over six large files took 0.8 seconds instead of 5.2, and the slowest of 15 exports from 365 files 0.7 instead of
+  5.2. The new storage option `timelake_open_reads` changes the number, and `0` takes the limit away.
 - Rust and Python: commits that one lake object makes to the same table wait in a queue, first come, first served, and
   appends that wait there go into one commit (#563). So the threads and tasks of one process no longer race for the next
   version, and a table takes more appends a second than commits. On S3 with 8 writers in one process, each with an append

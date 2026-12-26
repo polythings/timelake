@@ -135,20 +135,24 @@ adapter opened the table anew for each commit, which no writer would do.
 
 Why Timelake stores more than DuckLake on TSBS IoT: [stored-bytes.md](stored-bytes.md).
 
-## Footers in turns (#671)
+## At most 64 reads of data open at once (#671, #713)
 
-An export of one customer from 365 files on S3. The setup and the conclusions are in
-[record 47](../../../../spec/decisions/0047-footers-in-turns.md). "First byte" is the time until a request was answered, "segments sent again" and
-"lost SYNs" are the machine's TCP counters, and lines with "start" are the times of a run that took longer than 1.4 s.
+The setup and the conclusions are in [record 47](../../../../spec/decisions/0047-open-reads.md). All of it read S3 directly. "First byte" is the time
+until a request was answered, "segments sent again" and "lost SYNs" are the machine's TCP counters, and lines with "start" are the times of a run
+that took longer than 1.4 s. The files are in [`runs/open-reads`](runs/open-reads).
 
-- [`limit.txt`](runs/footers/limit.txt): how many footers at once, 40 runs of each case. "main" has everything in the cache, "share" a share for the scan.
-- [`limit-and-files.txt`](runs/footers/limit-and-files.txt): the same with more files at once than partitions, 30 runs. "as it is" has a share and no
-  limit.
-- [`distance.txt`](runs/footers/distance.txt): ranges up to 16 KiB, 64 KiB, 256 KiB, or 1 MiB apart in one request ("gap"), with 8, 32, and 64
-  partitions, 7 runs, medians.
-- [`one-processor.txt`](runs/footers/one-processor.txt), [`two-processors.txt`](runs/footers/two-processors.txt): the same export with fewer
-  processors, 12 runs.
-- [`four-queries.txt`](runs/footers/four-queries.txt), [`four-queries-2-processors.txt`](runs/footers/four-queries-2-processors.txt): four such exports
-  at once in one process, 20 and 8 runs. "for all" is one limit for the lake, "for each scan" one for each.
-- [`partitions.txt`](runs/footers/partitions.txt): with 64 partitions instead of 32, 60 runs. This build didn't log requests, so its "errors 0"
-  says nothing.
+- `look-ups.txt`, by `look-ups.py`: a sum over large files, with its connections, its name look-ups, and what the network dropped. "Most packets in 1 s"
+  counts questions and answers.
+- `one-limit-or-two.txt`: an export from 365 small files, one and four at once, with a limit on footers, on open reads, or both, 15 runs.
+- `large-files.txt`, by `large-files.py`: sums over six files of 189 MB, by the limit and the largest request, 8 runs.
+- `share.txt`: a limit of 32 footers, with and without a share of the cache for each scan, 15 runs.
+
+Earlier runs, whose builds had a limit on footers only and a first version of the share. `export.py` made these and the other exports.
+
+- `limit.txt`: how many footers at once, 40 runs. "main" has everything in the cache, "share" a share for the scan.
+- `one-processor.txt`, `two-processors.txt`: the same export with fewer processors, 12 runs.
+- `four-queries.txt`, `four-queries-2-processors.txt`: four such exports at once in one process, 20 and 8 runs. "for all" is one limit for the lake, "for
+  each scan" one for each.
+- `limit-and-files.txt`: more files at once than partitions, 30 runs. "as it is" has a share and no limit.
+- `distance.txt`: ranges up to 16 KiB, 64 KiB, 256 KiB, or 1 MiB apart in one request ("gap"), with 8, 32, and 64 partitions, 7 runs, medians.
+- `partitions.txt`: 64 partitions instead of 32, 60 runs. This build didn't log requests, so its "errors 0" says nothing.
