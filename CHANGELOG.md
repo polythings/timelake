@@ -202,6 +202,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   from then on, and so did queries for the newest rows. Both go on now. The append says so (`index_deleted`, in
   TypeScript `indexDeleted`), and the queries read the data files until `timelake maintain` has built an index
   ([#555](https://github.com/polythings/timelake/issues/555)).
+- The TypeScript client could miss the rows of a series if its key has a `decimal`: `98765432109876.5` didn't find that
+  value in a `decimal(18, 4)`, nor did `"0.7"` in a `decimal(10, 2)`
+  ([#574](https://github.com/polythings/timelake/issues/574)). The digits are compared now.
 - A batch that is sent again counts as written only if the newest version of the table has it. A process that had the
   table open answered from its own version: also after another one had dropped the table, or taken the batch out with a
   rollback.
