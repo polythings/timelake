@@ -33,6 +33,8 @@ use tokio::sync::oneshot;
 
 use iceberg::spec::{DataFile, DataFileBuilder};
 use parquet::file::properties::WriterProperties;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 use serde_json::{Value, json};
 use timelake_format::file;
 use timelake_format::layout::{metadata_uri, metadata_version};
@@ -287,6 +289,7 @@ impl FaultyStore {
     /// another.
     pub(crate) fn set_latency(&self, latency: Duration) {
         *self.latency.each.lock().unwrap_or_else(PoisonError::into_inner) = latency;
+        *self.latency.random.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Like [`Self::set_latency`], with between half and one and a half times `latency` for each request, and
@@ -294,6 +297,14 @@ impl FaultyStore {
     pub(crate) fn set_uneven_latency(&self, latency: Duration) {
         self.set_latency(latency);
         self.latency.uneven.store(true, Ordering::SeqCst);
+    }
+
+    /// Delays every request by a time of its own below `most`, and one in ten by up to ten times as much: with Tokio's
+    /// clock paused, requests made at once get through in an order that `seed` decides.
+    pub(crate) fn set_random_latency(&self, most: Duration, seed: u64) {
+        self.set_latency(most);
+        let random = Some(StdRng::seed_from_u64(seed));
+        *self.latency.random.lock().unwrap_or_else(PoisonError::into_inner) = random;
     }
 
     /// Requests so far, where a batch of deletes is one.
@@ -367,6 +378,24 @@ impl FaultyStore {
         Arc::new(Self::in_memory(self.memory.as_ref().expect("the objects are in memory").fork()))
     }
 
+    /// The same store for processes that are closer to it, or farther away: their requests have a latency of their own,
+    /// none at first.
+    pub(crate) fn elsewhere(&self) -> Arc<Self> {
+        Arc::new(Self {
+            inner: self.inner.clone(),
+            memory: self.memory.clone(),
+            requests: self.requests.clone(),
+            faults: self.faults.clone(),
+            gates: self.gates.clone(),
+            latency: Arc::default(),
+            open_uploads: self.open_uploads.clone(),
+            deleted: self.deleted.clone(),
+            read: self.read.clone(),
+            hidden: self.hidden.clone(),
+            no_e_tags: self.no_e_tags.clone(),
+        })
+    }
+
     /// Every object path in the store.
     pub(crate) async fn paths(&self) -> Vec<String> {
         let mut out: Vec<String> = self.inner.list(None).map(|m| m.unwrap().location.to_string()).collect().await;
@@ -398,24 +427,40 @@ impl FaultyStore {
 struct Latency {
     each: Mutex<Duration>,
     uneven: AtomicBool,
+    /// Where the part of it that a request takes comes from, if not all take as long.
+    random: Mutex<Option<StdRng>>,
     round_trips: AtomicUsize,
 }
 
 impl Latency {
     async fn round_trip(&self) {
         self.round_trips.fetch_add(1, Ordering::SeqCst);
-        let mut latency = *self.each.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.uneven.load(Ordering::SeqCst) {
-            latency = latency.mul_f64(0.5 + rand::random::<f64>());
-        }
+        let latency = self.next();
         if !latency.is_zero() {
             tokio::time::sleep(latency).await;
         }
     }
 
+    fn next(&self) -> Duration {
+        let latency = *self.each.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(random) = &mut *self.random.lock().unwrap_or_else(PoisonError::into_inner) {
+            let most = if random.random_bool(0.1) { latency * 10 } else { latency };
+            return random.random_range(Duration::ZERO..most);
+        }
+        if self.uneven.load(Ordering::SeqCst) { latency.mul_f64(0.5 + rand::random::<f64>()) } else { latency }
+    }
+
     /// The round trip of a batch of deletes. Tests that count with an even latency leave it out.
     async fn deletes(&self) {
         if self.uneven.load(Ordering::SeqCst) {
+            self.round_trip().await;
+        }
+    }
+
+    /// The time of a delete in a batch. With a random latency, each takes its own, so that others can come between them.
+    async fn delete(&self) {
+        let is_random = self.random.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+        if is_random {
             self.round_trip().await;
         }
     }
@@ -580,12 +625,13 @@ impl ObjectStore for FaultyStore {
     ) -> BoxStream<'static, object_store::Result<Path>> {
         let (deleted, faults) = (Arc::clone(&self.deleted), Arc::clone(&self.faults));
         let (requests, inner) = (Arc::clone(&self.requests), Arc::clone(&self.inner));
-        let gates = Arc::clone(&self.gates);
+        let (gates, latency) = (Arc::clone(&self.gates), Arc::clone(&self.latency));
         let delete = move |path: object_store::Result<Path>| {
-            let (deleted, faults) = (Arc::clone(&deleted), Arc::clone(&faults));
+            let (deleted, faults, latency) = (Arc::clone(&deleted), Arc::clone(&faults), Arc::clone(&latency));
             let (requests, inner, gates) = (Arc::clone(&requests), Arc::clone(&inner), Arc::clone(&gates));
             async move {
                 let path = path?;
+                latency.delete().await;
                 pass(&gates, Op::Delete, path.as_ref()).await;
                 deleted.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_string());
                 let fate = Requests::next(&requests, Op::Delete, path.as_ref()).await;

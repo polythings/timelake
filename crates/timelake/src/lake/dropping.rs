@@ -5,9 +5,16 @@
 //! have been free only because expiry had deleted a version.
 //!
 //! What a drop deletes is listed before it looks for versions above its marker. A file of the next
-//! table is only there once that table's first version is, so if there is none above, no such file is
-//! among those listed. The head is the exception, since its name is the same for every table: a drop can
+//! table is only there once that table's first version or its reservation is, so if there is neither above, no such file
+//! is among those listed. The head is the exception, since its name is the same for every table: a drop can
 //! delete the one that the next table has just written. Readers do without it until the next commit.
+//!
+//! The reservation is for another engine, which writes the files of a table before it asks for the table
+//! ([`Lake::reserve_table`]). It is a marker of its own, always above what is there, with the `table-uuid` of the table
+//! to come. A drop that finds it, and deletes the files, puts its marker above it first. So before the table's first
+//! version is put, its reservation has to be listed, with no marker above it that deletes files, in the listing that
+//! gives the version its number: then a drop that comes later wants the same number, and one of the two sees the other.
+//! And a drop deletes the versions before any other file, so while the reservation is there, so are the files.
 //!
 //! A directory with a version of a table or a marker is Timelake's, and a drop deletes every file in it. One without
 //! either may be another program's: if it has files with names that Timelake doesn't give, no table is created there,
@@ -18,11 +25,13 @@
 //! the name has other names for all of its own, expiry stops at such a marker, and passes over the lists of files that
 //! the old table left to delete.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::future::try_join_all;
 use iceberg::spec::TableMetadata;
-use timelake_format::commit::{Dropped, MAX_ATTEMPTS, Put, VersionId};
+use timelake_format::commit::{COMMITTED_AND_KEPT, Dropped, MAX_ATTEMPTS, Put, VersionId};
 use timelake_format::layout::{head_uri, hint_uri, is_timelakes, metadata_uri, metadata_version};
 
 use super::Lake;
@@ -40,13 +49,15 @@ const MAX_HINT_BYTES: u64 = 64;
 const AGAIN: &str = "if there is a table of this name now, make sure that it is the one to drop and not a new one, \
                      and drop it again";
 
-/// What the newest version under a table's name is.
-pub(super) enum There {
-    Nothing,
-    /// The marker of a dropped table, of this version.
-    Marker(u64),
-    /// This version of a table.
+/// Every marker at a table's location, by its version.
+type Markers = BTreeMap<u64, Dropped>;
+
+/// What one listing of the versions at a table's location says.
+enum Place {
+    /// The newest version is this one, of a table.
     Table(u64),
+    /// There is no table. The newest version is that of the last marker, if there is any.
+    Free(Markers),
 }
 
 /// What becomes of the files of a table that is dropped.
@@ -78,13 +89,72 @@ enum Placed {
 }
 
 impl Lake {
-    /// What the newest version at `location` is. Only a file as small as a marker is read.
-    pub(super) async fn there(&self, location: &str) -> Result<There> {
-        let Some((version, file)) = self.newest_file(location, |_, size| size <= Dropped::MAX_BYTES).await? else {
-            return Ok(There::Nothing);
+    /// Whether there is a table at `location`. Only a file as small as a marker is read.
+    pub(super) async fn has_table(&self, location: &str) -> Result<bool> {
+        let newest = self.newest_file(location, |_, size| size <= Dropped::MAX_BYTES).await?;
+        Ok(newest.is_some_and(|(_, file)| file.is_none_or(|file| Dropped::read(&file).is_none())))
+    }
+
+    /// What is at `location`. Only files as small as a marker are read, and none if there is a table.
+    async fn place_at(&self, location: &str) -> Result<Place> {
+        for attempt in 1..=MAX_ATTEMPTS {
+            if attempt > 1 {
+                back_off(attempt).await;
+            }
+            let versions = self.listed_versions(location).await?;
+            let small = versions.iter().filter(|(_, file)| file.size <= Dropped::MAX_BYTES);
+            let small: Vec<u64> = small.map(|(&version, _)| version).collect();
+            let Some((newest, _)) = self.newest_of(location, versions).await? else {
+                return Ok(Place::Free(Markers::new()));
+            };
+            if !small.contains(&newest) {
+                return Ok(Place::Table(newest));
+            }
+            let read = async |version| self.storage().read_opt(&metadata_uri(location, version)).await;
+            let files = try_join_all(small.iter().map(|&version| read(version))).await?;
+            // If others are deleting them, what is left isn't what there was at any one time.
+            let Some(files) = files.into_iter().collect::<Option<Vec<_>>>() else { continue };
+            let markers =
+                small.into_iter().zip(files).filter_map(|(version, file)| Some((version, Dropped::read(&file)?)));
+            let markers: Markers = markers.collect();
+            return Ok(if markers.contains_key(&newest) { Place::Free(markers) } else { Place::Table(newest) });
+        }
+        Err(deleted_unread(location))
+    }
+
+    /// The markers at `location`, where a new table is to be. An error if there is a table, or if another program's files
+    /// are there.
+    async fn markers_before(&self, name: &TableName, location: &str) -> Result<Markers> {
+        let markers = match self.place_at(location).await? {
+            Place::Free(markers) => markers,
+            Place::Table(version) => {
+                // Whoever created it may have stopped before its hint.
+                self.raise_hint(location, version).await?;
+                return Err(Error::AlreadyExists(name.to_string()));
+            }
         };
-        let dropped = file.is_some_and(|file| Dropped::read(&file).is_some());
-        Ok(if dropped { There::Marker(version) } else { There::Table(version) })
+        if markers.is_empty() {
+            let files = self.storage().list(location).await?;
+            if let Some(file) = files.iter().find(|file| is_foreign(location, &file.uri)) {
+                let what = "another program's files are where the table would be, such as";
+                return Err(Error::invalid(format!("{name}: {what} {}", file.uri)));
+            }
+        }
+        Ok(markers)
+    }
+
+    /// The same for the table with `table_uuid`, which has files, and can have been there before: put by an attempt of
+    /// this call, or by one before it. If it was dropped without its files, that is the error, and not the table that is
+    /// there since.
+    async fn markers_for(&self, name: &TableName, location: &str, table_uuid: &str) -> Result<Markers> {
+        let found = self.markers_before(name, location).await;
+        if matches!(found, Err(Error::AlreadyExists(_))) {
+            let was_kept = self.was_kept(location, table_uuid).await;
+            if was_kept.map_err(|e| Error::CommitUnknown(format!("{name}: {e}")))? {
+                return Err(kept(name));
+            }
+        }
+        found
     }
 
     /// The newest version at `location`, and its metadata file if `read` says so of the version and the size of
@@ -104,36 +174,56 @@ impl Lake {
                 return Ok(Some((version, Some(file))));
             }
         }
-        Err(Error::Conflict(format!("{location}: the metadata files are deleted before they can be read")))
+        Err(deleted_unread(location))
     }
 
-    /// Puts the first version of a new table with `metadata`: version 1, or the one after the marker
-    /// of the table dropped before. An error if there is a table.
+    /// Reserves the place of the table with `table_uuid`, which another engine creates once it has written the files: puts
+    /// a marker above what is there. An error if there is a table, or if there are files of another program.
+    pub(crate) async fn reserve(&self, name: &TableName, location: &str, table_uuid: &str) -> Result<()> {
+        for attempt in 1..=MAX_ATTEMPTS {
+            // After the put too: a drop may have come between, or, if the marker is late, a whole table. The marker is
+            // below that then, where it says nothing new, and stays.
+            let markers = self.markers_before(name, location).await?;
+            if is_reserved(&markers, table_uuid) {
+                return Ok(());
+            }
+            // Where nothing was, only a drop with the files may delete what the engine writes.
+            let nothing = || Dropped::new(None, chrono::Utc::now().timestamp_millis()).keeping_files();
+            let below = markers.last_key_value().map_or_else(nothing, |(_, marker)| marker.clone());
+            let marker = Bytes::from(below.reserving_for(table_uuid.to_string()).to_json());
+            if self.put_marker_or_first(location, version_after(&markers), &marker).await?.is_none() {
+                back_off(attempt + 1).await;
+            }
+        }
+        Err(gave_up(name))
+    }
+
+    /// Errors if the place isn't reserved for the table with `table_uuid`, as [`put_first`](Self::put_first) does.
+    pub(crate) async fn check_reserved(&self, name: &TableName, location: &str, table_uuid: &str) -> Result<()> {
+        check_files(name, table_uuid, true, &self.markers_for(name, location, table_uuid).await?)
+    }
+
+    /// Puts the first version of a new table with `metadata`: version 1, or the one after the newest marker. An error if
+    /// there is a table, if this one was there and is dropped, or if it has files, and they may be deleted by now.
     pub(super) async fn put_first(&self, name: &TableName, location: &str, metadata: TableMetadata) -> Result<Table> {
         let bytes = Bytes::from(serde_json::to_vec(&metadata)?);
+        let is_empty = metadata.current_snapshot_id().is_none();
+        let (uuid, has_files) = (metadata.uuid().to_string(), metadata.snapshots().next().is_some());
         for attempt in 1..=MAX_ATTEMPTS {
             if attempt > 1 {
                 back_off(attempt).await;
             }
-            let version = match self.there(location).await? {
-                There::Nothing => {
-                    let files = self.storage().list(location).await?;
-                    if let Some(file) = files.iter().find(|file| is_foreign(location, &file.uri)) {
-                        let what = "another program's files are where the table would be, such as";
-                        return Err(Error::invalid(format!("{name}: {what} {}", file.uri)));
-                    }
-                    1
-                }
-                There::Marker(version) => version + 1,
-                There::Table(version) => {
-                    // Whoever created it may have stopped before its hint.
-                    self.raise_hint(location, version).await?;
-                    return Err(Error::AlreadyExists(name.to_string()));
-                }
+            let markers = if has_files {
+                self.markers_for(name, location, &uuid).await?
+            } else {
+                self.markers_before(name, location).await?
             };
+            check_files(name, &uuid, has_files, &markers)?;
+            let version = version_after(&markers);
             let table = Table::new(self.clone(), name.clone(), location.to_string(), version, metadata.clone())?;
             if let Placed::Newest(e_tag) = self.place(&table, &bytes).await? {
-                return Ok(table.with_files(Arc::default()).read_from(e_tag));
+                let table = table.read_from(e_tag);
+                return Ok(if is_empty { table.with_files(Arc::default()) } else { table });
             }
         }
         Err(gave_up(name))
@@ -158,9 +248,11 @@ impl Lake {
         }
         // Others may have used the table already, and dropped it without its files: then this one stays with them. In
         // other cases it is below the newest version, where nobody reads it.
-        let marker = self.marker_of(location, &table.metadata().uuid().to_string()).await;
-        if marker.is_ok_and(|marker| marker.is_none_or(|(_, marker)| !marker.files_kept)) {
+        let was_kept = self.was_kept(location, &table.metadata().uuid().to_string()).await;
+        if !was_kept.map_err(|e| unknown(e.to_string()))? {
             let _ = remove_own(self.storage(), &metadata_uri(location, version), bytes).await;
+        } else if table.metadata().snapshots().next().is_some() {
+            return Err(kept(table.name()));
         }
         Ok(Placed::Not)
     }
@@ -252,8 +344,8 @@ impl Lake {
         self.table_location(name)
     }
 
-    /// Puts the marker of the table at `location`, which says what becomes of its files. Where a table was dropped and
-    /// its files kept, and they are to be deleted now, another marker goes above that one.
+    /// Puts the marker of the table at `location`, which says what becomes of its files. If they are to be deleted, and
+    /// the newest marker is one that keeps files or reserves the place, another one goes above it.
     async fn mark_dropped(&self, name: &TableName, location: &str, files: Files) -> Result<Marked> {
         let changed = || Error::Conflict(format!("{name}: the table changed while it was dropped; {AGAIN}"));
         // The `table-uuid` of the table, if known, and whether it was dropped already.
@@ -269,8 +361,9 @@ impl Lake {
             };
             let Some(file) = self.storage().read_opt(&metadata_uri(location, newest)).await? else { continue };
             let marker = Dropped::read(&file);
+            let is_next = marker.as_ref().is_some_and(|marker| marker.reserved_for.is_some());
             let keeps = marker.as_ref().is_some_and(|marker| marker.files_kept);
-            if marker.is_some() && !(keeps && files == Files::Deleted) {
+            if marker.is_some() && !((keeps || is_next) && files == Files::Deleted) {
                 return Ok(Marked::Before(newest));
             }
             let table = match &marker {
@@ -278,7 +371,8 @@ impl Lake {
                 None => VersionId::read(newest, &file).map(|id| id.table_uuid),
             };
             match (first.get_or_insert_with(|| (table.clone(), marker.is_some())), &table) {
-                ((first, _), table) if first == table => {}
+                // Of the table that this drop is about, unless the place is reserved for the next one since.
+                ((first, was_dropped), table) if first == table && (*was_dropped || !is_next) => {}
                 ((Some(first), false), Some(_)) => {
                     let marker = self.marker_of(location, first).await?;
                     return Ok(Marked::Replaced(marker.map(|(version, _)| version)));
@@ -286,9 +380,12 @@ impl Lake {
                 _ => return Err(changed()),
             }
             let version = last.checked_add(1).ok_or_else(changed)?;
-            let marker = Dropped::new(table, chrono::Utc::now().timestamp_millis());
+            // Later than the one below it, whatever the clock says: that tells them apart.
+            let after = marker.as_ref().map_or(i64::MIN, |marker| marker.at_ms.saturating_add(1));
+            let no_table = marker.is_some_and(|marker| marker.table_uuid.is_none());
+            let marker = Dropped::new(table, chrono::Utc::now().timestamp_millis().max(after));
             let marker = if files == Files::Kept { marker.keeping_files() } else { marker };
-            if self.place_marker(name, location, version, marker).await? {
+            if self.place_marker(name, location, version, marker, no_table).await? {
                 return Ok(Marked::Now(version));
             }
         }
@@ -309,10 +406,33 @@ impl Lake {
         Ok(None)
     }
 
+    /// Whether the table with `table_uuid` was at `location`, and was dropped without its files, which are there. Another
+    /// table may be there by now.
+    async fn was_kept(&self, location: &str, table_uuid: &str) -> Result<bool> {
+        let mut markers = Markers::new();
+        for (version, file) in self.listed_versions(location).await? {
+            // A marker that is gone was below one that says that the files are deleted, like all others then.
+            if file.size <= Dropped::MAX_BYTES
+                && let Some(file) = self.storage().read_opt(&metadata_uri(location, version)).await?
+                && let Some(marker) = Dropped::read(&file)
+            {
+                markers.insert(version, marker);
+            }
+        }
+        Ok(is_kept(&markers, table_uuid) == Some(true))
+    }
+
     /// Puts `marker` as version `version`, and checks that no version of its table is above it. If one is, the number was
     /// free because expiry had deleted that version: the marker is removed, and the drop has to go on from the newest
-    /// one.
-    async fn place_marker(&self, name: &TableName, location: &str, version: u64, marker: Dropped) -> Result<bool> {
+    /// one. `no_table`: the marker below it names no table, as where the place was only reserved.
+    async fn place_marker(
+        &self,
+        name: &TableName,
+        location: &str,
+        version: u64,
+        marker: Dropped,
+        no_table: bool,
+    ) -> Result<bool> {
         let unknown = |e: String| {
             Error::CommitUnknown(format!("{name}: can't tell whether the table was dropped ({e}); {AGAIN}"))
         };
@@ -336,6 +456,7 @@ impl Lake {
                 Ok(false)
             }
             (Some(_), Some(_)) => Ok(true),
+            (Some(_), None) if no_table => Ok(true),
             _ => Err(unknown(format!("version {newest} is there too, and one of them can't be read"))),
         }
     }
@@ -433,12 +554,60 @@ impl Lake {
     }
 }
 
-/// The table `name` was dropped, and another process created the next one before the files were deleted.
+/// The table `name` was dropped, and another process created the next one, or reserved its place, before the files were
+/// deleted.
 fn beside_the_next(name: &TableName, files: &str) -> Error {
     Error::Conflict(format!(
-        "{name}: the table was dropped, but {files}, since another process has created a new table of this name already. \
-         Dropping that one deletes them, too"
+        "{name}: the table was dropped, but {files}, since another process has created a new table of this name already, \
+         or is creating it. Dropping that one deletes them, too"
     ))
+}
+
+fn deleted_unread(location: &str) -> Error {
+    Error::Conflict(format!("{location}: the metadata files are deleted before they can be read"))
+}
+
+/// The number of the version to put above `markers`, where there is no table.
+fn version_after(markers: &Markers) -> u64 {
+    markers.last_key_value().map_or(1, |(version, _)| version + 1)
+}
+
+/// Whether the place is reserved for the table with `table_uuid`, and no drop since has said that it deletes files. A
+/// reservation above it repeats what the one below said, and that isn't since.
+fn is_reserved(markers: &Markers, table_uuid: &str) -> bool {
+    markers.iter().any(|(version, own)| {
+        let is_own = own.reserved_for.as_deref() == Some(table_uuid);
+        is_own && markers.range(version + 1..).all(|(_, above)| above.files_kept || above.is_of_same_drop(own))
+    })
+}
+
+/// Whether the files of the table with `table_uuid` were kept when it was dropped, and since. `None` if none of the
+/// `markers` is its own.
+fn is_kept(markers: &Markers, table_uuid: &str) -> Option<bool> {
+    let (version, _) = markers.iter().find(|(_, marker)| marker.table_uuid.as_deref() == Some(table_uuid))?;
+    Some(markers.range(version..).all(|(_, marker)| marker.files_kept))
+}
+
+/// The error of a create whose table was there, and was dropped without its files. After any other, whoever wrote the
+/// files deletes them.
+fn kept(name: &TableName) -> Error {
+    Error::CommitUnknown(format!("{name}: {COMMITTED_AND_KEPT}"))
+}
+
+/// Errors if the table with `table_uuid` can't be created, by the `markers` at its place: it was there already, and is
+/// dropped, as who created it asks again after an answer that got lost; or it has files, and another process may have
+/// deleted them.
+fn check_files(name: &TableName, table_uuid: &str, has_files: bool, markers: &Markers) -> Result<()> {
+    if let Some(is_kept) = is_kept(markers, table_uuid) {
+        return Err(if has_files && is_kept { kept(name) } else { dropped(name) });
+    }
+    if has_files && !is_reserved(markers, table_uuid) {
+        return Err(Error::NotFound(format!(
+            "{name}: another process may have deleted the files that were written for this table, since the name was \
+             dropped with its files. Create the table again"
+        )));
+    }
+    Ok(())
 }
 
 /// Whether the file at `uri` says that the directory `location` is another program's. Names that start with a dot or

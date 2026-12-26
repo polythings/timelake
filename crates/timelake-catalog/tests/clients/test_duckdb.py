@@ -74,8 +74,9 @@ def test_inserts(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Wareh
     assert text(duck.execute(COUNTS.replace("iot.", "lake.iot.")).fetchall()) == warehouse.rows(COUNTS)
 
 
-def test_creates_tables(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Warehouse) -> None:
-    attach(duck, catalog, ", STAGE_CREATE_TABLES false")
+@pytest.mark.parametrize("options", ["", ", STAGE_CREATE_TABLES false"], ids=["staged", "at once"])
+def test_creates_tables(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Warehouse, options: str) -> None:
+    attach(duck, catalog, options)
     duck.execute("CREATE SCHEMA lake.lab")
     settings = "'timelake.time-column' = 'time', 'timelake.series-key' = 'device'"
     duck.execute(f"CREATE TABLE lake.lab.samples (time TIMESTAMPTZ, device BIGINT, value DOUBLE) WITH ({settings})")
@@ -87,9 +88,28 @@ def test_creates_tables(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse
 
     duck.execute("CREATE TABLE lake.lab.copied AS SELECT * FROM lake.iot.readings")
     assert warehouse.rows(COUNTS.replace("iot.readings", "lab.copied")) == warehouse.rows(COUNTS)
+    # A Timelake table with its first rows, in one statement. DuckDB 2.0 stops with an internal error if the catalog
+    # partitions the table and the statement doesn't say so.
+    create = "CREATE TABLE lake.lab.keyed PARTITIONED BY (day(time)) WITH (SETTINGS) AS SELECT * FROM lake.iot.readings"
+    duck.execute(create.replace("SETTINGS", settings))
+    warehouse.append("lab.keyed", "time,device,value\n2026-01-01T00:00:00Z,1,100.0\n")
+    warehouse.append("iot.readings", "time,device,value\n2026-01-01T00:00:00Z,1,100.0\n")
+    assert warehouse.rows(COUNTS.replace("iot.readings", "lab.keyed")) == warehouse.rows(COUNTS)
+    duck.execute("DROP TABLE lake.lab.keyed")
     duck.execute("DROP TABLE lake.lab.copied")
     duck.execute("DROP TABLE lake.lab.samples")
     duck.execute("DROP SCHEMA lake.lab")
+
+
+def test_a_create_that_is_rolled_back(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Warehouse) -> None:
+    attach(duck, catalog)
+    for end in ("ROLLBACK", "COMMIT"):
+        duck.execute("BEGIN")
+        duck.execute("CREATE TABLE lake.iot.copied AS SELECT * FROM lake.iot.readings")
+        duck.execute("INSERT INTO lake.iot.copied SELECT * FROM lake.iot.readings")
+        assert "copied" not in warehouse.timelake("ls")
+        duck.execute(end)
+    assert warehouse.rows("SELECT count(*) FROM iot.copied") == [("8",)]
 
 
 def test_row_level_deletes_are_refused(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Warehouse) -> None:
