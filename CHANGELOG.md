@@ -152,8 +152,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   where they would try again and give up (`--rebase-appends`). Timelake's own writers and `timelake maintain` ask it to let
   them go first (`timelake_commit_requests`). Engines can ask the catalog which files a query has to read. A commit after
   which Timelake couldn't read or write the table is refused with the reason, such as one with row-level deletes, and so
-  is one that loses files of the table without saying that it removes them. An engine is told that its commit failed only
-  if no table needs the files that it wrote, also when a proxy sends the commit twice.
+  is one that loses files of the table without saying that it removes them. Deletes and overwrites that write data files
+  again (copy-on-write) are accepted, also in a table with rollups. An engine is told that its commit failed only if no
+  table needs the files that it wrote, also when a proxy sends the commit twice.
   If an engine expires snapshots, the table still knows their batches, so one that is sent again isn't written twice.
   The program listens on this machine only unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or
   `--token-file`) or `--allow-anonymous` where other machines reach it. In the repository, not on crates.io yet ([spec
