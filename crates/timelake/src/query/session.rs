@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use arrow::array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::{DFSchema, TableReference};
+use datafusion::config::ConfigOptions;
 use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::{AggregateUDF, Expr, ExprFunctionExt, LogicalPlan};
@@ -130,15 +131,14 @@ impl Session {
     /// Splits SQL text into statements (so a `;` inside a string literal or comment doesn't
     /// split), for running a script one statement at a time with [`Self::execute`].
     pub fn parse(&self, sql: &str) -> Result<Vec<Statement>> {
-        parse(&self.ctx.state(), sql)
+        self.with_options(|options| parse(options, sql))
     }
 
     /// Plans the SQL expression `sql`, such as a condition, on rows with the columns of `schema`.
     pub fn expression(&self, sql: &str, schema: &DFSchema) -> Result<Expr> {
         let (state, max_depth) = (self.ctx.state(), self.max_depth());
-        let tokens = statement::tokens(sql, dialect(&state)?.as_ref())?;
-        max_depth.check_tokens(&tokens)?;
-        depth::parsing(depth::operators(&tokens), || {
+        let tokens = statement::tokens(sql, dialect(state.config().options())?.as_ref())?;
+        depth::parsing(max_depth.check_tokens(&tokens)?, || {
             let mut parsed = state.sql_to_expr_with_alias(sql, &state.config().options().sql_parser.dialect)?;
             depth::balance_condition(&mut parsed.expr);
             let steps = max_depth.check_expression(&parsed.expr)?;
@@ -148,7 +148,7 @@ impl Session {
 
     /// The limit of the setting `max-query-depth`.
     fn max_depth(&self) -> MaxDepth {
-        MaxDepth::of(self.ctx.state().config().options())
+        self.with_options(MaxDepth::of)
     }
 
     /// Plans one parsed statement. Statements about rollups run here and return a summary.
@@ -351,14 +351,20 @@ impl Session {
         if name.catalog().is_some_and(|c| c != CATALOG) {
             return Err(Error::invalid(format!("{name} isn't in the lake's catalog, {CATALOG}")));
         }
-        let state = self.ctx.state();
-        let namespace = name.schema().unwrap_or(&state.config().options().catalog.default_schema);
-        Ok(TableName::new(namespace, name.table())?)
+        let default = || self.with_options(|options| options.catalog.default_schema.clone());
+        let namespace = name.schema().map_or_else(default, str::to_owned);
+        Ok(TableName::new(&namespace, name.table())?)
+    }
+
+    /// Reads the session's options, without a copy of the session with every function in it, as [`SessionContext::state`]
+    /// makes one.
+    fn with_options<T>(&self, read: impl FnOnce(&ConfigOptions) -> T) -> T {
+        read(self.ctx.state_ref().read().config().options())
     }
 
     /// The session's `version-check-interval`, if it sets one.
     fn version_check_interval(&self) -> Option<Duration> {
-        VERSION_CHECK_INTERVAL.session(self.ctx.state().config().options())
+        self.with_options(|options| VERSION_CHECK_INTERVAL.session(options))
     }
 
     /// Loads a table's metadata, file list and last-value index into the lake's caches: the
@@ -399,7 +405,7 @@ impl Session {
         let plan = Box::pin(plan);
         async move {
             let started = tokio::time::Instant::now();
-            let timeout = query_timeout(self.ctx.state().config().options());
+            let timeout = self.with_options(query_timeout);
             let query = within(timeout, spent, plan).await?;
             self.memory.limited(query, spent + started.elapsed())
         }
@@ -570,7 +576,7 @@ impl datafusion::execution::context::QueryPlanner for Planner {
 /// [`Session::sql`], it refuses a query that is too deep, and doesn't need more stack for a longer one. The tables of the lake
 /// aren't loaded ahead, all at once.
 pub async fn plan_query(state: &SessionState, sql: &str) -> Result<LogicalPlan> {
-    let Some(Statement::Sql(statement)) = only(parse(state, sql)?) else {
+    let Some(Statement::Sql(statement)) = only(parse(state.config().options(), sql)?) else {
         return Err(Error::invalid("expected one SQL query"));
     };
     let max_depth = MaxDepth::of(state.config().options());
@@ -583,15 +589,14 @@ pub async fn plan_query(state: &SessionState, sql: &str) -> Result<LogicalPlan> 
 }
 
 /// Splits `sql` into statements, as the settings of a session say.
-fn parse(state: &SessionState, sql: &str) -> Result<Vec<Statement>> {
-    let options = state.config().options();
+fn parse(options: &ConfigOptions, sql: &str) -> Result<Vec<Statement>> {
     let recursion_limit = options.sql_parser.recursion_limit.get();
-    statement::parse(sql, dialect(state)?.as_ref(), recursion_limit, MaxDepth::of(options))
+    statement::parse(sql, dialect(options)?.as_ref(), recursion_limit, MaxDepth::of(options))
 }
 
 /// The SQL dialect that the settings of a session name.
-fn dialect(state: &SessionState) -> Result<Box<dyn Dialect>> {
-    let name = state.config().options().sql_parser.dialect;
+fn dialect(options: &ConfigOptions) -> Result<Box<dyn Dialect>> {
+    let name = options.sql_parser.dialect;
     dialect_from_str(name).ok_or_else(|| Error::config(format!("unsupported SQL dialect {name}")))
 }
 
