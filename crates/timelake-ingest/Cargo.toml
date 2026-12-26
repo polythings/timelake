@@ -13,11 +13,15 @@ categories = ["database"]
 publish = false
 
 [features]
-default = ["kinesis", "service"]
+default = ["kinesis", "mqtt", "service"]
 # The HTTP input.
 http = ["dep:axum", "dep:timelake-service"]
 # The Kinesis input.
 kinesis = ["dep:http", "dep:md-5"]
+# The MQTT input.
+mqtt = ["dep:rumqttc", "_broker"]
+# What inputs that read from a broker share.
+_broker = []
 # The binary `timelake-ingest`: a pipeline as a service. A program that has the pipeline in it can leave it out.
 service = ["http", "dep:anyhow", "dep:clap", "dep:tracing-subscriber"]
 
@@ -45,6 +49,7 @@ lz4_flex.workspace = true
 md-5 = { workspace = true, optional = true }
 object_store.workspace = true
 rand.workspace = true
+rumqttc = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
@@ -59,6 +64,7 @@ zstd.workspace = true
 
 [dev-dependencies]
 peak_alloc.workspace = true
+rcgen.workspace = true
 # The version object_store uses.
 reqwest = { version = "0.12", default-features = false }
 tempfile.workspace = true

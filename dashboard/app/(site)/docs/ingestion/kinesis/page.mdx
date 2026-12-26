@@ -170,7 +170,7 @@ If the table is [rolled back](/docs/cli#rollback), the input goes on where it wa
 
 ### Records that were lost
 
-A stream deletes its records after 24 hours, unless it was told to keep them for longer. If the pipeline is behind by more than half of that time, it writes an error to the log every ten minutes. If the stream has deleted records before they were read, the pipeline goes on with the oldest record it has, and says which shard it was, and between which times the records arrived: as an error in the log, as a row in the dead-letter table, and in the metric `timelake_ingest_stream_gaps_total`. The range is the widest that is possible, so the table can have rows from its first and last seconds.
+A stream deletes its records after 24 hours, unless it was told to keep them for longer. If the pipeline is behind by more than half of that time, it writes an error to the log every ten minutes. If the stream has deleted records before they were read, the pipeline goes on with the oldest record it has, and says which shard it was, and between which times the records arrived: as an error in the log, as a row in the dead-letter table, and in the metric `timelake_ingest_gaps_total`. The range is the widest that is possible, so the table can have rows from its first and last seconds.
 
 A stream that keeps its records for longer than 24 hours can be told another time while the pipeline doesn’t run, also twice. Then nobody can know what it had deleted by then. If the stream still has a record that the pipeline read before, everything after that one is there, too, and nothing is missing. If it doesn’t, the pipeline reports in the same places that records *may* be lost, with all the time up to 24 hours ago that they can be from. This can also happen without a change, if the pipeline didn’t run for more than 24 hours, and all that it had read is older than the retention by then.
 
@@ -217,7 +217,7 @@ The [service](/docs/ingestion#as-a-service) has these at `/metrics`, with the in
 | `timelake_ingest_stream_reading` | 1 while this process reads the stream, 0 while it waits |
 | `timelake_ingest_connected` | 1 while the stream answers, for every shard |
 | `timelake_ingest_stream_behind_seconds` | For each `shard`, how far the table is behind it. A process that waits has none |
-| `timelake_ingest_stream_gaps_total` | How often records were lost, or may have been, since the process started |
+| `timelake_ingest_gaps_total` | How often records were lost, or may have been, since the process started |
 | `timelake_ingest_stream_stalled_shards` | How many shards have records that don’t get into the table, although this process reads the stream |
 
 `behind_seconds` goes up to `buffer.max_age` and the time of a commit in normal operation. Set an alarm for when it is over an hour, and for when a shard is stalled. That is one of which nothing has come into the table for ten minutes and `buffer.max_age`. The log says why, once and then every ten minutes.

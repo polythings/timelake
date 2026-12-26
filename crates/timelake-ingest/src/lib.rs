@@ -54,11 +54,15 @@ mod http;
 #[cfg(feature = "kinesis")]
 mod kinesis;
 mod memory;
+#[cfg(feature = "mqtt")]
+mod mqtt;
 mod numbered;
 mod payload;
 mod pipeline;
 mod prepare;
 mod receipt;
+#[cfg(feature = "_broker")]
+mod relay;
 mod room;
 mod rules;
 #[cfg(feature = "http")]
@@ -68,6 +72,7 @@ mod slices;
 mod stats;
 mod sweeps;
 mod target;
+mod topic;
 mod transform;
 mod worker;
 
@@ -77,6 +82,8 @@ pub use error::{Error, PushError, Result, WaitError};
 pub use http::HttpServer;
 #[cfg(feature = "kinesis")]
 pub use kinesis::{KinesisReader, RecordDecoder, StreamRecord};
+#[cfg(feature = "mqtt")]
+pub use mqtt::MqttReader;
 pub use payload::{Batch, Message, Payload};
 pub use pipeline::{Input, Pipeline, Reservation, retry_rules};
 pub use receipt::{Committed, Receipt, Rejection};

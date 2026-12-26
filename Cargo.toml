@@ -74,10 +74,14 @@ serde_path_to_error = "0.1"
 flatbuffers = "25.2.10"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"] }
 md-5 = "0.11"
+# The maintained fork of rumqttc, whose last release needs rustls-webpki 0.102.
+rumqttc = { package = "rumqttc-v4-next", version = "0.35", default-features = false, features = ["use-rustls-ring"] }
 # Tests only: how much memory something takes, the signature of a request to S3 (with what object_store signs it), and
 # calls to an HTTP service without a socket.
 peak_alloc = "0.3"
 ring = "0.17"
+# Tests only: certificates for a server on this machine.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 http-body-util = "0.1.5"
 tower = { version = "0.5.3", features = ["util"] }
 

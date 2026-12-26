@@ -17,8 +17,8 @@ pipeline.close(Duration::from_secs(30)).await?;
 Other processes can commit to the same table, unless they use Timelake 0.7.0 or older
 ([#256](https://github.com/polythings/timelake/issues/256)).
 
-As a service of its own, with a health check and metrics, which takes batches by HTTP or reads an Amazon Kinesis data
-stream:
+As a service of its own, with a health check and metrics, which takes batches by HTTP, or reads an Amazon Kinesis data
+stream or the topics of an MQTT broker:
 
 ```bash
 cargo install --git https://github.com/polythings/timelake timelake-ingest

@@ -55,7 +55,7 @@ jobs:
           done
       - name: timelake-ingest by itself, without its inputs and with one
         run: |
-          for features in "" http kinesis; do
+          for features in "" http mqtt kinesis; do
             cargo clippy -p timelake-ingest --all-targets --no-default-features --features "$features" -- -D warnings
           done
       - run: cargo test --workspace

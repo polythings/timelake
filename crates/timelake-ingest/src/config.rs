@@ -6,7 +6,7 @@ mod rules;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -17,8 +17,9 @@ use serde_json::Value;
 use timelake::{Chunk, TableName, TableOptions};
 
 use crate::error::{Error, Result};
-#[cfg(feature = "kinesis")]
+#[cfg(any(feature = "kinesis", feature = "_broker"))]
 use crate::payload::Payload;
+pub use crate::topic::Topic;
 
 pub use rules::{
     ExpectedRule, FlatlineRule, LateRows, MissingRule, RangeRule, RateRule, RuleConfig, RuleKind, SqlRule, TooOftenRule,
@@ -94,6 +95,8 @@ pub enum InputConfig {
     Http(HttpConfig),
     /// An Amazon Kinesis data stream (`KinesisReader`, with the crate's feature `kinesis`).
     Kinesis(KinesisConfig),
+    /// Topics of an MQTT broker (`MqttReader`, with the crate's feature `mqtt`).
+    Mqtt(MqttConfig),
 }
 
 impl InputConfig {
@@ -103,6 +106,7 @@ impl InputConfig {
             Self::Push(c) => &c.name,
             Self::Http(c) => &c.name,
             Self::Kinesis(c) => &c.name,
+            Self::Mqtt(c) => &c.name,
         }
     }
 
@@ -112,13 +116,15 @@ impl InputConfig {
             Self::Push(c) => &c.decode,
             Self::Http(c) => &c.decode,
             Self::Kinesis(c) => &c.decode,
+            Self::Mqtt(c) => &c.decode,
         }
     }
 
     /// The fields that the input gives its records.
     pub(crate) fn fields(&self) -> impl Iterator<Item = &str> {
         let known = if let Self::Kinesis(c) = self { c.fields.names() } else { [None; 4] };
-        known.into_iter().flatten()
+        let topics = if let Self::Mqtt(c) = self { &c.topics[..] } else { &[] };
+        known.into_iter().flatten().chain(topics.iter().flat_map(Topic::names))
     }
 
     fn validate(&self, limits: &LimitsConfig) -> Result<()> {
@@ -126,6 +132,7 @@ impl InputConfig {
             Self::Push(_) => Ok(()),
             Self::Http(c) => c.validate(),
             Self::Kinesis(c) => c.validate(limits),
+            Self::Mqtt(c) => c.validate(),
         }
     }
 }
@@ -377,6 +384,170 @@ impl StreamFields {
     }
 }
 
+/// An input that reads topics of an MQTT broker (version 3.1.1).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MqttConfig {
+    /// Names the input in dead letters and logs.
+    pub name: String,
+    /// The broker: `mqtt://host:port`, or `mqtts://host:port` for TLS. The ports are 1883 and 8883 if
+    /// none are given.
+    pub url: BrokerUrl,
+    /// What the broker knows this client by (default: the names of the pipeline and the input, as
+    /// `plant-1-sensors`). It keeps messages for this name while the input isn't connected. Two
+    /// clients can't use one name at the same time: the broker would disconnect each for the other.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// The name to sign in with.
+    #[serde(default)]
+    pub username: Option<String>,
+    /// The password to sign in with.
+    #[serde(default)]
+    pub password: Option<Secret>,
+    /// Certificates, if the system's authorities aren't the right ones or the broker wants one of the
+    /// client.
+    #[serde(default)]
+    pub tls: TlsConfig,
+    /// What to read.
+    pub topics: Vec<Topic>,
+    /// What a message holds (default `json`).
+    #[serde(default)]
+    pub format: MessageFormat,
+    /// When a message is acknowledged to the broker (default `committed`).
+    #[serde(default)]
+    pub ack: Ack,
+    /// How many messages the broker sends before it waits for acknowledgements (default 20, as in
+    /// Mosquitto's `max_inflight_messages`). When that many wait for a commit and no more arrive, the
+    /// pipeline commits at once instead of waiting for `buffer.max_age`.
+    #[serde(default = "default_in_flight")]
+    pub in_flight: usize,
+    /// Read the last message that the broker keeps of a topic, which it sends when the input
+    /// subscribes (default true). It can be old, and the input may have had it before.
+    #[serde(default = "yes")]
+    pub retained: bool,
+    /// How often the connection is tested when nothing is sent (default 30 s).
+    #[serde(default = "default_keep_alive", deserialize_with = "duration")]
+    pub keep_alive: Duration,
+    /// How its records are read.
+    #[serde(default)]
+    pub decode: DecodeConfig,
+}
+
+fn default_in_flight() -> usize {
+    20
+}
+
+fn default_keep_alive() -> Duration {
+    Duration::from_secs(30)
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl MqttConfig {
+    fn validate(&self) -> Result<()> {
+        let invalid = |why: &str| Err(Error::config(format!("input {:?}: {why}", self.name)));
+        if self.topics.is_empty() {
+            return invalid("topics: name at least one");
+        }
+        if self.client_id.as_ref().is_some_and(String::is_empty) {
+            return invalid("client_id: must not be empty, since the broker keeps messages under it");
+        }
+        if self.password.is_some() && self.username.is_none() {
+            return invalid("password: needs a username");
+        }
+        if !self.url.tls && self.tls != TlsConfig::default() {
+            return invalid("tls: is for a broker at mqtts://");
+        }
+        if self.tls.cert_file.is_some() != self.tls.key_file.is_some() {
+            return invalid("tls: cert_file and key_file need each other");
+        }
+        if self.tls.cert_file.is_some() && self.tls.ca_file.is_none() {
+            return invalid("tls: a client certificate needs ca_file too");
+        }
+        if self.in_flight == 0 {
+            return invalid("in_flight: must be more than 0");
+        }
+        if !(1..=u64::from(u16::MAX)).contains(&self.keep_alive.as_secs()) {
+            return invalid("keep_alive: is from 1 to 65535 seconds");
+        }
+        Ok(())
+    }
+}
+
+/// Where an MQTT broker is.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct BrokerUrl {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) tls: bool,
+}
+
+impl FromStr for BrokerUrl {
+    type Err = String;
+
+    /// The errors don't quote the text: it may have a password in it.
+    fn from_str(text: &str) -> Result<Self, String> {
+        const FORM: &str = "a broker is mqtt://host:port or mqtts://host:port";
+        let (tls, rest, default) = match text.split_once("://") {
+            Some(("mqtt", rest)) => (false, rest, 1883),
+            Some(("mqtts", rest)) => (true, rest, 8883),
+            _ => return Err(FORM.into()),
+        };
+        let address = rest.strip_suffix('/').unwrap_or(rest);
+        if address.contains('@') {
+            return Err(format!("{FORM}; the name and the password are username and password"));
+        }
+        // An IPv6 address has colons of its own, in brackets.
+        let (host, port) = match address.rsplit_once(':') {
+            Some((host, port)) if !port.ends_with(']') => (host, port.parse().map_err(|_| FORM)?),
+            _ => (address, default),
+        };
+        let bracketed = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+        let host = bracketed.unwrap_or(host);
+        if host.is_empty() || host.contains(['/', '?', '#', '[', ']']) || (bracketed.is_none() && host.contains(':')) {
+            return Err(FORM.into());
+        }
+        Ok(Self { host: host.into(), port, tls })
+    }
+}
+
+impl TryFrom<String> for BrokerUrl {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        text.parse()
+    }
+}
+
+/// Certificates for a TLS connection, as PEM files.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// The authorities to trust, instead of the system's.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// The client's certificate, with the ones between it and its authority.
+    #[serde(default)]
+    pub cert_file: Option<PathBuf>,
+    /// The certificate's private key.
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
+}
+
+/// When a message is acknowledged to where it came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ack {
+    /// Once its rows are committed, so that a crash loses nothing.
+    #[default]
+    Committed,
+    /// Once the pipeline has it in memory. A crash loses what isn't committed yet.
+    Received,
+}
+
 /// What a message holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -394,7 +565,7 @@ pub enum MessageFormat {
     Raw,
 }
 
-#[cfg(feature = "kinesis")]
+#[cfg(any(feature = "kinesis", feature = "_broker"))]
 impl MessageFormat {
     pub(crate) fn payload(self, message: bytes::Bytes, decode: &DecodeConfig) -> Payload {
         match self {
@@ -1139,6 +1310,43 @@ limits: {max_held_bytes: 134217728}
             assert!(error.contains(named) && error.contains("web"), "{more}: {error}");
         }
         assert!(http(", ack_timeout: 11s").is_ok());
+    }
+
+    #[test]
+    fn mqtt_inputs_name_a_broker_and_topics() {
+        let mqtt = |more: &str| {
+            let input = format!("inputs: [{{type: mqtt, name: sensors, {more}}}]");
+            Config::from_yaml_with(&format!("name: p\noutputs: {{table: {{name: iot.r}}}}\n{input}"), vars)
+        };
+        let config = mqtt("url: 'mqtt://broker', topics: ['a/{device}/#'], username: u, password: s3cr3t").unwrap();
+        assert!(!format!("{config:?}").contains("s3cr3t"));
+        let broker = |url: &str| url.parse::<BrokerUrl>().map(|b| (b.host, b.port, b.tls));
+        assert_eq!(broker("mqtt://broker").unwrap(), ("broker".into(), 1883, false));
+        assert_eq!(broker("mqtts://b.example.com/").unwrap(), ("b.example.com".into(), 8883, true));
+        assert_eq!(broker("mqtt://[::1]").unwrap(), ("::1".into(), 1883, false));
+        assert_eq!(broker("mqtts://[::1]:99").unwrap(), ("::1".into(), 99, true));
+        for url in
+            ["broker:1883", "http://broker", "mqtt://", "mqtt://:1883", "mqtt://b:port", "mqtt://::1", "mqtt://b/t"]
+        {
+            assert!(broker(url).is_err(), "{url}");
+        }
+        let topics = "topics: ['a/+']";
+        for (more, named) in [
+            (format!("url: 'mqtt://u:s3cr3t@broker', {topics}"), "username and password"),
+            ("url: 'mqtt://broker', topics: []".into(), "topics"),
+            ("url: 'mqtt://broker', topics: ['a/#/b']".into(), "a/#/b"),
+            (format!("url: 'mqtt://broker', {topics}, client_id: ''"), "client_id"),
+            (format!("url: 'mqtt://broker', {topics}, password: s3cr3t"), "username"),
+            (format!("url: 'mqtt://broker', {topics}, tls: {{ca_file: ca.pem}}"), "mqtts://"),
+            (format!("url: 'mqtts://broker', {topics}, tls: {{ca_file: ca.pem, cert_file: c.pem}}"), "key_file"),
+            (format!("url: 'mqtt://broker', {topics}, in_flight: 0"), "in_flight"),
+            (format!("url: 'mqtt://broker', {topics}, keep_alive: 1d"), "keep_alive"),
+        ] {
+            let error = mqtt(&more).unwrap_err();
+            let source = std::error::Error::source(&error).map_or_default(ToString::to_string);
+            let message = format!("{error}: {source}");
+            assert!(message.contains(named) && !message.contains("s3cr3t"), "{more}: {message}");
+        }
     }
 
     #[test]
