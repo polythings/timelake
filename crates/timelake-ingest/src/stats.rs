@@ -30,8 +30,12 @@ pub struct Stats {
     pub rejected: u64,
     /// Lines of line protocol left out, since `unknown_fields: ignore` leaves out all of their fields.
     pub ignored: u64,
-    /// Batches that were in the table already.
+    /// Batches that were in the table already. One that comes again while the first is still in the pipeline waits for
+    /// the same commit, and isn't counted.
     pub duplicates: u64,
+    /// Batches that weren't stored since the table's schema had changed, and that have to be read again
+    /// ([`WaitError::SchemaChanged`](crate::WaitError::SchemaChanged)). A stream's reader does that by itself.
+    pub returned: u64,
     /// Commits of rows to the output table.
     pub commits: u64,
     /// Attempts to make them: more than there are commits if other writers committed first. Those of an append that
@@ -175,6 +179,7 @@ pub(crate) struct Counters {
     pub rejected: AtomicU64,
     pub ignored: AtomicU64,
     pub duplicates: AtomicU64,
+    pub returned: AtomicU64,
     pub commits: AtomicU64,
     pub attempts: AtomicU64,
     pub decoding: Timer,
@@ -285,6 +290,7 @@ impl Counters {
             rejected: get(&self.rejected),
             ignored: get(&self.ignored),
             duplicates: get(&self.duplicates),
+            returned: get(&self.returned),
             commits: get(&self.commits),
             attempts: get(&self.attempts),
             spent: Spent {

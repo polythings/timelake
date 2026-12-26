@@ -107,6 +107,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timelake-ingest` acknowledges a batch once it is committed, and merges small files after that. The next batches are
   committed meanwhile, until a table is `limits.max_commits_behind` (16) commits behind
   ([docs](https://timelake.dev/docs/ingestion#compaction-after-a-commit)).
+- `timelake-ingest` goes on when another program drops a column, or changes its type, while batches are on their way
+  ([docs](https://timelake.dev/docs/ingestion#when-the-table-changes)). A batch that doesn't fit the table any more is
+  read again: from the stream, or its sender gets 503 (`WaitError::SchemaChanged` in Rust) and sends it again.
 - `timelake-ingest` counts the time that each step of its batches takes, as `timelake_ingest_seconds_total` with a
   `step` (decode, write, commit, wait, maintain, and failed) and `Stats::spent`, and the tries that its commits needed
   ([docs](https://timelake.dev/docs/ingestion#as-a-service)).
