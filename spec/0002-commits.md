@@ -214,6 +214,8 @@ knows which row belongs to which batch.
   own, `metadata/batch-ids-<uuid>.parquet`, which the summary names (`timelake.batch-ids`): hundreds of IDs in a summary
   would be in the metadata file, and so in every reader's way, for as long as the snapshot is kept. The file goes out
   with the data, so an append with several IDs makes one request more than one with one, and none one after another.
+  A commit of several appends always has the file if it has IDs, with the columns `first_file` and `files`, and a single
+  ID is then in both places ("Which rows are whose", below).
 - **After expiry.** An expiry moves the IDs of the snapshots that go to the table's record, a file that a table property
   names (`timelake.batch-id-record`), in the same commit. It keeps an ID for `batch-id-retention` (7 days) after its
   commit, `max-batch-ids` (100,000) at most, and 4 MB of IDs at most: every process that appends with IDs reads it once
@@ -497,6 +499,7 @@ bytes, and the version, snapshot, and attempts of the commit.
 - **The summary** has the ids of all batches (in one file, if they are several) and the properties of all, so
   `find_batches` finds each. `timelake.appends` is the number of appends, if they are several.
 - **Which rows are whose** is in the file with the ids, which a commit of several appends has also for a single id (#714).
+  That id is in the summary as well, since Timelake 0.7.0 and older look only there.
   For each batch it says where its data files are among those that the commit added (`first_file`, `files`): the manifest
   has them in the order of the appends. So `rows_of_batch` reads only the files of the batch's own append, after one
   request for this file. It returns nothing if the append itself had several batches, or if the file doesn't say.

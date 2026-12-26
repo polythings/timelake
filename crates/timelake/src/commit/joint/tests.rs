@@ -195,7 +195,7 @@ async fn the_rows_of_a_batch_are_told_from_those_of_other_appends() {
     }
 }
 
-/// It needn't be the first one.
+/// It needn't be the first one. Its id is also where 0.7.0 looks for it: in the summary.
 #[tokio::test]
 async fn the_only_batch_of_a_commit_can_be_of_any_append() {
     let mut line = Line::new(opts()).await;
@@ -203,7 +203,12 @@ async fn the_only_batch_of_a_commit_can_be_of_any_append() {
     line.row(2, batch_id("a")).await;
     line.row(3, no_maintenance()).await;
     let (store, _) = line.go().await;
-    assert_eq!(devices_of(&newest(&store).await, "a").await, Some(vec![2]));
+    let table = newest(&store).await;
+    let summary = &table.metadata().current_snapshot().unwrap().summary().additional_properties;
+    assert_eq!((summary[APPENDS].as_str(), summary[summary::BATCH_ID].as_str()), ("3", "a"));
+    assert!(summary.contains_key(summary::BATCH_IDS));
+    assert_eq!(devices_of(&table, "a").await, Some(vec![2]));
+    assert!(table.append(&[batch(&[row(2)])], batch_id("a")).await.unwrap().1.commit.duplicate);
 }
 
 /// An append that doesn't go with those before it has the next turn, and those behind it wait for that one: none

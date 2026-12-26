@@ -6975,3 +6975,48 @@ async fn files_sorted_by_a_column_with_the_name_of_the_key_are_sorted_first() {
         assert_eq!(writer.compact(&dir).await, (0, 0), "{writer:?}: also those that it appends");
     }
 }
+
+/// Several appends of the engine share a commit, and `ids` of them have a batch id. The writer of the TypeScript client
+/// finds each, whose file also says which data files are whose. And it writes a batch that isn't there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shared_writer_knows_the_batches_of_a_commit_of_several_appends() {
+    for ids in [1, 4] {
+        let (_dir, lake) = temp_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let mut round = 0;
+        // Which appends wait for the same turn is up to chance.
+        let (table, batches) = loop {
+            let id = |n: i64| (n < ids).then(|| format!("{round}-{n}"));
+            let appends = (0..8).map(|n| {
+                let (t, options) = (t.clone(), AppendOptions { batch_id: id(n), ..no_maintenance() });
+                tokio::spawn(async move { t.append(&[batch(T0 + n, 1, 1, 1, |_, _| 1.0)], options).await })
+            });
+            for append in futures::future::join_all(appends).await {
+                append.unwrap().unwrap();
+            }
+            let batches: Vec<_> = (0..ids).filter_map(id).collect();
+            let table = lake.table("iot.r").await.unwrap();
+            let shared = table.metadata().snapshots().any(|snapshot| {
+                let summary = &snapshot.summary().additional_properties;
+                let in_file = summary.contains_key(summary::BATCH_IDS);
+                in_file
+                    && summary.contains_key("timelake.appends")
+                    && summary.contains_key(summary::BATCH_ID) == (ids == 1)
+            });
+            if shared {
+                break (table, batches);
+            }
+            round += 1;
+            assert!(round < 200, "no commit of several appends");
+        };
+        let host = EngineHost::new(&lake);
+        let mut state = TableState::load(&&host, table.location()).await.unwrap();
+        for (id, known) in batches.iter().map(|id| (id.as_str(), true)).chain([("another", false)]) {
+            let options = SharedAppend { batch_id: Some(id.into()), ..shared_no_maintenance() };
+            let rows = [batch(T0 + 100, 1, 1, 1, |_, _| 1.0)];
+            let (next, report) = append(&&host, state, &rows, &options).await.unwrap();
+            assert_eq!(report.commit.duplicate, known, "{id}");
+            state = next;
+        }
+    }
+}

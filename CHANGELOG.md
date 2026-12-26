@@ -121,7 +121,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `Table::find_batches` in Rust says which of several batch ids a table has, and in which append each came.
   `Table::rows_of_append` returns the rows that an append wrote, as long as the table has its snapshot, and
   `Table::rows_of_batch` those of one batch, or nothing if the snapshot is gone or the append has rows of other batches.
-  If several appends share a commit, `rows_of_batch` still finds the rows of each (#714), and `rows_of_append` returns none.
+  If several appends share a commit, `rows_of_batch` still finds the rows of each (#714): the file with the commit's batch
+  ids now says which data files are whose, and is also written if the commit has a single id. `rows_of_append` returns none.
+  A writer with Timelake 0.7.0 or older doesn't find the ids of a commit that has several, and stores a repeated batch
+  twice: update every process that writes to the table.
 - The rules of `timelake-ingest` can change while it runs. Named rule sets, stored in `_timelake/` of the lake, hold rules,
   settings, known series, and retired ones; the library, `timelake-ingest rules`, and HTTP with a token replace one in a single
   step or change a part of it. A setting gives some series or groups other limits, another severity, or `params` of their

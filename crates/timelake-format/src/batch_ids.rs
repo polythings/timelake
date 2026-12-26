@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int64Type, TimestampMillisecondType};
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
+use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
 use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -191,7 +191,8 @@ impl Named {
     }
 
     /// For a commit of several appends, whose `batches` are in the data files at the places `files`, as
-    /// [`encode_with_files`] has them. The ids are always in a file.
+    /// [`encode_with_files`] has them. The ids are always in a file. A single one is in the summary, too: Timelake 0.7.0
+    /// and older look only there.
     pub fn of_several(
         batches: &[BatchId],
         files: Vec<Option<Range<usize>>>,
@@ -201,6 +202,9 @@ impl Named {
         let mut properties: Vec<_> = numbers(batches).collect();
         if batches.is_empty() {
             return Ok(Self { properties, file: None });
+        }
+        if let [batch] = batches {
+            properties.push((summary::BATCH_ID.into(), batch.id.clone()));
         }
         let uri = batch_ids_uri(location, unique);
         properties.push((summary::BATCH_IDS.into(), uri.clone()));
