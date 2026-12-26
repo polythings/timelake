@@ -13,7 +13,7 @@ issues: [19, 57, 119, 120, 288, 290, 361, 366, 481, 555, 618]
 
 **In progress** · updated 2026-12-26 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 4](0004-table-contract.md), [spec 7](0007-table-head.md), [spec 12](0012-late-data-and-dedup.md), [spec 19](0019-compaction.md), [spec 21](0021-reader.md)
-· decision records: [The last-value index is one Parquet file, written anew by every append](decisions/0003-last-value-index-per-append.md), [The newest row of some series comes from the last-value index](decisions/0048-newest-row-from-the-index.md)
+· decision records: [The last-value index is one Parquet file, written anew by every append](decisions/0003-last-value-index-per-append.md), [The newest row of some series comes from the last-value index](decisions/0063-newest-row-from-the-index.md)
 
 ## Summary
 

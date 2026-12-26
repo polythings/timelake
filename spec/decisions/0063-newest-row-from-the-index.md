@@ -1,5 +1,5 @@
 ---
-number: 48
+number: 63
 title: The newest row of some series comes from the last-value index
 status: accepted
 decided: 2026-12-26
@@ -9,7 +9,7 @@ specs: [6]
 issues: [618]
 ---
 
-# 48. The newest row of some series comes from the last-value index
+# 63. The newest row of some series comes from the last-value index
 
 **Accepted** · decided 2026-12-26 · confidence: high · raw data: in the repository · specs: [6](../0006-last-value-index.md)
 
