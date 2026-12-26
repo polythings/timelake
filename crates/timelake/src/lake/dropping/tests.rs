@@ -15,6 +15,8 @@ use crate::testing::commits::{
 use crate::testing::{Cut, FaultyStore, Held, Op, faulty_lake, opts, reopen, reopen_hint_lookup, schema, waits};
 use crate::{MaintainOptions, Table, TableOptions};
 
+mod staged;
+
 const LOCATION: &str = "memory://test/wh/iot/r";
 
 /// The marker at version `version`, if the file there is one.
@@ -369,7 +371,8 @@ async fn taken_back(store: &Arc<FaultyStore>, table: &Table) -> Vec<i32> {
     let versions = versions(&copy).await;
     let mut last = None;
     for &version in &versions {
-        if marker(&copy, version).await.is_some_and(|m| m.files_kept && m.table_uuid == Some(uuid(table))) {
+        let ours = |m: Dropped| m.files_kept && m.table_uuid == Some(uuid(table)) && m.reserved_for.is_none();
+        if marker(&copy, version).await.is_some_and(ours) {
             last = Some(version - 1);
         }
     }
@@ -381,13 +384,16 @@ async fn taken_back(store: &Arc<FaultyStore>, table: &Table) -> Vec<i32> {
 }
 
 /// What another process does while a writer stands still: appends row 50 to the table, or doesn't, drops it without its
-/// files, and creates the next one, or doesn't.
-async fn drop_beside(store: &Arc<FaultyStore>, appends: bool, creates: bool) {
+/// files, reserves the place for another engine's table, or doesn't, and creates the next one, or doesn't.
+async fn drop_beside(store: &Arc<FaultyStore>, appends: bool, reserves: bool, creates: bool) {
     let other = reopen(store);
     if appends {
         append(&other.table("iot.r").await.unwrap(), 50).await.unwrap();
     }
     other.drop_table_keeping_files("iot.r").await.unwrap();
+    if reserves {
+        other.reserve_table(&"iot.r".parse().unwrap(), uuid::Uuid::from_u128(7)).await.unwrap();
+    }
     if creates {
         table_with(&other, opts(), 200..202).await;
     }
@@ -410,10 +416,11 @@ async fn a_writer_leaves_what_a_drop_keeps() {
     copy.cut(None);
     append(&table, 3).await.unwrap();
     crate::flush().await;
-    let (requests, mut kept, mut lost) = (copy.requests(), [0; 4], [0; 4]);
-    for (request, case) in (1..=requests).flat_map(|request| (0..4).map(move |case| (request, case))) {
-        let (appends, creates) = (case & 1 == 1, case & 2 == 2);
-        let what = format!("request {request} of {requests}, another appends: {appends}, creates: {creates}");
+    let (requests, mut kept, mut lost) = (copy.requests(), [0; 8], [0; 8]);
+    for (request, case) in (1..=requests).flat_map(|request| (0..8).map(move |case| (request, case))) {
+        let (appends, creates, reserves) = (case & 1 == 1, case & 2 == 2, case & 4 == 4);
+        let what = format!("appends: {appends}, reserves: {reserves}, creates: {creates}");
+        let what = format!("request {request} of {requests}, another one {what}");
         let store = before.fork();
         let table = reopen(&store).table("iot.r").await.unwrap();
         crate::flush().await; // what the case before writes in the background
@@ -421,7 +428,7 @@ async fn a_writer_leaves_what_a_drop_keeps() {
         let (appended, dropped) = tokio::join!(append(&table, 3), async {
             let drops = can_drop_beside(&mut held).await;
             if drops {
-                drop_beside(&store, appends, creates).await;
+                drop_beside(&store, appends, reserves, creates).await;
             }
             held.release();
             drops
@@ -479,7 +486,7 @@ async fn a_compaction_leaves_what_a_drop_keeps() {
         let (compacted, dropped) = tokio::join!(compact(&table), async {
             let drops = can_drop_beside(&mut held).await;
             if drops {
-                drop_beside(&store, appends, creates).await;
+                drop_beside(&store, appends, false, creates).await;
             }
             held.release();
             drops
@@ -513,7 +520,7 @@ async fn a_create_leaves_what_a_drop_keeps() {
         let (_, kept) = tokio::join!(lake.create_table("iot.r", &schema, options), async {
             let mut kept = BTreeMap::new();
             if can_drop_beside(&mut held).await && reopen(&store).table("iot.r").await.is_ok() {
-                drop_beside(&store, true, creates).await;
+                drop_beside(&store, true, false, creates).await;
                 kept = contents(&store).await;
             }
             held.release();
@@ -754,6 +761,82 @@ async fn the_files_of_a_pipeline_are_dropped_with_the_table() {
     assert_eq!(files(&store).await, [""; 0]);
 }
 
+/// Another engine is about to create the table, and writes its files first. There is no table yet, and the files aren't
+/// another program's: a table can be created beside them, and a drop deletes them.
+#[tokio::test]
+async fn files_at_a_reserved_place_are_a_tables() {
+    let (name, id) = (crate::TableName::try_from("iot.r").unwrap(), uuid::Uuid::now_v7());
+    for created in [false, true] {
+        let (lake, store) = faulty_lake();
+        lake.reserve_table(&name, id).await.unwrap();
+        // Asked again, it has nothing to do.
+        lake.reserve_table(&name, id).await.unwrap();
+        assert_eq!(files(&store).await, ["metadata/v1.metadata.json"]);
+        nothing_there(&store).await;
+        let loaded = reopen(&store).table("iot.r").await.unwrap_err().to_string();
+        assert!(loaded.contains("iot.r: there is no table"), "{loaded}");
+        let left = put_files(&store, &["data/readings.parquet"]).await;
+        assert!(matches!(lake.drop_table_keeping_files("iot.r").await, Err(Error::NotFound(_))));
+        assert!(files(&store).await.contains(&left[0]));
+        if created {
+            assert_eq!(table_with(&lake, opts(), 0..2).await.version(), 4);
+            assert_eq!(devices(&store).await, rows(0..2));
+            crate::flush().await;
+        }
+        assert!(lake.drop_table("iot.r").await.unwrap());
+        assert_eq!(files(&store).await.len(), 2, "{created}: {:?}", files(&store).await);
+        nothing_there(&store).await;
+    }
+}
+
+/// Neither a table nor another program's files are in a reserved place, whoever is there first.
+#[tokio::test]
+async fn a_place_that_is_taken_isnt_reserved() {
+    let (name, id) = (crate::TableName::try_from("iot.r").unwrap(), uuid::Uuid::now_v7());
+    let (lake, store) = faulty_lake();
+    let foreign = put_files(&store, &["data/readings.parquet"]).await;
+    let refused = lake.reserve_table(&name, id).await.unwrap_err().to_string();
+    assert!(refused.contains("another program's files are where the table would be"), "{refused}");
+    assert_eq!(files(&store).await, foreign);
+
+    let (lake, store) = faulty_lake();
+    let mut put = store.hold(Op::Put, "/v1.metadata.json");
+    let other = async {
+        put.arrived().await;
+        let table = table_with(&reopen(&store), opts(), 0..2).await;
+        put.release();
+        table
+    };
+    let (reserved, table) = tokio::join!(lake.reserve_table(&name, id), other);
+    assert!(matches!(reserved, Err(Error::AlreadyExists(_))), "{reserved:?}");
+    there(&store, &table, "the table came first").await;
+
+    let (lake, store) = faulty_lake();
+    let mut put = store.hold(Op::Put, "/v1.metadata.json");
+    let other = async {
+        put.arrived().await;
+        reopen(&store).reserve_table(&name, id).await.unwrap();
+        put.release();
+    };
+    let (table, ()) = tokio::join!(table_with(&lake, opts(), 0..2), other);
+    assert_eq!(table.version(), 4);
+    crate::flush().await;
+    there(&store, &table, "the reservation came first").await;
+}
+
+/// The table is there. Taken for a create that failed, the files of its first snapshot would be deleted.
+#[tokio::test]
+async fn a_create_without_its_hint_isnt_one_that_failed() {
+    let (lake, store) = faulty_lake();
+    store.fail(Op::Put, "version-hint.text");
+    let created = lake.create_table("iot.r", &schema(), opts()).await;
+    assert!(matches!(created, Err(Error::CommitUnknown(_))), "{created:?}");
+    store.heal();
+    let again = reopen(&store).create_table("iot.r", &schema(), opts()).await;
+    assert!(matches!(again, Err(Error::AlreadyExists(_))), "{again:?}");
+    assert_eq!(hint(&store).await, 1);
+}
+
 /// The files that a file manager leaves say nothing about a directory.
 #[tokio::test]
 async fn hidden_files_are_in_nobodys_way() {
@@ -842,7 +925,9 @@ async fn a_put_below_the_marker_is_no_commit() {
             let case = format!("created again: {created_again}, {behind} versions behind");
             let (lake, store) = faulty_lake();
             let mut t = table_with(&lake, opts(), 0..3).await;
-            let held = t.clone();
+            crate::flush().await;
+            // In another process: this one would go on from the newest version that it has made.
+            let held = reopen(&store).table("iot.r").await.unwrap();
             for i in 3..3 + behind {
                 t = append(&t, i).await.unwrap();
             }

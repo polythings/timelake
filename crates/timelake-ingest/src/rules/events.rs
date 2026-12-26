@@ -5,17 +5,21 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use timelake::arrow::array::{
-    ArrayRef, AsArray, Float64Array, RecordBatch, StringArray, TimestampMicrosecondArray, UInt64Array,
+    ArrayRef, AsArray, Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
 };
-use timelake::arrow::compute::take;
 use timelake::arrow::datatypes::{Field, FieldRef, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
 use timelake::{Lake, TableName, TableOptions};
 use uuid::Uuid;
 
+use super::check::{Change, Reason};
 use super::journal::EventLog;
-use super::located::Located;
-use crate::config::{FlatlineRule, MissingRule, RangeRule, RateRule, RuleConfig, RuleKind, SqlRule};
+use super::located::{values_of, widest};
+use super::state::Whole;
+use super::telling::Told;
+use crate::config::{
+    ExpectedRule, FlatlineRule, MissingRule, RangeRule, RateRule, RuleConfig, RuleKind, SqlRule, TooOftenRule,
+};
 use crate::destination::AppendError;
 use crate::error::Result;
 use crate::side_table::{Needs, SideTable};
@@ -23,32 +27,32 @@ use crate::side_table::{Needs, SideTable};
 /// The columns before those of the series key. A column of the series key that has the name of one
 /// of these, or of those after it, gets `series_` in front, or more of them if that is taken as well.
 const FIRST: &str = "time:timestamptz, rule:string, state:string";
-/// The columns after the series key's.
-const LAST: &str = "since:timestamptz, value:double, severity:string, message:string, id:string, incident:string, \
-                    pipeline:string, source:string";
+/// The columns after the series key's. Those that nothing fills yet are here too, since a table can't get more of them.
+const LAST: &str = "since:timestamptz, until:timestamptz, rows:long, periods:long, value:double, reason:string, \
+                    severity:string, message:string, target:string, params:string, id:string, incident:string, \
+                    pipeline:string, source:string, setting:string, part:string, seq:long";
+/// Those of them that an event can be without.
+const OPTIONAL: [&str; 6] = ["rows", "value", "severity", "target", "params", "setting"];
 
 /// What the ids of events are made in: a UUID of version 5 needs a namespace.
-const NAMESPACE: Uuid = Uuid::from_u128(0x5f0c_8f0e_3b0d_5c39_9a55_6d2b_71c4_e8a1);
+pub(super) const NAMESPACE: Uuid = Uuid::from_u128(0x5f0c_8f0e_3b0d_5c39_9a55_6d2b_71c4_e8a1);
 
-/// An incident that begins or ends.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// What a rule says about a series or group.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Event {
     /// The rule's position in the configuration.
     pub rule: usize,
-    /// The series' position among those that were looked at.
-    pub series: usize,
-    pub raised: bool,
-    /// The time of the row that showed it (µs).
-    pub time: i64,
-    /// When the condition began to hold (µs).
-    pub since: i64,
-    pub value: Option<f64>,
+    /// The name of the series or group.
+    pub name: Arc<str>,
+    pub told: Told,
 }
 
 #[derive(Debug)]
 pub(super) struct Events {
     table: Arc<SideTable>,
     schema: SchemaRef,
+    /// The columns of the series key with the names they have in the source, and the types they have here.
+    keys: SchemaRef,
     pipeline: String,
     source: String,
     rules: Vec<RuleConfig>,
@@ -75,8 +79,10 @@ impl Events {
                     name.insert_str(0, "series_");
                 }
             }
-            Arc::new(Field::new(name, key.data_type().clone(), true))
+            Arc::new(Field::new(name, widest(key.data_type()), true))
         };
+        let of_source = keys.iter().map(|key| Field::new(key.name(), widest(key.data_type()), true));
+        let of_source = Arc::new(Schema::new(of_source.collect::<Vec<_>>()));
         let keys: Vec<FieldRef> = keys.iter().map(key).collect();
         let names = || keys.iter().map(|key| key.name().clone());
         let texts = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
@@ -85,10 +91,10 @@ impl Events {
         let needs = Needs {
             key: "outputs.events.table",
             schema: schema.clone(),
-            optional: texts(&["value", "severity"]).into_iter().chain(names()).collect(),
+            optional: texts(&OPTIONAL).into_iter().chain(names()).collect(),
             options: TableOptions {
                 time_column: Some("time".into()),
-                series_key: texts(&["pipeline", "source", "rule"])
+                series_key: texts(&["pipeline", "source", "rule", "setting"])
                     .into_iter()
                     .chain(names())
                     .chain(["state".into()])
@@ -102,7 +108,14 @@ impl Events {
             dedup: "an event written again would be in it twice, or would replace another one",
         };
         let table = Arc::new(SideTable::new(lake, name, needs));
-        Ok(Self { table, schema, pipeline: pipeline.into(), source: source.to_string(), rules: rules.to_vec() })
+        Ok(Self {
+            table,
+            schema,
+            keys: of_source,
+            pipeline: pipeline.into(),
+            source: source.to_string(),
+            rules: rules.to_vec(),
+        })
     }
 
     /// Creates the table if it isn't there, and errs if it can't take the events. Not only when there is one:
@@ -118,25 +131,36 @@ impl Events {
 
     /// The id of each event, and that of its incident. They depend only on what the event is about,
     /// so one that is found again has the same ids.
-    fn ids(&self, series: &Located, events: &[Event]) -> Vec<(Uuid, Uuid)> {
-        let id = |event: &Event| {
-            let (rule, series) = (&self.rules[event.rule].name, &*series.names[event.series]);
-            let about = serde_json::json!([self.pipeline, self.source, rule, series, event.since]);
+    fn ids(&self, events: &[Event]) -> Vec<(Uuid, Uuid)> {
+        let id = |Event { rule, name, told }: &Event| {
+            // Settings for a series don't exist yet.
+            let setting = None::<&str>;
+            // Not `since`: rows of a group can have the same time, and more than one incident with it.
+            let at = told.raised_at;
+            let about = serde_json::json!([self.pipeline, self.source, self.rules[*rule].name, setting, name, at]);
             let incident = Uuid::new_v5(&NAMESPACE, about.to_string().as_bytes());
-            (Uuid::new_v5(&incident, state(event).as_bytes()), incident)
+            (Uuid::new_v5(&incident, state(told).as_bytes()), incident)
         };
         events.iter().map(id).collect()
     }
 
-    /// The table's rows for `events` about `series`, without the insertion time that the engine adds.
-    pub(super) fn rows(&self, series: &Located, events: &[Event]) -> Result<Vec<RecordBatch>, ArrowError> {
+    /// The table's rows for `events`, in the order of their times, without the insertion time that the engine adds.
+    /// They come from `part` of the source, and are counted in its state.
+    pub(super) fn rows(
+        &self,
+        part: &str,
+        mut events: Vec<Event>,
+        whole: &mut Whole,
+    ) -> Result<Vec<RecordBatch>, ArrowError> {
         if events.is_empty() {
             return Ok(vec![]);
         }
-        let ids = self.ids(series, events);
+        let place = |event: &Event| (event.told.change.time, event.rule, event.name.clone());
+        events.sort_by_cached_key(place);
+        let ids = self.ids(&events);
         let timestamp = self.schema.field(0).data_type();
-        let time = |f: fn(&Event) -> i64| -> ArrayRef {
-            let times = TimestampMicrosecondArray::from_iter_values(events.iter().map(f));
+        let time = |f: fn(&Change) -> i64| -> ArrayRef {
+            let times = TimestampMicrosecondArray::from_iter_values(events.iter().map(|e| f(&e.told.change)));
             Arc::new(times.with_data_type(timestamp.clone()))
         };
         let text = |f: &dyn Fn(&Event) -> Option<String>| -> ArrayRef {
@@ -145,21 +169,33 @@ impl Events {
         let id = |f: fn(&(Uuid, Uuid)) -> Uuid| -> ArrayRef {
             Arc::new(StringArray::from_iter_values(ids.iter().map(|both| f(both).to_string())))
         };
-        let mut columns =
-            vec![time(|e| e.time), text(&|e| Some(self.rules[e.rule].name.clone())), text(&|e| Some(state(e).into()))];
-        let positions = UInt64Array::from_iter_values(events.iter().map(|e| e.series as u64));
-        for key in &series.keys {
-            columns.push(take(key, &positions, None)?);
-        }
+        let number =
+            |f: fn(&Event) -> Option<i64>| -> ArrayRef { Arc::new(events.iter().map(f).collect::<Int64Array>()) };
+        let mut columns = vec![
+            time(|change| change.time),
+            text(&|e| Some(self.rules[e.rule].name.clone())),
+            text(&|e| Some(state(&e.told).into())),
+        ];
+        columns.extend(values_of(events.iter().map(|event| &*event.name), &self.keys)?);
+        let first = whole.number(events.len());
         columns.extend([
-            time(|e| e.since),
-            Arc::new(events.iter().map(|e| e.value).collect::<Float64Array>()),
+            time(|change| change.since),
+            time(|change| change.until),
+            number(|e| e.told.change.rows),
+            number(|e| Some(e.told.periods)),
+            Arc::new(events.iter().map(|e| e.told.value).collect::<Float64Array>()),
+            text(&|e| Some(e.told.change.reason.as_str().into())),
             text(&|e| self.rules[e.rule].severity.clone()),
-            text(&|e| Some(message(&self.rules[e.rule].kind, e))),
+            text(&|e| Some(message(&self.rules[e.rule].kind, &e.told))),
+            text(&|_| None),
+            text(&|_| None),
             id(|(id, _)| *id),
             id(|(_, incident)| *incident),
             text(&|_| Some(self.pipeline.clone())),
             text(&|_| Some(self.source.clone())),
+            text(&|_| None),
+            text(&|_| Some(part.into())),
+            Arc::new(Int64Array::from_iter_values((first..).take(events.len()))),
         ]);
         Ok(vec![RecordBatch::try_new(self.schema.clone(), columns)?])
     }
@@ -186,34 +222,70 @@ pub(super) fn batch_id(rows: &[RecordBatch]) -> Result<String, ArrowError> {
 }
 
 /// The value of the column `state`.
-fn state(event: &Event) -> &'static str {
-    if event.raised { "raised" } else { "cleared" }
+fn state(told: &Told) -> &'static str {
+    if told.change.raised { "raised" } else { "cleared" }
 }
 
 /// What happened, for people.
-fn message(kind: &RuleKind, event: &Event) -> String {
-    let value = event.value.unwrap_or(f64::NAN);
-    match (kind, event.raised) {
-        (RuleKind::Range(RangeRule { column, min: Some(min), .. }), true) if value < *min => {
+fn message(kind: &RuleKind, told: &Told) -> String {
+    let Told { change, value, periods, .. } = told;
+    let message = match (change.reason, change.raised) {
+        (Reason::Forgotten, _) => "forgotten: nothing is known of it any more".into(),
+        (_, true) => raised(kind, change.reason, value.unwrap_or(f64::NAN)),
+        // What cleared it isn't known any more.
+        (Reason::Delay, false) => "over since".into(),
+        (_, false) => cleared(kind, value.unwrap_or(f64::NAN)),
+    };
+    if *periods > 1 { format!("{message}; {periods} times since the last event") } else { message }
+}
+
+fn raised(kind: &RuleKind, reason: Reason, value: f64) -> String {
+    match kind {
+        RuleKind::Range(RangeRule { column, min: Some(min), .. }) if value < *min => {
             format!("{column} is {value}, under {min}")
         }
-        (RuleKind::Range(RangeRule { column, max, .. }), true) => {
+        RuleKind::Range(RangeRule { column, max, .. }) => {
             format!("{column} is {value}, over {}", max.unwrap_or(f64::INFINITY))
         }
-        (RuleKind::Range(RangeRule { column, .. }), false) => format!("{column} is {value}, back in its range"),
-        (RuleKind::RateOfChange(RateRule { column, max, per }), raised) => {
-            let by = if raised { "more" } else { "no more" };
-            format!("{column} is {value}, and changed by {by} than {max} per {}", span(*per))
+        RuleKind::RateOfChange(RateRule { column, max, per }) => {
+            format!("{column} is {value}, and changed by more than {max} per {}", span(*per))
         }
-        (RuleKind::Flatline(FlatlineRule { column, held_for, .. }), true) => {
+        RuleKind::Flatline(FlatlineRule { column, held_for, .. }) => {
             format!("{column} has been {value} for {}", span(*held_for))
         }
-        (RuleKind::Flatline(FlatlineRule { column, .. }), false) => format!("{column} changed to {value}"),
-        (RuleKind::MissingData(MissingRule { after, .. }), true) => format!("no new row for {}", span(*after)),
-        (RuleKind::MissingData(_), false) => "there is a new row".into(),
-        (RuleKind::Sql(SqlRule { when, .. }), true) => when.clone(),
-        (RuleKind::Sql(SqlRule { clear_when: Some(clear), .. }), false) => clear.clone(),
-        (RuleKind::Sql(SqlRule { when, clear_when: None, .. }), false) => format!("not true any more: {when}"),
+        RuleKind::MissingData(MissingRule { after, .. }) => format!("no new row for {}", span(*after)),
+        RuleKind::Sql(SqlRule { when, .. }) => when.clone(),
+        RuleKind::TooOften(TooOftenRule { when, count, within }) => {
+            let which = when.as_ref().map_or(String::new(), |when| format!(": {when}"));
+            format!("at least {count} rows within {}{which}", span(*within))
+        }
+        RuleKind::Expected(ExpectedRule { expect, abort: Some(abort), .. }) if reason == Reason::Aborted => {
+            format!("{abort}, and before that no row with {expect}")
+        }
+        // Which of the two it was isn't known any more.
+        RuleKind::Expected(ExpectedRule { expect, abort: Some(_), .. }) if reason == Reason::Delay => {
+            format!("no row with {expect}")
+        }
+        RuleKind::Expected(ExpectedRule { expect, within, .. }) => {
+            format!("no row within {} with {expect}", span(*within))
+        }
+    }
+}
+
+fn cleared(kind: &RuleKind, value: f64) -> String {
+    match kind {
+        RuleKind::Range(RangeRule { column, .. }) => format!("{column} is {value}, back in its range"),
+        RuleKind::RateOfChange(RateRule { column, max, per }) => {
+            format!("{column} is {value}, and changed by no more than {max} per {}", span(*per))
+        }
+        RuleKind::Flatline(FlatlineRule { column, .. }) => format!("{column} changed to {value}"),
+        RuleKind::MissingData(_) => "there is a new row".into(),
+        RuleKind::Sql(SqlRule { clear_when: Some(clear), .. }) => clear.clone(),
+        RuleKind::Sql(SqlRule { when, clear_when: None, .. }) => format!("not true any more: {when}"),
+        RuleKind::TooOften(TooOftenRule { count, within, .. }) => {
+            format!("fewer than {count} rows within {}", span(*within))
+        }
+        RuleKind::Expected(ExpectedRule { expect, .. }) => format!("there is a row with {expect}"),
     }
 }
 
@@ -233,7 +305,7 @@ mod tests {
     use std::collections::HashMap;
 
     use tempfile::TempDir;
-    use timelake::arrow::array::{Array, Int64Array};
+    use timelake::arrow::array::Array;
 
     use super::*;
 
@@ -249,46 +321,87 @@ mod tests {
     fn events(pipeline: &str, keys: &str) -> Events {
         let dir = TempDir::new().unwrap();
         let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
-        let rule = |name: &str| RuleConfig {
-            name: name.into(),
-            severity: None,
-            filter: None,
-            kind: RuleKind::Range(RangeRule {
-                column: "v".into(),
-                min: Some(0.0),
-                max: Some(80.0),
-                hysteresis: 0.0,
-                held_for: Duration::ZERO,
-            }),
-        };
+        let rules = "[{name: hot, range: {column: v, min: 0, max: 80}}, {name: hotter, range: {column: v, max: 90}}]";
+        let config = format!("name: p\noutputs: {{table: {{name: iot.r}}}}\nrules: {rules}");
+        let rules = crate::Config::from_yaml(&config).unwrap().rules;
         let (name, source) = ("iot.r_events".parse().unwrap(), "iot.r".parse().unwrap());
         let keys = timelake::parse_schema(keys).unwrap();
-        Events::new(lake, name, pipeline, &source, keys.fields(), &[rule("hot"), rule("hotter")]).unwrap()
+        Events::new(lake, name, pipeline, &source, keys.fields(), &rules).unwrap()
     }
 
-    fn series(names: &[&str], keys: Vec<ArrayRef>) -> Located {
-        Located { names: names.iter().map(|name| Arc::from(*name)).collect(), keys, ..Located::default() }
+    /// About the incident of `name` that began at `since`, and was raised 2 µs later if this is its end.
+    fn event(name: &str, raised: bool, time: i64, since: i64) -> Event {
+        let change = Change { raised, time, since, until: time + 1, rows: Some(4), reason: Reason::Rows };
+        Event {
+            rule: 0,
+            name: name.into(),
+            told: Told { change, value: Some(-2.0), periods: 1, raised_at: if raised { time } else { since + 2 } },
+        }
     }
 
     /// A consumer removes what it has seen by the id. So the two events of an incident have
     /// different ones, and an event that is found again has the one it had.
     #[test]
     fn only_the_same_event_has_the_same_id() {
-        let two = series(&["{\"a\":1}", "{\"a\":2}"], vec![]);
-        let event = Event { rule: 0, series: 0, raised: true, time: 5, since: 3, value: None };
-        let id = |events: &Events, series: &Located, event: Event| events.ids(series, &[event])[0];
         let p = events("p", "a:long");
-        let (raised, incident) = id(&p, &two, event);
-        let (cleared, same_incident) = id(&p, &two, Event { raised: false, time: 9, ..event });
+        let id = |events: &Events, event: &Event| events.ids(std::slice::from_ref(event))[0];
+        let first = event("one", true, 5, 3);
+        let (raised, incident) = id(&p, &first);
+        let (cleared, same_incident) = id(&p, &event("one", false, 9, 3));
         assert_eq!(incident, same_incident);
         assert_ne!(raised, cleared);
-        // Where the series stood among others doesn't matter.
-        let other_place = series(&["{\"a\":2}", "{\"a\":1}"], vec![]);
-        assert_eq!(id(&p, &other_place, Event { series: 1, ..event }), (raised, incident));
-        for other in [Event { rule: 1, ..event }, Event { series: 1, ..event }, Event { since: 4, ..event }] {
-            assert_ne!(id(&p, &two, other), (raised, incident), "{other:?}");
+        // What was counted doesn't matter, nor how it was noticed.
+        let mut again = first.clone();
+        (again.told.periods, again.told.change.rows, again.told.change.reason) = (2, None, Reason::Delay);
+        assert_eq!(id(&p, &again), (raised, incident));
+        for other in [Event { rule: 1, ..first.clone() }, event("two", true, 5, 3), event("one", true, 6, 3)] {
+            assert_ne!(id(&p, &other).1, incident, "{other:?}");
         }
-        assert_ne!(id(&events("q", "a:long"), &two, event), (raised, incident));
+        assert_ne!(id(&events("q", "a:long"), &first).1, incident);
+    }
+
+    /// Who reads the events of a part one after the other goes by the numbers.
+    #[test]
+    fn events_are_numbered_in_the_order_of_their_times() {
+        let (events, mut whole) = (events("p", "a:long"), Whole::default());
+        let first = whole.number(0);
+        let found = vec![event("{}", false, 9, 3), event("{}", true, 5, 3), event("{\"a\":1}", true, 5, 3)];
+        let rows = events.rows("part", found, &mut whole).unwrap();
+        let numbers =
+            |name: &str| rows[0][name].as_primitive::<timelake::arrow::datatypes::Int64Type>().values().to_vec();
+        assert_eq!(numbers("seq"), [first, first + 1, first + 2]);
+        assert_eq!(
+            rows[0]["state"].as_string::<i32>().iter().flatten().collect::<Vec<_>>(),
+            ["raised", "raised", "cleared"]
+        );
+        assert_eq!(rows[0]["part"].as_string::<i32>().value(0), "part");
+        assert_eq!(whole.number(0), first + 3);
+        assert_eq!(events.rows("part", vec![], &mut whole).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_message_says_what_happened() {
+        let kinds = [
+            "too_often: {when: a = 1, count: 3, within: 1m}",
+            "expected: {start: a = 1, expect: a = 2, abort: a = 3, within: 30s}",
+        ];
+        let kinds = kinds.map(|kind| {
+            let config = format!("name: p\noutputs: {{table: {{name: iot.r}}}}\nrules: [{{name: r, {kind}}}]");
+            crate::Config::from_yaml(&config).unwrap().rules.remove(0).kind
+        });
+        let text = |kind: usize, raised, reason, periods| {
+            let mut told = event("one", raised, 5, 3).told;
+            (told.change.reason, told.periods) = (reason, periods);
+            message(&kinds[kind], &told)
+        };
+        assert_eq!(text(0, true, Reason::Rows, 1), "at least 3 rows within 1m: a = 1");
+        assert_eq!(text(0, true, Reason::Delay, 7), "at least 3 rows within 1m: a = 1; 7 times since the last event");
+        assert_eq!(text(0, false, Reason::Overdue, 1), "fewer than 3 rows within 1m");
+        assert_eq!(text(1, true, Reason::Overdue, 1), "no row within 30s with a = 2");
+        assert_eq!(text(1, true, Reason::Aborted, 1), "a = 3, and before that no row with a = 2");
+        assert_eq!(text(1, true, Reason::Delay, 1), "no row with a = 2");
+        assert_eq!(text(1, false, Reason::Rows, 1), "there is a row with a = 2");
+        assert_eq!(text(1, false, Reason::Forgotten, 1), "forgotten: nothing is known of it any more");
     }
 
     /// A series key can have a column with the name of one that every event has.
@@ -297,11 +410,8 @@ mod tests {
         let events = events("p", "site:string, State:string, value:long");
         let names: Vec<_> = events.schema.fields().iter().map(|f| f.name().as_str()).collect();
         assert_eq!(names[..7], ["time", "rule", "state", "site", "series_State", "series_value", "since"]);
-        let text = |values: [Option<&str>; 2]| Arc::new(StringArray::from(values.to_vec())) as ArrayRef;
-        let numbers = Arc::new(Int64Array::from(vec![7, 8]));
-        let two = series(&["one", "two"], vec![text([Some("x"), None]), text([Some("on"), Some("off")]), numbers]);
-        let event = Event { rule: 0, series: 1, raised: true, time: 5, since: 3, value: Some(-2.0) };
-        let rows = events.rows(&two, &[event]).unwrap();
+        let found = event(r#"{"State":"off","value":8}"#, true, 5, 3);
+        let rows = events.rows("part", vec![found], &mut Whole::default()).unwrap();
         let column = |name: &str| rows[0].column_by_name(name).unwrap().clone();
         assert!(column("site").is_null(0));
         assert_eq!(column("series_State").as_string::<i32>().value(0), "off");
