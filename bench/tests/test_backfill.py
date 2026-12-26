@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import datetime as dt
+import sys
 from typing import TYPE_CHECKING
+
+import pytest
 
 from timebench import backfill
 from timebench.backfill import START, Appended, Case, Setup, Shape, Slice
@@ -49,6 +52,17 @@ def test_latencies_are_those_of_the_span() -> None:
     assert backfill.latencies(appends, 4.0, 5.0) == {"appends": 0}
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux can begin a peak anew")
+def test_the_peak_is_that_of_the_phase() -> None:
+    backfill.begin_peak()
+    before = backfill.peak_rss_mb()
+    block = bytearray(b"x") * 200_000_000
+    assert backfill.peak_rss_mb() - before > 150
+    del block
+    backfill.begin_peak()
+    assert backfill.peak_rss_mb() - before < 100
+
+
 def test_rows_written_again_are_split_by_cause() -> None:
     assert backfill.split(0, 10, 100) == {"total": 0, "loaded": 0, "beside": 0, "repeated": 0}
     assert backfill.split(60, 10, 100) == {"total": 60, "loaded": 10, "beside": 50, "repeated": 0}
@@ -66,3 +80,7 @@ def test_a_load_reaches_the_rollups(tmp_path: Path) -> None:
     lake = backfill.open_lake(setup.root)
     stored = lake.sql("SELECT sum(sum_value) AS s FROM plant.readings_1d WHERE machine = 'm0000-new'")
     assert abs(stored["s"][0].as_py() - sum(values.to_pylist())) < 1e-6
+    assert backfill.differences(setup.root) == dict.fromkeys(backfill.ROLLUPS, 0)
+    bucket = "SELECT machine, sensor, bucket, sum_value + 1 AS sum_value, n, low, high FROM plant.readings_1d LIMIT 1"
+    lake.table("plant.readings_1d").append(lake.sql(bucket))
+    assert backfill.differences(setup.root) == {"plant.readings_1h": 0, "plant.readings_1d": 1}

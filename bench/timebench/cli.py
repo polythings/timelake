@@ -322,7 +322,7 @@ def cmd_backfill(args: argparse.Namespace, config: BenchConfig) -> None:
     setup = backfill.Setup(root, shape, args.way, args.pace, settings, args.rollup_refresh, live)
     path = backfill.run(setup, {name: known[name] for name in chosen}, config)
     print(f"{path}\nThe tables are still at {root}")
-    if failed := [r["case"] for r in read_jsonl(path) if r["kind"] == "backfill" and not r.get("ok", "error" not in r)]:
+    if failed := [r.get("case", "values") for r in read_jsonl(path) if not r.get("ok", "error" not in r)]:
         sys.exit(f"failed, or a rollup differs from the table: {', '.join(failed)}")
 
 

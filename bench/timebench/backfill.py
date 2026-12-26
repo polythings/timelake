@@ -16,6 +16,7 @@ import resource
 import sys
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 import numpy as np
@@ -32,7 +33,6 @@ if TYPE_CHECKING:
     from multiprocessing.context import SpawnContext, SpawnProcess
     from multiprocessing.queues import Queue
     from multiprocessing.synchronize import Event
-    from pathlib import Path
 
     import timelake
     from timebench.config import BenchConfig
@@ -188,6 +188,7 @@ class Meter:
         """Runs a phase and adds what it took to what it returned. Its commits' last writes belong to it."""
         from timelake._timelake import flush_background_writes
 
+        begin_peak()
         before, started = self.lake.request_stats(), time.monotonic()
         out = work()
         flush_background_writes()
@@ -209,8 +210,18 @@ class Meter:
         self.phases[name] = out
 
 
+def begin_peak() -> None:
+    """Lets ``peak_rss_mb`` begin anew. Only Linux can: elsewhere, it goes on from the peak so far."""
+    if sys.platform == "linux":
+        Path("/proc/self/clear_refs").write_text("5")
+
+
 def peak_rss_mb() -> int:
-    """The most memory this process had, in MB."""
+    """The most memory this process had since ``begin_peak``, in MB."""
+    if sys.platform == "linux":
+        # Not from getrusage: a new process inherits the peak of the one that started it.
+        status = Path("/proc/self/status").read_text()
+        return round(int(status.split("VmHWM:")[1].split()[0]) * 1024 / 1e6)
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return round(peak / (1e6 if sys.platform == "darwin" else 1e3))
 
@@ -337,6 +348,24 @@ def check(root: str, case: Case) -> dict[str, int]:
     return {TABLE: count("count(*)", TABLE, "time")} | {name: count("sum(n)", name, "bucket") for name in ROLLUPS}
 
 
+def differences(root: str) -> dict[str, int]:
+    """How many buckets of each rollup differ from those computed anew from the table's rows, over all series.
+
+    Sums may differ by a billionth, since the order of adding differs. The live appends have to be over.
+    """
+    lake = open_lake(root)
+    lake.sql("SET timelake.rollup_routing = false")
+    refresh(lake)
+    out = {}
+    for name, width in ROLLUPS.items():
+        out[name] = lake.sql(f"""
+            SELECT count(*) AS n FROM ({buckets_of(width)}) a FULL JOIN {name} b
+            ON a.machine = b.machine AND a.sensor = b.sensor AND a.bucket = b.bucket
+            WHERE a.bucket IS NULL OR b.bucket IS NULL OR a.n <> b.n OR a.low <> b.low OR a.high <> b.high
+               OR abs(a.sum_value - b.sum_value) > 1e-9 * greatest(abs(a.sum_value), 1)""")["n"][0].as_py()
+    return out
+
+
 def run_case(setup: Setup, case: Case, results: Queue[Any]) -> None:
     """The process of a case."""
     end_with_parent()
@@ -420,6 +449,12 @@ def level_source(root: str, width: str) -> dict[str, object]:
     started = time.monotonic()
     lake.sql(f"SELECT count(*) AS buckets, sum(n) AS n FROM ({query})")
     return {"plan": plan, "plan_names": names, "query_s": round(time.monotonic() - started, 3)}
+
+
+def put_differences(root: str, results: Queue[Any]) -> None:
+    """The process that compares, so that its memory isn't in that of a case."""
+    end_with_parent()
+    results.put(differences(root))
 
 
 def live_files(table: timelake.Table) -> int:
@@ -552,6 +587,8 @@ def records(setup: Setup, chosen: dict[str, Case]) -> Iterator[dict[str, object]
             loaded[name] = out
         yield out
     appends = live.finish()
+    differ = in_process(put_differences, root)
+    yield {"kind": "values", "way": setup.way, "differ": differ, "ok": not any(differ.values())}
     during = {name: latencies(appends, *span) for name, span in spans.items()}
     yield {"kind": "live", "way": setup.way, "during": during}
     for name, out in loaded.items():

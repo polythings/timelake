@@ -334,7 +334,9 @@ one append (`once`). `--set NAME=VALUE` changes a setting of the table, `--rollu
 refresh the rollups, and `--live-no-maintain` takes the maintenance from the live appends.
 
 A result has a line per case with the time, rows, requests, bytes, their price, and the peak memory of each phase (load,
-refresh, maintain), the times of three queries before, between, and after them, and whether table and rollups agree. A
+refresh, maintain), the times of three queries before, between, and after them, and whether table and rollups agree
+on the number of readings. A line of kind `values` counts the buckets that differ from those computed anew from the rows,
+over all series and rollups. A
 line of kind `causes` divides the rows that were rewritten and rolled up into those that were loaded, those of other
 series beside them, and those that were done more than once. A line of kind `live` has the live appends during each case, with the
 slowest one's own times.
