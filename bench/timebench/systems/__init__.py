@@ -447,6 +447,7 @@ def pg_runner(conn: psycopg.Connection) -> Runner:
 def systems() -> dict[str, type[System]]:
     """All systems by name."""
     from timebench.systems.clickhouse import ClickHouse
+    from timebench.systems.delta import Delta
     from timebench.systems.ducklake import (
         DuckLake,
         DuckLakeFiles,
@@ -471,6 +472,7 @@ def systems() -> dict[str, type[System]]:
             Timelake,
             Iceberg,
             S3Tables,
+            Delta,
             DuckLake,
             DuckLakeFiles,
             DuckLakeSqlite,

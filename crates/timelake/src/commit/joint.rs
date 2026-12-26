@@ -21,9 +21,7 @@ use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use iceberg::spec::DataFile;
-use timelake_format::AutoMaintainBy;
 use timelake_format::batch_ids::{BatchId, Named};
-use timelake_format::maintain::Maintains;
 use timelake_format::rows::merge_latest;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep};
@@ -139,7 +137,9 @@ async fn alone(
 ) -> Result<Appended> {
     let lake = base.lake().clone();
     let new = NewSnapshot::of(&base, append, 1, data)?;
-    let result = commit_with(base, attempts, &new.change, &new.properties, data).await.and_then(Outcome::committed);
+    let result = commit_with(&base.clone(), base, attempts, &new.change, &new.properties, data)
+        .await
+        .and_then(Outcome::committed);
     let nothing = !matches!(&result, Ok((_, info)) if !info.duplicate);
     if nothing && !matches!(result, Err(Error::CommitUnknown(_))) {
         // No snapshot names the file: left behind, it would only take space.
@@ -174,8 +174,8 @@ impl NewSnapshot {
             }
             None => None,
         };
-        if append.maintains && base.contract().auto_maintain_by == AutoMaintainBy::OneAppend {
-            properties.extend(Maintains::All.summary(append.newest));
+        if append.maintains {
+            properties.extend(base.says_it_maintains(append.newest));
         }
         if number > 1 {
             properties.insert(APPENDS.into(), number.to_string());

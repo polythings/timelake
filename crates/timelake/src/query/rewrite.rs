@@ -470,7 +470,7 @@ mod tests {
         use crate::storage::Uploads;
         use crate::testing::{append_without_index, away_from_midnight, change_metadata};
 
-        away_from_midnight().await;
+        away_from_midnight();
         let (lake, _store) = faulty_lake();
         let now = chrono::Utc::now().timestamp_micros();
         let start = now - now.rem_euclid(24 * HOUR) - 48 * HOUR;

@@ -75,7 +75,10 @@ up() {
       wait_for questdb curl -sf -m 5 "http://localhost:29900/exec?query=select%201"
       ;;
     influxdb3 | influxdb3-defaults)
-      local port=28181 limit=(--query-file-limit $INFLUXDB_FILE_LIMIT)
+      local port=28181 limit=(--query-file-limit $INFLUXDB_FILE_LIMIT) more=()
+      # For one run, e.g. INFLUXDB_OPTIONS="--wal-files-per-snapshot 100" where the default needs more memory than there is.
+      read -ra more <<< "${INFLUXDB_OPTIONS:-}"
+      limit+=(${more[@]+"${more[@]}"})
       [ "$1" = influxdb3-defaults ] && port=28182 limit=()
       start "$1" $INFLUXDB -p 127.0.0.1:$port:8181 -v "$DIR/$1:/var/lib/influxdb3" -- influxdb3 serve --node-id bench \
         --object-store file --data-dir /var/lib/influxdb3/data --without-auth ${limit[@]+"${limit[@]}"}

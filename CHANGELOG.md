@@ -48,6 +48,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   retention drops. PyIceberg reads the files after each write.
 - Benchmarks: results say which build of Timelake they measured, by the SHA-256 of the library and the command line, and
   by its commit if they ran on the machine of the weekly runs. Until a release, all builds have one version.
+- Benchmarks: Delta Lake as a system, written by delta-rs and read by DuckDB. The lakehouse profile runs it.
 - Benchmarks: DuckLake as a system, with its catalog in a DuckDB file, in SQLite, or in PostgreSQL, and with or without
   small inserts kept in the catalog. Results have the size of the catalog and the CPU time of the whole machine, and the
   cost counts the catalog's disk. `bench/profiles/lakehouse.toml` runs it beside Timelake and Iceberg.
@@ -91,6 +92,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `--writer js`, the writer is JavaScript. The tests run a small set, the release script all.
 - Benchmarks: runs report write amplification, files per partition, and requests, uploads, and dollars per GB of rows
   appended. The industrial workload can let a share of its rows arrive late (`--param late=20:6`).
+- Benchmarks: `python -m timebench.ranges` counts the requests and bytes of reading one customer's rows with several
+  settings of the block cache, against a store in memory.
 - Benchmarks: runs record how much of the storage a system deletes by itself later, which the monthly cost leaves out,
   and the five slowest commits, with what they did and what the machine waited for meanwhile.
 - `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
@@ -382,6 +385,16 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   the buckets of partitions that the raw table's retention had dropped. Those buckets now stay (#307). If 0.7.0 or
   older dropped the partitions, let this version maintain the table once before you change its retention or roll it back:
   without that, they can still go.
+- Rollups: after another program deleted or overwrote rows of a raw table, queries on it could still count the old rows,
+  from its rollups, and a refresh left them there ([#374](https://github.com/polythings/timelake/issues/374)). Such a
+  rollup isn't used now until its next refresh, which replaces the buckets of that time. `EXPLAIN` names the rollups that
+  aren't used (`unused_rollups`), and so does `timelake info`. Expiry records which time was changed
+  (`timelake.changed-rows`). Buckets stay if nothing tells whether their rows were deleted or dropped by retention, and
+  `timelake info` on the rollup says up to which time. For changes from before the upgrade, see the upgrade guide.
+- Rollups: a refresh is one commit now, however many buckets it computes. One of more than about a million rows took
+  several. If one stopped in between, or if two ran at the same time, and the raw table was rolled back, queries could
+  count rows that were gone, and no later refresh took them out
+  ([#405](https://github.com/polythings/timelake/issues/405)).
 - Rollups: after another program renamed or swapped columns that a rollup names, queries got the values of the wrong
   column from it, and a refresh mixed two columns in one. Such a rollup is no longer used. Changing the names back is
   enough, unless Timelake 0.7.0 or older, or another program, wrote to the rollup or compacted the raw table in between.
@@ -394,6 +407,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   next refresh now computes such a rollup again, but for the buckets of dropped partitions. That needs a rollup that this
   version created, and a raw table that no other program has compacted since. Otherwise nothing is deleted, and the
   rollup is out of use until it is rolled back to its version from before, or created again (#409).
+- Rollups: if a raw table was dropped, and a new one created with its name, `REFRESH` on a rollup of the old table deleted
+  all its rows. It now fails, and says to create the rollup again
+  ([#427](https://github.com/polythings/timelake/issues/427)).
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
   went by its retention. Both now go by the newest version.
 - A lake that had loaded a table was never freed ([#341](https://github.com/polythings/timelake/issues/341)): its cache

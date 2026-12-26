@@ -342,7 +342,7 @@ async fn compare_with_a_new_table(seed: u64) {
         create_rollups(&lake).await;
     }
     // In every third order, another program deletes rows.
-    let (deletes, mut deleted) = (random.random_ratio(1, 3), false);
+    let deletes = random.random_ratio(1, 3);
     let parts = random_parts(&mut random);
     for (i, (load, name, rows)) in parts.iter().enumerate() {
         // Every step is one of a new process, which can have the table as it was before the last ones.
@@ -354,7 +354,6 @@ async fn compare_with_a_new_table(seed: u64) {
             put(&mut model, &live);
         }
         if deletes && random.random_bool(0.2) {
-            deleted = true;
             let (device, from) = (random.random_range(0..4), T0 + random.random_range(0..96) * HOUR);
             delete_as_another(&store, &mut model, |of, time| of == device && time >= from).await;
         }
@@ -383,7 +382,6 @@ async fn compare_with_a_new_table(seed: u64) {
             let publishing = tokio::spawn(async move { load.publish().await });
             held.arrived().await;
             if deletes && random.random_bool(0.5) {
-                deleted = true;
                 let device = random.random_range(0..4);
                 delete_as_another(&store, &mut model, |of, _| of == device).await;
             }
@@ -409,12 +407,6 @@ async fn compare_with_a_new_table(seed: u64) {
     }
     let what = format!("seed {seed}, {done:?}, insertion times {:?}", options.ingest_time);
     let lake = reopen(&store);
-    if deleted && lake.table("iot.r_0").await.is_ok() {
-        // Rollups keep rows that another program deletes (#374).
-        for i in (0..LEVELS.len()).rev() {
-            ask(&lake, &format!("DROP MATERIALIZED ROLLUP iot.r_{i}")).await;
-        }
-    }
     if lake.table("iot.r_0").await.is_err() {
         create_rollups(&lake).await;
     }

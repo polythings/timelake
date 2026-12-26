@@ -1265,3 +1265,96 @@ fn a_caller_that_gives_up_ends_its_waiting_first() {
     gives_up.join().unwrap();
     assert!(closed, "the append left before its caller stopped waiting");
 }
+
+/// What another program does to the rows of a commit of two appends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Overwrites {
+    /// It replaces those of the first append.
+    One,
+    /// It replaces all rows of the table, in a snapshot without a parent.
+    All,
+}
+
+/// Another program replaces the rows of batch "a", or all rows, after "a" and "b" went into one commit. A rollup has the
+/// rows that are there then. Its commit goes on from theirs in the first case, so both batches stay in the table's
+/// history: "a" isn't written again, or the rows that were replaced would be back. In the second case, nothing of the
+/// history is left, and each of them can be sent again. All that also goes after the snapshots have expired.
+#[tokio::test]
+async fn a_part_of_the_rows_of_a_joint_commit_is_replaced() {
+    let rollup =
+        "CREATE MATERIALIZED ROLLUP iot.r_1m AS SELECT time_bucket(INTERVAL '1 minute', time) AS bucket, device,
+                  sum(value) AS total FROM iot.r GROUP BY 1, device";
+    let totals = async |store: &Arc<FaultyStore>, table: &str, value: &str| {
+        let s = Session::new(reopen(store));
+        s.sql("SET timelake.rollup_routing = false").await.unwrap();
+        let sql = format!("SELECT device, sum({value}) AS total FROM {table} GROUP BY device ORDER BY device");
+        crate::testing::answer(&s, &sql).await.unwrap()
+    };
+    for (overwrites, expired) in
+        [(Overwrites::One, false), (Overwrites::One, true), (Overwrites::All, false), (Overwrites::All, true)]
+    {
+        let case = format!("{overwrites:?}, expired: {expired}");
+        let mut options = opts();
+        options
+            .properties
+            .extend([(property::SNAPSHOT_RETENTION.into(), "0s".into()), (property::MIN_SNAPSHOTS.into(), "1".into())]);
+        let mut line = Line::new(options).await;
+        line.row(1, batch_id("a")).await;
+        line.row(2, batch_id("b")).await;
+        let (store, done) = line.go().await;
+        assert_eq!(versions(&done), [2, 2], "{case}");
+        crate::testing::answer(&Session::new(reopen(&store)), rollup).await.unwrap();
+
+        let table = newest(&store).await;
+        let mut removed = table.files().await.unwrap().to_vec();
+        assert_eq!(removed.len(), 2, "{case}: each append has its own file");
+        if overwrites == Overwrites::One {
+            let first = done[0].as_ref().unwrap().1.commit.snapshot_id;
+            assert_eq!(done[1].as_ref().unwrap().1.commit.snapshot_id, first, "{case}");
+            let time = table.time_field_id().unwrap();
+            removed.retain(|f| f.time_bounds(time).0 == Some(T0 + 1));
+        }
+        let uploads = Uploads::default();
+        let (added, _) = table.write_files(&[batch(&[(T0 + 60_000_000, 1, 7.0)])], &uploads).await.unwrap();
+        let change = Change::Overwrite { removed, added, latest: None };
+        let (table, _) = super::super::commit(&table, change, HashMap::new(), uploads).await.unwrap();
+        change_metadata(&table, |metadata| {
+            let current = metadata["current-snapshot-id"].clone();
+            let snapshots = metadata["snapshots"].as_array_mut().unwrap();
+            let newest = snapshots.iter_mut().find(|s| s["snapshot-id"] == current).unwrap();
+            newest["summary"].as_object_mut().unwrap().retain(|key, _| !key.starts_with("timelake."));
+            if overwrites == Overwrites::All {
+                newest.as_object_mut().unwrap().remove("parent-snapshot-id");
+            }
+        })
+        .await;
+        let there =
+            if overwrites == Overwrites::One { [("1", "7.0"), ("2", "2.0")].to_vec() } else { vec![("1", "7.0")] };
+        let check = async |when: &str| {
+            for (table, value) in [("iot.r", "value"), ("iot.r_1m", "total")] {
+                if when == "refreshed" || table == "iot.r" {
+                    let answer = totals(&store, table, value).await;
+                    let rows: Vec<_> =
+                        answer.lines().filter(|l| l.starts_with("| ") && !l.contains("device")).collect();
+                    assert_eq!(rows.len(), there.len(), "{case}, {when}, {table}:\n{answer}");
+                    assert!(
+                        rows.iter().zip(&there).all(|(row, (d, v))| row.contains(d) && row.contains(v)),
+                        "{answer}"
+                    );
+                }
+            }
+        };
+        check("replaced").await;
+        let keep = MaintainOptions { compact: false, expire: expired, ..MaintainOptions::default() };
+        newest(&store).await.maintain(keep).await.unwrap();
+        check("refreshed").await;
+        assert_eq!(newest(&store).await.metadata().snapshots().count() == 1, expired, "{case}");
+
+        let mut table = newest(&store).await;
+        for (id, device) in [("a", 1), ("b", 2)] {
+            let (next, sent) = table.append(&[batch(&[row(device)])], batch_id(id)).await.unwrap();
+            assert_eq!(sent.commit.duplicate, overwrites == Overwrites::One, "{case}: {id}");
+            table = next;
+        }
+    }
+}

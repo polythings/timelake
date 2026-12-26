@@ -8,7 +8,8 @@ use timelake::{MaintainOptions, Table};
 use timelake_catalog::{Catalog, RebasedAppends};
 use tokio::task::JoinHandle;
 
-use crate::expiry::expire_all;
+use crate::contract::oldest_file;
+use crate::expiry::{expire_all, removal};
 use crate::foreign::Writes;
 use crate::store::{Fault, FaultyStore};
 use crate::{Client, TABLE, append, error, foreign, options, query, requirement_main, rows, schema};
@@ -165,6 +166,70 @@ async fn appends_that_wait_are_committed_together() {
     assert_eq!(store.commits() - before, 2);
     assert_eq!(seconds(&store).await, (0..8).collect::<Vec<_>>());
     is_in_order(&store).await;
+}
+
+/// A rollup follows the snapshots of appends that were committed together. A program deleted rows before them, and an
+/// engine expires all that tells of it. Or the table goes back to a snapshot in the middle of that version, before or
+/// after the rollup has the rows of all.
+#[tokio::test]
+async fn a_rollup_follows_snapshots_that_came_together() {
+    const DAY: i64 = 86_400;
+    for (back, refreshed, expired) in
+        [(false, false, true), (true, false, false), (true, false, true), (true, true, false), (true, true, true)]
+    {
+        let case = format!("goes back: {back}, refreshed before: {refreshed}, expired: {expired}");
+        let (table, store, client) = setup().await;
+        let table = append(&table, &[(0, 1, 1.0), (60, 2, 2.0)]).await.unwrap();
+        let oldest = oldest_file(&table).await;
+        append(&table, &[(DAY, 1, 1.0)]).await.unwrap();
+        let rollup = "CREATE MATERIALIZED ROLLUP iot.r_1h AS SELECT device, time_bucket(INTERVAL '1 hour', time) AS \
+                      bucket, count(*) AS n FROM iot.r GROUP BY device, bucket";
+        query(&store, rollup).await;
+        timelake::flush().await;
+        let delete = foreign::rewrite(&client, &store.lake(), &oldest, &[(0, 1, 1.0)]).await;
+        foreign::commit_past_the_catalog(&store.lake(), &delete).await;
+
+        let bodies = made_now(&store, &client, (2..=5).map(|day| day * DAY)).await;
+        let before = store.commits();
+        let mut held = store.hold();
+        let first = commit(&client, &bodies[0]);
+        held.arrived().await;
+        let others: Vec<_> = bodies[1..].iter().map(|body| commit(&client, body)).collect();
+        all_wait(&store).await;
+        held.release();
+        for commit in [first].into_iter().chain(others) {
+            assert_eq!(commit.await.unwrap().0, 200, "{case}");
+        }
+        assert_eq!(store.commits() - before, 2, "{case}: three appends in one version");
+        let maintain = async || store.lake().table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await;
+        if refreshed {
+            maintain().await.unwrap();
+        }
+        if back {
+            let table = store.lake().table("iot.r").await.unwrap();
+            let current = table.metadata().current_snapshot_id();
+            let middle = bodies[2]["updates"][0]["snapshot"]["snapshot-id"].clone();
+            let commit = json!({"requirements": [requirement_main(current)], "updates": [
+                {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": middle},
+            ]});
+            let (status, answer) = client.post(TABLE, &commit).await;
+            assert_eq!(status, 200, "{case}: {answer}");
+        }
+        if expired {
+            let table = store.lake().table("iot.r").await.unwrap();
+            let current = table.metadata().current_snapshot_id();
+            let others = table.metadata().snapshots().map(|s| s.snapshot_id()).filter(|id| Some(*id) != current);
+            let (status, answer) = client.post(TABLE, &removal(&others.collect::<Vec<_>>())).await;
+            assert_eq!(status, 200, "{case}: {answer}");
+        }
+        let days = if back { 0..=4 } else { 0..=5 };
+        assert_eq!(seconds(&store).await, days.clone().map(|day| day * DAY).collect::<Vec<_>>(), "{case}");
+        let (_, report) = maintain().await.unwrap();
+        assert_eq!(report.partitions_taken_for_dropped, [""; 0], "{case}");
+        let stored = "SELECT date_part('day', bucket) - 1 AS day, device, n FROM iot.r_1h ORDER BY 1, 2";
+        let want: Vec<_> = days.map(|day| format!("|{day}|1|1|")).collect();
+        assert_eq!(query(&store, stored).await, want.join("\n"), "{case}");
+    }
 }
 
 /// A Timelake writer that knows nothing of the catalog commits while several appends are about to be written, and once
