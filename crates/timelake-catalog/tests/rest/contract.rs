@@ -45,6 +45,9 @@ async fn settings_change_as_timelake_changes_them() {
             "set by Timelake itself",
         ),
         (json!({"action": "remove-properties", "removals": ["timelake.format-version"]}), "set by Timelake itself"),
+        // Which batches the table has: with these, it would take new ones for duplicates.
+        (json!({"action": "set-properties", "updates": {"timelake.ingest-state": "{}"}}), "set by Timelake itself"),
+        (json!({"action": "set-properties", "updates": {"timelake.batch-id-record": "x"}}), "set by Timelake itself"),
         (json!({"action": "set-properties", "updates": {"timelake.retention": "soon"}}), "retention"),
         (json!({"action": "set-properties", "updates": {"timelake.nonsense": "1"}}), "unknown setting"),
         // Stored as it is spelled, the setting would do nothing.

@@ -26,7 +26,16 @@ pub(crate) struct Version {
     older: Vec<u64>,
 }
 
+/// The number of a file named `name`, if it is one of these.
+pub(crate) fn number(name: &str, extension: &str) -> Option<u64> {
+    name.strip_prefix('v')?.strip_suffix(extension)?.strip_suffix('.')?.parse().ok()
+}
+
 impl Version {
+    pub(crate) fn number(&self) -> u64 {
+        self.number
+    }
+
     /// Whether both are the same file.
     pub(crate) fn is(&self, other: &Self) -> bool {
         self.number == other.number
@@ -49,10 +58,7 @@ impl Numbered {
     /// Looks for the newest file.
     pub(crate) async fn newest(&self) -> Result<Version> {
         let files = self.objects.list_with_delimiter(Some(&self.folder)).await?.objects;
-        let number = |path: &Path| {
-            let number = path.filename()?.strip_prefix('v')?.strip_suffix(self.extension)?.strip_suffix('.')?;
-            number.parse().ok()
-        };
+        let number = |path: &Path| number(path.filename()?, self.extension);
         let mut numbers: Vec<u64> = files.iter().filter_map(|file| number(&file.location)).collect();
         numbers.sort_unstable();
         Ok(Version { number: numbers.pop().unwrap_or(0), older: numbers })

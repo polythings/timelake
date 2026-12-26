@@ -68,6 +68,11 @@ def test_unknown_setting_raises_value_error(tmp_path: Path) -> None:
         timelake.Lake(str(tmp_path), settings={"read_dedupe": "false"})
 
 
+def test_too_deep_query_raises_runtime_error(lake: timelake.Lake) -> None:
+    with pytest.raises(RuntimeError, match=r"more than timelake\.max_query_depth"):
+        lake.sql("SELECT 1" + " + 1" * 10_000)
+
+
 def test_conflict_error_is_a_runtime_error() -> None:
     assert issubclass(timelake.ConflictError, RuntimeError)
     assert issubclass(timelake.RollupError, RuntimeError)

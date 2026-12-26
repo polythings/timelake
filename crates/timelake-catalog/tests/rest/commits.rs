@@ -39,6 +39,44 @@ async fn a_careless_commit_on_an_old_version_is_refused() {
     assert_eq!(rows(&store).await, "|0|1|1.0|");
 }
 
+/// A transaction with two inserts: one commit with two snapshots, the second on top of the first. What it saw of the
+/// table is the parent of the first.
+#[tokio::test]
+async fn one_commit_adds_two_snapshots() {
+    let (table, store, client) = setup().await;
+    let table = append(&table, &[(0, 1, 1.0)]).await.unwrap();
+    let before = client.get(TABLE).await.1["metadata"].clone();
+    let mut commit = foreign::append(&client, &store.lake(), &[(1, 1, 2.0)]).await;
+    let first = commit["updates"][0]["snapshot"].clone();
+    let second = foreign::second_snapshot(&store.lake(), &before, &first, &[(2, 1, 3.0)]).await;
+    commit["requirements"] = json!([]);
+    commit["updates"] = json!([
+        {"action": "add-snapshot", "snapshot": first},
+        {"action": "add-snapshot", "snapshot": second},
+        {"action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": second["snapshot-id"]},
+    ]);
+    let mut circular = commit.clone();
+    circular["updates"][0]["snapshot"]["parent-snapshot-id"] = second["snapshot-id"].clone();
+    let (status, answer) = client.post(TABLE, &circular).await;
+    assert_eq!((status, error(&answer)), (409, "CommitFailedException"), "{answer}");
+    let (status, answer) = client.post(TABLE, &commit).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(rows(&store).await, "|0|1|1.0|\n|1|1|2.0|\n|2|1|3.0|");
+
+    // Made of the version before, and with numbers that would fit.
+    append(&table, &[(3, 1, 4.0)]).await.unwrap();
+    for (at, id) in [(0, 77), (1, 78)] {
+        let snapshot = &mut commit["updates"][at]["snapshot"];
+        snapshot["snapshot-id"] = id.into();
+        snapshot["sequence-number"] = (id - 70).into();
+    }
+    commit["updates"][1]["snapshot"]["parent-snapshot-id"] = 77.into();
+    commit["updates"][2]["snapshot-id"] = 78.into();
+    let (status, answer) = client.post(TABLE, &commit).await;
+    assert_eq!((status, error(&answer)), (409, "CommitFailedException"), "{answer}");
+    assert!(message(&answer).contains("newer snapshot"), "{answer}");
+}
+
 /// A client whose answer was lost sends the commit again. "Failed" would make it delete files that the table has, so it
 /// is told that the commit is done, whatever was committed since.
 #[tokio::test]

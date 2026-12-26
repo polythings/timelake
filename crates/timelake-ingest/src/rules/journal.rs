@@ -10,22 +10,33 @@
 //! leaves events that only the state has. The next state doesn't have them, so whoever reads a state
 //! writes its events first. Events that are in their table already write nothing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use object_store::ObjectStore;
+use chrono::{DateTime, Utc};
+use futures::TryStreamExt;
 use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
 use timelake::Table;
 use timelake::arrow::array::RecordBatch;
+use timelake::arrow::error::ArrowError;
+use timelake::arrow::ipc::reader::StreamReader;
+use timelake::arrow::ipc::writer::StreamWriter;
 use timelake_format::layout::ingest_dir;
 
 use super::events::batch_id;
 use super::state::State;
 use crate::destination::AppendError;
-use crate::numbered::{Numbered, Version};
+use crate::numbered::{Numbered, Version, number};
 use crate::stats::{Counters, add};
+
+const EXTENSION: &str = "parquet";
+
+/// The folder in that of a part for the rows that rules have to look at again, and how its files end.
+const ROWS: &str = "rows";
+const ROWS_EXTENSION: &str = ".arrows";
 
 /// Where the events go.
 #[async_trait]
@@ -41,6 +52,14 @@ pub(super) struct Known {
     version: Version,
     /// The events stored with it, unless they are known to be in their table.
     events: Vec<RecordBatch>,
+}
+
+/// A file with rows that a rule has to look at again.
+#[derive(Debug)]
+pub(super) struct RowsFile {
+    pub part: String,
+    pub name: String,
+    pub written: DateTime<Utc>,
 }
 
 /// The states of a pipeline's rules for a table, and the way of their events into the log.
@@ -88,7 +107,7 @@ impl Journal {
     }
 
     fn files(&self, part: &str) -> Numbered {
-        Numbered::new(self.objects.clone(), self.folder.clone().join(part), "parquet")
+        Numbered::new(self.objects.clone(), self.folder.clone().join(part), EXTENSION)
     }
 
     /// The newest state of `part`, whoever stored it. Its events are in their table then.
@@ -103,6 +122,45 @@ impl Journal {
             known.events.clear();
         }
         Ok(known)
+    }
+
+    /// The parts that have a state, and the number of the newest one.
+    pub(super) async fn parts(&self) -> Result<BTreeMap<String, u64>, AppendError> {
+        Ok(self.list().await?.0)
+    }
+
+    /// [The parts](Self::parts), and all files with rows ([`Self::put_rows`]).
+    pub(super) async fn list(&self) -> Result<(BTreeMap<String, u64>, Vec<RowsFile>), AppendError> {
+        let (mut parts, mut rows) = (BTreeMap::new(), vec![]);
+        let mut files = self.objects.list(Some(&self.folder));
+        while let Some(file) = files.try_next().await.map_err(timelake::Error::from)? {
+            let path = file.location.prefix_match(&self.folder).map(Iterator::collect::<Vec<_>>);
+            let (part, name) = match path.as_deref() {
+                Some([part, name]) => (part, name),
+                Some([part, folder, name]) if folder.as_ref() == ROWS => {
+                    if let Some(name) = name.as_ref().strip_suffix(ROWS_EXTENSION) {
+                        let (part, name) = (part.as_ref().to_string(), name.to_string());
+                        rows.push(RowsFile { part, name, written: file.last_modified });
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let Some(number) = number(name.as_ref(), EXTENSION) else { continue };
+            let newest = parts.entry(part.as_ref().to_string()).or_default();
+            *newest = number.max(*newest);
+        }
+        Ok((parts, rows))
+    }
+
+    /// The number of the state of `part` that this process has read or written last, or 0.
+    pub(super) fn number(&self, part: &str) -> u64 {
+        self.known().get(part).map_or(0, |known| known.version.number())
+    }
+
+    /// Gives back the memory of the state of `part`.
+    pub(super) fn forget(&self, part: &str) {
+        self.known().remove(part);
     }
 
     async fn newest(&self, part: &str) -> Result<Known, AppendError> {
@@ -150,6 +208,38 @@ impl Journal {
         Ok(())
     }
 
+    fn rows_file(&self, part: &str, name: &str) -> Path {
+        self.folder.clone().join(part).join(ROWS).join(format!("{name}{ROWS_EXTENSION}"))
+    }
+
+    /// Stores rows of `part` that a rule has to look at again, under a `name` that nobody else has. The table has them
+    /// too, but not in the order in which they came, and not which of them came through this part.
+    pub(super) async fn put_rows(&self, part: &str, name: &str, rows: &[RecordBatch]) -> Result<(), AppendError> {
+        let file = encode_rows(rows).map_err(timelake::Error::from)?;
+        self.objects.put(&self.rows_file(part, name), file.into()).await.map_err(timelake::Error::from)?;
+        Ok(())
+    }
+
+    /// The rows under `name`, or `None` if somebody has removed them.
+    pub(super) async fn rows(&self, part: &str, name: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
+        let file = match self.objects.get(&self.rows_file(part, name)).await {
+            Ok(file) => file.bytes().await.map_err(timelake::Error::from)?,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(timelake::Error::from(e).into()),
+        };
+        Ok(Some(decode_rows(&file).map_err(timelake::Error::from)?))
+    }
+
+    /// Deletes rows that no state refers to any more. If that fails, somebody does it [later](super::Rules::look_around).
+    pub(super) async fn remove_rows(&self, part: &str, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            match self.objects.delete(&self.rows_file(part, &name)).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => tracing::warn!("rows that the rules have looked at can't be deleted: {e}"),
+            }
+        }
+    }
+
     /// Spares the next [`Self::read`] the file.
     pub(super) fn keep(&self, part: &str, known: Known) {
         self.known().insert(part.into(), known);
@@ -160,11 +250,31 @@ impl Journal {
     }
 }
 
+/// `rows` as Arrow IPC streams, one for each batch: the schema of the table can have changed between two of them.
+fn encode_rows(rows: &[RecordBatch]) -> Result<Vec<u8>, ArrowError> {
+    let mut file = vec![];
+    for rows in rows {
+        let mut stream = StreamWriter::try_new(&mut file, rows.schema_ref())?;
+        stream.write(rows)?;
+        stream.finish()?;
+    }
+    Ok(file)
+}
+
+fn decode_rows(mut file: &[u8]) -> Result<Vec<RecordBatch>, ArrowError> {
+    let mut rows = vec![];
+    while !file.is_empty() {
+        for batch in StreamReader::try_new(&mut file, None)? {
+            rows.push(batch?);
+        }
+    }
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
-    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
-    use timelake::arrow::array::StringArray;
+    use timelake::arrow::array::{Int64Array, StringArray};
 
     use super::super::state::Series;
     use super::*;
@@ -232,6 +342,20 @@ mod tests {
             shared.delete(&Path::from(format!("iot/r/ingest/p/rules/one/v{n}.parquet"))).await.unwrap();
         }
         assert_eq!(add_series(&two, "d").await, Some(1));
+    }
+
+    #[tokio::test]
+    async fn rows_come_back_as_they_were_until_they_are_removed() {
+        let journal = journal(&Arc::new(InMemory::new()), "t", &Arc::default());
+        let other = RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from(vec![2, 1])) as _)]).unwrap();
+        let rows = [event("a"), vec![other], event("b")].concat();
+        for (name, rows) in [("some", &rows[..]), ("none", &[])] {
+            journal.put_rows("one", name, rows).await.unwrap();
+            assert_eq!(journal.rows("one", name).await.unwrap().unwrap(), rows);
+        }
+        assert_eq!(journal.parts().await.unwrap(), BTreeMap::new());
+        journal.remove_rows("one", ["some".to_string()]).await;
+        assert_eq!(journal.rows("one", "some").await.unwrap(), None);
     }
 
     /// The next state doesn't have them, so there is none before they are written, by whomever.

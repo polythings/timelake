@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use axum::http::Method;
-use iceberg::spec::{Schema, SortOrder, UnboundPartitionSpec};
+use iceberg::spec::{Schema, SortOrder, TableMetadata, UnboundPartitionSpec};
 use iceberg::{TableRequirement, TableUpdate};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -160,14 +160,16 @@ pub(super) struct LoadQuery {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) struct LoadTable {
-    metadata_location: String,
+    /// Missing if the table isn't there yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata_location: Option<String>,
     metadata: Value,
     config: BTreeMap<String, String>,
 }
 
 impl LoadTable {
     pub(super) fn of(table: &Table, query: LoadQuery) -> Result<Self> {
-        let mut metadata = serde_json::to_value(table.metadata()).map_err(|e| Error::Internal(e.to_string()))?;
+        let mut metadata = to_json(table.metadata())?;
         if matches!(query.snapshots, Snapshots::Refs) {
             keep_referenced(&mut metadata);
         }
@@ -175,9 +177,18 @@ impl LoadTable {
         if let Some(snapshots) = snapshots_mut(&mut metadata) {
             snapshots.sort_by_key(|s| s["sequence-number"].as_i64());
         }
-        let metadata_location = metadata_uri(table.location(), table.version());
+        let metadata_location = Some(metadata_uri(table.location(), table.version()));
         Ok(Self { metadata_location, metadata, config: BTreeMap::new() })
     }
+
+    /// One that the client creates with its first commit.
+    pub(super) fn staged(metadata: &TableMetadata) -> Result<Self> {
+        Ok(Self { metadata_location: None, metadata: to_json(metadata)?, config: BTreeMap::new() })
+    }
+}
+
+fn to_json(metadata: &TableMetadata) -> Result<Value> {
+    serde_json::to_value(metadata).map_err(|e| Error::Internal(e.to_string()))
 }
 
 /// A table to create, in the namespace of the path.
@@ -197,11 +208,8 @@ pub(super) struct CreateTable {
 }
 
 impl CreateTable {
-    pub(super) fn in_namespace(self, namespace: &str) -> Result<(TableName, NewTable)> {
-        if self.stage_create {
-            let why = "a table can't be created with its first commit here (stage-create). Create it, then write to it";
-            return Err(Error::Unsupported(why.into()));
-        }
+    /// The table's name, what it is to be, and whether it is only staged.
+    pub(super) fn in_namespace(self, namespace: &str) -> Result<(TableName, NewTable, bool)> {
         let name = TableName::new(namespace, &self.name).map_err(|e| {
             // Its namespace isn't there, whatever the table's name is.
             if can_have_tables(namespace) {
@@ -217,7 +225,7 @@ impl CreateTable {
             location: self.location,
             properties: self.properties,
         };
-        Ok((name, new))
+        Ok((name, new, self.stage_create))
     }
 }
 

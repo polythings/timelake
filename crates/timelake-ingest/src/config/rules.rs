@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use super::duration;
+use super::{LimitsConfig, duration, optional_duration};
 use crate::error::{Error, Result};
 
 /// A rule: a condition that is looked for in the rows that were committed, in each series by itself.
@@ -37,8 +37,30 @@ pub struct RuleConfig {
     pub severity: Option<String>,
     /// `where`: a condition in SQL on the table's columns. Only rows for which it is true count.
     pub filter: Option<String>,
+    /// Columns of the series key: the rule looks at all series together that have the same values in
+    /// them, such as all sensors of one pump. The default is each series by itself.
+    pub per: Option<Vec<String>>,
+    /// Whether a row counts that arrives after a newer one of its series.
+    pub late_rows: LateRows,
+    /// At most one event `raised` in this time, for each series or group (default 0: no limit). What the rule
+    /// finds meanwhile is in the next one.
+    pub min_interval: Duration,
+    /// How long a decision that no row has made waits for rows that are on their way, such as that an
+    /// expected row didn't come (default: twice `buffer.max_age`).
+    pub settle: Option<Duration>,
     /// What the rule watches for.
     pub kind: RuleKind,
+}
+
+/// Which rows count for a rule that counts rows or waits for them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LateRows {
+    /// Those that are newer than every row of their series before them: a row is a signal.
+    #[default]
+    Ignore,
+    /// Each one, whenever it arrives, and only once: a row is something that happened.
+    Count,
 }
 
 /// What a rule watches for. In the configuration, the key says which.
@@ -55,6 +77,10 @@ pub enum RuleKind {
     MissingData(MissingRule),
     /// `sql`: any condition on one row.
     Sql(SqlRule),
+    /// `too_often`: many rows in a short time.
+    TooOften(TooOftenRule),
+    /// `expected`: a row that has to follow another one.
+    Expected(ExpectedRule),
 }
 
 /// A value over `max` or under `min`. With one of them it is a threshold.
@@ -76,6 +102,13 @@ pub struct RangeRule {
     /// `for`: how long the value has to be outside (default 0: one reading is enough).
     #[serde(default, rename = "for", deserialize_with = "duration")]
     pub held_for: Duration,
+    /// How many readings in a row have to be outside (default 1). With `for`, both have to be true.
+    #[serde(default = "one")]
+    pub count: u32,
+}
+
+fn one() -> u32 {
+    1
 }
 
 /// A value that changes by more than `max` per `per`, up or down, from one reading of its series to
@@ -141,6 +174,39 @@ pub struct SqlRule {
     /// `for`: how long `when` has to be true (default 0: one reading is enough).
     #[serde(default, rename = "for", deserialize_with = "duration")]
     pub held_for: Duration,
+    /// For how many rows in a row `when` has to be true (default 1). With `for`, both have to be.
+    #[serde(default = "one")]
+    pub count: u32,
+}
+
+/// At least `count` rows within `within` of each other, such as a device that connects again and again.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TooOftenRule {
+    /// A condition in SQL: which rows are counted (default: all that the rule's `where` lets through).
+    #[serde(default)]
+    pub when: Option<String>,
+    /// How many rows are too many.
+    pub count: u32,
+    /// The longest time from the first of them to the last.
+    #[serde(deserialize_with = "duration")]
+    pub within: Duration,
+}
+
+/// A row that has to follow another one, such as the answer to a command.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedRule {
+    /// A condition in SQL: the row after which another one is expected. A later one begins the wait again.
+    pub start: String,
+    /// The row that is expected.
+    pub expect: String,
+    /// A row after which nobody has to wait any longer: the expected one won't come.
+    #[serde(default)]
+    pub abort: Option<String>,
+    /// How long after `start`, by the times of the rows.
+    #[serde(deserialize_with = "duration")]
+    pub within: Duration,
 }
 
 /// A rule as it is written.
@@ -153,6 +219,14 @@ struct Keys {
     #[serde(default, rename = "where")]
     filter: Option<String>,
     #[serde(default)]
+    per: Option<Vec<String>>,
+    #[serde(default)]
+    late_rows: LateRows,
+    #[serde(default, deserialize_with = "duration")]
+    min_interval: Duration,
+    #[serde(default, deserialize_with = "optional_duration")]
+    settle: Option<Duration>,
+    #[serde(default)]
     range: Option<RangeRule>,
     #[serde(default)]
     rate_of_change: Option<RateRule>,
@@ -162,33 +236,40 @@ struct Keys {
     missing_data: Option<MissingRule>,
     #[serde(default)]
     sql: Option<SqlRule>,
+    #[serde(default)]
+    too_often: Option<TooOftenRule>,
+    #[serde(default)]
+    expected: Option<ExpectedRule>,
 }
 
 impl TryFrom<Keys> for RuleConfig {
     type Error = String;
 
     fn try_from(keys: Keys) -> Result<Self, String> {
-        let Keys { name, severity, filter, range, rate_of_change, flatline, missing_data, sql } = keys;
+        let Keys { name, severity, filter, per, late_rows, min_interval, settle, .. } = keys;
         let mut kinds = [
-            range.map(RuleKind::Range),
-            rate_of_change.map(RuleKind::RateOfChange),
-            flatline.map(RuleKind::Flatline),
-            missing_data.map(RuleKind::MissingData),
-            sql.map(RuleKind::Sql),
+            keys.range.map(RuleKind::Range),
+            keys.rate_of_change.map(RuleKind::RateOfChange),
+            keys.flatline.map(RuleKind::Flatline),
+            keys.missing_data.map(RuleKind::MissingData),
+            keys.sql.map(RuleKind::Sql),
+            keys.too_often.map(RuleKind::TooOften),
+            keys.expected.map(RuleKind::Expected),
         ]
         .into_iter()
         .flatten();
         match (kinds.next(), kinds.next()) {
-            (Some(kind), None) => Ok(Self { name, severity, filter, kind }),
+            (Some(kind), None) => Ok(Self { name, severity, filter, per, late_rows, min_interval, settle, kind }),
             _ => Err(format!(
-                "rule {name:?} needs one of range, rate_of_change, flatline, missing_data, and sql, and no more"
+                "rule {name:?} needs one of range, rate_of_change, flatline, missing_data, sql, too_often, and \
+                 expected, and no more"
             )),
         }
     }
 }
 
 /// Checks what types alone don't. `max_age` is `buffer.max_age`.
-pub(super) fn validate(rules: &[RuleConfig], max_age: Duration) -> Result<()> {
+pub(super) fn validate(rules: &[RuleConfig], max_age: Duration, limits: &LimitsConfig) -> Result<()> {
     let mut names = HashSet::new();
     for rule in rules {
         if rule.name.is_empty() {
@@ -197,25 +278,63 @@ pub(super) fn validate(rules: &[RuleConfig], max_age: Duration) -> Result<()> {
         if !names.insert(&rule.name) {
             return Err(Error::config(format!("rules: two rules are named {:?}", rule.name)));
         }
-        if let Some(wrong) = wrong(&rule.kind, max_age) {
+        if let Some(wrong) = wrong(&rule.kind, max_age).or_else(|| rule.wrong(limits)) {
             return Err(Error::config(format!("rule {:?}: {wrong}", rule.name)));
         }
     }
     Ok(())
 }
 
+impl RuleConfig {
+    /// Whether it counts rows or waits for them.
+    fn is_about_rows(&self) -> bool {
+        matches!(self.kind, RuleKind::TooOften(_) | RuleKind::Expected(_))
+    }
+
+    /// Why the settings that every rule can have don't go together with its kind.
+    fn wrong(&self, limits: &LimitsConfig) -> Option<String> {
+        let twice = self
+            .per
+            .iter()
+            .flatten()
+            .enumerate()
+            .find(|(i, name)| self.per.iter().flatten().take(*i).any(|n| n == *name));
+        if let Some((_, name)) = twice {
+            return Some(format!("per: {name:?} is named twice"));
+        }
+        if self.late_rows == LateRows::Count && !self.is_about_rows() {
+            return Some("late_rows: count is for too_often and expected; the others go by the newest row".into());
+        }
+        if self.settle.is_some() && !self.is_about_rows() && self.min_interval.is_zero() {
+            return Some("settle: only too_often, expected, and min_interval wait for something".into());
+        }
+        let RuleKind::TooOften(TooOftenRule { count, .. }) = &self.kind else { return None };
+        let (count, most) = (*count as usize, limits.max_occurrences);
+        if count > most {
+            return Some(format!("too_often.count: must be at most limits.max_occurrences ({most})"));
+        }
+        // No series can ever have so many of them if not even one has a place for all.
+        let most = limits.all_occurrences();
+        (self.late_rows == LateRows::Count && count > most).then(|| {
+            format!("too_often.count: must be at most {most} with late_rows: count, 10 times limits.max_rule_series")
+        })
+    }
+}
+
 /// Why a rule of this `kind` could never work as it is meant.
 fn wrong(kind: &RuleKind, max_age: Duration) -> Option<String> {
     let negative = |key: &str, n: f64| (!n.is_finite() || n < 0.0).then(|| format!("{key}: must be 0 or more"));
     let zero = |key: &str, d: Duration| d.is_zero().then(|| format!("{key}: must be more than 0"));
+    let few = |key: &str, count: u32, least: u32| (count < least).then(|| format!("{key}: must be at least {least}"));
     match kind {
-        RuleKind::Range(RangeRule { min, max, hysteresis, .. }) => {
+        RuleKind::Range(RangeRule { min, max, hysteresis, count, .. }) => {
             let not_a_number = [min, max].into_iter().flatten().any(|n| !n.is_finite());
             let clears = min.zip(*max).is_none_or(|(min, max)| min + hysteresis <= max - hysteresis);
             negative("range.hysteresis", *hysteresis)
                 .or_else(|| (min.is_none() && max.is_none()).then(|| "range: needs min, max, or both".into()))
                 .or_else(|| not_a_number.then(|| "range: min and max have to be numbers".into()))
                 .or_else(|| (!clears).then(|| "range: no value is far enough inside of min and max to clear it".into()))
+                .or_else(|| few("range.count", *count, 1))
         }
         RuleKind::RateOfChange(RateRule { max, per, .. }) => {
             negative("rate_of_change.max", *max).or_else(|| zero("rate_of_change.per", *per))
@@ -232,7 +351,11 @@ fn wrong(kind: &RuleKind, max_age: Duration) -> Option<String> {
                     )
                 })
             }),
-        RuleKind::Sql(_) => None,
+        RuleKind::Sql(SqlRule { count, .. }) => few("sql.count", *count, 1),
+        RuleKind::TooOften(TooOftenRule { count, within, .. }) => {
+            few("too_often.count", *count, 2).or_else(|| zero("too_often.within", *within))
+        }
+        RuleKind::Expected(ExpectedRule { within, .. }) => zero("expected.within", *within),
     }
 }
 
@@ -253,10 +376,12 @@ mod tests {
   - {name: jump, rate_of_change: {column: v, max: 10, per: 1m}}
   - {name: stuck, flatline: {column: v, for: 10m, tolerance: 0.5}}
   - {name: silent, missing_data: {after: 5m}}
-  - {name: odd, sql: {when: v > w, clear_when: v < w - 1, column: v}}",
+  - {name: odd, sql: {when: v > w, clear_when: v < w - 1, column: v, count: 3}}
+  - {name: often, per: [site], late_rows: count, min_interval: 1h, too_often: {count: 5, within: 1m}}
+  - {name: no_answer, settle: 5s, expected: {start: a, expect: b, abort: c, within: 1m}}",
         )
         .unwrap();
-        let [hot, jump, stuck, silent, odd] = &rules[..] else { panic!("{rules:?}") };
+        let [hot, jump, stuck, silent, odd, often, no_answer] = &rules[..] else { panic!("{rules:?}") };
         assert_eq!((hot.filter.as_deref(), hot.severity.as_deref()), (Some("tag = 't'"), Some("high")));
         let column = || "v".to_string();
         let range = RangeRule {
@@ -265,6 +390,7 @@ mod tests {
             max: Some(80.0),
             hysteresis: 5.0,
             held_for: Duration::from_secs(30),
+            count: 1,
         };
         assert_eq!(hot.kind, RuleKind::Range(range));
         let minute = Duration::from_mins(1);
@@ -277,8 +403,15 @@ mod tests {
             clear_when: Some("v < w - 1".into()),
             column: Some(column()),
             held_for: Duration::ZERO,
+            count: 3,
         };
         assert_eq!(odd.kind, RuleKind::Sql(sql));
+        assert_eq!((&odd.per, odd.late_rows, odd.min_interval), (&None, LateRows::Ignore, Duration::ZERO));
+        let too_often = TooOftenRule { when: None, count: 5, within: minute };
+        assert_eq!((&often.kind, often.late_rows), (&RuleKind::TooOften(too_often), LateRows::Count));
+        assert_eq!((often.per.as_deref(), often.min_interval), (Some(&["site".to_string()][..]), 60 * minute));
+        let answer = ExpectedRule { start: "a".into(), expect: "b".into(), abort: Some("c".into()), within: minute };
+        assert_eq!((&no_answer.kind, no_answer.settle), (&RuleKind::Expected(answer), Some(Duration::from_secs(5))));
     }
 
     /// A rule that can't do what it is meant to do is found when the file is read, not when nothing
@@ -299,6 +432,16 @@ mod tests {
             ("{name: a, missing_data: {after: 10s}}", "buffer.max_age"),
             ("{name: a, missing_data: {after: 1h, check_every: 0s}}", "check_every"),
             ("{name: a, treshold: {column: v, max: 1}}", "treshold"),
+            ("{name: a, range: {column: v, max: 1, count: 0}}", "range.count"),
+            ("{name: a, sql: {when: x, count: 0}}", "sql.count"),
+            ("{name: a, too_often: {count: 1, within: 1m}}", "too_often.count"),
+            ("{name: a, too_often: {count: 2000, within: 1m}}", "max_occurrences"),
+            ("{name: a, too_often: {count: 2, within: 0s}}", "too_often.within"),
+            ("{name: a, expected: {start: x, within: 1m}}", "expect"),
+            ("{name: a, expected: {start: x, expect: y, within: 0s}}", "expected.within"),
+            ("{name: a, per: [b, b], missing_data: {after: 1h}}", "named twice"),
+            ("{name: a, late_rows: count, range: {column: v, max: 1}}", "late_rows"),
+            ("{name: a, settle: 1s, range: {column: v, max: 1}}", "settle"),
             ("{name: '', missing_data: {after: 1h}}", "name"),
         ] {
             let error = read(&format!("  - {rule}")).expect_err(rule);

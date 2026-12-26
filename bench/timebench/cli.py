@@ -312,7 +312,10 @@ def cmd_orders(args: argparse.Namespace, _: BenchConfig) -> None:
         print("Open bugs:", *(f"  {bug}: {', '.join(bug.shown_by())}" for bug in orders.BUGS), sep="\n")
         return
     js = args.writer == "js"
-    options = orders.Options(tuple(args.groups), args.quick, args.jobs, args.engine, args.others, js, args.issue)
+    catalog = args.catalog or orders.built_catalog()
+    options = orders.Options(
+        tuple(args.groups), args.quick, args.jobs, args.engine, args.others, js, args.issue, catalog
+    )
     try:
         options.chosen()
     except ValueError as e:
@@ -342,6 +345,7 @@ def add_orders(commands: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     o.add_argument("--engine", type=Path, help="a folder with the timelake package to check (default: the installed)")
     o.add_argument("--writer", choices=("python", "js"), default="python", help="js: the JavaScript writer, with Bun")
     o.add_argument("--others", type=Path, help="the same for the processes beside the writer, e.g. an older release")
+    o.add_argument("--catalog", type=Path, help="the program timelake-catalog (default: the one that was built last)")
     o.add_argument("--out", type=Path, help="a JSON Lines file for the outcome of each order")
     o.set_defaults(func=cmd_orders)
 
