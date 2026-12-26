@@ -510,9 +510,22 @@ impl Table {
     }
 
     /// Begins a load in parts, or goes on with it.
-    fn load(&self, py: Python<'_>, load_id: &str) -> PyResult<Load> {
+    #[pyo3(signature = (load_id, on_conflict="existing"))]
+    fn load(&self, py: Python<'_>, load_id: &str, on_conflict: &str) -> PyResult<Load> {
+        let (table, on_conflict) = (self.get(), on_conflict.parse().map_err(to_py_err)?);
+        Ok(Load { inner: run(py, async move { table.load(load_id).await })?.on_conflict(on_conflict) })
+    }
+
+    /// The loads that aren't published.
+    fn loads(&self, py: Python<'_>) -> PyResult<Vec<OpenLoad>> {
         let table = self.get();
-        Ok(Load { inner: run(py, async move { table.load(load_id).await })? })
+        Ok(run(py, async move { table.loads().await })?.into_iter().map(OpenLoad::from).collect())
+    }
+
+    /// Discards the loads that got no part for a while.
+    fn discard_loads(&self, py: Python<'_>, idle: &str) -> PyResult<Vec<OpenLoad>> {
+        let (table, idle) = (self.get(), timelake::parse_duration(idle).map_err(|err| to_py_err(err.into()))?);
+        Ok(run(py, async move { table.discard_loads(idle).await })?.into_iter().map(OpenLoad::from).collect())
     }
 
     /// Compaction (sort + dedup), retention, rollup refresh, a last-value index if there is none, and snapshot expiry.
@@ -642,6 +655,7 @@ impl Load {
             bytes: published.bytes,
             version: table.version(),
             files_merged: published.files_merged,
+            rows_left_out: published.rows_left_out,
             commit_ms: published.commit.as_secs_f64() * 1000.0,
             duplicate: published.duplicate,
         };
@@ -657,6 +671,32 @@ impl Load {
 
     fn __repr__(&self) -> String {
         format!("Load({:?})", self.inner.id())
+    }
+}
+
+/// An entry of `Table.loads`.
+#[derive(IntoPyObject)]
+struct OpenLoad {
+    id: String,
+    parts: usize,
+    rows: u64,
+    bytes: u64,
+    begun_at_ms: i64,
+    added_at_ms: i64,
+    publishing: bool,
+}
+
+impl From<timelake::LoadInfo> for OpenLoad {
+    fn from(load: timelake::LoadInfo) -> Self {
+        Self {
+            id: load.id,
+            parts: load.parts,
+            rows: load.rows,
+            bytes: load.bytes,
+            begun_at_ms: load.begun_at.timestamp_millis(),
+            added_at_ms: load.added_at.timestamp_millis(),
+            publishing: load.publishing,
+        }
     }
 }
 
@@ -677,6 +717,7 @@ struct PublishedSummary {
     bytes: u64,
     version: u64,
     files_merged: usize,
+    rows_left_out: u64,
     commit_ms: f64,
     duplicate: bool,
 }

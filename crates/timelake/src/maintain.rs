@@ -47,9 +47,9 @@ const READ_BATCH_ROWS: usize = 4 * 1024;
 /// Batches each input of a compaction reads ahead of the merge (decoding overlaps merging).
 const READ_AHEAD: usize = 1;
 /// Rows per batch the merge hands the writer.
-const MERGED_BATCH_ROWS: usize = 64 * 1024;
+pub(crate) const MERGED_BATCH_ROWS: usize = 64 * 1024;
 /// Groups compaction rewrites at once, at most: each holds the row group it is writing.
-const CONCURRENT_REWRITES: usize = 4;
+pub(crate) const CONCURRENT_REWRITES: usize = 4;
 /// How many manifest lists or manifests expiry reads at once.
 const CONCURRENT_METADATA_READS: usize = 16;
 
@@ -451,24 +451,6 @@ async fn rewrite_groups(
     Ok(futures::stream::iter(rewrites).buffered(CONCURRENT_REWRITES).collect().await)
 }
 
-/// Merges each group of files, which no snapshot has to refer to, as compaction does. The new files of each group are
-/// queued in `uploads`. Once one group fails, so does all of it, and the caller aborts the uploads.
-pub(crate) async fn merge_files(
-    table: &Table,
-    groups: &[(Option<i32>, Vec<LiveEntry>)],
-    uploads: &Uploads,
-) -> Result<Vec<Vec<DataFile>>> {
-    let merged = rewrite_groups(table, groups, uploads).await?;
-    let files = |rewrite: Result<Rewrite>| match rewrite? {
-        Rewrite::Done(rewritten) => Ok(rewritten.files),
-        Rewrite::Unmatched(paths) => {
-            let name = table.name();
-            Err(Error::Conflict(format!("{name}: its columns no longer match those of {}", paths.join(", "))))
-        }
-    };
-    merged.into_iter().map(files).collect()
-}
-
 /// Merges the rows of `files` (oldest commit first), files of one partition, into sorted,
 /// deduplicated new files that `writer` writes, as streams (spec 19): memory is a few batches per
 /// file and the row group being written, however large the partition.
@@ -586,7 +568,7 @@ pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions, read_
 
 /// Reads a data file's footer, to read its rows with the table's `columns`: `None` if they can't be
 /// matched with the file's for certain.
-async fn open(
+pub(crate) async fn open(
     table: &Table,
     columns: &TableColumns,
     file: &DataFile,
@@ -619,7 +601,7 @@ fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
 
 /// Reads a data file in a task of its own, a few batches ahead of the merge, aligned to the table
 /// `schema`. A file that isn't in the order of the key is read whole and sorted by `sort` first.
-fn read_ahead(
+pub(crate) fn read_ahead(
     schema: SchemaRef,
     file: ParquetRecordBatchStreamBuilder<ParquetFile>,
     sort: Option<Vec<String>>,

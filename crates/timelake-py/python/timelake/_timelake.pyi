@@ -1,7 +1,7 @@
 """Type stub for the native module (Rust, built with PyO3)."""
 
 from collections.abc import Mapping, Sequence
-from typing import final
+from typing import Literal, final
 
 import pyarrow as pa
 
@@ -15,6 +15,7 @@ from timelake._types import (
     FlushReport,
     HasArrowSchema,
     MaintainReport,
+    OpenLoad,
     PublishResult,
     QueryStats,
     RequestStats,
@@ -250,7 +251,7 @@ class Table:
         A rollback lowers it, as it takes the rows out of the table. Call ``refresh()`` before for the newest version.
         """
 
-    def load(self, load_id: str) -> Load:
+    def load(self, load_id: str, on_conflict: Literal["existing", "loaded"] = "existing") -> Load:
         """Begins a load of history in parts, which readers see all at once, or goes on with the load ``load_id``.
 
         Unlike appends, the parts are in no version of the table until ``Load.publish``. So live appends don't slow
@@ -264,8 +265,25 @@ class Table:
         A run that stopped can be started again with the same id: parts that are there are skipped. Once the load is
         published, a run with its id adds nothing, as long as the table keeps batch ids (``batch-id-retention``).
 
+        ``on_conflict`` says which row counts if the table has one with the same series and time when the load is
+        published: the ``"existing"`` one, so that history changes no value that arrived live or was corrected since, or
+        the ``"loaded"`` one, for corrections. Rows that arrive after that replace loaded ones, as after any append. It
+        applies to tables with ``dedup``: others keep both rows.
+
         Raises:
-            ValueError: The id is empty, or the store can't list objects.
+            ValueError: The id is empty, ``on_conflict`` is another word, or the store can't list objects.
+        """
+
+    def loads(self) -> list[OpenLoad]:
+        """The loads that aren't published, the one that got a part last at the end.
+
+        Their files take up storage until someone publishes them, or discards them.
+        """
+
+    def discard_loads(self, idle: str) -> list[OpenLoad]:
+        """Discards the loads that got no part for ``idle``, such as ``"7d"``, and returns them.
+
+        Those whose publishing has begun stay: publish them again to end it.
         """
 
     def maintain(

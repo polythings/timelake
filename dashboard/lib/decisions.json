@@ -455,6 +455,19 @@
     "issues": [612]
   },
   {
+    "number": 48,
+    "slug": "0048-staged-loads",
+    "title": "History is written beside the table and published at once",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "`timelake load` and `Table.load` write history beside the table and publish it at once. It took a fifth of the time of appends with their maintenance and two thirds of that of appends without. Without maintenance, the appends also kept the live writer from committing, and in four of five runs one of its appends failed. For some batches in the order of time, plain appends stay the simpler way, and one append is the fastest where all rows fit into memory. If the table has a row with the same series and time as a loaded one, the table's counts by default, since history mustn't replace a value that arrived live or was corrected. Whoever loads corrections says so. Publishing reads rows of the table only where files overlap and the series isn't new.",
+    "specs": [15],
+    "issues": [679, 707, 715]
+  },
+  {
     "number": 52,
     "slug": "0052-batches-read-again",
     "title": "A batch that doesn't fit a changed table is read again",
