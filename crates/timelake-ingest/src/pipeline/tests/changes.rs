@@ -318,7 +318,7 @@ async fn a_pipeline_has_a_limit_for_times_unless_the_table_says_another() {
 async fn a_new_limit_for_times_counts_also_if_no_record_was_stored_before() {
     let dir = TempDir::new().unwrap();
     let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
-    let mut stored = async || commit(&pipeline, ndjson(&[from_the_future("a")])).await.rows;
+    let stored = async || commit(&pipeline, ndjson(&[from_the_future("a")])).await.rows;
     assert_eq!(stored().await, 0);
     set_max_time_ahead(&dir, Some("off")).await;
     // The first one is read before the pipeline looks at the table again.
