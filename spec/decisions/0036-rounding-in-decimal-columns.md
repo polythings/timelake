@@ -56,7 +56,8 @@ number, once, before anything else sees the row, and with one implementation for
 changed. NaN, infinity, and numbers with too many digits stay errors. Decimals for each series aren't worth 3%.
 
 The setting binds Timelake's writers only. Other engines that write through the catalog convert by their own rules: of 200,000 made-up
-doubles with three decimals, DuckDB 2.0.1 converted 911 to another `decimal(10,2)` than this rule does.
+doubles with three decimals, DuckDB 2.0.1 converted 911 to another `decimal(10,2)` than this rule does. It multiplies the double by
+100 and rounds the product, which explains every one of the 200,000.
 
 ## How sure we are
 

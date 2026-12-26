@@ -98,7 +98,7 @@ catalog.create_table("iot.readings", schema, properties=settings)
 - Partitions and the sort order follow from the settings. You can leave them out, or say the same.
 - DuckDB needs to be told the partitions if the rows come with the table, as in the second statement: `day(time)`, or what [`chunk-interval`](/docs/settings) says. Without them, DuckDB 2.0 stops with an internal error.
 - The table has insertion times only if you give it a column `_ingest_ts` (a timestamp with a time zone). Without one, the row that was committed last counts.
-- [`round-decimals`](/docs/settings) can be set here too, but only Timelake’s own writers follow it. An engine that writes through the catalog converts numbers by its own rules, and doesn’t report how many changed. DuckDB 2.0 makes `1.00` of the double `1.005` in a `decimal(10,2)`, and Timelake makes `1.01`.
+- [`round-decimals`](/docs/settings) can be set here too, but only Timelake’s own writers follow it. Other engines convert numbers by their own rules, and don’t report how many changed. For the double `1.005` in a `decimal(10,2)`, Timelake stores `1.01`: it takes the shortest decimal text of the double, and rounds half away from zero. DuckDB 2.0 stores `1.00`: it multiplies the double by 100, which gives 100.49999999999999, and rounds that.
 - Without settings, it is a plain Iceberg table. Timelake can read it, and append to it if it has no partitions. It has no last-value index, dedup, retention, or rollups, and settings can’t make a Timelake table of it later. `timelake info` says which kind a table is.
 
 ## How fresh a table is

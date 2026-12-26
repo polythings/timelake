@@ -63,6 +63,7 @@ pub mod order;
 pub mod rollup;
 #[cfg(feature = "write")]
 pub mod rounding;
+#[cfg(feature = "write")]
 pub mod rows;
 pub mod settings;
 #[cfg(feature = "write")]
