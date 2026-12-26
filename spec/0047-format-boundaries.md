@@ -13,7 +13,7 @@ issues: [189, 190, 191, 193]
 
 **Planned** · updated 2026-10-21 · milestone: [Any table format, any file format](milestones/formats.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 2](0002-commits.md), [spec 7](0007-table-head.md), [spec 9](0009-settings.md), [spec 12](0012-late-data-and-dedup.md), [spec 13](0013-wasm-writes.md), [spec 21](0021-reader.md), [spec 24](0024-in-list-pruning.md)
-· decision records: [Data files stay Parquet, and Vortex waits until Iceberg has it](decisions/0001-vortex-waits-for-iceberg.md)
+· decision records: [Data files stay Parquet, and Vortex waits until Iceberg has it](decisions/0001-vortex-waits-for-iceberg.md), [Timelake has a commit layer of its own on iceberg-rust's types](decisions/0013-own-commit-layer.md)
 
 ## Summary
 
