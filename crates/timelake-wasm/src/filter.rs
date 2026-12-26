@@ -1,11 +1,14 @@
 //! Exact row filters: the time range and the series values.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow_arith::boolean::{and_kleene, or_kleene};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
-use arrow_array::{Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, Scalar, StringArray};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Decimal128Array, Float64Array, Int64Array, RecordBatch, Scalar, StringArray,
+};
 use arrow_cast::cast;
 use arrow_ord::cmp::{eq, gt_eq, lt};
 use arrow_schema::{DataType, TimeUnit};
@@ -41,6 +44,15 @@ fn json_array(v: &Json) -> Option<ArrayRef> {
 /// `v` as a scalar of type `ty`, or `None` when `ty` can't hold it exactly (`1.5` or `2^40` for
 /// an `int` column): such a value matches no row.
 fn exact_scalar(v: &Json, ty: &DataType) -> Result<Option<Scalar<ArrayRef>>> {
+    if let DataType::Decimal128(precision, scale) = ty {
+        // Not by casts: a `double` has other digits after them, and a text with fewer decimals than the column isn't
+        // the same text.
+        let Some(value) = written(v).and_then(|text| exact_decimal(&text, *precision, *scale)) else {
+            return Ok(None);
+        };
+        let value = Decimal128Array::from(vec![value]).with_precision_and_scale(*precision, *scale)?;
+        return Ok(Some(Scalar::new(Arc::new(value))));
+    }
     let Some(value) = json_array(v) else { return Ok(None) };
     // Casting is lossy (it truncates floats, and an impossible cast gives null); a value is exact
     // when it survives the round trip unchanged.
@@ -50,6 +62,48 @@ fn exact_scalar(v: &Json, ty: &DataType) -> Result<Option<Scalar<ArrayRef>>> {
     }
     let same = eq(&cast(&converted, value.data_type())?, &value)?;
     Ok((same.is_valid(0) && same.value(0)).then(|| Scalar::new(converted)))
+}
+
+/// A number or a text as it was written. For a number, these are the fewest digits that are read as the same `double`, as
+/// JavaScript prints it.
+fn written(v: &Json) -> Option<Cow<'_, str>> {
+    match v {
+        Json::Number(n) if n.is_f64() => n.as_f64().map(|n| n.to_string().into()),
+        Json::Number(n) => Some(n.to_string().into()),
+        Json::String(s) => Some(s.into()),
+        Json::Null | Json::Bool(_) | Json::Array(_) | Json::Object(_) => None,
+    }
+}
+
+/// The number in `text`, such as `-12.50` or `1e3`, as a decimal of this type has it: its digits without the point.
+/// `None` if there is none, or if it has more digits than the type, on either side of the point.
+fn exact_decimal(text: &str, precision: u8, scale: i8) -> Option<i128> {
+    let (number, exponent) = match text.trim().split_once(['e', 'E']) {
+        Some((number, exponent)) => (number, exponent.parse::<i32>().ok()?),
+        None => (text.trim(), 0),
+    };
+    let (sign, number) = match number.strip_prefix('-') {
+        Some(number) => (-1, number),
+        None => (1, number.strip_prefix('+').unwrap_or(number)),
+    };
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    let all = format!("{whole}{fraction}");
+    if all.is_empty() || !all.bytes().all(|digit| digit.is_ascii_digit()) {
+        return None;
+    }
+    let digits = all.trim_end_matches('0');
+    if digits.is_empty() {
+        return Some(0);
+    }
+    // `digits` times 10 to this power is the value without the point. Below 0, the type lacks some of them.
+    let zeros = i32::try_from(all.len() - digits.len()).ok()?;
+    let power = i32::from(scale)
+        .checked_add(exponent)?
+        .checked_add(zeros)?
+        .checked_sub_unsigned(fraction.len().try_into().ok()?)?;
+    let power = 10_i128.checked_pow(u32::try_from(power).ok()?)?;
+    let value = digits.parse::<i128>().ok()?.checked_mul(power)?;
+    (value < 10_i128.checked_pow(precision.into())?).then_some(sign * value)
 }
 
 /// Rows of `col` equal to any of `values`.
@@ -182,5 +236,73 @@ mod tests {
         assert_eq!(times(json!({ "series": { "tag": ["2"] } })), [30]);
         assert_eq!(times(json!({ "series": { "name": [7] } })), [30]);
         assert_eq!(times(json!({ "series": { "speed": [1.5, 2] } })), [20, 30]);
+    }
+
+    /// Whether the value `row` of a decimal column, without its point, is found by `asked`.
+    fn finds(ty: (u8, i8), row: i128, asked: &Json) -> bool {
+        let col = Decimal128Array::from(vec![row]).with_precision_and_scale(ty.0, ty.1).unwrap();
+        eq_any(&(Arc::new(col) as ArrayRef), std::slice::from_ref(asked)).unwrap().value(0)
+    }
+
+    /// A number is compared with a decimal by the digits that it was written with, however many the column has.
+    #[test]
+    fn a_decimal_is_found_by_its_digits() {
+        for (ty, row, asked) in [
+            ((10, 2), 123_456_789, json!(1_234_567.89)),
+            ((10, 2), 70, json!(0.7)),
+            ((10, 2), 70, json!("0.7")),
+            ((10, 2), 70, json!("0.70")),
+            ((10, 2), 70, json!(".700")),
+            ((10, 2), -70, json!(-0.7)),
+            ((10, 2), -70, json!("-0.7")),
+            ((10, 2), 700, json!(7)),
+            ((10, 2), 700, json!("+7")),
+            ((10, 2), 700_000, json!("7e3")),
+            ((10, 2), 70, json!("70E-2")),
+            ((10, 2), 0, json!(0)),
+            ((10, 2), 0, json!(-0.0)),
+            ((10, 2), 0, json!("0.000")),
+            ((10, 2), 9_999_999_999, json!(99_999_999.99)),
+            ((18, 4), 1_234_567_890_121_230, json!(123_456_789_012.123)),
+            ((18, 4), 987_654_321_098_765_000, json!(98_765_432_109_876.5)),
+            ((38, 9), 98_765_432_109_877_000, json!(98_765_432.109_877)),
+            ((38, 9), 123_456_789_012_500_000_000, json!(123_456_789_012.5)),
+            ((38, 9), 123_456_789_012_500_000_000, json!("123456789012.5")),
+            ((38, 0), 10_i128.pow(38) - 1, json!("9".repeat(38))),
+            ((38, 0), 10_i128.pow(30), json!(1e30)),
+            // More than an `i64` holds.
+            ((20, 0), 18_446_744_073_709_551_615, json!(u64::MAX)),
+        ] {
+            assert!(finds(ty, row, &asked), "{row} in {ty:?} by {asked}");
+        }
+    }
+
+    /// Nothing is rounded: a number that the column can't have matches no row, and neither does what isn't a number.
+    #[test]
+    fn a_decimal_is_not_found_by_another_number() {
+        for (ty, row, asked) in [
+            ((10, 2), 100, json!(1.005)),
+            ((10, 2), 100, json!("1.001")),
+            ((10, 2), 100, json!(1.01)),
+            ((10, 2), 100, json!(-1)),
+            ((10, 2), 0, json!(0.001)),
+            ((10, 2), 0, json!(1e-300)),
+            ((10, 2), 0, json!("1e-400")),
+            ((10, 2), 0, json!(1e300)),
+            ((10, 2), 0, json!("1e99999999999")),
+            ((10, 2), 0, json!(100_000_000)),
+            ((38, 0), 0, json!("1".repeat(39))),
+            ((10, 2), 0, json!("")),
+            ((10, 2), 0, json!(".")),
+            ((10, 2), 0, json!("-")),
+            ((10, 2), 0, json!("e5")),
+            ((10, 2), 0, json!("0x0")),
+            ((10, 2), 0, json!("--0")),
+            ((10, 2), 0, json!("0.0.0")),
+            ((10, 2), 0, json!(false)),
+            ((10, 2), 0, json!(null)),
+        ] {
+            assert!(!finds(ty, row, &asked), "{row} in {ty:?} by {asked}");
+        }
     }
 }
