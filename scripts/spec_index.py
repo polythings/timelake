@@ -66,8 +66,6 @@ class Spec(TypedDict):
     issues: list[int]
     milestones: list[str]
     """Slugs of the milestones it is part of."""
-    decisions: list[int]
-    """Numbers of the decision records about it."""
 
 
 class Milestone(TypedDict):
@@ -173,7 +171,6 @@ def specs() -> list[Spec]:
                 "related": [int(n) for n in fields.get("related", [])],
                 "issues": [int(n) for n in fields.get("issues", [])],
                 "milestones": [],
-                "decisions": [],
             }
         )
     return sorted(found, key=lambda s: s["number"])
@@ -217,8 +214,8 @@ def milestones(specs_: list[Spec]) -> list[Milestone]:
 
 
 def decisions(specs_: list[Spec]) -> list[Decision]:
-    """Every decision record, by number, each spec also listing the records about it."""
-    numbers = {s["number"]: s for s in specs_}
+    """Every decision record, by number."""
+    numbers = {s["number"] for s in specs_}
     found: list[Decision] = []
     for path in DECISIONS.glob("[0-9][0-9][0-9][0-9]-*.md"):
         fields, body = split(path)
@@ -256,8 +253,6 @@ def decisions(specs_: list[Spec]) -> list[Decision]:
         by = d["supersededBy"]
         if by is not None and (by not in taken or by <= d["number"]):
             fail(f"{d['slug']}.md: superseded-by must be the number of a later record, not {by}")
-        for n in d["specs"]:
-            numbers[n]["decisions"].append(d["number"])
     return found
 
 
@@ -292,8 +287,8 @@ def spec_header(
     parts.append(f"milestone{'s' if len(spec['milestones']) > 1 else ''}: {links}")
     related = [f"[spec {n}]({by_number[n]['slug']}.md)" for n in spec["related"] if n in by_number]
     line = " · ".join(parts) + ("\n· related: " + ", ".join(related) if related else "")
-    if spec["decisions"]:
-        why = [f"[{records[n]['title']}](decisions/{records[n]['slug']}.md)" for n in spec["decisions"]]
+    why = [f"[{d['title']}](decisions/{d['slug']}.md)" for d in records.values() if spec["number"] in d["specs"]]
+    if why:
         line += "\n· decision records: " + ", ".join(why)
     return f"# {spec['number']}. {spec['title']}\n\n{line}\n\n"
 

@@ -30,8 +30,6 @@ const SpecSchema = z.object({
   issues: z.array(z.number()),
   /** The slugs of the milestones it is part of. */
   milestones: z.array(z.string()),
-  /** The numbers of the decision records about it. */
-  decisions: z.array(z.number()),
 })
 export type Spec = z.infer<typeof SpecSchema>
 
@@ -123,6 +121,11 @@ export const RAW_DATA_LABEL: Record<Decision["rawData"], string> = {
   all: "In the repository",
   some: "Partly in the repository",
   none: "Not in the repository",
+}
+
+/** The decision records about a spec. */
+export function decisionsAbout(spec: Spec): Decision[] {
+  return DECISIONS.filter((d) => d.specs.includes(spec.number))
 }
 
 export function decisionByNumber(n: number): Decision | undefined {

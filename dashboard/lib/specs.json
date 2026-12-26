@@ -10,8 +10,7 @@
     "summary": "Every Timelake table is a plain Apache Iceberg table of Parquet files, so DuckDB, Spark, Trino, Snowflake and Athena read it with no Timelake software. Timelake adds its time-series conventions only through Iceberg's extension points (table properties, snapshot summaries, sidecar files), which other engines ignore.",
     "related": [2, 3, 4, 21],
     "issues": [104, 134],
-    "milestones": ["v0"],
-    "decisions": []
+    "milestones": ["v0"]
   },
   {
     "number": 2,
@@ -24,8 +23,7 @@
     "summary": "Every append, compaction and upgrade is one atomic Iceberg commit, made by Timelake's own commit layer on iceberg-rust's public types. Concurrent writers are safe without a catalog service: a conflicting commit is rebased and retried. Commits take three steps: everything uploaded in parallel, one conditional write, and a listing that confirms it.",
     "related": [1, 3, 11],
     "issues": [26, 39, 312, 518],
-    "milestones": ["v0", "fast-first-queries", "real-data", "technical-preview"],
-    "decisions": [8, 9, 10]
+    "milestones": ["v0", "fast-first-queries", "real-data", "technical-preview"]
   },
   {
     "number": 3,
@@ -38,8 +36,7 @@
     "summary": "Tables are committed through the object store alone: `vN.metadata.json` written with put-if-absent, plus a version hint, in the layout of Iceberg's Hadoop catalog. Plain DuckDB and Spark read the tables with no catalog service, and concurrent writers need nothing but the bucket.",
     "related": [2, 7, 32],
     "issues": [],
-    "milestones": ["v0"],
-    "decisions": []
+    "milestones": ["v0"]
   },
   {
     "number": 4,
@@ -52,8 +49,7 @@
     "summary": "Users define their own schema; a table becomes a Timelake table by declaring a time column and, optionally, a series key, dedup and a chunk interval, stored as `timelake.*` table properties. The contract drives the layout, dedup, retention and rollups. Creating tables with a contract is built; adopting existing Iceberg tables is planned.",
     "related": [5, 9, 10, 12],
     "issues": [130, 291, 295, 318],
-    "milestones": ["v0", "data-lifecycle", "technical-preview"],
-    "decisions": [4]
+    "milestones": ["v0", "data-lifecycle", "technical-preview"]
   },
   {
     "number": 5,
@@ -66,8 +62,7 @@
     "summary": "How a Timelake table's data sits in Parquet: time partitions from the contract, files sorted by (series…, time), 1M-row row groups with page indexes, delta-encoded times, dictionary-encoded values (floats falling back to byte-stream-split) and ZSTD. Parquet stays the format; Vortex was measured and kept for places Timelake owns the read path.",
     "related": [4, 12, 19, 21, 23],
     "issues": [33, 44, 55, 74, 76, 131],
-    "milestones": ["v0", "fast-first-queries"],
-    "decisions": [1, 5, 6, 7]
+    "milestones": ["v0", "fast-first-queries"]
   },
   {
     "number": 6,
@@ -80,8 +75,7 @@
     "summary": "The latest row of every series, kept in a small Parquet file per snapshot, so \"the current state of every device\" is answered in a few requests instead of a scan. Latest-row queries are rewritten onto it automatically. It works at hundreds of thousands of series; making its cost per commit independent of the series count is open.",
     "related": [4, 7, 12, 19, 21],
     "issues": [19, 57, 119, 120, 288, 290, 361, 366, 481, 555],
-    "milestones": ["v0", "millions-of-series"],
-    "decisions": [3]
+    "milestones": ["v0", "millions-of-series"]
   },
   {
     "number": 7,
@@ -94,8 +88,7 @@
     "summary": "Each commit also writes a head object with the table's metadata, live files, the last-value index and Parquet footers, so a cold query plans after one GET instead of six or seven dependent requests. Readers validate it with a listing or a check for the next version, and may reuse a checked version for `version-check-interval`.",
     "related": [2, 21, 22],
     "issues": [133],
-    "milestones": ["fast-first-queries"],
-    "decisions": []
+    "milestones": ["fast-first-queries"]
   },
   {
     "number": 8,
@@ -108,8 +101,7 @@
     "summary": "Tables record a table format version, a semantic version of its own separate from Timelake's, so a Timelake refuses tables it can't read or write correctly. `timelake upgrade` brings tables to the current format without data loss, as ordinary commits that `timelake rollback` can undo.",
     "related": [2, 7, 44],
     "issues": [25],
-    "milestones": ["upgrades-and-settings"],
-    "decisions": []
+    "milestones": ["upgrades-and-settings"]
   },
   {
     "number": 9,
@@ -122,8 +114,7 @@
     "summary": "Every engine feature has a setting that turns it on or off or picks its behaviour, at the table, session or call level, declared once in a registry that drives validation, `SHOW`, the CLI and the docs.",
     "related": [4, 21],
     "issues": [],
-    "milestones": ["upgrades-and-settings"],
-    "decisions": []
+    "milestones": ["upgrades-and-settings"]
   },
   {
     "number": 10,
@@ -136,8 +127,7 @@
     "summary": "Declare the other times a sample carries (server, gateway, sent, corrected) in the contract, choose which time decides the latest copy of a row (`latest-by`), record per commit the ranges and delays of each time, and query a table as of an insertion time. Proposed, waiting for review.",
     "related": [4, 12],
     "issues": [118],
-    "milestones": ["data-lifecycle", "technical-preview"],
-    "decisions": []
+    "milestones": ["data-lifecycle", "technical-preview"]
   },
   {
     "number": 11,
@@ -150,8 +140,7 @@
     "summary": "An append takes Arrow batches, aligns them to the table's schema, sorts them by (partition, series…, time), keeps the last of equal keys, writes Parquet in the table's layout and commits it, then runs inline maintenance. Writers batch rows and commit every few seconds or megabytes; batch IDs make retries safe.",
     "related": [2, 5, 12, 14, 15, 19],
     "issues": [54, 67, 464, 515],
-    "milestones": ["v0", "javascript-writes", "real-data", "technical-preview"],
-    "decisions": []
+    "milestones": ["v0", "javascript-writes", "real-data", "technical-preview"]
   },
   {
     "number": 12,
@@ -164,8 +153,7 @@
     "summary": "Late data is normal: it lands in its time partition and each commit records the ranges it touched. Copies of a row are removed by compaction and on read (the latest write wins by insertion time, then commit order); cold partitions compact sooner so dedup on read only touches recent data.",
     "related": [4, 19, 27, 30],
     "issues": [38, 66, 106],
-    "milestones": ["exact-before-compaction"],
-    "decisions": [4]
+    "milestones": ["exact-before-compaction"]
   },
   {
     "number": 13,
@@ -178,8 +166,7 @@
     "summary": "Append to and maintain tables from Cloudflare Workers and other JavaScript runtimes: the shared write path (rows, file writer, Iceberg manifests, commits, maintenance) in `timelake-format`, driven by `@timelake/client` through a store. Built and measured in workerd.",
     "related": [2, 7, 19],
     "issues": [37],
-    "milestones": ["javascript-writes"],
-    "decisions": []
+    "milestones": ["javascript-writes"]
   },
   {
     "number": 14,
@@ -192,8 +179,7 @@
     "summary": "Data visible to the Timelake reader within about a second of being written, before it is committed to the lake. Freshness comes in three modes: lake only (built), an object-store WAL (about 1 s, no extra infrastructure), and a managed hot store (sub-second); the reader merges the hot tier after each commit's WAL high-water mark.",
     "related": [11, 21, 36],
     "issues": [40, 53, 86, 107],
-    "milestones": ["fresh-data", "technical-preview"],
-    "decisions": []
+    "milestones": ["fresh-data", "technical-preview"]
   },
   {
     "number": 15,
@@ -206,8 +192,7 @@
     "summary": "Load months or years of history into a live table with one command: written in the final layout, staged on an Iceberg branch, validated, published atomically, resumable, with rollups refreshed afterwards. Existing rows win on conflict by default.",
     "related": [14, 16, 19],
     "issues": [],
-    "milestones": ["data-lifecycle", "technical-preview"],
-    "decisions": []
+    "milestones": ["data-lifecycle", "technical-preview"]
   },
   {
     "number": 16,
@@ -220,8 +205,7 @@
     "summary": "`import` infers a table contract from a source, creates the table and loads it through the backfill engine: CSV, Parquet and Iceberg first, then TimescaleDB and Postgres with a `--sync` cutover, then the long tail through DuckDB. CSV and Parquet import with schema inference is built; the rest is planned.",
     "related": [4, 15],
     "issues": [],
-    "milestones": ["v0", "data-lifecycle", "technical-preview"],
-    "decisions": []
+    "milestones": ["v0", "data-lifecycle", "technical-preview"]
   },
   {
     "number": 17,
@@ -234,8 +218,7 @@
     "summary": "Deletes never mutate data: a logical delete adds deletion vectors and an audit record and can be undone; retention drops whole partitions (built); a purge is the explicit, audited, irreversible exception.",
     "related": [18, 27],
     "issues": [16, 41],
-    "milestones": ["data-lifecycle", "technical-preview"],
-    "decisions": []
+    "milestones": ["data-lifecycle", "technical-preview"]
   },
   {
     "number": 18,
@@ -248,8 +231,7 @@
     "summary": "Erasure of a data subject: an immediate logical delete across every table, then a batched physical purge (daily by default, `--now` on demand, alerts past 7 days) that reaches every copy, verified and certified without logging personal data.",
     "related": [17, 35],
     "issues": [],
-    "milestones": ["data-lifecycle", "technical-preview"],
-    "decisions": []
+    "milestones": ["data-lifecycle", "technical-preview"]
   },
   {
     "number": 19,
@@ -262,8 +244,7 @@
     "summary": "Compaction merges small files into large ones sorted by (series…, time), removing copies of rows (the latest write wins), so tables stay fast without Glue or Spark jobs. It is a streaming k-way merge with memory of one batch per input, shared by the engine and the WebAssembly writer. Inline compaction is size-tiered; cold partitions are rewritten into one file.",
     "related": [5, 12, 13, 20],
     "issues": [12, 49, 52, 61, 66, 68, 69, 70, 77, 135, 291],
-    "milestones": ["v0", "exact-before-compaction", "javascript-writes"],
-    "decisions": [7]
+    "milestones": ["v0", "exact-before-compaction", "javascript-writes"]
   },
   {
     "number": 20,
@@ -276,8 +257,7 @@
     "summary": "The jobs Timelake replaces Glue with (compaction, rollup refresh, retention, snapshot expiry and file cleanup) run inline after appends when thresholds are met, or as one stateless `timelake maintain` command. Nothing outside Timelake has to be scheduled. Orphan-file cleanup and sharded runs are open.",
     "related": [13, 19, 27],
     "issues": [18, 50, 271, 313, 433, 443],
-    "milestones": ["v0", "real-data", "technical-preview"],
-    "decisions": []
+    "milestones": ["v0", "real-data", "technical-preview"]
   },
   {
     "number": 21,
@@ -290,8 +270,7 @@
     "summary": "The Timelake reader (CLI, Rust, Python, and a WebAssembly reader for JavaScript) runs SQL on DataFusion over Timelake tables, and uses what a generic engine doesn't know: dedup on read, the last-value index, rollup routing, series-aware scans, time-series functions, and I/O tuned for object storage. Plain DuckDB still reads the same tables ([spec 1](0001-iceberg-tables.md)).",
     "related": [1, 6, 12, 22, 27, 33],
     "issues": [17, 32, 36, 56, 62, 285, 286, 291, 541],
-    "milestones": ["v0"],
-    "decisions": [2]
+    "milestones": ["v0"]
   },
   {
     "number": 22,
@@ -304,8 +283,7 @@
     "summary": "A caching layer under every read: immutable objects (data files, manifests, index files) in 1 MiB blocks, in memory and optionally on local disk shared by processes, with a read's missing blocks fetched together in GETs of at most 1 MiB. Repeat queries on S3 run at local speed.",
     "related": [7, 21, 23],
     "issues": [42, 71, 85, 88, 278],
-    "milestones": ["fast-first-queries"],
-    "decisions": []
+    "milestones": ["fast-first-queries"]
   },
   {
     "number": 23,
@@ -318,8 +296,7 @@
     "summary": "Late materialization: the reader applies filters while decoding Parquet and decodes the other columns only for rows that pass. It helps on local disk and costs a round trip per row group on object storage, so the default turns it on for local files only.",
     "related": [21, 22],
     "issues": [75],
-    "milestones": ["fast-first-queries"],
-    "decisions": []
+    "milestones": ["fast-first-queries"]
   },
   {
     "number": 24,
@@ -332,8 +309,7 @@
     "summary": "`column IN (…)` filters of more than 20 values skip row groups and pages whose range holds none of the values, which DataFusion's pruning leaves alone. On object storage the same pruning uses a join's runtime filter, so a dashboard over a list of devices reads only their pages.",
     "related": [4, 21],
     "issues": [103, 121],
-    "milestones": ["fast-first-queries", "millions-of-series"],
-    "decisions": [4]
+    "milestones": ["fast-first-queries", "millions-of-series"]
   },
   {
     "number": 25,
@@ -346,8 +322,7 @@
     "summary": "`ORDER BY time DESC LIMIT k`, and the k newest buckets of a `GROUP BY time_bucket(…)`, read time partitions newest first and stop once older partitions can't hold a row of the answer. \"The latest readings before a time\" and \"the last few buckets\" stop scanning the whole table.",
     "related": [21, 27],
     "issues": [72, 279, 419, 421],
-    "milestones": ["fast-first-queries"],
-    "decisions": []
+    "milestones": ["fast-first-queries"]
   },
   {
     "number": 26,
@@ -360,8 +335,7 @@
     "summary": "Queries that work through each series in time order (signal aggregates, and windows partitioned by the series key and ordered by time) read files so that each series arrives whole and in order: files in time order, each scan partition a contiguous stretch of time, and only the files that overlap merged in series order. No repartitioning or sorting.",
     "related": [12, 21, 30],
     "issues": [],
-    "milestones": ["time-series-sql"],
-    "decisions": []
+    "milestones": ["time-series-sql"]
   },
   {
     "number": 27,
@@ -374,8 +348,7 @@
     "summary": "A rollup is a Timelake table of aggregates per time bucket, defined in SQL, refreshed incrementally from the raw table's changed buckets, and used automatically by the reader with exact answers. Coarser queries and fewer keys are answered by re-aggregating a rollup, and wider rollups are computed from narrower ones.",
     "related": [12, 28, 30, 31],
     "issues": [15, 136, 616],
-    "milestones": ["time-series-sql", "millions-of-series"],
-    "decisions": []
+    "milestones": ["time-series-sql", "millions-of-series"]
   },
   {
     "number": 28,
@@ -388,8 +361,7 @@
     "summary": "Time-series SQL functions with descriptive names and pandas aliases: bucketing, gap filling, selection, statistics, quantiles, changes, time-weighted aggregates, downsampling, rolling windows. Functions with a design of their own have their own spec; the rest are listed here with their issues. Built so far: `time_bucket`, `time_buckets`, the fills, the signal aggregates, the gap aggregates, `m4`, and `first`, `last` and `value_at`.",
     "related": [29, 30, 31, 33],
     "issues": [124, 125, 126, 127],
-    "milestones": ["time-series-sql"],
-    "decisions": []
+    "milestones": ["time-series-sql"]
   },
   {
     "number": 29,
@@ -402,8 +374,7 @@
     "summary": "`time_bucket` groups readings into fixed-width buckets; the table function `time_buckets(width, start, end [, origin])` lists every bucket of a range, empty ones included, to join readings against; and the window functions `forward_fill`, `backward_fill` and `interpolate` fill the empty ones. Together they give one row per bucket for charts and reports.",
     "related": [27, 28],
     "issues": [59],
-    "milestones": ["v0", "time-series-sql"],
-    "decisions": []
+    "milestones": ["v0", "time-series-sql"]
   },
   {
     "number": 30,
@@ -416,8 +387,7 @@
     "summary": "`time_weighted_mean`, `integral`, `counter_diff` and `counter_rate` over irregular readings, exact, as fast as `avg`. They share one mergeable state (runs of readings), which rollups store and several aggregates of one column compute once; a condition counts as 1 while true, for time in a state and uptime. `gap_count` and `gap_seconds`, how often and how long readings stopped, are run aggregates of the same kind.",
     "related": [26, 27, 28, 31],
     "issues": [],
-    "milestones": ["time-series-sql"],
-    "decisions": []
+    "milestones": ["time-series-sql"]
   },
   {
     "number": 31,
@@ -430,8 +400,7 @@
     "summary": "`m4(time, value)` returns a group's first, smallest, largest and last points, a mergeable state that rollups store and merge for wider buckets. After Apache IoTDB's time-window M4.",
     "related": [27, 28],
     "issues": [],
-    "milestones": ["time-series-sql"],
-    "decisions": []
+    "milestones": ["time-series-sql"]
   },
   {
     "number": 32,
@@ -444,8 +413,7 @@
     "summary": "`timelake-catalog`, an Iceberg REST catalog that is optional and can scale to zero, so Snowflake, Trino, Athena and Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans with Timelake's indexes. Built: the part of the API for reading and changing tables, as a library and a program over the object-store catalog ([spec 3](0003-object-store-catalog.md)), with the metadata of tables cached. To come: commit queueing, scan planning, and commit events.",
     "related": [2, 3, 7, 27, 34, 35],
     "issues": [129],
-    "milestones": ["any-engine", "technical-preview"],
-    "decisions": []
+    "milestones": ["any-engine", "technical-preview"]
   },
   {
     "number": 33,
@@ -458,8 +426,7 @@
     "summary": "A loadable DuckDB extension that makes DuckDB Timelake-aware: dedup on read, index-aware scans, the hot tier, and the function library, with the same kernels as the Timelake reader. Plain DuckDB already reads every table ([spec 1](0001-iceberg-tables.md)); the extension closes the gap to the Timelake reader for people who keep DuckDB.",
     "related": [1, 12, 14, 21, 28],
     "issues": [128],
-    "milestones": ["any-engine", "technical-preview"],
-    "decisions": []
+    "milestones": ["any-engine", "technical-preview"]
   },
   {
     "number": 34,
@@ -472,8 +439,7 @@
     "summary": "Snowflake queries Timelake tables in place as Iceberg tables, through the REST catalog or registered metadata files, set up by one command, with time-series helpers mapped onto Snowflake built-ins.",
     "related": [3, 27, 28],
     "issues": [220],
-    "milestones": ["any-engine", "technical-preview"],
-    "decisions": []
+    "milestones": ["any-engine", "technical-preview"]
   },
   {
     "number": 35,
@@ -486,8 +452,7 @@
     "summary": "Documented patterns for many tenants: a shared table with a tenant column, a namespace per tenant, or a bucket per tenant, with their isolation and cost, plus credential vending and per-tenant retention, rollups and quotas.",
     "related": [18, 32, 40],
     "issues": [],
-    "milestones": ["any-engine", "technical-preview"],
-    "decisions": []
+    "milestones": ["any-engine", "technical-preview"]
   },
   {
     "number": 36,
@@ -500,8 +465,7 @@
     "summary": "A library-first pipeline for ingestion with in-stream rules (thresholds, flatlines, heartbeats, anomalies), deployable embedded, on Lambda, as a container or at the edge, writing alarms to an events table and real-time sinks.",
     "related": [2, 11, 14, 37, 42],
     "issues": [48, 109, 110, 113, 270, 426, 446, 482, 483, 484, 485, 486, 488, 490, 492, 493],
-    "milestones": ["fresh-data", "technical-preview"],
-    "decisions": []
+    "milestones": ["fresh-data", "technical-preview"]
   },
   {
     "number": 37,
@@ -514,8 +478,7 @@
     "summary": "Typed events produced from data (rules, SQL definitions, pass-through) and published at least once to any event system, in-stream or triggered by commits, with the events table as the durable record.",
     "related": [36, 39],
     "issues": [109, 110, 113, 487, 489],
-    "milestones": ["fresh-data", "technical-preview"],
-    "decisions": []
+    "milestones": ["fresh-data", "technical-preview"]
   },
   {
     "number": 38,
@@ -528,8 +491,7 @@
     "summary": "Dashboards' usual requests answered by one GET: read models declared with the frontend's Zod schemas, stored as time tiles in the bucket, and regenerated from each commit's snapshot diff.",
     "related": [13, 27, 37],
     "issues": [112],
-    "milestones": ["apps"],
-    "decisions": []
+    "milestones": ["apps"]
   },
   {
     "number": 39,
@@ -542,8 +504,7 @@
     "summary": "User-defined Python functions whose results Timelake keeps up to date the way it keeps rollups: recomputing the windows each commit affects.",
     "related": [27, 37, 38],
     "issues": [],
-    "milestones": ["apps"],
-    "decisions": []
+    "milestones": ["apps"]
   },
   {
     "number": 40,
@@ -556,8 +517,7 @@
     "summary": "An MCP server and client operations that let LLM agents find, understand and read time-series data, within permission sets the reader enforces by rewriting plans, with results that fit a context window and every query audited.",
     "related": [21, 35, 46],
     "issues": [219],
-    "milestones": ["agents"],
-    "decisions": []
+    "milestones": ["agents"]
   },
   {
     "number": 41,
@@ -570,8 +530,7 @@
     "summary": "Devices write to a local table and a sync agent moves committed data to the lake: store and forward, resumable, prioritized, exactly once through idempotent batches, with per-device credentials.",
     "related": [14, 42],
     "issues": [116],
-    "milestones": ["edge"],
-    "decisions": []
+    "milestones": ["edge"]
   },
   {
     "number": 42,
@@ -584,8 +543,7 @@
     "summary": "A single binary on site that devices send data, metrics, logs and blobs to, which buffers and forwards to the lake, runs rules locally, and serves recent data from its cache when the uplink is down.",
     "related": [36, 41, 43],
     "issues": [],
-    "milestones": ["edge"],
-    "decisions": []
+    "milestones": ["edge"]
   },
   {
     "number": 43,
@@ -598,8 +556,7 @@
     "summary": "An experiment: the same engine as one long-lived server on local NVMe, with the bucket as the durable copy and Postgres wire and Flight SQL protocols, measured against TimescaleDB before anything is built.",
     "related": [14, 21, 42],
     "issues": [101],
-    "milestones": ["server-mode"],
-    "decisions": []
+    "milestones": ["server-mode"]
   },
   {
     "number": 44,
@@ -612,8 +569,7 @@
     "summary": "One reproducible suite run against Timelake and every alternative with each system's own tooling: TSBS IoT and DevOps plus lake-specific workloads (streaming ingest, late data, maintenance, cost), local and on object storage, every run kept with its commit, and a weekly regression run.",
     "related": [8, 45, 46],
     "issues": [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 581],
-    "milestones": ["v0", "benchmarks"],
-    "decisions": []
+    "milestones": ["v0", "benchmarks"]
   },
   {
     "number": 45,
@@ -626,8 +582,7 @@
     "summary": "A plant historian workload: thousands of tags at mixed rates, gateways going offline and resending, duplicates, every opponent on one table, checked against a reference for correct answers, and reported with cost per month and growth.",
     "related": [44],
     "issues": [],
-    "milestones": ["benchmarks"],
-    "decisions": []
+    "milestones": ["benchmarks"]
   },
   {
     "number": 46,
@@ -640,8 +595,7 @@
     "summary": "Does an LLM agent answer questions about time-series data more correctly, with fewer tokens and tool calls, when the data is in Timelake? One agent loop against the same data through different arms, scored on generated tasks with known answers.",
     "related": [40, 45],
     "issues": [],
-    "milestones": ["agents"],
-    "decisions": []
+    "milestones": ["agents"]
   },
   {
     "number": 47,
@@ -654,7 +608,6 @@
     "summary": "The engine, the WASM reader and writer, and maintenance reach tables and data files through two boundaries from [lakekit](https://github.com/polythings/lakekit): a common table view (Iceberg today) and a data file format (Parquet today). What makes Timelake a time-series engine stays here: the head, the last-value index, dedup on read, newest-first scans, rollups, and the SQL functions. Iceberg and Parquet stay the defaults; another format is a choice a table makes, Vortex first once Iceberg lists it.",
     "related": [1, 2, 7, 9, 12, 13, 21, 24],
     "issues": [189, 190, 191, 193],
-    "milestones": ["formats"],
-    "decisions": [1]
+    "milestones": ["formats"]
   }
 ]
