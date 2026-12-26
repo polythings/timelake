@@ -410,7 +410,7 @@ GROUP BY 1
 
 ## Reading with DuckDB
 
-Timelake tables follow Iceberg’s Hadoop-catalog layout, so DuckDB’s iceberg extension reads a table directory directly. It sees committed data and none of the reader’s rewrites.
+Timelake tables follow Iceberg’s Hadoop-catalog layout, so DuckDB’s iceberg extension reads a table directory directly. It sees committed data and none of the reader’s rewrites. To write to tables as well, and to name them without their paths, attach a [REST catalog](/docs/rest-catalog).
 
 ```sql
 INSTALL iceberg; LOAD iceberg;

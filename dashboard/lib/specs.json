@@ -464,7 +464,7 @@
     "versions": ["unreleased"],
     "summary": "A library-first pipeline for ingestion with in-stream rules (thresholds, flatlines, heartbeats, anomalies), deployable embedded, on Lambda, as a container or at the edge, writing alarms to an events table and real-time sinks.",
     "related": [2, 11, 14, 37, 42],
-    "issues": [48, 109, 110, 113, 270, 426, 446, 450, 482, 483, 484, 485, 486, 488, 490],
+    "issues": [48, 109, 110, 113, 270, 426, 446, 482, 483, 484, 485, 486, 488, 490, 492, 493],
     "milestones": ["fresh-data", "technical-preview"]
   },
   {
@@ -568,7 +568,7 @@
     "versions": [],
     "summary": "One reproducible suite run against Timelake and every alternative with each system's own tooling: TSBS IoT and DevOps plus lake-specific workloads (streaming ingest, late data, maintenance, cost), local and on object storage, every run kept with its commit, and a weekly regression run.",
     "related": [8, 45, 46],
-    "issues": [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 612],
+    "issues": [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 581, 612],
     "milestones": ["v0", "benchmarks"]
   },
   {

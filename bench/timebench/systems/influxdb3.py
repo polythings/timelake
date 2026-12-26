@@ -199,6 +199,20 @@ class InfluxDB3(System):
         return {"objects": n, "bytes": size, "data_files": n, "data_bytes": size, "expiring_bytes": 0}
 
     @override
+    def unanswered(self, sql: str) -> str | None:
+        text = sql.replace("'", "''")
+        known = sql_client(self.url, self.database, timeout=10)(
+            "SELECT phase, running, end2end_duration FROM system.queries"
+            f" WHERE query_text = '{text}' ORDER BY issue_time DESC LIMIT 1"
+        )
+        if not known.num_rows:
+            return "it doesn't know the query"
+        if known["running"][0].as_py():
+            return "running"
+        nanoseconds = known["end2end_duration"].cast(pa.duration("ns")).cast(pa.int64())[0].as_py()
+        return f"ended after {nanoseconds / 1e9:.1f} s ({known['phase'][0].as_py()})"
+
+    @override
     @classmethod
     def version(cls, place: Place) -> dict[str, str]:
         def ask() -> dict[str, str]:
@@ -269,13 +283,16 @@ def plain_type(t: pa.DataType) -> pa.DataType:
     return t.value_type if pa.types.is_dictionary(t) else t
 
 
-def sql_client(url: str, database: str) -> Callable[[str], pa.Table]:
-    """Connects to the server at ``url``: a function that runs SQL there and takes the answer in Arrow batches."""
-    ask = sql_stream(url, database)
+def sql_client(url: str, database: str, timeout: float | None = None) -> Callable[[str], pa.Table]:
+    """Connects to the server at ``url``: a function that runs SQL there and takes the answer in Arrow batches.
+
+    ``timeout``: the most seconds that an answer may take.
+    """
+    ask = sql_stream(url, database, timeout)
     return lambda sql: ask(sql).read_all()
 
 
-def sql_stream(url: str, database: str) -> Callable[[str], flight.FlightStreamReader]:
+def sql_stream(url: str, database: str, timeout: float | None = None) -> Callable[[str], flight.FlightStreamReader]:
     """The same, with an answer that is still arriving."""
     from pyarrow import flight
 
@@ -285,6 +302,6 @@ def sql_stream(url: str, database: str) -> Callable[[str], flight.FlightStreamRe
 
     def query(sql: str) -> flight.FlightStreamReader:
         ticket = json.dumps({"database": database, "sql_query": sql, "query_type": "sql"})
-        return client.do_get(flight.Ticket(ticket.encode()))
+        return client.do_get(flight.Ticket(ticket.encode()), flight.FlightCallOptions(timeout=timeout))
 
     return query

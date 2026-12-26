@@ -24,7 +24,7 @@ RestCatalog("timelake", uri="http://127.0.0.1:8181").load_table("iot.readings").
 
 ```sql
 -- DuckDB. With a token: CREATE SECRET catalog (TYPE iceberg, TOKEN '…'), and SECRET catalog in place of the type 'none'.
-ATTACH '' AS lake (TYPE iceberg, ENDPOINT 'http://127.0.0.1:8181', AUTHORIZATION_TYPE 'none');
+ATTACH '' AS lake (TYPE iceberg, URI 'http://127.0.0.1:8181', AUTHORIZATION_TYPE 'none');
 SELECT count(*) FROM lake.iot.readings;
 ```
 

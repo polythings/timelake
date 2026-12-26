@@ -1,14 +1,13 @@
 //! What a pipeline has done since it was opened, and what it can't do now.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 /// The wait before the first retry; it doubles up to the longest.
 const FIRST_RETRY: Duration = Duration::from_millis(200);
-const LONGEST_RETRY: Duration = Duration::from_secs(30);
+pub(crate) const LONGEST_RETRY: Duration = Duration::from_secs(30);
 
 /// Counts since the pipeline was opened, and what it holds now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -42,6 +41,10 @@ pub struct Stats {
     /// their own, and came again after their batch was committed together with others, or after the table's history had
     /// lost its commit. If the rules hadn't seen them the first time, an event is missing.
     pub rule_unknown_times: u64,
+    /// Batches that the rules left out, because nobody can tell which rows of the table are theirs, and nothing of them
+    /// is left to look at instead: they came again like the rows above, and by now they are too large, or no rows are
+    /// made of them any more. If the rules hadn't seen them the first time, events are missing.
+    pub rule_unknown_batches: u64,
     /// Rows on which a rule's condition failed, such as a division by zero. They don't count for it.
     pub rule_errors: u64,
     /// Series and groups that the rules have forgotten, since there are more than `limits.max_rule_series`.
@@ -59,12 +62,69 @@ pub struct Stats {
     /// The rules that don't do all of their work now, each with the reason. Nothing is compared with one whose column the
     /// table has lost, or has with a type that the rule can't use. Others go on without a commit that they failed on.
     pub failing_rules: BTreeMap<String, String>,
-    /// The failure being retried now, or what stopped the pipeline, if there is one.
+    /// The failure being retried now, or what stopped the pipeline, if there is one. A call to a stream counts once it
+    /// has failed for a minute.
     pub failing: Option<String>,
+    /// Batches with an id wait until `timelake maintain` has run: somebody deleted a file that says which ids a table
+    /// has. `failing` names it.
+    pub batch_ids_lost: bool,
     /// Batches accepted and not committed yet.
     pub held_batches: usize,
     /// Bytes of them.
     pub held_bytes: usize,
+    /// The inputs that read from another service, by name, and whether it answered last.
+    pub connected: BTreeMap<String, bool>,
+    /// Those of them that read a stream.
+    pub streams: BTreeMap<String, StreamStats>,
+}
+
+/// How far an input is with its stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StreamStats {
+    /// This process reads the stream. If not, it waits to take over from the one that does.
+    pub reads: bool,
+    /// For each shard, how far the table is behind it. Empty while another process reads.
+    pub behind: BTreeMap<String, Duration>,
+    /// How often records were lost, since the stream had deleted them before they were read.
+    pub gaps: u64,
+    /// The shards of which nothing has come into the table for more than ten minutes, although this process reads
+    /// them. One without new records isn't among them.
+    pub stalled: usize,
+}
+
+/// What an input that reads a stream reports.
+#[cfg(feature = "kinesis")]
+#[derive(Debug, Default)]
+pub(crate) struct StreamStatus(Mutex<StreamNow>);
+
+#[cfg(feature = "kinesis")]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StreamNow {
+    pub reads: bool,
+    /// The last call of each kind to the stream, and to each of its shards, had an answer.
+    pub connected: bool,
+    /// What doesn't work, if that has lasted.
+    pub failing: Option<String>,
+    /// For each shard, until when (ms) the table has what arrived.
+    pub complete_until: BTreeMap<String, i64>,
+    pub gaps: u64,
+    pub stalled: usize,
+}
+
+#[cfg(feature = "kinesis")]
+impl StreamStatus {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, StreamNow> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stats(&self) -> StreamStats {
+        let StreamNow { reads, complete_until, gaps, stalled, .. } = self.lock().clone();
+        let now = chrono::Utc::now().timestamp_millis();
+        let behind = |until: i64| Duration::from_millis(u64::try_from(now.saturating_sub(until)).unwrap_or(0));
+        let behind = complete_until.into_iter().map(|(shard, until)| (shard, behind(until))).collect();
+        StreamStats { reads, behind, gaps, stalled }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -83,6 +143,7 @@ pub(crate) struct Counters {
     pub events: AtomicU64,
     pub rule_skips: AtomicU64,
     pub rule_unknown_times: AtomicU64,
+    pub rule_unknown_batches: AtomicU64,
     pub rule_errors: AtomicU64,
     pub rule_series_forgotten: AtomicU64,
     pub rule_rows_forgotten: AtomicU64,
@@ -91,9 +152,11 @@ pub(crate) struct Counters {
     failures: AtomicU64,
     failing_rules: Mutex<BTreeMap<String, String>>,
     /// What is being tried again, in the order it was started.
-    failing: Mutex<BTreeMap<u64, String>>,
+    failing: Mutex<BTreeMap<u64, Failure>>,
     retries: AtomicU64,
     stopped: OnceLock<String>,
+    #[cfg(feature = "kinesis")]
+    streams: Mutex<BTreeMap<String, std::sync::Arc<StreamStatus>>>,
 }
 
 /// The commits that rules failed on, in one part of the source.
@@ -116,7 +179,7 @@ impl Counters {
 
     /// Something to be tried until it works; `what` completes "can't …".
     pub(crate) fn retry<'c>(&'c self, what: &'c str) -> Retry<'c> {
-        Retry { counters: self, what, id: self.retries.fetch_add(1, Ordering::Relaxed), wait: FIRST_RETRY }
+        Retry { counters: self, what, id: self.retries.fetch_add(1, Ordering::Relaxed), backoff: Backoff::default() }
     }
 
     /// An attempt failed.
@@ -145,8 +208,9 @@ impl Counters {
 
     pub(crate) fn snapshot(&self) -> Stats {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
-        // By itself: a lock that is taken in the expression below is held until its end.
+        // By themselves: a lock that is taken in the expression below is held until its end.
         let rule_skipped_commits = self.skipped().values().map(|skipped| skipped.count).sum();
+        let batch_ids_lost = self.failing().values().any(|failure| failure.ids_lost);
         Stats {
             batches: get(&self.batches),
             messages: get(&self.messages),
@@ -161,14 +225,66 @@ impl Counters {
             events: get(&self.events),
             rule_skips: get(&self.rule_skips),
             rule_unknown_times: get(&self.rule_unknown_times),
+            rule_unknown_batches: get(&self.rule_unknown_batches),
             rule_errors: get(&self.rule_errors),
             rule_series_forgotten: get(&self.rule_series_forgotten),
             rule_rows_forgotten: get(&self.rule_rows_forgotten),
             rule_skipped_commits,
             failing_rules: self.all_failing_rules(),
-            failing: self.stopped.get().cloned().or_else(|| self.failing().values().next().cloned()),
+            failing: self
+                .stopped
+                .get()
+                .cloned()
+                .or_else(|| self.failing().values().next().map(|failure| failure.why.clone()))
+                .or_else(|| self.failing_stream()),
+            batch_ids_lost,
+            connected: self.connected(),
+            streams: self.streams(),
             ..Stats::default()
         }
+    }
+
+    /// Where the input `name` reports how far it is with its stream.
+    #[cfg(feature = "kinesis")]
+    pub(crate) fn stream(&self, name: &str) -> std::sync::Arc<StreamStatus> {
+        self.streams.lock().unwrap_or_else(PoisonError::into_inner).entry(name.into()).or_default().clone()
+    }
+
+    #[cfg(feature = "kinesis")]
+    fn connected(&self) -> BTreeMap<String, bool> {
+        let streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        streams.iter().map(|(name, status)| (name.clone(), status.lock().connected)).collect()
+    }
+
+    #[cfg(not(feature = "kinesis"))]
+    #[expect(clippy::unused_self, reason = "as with an input that reads a stream")]
+    fn connected(&self) -> BTreeMap<String, bool> {
+        BTreeMap::new()
+    }
+
+    /// What doesn't work with the stream of an input.
+    #[cfg(feature = "kinesis")]
+    fn failing_stream(&self) -> Option<String> {
+        let streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        streams.iter().find_map(|(name, status)| Some(format!("input {name:?}: {}", status.lock().failing.as_ref()?)))
+    }
+
+    #[cfg(not(feature = "kinesis"))]
+    #[expect(clippy::unused_self, reason = "as with an input that reads a stream")]
+    fn failing_stream(&self) -> Option<String> {
+        None
+    }
+
+    #[cfg(feature = "kinesis")]
+    fn streams(&self) -> BTreeMap<String, StreamStats> {
+        let streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        streams.iter().map(|(name, status)| (name.clone(), status.stats())).collect()
+    }
+
+    #[cfg(not(feature = "kinesis"))]
+    #[expect(clippy::unused_self, reason = "as with an input that reads a stream")]
+    fn streams(&self) -> BTreeMap<String, StreamStats> {
+        BTreeMap::new()
     }
 
     fn all_failing_rules(&self) -> BTreeMap<String, String> {
@@ -193,8 +309,54 @@ impl Counters {
         self.skipped_commits.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn failing(&self) -> MutexGuard<'_, BTreeMap<u64, String>> {
+    fn failing(&self) -> MutexGuard<'_, BTreeMap<u64, Failure>> {
         self.failing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Waits between attempts: twice as long each time, up to the longest.
+#[derive(Debug)]
+pub(crate) struct Backoff(Duration);
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self(FIRST_RETRY)
+    }
+}
+
+impl Backoff {
+    /// How long to wait now: up to half of it less, so that many who failed together don't try again
+    /// together.
+    pub(crate) fn next(&mut self) -> Duration {
+        let wait = self.0;
+        self.0 = (wait * 2).min(LONGEST_RETRY);
+        wait.mul_f64(rand::random_range(0.5..1.0))
+    }
+}
+
+/// Why an attempt failed.
+#[derive(Debug)]
+pub(crate) struct Failure {
+    why: String,
+    /// Only maintenance of the table helps.
+    ids_lost: bool,
+}
+
+impl From<timelake::Error> for Failure {
+    fn from(e: timelake::Error) -> Self {
+        Self { why: e.to_string(), ids_lost: matches!(e, timelake::Error::BatchIdsLost(_)) }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(why: String) -> Self {
+        Self { why, ids_lost: false }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(why: &str) -> Self {
+        why.to_owned().into()
     }
 }
 
@@ -204,18 +366,18 @@ pub(crate) struct Retry<'c> {
     counters: &'c Counters,
     what: &'c str,
     id: u64,
-    wait: Duration,
+    backoff: Backoff,
 }
 
 impl Retry<'_> {
     /// Reports that an attempt failed with `error`, and waits until it is time for the next one.
-    pub(crate) async fn after(&mut self, error: impl fmt::Display) {
-        let failure = format!("can't {}: {error}", self.what);
-        tracing::error!(pipeline = %self.counters.pipeline, "{failure}; trying again within {:?}", self.wait);
+    pub(crate) async fn after(&mut self, error: impl Into<Failure>) {
+        let (error, wait) = (error.into(), self.backoff.next());
+        let failure = Failure { why: format!("can't {}: {}", self.what, error.why), ..error };
+        tracing::error!(pipeline = %self.counters.pipeline, "{}; trying again in {wait:?}", failure.why);
         self.counters.failed();
         self.counters.failing().insert(self.id, failure);
-        tokio::time::sleep(self.wait.mul_f64(rand::random_range(0.5..1.0))).await;
-        self.wait = (self.wait * 2).min(LONGEST_RETRY);
+        tokio::time::sleep(wait).await;
     }
 }
 

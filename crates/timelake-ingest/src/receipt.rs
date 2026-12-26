@@ -28,6 +28,8 @@ pub struct Committed {
     pub ignored: usize,
     /// The batch was in the table already, so its rows were not written again.
     pub duplicate: bool,
+    /// Bytes it took in memory once it was read.
+    pub(crate) bytes: usize,
 }
 
 /// Why a record isn't in the table.

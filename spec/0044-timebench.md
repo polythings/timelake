@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-26
 versions: []
 related: [8, 45, 46]
-issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 612]
+issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 581, 612]
 ---
 
 # 44. Benchmark harness: timebench
@@ -205,6 +205,7 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - [#137](https://github.com/polythings/timelake/issues/137) Bench: the public benchmarks still to run
 - [#138](https://github.com/polythings/timelake/issues/138) Bench: Iceberg written the way an expert team would
 - [#139](https://github.com/polythings/timelake/issues/139) Bench: one published run per popular object store, and a compatibility matrix in CI
+- [#581](https://github.com/polythings/timelake/issues/581) Benchmark: a query without an answer says what its server knows
 
 ## History
 
@@ -249,5 +250,6 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
   time show where it changed.
 - 2026-12-26: a third fault (#560): asked over HTTP, InfluxDB now and then gave no answer to four `iiot` queries that it
   answers in 1.4 to 4.3 s over Arrow Flight (scale `tiny`). Its timeouts in the published runs are marked.
+- 2026-12-26: a query without an answer has the word of its server in the run, for InfluxDB first (#581).
 - 2026-12-26: the stream of small reads measured on S3, with each cache on and off (`bench/results/PERFORMANCE.md`, #81).
 - 2026-12-26: all data of one customer: the workload `tenants` and `timebench export`; what a delete will be measured by (#612).
