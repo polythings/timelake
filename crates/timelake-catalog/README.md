@@ -5,7 +5,9 @@ for engines that find tables through a catalog and not by a path. It is optional
 tables without it, at the same time. It serves namespaces and tables: listing, loading, creating, and dropping them, and
 commits.
 
-It keeps no state. Object storage holds everything, so any number of catalogs can serve one warehouse.
+It keeps no state. Object storage holds everything, so any number of catalogs can serve one warehouse. Each load of a
+table asks the store for a newer version. `--max-age 10s` leaves that out if there was such a look less than 10 seconds
+ago, and clients see others' commits that much later. The next version is always committed on the newest one.
 
 ```bash
 timelake-catalog --warehouse s3://bucket/warehouse        # http://127.0.0.1:8181, for programs on this machine

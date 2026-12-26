@@ -1,0 +1,206 @@
+diff --git a/crates/timelake/src/cache.rs b/crates/timelake/src/cache.rs
+index fc8449ca8..f15ca328a 100644
+--- a/crates/timelake/src/cache.rs
++++ b/crates/timelake/src/cache.rs
+@@ -29,6 +29,8 @@ pub(crate) struct Caches {
+     /// Heads (by URI) this process deleted and hasn't written since: not deleted again.
+     pub(crate) deleted_heads: LruCache<String, ()>,
+     pub(crate) loading: Loading,
++    pub(crate) waiting: crate::commit::waits::Waiting,
++    pub(crate) lost: crate::commit::waits::Lost,
+ }
+ 
+ /// A table version that this process loaded or committed.
+@@ -59,6 +61,8 @@ impl Caches {
+     /// Caches that keep at most `metadata_bytes` of metadata files.
+     pub(crate) fn new(metadata_bytes: u64) -> Self {
+         Self {
++            waiting: Default::default(),
++            lost: Default::default(),
+             metadata: MetadataCache::new(metadata_bytes),
+             tables: LruCache::new(TABLES),
+             deleted_heads: LruCache::new(TABLES),
+diff --git a/crates/timelake/src/commit.rs b/crates/timelake/src/commit.rs
+index b37cba7f7..ec43db10e 100644
+--- a/crates/timelake/src/commit.rs
++++ b/crates/timelake/src/commit.rs
+@@ -50,6 +50,7 @@ mod contention;
+ mod crash;
+ mod put;
+ pub(crate) mod queue;
++pub(crate) mod waits;
+ mod verify;
+ 
+ pub(crate) use put::{PutResult, put_version};
+@@ -155,6 +156,7 @@ async fn commit_with(
+     props: &HashMap<String, String>,
+     data: &Uploads,
+ ) -> Result<Outcome> {
++    waits::let_others_go(&table).await;
+     let (mut base, mut looked) = (table.clone(), false);
+     loop {
+         rows_writable(&base)?;
+@@ -231,13 +233,14 @@ struct Attempts {
+     started: Instant,
+     limit: Duration,
+     made: usize,
++    ticket: Option<waits::Ticket>,
+     /// How long the commit waited for its turn.
+     queued: Duration,
+ }
+ 
+ impl Attempts {
+     fn new(table: &Table) -> Self {
+-        Self { started: Instant::now(), limit: table.contract().commit_timeout, made: 1, queued: Duration::ZERO }
++        Self { started: Instant::now(), limit: table.contract().commit_timeout, made: 1, ticket: None, queued: Duration::ZERO }
+     }
+ 
+     /// Another writer committed the version after `base` first: the newest version (`newest`, if a check found one, or a
+@@ -253,7 +256,14 @@ impl Attempts {
+             }));
+         }
+         self.made += 1;
+-        back_off(self.made).await;
++        waits::has_lost(base);
++        if waits::after() > 0 && self.made > waits::after() && self.ticket.is_none() {
++            self.ticket = Some(waits::Ticket::take(base).await);
++        }
++        match &self.ticket {
++            Some(ticket) => ticket.turn().await,
++            None => waits::back_off(self.made).await,
++        }
+         rebase(base, newest).await
+     }
+ }
+diff --git a/crates/timelake/src/commit/contention.rs b/crates/timelake/src/commit/contention.rs
+index 28ab8becf..9cadaf5ff 100644
+--- a/crates/timelake/src/commit/contention.rs
++++ b/crates/timelake/src/commit/contention.rs
+@@ -125,10 +125,10 @@ async fn writer(lake: Lake, w: i32, writers: Writers, run: Duration) -> (Vec<Dur
+ async fn measure() {
+     let set = |name: &str| std::env::var(name).ok().and_then(|value| value.parse().ok());
+     let (run, rounds) = (Duration::from_secs(set("TL_SECONDS").unwrap_or(20)), set("TL_ROUNDS").unwrap_or(3));
+-    let cases = [(1, 1, 0), (1, 4, 0), (1, 8, 0), (1, 32, 0), (1, 8, 1000), (2, 4, 0), (4, 8, 0), (8, 1, 0)];
+-    for maintain in [false, true] {
++    let cases = [(1, 1, 0), (4, 1, 0), (8, 1, 0), (16, 1, 0), (8, 1, 4000), (16, 1, 4000)];
++    for maintain in [true] {
+         for (processes, each, period) in cases {
+-            for queue in [false, true] {
++            for queue in [true] {
+                 let writers = Writers { processes, each, period: Duration::from_millis(period), queue, maintain };
+                 for round in 1..=rounds {
+                     let line = contend(&writers, run).await.line();
+diff --git a/crates/timelake/src/commit/waits.rs b/crates/timelake/src/commit/waits.rs
+new file mode 100644
+index 000000000..786d28c77
+--- /dev/null
++++ b/crates/timelake/src/commit/waits.rs
+@@ -0,0 +1,92 @@
++//! PROTOTYPE (#592): a commit that has lost several times leaves an object that the others' listing shows.
++use std::collections::HashMap;
++use std::sync::{LazyLock, Mutex};
++use std::time::Duration;
++
++use bytes::Bytes;
++use tokio::time::Instant;
++
++use crate::lake::Lake;
++use crate::table::Table;
++
++static START: LazyLock<Instant> = LazyLock::new(Instant::now);
++fn var(name: &str, or: u64) -> u64 {
++    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or)
++}
++pub(crate) fn after() -> usize {
++    usize::try_from(var("TL_AFTER", 0)).unwrap()
++}
++
++/// By lake and location: who waits, oldest first.
++#[derive(Debug, Default)]
++pub(crate) struct Waiting(Mutex<HashMap<String, Vec<String>>>);
++impl Waiting {
++    pub(crate) fn seen(&self, location: &str, mut names: Vec<String>) {
++        names.sort();
++        self.0.lock().unwrap().insert(location.to_string(), names);
++    }
++    fn of(&self, location: &str) -> Vec<String> {
++        self.0.lock().unwrap().get(location).cloned().unwrap_or_default()
++    }
++}
++
++/// When a commit of this process last lost, by lake and location.
++#[derive(Debug, Default)]
++pub(crate) struct Lost(Mutex<HashMap<String, Instant>>);
++
++pub(crate) fn has_lost(table: &Table) {
++    table.lake().caches().lost.0.lock().unwrap().insert(table.location().to_string(), Instant::now());
++}
++
++/// The wait after a lost attempt, by TL_BACKOFF: `grow` (up to TL_CAP ms, doubling), `shrink`, `none`, or as it is.
++pub(crate) async fn back_off(attempt: usize) {
++    let cap = var("TL_CAP", 1000) as f64;
++    let ms = match std::env::var("TL_BACKOFF").as_deref() {
++        Ok("grow") => rand::random::<f64>() * (25.0 * 2f64.powi(attempt as i32 - 2)).min(cap),
++        Ok("shrink") => rand::random::<f64>() * 100.0 / (attempt as f64 - 1.0),
++        Ok("none") => 0.0,
++        _ => return super::back_off(attempt).await,
++    };
++    tokio::time::sleep(Duration::from_secs_f64(ms / 1000.0)).await;
++}
++
++/// Lets those go first that wait: before the first attempt of a commit.
++pub(crate) async fn let_others_go(table: &Table) {
++    let lost = table.lake().caches().lost.0.lock().unwrap().get(table.location()).copied();
++    let pause = var("TL_PAUSE", 0) as f64;
++    if pause > 0.0 && lost.is_some_and(|at| at.elapsed() < Duration::from_millis(var("TL_MEMORY", 10_000))) {
++        tokio::time::sleep(Duration::from_secs_f64(rand::random::<f64>() * pause / 1000.0)).await;
++    }
++    let others = table.lake().caches().waiting.of(table.location()).len() as u64;
++    if after() > 0 && others > 0 {
++        tokio::time::sleep(Duration::from_millis((var("TL_YIELD", 250) * others).min(var("TL_MOST", 1000)))).await;
++    }
++}
++
++/// This commit's place, taken after it lost several times.
++pub(crate) struct Ticket {
++    lake: Lake,
++    location: String,
++    name: String,
++}
++impl Ticket {
++    pub(crate) async fn take(table: &Table) -> Self {
++        let name = format!("v-waits-{:013}-{:016x}", START.elapsed().as_millis(), rand::random::<u64>());
++        let uri = format!("{}/metadata/{name}", table.location());
++        table.lake().storage().write(&uri, Bytes::from_static(b"{}")).await.unwrap();
++        Self { lake: table.lake().clone(), location: table.location().to_string(), name }
++    }
++    /// Waits as long as those before it need.
++    pub(crate) async fn turn(&self) {
++        let older = self.lake.caches().waiting.of(&self.location).iter().filter(|n| **n < self.name).count() as u64;
++        tokio::time::sleep(Duration::from_millis(older * var("TL_STEP", 100))).await;
++    }
++}
++impl Drop for Ticket {
++    fn drop(&mut self) {
++        let (lake, uri) = (self.lake.clone(), format!("{}/metadata/{}", self.location, self.name));
++        crate::background::spawn(async move {
++            let _ = lake.storage().delete(&uri).await;
++        });
++    }
++}
+diff --git a/crates/timelake/src/lake.rs b/crates/timelake/src/lake.rs
+index 3d88e6393..5d084192c 100644
+--- a/crates/timelake/src/lake.rs
++++ b/crates/timelake/src/lake.rs
+@@ -444,7 +444,10 @@ impl Lake {
+ 
+     /// Every version whose metadata file is there. An error on stores that can't list.
+     pub(crate) async fn listed_versions(&self, location: &str) -> Result<Versions> {
+-        Ok(versions(self.storage().list_prefix_all(&metadata_prefix(location)).await?))
++        let listed = self.storage().list_prefix_all(&metadata_prefix(location)).await?;
++        let waiting = listed.iter().filter_map(|o| o.uri.rsplit('/').next().filter(|n| n.starts_with("v-waits-")));
++        self.caches().waiting.seen(location, waiting.map(str::to_string).collect());
++        Ok(versions(listed))
+     }
+ 
+     /// The newest version of the table at `location` by a listing. An error on stores that can't list.
