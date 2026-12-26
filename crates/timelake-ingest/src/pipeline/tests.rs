@@ -21,7 +21,7 @@ use crate::payload::{Message, Payload};
 use crate::receipt::Committed;
 use crate::stats::FIRST_RETRY;
 
-mod changes;
+pub(crate) mod changes;
 #[cfg(feature = "kinesis")]
 mod claims;
 #[cfg(feature = "http")]
@@ -422,26 +422,30 @@ async fn begins_to_fail(pipeline: &Pipeline) {
 
 /// Where a commit is held for a crash, or what it does instead of committing.
 #[derive(Clone, Debug)]
-enum Fault {
+pub(crate) enum Fault {
     None,
     /// The commit never starts.
     HangBefore,
-    /// The commit starts when the test gives a permit.
-    #[cfg(feature = "http")]
+    /// Each attempt starts when the test gives a permit, on the version that the table has by then: maintenance looks
+    /// for it beside the commits.
     HangUntilPermitted(Arc<Semaphore>),
     /// The commit lands, and its result is never seen.
     HangAfter,
     /// The first attempts fail without writing.
     FailFirst(usize),
+    /// The first attempt meets another schema, which the table has only for a moment.
+    UnfitOnce,
     /// The first attempt lands, and its result isn't known.
     UnknownOnce,
+    /// The same, and the table is looked at again before that is said, when the test gives a permit.
+    UnknownUntilPermitted(Arc<Semaphore>),
     /// The first attempt doesn't land, and its result isn't known. Meanwhile that of another process does.
     AnotherLands,
 }
 
 /// The lake's table with a fault, and permits that say when it was reached.
 #[derive(Debug)]
-struct Faulty {
+pub(crate) struct Faulty {
     table: LakeTable,
     fault: Fault,
     attempts: AtomicUsize,
@@ -464,6 +468,18 @@ enum History {
     Expired,
 }
 
+impl Faulty {
+    /// Waits until `attempts` to commit have begun.
+    pub(crate) async fn attempted(&self, attempts: usize) {
+        let attempted = tokio::time::timeout(SOON, async {
+            while self.attempts.load(Ordering::SeqCst) < attempts {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        attempted.await.expect("nothing is committed");
+    }
+}
+
 #[async_trait]
 impl Destination for Faulty {
     fn table(&self) -> Option<Table> {
@@ -472,24 +488,32 @@ impl Destination for Faulty {
 
     fn parts_per_append(&self) -> usize {
         // Most tests count the appends of a batch.
-        if matches!(self.fault, Fault::UnknownOnce) { self.table.parts_per_append() } else { 1 }
+        let has_several = matches!(self.fault, Fault::UnknownOnce | Fault::HangUntilPermitted(_));
+        if has_several { self.table.parts_per_append() } else { 1 }
     }
 
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         match self.fault {
             Fault::HangBefore => {}
-            #[cfg(feature = "http")]
             Fault::HangUntilPermitted(ref permits) => {
-                // The permit is there for the next one, too.
-                drop(permits.acquire().await.unwrap());
+                permits.acquire().await.unwrap().forget();
+                self.table.known(&[]).await?;
                 return self.table.append(parts).await;
             }
             Fault::FailFirst(n) if attempt < n => {
                 return Err(timelake::Error::Invalid("the store is down".into()).into());
             }
+            Fault::UnfitOnce if attempt == 0 => return Ok(Appended::Unfit),
             Fault::UnknownOnce if attempt == 0 => {
                 self.table.append(parts).await?;
+                return Err(timelake::Error::CommitUnknown("the connection broke".into()).into());
+            }
+            Fault::UnknownUntilPermitted(ref permits) if attempt == 0 => {
+                self.table.append(parts).await?;
+                self.reached.add_permits(1);
+                drop(permits.acquire().await.unwrap());
+                self.table.known(&[]).await?;
                 return Err(timelake::Error::CommitUnknown("the connection broke".into()).into());
             }
             Fault::AnotherLands if attempt == 0 => {
@@ -533,7 +557,7 @@ async fn open_faulty(dir: &TempDir, more: &str, fault: Fault) -> (Pipeline, Arc<
     start_faulty(dir, config(dir, more), fault).await
 }
 
-async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) -> (Pipeline, Arc<Faulty>) {
+pub(crate) async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) -> (Pipeline, Arc<Faulty>) {
     let lake = lake(dir);
     let table = open_table(&lake, &config.outputs.table).await.unwrap();
     let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));

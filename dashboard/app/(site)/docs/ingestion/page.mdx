@@ -198,6 +198,7 @@ The content type says how the body is read: `application/json`, `application/x-n
 | 413 | The body is over `max_body` or `limits.max_held_bytes` | In smaller parts |
 | 429 | The pipeline is full. Nothing was kept | Yes, later |
 | 503 | Not committed within `ack_timeout`, or the pipeline is stopping. The batch may still be committed | Yes, with the same key |
+| 503 | Another program [changed the table](#when-the-table-changes), and the batch doesn’t fit it any more. None of its rows are stored | Yes, with the same key |
 | None | The client’s own timeout was shorter, or the connection was closed. The batch may still be committed | Yes, with the same key |
 
 The token is checked first. The pipeline’s limits are checked next, before the body is read, and again while it is read and decompressed. The rest of a refused body is thrown away.
@@ -287,17 +288,24 @@ If the pipeline or an input can’t go on, for example because [the table was dr
 
 ## When the table changes
 
-Another program can change the table while the pipeline runs. The pipeline sees a new schema with its next commit. The batches that are sent after that commit was acknowledged are read into it, and those before may be. A record with a field that has no column any more is then a dead letter, as at any other time.
+Another program can change the table while the pipeline runs. The pipeline sees a new schema with its next commit. The batches that are sent after that commit was acknowledged are read into it, and those before may be. A field that has no column any more is then what [`unknown_fields`](#decoding) says, as at any other time: the record is a dead letter, or the field is left out.
 
-The pipeline stops, instead of trying again, when what it holds can’t be committed any more:
+A batch that was read before may not fit the new schema, because it has a value for a column that was dropped or renamed, or for one that got another type. A new column, or a wider type such as `long` instead of `int`, is no reason. None of the rows of such a batch are stored, and the other batches of the same commit are. It has to be read again, so that its records are judged by the new schema:
 
-- **Rows it has read already don’t fit the new schema**, because a column they have was dropped or changed its type.
+- **[A Kinesis input](/docs/ingestion/kinesis)** still has the records, and does that by itself.
+- **A client of the [HTTP input](#http)** gets the answer 503, and sends the batch again.
+- **In a library**, `Receipt::committed` returns `WaitError::SchemaChanged`. Push the batch again, with the same id if it has one. The pipeline goes on, but has no copy of the batch, only the rows that it made of it.
+
+A record that doesn’t fit the new schema either is a dead letter then, so a batch comes again only if the table has been changed once more. If some of its records were rejected the first time, they can be in the dead-letter table twice, as after a crash. `timelake_ingest_returned_batches_total` and `stats().returned` count the batches that were given back.
+
+The pipeline stops, instead of trying again, when it can’t store anything any more:
+
 - **The configuration doesn’t work with the new schema**, for example because a processor makes a column that is gone. What was committed before is still acknowledged.
 - **The table was dropped, or dropped and created again.** A new table of the same name can be meant for other data, and it doesn’t know the ids of earlier batches.
 
 A pipeline that stopped refuses new batches, `committed` and `close` return an error, and `stats().failing` has the reason. The batches it held aren’t acknowledged, so their senders send them again. One of them can be in the table all the same, if the answer to its commit was lost. Opened again, it reads the table as it is then, and creates it if it is missing and `outputs.table.create` is set.
 
-With `when_replaced: continue` under `outputs.table`, the pipeline goes on when its table was dropped and created again: the rows it holds and all later ones go into the new table, if they fit it and the configuration works with it. The default is `stop`, because somebody made the new table, perhaps for other data. With `continue`, nothing that is in the new table is lost, but it also gets the rows that were meant for the old one. It isn’t possible with a [Kinesis input](/docs/ingestion/kinesis#how-far-it-has-read). A batch that was written to the old table and is sent again is written to the new one too. While there is no table at all, the pipeline still stops.
+With `when_replaced: continue` under `outputs.table`, the pipeline goes on when its table was dropped and created again: the rows it holds and all later ones go into the new table, if the configuration works with it. A batch whose rows don’t fit it has to be sent again, as above. The default is `stop`, because somebody made the new table, perhaps for other data. With `continue`, nothing that is in the new table is lost, but it also gets the rows that were meant for the old one. It isn’t possible with a [Kinesis input](/docs/ingestion/kinesis#how-far-it-has-read). A batch that was written to the old table and is sent again is written to the new one too. While there is no table at all, the pipeline still stops.
 
 [Rules](#rules) don’t stop the pipeline:
 

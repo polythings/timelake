@@ -279,7 +279,8 @@ impl Pipeline {
         self.accept(0, batch.into())
     }
 
-    /// Commits everything accepted before the call, without waiting for the buffer's limits.
+    /// Commits everything accepted before the call, without waiting for the buffer's limits. It is no error if a batch
+    /// has to be sent again ([`WaitError::SchemaChanged`]): its receipt says that.
     pub async fn flush(&self) -> Result<(), WaitError> {
         let (sender, done) = oneshot::channel();
         self.send(|_| Command::Flush(sender)).map_err(|_| WaitError::Stopped)?;
@@ -490,6 +491,7 @@ impl Input {
         let _ = self.pipeline.flush().await;
         match receipt.committed().await {
             Ok(committed) => Ok(Ok(committed)),
+            Err(WaitError::SchemaChanged) => Ok(Err(LeftAlone::SchemaChanged)),
             Err(_) if too_large.is_some_and(|too_large| too_large.load(Ordering::Acquire)) => {
                 Ok(Err(LeftAlone::TooLarge))
             }
@@ -528,6 +530,8 @@ pub(crate) enum LeftAlone {
     /// Another process writes it.
     NotOurs,
     TooLarge,
+    /// Its rows don't fit the table any more. It has to be read again.
+    SchemaChanged,
 }
 
 /// Room for one batch in a pipeline, given back when dropped.
@@ -573,4 +577,4 @@ pub(crate) async fn open_table(lake: &Lake, config: &TableConfig) -> Result<Tabl
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

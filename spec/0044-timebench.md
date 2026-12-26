@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-26
 versions: []
 related: [8, 45, 46]
-issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 581]
+issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 581, 612]
 ---
 
 # 44. Benchmark harness: timebench
@@ -137,6 +137,15 @@ refresh, so its tuned answers right after ingest are wrong where they read them.
 - **Weekly regression run (decided 2026-10-15):** `bench/profiles/weekly.toml` every Monday (and `iiot.toml`, industrial IoT, every Thursday, so each fits in a day: every system on local disk, then the lake systems on S3, since 2026-10-20) on one fixed instance in us-east-2 (c8gd.2xlarge, local NVMe), started by a GitHub Actions workflow through a role limited to that instance. The instance stops itself when done; an hourly job commits finished runs, so a run may take longer than a GitHub job. When AWS has no capacity for the instance, the start asks again every 15 minutes for up to 5 hours. Same workloads, scales and pinned competitor versions each week, so changes in the history come from Timelake. No benchmark runs in CI.
 - **A gate on request and byte counts in CI (2026-12-23):** those counts don't depend on the machine, so they catch an extra metadata read or a lost pruning step on every push. The job streams 12 million IIoT rows (`iiot tiny`: 500 tags, 2 days, enough for every query to find rows) into Timelake on a local S3 server, runs the queries at every checkpoint, and `timebench gate` compares the counts with `bench/baselines/`: exact for the requests of queries, and 2%, 3 requests, or 4 KB elsewhere. In four CI runs of one commit, all 44 request counts of queries were equal, and ingest's requests differed by 0.3%. A change that moves a count updates the baseline. Measured first with `spikes/request-counts` (2026-10-15): across three runs, query request counts were exact or within one or two requests, bytes within 0.5%, and Timelake's ingest within 0.1%.
 
+### All data of one customer (2026-12-26)
+Handing over all data of one customer, and deleting it, are measured on tables of their own: 100 customers, the largest
+with a fifth of the rows, in three layouts (the customer in the series key, as an ordinary column, or with a table of its
+own). The export (`timebench export`) is there for every system but the reference; results of TimescaleDB and InfluxDB
+follow. The delete waits for deletes in the engine ([spec 17](0017-deletes.md), [spec 18](0018-gdpr-erasure.md)).
+[`bench/README.md`](../bench/README.md#all-data-of-one-customer) has the method of both, and what the delete has to
+reach ([#612](https://github.com/polythings/timelake/issues/612)). The runs are in
+[`bench/results/exports/`](../bench/results/exports/README.md), and [decision 43](decisions/0043-customer-first-in-the-key.md) says which layout to take.
+
 ### Phase 0 baseline (2026-10-11)
 Full results: [`bench/results/BASELINE.md`](../bench/results/BASELINE.md).
 - **Coverage:** TSBS IoT (500 trucks × 3 days), TPC-H SF10, and ClickBench (10% subset), on DuckDB, DataFusion, Polars, DuckDB over Iceberg, and TimescaleDB. Local disk, M1 Pro.
@@ -244,3 +253,4 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
   answers in 1.4 to 4.3 s over Arrow Flight (scale `tiny`). Its timeouts in the published runs are marked.
 - 2026-12-26: a query without an answer has the word of its server in the run, for InfluxDB first (#581).
 - 2026-12-26: the stream of small reads measured on S3, with each cache on and off (`bench/results/PERFORMANCE.md`, #81).
+- 2026-12-26: all data of one customer: the workload `tenants` and `timebench export`; what a delete will be measured by (#612).

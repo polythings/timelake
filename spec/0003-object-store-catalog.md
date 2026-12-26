@@ -146,6 +146,9 @@ concurrent writers need nothing but the bucket.
     `timelake_overwrite_interval` after a write: 1 second on those two stores (R2 is known by its endpoint), none on
     others. `flush` waits for the last one. A head that another writer's got ahead of waits as well before it is
     tried again.
+  - The task runs on the runtime of the commit that started it. If that runtime ends, or nobody drives it any more, which
+    shows after 6 seconds, a commit on another runtime that waits for its state starts a new one. The old one stops
+    at its next step if its runtime goes on. A write that only takes long isn't replaced.
   - A 429 for one of these two objects is counted and sent again, but doesn't lower the rate. Nor does one for a new
     version's metadata file, which several writers can try to create within a second: each lost race lowered the
     loser's rate, down to a few requests a second. A 503 lowers it: S3 answers with it when a prefix gets too many
