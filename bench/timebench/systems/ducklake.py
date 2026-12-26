@@ -6,6 +6,7 @@ inserts in the catalog instead of writing a file for each ("data inlining"); a s
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from contextlib import closing
 from typing import TYPE_CHECKING, Any, ClassVar, override
@@ -39,6 +40,11 @@ def connect(place: Place, *extensions: str) -> duckdb.DuckDBPyConnection:
     for extension in ("ducklake", *extensions):
         con.execute(f"INSTALL {extension}; LOAD {extension}")
     return con
+
+
+def literal(text: str) -> str:
+    """The text as a string in SQL."""
+    return "'" + text.replace("'", "''") + "'"
 
 
 class DuckLake(System):
@@ -79,14 +85,14 @@ class DuckLake(System):
     def attach(cls, place: Place, *options: str) -> duckdb.DuckDBPyConnection:
         """A connection with the lake attached as ``lake``."""
         con = connect(place, *cls.extensions)
-        con.execute(f"ATTACH 'ducklake:{cls.catalog(place)}' AS lake ({', '.join(options)})")
+        con.execute(f"ATTACH {literal(f'ducklake:{cls.catalog(place)}')} AS lake ({', '.join(options)})")
         return con
 
     @property
     def con(self) -> duckdb.DuckDBPyConnection:
         """The writer's connection, opened when it is needed (``release`` closes it)."""
         if self._con is None:
-            self._con = self.attach(self.place, f"DATA_PATH '{self.place.root}/'")
+            self._con = self.attach(self.place, f"DATA_PATH {literal(f'{self.place.root}/')}")
             self._con.execute(f"CREATE SCHEMA IF NOT EXISTS lake.{self.namespace}; USE lake.{self.namespace}")
         return self._con
 
@@ -234,7 +240,7 @@ class DuckLakeSqliteFiles(DuckLakeSqlite):
 
 
 class DuckLakePostgres(DuckLake):
-    """The catalog in a PostgreSQL server (``BENCH_DUCKLAKE_POSTGRES_DSN``), a schema per dataset and tuning.
+    """The catalog in a PostgreSQL server (``BENCH_DUCKLAKE_POSTGRES_DSN``), a schema per target, dataset, and tuning.
 
     The server runs on the machine of the run, so a commit doesn't pay a network round trip to it.
     """
@@ -248,8 +254,12 @@ class DuckLakePostgres(DuckLake):
 
     @classmethod
     def schema(cls, place: Place) -> str:
-        """The PostgreSQL schema that holds the catalog."""
-        return "_".join(("bench", place.dataset, place.folder)).replace("-", "_")
+        """The PostgreSQL schema that holds the catalog.
+
+        A digest, since PostgreSQL cuts names after 63 bytes: two catalogs with long names would be one.
+        """
+        of = "/".join((place.target.name, place.dataset, place.folder))
+        return f"bench_{hashlib.sha256(of.encode()).hexdigest()[:16]}"
 
     @classmethod
     def dsn(cls, config: BenchConfig) -> str:

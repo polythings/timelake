@@ -173,7 +173,8 @@ Tuned tables on S3 on a c8gd.2xlarge in the bucket's region; DuckLake is its bes
 | Commit, median | 89 to 92 ms | 35 to 77 ms | 91 ms | 235 to 586 ms |
 | Commit, 95th percentile | 230 to 274 ms | 49 to 93 ms | 343 ms | 445 to 1,248 ms |
 | Requests during ingest | 8,930 | 60 to 1,111 | 4,807 | 341 |
-| Stored after maintenance, without what is deleted within the hour | 56 MB | 25 to 39 MB | 54 MB | 89 to 100 MB |
+| Stored after maintenance, without files that wait for deletion | 56 MB | 25 to 39 MB | 54 MB | 89 to 100 MB |
+| Files that wait for deletion | 59 MB | 0 | 50 MB | 0 |
 | Data files of the current versions | 23 MB | 25 MB | not measured | not measured |
 | First runs of the queries, before maintenance (geometric mean) | 103 to 108 ms | 103 to 189 ms | 161 ms | 207 to 347 ms |
 | The same after maintenance | 99 to 112 ms | 109 to 130 ms | 120 ms | 204 to 211 ms |

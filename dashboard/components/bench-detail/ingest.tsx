@@ -22,9 +22,11 @@ export function IngestContent({ run }: { run: Run }) {
   )
 }
 
-/** The machine's CPU time over ingest and maintenance; undefined where the run didn't record it. */
-const cpuSeconds = (ingest: PhaseRecord, maintain?: PhaseRecord) =>
-  ingest.machine_cpu_s == null ? undefined : ingest.machine_cpu_s + (maintain?.machine_cpu_s ?? 0)
+/** The machine's CPU time over ingest and maintenance; undefined where the run didn't record it for one of them. */
+function cpuSeconds(ingest: PhaseRecord, maintain?: PhaseRecord) {
+  const phases = maintain ? [ingest.machine_cpu_s, maintain.machine_cpu_s] : [ingest.machine_cpu_s]
+  return phases.reduce((sum, s) => (sum == null || s == null ? undefined : sum + s), 0)
+}
 
 /** Each system's ingest and maintenance: time committing, commit latency, files and storage after maintenance. */
 function IngestPanel({ run }: { run: Run }) {

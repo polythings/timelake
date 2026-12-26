@@ -8,6 +8,7 @@
 # servers' own plus 20000 (TimescaleDB 25432, ClickHouse 28123, ...), clear of servers already running on a laptop;
 # QuestDB's HTTP port is 29900, as timebench's own S3 proxy uses 29000. All are below 32768: Linux gives outgoing
 # connections the ports from there to 60999, and one of them could have a server's.
+# They listen on this machine only: their passwords are no secret.
 # Names: timescaledb clickhouse questdb influxdb3 influxdb3-defaults postgres (DuckLake's catalog)
 set -euo pipefail
 DIR=${BENCH_SERVERS_DIR:-$(cd "$(dirname "$0")/.." && pwd)/data/servers}
@@ -58,30 +59,30 @@ wait_for() {
 up() {
   case $1 in
     timescaledb)
-      start timescaledb $TIMESCALEDB -p 25432:5432 -e POSTGRES_PASSWORD=bench -e POSTGRES_DB=bench \
+      start timescaledb $TIMESCALEDB -p 127.0.0.1:25432:5432 -e POSTGRES_PASSWORD=bench -e POSTGRES_DB=bench \
         -v "$DIR/timescaledb:/var/lib/postgresql"
       # Over TCP: the server that initializes the database listens on the socket only, then restarts.
       wait_for timescaledb docker exec timelake-bench-timescaledb pg_isready -q -t 5 -h 127.0.0.1 -U postgres
       ;;
     clickhouse)
-      start clickhouse $CLICKHOUSE -p 28123:8123 --ulimit nofile=262144:262144 -e CLICKHOUSE_PASSWORD=bench \
+      start clickhouse $CLICKHOUSE -p 127.0.0.1:28123:8123 --ulimit nofile=262144:262144 -e CLICKHOUSE_PASSWORD=bench \
         -v "$DIR/clickhouse:/var/lib/clickhouse"
       wait_for clickhouse curl -sf -m 5 http://localhost:28123/ping
       ;;
     questdb)
-      start questdb $QUESTDB -p 29900:9000 -p 28812:8812 -v "$DIR/questdb:/var/lib/questdb"
+      start questdb $QUESTDB -p 127.0.0.1:29900:9000 -p 127.0.0.1:28812:8812 -v "$DIR/questdb:/var/lib/questdb"
       # Not its first page: that redirects without saying that no body follows, and curl waits for one.
       wait_for questdb curl -sf -m 5 "http://localhost:29900/exec?query=select%201"
       ;;
     influxdb3 | influxdb3-defaults)
       local port=28181 limit=(--query-file-limit $INFLUXDB_FILE_LIMIT)
       [ "$1" = influxdb3-defaults ] && port=28182 limit=()
-      start "$1" $INFLUXDB -p $port:8181 -v "$DIR/$1:/var/lib/influxdb3" -- influxdb3 serve --node-id bench \
+      start "$1" $INFLUXDB -p 127.0.0.1:$port:8181 -v "$DIR/$1:/var/lib/influxdb3" -- influxdb3 serve --node-id bench \
         --object-store file --data-dir /var/lib/influxdb3/data --without-auth ${limit[@]+"${limit[@]}"}
       wait_for "$1" curl -sf -m 5 http://localhost:$port/health
       ;;
     postgres)
-      start postgres $POSTGRES -p 25433:5432 -e POSTGRES_PASSWORD=bench -e POSTGRES_DB=bench \
+      start postgres $POSTGRES -p 127.0.0.1:25433:5432 -e POSTGRES_PASSWORD=bench -e POSTGRES_DB=bench \
         -v "$DIR/postgres:/var/lib/postgresql"
       wait_for postgres docker exec timelake-bench-postgres pg_isready -q -t 5 -h 127.0.0.1 -U postgres
       ;;

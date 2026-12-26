@@ -101,6 +101,13 @@ def test_a_row_that_arrives_again_is_kept_once(kind: type[System], tuning: Tunin
 
 
 @pytest.mark.usefixtures("extensions")
+def test_a_path_with_an_apostrophe(tmp_path: Path) -> None:
+    system = table(DuckLake, BenchConfig(lakes=tmp_path / "o'hare"))
+    system.append("readings", rows(1))
+    assert values(system) == [1]
+
+
+@pytest.mark.usefixtures("extensions")
 def test_only_sqlite_is_read_while_the_writer_is_open(config: BenchConfig) -> None:
     """Fresh readers during ingest fail with a DuckDB file: another process holds its lock."""
     for kind, readable in ((DuckLakeSqlite, True), (DuckLake, False)):
@@ -118,12 +125,18 @@ def test_a_postgresql_catalog_is_a_schema_of_its_own() -> None:
     config = BenchConfig(ducklake_postgres_dsn="postgresql://me@localhost/bench")
     place = Place(Target("local"), "tsbs-iot-small", "ducklake-postgres", Tuning.DEFAULT, config=config)
     assert DuckLakePostgres.catalog(place) == "postgres:postgresql://me@localhost/bench"
-    schema = DuckLakePostgres.schema(place)
-    assert schema.startswith("bench_tsbs_iot_small_ducklake_postgres")
-    assert schema.replace("_", "").isalnum()
-    assert schema != DuckLakePostgres.schema(
-        Place(Target("local"), "tsbs-iot-small", "ducklake-postgres", config=config)
-    )
+    longest = Place(Target("local"), "iiot-tiny-late-20-6-exponential", "ducklake-postgres-files", config=config)
+    places = [
+        place,
+        dataclasses.replace(place, tuning=Tuning.TUNED),
+        dataclasses.replace(place, target=Target("aws-s3")),
+        longest,
+        dataclasses.replace(longest, tuning=Tuning.DEFAULT),
+    ]
+    schemas = {DuckLakePostgres.schema(p) for p in places}
+    assert len(schemas) == len(places)
+    # PostgreSQL cuts longer names, and two would become one.
+    assert all(len(s) < 64 and s.replace("_", "").isalnum() for s in schemas)
     assert BenchConfig.from_env(config.environ()) == config
 
 

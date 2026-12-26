@@ -112,7 +112,8 @@ the highest of the five runs.
 | 17 queries before the maintenance, first run, ms | 103 to 108 | 103 to 118 | 105 to 120 | 156 to 189 | 107 to 116 |
 | 17 queries after it, first run, ms | 99 to 112 | 110 to 130 | 110 to 127 | 109 to 123 | 119 to 129 |
 | The same, DuckDB on Timelake's tables, ms | 178 to 189 | | | | |
-| Stored after the maintenance, MB | 56.0 | 38.6 | 33.3 | 25.2 | 25.2 |
+| Stored after the maintenance, without files that wait for deletion, MB | 56.0 | 38.6 | 33.3 | 25.2 | 25.2 |
+| Files that wait for deletion, MB | 58.6 | 0 | 0 | 0 | 0 |
 | Data files of the current versions, MB | 22.7 | 24.7 | 24.7 | 24.7 | 24.7 |
 
 - **Holds in every run:** the times and requests of a commit, the queries of plain DuckDB, and the stored bytes.

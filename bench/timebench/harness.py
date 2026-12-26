@@ -716,8 +716,8 @@ class Requests:
         self.spent: list[IngestRecord] = []
         self._since: ProxyStats | None = None
         """The counters when the open stretch of counting started (None when not counting)."""
-        self.cpu: float | None = None
-        """CPU seconds in the stretches so far (None where the machine doesn't say)."""
+        self.cpu: float | None = 0.0
+        """CPU seconds in the stretches so far; None once the machine didn't say for one of them."""
         self._cpu_since: float | None = None
         self._open_now = False
 
@@ -772,8 +772,9 @@ class Requests:
             if kinds := request_kinds(self._since, after):
                 spent["kinds"] = kinds
             self.spent.append(spent)
-        if self._cpu_since is not None and (cpu := waits.cpu_seconds()) is not None:
-            self.cpu = (self.cpu or 0) + cpu - self._cpu_since
+        if self._open_now and self.cpu is not None:
+            cpu = waits.cpu_seconds()
+            self.cpu = None if cpu is None or self._cpu_since is None else self.cpu + cpu - self._cpu_since
         self._since = self._cpu_since = None
         self._open_now = False
 

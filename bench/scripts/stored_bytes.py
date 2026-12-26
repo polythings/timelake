@@ -1,8 +1,8 @@
 """Where the bytes of a run's tables are: files by table and use, and the columns of the data files.
 
 Reads the tables that a run on local disk left. Timelake's files are read by their Iceberg metadata: what the current
-snapshot has, what only older snapshots have, and what no snapshot has. The columns of any other folder's Parquet files
-come after them, to compare.
+snapshot has, what only older snapshots have, and what no snapshot has: files on the lists of an expiry, which a later
+one deletes, and others. The columns of any other folder's Parquet files come after them, to compare.
 
     uv run timebench run tsbs-iot --scale small --systems timelake,ducklake-sqlite
     uv run python scripts/stored_bytes.py data/lakes/local/tsbs-iot-small/timelake data/lakes/.../ducklake-sqlite
@@ -11,6 +11,7 @@ come after them, to compare.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -23,6 +24,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
 MB = 1e6
+SUMMARY_FILES = {"timelake.last-value-index": "last-value index", "timelake.batch-ids": "batch ids"}
+"""Files that a snapshot has by its summary."""
 
 
 def local(uri: str) -> str:
@@ -32,15 +35,19 @@ def local(uri: str) -> str:
 
 def uses(metadata: Path) -> tuple[dict[str, str], list[str]]:
     """What each file of the table is for, and the data files of its current snapshot."""
-    newest = max(metadata.glob("*.metadata.json*"), key=lambda p: (p.stat().st_mtime, p.name))
+    newest = max(metadata.glob("v*.metadata.json*"), key=lambda p: int(p.name[1:].split(".", 1)[0]))
     table = StaticTable.from_metadata(str(newest))
     current = table.current_snapshot()
     found = {str(newest): "metadata.json, newest"}
     live: list[str] = []
     snapshots = sorted(table.metadata.snapshots, key=lambda s: s != current)  # the current one first
+    print(f"{metadata.parent.name}: {len(snapshots)} snapshots")
     for snapshot in snapshots:
         which = "current snapshot" if snapshot == current else "older snapshots only"
         found.setdefault(local(snapshot.manifest_list), f"manifest list, {which}")
+        for key, what in SUMMARY_FILES.items():
+            if snapshot.summary and (uri := snapshot.summary.additional_properties.get(key)):
+                found.setdefault(local(uri), f"{what}, {which}")
         for manifest in snapshot.manifests(table.io):
             found.setdefault(local(manifest.manifest_path), f"manifest, {which}")
             for entry in manifest.fetch_manifest_entry(table.io, discard_deleted=True):
@@ -48,6 +55,9 @@ def uses(metadata: Path) -> tuple[dict[str, str], list[str]]:
                 found.setdefault(path, f"data, {which}")
                 if snapshot == current:
                     live.append(path)
+    for expired in metadata.glob("timelake-expired-*"):
+        for uri in json.loads(expired.read_text())["files"]:
+            found.setdefault(local(uri), "waits for deletion")
     return found, live
 
 
