@@ -155,7 +155,7 @@ async fn write_if_newer(table: &Table, uri: &str, bytes: Bytes) -> Result<()> {
             return Ok(());
         }
         let expected = stored.map(|(_, stored)| stored);
-        if storage.write_versioned(uri, bytes.clone(), expected).await? == VersionedWrite::Written {
+        if storage.write_versioned(uri, bytes.clone(), expected).await? != VersionedWrite::Changed {
             break;
         }
     }
@@ -169,14 +169,14 @@ async fn is_head_of(table: &Table) -> Result<bool> {
     Ok(head.is_some_and(|head| head.same_table(table)))
 }
 
-/// Whether the stored head, of a version above `table`'s, was left by a table that was dropped without a marker, and is
+/// Whether the stored head (or version hint), of a version above `table`'s, was left by a table that was dropped without a marker, and is
 /// not of a commit after `table`'s.
 ///
 /// Usually that version's metadata file is this table's. If it isn't there, it can have expired: expiry deletes many
 /// versions with one request, in no order that is known, so an older one can still be there. A listing tells, since
 /// no version is newer than `table`'s if the head was left. The file of `table`'s version has to be its own, too:
 /// if the table was dropped itself, it is gone, or the next one's, and so is the head.
-async fn is_left_over(table: &Table, version: u64) -> Result<bool> {
+pub(crate) async fn is_left_over(table: &Table, version: u64) -> Result<bool> {
     let owner = async |version| table.owner_of(&metadata_uri(table.location(), version)).await;
     let own = Some(Owner::Table);
     if owner(version).await? == own {
@@ -621,6 +621,32 @@ mod tests {
         assert!(cold.caches().metadata.peek(&table.last_value_index().unwrap()).is_some());
         let file = table.files().await.unwrap()[0].data_file.file_path().to_string();
         assert!(cold.caches().metadata.peek(&file).is_some());
+    }
+
+    /// When commits of one process follow each other faster than heads are written, those that a newer commit exists for
+    /// make no request. The last one writes its head, in whatever order the writes run.
+    #[tokio::test]
+    async fn the_last_commit_of_a_process_writes_its_head() {
+        let (lake, store) = faulty_lake();
+        let mut table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let mut commits = vec![];
+        for i in 0..4 {
+            table = table.append(&[batch(&[(T0 + i, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+            commits.push(table.clone());
+        }
+        crate::flush().await;
+        for last_at in 0..commits.len() {
+            let mut order = commits.clone();
+            let last = order.pop().unwrap();
+            order.insert(last_at, last);
+            lake.storage().delete(&head_uri(table.location())).await.unwrap();
+            for commit in &order {
+                let before = store.requests();
+                write(commit).await.unwrap();
+                assert_eq!(store.requests() > before, commit.version() == table.version(), "v{}", commit.version());
+            }
+            assert_eq!(stored_version(&table).await.unwrap(), Some(table.version()), "written at {last_at}");
+        }
     }
 
     /// The first `n` versions of a table, each as a process has it that knows of no newer one.

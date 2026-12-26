@@ -1,0 +1,259 @@
+export const metadata = { title: "Kinesis input" }
+
+# Kinesis input
+
+An input of type `kinesis` reads an Amazon Kinesis data stream into the table of a [pipeline](/docs/ingestion). It reads all shards of the stream, follows them when they are split or merged, and keeps the records of a partition key in their order. What a message holds, how it is decoded, and what becomes of records that don’t fit is the same as for other inputs ([Ingestion](/docs/ingestion#decoding)).
+
+```yaml
+name: telemetry
+warehouse: s3://my-bucket/lake
+
+inputs:
+  - type: kinesis
+    name: plant
+    stream: telemetry
+    region: us-east-2
+
+outputs:
+  table:
+    name: iot.readings
+    create:
+      schema: "device_id:string, time:timestamptz, value:double"
+      time_column: time
+      series_key: [device_id]
+```
+
+Run it [as a service](/docs/ingestion#as-a-service). To append with a Lambda function instead, see [Kinesis and Lambda](/docs/quick-start/aws/kinesis).
+
+| Setting | Default | |
+|---|---|---|
+| `stream` | | The stream’s name, or its ARN if another account has it |
+| `region` | from the ARN, or `AWS_REGION` | The stream’s region |
+| `endpoint` | | Another address for the Kinesis API, such as that of a VPC endpoint. With `http://`, nothing is encrypted, neither the records nor the credentials’ session token |
+| `start` | `oldest` | [Where to begin](#where-it-begins) if this pipeline hasn’t read the stream yet: `oldest`, `newest`, or a time such as `2026-01-01T00:00:00Z` |
+| `on_gap` | `continue` | What to do when [records were lost](#records-that-were-lost): `continue`, or `stop` |
+| `format` | `json` | What a record holds: `json`, `ndjson`, `line_protocol`, `arrow_ipc`, or `raw` for [anything else](/docs/ingestion#other-formats) |
+| `fields` | | Columns for [what the stream knows of a record](#what-the-stream-knows-of-a-record) |
+| `read_every` | `1s` | How often each shard is read, in whole seconds |
+| `read_ahead` | `32MiB` | How much is read ahead of the table, besides what `limits.max_held_bytes` covers |
+| `takeover_after` | `30s` | After how long without a sign of the process that reads [another one takes over](#more-than-one-process), at least `3s`, or `never` |
+| `decode` | | [As for other inputs](/docs/ingestion#decoding), such as `envelope` and `records` |
+
+Credentials for the stream come from the environment, the container, or the instance. What `storage` says is for the lake only.
+
+Records that Amazon’s producer library has packed into one (KPL aggregation) are taken apart first. Each of them belongs to the shard that its partition key says. One that arrives in another shard, as happens for a moment when shards are split, becomes a dead letter and not a row, since the library sends it again to the right shard. A program of your own that packs records has to pack only those of one shard together, for example those of one partition key.
+
+A record can have up to 10 MiB, so `limits.max_held_bytes` has to be at least 32 MiB. If the rows of a batch take more memory than this limit, the input stores its records in smaller batches. Only a single record can be too large for it: when a producer library has packed so many into one that their rows don’t fit, those for which there is no room become dead letters, with the limit as the reason. If there are so many that they can’t even be taken apart, the whole record is one dead letter.
+
+A batch is committed once it is `buffer.max_age` old, or as large as the limit allows. Whatever the pipeline holds from other inputs is committed with it.
+
+## Messages of AWS IoT Core
+
+A rule can send each MQTT message to the stream with its topic and its time:
+
+```sql
+SELECT encode(*, 'base64') AS payload, topic() AS topic, timestamp() AS received_at
+FROM 'plant/+/data'
+```
+
+This pipeline reads the message out of `payload`, makes a row of each entry in its array `readings`, and takes the device from the topic:
+
+```yaml
+inputs:
+  - type: kinesis
+    name: plant
+    stream: telemetry
+    decode:
+      envelope: { field: payload }
+      records: readings
+      time_unit: ms
+      schema: "topic:string, received_at:timestamptz, t:timestamptz, value:double"
+
+processors:
+  - sql: >-
+      SELECT coalesce(t, received_at) AS time, split_part(topic, '/', 2) AS device_id, value
+      FROM batch
+```
+
+Use the device or the topic as the partition key of the rule, so that a device’s messages stay in their order. [Records inside a message](/docs/ingestion#records-inside-a-message) has the details, and an example for producers with different field names in one stream.
+
+## What the stream knows of a record
+
+```yaml
+    fields:
+      shard: shard
+      sequence_number: sequence_number
+      partition_key: device_id
+      arrived_at: arrived_at
+```
+
+Each of the four can be left out. Records that were packed into one by the producer library have the same sequence number, so it gets their place in it, as in `4959…8898/0`. The names are fields, as if the record had brought them, so they need a column, or a processor that uses them. A record’s own field of that name comes first.
+
+To keep the messages of a stream as they are, for example because their format is a device’s own, store them with `format: raw` in a `binary` column. A stream keeps its records for 24 hours by default, and a table for as long as you like.
+
+```yaml
+inputs:
+  - type: kinesis
+    name: archive
+    stream: telemetry
+    format: raw
+    fields: { partition_key: device_id, arrived_at: arrived_at, sequence_number: sequence_number }
+
+outputs:
+  table:
+    name: iot.messages
+    create:
+      schema: "device_id:string, arrived_at:timestamptz, sequence_number:string, payload:binary"
+      time_column: arrived_at
+      series_key: [device_id, sequence_number]
+```
+
+## Which of two values counts
+
+A later record for the same `(series key, time)` replaces the earlier one, in a table with `dedup` on. Later means later in the stream: the insertion time of a row is the time at which the stream got its record, and in each shard it is made to ascend with the sequence number. So it doesn’t matter when a record is read, or by which process. A record that is stored a second time replaces nothing.
+
+- When a shard is split or merged, the new shards are read once the old ones are at their end. So this also holds for a key that moves to another shard.
+- For records with different partition keys, the times of arrival decide. Give a reading and its correction the same partition key.
+- If records bring the insertion time themselves, in the column `_ingest_ts`, it counts instead.
+- A table without the column for the insertion time (`ingest_time: false`) returns the row that was committed last.
+
+## Rules on a stream
+
+[Rules](/docs/ingestion#rules) look at the records of all shards as one source, so nothing changes for them when a shard is split or merged. Give all records of a device the same partition key: a rule looks at them in their order, and a late one raises nothing, unless the rule has [`late_rows: count`](/docs/ingestion#rows-that-come-too-often).
+
+A batch that is read again after a crash has the same records as the first time, and the rules look at each of its rows once, also if the pipeline had no rules the first time. A line of line protocol without a time gets the time at which the stream got it, not the time at which it is read.
+
+## How far it has read
+
+Files next to the table say how far each shard was read, so the process needs no disk of its own, and there is no DynamoDB table. They are in `<table>/ingest/<pipeline>/positions/<table id>/<input>/`, as `v1.json`, `v2.json`, and so on, of which the newest two are kept. Timelake’s maintenance leaves them alone.
+
+Before a batch goes to the table, a file says which records are in it. After a crash, the next process reads the same records again, also if shards were split or merged in the meantime, and sends them as the same batch. The batches of an input are numbered, and the table keeps the number of the last one, so it recognizes one that it has, however much later it comes again.
+
+Each batch costs one file and one listing. With `buffer.max_age` at 10 s, its default, that is about 8,600 of each a day, which is about $0.09 a day on S3, or less than $3 a month. While nothing arrives, a file is written every 15 s with the defaults: one and a half times `max_age`, but at least a third and at most half of `takeover_after`. With `takeover_after: never`, for a pipeline that has only one process, it is one an hour.
+
+The files belong to the names of the pipeline and the input, and to the table. If one of them is another one, reading begins at `start`. **Dropping the table forgets how far the stream was read**: the files are deleted with it, and a new table of the same name begins at `start`, too. So `outputs.table.when_replaced: continue` isn’t possible with a Kinesis input.
+
+### A stream that is created again
+
+A stream that was deleted and created again under its name is another stream, which the input tells by the time of its creation. What was read of the first one is still stored, and the new one is read from its beginning. What nobody had read of the first one is lost, and is [reported](#records-that-were-lost) once for the whole stream, since nobody can know what that was. If the pipeline hadn’t found any shard of it, for example because it may not list them, that is everything since the stream was created. If the stream is created again once more before the report is stored, the same loss can be reported twice. With `on_gap: stop`, the pipeline stops there.
+
+### Where it begins
+
+With `start: oldest`, the default, the first process reads what the stream still has. If the stream is older than the time for which it keeps records, that is everything but the oldest minute, since the stream deletes that while the process begins. With a time, records that arrived before it aren’t read. `newest` is the time at which the first process starts, by its own clock. Kinesis gives records only an approximate time, so some that arrived within a few milliseconds before can be read, too. `start` is only used when there are no files yet. To read a stream once more, give the input another name.
+
+### More than one process
+
+One process reads the stream, and any others wait. So a rolling update can start the new process before the old one ends, and a second one can run as a standby. Several processes don’t read faster than one. One that waits says so in its log and in its [metrics](#metrics), and it is `/ready`, or an update would never end. One that can’t reach the stream isn’t.
+
+- When the process that reads is told to stop, it commits what it has begun and gives up its place. The next one goes on within a third of `takeover_after`, which is 10 s by default.
+- When it ends otherwise, another one takes over after `takeover_after`. The clocks of the machines aren’t compared.
+- When it can’t reach the stream any more, it keeps its place for now, and has to be restarted ([#554](https://github.com/polythings/timelake/issues/554)). [Its metrics](#metrics) say so.
+
+With other inputs in the same pipeline, such as HTTP, only the Kinesis input waits, and the others go on in each process.
+
+A process that has stood still, for example with its container paused, checks that it still reads the stream before it commits.
+
+### When rows are written twice
+
+A batch that is sent again after a crash isn’t written again. Rows are written twice in these cases:
+
+- The stream is read once more from its `start`, since the input has another name, or somebody has deleted its files.
+- A process stands still between its last check and the commit. Another one takes over meanwhile, has a lower `limits.max_held_bytes`, and has to make smaller batches of that one. The first process goes on before the second has committed any of them.
+
+With `dedup` on, queries return each row once, and corrections that came in the meantime still count. With `dedup` off, both copies stay.
+
+The dead letters of a batch that is sent again are always written again, as with [every input](/docs/ingestion#what-is-guaranteed).
+
+### After a rollback
+
+If the table is [rolled back](/docs/cli#rollback), the input goes on where it was: the records whose rows are gone aren’t read again. To have them once more, give the input another name, and a `start` before they arrived.
+
+### Records that were lost
+
+A stream deletes its records after 24 hours, unless it was told to keep them for longer. If the pipeline is behind by more than half of that time, it writes an error to the log every ten minutes. If the stream has deleted records before they were read, the pipeline goes on with the oldest record it has, and says which shard it was, and between which times the records arrived: as an error in the log, as a row in the dead-letter table, and in the metric `timelake_ingest_stream_gaps_total`. The range is the widest that is possible, so the table can have rows from its first and last seconds.
+
+A stream that keeps its records for longer than 24 hours can be told another time while the pipeline doesn’t run, also twice. Then nobody can know what it had deleted by then. If the stream still has a record that the pipeline read before, everything after that one is there, too, and nothing is missing. If it doesn’t, the pipeline reports in the same places that records *may* be lost, with all the time up to 24 hours ago that they can be from. This can also happen without a change, if the pipeline didn’t run for more than 24 hours, and all that it had read is older than the retention by then.
+
+What came before the first process began, or before `start`, isn’t lost in this sense, and isn’t reported. If `start` is a time of which the stream has deleted records by then, that is reported.
+
+With `on_gap: stop`, the service exits with that reason instead, and does so again whenever it is started, until `on_gap` is `continue`.
+
+## Reading beside others
+
+A shard allows five reads per second, and 2 MB per second, for all of its consumers together. This input reads each shard once per second. When a read is refused, because others have used up what the shard allows, it waits and tries again, which isn’t an error. If the pipeline falls behind because of others, read less often there, or raise `read_every` here, which makes each read larger.
+
+When the pipeline is full, or the table can’t be written, the input stops reading until there is room again. The records stay in the stream.
+
+## Permissions
+
+These are the calls that the input makes:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "kinesis:DescribeStreamSummary",
+        "kinesis:GetRecords",
+        "kinesis:GetShardIterator",
+        "kinesis:ListShards"
+      ],
+      "Resource": "arn:aws:kinesis:us-east-2:123456789012:stream/telemetry"
+    }
+  ]
+}
+```
+
+If the stream is encrypted with a key of your own, add `kms:Decrypt` for that key. The lake’s bucket needs [its own permissions](/docs/storage/stores#aws-s3), which include the files above.
+
+## Metrics
+
+The [service](/docs/ingestion#as-a-service) has these at `/metrics`, with the input’s name as the label `input`:
+
+| Metric | |
+|---|---|
+| `timelake_ingest_stream_reading` | 1 while this process reads the stream, 0 while it waits |
+| `timelake_ingest_connected` | 1 while the stream answers, for every shard |
+| `timelake_ingest_stream_behind_seconds` | For each `shard`, how far the table is behind it. A process that waits has none |
+| `timelake_ingest_stream_gaps_total` | How often records were lost, or may have been, since the process started |
+| `timelake_ingest_stream_stalled_shards` | How many shards have records that don’t get into the table, although this process reads the stream |
+
+`behind_seconds` goes up to `buffer.max_age` and the time of a commit in normal operation. Set an alarm for when it is over an hour, and for when a shard is stalled. That is one of which nothing has come into the table for ten minutes and `buffer.max_age`. The log says why, once and then every ten minutes.
+
+When a call to the stream has failed for a minute, for one shard or for all, for example since a permission is missing, the log names it with the answer of AWS. Until it works again, `timelake_ingest_failing` is 1 and `/ready` answers with 503.
+
+## A decoder of your own
+
+A Rust program can read formats that the pipeline doesn’t know. The decoder gets each record with its shard, its partition key, and its time of arrival, and returns the rows, for example as JSON or as Arrow batches. It gets the records of a partition key one after the other in their order, so it can keep what an earlier one says about later ones. After a restart, a new decoder goes on where the table is.
+
+```rust
+use serde_json::json;
+use timelake_ingest::config::InputConfig;
+use timelake_ingest::{Config, KinesisReader, Payload, Pipeline, RecordDecoder, StreamRecord};
+
+/// Reads a device's 12 bytes: its time in ms, and a temperature.
+struct Sensor;
+
+impl RecordDecoder for Sensor {
+    fn decode(&mut self, record: &StreamRecord<'_>) -> Result<Payload, String> {
+        let bytes: [u8; 12] = record.data.as_ref().try_into().map_err(|_| "not 12 bytes")?;
+        let (time, value) = bytes.split_at(8);
+        let time = u64::from_be_bytes(time.try_into().map_err(|_| "no time")?);
+        let value = f32::from_be_bytes(value.try_into().map_err(|_| "no value")?);
+        let row = json!({ "device_id": record.partition_key, "time": time, "value": value });
+        Ok(Payload::Json(row.to_string().into()))
+    }
+}
+
+// It has one input, with `decode: {time_unit: ms}`.
+let config = Config::read("pipeline.yaml")?;
+let InputConfig::Kinesis(stream) = config.inputs[0].clone() else { return Err("no stream".into()) };
+let pipeline = Pipeline::open(config).await?;
+let reader = KinesisReader::new(&pipeline, stream)?.with_decoder(Sensor);
+reader.run(async { tokio::signal::ctrl_c().await.unwrap_or_default() }).await?;
+pipeline.close(std::time::Duration::from_secs(25)).await?;
+```
+
+A record for which the decoder returns an error is a dead letter with that reason. Without Rust, decode the records in a function of your own, and post the rows as JSON or Arrow to an [HTTP input](/docs/ingestion#http).

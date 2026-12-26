@@ -2,7 +2,7 @@
 
 Times depend on the machine; how many requests an append, a merge, or a query makes, and how many bytes it reads,
 don't. So a small run catches an extra metadata read or a lost pruning step on any machine. A query's requests are the
-same in every run. During ingest and maintenance, some GETs and PUTs in the background come more or less often.
+same in every run. During ingest and maintenance, they can differ a little from run to run.
 """
 
 from __future__ import annotations

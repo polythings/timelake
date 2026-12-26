@@ -1,4 +1,4 @@
-# Experiments of 2026-12-25: exact values (#463, #464), and sorting appends (#515)
+# Experiments of 2026-12-25: exact values (#463, #464), sorting appends (#515), and the clock (#560)
 
 Since [#463](https://github.com/polythings/timelake/pull/463), `timelake import` reads a file with the types of the table
 and checks that every value stays as it is. [#464](https://github.com/polythings/timelake/issues/464) does the same for
@@ -149,3 +149,101 @@ for CSV, 2,028 → 1,933 MiB for Parquet.
 | `sorted`: with #515 as well (`3ad7459a`) | 122.7 ms (122.0 to 126.6), +4% | 118.1 ms (116.6 to 119.4), −1% |
 
 The memory of a Worker stays the same, for instance 97.9 MiB for an append of 10,000 rows of 100 numbers.
+
+## The clock (#560)
+
+Until 2026-12-26, the time of a query also had the check of its answer in it, and in some first runs the loading of a
+Python library ([`../../faults.json`](../../faults.json)). What does the change of the clock do to the times by itself? The
+first weekly run with the new clock is also the first with Lance 15 and DataFusion 55, so it can't tell.
+
+**Method:** the tables of three workloads after maintenance (`iiot` tiny, `tsbs-iot` small, and `tsbs-devops` small), read by the
+harness of main (`old`, f36e8879) and by the new one (`new`), each query in a new process of each, in turns, and the
+other one first in every second round. Three rounds, for the servers after one more that doesn't count, and with a limit
+of 60 s per query. Both have the same packages (Lance 14.0.3, DataFusion 54.1.0, DuckDB
+2.0.1), the same Timelake, and the same tables. For each query, the medians of its first runs and of its best repeats; for
+each reader, their geometric means, in ms. All answers are equal. Runs: `runs/clock-*.jsonl`. "Limit" is what
+`faults.json` says for that query: an upper limit, so what was measured here is less.
+
+| Reader | Workload | Queries | First runs | Repeats | Largest change of a first run (limit) | Largest change of a repeat (limit) |
+|---|---|--:|--:|--:|--:|--:|
+| `timelake+duckdb` | `iiot` | 11 | 47.6 → 39.6 | 27.3 → 27.4 | -125.7 (141.7), `trend-30d` | +8.0 (1.7), `time-above-limit` |
+| `timelake+duckdb` | `tsbs-iot` | 17 | 40.9 → 23.7 | 15.8 → 14.9 | -127.4 (141.7), `one-truck-all-history` | -1.6 (1.7), `one-truck-last-hour` |
+| `timelake+duckdb` | `tsbs-devops` | 15 | 139 → 20.6 | 14.8 → 14.2 | -123.8 (176.7), `double-groupby-5` | -3.7 (1.7), `lastpoint` |
+| `timelake+timelake` | `iiot` | 11 | 45.2 → 36.5 | 23.6 → 22.6 | -120.4 (141.7), `trend-30d` | +7.4 (1.7), `time-above-limit` |
+| `timelake+timelake` | `tsbs-iot` | 17 | 29.5 → 16.0 | 8.4 → 7.8 | -137.6 (141.7), `one-truck-hourly-avg` | -2.4 (1.7), `breakdown-frequency` |
+| `timelake+timelake` | `tsbs-devops` | 15 | 131 → 13.8 | 6.7 → 6.2 | -127.4 (176.7), `single-groupby-5-8-1` | -1.4 (1.7), `double-groupby-all` |
+| `iceberg+duckdb` | `iiot` | 11 | 52.1 → 51.2 | 38.9 → 38.9 | -4.8 (1.7), `energy` | -7.1 (1.7), `gaps` |
+| `iceberg+duckdb` | `tsbs-iot` | 17 | 38.2 → 37.8 | 28.9 → 28.7 | -4.2 (1.7), `one-truck-latest` | -2.0 (1.7), `high-load` |
+| `iceberg+duckdb` | `tsbs-devops` | 15 | 42.0 → 40.6 | 33.4 → 33.1 | -2.9 (1.7), `cpu-max-all-8` | +1.2 (1.7), `single-groupby-1-1-1` |
+| `lance+duckdb` | `iiot` | 11 | 80.5 → 79.2 | 56.7 → 55.4 | -10.7 (1.7), `gaps` | -34.4 (1.7), `uptime` |
+| `lance+duckdb` | `tsbs-iot` | 17 | 23.8 → 22.9 | 14.6 → 14.4 | -5.1 (1.7), `avg-vs-projected-fuel-consumption` | -3.9 (1.7), `avg-vs-projected-fuel-consumption` |
+| `lance+duckdb` | `tsbs-devops` | 15 | 22.6 → 21.0 | 13.1 → 13.1 | -5.8 (1.7), `lastpoint` | +3.2 (1.7), `lastpoint` |
+| `lance+datafusion` | `iiot` | 11 | 91.4 → 89.9 | 67.0 → 66.9 | +11.1 (1.7), `time-above-limit` | -13.0 (1.7), `gaps` |
+| `lance+datafusion` | `tsbs-iot` | 17 | 31.3 → 30.8 | 21.2 → 21.1 | +6.4 (1.7), `low-fuel` | +4.7 (1.7), `avg-vs-projected-fuel-consumption` |
+| `lance+datafusion` | `tsbs-devops` | 15 | 32.1 → 30.5 | 19.3 → 18.9 | -4.5 (1.7), `double-groupby-all` | -8.7 (1.7), `lastpoint` |
+| `parquet+duckdb` | `iiot` | 11 | 44.3 → 36.3 | 31.3 → 30.7 | -115.3 (141.7), `trend-30d` | +3.1 (1.7), `gaps` |
+| `parquet+duckdb` | `tsbs-iot` | 17 | 29.8 → 16.1 | 12.7 → 12.7 | -140.9 (141.7), `one-truck-all-history` | -1.2 (1.7), `avg-load` |
+| `parquet+duckdb` | `tsbs-devops` | 15 | 139 → 21.1 | 18.1 → 17.6 | -123.2 (176.7), `single-groupby-1-8-1` | -1.2 (1.7), `high-cpu-1` |
+| `parquet+datafusion` | `iiot` | 11 | 46.8 → 46.0 | 42.3 → 41.9 | +3.0 (1.7), `recent-machines` | -2.8 (1.7), `latest-area` |
+| `parquet+datafusion` | `tsbs-iot` | 17 | 16.6 → 15.8 | 12.4 → 12.3 | -3.4 (1.7), `low-fuel` | -3.1 (1.7), `high-load` |
+| `parquet+datafusion` | `tsbs-devops` | 15 | 25.8 → 24.6 | 21.7 → 21.2 | +4.8 (1.7), `lastpoint` | -6.7 (1.7), `lastpoint` |
+| `reference+duckdb` | `iiot` | 11 | 242 → 219 | 88.0 → 87.6 | -159.7 (141.7), `trend-30d` | +13.6 (1.7), `daily-stats` |
+| `timescaledb+postgres` | `iiot` | 11 | 57.5 → 49.8 | 32.5 → 24.1 | -21.4 (25.3), `alarm-window` | -20.5 (25.3), `alarm-window` |
+| `timescaledb+postgres` | `tsbs-iot` | 17 | 42.4 → 38.5 | 24.5 → 20.2 | -74.6 (83.8), `one-truck-all-history` | -75.3 (83.8), `one-truck-all-history` |
+| `timescaledb+postgres` | `tsbs-devops` | 15 | 22.9 → 18.5 | 9.6 → 6.5 | -251.7 (264.6), `high-cpu-all` | -249.9 (264.6), `high-cpu-all` |
+| `clickhouse+clickhouse` | `iiot` | 11 | 32.7 → 31.7 | 30.2 → 29.5 | -6.0 (1.7), `time-above-limit` | -4.3 (1.7), `latest-area` |
+| `questdb+questdb` | `iiot` | 11 | 42.2 → 28.0 | 38.1 → 24.2 | -22.8 (25.3), `alarm-window` | -23.3 (25.3), `alarm-window` |
+| `influxdb3+influxdb3` | `iiot` | 7 | 353 → 99.4 | 105 → 91.4 | -138.6 (166.7), `gaps` | +37.2 (1.7), `daily-stats` |
+
+- Timelake's command line isn't in the table: its clock was right before, and hasn't changed. `timelake+timelake` is Timelake
+  in Python, as the probes while ingesting and the concurrent dashboards read it.
+- Only the queries in `faults.json` changed by more than the noise, by up to 141 ms where its limits
+  add up to 142, and by up to 127 ms where they add up to 177. For TimescaleDB and QuestDB it said too little for small
+  answers and for 115,730 values (`one-truck-all-history`: 75 ms, not 65). Its limits now come
+  from the table of sizes below.
+- **The reference** (DuckDB on the plain files, whose answers the others are compared with; the pages don't show its times)
+  has five queries outside of the limits. So
+  it ran ten more rounds, old against new, and ten with the old clock on both sides (`runs/clock-reference.jsonl`). In
+  `trend-30d`, the first run took 130 ms less in the median, and less in all ten rounds: the library. In the other ten
+  queries, old minus new is 8.6 ms on average, with a standard error of 3.0 between rounds; the same clock on both sides
+  gives -1.0 ms, with 4.0. Two first runs of one query differ by about 30 ms in the median, and by up to 115 ms, with
+  either. An effect of some milliseconds on these ten can't be ruled out.
+- TimescaleDB and QuestDB also take their answer in another form since then, PostgreSQL's binary format, and InfluxDB
+  over Arrow Flight instead of Parquet over HTTP. Both are in the difference.
+- **The servers' means** (first runs, `iiot`): InfluxDB 353 → 99.4 ms, QuestDB 42.2 → 28.0, TimescaleDB 57.5 → 49.8, and
+  ClickHouse 32.7 → 31.7.
+- **InfluxDB** has 7 of the 11 queries: `time-above-limit`, `time-weighted-avg`, `uptime`, and `energy` gave no answer
+  within 60 s at least once when asked over HTTP. Over Arrow Flight they took 1.4 to 4.0 s every time. So
+  these four were asked in four ways, in turns, three times each, with a limit of 20 s (`runs/clock-influxdb.jsonl`; the
+  seconds include the start of the client):
+
+  | Asked by | Answered | Seconds |
+  |---|--:|--:|
+  | the old harness: HTTP, Parquet | 7 of 12 | 1.7 to 4.3 |
+  | `curl`: HTTP, Parquet | 12 of 12 | 1.4 to 3.9 |
+  | `curl`: HTTP, JSON | 12 of 12 | 1.4 to 4.0 |
+  | the new harness: Arrow Flight | 12 of 12 | 1.7 to 4.3 |
+
+  All in the same minutes, on the same tables. So the harness's way of asking was the reason, and not that the server is
+  slow. Which side waited for what isn't known: all five were the first to ask their query in that round, and `curl` never
+  was. Whether the published
+  timeouts (scale `small`, 600 s) have the same reason will show in the first run at that scale with the new clock.
+- The time before the clock starts is shorter by up to 530 ms for Iceberg, since the libraries are loaded earlier. It
+  isn't in any result.
+
+**Answers of several sizes** from TimescaleDB, the best repeat of each process, medians of three rounds, in ms
+(`runs/clock-sizes.jsonl`): invented rows with 4 or 13 columns, almost all of them doubles, and the rows of
+`high-cpu-all` of TSBS DevOps, once and repeated to the size of the published answer (whole numbers mostly).
+
+| Values | Old | New | Difference per 1,000 values |
+|--:|--:|--:|--:|
+| 2,000 | 1.8 | 0.5 | 0.66 |
+| 8,000 | 6.9 | 1.7 | 0.65 |
+| 56,000 | 48.7 | 10.8 | 0.68 |
+| 340,000 | 293 | 64.8 | 0.67 |
+| 580,000 | 506 | 110 | 0.68 |
+| 21,500,000 | 19,669 | 4,914 | 0.69 |
+| 463,294, `high-cpu-all` | 286 | 34.4 | 0.54 |
+| 21,436,337, `high-cpu-all` repeated | 12,776 | 904 | 0.55 |
+
+With 13 columns it's 0.64 to 0.71. So `faults.json` says 0.5 ms and 0.72 ms per 1,000 values, and 0.57 for `high-cpu-all`.

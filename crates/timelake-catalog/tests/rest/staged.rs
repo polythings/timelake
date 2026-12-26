@@ -15,7 +15,7 @@ use crate::store::{Fault, FaultyStore};
 use crate::{Client, TABLE, append, batch, error, message, options, rows, schema};
 
 /// What the catalog says that `iot.r` will be.
-async fn stage(client: &Client, properties: &Value) -> Value {
+pub(crate) async fn stage(client: &Client, properties: &Value) -> Value {
     let mut body = body("r", properties);
     body["stage-create"] = true.into();
     let (status, staged) = client.post(TABLES, &body).await;
@@ -24,7 +24,7 @@ async fn stage(client: &Client, properties: &Value) -> Value {
 }
 
 /// The commit of the staged table, as engines send it: what they were given, and `snapshot`, if there is one.
-fn create(staged: &Value, snapshot: Option<&Value>) -> Value {
+pub(crate) fn create(staged: &Value, snapshot: Option<&Value>) -> Value {
     let mut updates = vec![
         json!({"action": "assign-uuid", "uuid": staged["table-uuid"]}),
         json!({"action": "upgrade-format-version", "format-version": 2}),
@@ -46,7 +46,12 @@ fn create(staged: &Value, snapshot: Option<&Value>) -> Value {
 }
 
 /// The snapshot of an engine that writes `rows` for the staged table.
-async fn snapshot(store: &Arc<FaultyStore>, staged: &Value, rows: &[(i64, i32, f64)], writes: Writes) -> Value {
+pub(crate) async fn snapshot(
+    store: &Arc<FaultyStore>,
+    staged: &Value,
+    rows: &[(i64, i32, f64)],
+    writes: Writes,
+) -> Value {
     let metadata: TableMetadata = serde_json::from_value(staged.clone()).unwrap();
     foreign::snapshot(&store.lake(), &metadata, rows, "append", writes).await
 }

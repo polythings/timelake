@@ -11,6 +11,7 @@ use std::time::Instant;
 use arrow::array::{Array, RecordBatch};
 use bytes::Bytes;
 use iceberg::spec::{DataFile, ManifestFile};
+use object_store::UpdateVersion;
 use parquet::file::metadata::ParquetMetaData;
 use serde::Serialize;
 use timelake_format::batch_ids::BatchIdRecord;
@@ -28,6 +29,8 @@ pub(crate) struct Caches {
     pub(crate) tables: LruCache<TableName, Seen>,
     /// Heads (by URI) this process deleted and hasn't written since: not deleted again.
     pub(crate) deleted_heads: LruCache<String, ()>,
+    /// Version hints (by URI) as this process last wrote them: the table's version, and that of the object.
+    pub(crate) hints: LruCache<String, (u64, UpdateVersion)>,
     pub(crate) loading: Loading,
 }
 
@@ -62,6 +65,7 @@ impl Caches {
             metadata: MetadataCache::new(metadata_bytes),
             tables: LruCache::new(TABLES),
             deleted_heads: LruCache::new(TABLES),
+            hints: LruCache::new(TABLES),
             loading: Loading::default(),
         }
     }

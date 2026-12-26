@@ -1,10 +1,13 @@
 //! What an input hands to the pipeline.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use timelake::arrow::array::RecordBatch;
 
+use crate::commit::Claim;
 use crate::config::EpochUnit;
 use crate::memory::{compact, compacted};
 
@@ -56,13 +59,18 @@ pub struct Message {
     pub(crate) payload: Payload,
     pub(crate) source: Option<Arc<str>>,
     /// Fields every record has, unless it brings them.
-    pub(crate) fields: Vec<(String, String)>,
+    pub(crate) fields: Vec<(Arc<str>, Arc<str>)>,
+    /// When its source got it (µs), if that decides which copy of a row counts, instead of when the
+    /// pipeline got it.
+    pub(crate) inserted: Option<i64>,
+    /// Why no records can be in it: it is a dead letter as it is.
+    pub(crate) unusable: Option<String>,
 }
 
 impl Message {
     /// A message of which nothing else is known.
     pub fn new(payload: Payload) -> Self {
-        Self { payload, source: None, fields: vec![] }
+        Self { payload, source: None, fields: vec![], inserted: None, unusable: None }
     }
 
     /// Says where the message is from, such as a topic. The dead-letter table keeps it.
@@ -75,7 +83,7 @@ impl Message {
     /// Gives every record the field `name`, unless it has one of its own: for what is known of the
     /// whole message, such as a device in its topic. It wins over `decode.set`.
     #[must_use]
-    pub fn with_field(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+    pub fn with_field(mut self, name: impl Into<Arc<str>>, value: impl Into<Arc<str>>) -> Self {
         self.fields.push((name.into(), value.into()));
         self
     }
@@ -94,6 +102,17 @@ pub struct Batch {
     pub(crate) messages: Vec<Message>,
     pub(crate) id: Option<String>,
     pub(crate) partition: Option<String>,
+    /// Which one of its input's batches it is, if that numbers them. The table has those up to the last one that it was
+    /// given, so an input commits them one at a time, in the order of their numbers.
+    pub(crate) number: Option<u64>,
+    /// When the source got the first of its records and the last one, if the input knows.
+    pub(crate) arrived: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    /// Asked before the batch is written.
+    pub(crate) claim: Option<Arc<dyn Claim>>,
+    /// Set if nothing of the batch is written, since its messages take too much memory together. Without this, those
+    /// for which there is no room left are dead letters, also if they would fit alone. If there are no messages,
+    /// somebody has found out before that they take too much.
+    pub(crate) too_large: Option<Arc<AtomicBool>>,
 }
 
 impl Batch {
@@ -144,14 +163,15 @@ impl Batch {
 
 impl From<Message> for Batch {
     fn from(message: Message) -> Self {
-        Self { messages: vec![message], id: None, partition: None }
+        Self::from_iter([message])
     }
 }
 
 /// Small messages make a batch together: each batch has a cost of its own.
 impl FromIterator<Message> for Batch {
     fn from_iter<I: IntoIterator<Item = Message>>(messages: I) -> Self {
-        Self { messages: messages.into_iter().collect(), id: None, partition: None }
+        let messages = messages.into_iter().collect();
+        Self { messages, id: None, partition: None, number: None, arrived: None, claim: None, too_large: None }
     }
 }
 

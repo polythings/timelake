@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 from collections import Counter
+from dataclasses import replace
 from typing import TYPE_CHECKING, ClassVar, override
 
 import pyarrow as pa
@@ -107,10 +108,15 @@ def test_a_stream_reports_each_kind_of_read(tmp_path: Path, monkeypatch: pytest.
     made_by = harness.run(spec).stem
 
     mix = {"latest": 5, "latest-all": 2, "hour": 2, "range": 1}
-    places = [Place(Target("local"), workload.dataset, name, config=config) for name in names]
+    asked = replace(
+        config, timelake_settings={"version_check_interval": "0s"}, timelake_options={"timelake_cache": "off"}
+    )
+    places = [Place(Target("local"), workload.dataset, name, config=asked) for name in names]
     path = reads.run(workload, places, reads.Stream(reads=40, fresh=2, mix=mix))
 
     header, *records, end = read_jsonl(path)
+    assert header["reader_settings"] == {"version_check_interval": "0s"}
+    assert header["reader_options"] == {"timelake_cache": "off"}
     assert header["mix"] == mix
     assert header["state"] == "maintained"
     assert header["tables"] == {
@@ -128,7 +134,12 @@ def test_a_stream_reports_each_kind_of_read(tmp_path: Path, monkeypatch: pytest.
         )
     text = reads.table(path)
     assert text.startswith(f"timelake, maintained: readings 1 files, 4,320 rows (run {made_by})\n")
+    assert "\nTimelake's readers: version_check_interval=0s, timelake_cache=off\n" in text
     assert "| timelake | kept | latest |" in text
+
+
+def test_a_stream_with_default_settings_says_so() -> None:
+    assert reads.settings_line({"kind": "run"}) == "Timelake's readers: default settings"
 
 
 def test_only_tables_in_the_same_state_are_compared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

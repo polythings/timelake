@@ -5,6 +5,7 @@
 mod asof;
 mod catalog;
 mod changes;
+mod decimal_literals;
 mod dedup;
 mod depth;
 mod flatline;

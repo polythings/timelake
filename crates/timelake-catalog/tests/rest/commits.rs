@@ -29,12 +29,12 @@ async fn a_careless_commit_on_an_old_version_is_refused() {
     append(&table, &[(0, 1, 1.0)]).await.unwrap();
     let (status, answer) = client.post(TABLE, &commit).await;
     assert_eq!((status, error(&answer)), (409, "CommitFailedException"), "{answer}");
-    // Its sequence number gives it away, and with a right one, its parent.
+    // Its sequence number gives it away. With one that fits, it would replace all rows.
     commit["requirements"] = json!([]);
-    for sequence_number in [1, 9] {
+    for (sequence_number, refused) in [(1, (409, "CommitFailedException")), (9, (400, "BadRequestException"))] {
         commit["updates"][0]["snapshot"]["sequence-number"] = json!(sequence_number);
         let (status, answer) = client.post(TABLE, &commit).await;
-        assert_eq!((status, error(&answer)), (409, "CommitFailedException"), "{answer}");
+        assert_eq!((status, error(&answer)), refused, "{answer}");
     }
     assert_eq!(rows(&store).await, "|0|1|1.0|");
 }
@@ -91,10 +91,12 @@ async fn a_repeated_commit_is_done_already() {
     assert_eq!(store.commits(), commits, "nothing is written again");
     assert_eq!(rows(&store).await, "|1|1|2.0|\n|2|1|3.0|");
 
-    // Another snapshot under the same id is not the same commit.
+    // A client that commits again on a newer version can keep the snapshot's id, and the data files, which are in the
+    // table then.
     let mut other = commit.clone();
     other["updates"][0]["snapshot"]["manifest-list"] = json!("memory://test/wh/iot/r/metadata/other.avro");
-    assert_eq!(client.post(TABLE, &other).await.0, 409);
+    let (status, answer) = client.post(TABLE, &other).await;
+    assert_eq!((status, error(&answer)), (500, "CommitStateUnknownException"), "{answer}");
 }
 
 /// Branches, tags, and rollbacks are changes of metadata like any other.
@@ -155,6 +157,44 @@ async fn unknown_updates_and_requirements_are_refused() {
     ] {
         let (status, answer) = client.post(TABLE, &body).await;
         assert_eq!((status, error(&answer)), (400, "BadRequestException"), "{answer}");
+    }
+}
+
+/// An engine replaces all rows. Nothing that Timelake keeps beside them, the last-value index and rollups, still has the
+/// old ones. Which rows it replaces it has to say, since another writer may have added some that it never saw.
+#[tokio::test]
+async fn replaced_rows_are_gone_everywhere() {
+    let (table, store, client) = setup().await;
+    let table = append(&table, &[(0, 1, 1.0), (0, 2, 5.0)]).await.unwrap();
+    let rollup = "CREATE MATERIALIZED ROLLUP iot.r_1m AS SELECT device, time_bucket(INTERVAL '1 minute', time) AS bucket, \
+                  count(*) AS n FROM iot.r GROUP BY device, bucket";
+    query(&store, rollup).await;
+    timelake::flush().await;
+    assert!(table.last_value_index().is_some());
+
+    let replace = foreign::replace(&client, &store.lake(), &[(120, 3, 7.0)]).await;
+    let mut unsaid = replace.clone();
+    unsaid["requirements"].as_array_mut().unwrap().pop();
+    let (status, answer) = client.post(TABLE, &unsaid).await;
+    assert_eq!((status, error(&answer)), (400, "BadRequestException"), "{answer}");
+    assert!(message(&answer).contains("assert-ref-snapshot-id"), "{answer}");
+    let (status, answer) = client.post(TABLE, &replace).await;
+    assert_eq!(status, 200, "{answer}");
+
+    let counts = "SELECT device, time_bucket(INTERVAL '1 minute', time) AS bucket, count(*) AS n FROM iot.r \
+                  GROUP BY device, bucket";
+    let counts = format!("SELECT device, date_part('minute', bucket) AS minute, n FROM ({counts}) ORDER BY 1, 2");
+    let stored =
+        "SELECT device, date_part('minute', bucket) AS minute, max(n) AS n FROM iot.r_1m GROUP BY 1, 2 ORDER BY 1, 2";
+    for maintained in [false, true] {
+        if maintained {
+            store.lake().table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
+            assert_eq!(query(&store, stored).await, "|3|2|1|");
+        }
+        assert_eq!(rows(&store).await, "|120|3|7.0|", "maintained: {maintained}");
+        assert_eq!(query(&store, &counts).await, "|3|2|1|", "maintained: {maintained}");
+        let latest = Session::new(store.lake()).latest("iot.r").await.unwrap().collect().await.unwrap();
+        assert_eq!(latest.iter().map(timelake::arrow::array::RecordBatch::num_rows).sum::<usize>(), 1);
     }
 }
 

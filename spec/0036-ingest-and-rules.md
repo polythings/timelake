@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-25
 versions: [unreleased]
 related: [2, 11, 14, 37, 42]
-issues: [48, 109, 110, 113, 270, 426, 446, 450, 482, 483, 484, 485, 486, 488, 490]
+issues: [48, 109, 110, 113, 270, 426, 446, 482, 483, 484, 485, 486, 488, 490, 492, 493]
 ---
 
 # 36. Ingestion and rules
@@ -154,6 +154,102 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   series key and microseconds, so that two points aren't mixed. If one of them doesn't fit, all are rejected: the
   corrected line, sent alone, would replace the row of the others. Lines in different requests aren't joined
   ([#426](https://github.com/polythings/timelake/issues/426)).
+- **Kinesis** (`kinesis/`, feature `kinesis`, in the default): it uses `object_store` to sign and send the four calls it
+  needs, so it brings no AWS SDK. One process reads all shards of a stream.
+  - **How far it has read** (`positions.rs`) is in numbered files,
+    `<table>/ingest/<pipeline>/positions/<table id>/<input>/v<n>.json`, next to the rules' state, each created only if
+    it isn't there, as commits are. A drop deletes them, so for a new table of that name reading begins at `start`. The
+    process that wrote the newest one reads. A file names the next batch, with where its records end in each shard and
+    which gaps it found, before the batch goes to the table. Whoever takes over reads it again and sends it under the
+    same id. The next file says that the batch is in the table. It comes with the next batch, or within 15 s of the
+    last one by default: after one and a half times `max_age`, so that a stream with records all the time gets one file
+    for each batch, but after no less than a third and no more than half of `takeover_after`.
+  - **A batch is written once, without a time limit.** The table forgets the ids of old batches, so those of an input
+    have ascending numbers, too, and the table keeps the last one ([spec 2](0002-commits.md)): it knows a batch with
+    that number or a lower one. It needs them in their order, or it would take a batch that comes later for known. So an
+    input commits one batch at a time, and a test fails if one comes after a higher number. A process that takes over
+    goes on after the higher one of the table's number and the file's: somebody can have deleted the files. After a
+    rollback the table's is the lower one, and the input goes on where it was, without the rows that were rolled back.
+  - **One case is left in which rows are there twice** with `dedup` off: a process stands still between its last look at
+    the files and the commit, and the next one, with a lower limit, makes smaller batches of that one. The first batch is
+    written if none of those is in the table by then. Closing this takes a commit that depends on the last number not
+    having changed, for a case that needs two rare things at once.
+  - **A batch that is read again has exactly the records it had**, with the same insertion times, also after shards
+    were split or merged and with records that were packed together. The table looks only at the id, so it depends on
+    this. Records of shards that were found later stay out, and a shard is only read once its range of hash keys is
+    known, since packed records of other shards couldn't be told apart otherwise. What the stream has deleted in the
+    meantime is missing the second time, and is reported as a gap.
+  - **Two processes** (a rolling update, or a standby) don't stop each other in turns: one that waits takes over when
+    the other gives up, or when it has seen no new file for `takeover_after`. It measures that itself, so clocks aren't
+    compared. Before each attempt to commit, a process that hasn't written a file for that long looks whether it still
+    reads.
+  - **The insertion time comes from the stream**: the time of arrival, made to ascend within a shard with the sequence
+    number. So a record that is written again, by anyone and at any time, has the rank it had, and can't replace a
+    correction.
+  - **A batch that takes too much memory comes in parts.** How large the rows of a batch are shows only when they are
+    there, and an answer of the stream can have 10 MiB. If they take more than `limits.max_held_bytes`, nothing is
+    written, and nothing is rejected: the input halves the batch, stores the first half in its files with an id of its
+    own, and learns from it how large the next ones may be. Before that, the table is asked whether it has the whole
+    batch, from a process with a higher limit. A single record isn't split. If a producer library has packed so many
+    into it that their rows don't fit, those without room are dead letters. A packed record can have six bytes and
+    takes some hundred in memory, so one with too many of them is a dead letter as a whole.
+  - **A time to begin at is a place in the stream, not a filter.** Kinesis starts at the first record that arrived then
+    or later. Its times are approximate, and records behind that one can have arrived a few ms earlier. They count, or
+    a batch wouldn't have the same records when it is read again, and a later value could be left out for an earlier
+    one. So after the start nothing goes by the time of a record. A shard after a split or a merge is read from its
+    first record on, if one of those before it had a record that counted. A stand-in for Kinesis has to do the same.
+    That goes by the stored positions, so the next process does it, too.
+  - **`start: newest` is a time**, which the first process takes from its clock and stores before it reads (`start` in
+    the files). Shards that come of a split before a record was read begin at that time as well. If each began at its
+    own newest record, what arrived before the program found it would be missing.
+  - **Resharding:** a shard is read once all that it came from are at their end: its parents, theirs, and so on. Its
+    parents alone aren't enough. When a batch is read again, a shard without records in it is at its end from the
+    start, whatever was before it. One that the stream has deleted counts as read, with a gap if it wasn't. Lost
+    records are a line in the log, a dead letter, and a metric; `on_gap: stop` ends the service instead.
+  - **What the stream has deleted** (`kept.rs`) isn't what its retention says today, since somebody can have changed it.
+    The files say until when the stream has surely deleted, as the latest that anybody saw. Between two looks that are
+    more than a minute apart it can have been told a shorter time, and a longer one again, so it can have deleted all
+    that is older than 24 hours, the shortest time there is. Then it is asked for a record that was read before: the
+    last one of the shard, or of another one, since it deletes by age. If it still has that one, nothing after it is
+    missing. If it doesn't, records *may* be lost, which is a gap, too.
+  - **A stream that is deleted and created again** is another one, known by the time of its creation. Kinesis refuses
+    the sequence numbers and the pointers of the first one, but has a place for every time, in shards of the same names.
+    So each new pointer is followed by a look at the stream, or records of the second one would count as those of the
+    first, and would be there twice. A refused call asks for the list of shards, which finds the other stream: at once
+    the first time, and then after waits that grow to 30 s. The first batch of the new stream has no records and says
+    what is lost of the one before: all that arrived between the last read and the new stream's creation, with the batch
+    that was on its way. If nobody had found a shard of the stream before, that begins with its creation, which is in
+    the files: what it has deleted since then says nothing of what was in it. That batch can be replaced in the same way
+    before it is stored, or before anybody knows that it was. The next one has its gaps, too, so a loss can be reported
+    twice, but not left out. The numbers of the batches go on, as the table is the same. The new stream is read from its
+    beginning also with `start: newest`, which is the time of the first process, and what it has deleted by then is a
+    gap like any other.
+  - **A gap covers too much rather than too little.** Where nobody saw when a loss began or ended, its report has the
+    earliest beginning and the latest end that are possible, and says so. For a shard that was made of others, of which
+    one came and went unseen, that is what was read for sure before any of them ended. A shard that was deleted before
+    anybody read it may be lost, and not surely, if the input begins at a time by which it can have been closed. The
+    same goes for one that was read up to a time from which on the stream still has everything, by all that was seen.
+  - **A list of shards can be out of date.** It can lack shards, also those that a process before has read. Those that
+    have to be there are asked for again every 10 s: one with records to read, and what goes on with the keys of a closed
+    one. A shard that isn't listed any more is only given up as deleted if the stream says so for that shard. A list can
+    also have shards again that were read, deleted, and left out of the files. They are known by what was made of them.
+    One that was deleted before anybody saw it can come, too: it had ended before those that were made of it began.
+  - **A reader that gets nowhere says so.** A shard of which nothing comes into the table for 10 minutes, although this
+    process reads, is an error in the log with the reason, and in the metric `stream_stalled_shards`. A call that fails
+    for a minute, for the list or for any shard, is in the log and in `stats().failing`, too, and `/ready` says no. A
+    shard that others read too much of isn't such a failure. The process keeps its place all the same, so one that
+    stands by doesn't take over ([#554](https://github.com/polythings/timelake/issues/554)).
+  - **The model** (`model.rs`) runs these parts as they are, with a stream, a store, and a clock that are made up.
+    Processes end or stand still at each step, for longer than the table remembers ids, and thousands of random
+    histories have splits, merges, refused calls, lists of shards that are late, records that expire, a retention that
+    is raised and lowered, times without any process, and limits that a batch doesn't fit. Each record has to be in the
+    table or in a reported gap, the later value has to count, and a batch that comes again has to be the same. Once
+    nothing goes wrong any more, every shard that the stream has is read to its end in bounded time. CI runs a fixed set,
+    with all those that ever found a mistake, and a weekly job runs others each time.
+  - Records that Amazon's producer library has packed together are taken apart (`packed.rs`). One whose key belongs to
+    another shard is a dead letter: the library sends it again, but another program that packs records may not, and
+    then it would be missing without a trace. A decoder of one's own gets the records of a key in order, which leaves
+    room for formats with state.
 - **As a service** (`service.rs`, `main.rs`, feature `service`): the program `timelake-ingest FILE` opens the inputs
   and answers `/health`, `/ready`, and `/metrics` at an address of its own, whose connections have limits too
   (`timelake-service`). On SIGTERM it takes no more requests, commits, answers those that wait, and exits. A second signal, or
@@ -202,9 +298,11 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
     10,000 that it has shown to the rules. A source that sends thousands of batches again after a restart costs a few
     requests for each, eight batches at a time.
   - Of a batch without any rows this time, the table's newest version tells whether it has some of the first time. One
-    look is for all such batches of a flush. If the table has forgotten the batch's id, its snapshot has expired, or
-    its append had other batches, it is acknowledged like one that never had rows. The rules may have missed those that
-    the table has then, and no counter says so.
+    look is for all such batches of a flush. A Kinesis batch can also have none because it is over
+    `limits.max_held_bytes` by now. If its snapshot has expired, or its append had other batches, there is nothing that
+    the rules could look at. They may have missed its rows, so `stats().rule_unknown_batches` counts it, and a warning
+    names it, with the times at which its records arrived in the stream if the input knows them. If the table has
+    forgotten the batch's id, it is acknowledged like one that never had rows, since nothing tells them apart.
   - If the append had other batches, its snapshot has expired, or its files are gone, nobody can tell the batch's rows
     from others. The rules then look at the rows that were sent, without those that have the time of their arrival,
     because nobody can tell which time these have in the table. They have a counter of their own, since an event may
@@ -275,7 +373,9 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   (`Table::widen_columns`). It can be wider than the key of a second table whose events it takes. The name of a series
   is the same in both types, so an open incident stays open.
 - **When a Kinesis shard is split**, nothing has to change for the rules if the state is about the whole stream. The
-  Kinesis input (#450) reads all shards in one process and has one part, `_all`. Who gives each shard a part of its own
+  Kinesis input (#450) reads all shards in one process and has one part, `_all`. A batch that it reads again has the
+  same records as the first time, and one without a time gets that of its arrival in the stream. So the rules miss none
+  of them, also if the batch shared its append with others. Who gives each shard a part of its own
   (`Batch::with_partition`) begins anew in the new shards, and an event that was open is raised again under a new
   `incident`. D41 changes that ([#485](https://github.com/polythings/timelake/issues/485)).
 - **Missing data** is found by a sweep in the pipeline, every `check_every`, or by `Pipeline::sweep()` in a process that a
@@ -689,6 +789,11 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
   after about 30 s. It costs six times the commits; `buffer.max_age` changes it.
 - **Dead letters are a Timelake table**, so they need no other service and are queried like the data.
 - **The configuration is YAML**, read with `yaml_serde`, the YAML organization's continuation of `serde_yaml`.
+- **How far a stream was read is stored next to the table** (#450), in numbered files, not in DynamoDB: a pipeline then
+  needs no other service and no disk. A process reads a whole stream alone. Several that share the shards of one are
+  left to AWS Lambda, which keeps the positions itself.
+- **After a gap in a stream, reading goes on** and says so. Waiting would only make the gap larger. `on_gap: stop` is
+  for those who want to look first.
 - **Numeric times need a unit.** Guessing seconds or milliseconds from the size would store wrong times silently.
 
 ## Open questions and issues
@@ -696,7 +801,8 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - [#426](https://github.com/polythings/timelake/issues/426) Line protocol: fields of one point in different requests replace each other
 - [#270](https://github.com/polythings/timelake/issues/270) Question: which defaults and settings `timelake-ingest` should have
 - [#446](https://github.com/polythings/timelake/issues/446) Acknowledge after the commit, not after the compaction that follows it
-- [#450](https://github.com/polythings/timelake/issues/450) Question: where the Kinesis input keeps how far it has read
+- [#492](https://github.com/polythings/timelake/issues/492) Read Sparkplug B
+- [#493](https://github.com/polythings/timelake/issues/493) Kinesis: enhanced fan-out
 - [#109](https://github.com/polythings/timelake/issues/109) Question: rule engine scope, a rules DSL or YAML presets with a SQL escape hatch (D34)
 - [#110](https://github.com/polythings/timelake/issues/110) Question: rule state on Lambda, and the sweep cadence for heartbeat rules (D35; the cadence is a setting)
 - [#113](https://github.com/polythings/timelake/issues/113) Question: commit-driven event trigger, object-store notification, catalog event or poll (D42)
@@ -735,6 +841,7 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
   with what the review of #473 left for it (R1 to R8)
 - 2026-12-25: a sweep goes by the table's newest version, and not by rows from the future; a batch sent again is looked
   at as the table has it; the events table is created at the start (review of #473)
+- 2026-12-25: the Kinesis input, with its positions next to the table (#450)
 - 2026-12-25: the batches of a flush are one commit with their ids, and ids are known for 7 days (#48)
 - 2026-12-25: a batch that is sent again is read from the table also if its processors make other rows of it, or none
   (#521)
@@ -743,3 +850,5 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-25: after the review of #517: a rule that failed catches up in order, and a start gives rows time to come;
   D62 and D63 (D57 to D61 belong to #484)
 - 2026-12-25: a rule whose column is gone is left out, and the events table follows a wider series key (#522)
+- 2026-12-25: a stream of which no shard was found is lost from its creation on, and a batch that the rules can't look
+  at is counted (second review of #544)

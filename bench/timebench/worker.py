@@ -5,8 +5,9 @@ It prints its measurements as one JSON line.
     python -m timebench.worker '{"system": "iceberg", "reader": "duckdb", "target": "local", "dataset": ..., "runs": 2}'
 
 The SQL comes on stdin. The query runs once ("first run": cold metadata, footers and data in this process) and then
-``runs`` more times; every run fully materializes the result. Settings come from the environment (``BenchConfig``),
-which the harness sets.
+``runs`` more times. ``timed`` is the clock: it covers sending the query and taking its whole answer, and nothing else.
+What the query needs is imported before, and the answer is checked after. Settings come from the environment
+(``BenchConfig``), which the harness sets.
 """
 
 from __future__ import annotations
@@ -14,16 +15,25 @@ from __future__ import annotations
 import json
 import sys
 import time
-from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
+from functools import partial
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, TypeVar
 
 from timebench.config import BenchConfig
-from timebench.systems import Cached, systems
+from timebench.systems import Cached, load_libraries, look, systems
 from timebench.targets import Place, Target, Tuning
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from timebench.results import QueryRecord
     from timebench.s3 import ProxyStats
     from timebench.systems import System
+
+
+T = TypeVar("T")
+
+MODULES_NOTED = 5
+"""How many of the modules loaded while a query was timed its record names."""
 
 
 class Job(TypedDict):
@@ -123,11 +133,29 @@ def request_kinds(before: ProxyStats, after: ProxyStats) -> dict[str, int]:
     return {k: n - old.get(k, 0) for k, n in after.get("kinds", {}).items() if n != old.get(k, 0)}
 
 
+class Clock:
+    """Times queries, and notes the modules that were loaded meanwhile: there should be none (``load_libraries``)."""
+
+    def __init__(self) -> None:
+        self.loaded: list[str] = []
+
+    def timed(self, work: Callable[[], T]) -> tuple[T, float]:
+        """Runs ``work``: what it returned, and its seconds."""
+        before = set(sys.modules)
+        start = time.perf_counter()
+        done = work()
+        seconds = time.perf_counter() - start
+        self.loaded += sorted(set(sys.modules) - before)
+        return done, seconds
+
+
 def single(job: Job, sql: str, config: BenchConfig) -> QueryRecord:
     """One query: a first run, then ``runs`` repeats, with request counts when the proxy counts them."""
     place = place_of(job, config)
     system = systems()[job["system"]]
     counted = system.on_s3(place.target) and job.get("count", True)
+    load_libraries(system)
+    clock = Clock()
     setup_start = time.perf_counter()
     run = system.open_reader(job["reader"], place, place.load_state())
     setup_s = time.perf_counter() - setup_start
@@ -135,23 +163,24 @@ def single(job: Job, sql: str, config: BenchConfig) -> QueryRecord:
     requests: list[int] = []
     nbytes: list[int] = []
     kinds: list[dict[str, int]] = []
-    result = None
     for _ in range(job.get("runs", 0) + 1):
         before = config.proxy.stats() if counted else None
-        start = time.perf_counter()
-        result = run(sql)
-        times.append(time.perf_counter() - start)
+        answer, seconds = clock.timed(partial(run, sql))
+        times.append(seconds)
         if before:
             after = config.proxy.stats()
             requests.append(after["requests"] - before["requests"])
             nbytes.append(after["bytes"] - before["bytes"])
             if "kinds" in after:  # AWS mode: requests by kind (GET, HEAD, LIST, PUT, ...)
                 kinds.append(request_kinds(before, after))
-    out: QueryRecord = {"times": times, "rows": result.rows if result else None, "setup_s": setup_s}
-    if result and isinstance(result.value, (int, float)):
+    result = look(answer)
+    out: QueryRecord = {"times": times, "rows": result.rows, "setup_s": setup_s}
+    if isinstance(result.value, (int, float)):
         out["value"] = result.value
-    if result and result.sums is not None:
+    if result.sums is not None:
         out["sums"] = result.sums
+    if clock.loaded:
+        out["loaded_while_timed"] = clock.loaded[:MODULES_NOTED]
     if counted:
         out.update(requests=requests, bytes=nbytes)
         if kinds:
@@ -169,8 +198,11 @@ def client(job: Job, config: BenchConfig) -> ClientResult:
     a loop), so a failure that comes back at once doesn't spin the client.
     """
     place = place_of(job, config)
+    system = systems()[job["system"]]
+    load_libraries(system)
+    clock = Clock()
     setup_start = time.perf_counter()
-    run = systems()[job["system"]].open_reader(job["reader"], place, place.load_state())
+    run = system.open_reader(job["reader"], place, place.load_state())
     setup_s = time.perf_counter() - setup_start
     queries: list[tuple[str, str]] = [(q["name"], q["sql"]) for q in job.get("queries", [])]
     latencies: list[tuple[str, float]] = []
@@ -184,16 +216,17 @@ def client(job: Job, config: BenchConfig) -> ClientResult:
     while queries and time.monotonic() < deadline:
         i %= len(queries)
         name, sql = queries[i]
-        start = time.perf_counter()
         try:
-            run(sql)
+            _, seconds = clock.timed(partial(run, sql))  # the answer goes: the queries by themselves have been checked
         except Exception as e:  # noqa: BLE001 (a failed query is counted, and the client goes on without it)
             errors.append(f"{name}: {type(e).__name__}: {e}"[:200])
             queries.pop(i)
             continue
         i += 1
-        latencies.append((name, time.perf_counter() - start))
+        latencies.append((name, seconds))
         finished += time.monotonic() <= deadline
+    if clock.loaded:
+        errors.append(f"loaded while timed: {', '.join(clock.loaded[:MODULES_NOTED])}")
     return {"setup_s": setup_s, "latencies": latencies, "errors": errors, "finished": finished}
 
 
@@ -202,17 +235,19 @@ def reads(job: Job, queries: list[dict[str, str]], config: BenchConfig) -> list[
     place = place_of(job, config)
     system = systems()[job["system"]]
     counted = system.on_s3(place.target)
-    state = system.current_state(place)  # not timed: PyIceberg's imports take longer than the read
+    load_libraries(system)
+    state = system.current_state(place)
+    clock = Clock()
     out: list[ReadResult] = []
     before = config.proxy.stats() if counted else None
-    start = time.perf_counter()
-    run = system.open_reader(job["reader"], place, state)
+    run, opening = clock.timed(partial(system.open_reader, job["reader"], place, state))
     used = (0, 0, 0)
     for query in queries:
-        result = run(query["sql"])
+        answer, seconds = clock.timed(partial(run, query["sql"]))
+        result = look(answer)
         read: ReadResult = {
             "name": query["name"],
-            "seconds": time.perf_counter() - start,
+            "seconds": seconds + (0 if out else opening),
             "rows": result.rows,
             "sums": result.sums,
         }
@@ -225,7 +260,8 @@ def reads(job: Job, queries: list[dict[str, str]], config: BenchConfig) -> list[
             read["cache"] = (now[0] - used[0], now[1] - used[1], now[2] - used[2])
             used = now
         out.append(read)
-        start = time.perf_counter()
+    if clock.loaded:
+        raise WorkerError(f"loaded while timed: {', '.join(clock.loaded[:MODULES_NOTED])}")
     return out
 
 
