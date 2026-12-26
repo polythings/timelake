@@ -1616,19 +1616,20 @@ async fn appends(dir: &TempDir) -> Vec<u64> {
 #[tokio::test(flavor = "multi_thread")]
 async fn no_two_parts_of_a_pipeline_share_a_commit() {
     let dir = TempDir::new().unwrap();
-    let pipeline = Pipeline::open(config(&dir, &format!("{HOT}buffer: {{max_age: 1ms}}\n"))).await.unwrap();
+    let pipeline = Pipeline::open(config(&dir, &format!("{HOT}buffer: {{max_rows: 1}}\n"))).await.unwrap();
     let deliver = |part: u32| {
         let pipeline = pipeline.clone();
         async move {
-            for n in 0..6 {
+            for n in 0..5 {
                 let batch = ndjson(&[reading(&format!("d{part}"), n, 90.0)]).with_id(format!("{part}/{n}"));
                 commit(&pipeline, batch.with_partition(format!("p{part}"))).await;
             }
         }
     };
-    futures::future::join_all((0..8).map(deliver).map(tokio::spawn)).await;
+    futures::future::join_all((0..6).map(deliver).map(tokio::spawn)).await;
     let appends = appends(&dir).await;
-    assert_eq!((appends.iter().sum::<u64>(), appends.iter().max()), (48, Some(&1)));
+    assert_eq!((appends.iter().sum::<u64>(), appends.iter().max()), (30, Some(&1)));
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.r").await, 30);
 }
 
 /// Pipelines that share an open lake can have their rows in one commit.
@@ -1655,7 +1656,8 @@ fn batches_of_a_commit_that_pipelines_shared_come_again() {
             protocol(&format!("{n}/{second}"), &line(n, second, value)).with_partition(format!("p{n}"))
         };
         let mut found = vec![];
-        for ends in [false, true] {
+        // Without an end, with one after a commit for each batch, and with one after a commit that they share.
+        for ends in [None, Some("one-by-one"), Some("on"), Some("on, and goes on")] {
             let dir = TempDir::new().unwrap();
             let process = Runtime::new().unwrap();
             process.block_on(async {
@@ -1664,13 +1666,23 @@ fn batches_of_a_commit_that_pipelines_shared_come_again() {
                     commit(&pipeline, batch(n, n, 90)).await;
                 }
                 pipeline.close(SOON).await.unwrap();
-                if ends {
-                    let lake = lake(&dir);
+                if let Some(queue) = ends {
+                    let options = [(
+                        "timelake_commit_queue".to_string(),
+                        queue[..queue.find(',').unwrap_or(queue.len())].to_string(),
+                    )];
+                    let lake = Lake::open(&dir.path().display().to_string(), options.into()).unwrap();
+                    let goes_on = queue != "on" && queue != "one-by-one";
+                    let fault = if goes_on { Fault::None } else { Fault::HangAfter };
                     let mut all = vec![];
                     for _ in 0..6 {
-                        all.push(start_faulty_in(&lake, config(&dir), Fault::HangAfter).await);
+                        all.push(start_faulty_in(&lake, config(&dir), fault).await);
                     }
                     let one = async |n: u32, (pipeline, table): &(Pipeline, Arc<Faulty>)| {
+                        if goes_on {
+                            commit(pipeline, batch(n, 10 + n, 95)).await;
+                            return pipeline.close(SOON).await.unwrap();
+                        }
                         let receipt = pipeline.push(batch(n, 10 + n, 95)).unwrap();
                         reach(pipeline.clone(), table.clone(), receipt).await;
                     };
@@ -1680,9 +1692,11 @@ fn batches_of_a_commit_that_pipelines_shared_come_again() {
             });
             process.shutdown_background();
             Runtime::new().unwrap().block_on(async {
-                if ends {
-                    let most = appends(&dir).await.into_iter().max().unwrap();
+                let most = appends(&dir).await.into_iter().max().unwrap();
+                if ends.is_some_and(|queue| queue != "one-by-one") {
                     shared += usize::from(most > 1);
+                } else {
+                    assert_eq!(most, 1);
                 }
                 let pipeline = Pipeline::open(config(&dir)).await.unwrap();
                 for n in 0..6 {
@@ -1698,13 +1712,14 @@ fn batches_of_a_commit_that_pipelines_shared_come_again() {
                 found.push((count, self::count(&dir, "SELECT count(*) FROM iot.r_events").await, events, unknown));
             });
         }
-        let same = (found[0].0, found[0].1, &found[0].2) == (found[1].0, found[1].1, &found[1].2);
+        let of = |n: usize| (found[n].0, found[n].1, &found[n].2);
+        let same = of(0) == of(1) && of(0) == of(2) && of(0) == of(3);
         report.push(format!(
-            "{kind}: {rule}: same {same}, events {} and {}, times unknown {} and {}",
-            found[0].1, found[1].1, found[0].3, found[1].3
+            "{kind}: {rule}: same {same}, events {} / {} / {} / {}, times unknown {} / {} / {} / {}",
+            found[0].1, found[1].1, found[2].1, found[3].1, found[0].3, found[1].3, found[2].3, found[3].3
         ));
     }
-    println!("{shared} of {} had a shared commit\n{}", rules.len() * 2, report.join("\n"));
-    assert_eq!(shared, rules.len() * 2);
+    println!("{shared} of {} had a shared commit\n{}", rules.len() * 4, report.join("\n"));
+    assert_eq!(shared, rules.len() * 4);
     assert!(report.iter().all(|line| line.contains("same true")), "{}", report.join("\n"));
 }
