@@ -13,7 +13,8 @@
 // counted: readers that run alongside a measured phase (probes while a system ingests) use it, so the counts stay
 // the phase's own.
 //
-// With -aws-bucket it proxies to real S3 or S3 Express One Zone instead (aws.go).
+// With -aws-bucket it proxies to real S3 or S3 Express One Zone instead (aws.go), and with -cache-mib it also keeps
+// answers for the readers that share it (cache.go).
 package main
 
 import (
@@ -50,6 +51,8 @@ func main() {
 	awsBucket := flag.String("aws-bucket", "", "real S3 or S3 Express bucket (AWS mode)")
 	awsRegion := flag.String("aws-region", "us-east-2", "region of -aws-bucket")
 	bucket := flag.String("bucket", "bench", "bucket name clients use (AWS mode)")
+	cacheMiB := flag.Int64("cache-mib", 0, "keep answers for files that never change in so much memory (AWS mode, 0: none)")
+	cacheDelay := flag.Duration("cache-delay", 500*time.Microsecond, "time added to an answer from the cache")
 	flag.Parse()
 	ttfbMs.Store(ttfb.Milliseconds())
 	mibps.Store(*rate)
@@ -58,7 +61,11 @@ func main() {
 	counting, probes := bind(*listen), bind(*uncounted)
 	go serveAdmin(bind(*admin))
 	if *awsBucket != "" {
-		serveAWS(counting, probes, *bucket, *awsBucket, *awsRegion)
+		var cache *answerCache
+		if *cacheMiB > 0 {
+			cache = newAnswerCache(*cacheMiB<<20, *cacheDelay)
+		}
+		serveAWS(counting, probes, *bucket, *awsBucket, *awsRegion, cache)
 		return
 	}
 	log.Printf("proxy %s -> %s, ttfb %v, %d MiB/s per response, admin %s", *listen, *upstream, *ttfb, *rate, *admin)
@@ -192,6 +199,7 @@ func serveAdmin(ln net.Listener) {
 		json.NewEncoder(w).Encode(map[string]any{
 			"requests": requests.Load(), "bytes": bytesOut.Load(), "uploaded": bytesIn.Load(),
 			"ttfb_ms": ttfbMs.Load(), "mibps": mibps.Load(), "kinds": kindCounts(),
+			"cache_hits": cacheHits.Load(), "cache_misses": cacheMisses.Load(),
 		})
 	})
 	http.HandleFunc("/ttfb", func(w http.ResponseWriter, r *http.Request) {
