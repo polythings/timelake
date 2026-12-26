@@ -579,6 +579,26 @@ async fn those_that_leave_keep_their_places() {
     }
 }
 
+/// The same with a commit that moves for a while first. Then the turn comes to one after the other before each has seen
+/// for long enough that it stands still.
+#[tokio::test(start_paused = true)]
+async fn those_that_leave_a_commit_that_moved_keep_their_places() {
+    let Stopped { line, runtime, first, held } = Stopped::after("/snap-", &["3", "x"], Duration::ZERO).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let moved = thread::spawn(move || {
+        runtime.block_on(tokio::time::sleep(BEAT + BEAT / 5));
+        runtime
+    });
+    let runtime = moved.join().unwrap();
+    let (store, done) = line.go().await;
+    let duplicates: Vec<_> = done.iter().map(|d| d.as_ref().unwrap().1.commit.duplicate).collect();
+    assert_eq!(duplicates, [false, false, true, false]);
+    assert!(versions(&done).is_sorted(), "{:?}", versions(&done));
+    assert_eq!(devices(&store).await, [2, 3, 5]);
+    drop((held, first));
+    runtime.shutdown_background();
+}
+
 /// If it stands still while the metadata is on its way, the others can't know what becomes of it, and hear that. When it
 /// runs again, all are committed, and a batch sent once more is known.
 #[tokio::test(start_paused = true)]
