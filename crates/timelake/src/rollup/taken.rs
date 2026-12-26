@@ -301,7 +301,7 @@ pub(super) mod tests {
 
     /// Refreshes the rollups, and leaves the files of the table as they are.
     pub(in super::super) async fn refresh(store: &Arc<FaultyStore>) {
-        maintain_with(store, MaintainOptions { compact: false, ..Default::default() }).await.unwrap();
+        maintain_with(store, MaintainOptions { compact: false, index: false, ..Default::default() }).await.unwrap();
     }
 
     pub(in super::super) async fn append(store: &Arc<FaultyStore>, rows: RecordBatch) {

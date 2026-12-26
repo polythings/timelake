@@ -26,6 +26,7 @@ use super::settings::{SessionSettings, VERSION_CHECK_INTERVAL};
 use super::statement::{self, Options, RollupStatement, Statement, only};
 use crate::error::{Error, Result};
 use crate::lake::Lake;
+use crate::lvi;
 use crate::rollup::{Definition, Refresh, RollupRefresh};
 use crate::{Chunk, TableOptions, parse_duration, property};
 use crate::{DEFAULT_NAMESPACE, Table, TableName};
@@ -346,13 +347,7 @@ impl Session {
     /// Errors are left for planning to report.
     async fn prefetch(&self, name: &TableName, interval: Option<Duration>) -> Option<Table> {
         let table = self.lake.table_recent(name, interval, Duration::ZERO).await.ok()?;
-        let index = table.index_by_series();
-        let read_index = async {
-            if let Some(uri) = index {
-                let _ = crate::lvi::read(&table, &uri).await;
-            }
-        };
-        let (_, ()) = tokio::join!(table.files(), read_index);
+        let _ = tokio::join!(table.files(), lvi::for_query(&table));
         Some(table)
     }
 
@@ -399,14 +394,18 @@ impl Session {
         let Some(time_column) = table.contract().time_column.clone() else {
             return Err(Error::invalid(format!("{} has no time column", table.name())));
         };
-        if table.index_by_series().is_some() {
+        if lvi::for_query(&table).await?.is_some() {
             return Ok(self.ctx.read_table(Arc::new(TimelakeProvider::latest(table)))?);
         }
         self.newest_rows(table, &time_column)
     }
 
-    /// The newest row of every series among the files of `table`, which are all read.
-    pub(crate) fn newest_rows(&self, table: Table, time_column: &str) -> Result<DataFrame> {
+    /// The newest row of every series among the files of `table`, which are all read, and what it took.
+    pub(crate) async fn read_newest_rows(&self, table: Table, time_column: &str) -> Result<QueryResult> {
+        self.collect(self.newest_rows(table, time_column)?, &Shared::now(&self.lake)).await
+    }
+
+    fn newest_rows(&self, table: Table, time_column: &str) -> Result<DataFrame> {
         let keys = table.contract().series_key.iter().map(ident).collect();
         let rn = row_number().partition_by(keys).order_by(vec![ident(time_column).sort(false, true)]).build()?;
         let df = self

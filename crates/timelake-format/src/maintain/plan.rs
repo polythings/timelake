@@ -77,6 +77,9 @@ pub struct MaintainOptions {
     pub max_bytes: Option<u64>,
     /// Which of the table's rollups to bring up to date, after compaction.
     pub rollups: RollupRefresh,
+    /// Build the last-value index if the table has none (the engine only): another engine has committed, or a program
+    /// that removes orphan files has deleted it. It reads the key and time of every row, so an append doesn't.
+    pub index: bool,
     /// Do only what is the turn of the appends that this run follows, as the setting `auto-maintain-by` says (`None`: all
     /// that is due).
     pub turns: Option<Turns>,
@@ -94,6 +97,7 @@ impl Default for MaintainOptions {
             cold_after: None,
             max_bytes: None,
             rollups: RollupRefresh::Always,
+            index: true,
             turns: None,
         }
     }
@@ -111,11 +115,13 @@ pub struct MaintainSteps {
     pub rollups: bool,
     /// Expire old snapshots.
     pub expire: bool,
+    /// Build the last-value index if the table has none (the engine only).
+    pub index: bool,
 }
 
 impl Default for MaintainSteps {
     fn default() -> Self {
-        Self { compact: true, retention: true, rollups: true, expire: true }
+        Self { compact: true, retention: true, rollups: true, expire: true, index: true }
     }
 }
 
@@ -126,6 +132,7 @@ impl From<MaintainSteps> for MaintainOptions {
             retention: steps.retention,
             expire: steps.expire,
             rollups: if steps.rollups { RollupRefresh::Always } else { RollupRefresh::Never },
+            index: steps.index,
             ..Self::default()
         }
     }
@@ -162,6 +169,7 @@ impl MaintainOptions {
             cold_after: contract.compact_cold_after,
             max_bytes: None,
             rollups: RollupRefresh::Due,
+            index: false,
             turns,
         }
     }
@@ -220,6 +228,10 @@ pub struct MaintainReport {
     /// Rows rollups will never have, counted for each rollup: retention dropped them, or the rest of their bucket,
     /// before a refresh saw them. Counted by file, so rows that they do have count too once compaction merged both.
     pub rollup_rows_skipped: u64,
+    /// Whether the last-value index was built from the data, since the table had none.
+    pub index_built: bool,
+    /// Bytes of data files read for it.
+    pub index_bytes_read: u64,
     /// Snapshots expired.
     pub snapshots_expired: usize,
     /// Objects deleted after expiry (data files, manifests, metadata files).
@@ -259,6 +271,7 @@ impl MaintainReport {
             && self.partitions_taken_for_dropped.is_empty()
             && self.rollups_refreshed == 0
             && self.rollup_rows_skipped == 0
+            && !self.index_built
     }
 
     /// Counts a merge of `files` files of `bytes` bytes that read `rows_in` rows and wrote
