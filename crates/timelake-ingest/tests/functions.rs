@@ -135,7 +135,7 @@ async fn replay(lake: &Lake, config: &Config, function: &str, order: Order) -> (
     replay.until = Some(chrono::Utc::now().timestamp_micros());
     replay.into = Some((rows.parse().unwrap(), events.parse().unwrap()));
     let replayed = replay.run_in(lake, config, function).await.unwrap();
-    let has_rows = lake.table(&rows.parse().unwrap()).await.is_ok();
+    let has_rows = lake.table(&rows).await.is_ok();
     let rows = if has_rows { contents(lake, &rows).await } else { String::new() };
     (replayed, rows, contents(lake, &events).await)
 }

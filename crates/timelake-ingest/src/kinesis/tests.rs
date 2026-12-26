@@ -293,24 +293,25 @@ async fn a_function_waits_for_what_is_in_the_stream() {
         python.display()
     );
     let config = || config(&dir, "", &more);
-    let seen = |rows: u64| move |stats: &crate::Stats| stats.functions["silent"].rows == rows;
 
-    let first = Process::start(&served, config(), None).await;
-    served.stream.put("a", reading("a", 1, 1));
-    first.until("the first record", seen(1)).await;
+    let (stream, first) = (served.stream.clone(), Process::start(&served, config(), None).await);
+    let sending = tokio::spawn(async move {
+        // For so long that the wait after the first records is over before the last one comes.
+        for second in 0..16 {
+            stream.put("a", reading("a", second, 1));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    });
+    first.until("the first records", |stats| stats.functions["silent"].rows > 0).await;
     first.stop().await;
-    for second in 2..5 {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        served.stream.put("a", reading("a", second, 1));
-    }
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    sending.await.unwrap();
     let second = Process::start(&served, config(), None).await;
     second.until("the call after the last record", |stats| stats.functions["silent"].events > 0).await;
     second.stop().await;
 
-    // One second after the last record, and not after the first one, though that second was over as well.
-    let events = "SELECT device, date_trunc('milliseconds', time) = (SELECT max(date_trunc('milliseconds', _ingest_ts)) \
-                  FROM iot.r) + INTERVAL '1 second' FROM iot.r_events";
+    // Two seconds after the last record, and not after those that the first process had seen.
+    let events = "SELECT device, date_trunc('millisecond', time) = (SELECT max(date_trunc('millisecond', _ingest_ts)) \
+                  FROM iot.r) + INTERVAL '2 seconds' FROM iot.r_events";
     assert_eq!(rows(&dir, events).await, ["a true"]);
 }
 

@@ -97,7 +97,7 @@ A complete example with a metric, a detector, and a control loop with a set poin
   be written. A process that starts writes the results of the last file first; the tables know the id if they have
   them. So nothing is repeated or left out after a crash, and rows and events of one call are stored both or not at all.
 - **A function begins with the rows that are committed after a pipeline was first opened with it.** A small file beside
-  the others, `begin.json`, says so before the pipeline takes anything in. So nothing is left out if the program takes
+  the others, `v0.json`, says so before the pipeline takes anything in. So nothing is left out if the program takes
   long to start, or if the process ends before that. A replay has the rows before.
 - **Two processes with one pipeline's name:** of two that write the same number, one is refused. It stands by, and takes
   over when the other hasn't written for 30 s.

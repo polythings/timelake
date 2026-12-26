@@ -28,8 +28,8 @@ use crate::numbered::{Numbered, Version};
 const WHOLE: &str = "timelake.function-state";
 const VERSION: u32 = 1;
 
-/// The file that says where the function began, beside the numbered ones.
-const BEGIN: &str = "begin.json";
+/// The file that says where the function began, before the first of the numbered ones.
+const BEGIN: &str = "v0.json";
 
 /// How far a function is with its table.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

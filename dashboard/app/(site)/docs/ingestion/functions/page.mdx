@@ -75,13 +75,11 @@ A complete program with a metric, a detector, and a control loop with a set poin
 
 ### What a function returns
 
-| Call | What is stored |
-|---|---|
-| `out.row(time, name=value, …)` | A row in the function’s table, `iot.rooms_too_warm`, with the columns that `rows` declares. One with the same group and time takes the place of the one before |
-| `out.incident(is_open, value=…, severity=…, message=…)` | An event `raised` or `cleared` when the answer changes, in the [events table](/docs/ingestion#the-events-table) with the function’s name as its `rule` |
-| `out.event(value=…, message=…)` | An event `fired`, which has no end |
-| `out.request(target, valid_for="10s", name=value, …)` | An event `fired` that asks for an action, with `target` and the values as `params` |
-| `out.wake(time)` | Nothing: the function is called at this time, without rows, unless it asks for another one before. For “nothing for 30 seconds”, ask for `out.now + np.timedelta64(30, "s")` in each call |
+- **`out.row(time, name=value)`** stores a row in the function’s table, `iot.rooms_too_warm`, with the columns that `rows` declares. One with the same group and time takes the place of the one before.
+- **`out.incident(is_open, value=…)`** stores an event `raised` or `cleared` when the answer changes, in the [events table](/docs/ingestion#the-events-table) with the function’s name as its `rule`. It also takes `severity` and `message`.
+- **`out.event(value=…, message=…)`** stores an event `fired`, which has no end.
+- **`out.request(target, valid_for="10s", name=value)`** stores an event `fired` that asks for an action, with `target` and the values as `params`.
+- **`out.wake(time)`** stores nothing: the function is called at this time, without rows, unless it asks for another one before. For “nothing for 30 seconds”, ask for `out.now + np.timedelta64(30, "s")` in each call.
 
 Rows and events of one call are stored both or not at all. After a crash the function goes on where it was, and nothing is repeated or left out.
 

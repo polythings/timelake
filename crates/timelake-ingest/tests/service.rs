@@ -26,20 +26,25 @@ struct Running {
     done: JoinHandle<timelake_ingest::Result<()>>,
 }
 
-fn config(dir: &TempDir, more: &str) -> Config {
+/// `service` goes on with the settings of the service, and `more` with those of the pipeline.
+fn config(dir: &TempDir, service: &str, more: &str) -> Config {
     let yaml = format!(
         "name: p\nwarehouse: {}\ninputs: [{{type: http, name: web, listen: '127.0.0.1:0', \
          read_timeout: 2h, ack_timeout: 2h}}]\noutputs:\n  table:\n    \
          name: iot.r\n    create:\n      schema: 'time:timestamptz, device:string, value:double'\n      time_column: \
-         time\n      series_key: [device]\nbuffer: {{max_age: 1h}}\nservice: {{listen: '127.0.0.1:0'{more}}}",
+         time\n      series_key: [device]\nbuffer: {{max_age: 1h}}\nservice: {{listen: '127.0.0.1:0'{service}}}\n{more}",
         dir.path().display()
     );
     Config::from_yaml(&yaml).unwrap()
 }
 
-async fn start(more: &str) -> Running {
+async fn start(service: &str) -> Running {
+    start_with(service, "").await
+}
+
+async fn start_with(service: &str, more: &str) -> Running {
     let dir = TempDir::new().unwrap();
-    let service = Service::open(config(&dir, more)).await.unwrap();
+    let service = Service::open(config(&dir, service, more)).await.unwrap();
     let input = format!("http://{}/ingest", service.input_addr("web").unwrap());
     let status = format!("http://{}", service.status_addr().unwrap());
     let pipeline = service.pipeline().clone();
@@ -127,7 +132,7 @@ async fn a_pipeline_that_stops_ends_the_service() {
 /// Every metric has its help and type, and names nothing of the configuration but inputs and functions.
 #[tokio::test]
 async fn metrics_are_in_prometheus_text_format() {
-    let s = start("functions: [{name: absent, program: absent.py, python: /absent}]\n").await;
+    let s = start_with("", "functions: [{name: absent, program: absent.py, python: /absent}]").await;
     metric(&s.status, "timelake_ingest_function_failing{function=\"absent\"} 1").await;
     let (status, text) = get(format!("{}/metrics", s.status)).await;
     assert_eq!(status, 200);
@@ -150,7 +155,7 @@ async fn metrics_are_in_prometheus_text_format() {
 async fn a_port_in_use_is_an_error() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let dir = TempDir::new().unwrap();
-    let mut config = config(&dir, "");
+    let mut config = config(&dir, "", "");
     config.service.listen = taken.local_addr().unwrap();
     let error = Service::open(config).await.unwrap_err();
     assert!(matches!(error, Error::Listen { address, .. } if address == taken.local_addr().unwrap()));
