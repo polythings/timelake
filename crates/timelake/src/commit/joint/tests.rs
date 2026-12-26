@@ -6,8 +6,8 @@ use arrow::array::AsArray;
 use arrow::compute::concat_batches;
 use arrow::datatypes::Float64Type;
 use timelake_format::batch_ids::BatchNumber;
-use timelake_format::property;
 use timelake_format::rows::with_ingest_time;
+use timelake_format::{property, summary};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
@@ -249,6 +249,32 @@ async fn after_a_failure_each_goes_on_alone() {
     assert_eq!(left.count(), 0, "{files:?}");
 }
 
+/// Those that failed together don't try it together again.
+#[tokio::test]
+async fn a_failure_of_one_does_not_reach_the_others_again() {
+    let mut line = Line::new(opts()).await;
+    for device in 1..4 {
+        line.row(device, no_maintenance()).await;
+    }
+    let store = line.store.clone();
+    let mut manifests = [(); 3].map(|()| store.hold(Op::Put, "-m.avro")).into_iter();
+    store.fail(Op::Put, "-m.avro");
+    line.turn = None;
+    for _together_then_the_first_alone in 0..2 {
+        let mut manifest = manifests.next().unwrap();
+        manifest.arrived().await;
+        manifest.release();
+    }
+    let mut second = manifests.next().unwrap();
+    second.arrived().await;
+    store.heal();
+    second.release();
+    let (store, done) = line.go().await;
+    assert!(done[0].as_ref().unwrap_err().to_string().contains("503"), "{:?}", done[0]);
+    assert_eq!(versions(&done[1..]), [2, 3]);
+    assert_eq!(devices(&store).await, [2, 3]);
+}
+
 /// Whichever request fails, with or without an effect: an append that says it is committed is there once, one with an
 /// error not at all, and one that can't tell has all its rows or none.
 #[tokio::test(start_paused = true)]
@@ -314,6 +340,10 @@ async fn a_caller_that_gives_up() {
         let table = newest(&store).await;
         let summary = &table.metadata().current_snapshot().unwrap().summary().additional_properties;
         assert_eq!(summary.get(APPENDS).map(String::as_str), (there.len() > 1).then_some("3"));
+        // The files of the attempt with those who left are gone.
+        let files = store.paths().await;
+        let left = ["snap-", "-m.avro", "lvi-"].map(|part| files.iter().filter(|path| path.contains(part)).count());
+        assert_eq!(left, [1; 3], "{files:?}");
     }
 }
 
@@ -478,7 +508,9 @@ async fn a_commit_that_lost_a_race_goes_on_without_a_known_batch() {
     assert_eq!(devices(&store).await, [1, 2, 3]);
     let table = newest(&store).await;
     assert_eq!(table.metadata().current_snapshot().unwrap().summary().additional_properties[APPENDS], "2");
-    assert_eq!(store.paths().await.iter().filter(|path| path.contains("batch-ids")).count(), 1);
+    let files = store.paths().await;
+    let left = ["batch-ids", "snap-"].map(|part| files.iter().filter(|path| path.contains(part)).count());
+    assert_eq!(left, [1, 2], "{files:?}");
 }
 
 /// After a lost race nothing of the commit is in the table. So a caller can give up until the next metadata is on its way.
@@ -599,11 +631,19 @@ async fn a_caller_that_gives_up_leaves_the_maintenance_to_later_appends() {
     }
 }
 
-/// The append that is to do the maintenance can leave it to a later call, as one alone can.
+/// The append that is to do the maintenance can leave it to a later call, as one alone can. It is for the partitions that
+/// any of them wrote to, and the commit says so to other writers.
 #[tokio::test]
 async fn the_maintenance_can_be_left_to_later() {
+    for (by, says) in [("one-append", [Some("all"), Some("1767312000000000")]), ("every-append", [None, None])] {
+        the_last_append_maintains_the_partitions_of_all(by, says).await;
+    }
+}
+
+async fn the_last_append_maintains_the_partitions_of_all(by: &str, says: [Option<&str>; 2]) {
     let mut options = opts();
     options.properties.insert(property::COMPACT_MIN_FILES.into(), "2".into());
+    options.properties.insert(property::AUTO_MAINTAIN_BY.into(), by.into());
     let mut line = Line::new(options).await;
     let later = || AppendOptions { maintain_later: true, ..AppendOptions::default() };
     let next_day = |device: i32| (T0 + 86_400_000_000, device, f64::from(device));
@@ -613,6 +653,8 @@ async fn the_maintenance_can_be_left_to_later() {
     let (_store, done) = line.go().await;
     let done: Vec<_> = done.into_iter().map(Result::unwrap).collect();
     assert!(done[0].1.appended.is_empty() && done[1].1.appended.is_empty());
+    let snapshot = &done[2].0.metadata().current_snapshot().unwrap().summary().additional_properties;
+    assert_eq!([summary::MAINTAINS, summary::NEWEST_TIME].map(|name| snapshot.get(name).map(String::as_str)), says);
     let (table, report) = done[2].0.maintain_after(&done[2].1.appended).await.unwrap();
     assert_eq!((report.files_rewritten, table.files().await.unwrap().len()), (4, 2));
 }
@@ -665,6 +707,21 @@ async fn appends_with_the_same_row_leave_one_value() {
     }
 }
 
+/// A table without an insertion time gets one commit for appends to different days. One without a time column has no rows
+/// that replace others, so all of its appends go together.
+#[tokio::test]
+async fn appends_to_different_days_need_no_insertion_time() {
+    let days = [0, 1, 1].map(|day| [(T0 + day * 86_400_000_000, 1, 1.0)]);
+    let without = TableOptions { ingest_time: Some(false), ..opts() };
+    for (options, expected) in [(without, [2, 2, 3]), (TableOptions::default(), [2, 2, 2])] {
+        let mut line = Line::new(options).await;
+        for rows in &days {
+            line.append(rows, no_maintenance()).await;
+        }
+        assert_eq!(versions(&line.go().await.1), expected);
+    }
+}
+
 /// Appends of batches that arrived at different times, as an ingestion makes them, go together.
 #[tokio::test]
 async fn insertion_times_that_the_rows_brought_are_compared() {
@@ -679,7 +736,7 @@ async fn insertion_times_that_the_rows_brought_are_compared() {
     let mut line = Line::new(opts()).await;
     line.batch(of(1, &[1, 5, 9]), no_maintenance()).await;
     line.batch(of(2, &[2, 6]), no_maintenance()).await;
-    line.batch(of(3, &[3, 5]), no_maintenance()).await;
+    line.batch(of(3, &[3, 6]), no_maintenance()).await;
     line.batch(of(4, &[1]), no_maintenance()).await;
     // With 1,000 times each, they are compared. With one more, they aren't.
     line.batch(of(5, &(100..1_100).collect::<Vec<_>>()), no_maintenance()).await;

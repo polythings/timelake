@@ -26,7 +26,6 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout};
 
 use super::queue::{Call, STUCK_AFTER, Turn, take};
-use super::verify::has_expired;
 use super::{Attempt, Attempts, Change, CommitInfo, Outcome, Ready, SnapshotWriter, batch_ids, commit_with};
 use crate::error::{Error, Result};
 use crate::storage::{CommitQueue, Uploads};
@@ -509,15 +508,7 @@ impl Joint {
             if there.is_empty() {
                 return Ok(None);
             }
-            let known = match known(&base, members, &there).await {
-                Ok(known) => known,
-                // A file that says it went with a version that expired.
-                Err(e) => {
-                    let newest = has_expired(&base, e).await?;
-                    base = attempts.lost(&base, newest).await?;
-                    continue;
-                }
-            };
+            let known = known(&base, members, &there).await?;
             if !known.is_empty() {
                 // Alone, they look at the newest version, too.
                 self.dismiss(members, &known, || Answer::Alone);
