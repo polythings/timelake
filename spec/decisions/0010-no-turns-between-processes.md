@@ -15,8 +15,8 @@ issues: [557, 563, 592, 611]
 
 ## Question
 
-When several processes append to one table without a pause, a writer that has just won tends to win again. With 8 processes, an append on
-S3 took up to 31 s ([#592](https://github.com/polythings/timelake/issues/592)). Can the longest one get below 10 s, with no fewer
+When several processes append to one table without a pause, a writer that has just won tends to win again. Others then
+waited up to 31 s on S3, measured with the TypeScript client's writer ([#592](https://github.com/polythings/timelake/issues/592)). Can the longest one get below 10 s, with no fewer
 appends in total, and no more requests for a single writer?
 
 ## Options
