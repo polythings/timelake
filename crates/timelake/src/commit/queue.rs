@@ -492,7 +492,8 @@ mod tests {
         });
         settle().await;
         let mut tasks = vec![];
-        for i in 0..3 {
+        // The last ones come late enough to keep a place that the others would have lost by then.
+        for i in 0..5 {
             let (queues, said) = (queues.clone(), said.clone());
             tasks.push(tokio::spawn(async move {
                 let _turn = queues.next(&key("a"), LONG, Wait::Turn).await;
@@ -505,7 +506,7 @@ mod tests {
         for task in tasks {
             task.await.unwrap();
         }
-        assert_eq!(had.try_iter().collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(had.try_iter().collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
     }
 
     /// A runtime that nobody drives keeps its place in the queue, and one that has ended leaves it.
