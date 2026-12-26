@@ -4,14 +4,14 @@ title: The catalog puts an append on top of others only if its client asks for i
 status: accepted
 decided: 2026-12-26
 confidence: high
-raw-data: some
+raw-data: all
 specs: [32]
 issues: [129]
 ---
 
 # 51. The catalog puts an append on top of others only if its client asks for it
 
-**Accepted** · decided 2026-12-26 · confidence: high · raw data: partly · specs: [32](../0032-rest-catalog.md)
+**Accepted** · decided 2026-12-26 · confidence: high · raw data: in the repository · specs: [32](../0032-rest-catalog.md)
 
 ## Question
 
@@ -65,26 +65,33 @@ PyIceberg used up its four more tries, after which the program begins it again:
 
 | Writers | | Appends a second | p50 | p90 | Longest | 200 | 409 | Gave up |
 |--:|---|--:|--:|--:|--:|--:|--:|--:|
-| 2 | refused | 2.0 | 0.5 s | 1.3 s | 21.8 s | 91 | 59 | 4 |
-| | on top | 3.1 | 0.6 s | 0.8 s | 2.1 s | 143 | 0 | 0 |
-| 8 | refused | 1.9 | 2.7 s | 10.1 s | 27.6 s | 95 | 388 | 39 |
-| | on top | 9.4 | 0.8 s | 1.0 s | 1.3 s | 430 | 0 | 0 |
-| 16 | refused | 1.7 | 6.4 s | 18.2 s | 32.7 s | 96 | 752 | 107 |
-| | on top | 18.9 | 0.8 s | 1.0 s | 1.3 s | 868 | 0 | 0 |
+| 1 | refused | 2.0 | 0.5 s | 0.5 s | 0.7 s | 93 | 0 | 0 |
+| | on top | 2.2 | 0.5 s | 0.5 s | 0.6 s | 99 | 0 | 0 |
+| 2 | refused | 1.9 | 0.5 s | 2.4 s | 9.3 s | 89 | 62 | 1 |
+| | on top | 4.1 | 0.5 s | 0.5 s | 0.6 s | 187 | 0 | 0 |
+| 8 | refused | 2.0 | 2.6 s | 7.7 s | 17.9 s | 102 | 403 | 37 |
+| | on top | 12.5 | 0.6 s | 0.8 s | 0.9 s | 572 | 0 | 0 |
+| 16 | refused | 2.0 | 5.9 s | 16.0 s | 30.0 s | 107 | 805 | 113 |
+| | on top | 21.7 | 0.7 s | 0.9 s | 1.2 s | 1,000 | 0 | 0 |
 
-Each row was in the table once in every run, and nobody got a 500.
+A run before that one, with 2, 8, and 16 writers, had 2.0, 1.9, and 1.7 appends a second where they are refused, and
+3.1, 9.4, and 18.9 on top. Each row was in the table once in every run, and nobody got a 500.
+
+What it costs: an engine that deletes or overwrites rows through the catalog gets no turn beside such clients. In 45
+seconds, PyIceberg got no delete done beside one of them and maintenance, and two where appends are refused if others
+came first ([decision 50](0050-a-writer-asks-a-catalog-to-wait.md)).
 
 **Raw results:** the tests `test_two_load_the_same_day`, `test_two_load_the_same_day_on_top_of_each_other`,
 `test_inserts_after_another_commit`, `test_doesnt_merge_again_itself`, `test_a_merge_is_put_on_top_if_it_asks`, and
 `test_merges_into_an_empty_table` in
 [`crates/timelake-catalog/tests/clients`](../../crates/timelake-catalog/tests/clients), and Spark's output in
 [`runs/catalog-appends/spark.txt`](../../bench/results/experiments/2026-12-26/runs/catalog-appends/spark.txt). The
-writers are in `alone.txt` there, described in
+writers are in `alone.jsonl` and `alone.txt` there, and in `alone-1.txt` for the run before, described in
 [`catalog-appends.md`](../../bench/results/experiments/2026-12-26/catalog-appends.md).
 
 **To repeat it:** `uv run pytest crates/timelake-catalog/tests/clients`, and `spark_on_top.py.txt` beside Spark's
 output. It needs Java 21, PySpark, RustFS, and debug builds of `timelake` and `timelake-catalog`. The writers:
-`bench/scripts/catalog_writers.py s3://… --writers 2 8 16`, with and without `"--catalog-args=--rebase-appends none"`.
+`bench/scripts/catalog_writers.py s3://… --writers 1 2 8 16`, with and without `"--catalog-args=--rebase-appends none"`.
 
 ## Decision
 
@@ -94,8 +101,8 @@ to replace. After a 409 they look again. If the catalog had put them on top, two
 would both have their rows in the table, without an error. A header is something that PyIceberg, DuckDB, and all that
 uses Iceberg for Java can send by configuration alone. The catalog never hands it out itself. `all` is there for
 warehouses whose clients only add rows and can't send a header, and the docs name the statements that it breaks. With 16
-writers that ask for it, there are 11 times as many appends as without, and nobody gives up. What it means for those
-that write without the catalog is [decision 50](0050-a-writer-asks-a-catalog-to-wait.md).
+writers that ask for it, there are 11 times as many appends a second as without, and nobody gives up. What it means for
+those that write without the catalog, and for deletes, is [decision 50](0050-a-writer-asks-a-catalog-to-wait.md).
 
 ## How sure we are
 
