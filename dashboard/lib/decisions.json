@@ -429,6 +429,19 @@
     "issues": [588, 589]
   },
   {
+    "number": 38,
+    "slug": "0038-one-look-at-a-part",
+    "title": "Within a process, one look at a time holds what the rules remember",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "high",
+    "rawData": "none",
+    "summary": "A lock for each part. The store alone keeps the events right. The lock saves the second look its reads and an append of events that the table has already. That append also failed if the events table had been dropped and created again in between, which a test on a busy machine found.",
+    "specs": [36],
+    "issues": [484]
+  },
+  {
     "number": 39,
     "slug": "0039-one-overwrite-a-second",
     "title": "On R2 and Google Cloud Storage, a process overwrites the hint and the head at most once a second",
@@ -481,6 +494,19 @@
     "issues": [612]
   },
   {
+    "number": 47,
+    "slug": "0047-open-reads",
+    "title": "A lake has at most 64 reads of data open at the same time",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "**A lake has at most 64 reads of data open at the same time.** 64 was the best number for both kinds of table, and with 1, 2, and 8 processors. 128 had runs of 5 s again, and with 32 the export was as slow as on main at the median. Reads of table metadata and writes don't wait, so a commit doesn't wait behind a scan.",
+    "specs": [22],
+    "issues": [636, 671, 713]
+  },
+  {
     "number": 48,
     "slug": "0048-staged-loads",
     "title": "History is written beside the table and published at once",
@@ -514,8 +540,8 @@
     "supersededBy": null,
     "decided": "2026-12-26",
     "confidence": "high",
-    "rawData": "some",
-    "summary": "A client has to ask for it. Whether an append may go on top of others depends on what the client did before it, and a commit doesn't say that: PyIceberg's `overwrite` and Spark's `MERGE` send the same as an `INSERT` if they find no rows to replace. After a 409 they look again. If the catalog had put them on top, two programs that load the same day at once would both have their rows in the table, without an error. A header is something that PyIceberg, DuckDB, and all that uses Iceberg for Java can send by configuration alone. The catalog never hands it out itself. `all` is there for warehouses whose clients only add rows and can't send a header, and the docs name the statements that it breaks. With 16 writers that ask for it, there are 11 times as many appends as without, and nobody gives up. What it means for those that write without the catalog is [decision 50](0050-a-writer-asks-a-catalog-to-wait.md).",
+    "rawData": "all",
+    "summary": "A client has to ask for it. Whether an append may go on top of others depends on what the client did before it, and a commit doesn't say that: PyIceberg's `overwrite` and Spark's `MERGE` send the same as an `INSERT` if they find no rows to replace. After a 409 they look again. If the catalog had put them on top, two programs that load the same day at once would both have their rows in the table, without an error. A header is something that PyIceberg, DuckDB, and all that uses Iceberg for Java can send by configuration alone. The catalog never hands it out itself. `all` is there for warehouses whose clients only add rows and can't send a header, and the docs name the statements that it breaks. With 16 writers that ask for it, there are 11 times as many appends a second as without, and nobody gives up. What it means for those that write without the catalog, and for deletes, is [decision 50](0050-a-writer-asks-a-catalog-to-wait.md).",
     "specs": [32],
     "issues": [129]
   },
@@ -557,5 +583,18 @@
     "summary": "The catalog doesn't announce commits. Timelake's writers commit to the bucket without it, so it doesn't know of their commits, and whoever relied on its events would miss those. The bucket sees every one, and S3 can send a notification for each new metadata file. The catalog would also have to keep events that it couldn't deliver, and it keeps no state.",
     "specs": [32],
     "issues": [129, 82]
+  },
+  {
+    "number": 63,
+    "slug": "0063-newest-row-from-the-index",
+    "title": "The newest row of some series comes from the last-value index",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "The index answers it if every condition keeps a series' newest row or drops the whole series. The time then depends on the number of series asked for, and hardly on the history.",
+    "specs": [6],
+    "issues": [618]
   }
 ]

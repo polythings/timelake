@@ -3,6 +3,14 @@
 Measurements for the steps of the performance plan ([the milestone "Fast first queries on object storage"](../../spec/milestones/fast-first-queries.md)), newest first. Each step is
 measured from a laptop (M1 Pro) over the internet, against the numbers before it.
 
+## At most 64 reads of data open at once (2026-12-26, #671, #713)
+
+Decision: in. Scans that opened hundreds of connections to S3 at once sent more name look-ups than AWS takes from a network
+interface, and waited 5 s for those that got lost. With 64 open reads, an export from 365 small files took 0.60 s instead
+of 0.86 at the median, and 0.66 instead of 5.21 in the slowest of 15 runs. A sum of three columns of six files of 189 MB took
+0.81 s instead of 5.24. A separate limit on footers and a share of the block cache for each scan were measured and left
+out. [Record 47](../../spec/decisions/0047-open-reads.md) has the setup, all the numbers, and the reasons.
+
 ## The newest row of some series from the index (2026-12-26, #618)
 
 Decision: in. A query for the newest rows of some series reads the last-value index if every condition keeps a series'

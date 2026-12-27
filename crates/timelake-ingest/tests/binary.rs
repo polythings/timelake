@@ -182,7 +182,39 @@ fn rules_look_again_at_what_they_failed_on() {
     assert!(retry(rules, &[]).ended().success());
     let file = dir.path().join("pipeline.yaml");
     assert!(retry(rules, &["--forget", file.to_str().unwrap()]).ended().success());
-    let mut without = retry("", &[]);
-    without.logged("rules: the pipeline has none");
-    assert_eq!(without.ended().code(), Some(1));
+    assert!(retry("", &[]).ended().success());
+}
+
+/// The rule sets are in the lake, so that is all that the program needs. The pipeline needn't run.
+#[test]
+fn rule_sets_are_changed_on_the_command_line() {
+    let dir = TempDir::new().unwrap();
+    let rules = "rules: [{name: high, range: {column: value, max: 5}}]\n";
+    let run = |args: &[&str], input: &str| {
+        let mut command = command(&dir, &format!("{}{rules}", local(&dir)));
+        let [action, more @ ..] = args else { panic!("no command") };
+        command.args(["rules", action]).arg(dir.path().join("pipeline.yaml")).args(more);
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+        (output.status.success(), text(output.stdout), text(output.stderr))
+    };
+    let set = r#"{"settings": [{"rule": "high", "for": [{"device": "a"}], "limits": {"max": 9}}]}"#;
+    let (_, _, why) = run(&["replace", "north", "-"], set);
+    // The file's own rules count from when a pipeline opens with them.
+    assert!(why.contains("there is no such rule"), "{why}");
+    let more = "rules: [{name: high, range: {column: value, max: 7}}]";
+    assert_eq!(run(&["change", "north", "-"], more).1, "changed\n");
+    assert_eq!(run(&["change", "north", "-"], more).1, "nothing to change\n");
+    let shown = run(&["show", "north"], "").1;
+    let shown: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!((&shown["rules"][0]["range"]["max"], &shown["settings"][0]["limits"]["max"]), (&7.0.into(), &9.into()));
+    assert_eq!(run(&["show"], "").1, "north (version 2)\n");
+    let (ok, _, why) = run(&["replace", "north", "-"], "rules: [{nme: x}]");
+    assert!(!ok && why.contains("nme"), "{why}");
+    let (ok, _, why) = run(&["replace", "_file", "-"], "{}");
+    assert!(!ok && why.contains("a rule set's name"), "{why}");
+    assert_eq!(run(&["remove", "north"], "").1, "changed\n");
+    assert_eq!(run(&["show"], "").1, "");
 }

@@ -79,13 +79,32 @@ are two rounds each:
 | The writer | On top, the catalog never waits | 14.9 | 1.0 s | 1.4 s | | 20, 0.3 s, 40.5 s |
 | | **They ask for it** | 15.2 | 0.7 s | 1.1 s | | 76, 0.2 s, 2.9 s |
 
-**Two catalogs for one warehouse:** the 16 clients got 11.2 appends a second through without anybody beside them, and
-10.9 beside both. A run of maintenance took 5.3 seconds at most there, and an append of the writer 5.0.
+**Two catalogs for one warehouse:** the 16 clients got 16.9 appends a second through without anybody beside them, and
+12.1 beside both. A run of maintenance took 3.6 seconds at most there, and an append of the writer 3.4. In a run before
+that one, it was 11.2 and 10.9 appends a second, 5.3 seconds, and 5.0.
 
-**A delete through the catalog,** by a PyIceberg client that appends a row and deletes it again beside the 16, with a
-first version of what was built: 774 answers with 409 and no delete done where appends aren't put on top of others, and
-one delete after 180 and 259 seconds where they are, without the requests and with them. The clients had stopped after
-45 seconds.
+**A delete through the catalog,** by a PyIceberg client that appends a row and deletes it again, over and over. Beside
+it, for 45 seconds, 1, 4, or 16 clients that append, and maintenance:
+
+| Clients that append | | Appends a second | p50 | 409 | Gave up | Deletes done | Maintenance: runs, longest |
+|--:|---|--:|--:|--:|--:|--:|---|
+| 1 | Not on top of others | 1.6 | 0.5 s | 12 | 0 | 2 | 8, 0.7 s |
+| | On top | 1.8 | 0.5 s | 0 | 0 | none | 8, 0.9 s |
+| 4 | Not on top of others | 1.4 | 1.9 s | 177 | 11 | 4 | 8, 0.8 s |
+| | On top | 7.4 | 0.5 s | 0 | 0 | none | 6, 2.9 s |
+| 16 | Not on top of others | 2.1 | 3.9 s | 895 | 130 | none | 7, 1.6 s |
+| | On top | 20.8 | 0.7 s | 0 | 0 | none | 5, 4.7 s |
+
+Such a delete is made for one version of the table, so it gets 409 if others came first, whatever its client sends. Each
+attempt reads the table's manifests and rewrites a file, and by then there are newer versions. It doesn't ask the
+catalog to wait: only Timelake's own writers do. In a first version of what was built, beside 16 clients, one delete was
+done after 180 and 259 seconds, long after the clients had stopped.
+
+Three answers weren't 409. Beside 16 clients whose appends go on top, one delete got 500: the catalog couldn't tell
+whether the commit was in the table. The snapshot that came first had expired while the client was still at work, since
+the table keeps 100, which are 5 seconds there. The delete wasn't in the table. Beside 4 clients (on top) and beside 16
+(not on top), one each got 400: it would have rewritten a file while others may have versions of its rows, which isn't
+allowed in a table with `dedup` ([spec 32](../0032-rest-catalog.md)).
 
 **Raw results:** [`catalog-appends.md`](../../bench/results/experiments/2026-12-26/catalog-appends.md) and
 `runs/catalog-appends/` beside it.
@@ -114,8 +133,9 @@ other work.
 - Larger tables. An expiry that needs more than the 5 seconds for one attempt can still lose.
 - Several programs that ask at once: the catalog waits for all whose requests are in the same listing, and they race
   with each other.
-- PyIceberg's deletes through the catalog don't get through beside 16 clients that append, neither with nor without
-  this: each attempt reads all manifests one after the other.
+- Whether deletes and overwrites through the catalog could get through as well. Beside clients whose appends go on top,
+  none did, not even beside one such client. What could be done is in
+  [#740](https://github.com/polythings/timelake/issues/740).
 
 ## What would change our mind
 

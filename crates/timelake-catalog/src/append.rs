@@ -269,8 +269,9 @@ async fn discard(table: &Table, last: Try) {
 async fn next(base: &Table, appends: &[Append], last: &Mutex<Try>) -> timelake::Result<ControlFlow<(), TableMetadata>> {
     if let [only] = appends
         && only.commit.check(base.name(), base.metadata()).is_ok()
+        && only.files.wrong.is_none()
     {
-        // Nobody came before it.
+        // Nobody came before it, and its own list has all that the table has.
         return Ok(match commit::next(base, &only.commit, &only.files).await? {
             ControlFlow::Continue(next) => ControlFlow::Continue(next),
             ControlFlow::Break(why) => {

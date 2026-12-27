@@ -287,6 +287,45 @@ def test_deletes_by_rewriting_files(client: RestCatalog, warehouse: Warehouse) -
     assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 2 ORDER BY time") == [("12.0",), ("11.0",)]
 
 
+def test_merges_manifests(client: RestCatalog, warehouse: Warehouse) -> None:
+    """The client writes what older manifests say into its own, which replaces them. No file may get lost that way."""
+    before = warehouse.rows(COUNTS)
+    table = client.load_table("iot.readings")
+    with table.transaction() as transaction:
+        transaction.set_properties({"commit.manifest-merge.enabled": "true", "commit.manifest.min-count-to-merge": "2"})
+    for minute in range(3):
+        table.append(readings((minute, 3, 1.0)))
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    (merged,) = snapshot.manifests(table.io)
+    assert merged.existing_files_count, "files that others wrote are kept"
+    assert warehouse.rows(COUNTS) == [*before, ("3", "3", "3.0")]
+
+
+def test_rollups_lose_the_rows_that_it_deletes(client: RestCatalog, warehouse: Warehouse) -> None:
+    grouped = "FROM iot.readings GROUP BY device, bucket"
+    buckets = (
+        f"SELECT device, time_bucket(INTERVAL '1 day', time) AS bucket, count(*) AS n, sum(value) AS total {grouped}"
+    )
+    warehouse.timelake("sql", f"CREATE MATERIALIZED ROLLUP iot.readings_1d AS {buckets}")
+    by_rollup = f"SELECT device, date_part('day', bucket) AS day, n, total FROM ({buckets}) ORDER BY 1, 2"  # noqa: S608  # no input
+    stored = "SELECT device, date_part('day', bucket) AS day, n, total FROM iot.readings_1d ORDER BY 1, 2"
+    table = client.load_table("iot.readings")
+    day_two = "time >= '2026-01-02T00:00:00+00:00'"
+    changes = [
+        (lambda: table.delete("device = 1"), [("2", "1", "1", "10.0"), ("2", "2", "1", "11.0")]),
+        (lambda: table.overwrite(readings((1440, 2, 7.0)), day_two), [("2", "1", "1", "10.0"), ("2", "2", "1", "7.0")]),
+        (lambda: table.delete(day_two), [("2", "1", "1", "10.0")]),
+    ]
+    for change, expected in changes:
+        change()
+        assert warehouse.rows(by_rollup) == expected
+        warehouse.timelake("maintain", "iot.readings")
+        assert warehouse.rows(stored) == expected
+        assert warehouse.rows(by_rollup) == expected
+        table.refresh()
+
+
 def test_creates_tables(client: RestCatalog, warehouse: Warehouse) -> None:
     client.create_namespace("lab", {"owner": "ada"})
     assert client.list_namespaces() == [("iot",), ("lab",)]
