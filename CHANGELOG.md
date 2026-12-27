@@ -258,6 +258,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- `SET datafusion.execution.parquet.metadata_size_hint` applies to the scans of a session that is already open. Before,
+  only the settings that a session was opened with did.
 - `timelake-ingest`: a pipeline whose table was dropped with its files kept, and created again together with its events
   table, no longer writes the old table's last events into the new events table
   ([#704](https://github.com/polythings/timelake/issues/704)).
@@ -936,6 +938,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- A query reads less from the end of each data file to get its footer: about as much as a footer takes with the table's
+  columns, row groups, and pages, and at least 64 KiB, instead of always 512 KiB (#636).
+  On S3, an export of one customer from 365 small files took 0.67 seconds instead of 0.94 without the block cache, and
+  0.79 instead of 0.94 with it.
+  `datafusion.execution.parquet.metadata_size_hint` still sets the size, if it is another than DataFusion's default.
 - A lake has at most 64 reads of data open at the same time on object storage (#671, #713). On S3, queries that opened
   hundreds of connections at once sent more name look-ups than AWS takes, and waited 5 seconds for those that got lost. A
   sum over six large files took 0.8 seconds instead of 5.2, and the slowest of 15 exports from 365 files 0.7 instead of

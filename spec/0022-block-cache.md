@@ -6,14 +6,14 @@ status: done
 updated: 2026-12-26
 versions: [0.5.0, 0.7.0, unreleased]
 related: [3, 7, 21, 23]
-issues: [42, 71, 85, 88, 278, 469, 671, 713]
+issues: [42, 71, 85, 88, 278, 469, 636, 671, 713]
 ---
 
 # 22. Block cache
 
 **Done** · updated 2026-12-26 · versions 0.5.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 3](0003-object-store-catalog.md), [spec 7](0007-table-head.md), [spec 21](0021-reader.md), [spec 23](0023-filter-pushdown.md)
-· decision records: [The block cache is in memory, with blocks and requests of 1 MiB](decisions/0024-block-cache-one-mebibyte.md), [Queries don't read ahead](decisions/0027-no-read-ahead.md), [No cache service for several machines yet, the disk cache first](decisions/0042-no-shared-cache-service.md), [A lake has at most 64 reads of data open at the same time](decisions/0047-open-reads.md)
+· decision records: [The block cache is in memory, with blocks and requests of 1 MiB](decisions/0024-block-cache-one-mebibyte.md), [Queries don't read ahead](decisions/0027-no-read-ahead.md), [No cache service for several machines yet, the disk cache first](decisions/0042-no-shared-cache-service.md), [A lake has at most 64 reads of data open at the same time](decisions/0047-open-reads.md), [The first read of a footer is as long as the footer is likely to be](decisions/0068-first-read-of-a-footer.md)
 
 ## Summary
 
@@ -62,6 +62,11 @@ for a newer table version, which P6 addresses.
   sessions share it; DataFusion's own cache of footers (one per session) isn't used for a lake's files. A scan holds the
   footers of its files while it runs, so it reads each at most once with any budget.
 - Not in the budget: loaded table versions with their file lists (#278), and the footers a running query holds.
+- The first read of a footer (#636, [why](decisions/0068-first-read-of-a-footer.md)): no metadata of a table says how long the end of a file is (page indexes and footer), but
+  in Timelake's files it follows from the columns, the row groups, and the pages. So it is worked out for each file, a
+  little too long rather than too short, since a second read costs a round trip: for each column 450 bytes, 150 more for
+  each row group, and for each page 60, or 180 if the column isn't of numbers. At least 64 KiB. Measured: 3 KB with 5
+  columns and 100,000 rows, 231 KB with 102 columns and a million rows, and 685 KB with 302.
 - Reads open at once (`timelake_open_reads`, default 64, [why](decisions/0047-open-reads.md)): the limit is where requests are
   sent, below the block cache, and counts a read of a data file until its last byte has arrived. A task of its own reads
   the body, so a stream that nobody polls for a while doesn't keep its place. Reads of metadata and writes don't wait.
@@ -100,4 +105,5 @@ for a newer table version, which P6 addresses.
 - 2026-12-23: metadata caches bounded by bytes, one copy of each footer (#43).
 - 2026-12-23: request rate lowered when the store throttles (#42).
 - 2026-12-25: a 429 to a write of a version hint, a head, or a new version doesn't lower the request rate (#469).
+- 2026-12-26: the first read of a footer is as long as the footer is likely to be (#636).
 - 2026-12-26: a limit on the reads of data that are open at once (#671, #713).
