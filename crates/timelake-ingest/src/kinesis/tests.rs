@@ -306,6 +306,44 @@ async fn the_record_that_the_stream_got_last_counts() {
     assert_eq!(rows(&dir, "SELECT CAST(value AS INT) FROM iot.r").await, ["2"]);
 }
 
+/// A function is called for a time that it has asked for once the table has all that the stream got until then. Here the
+/// time is over when the second process starts, and records are still in the stream that arrived before it.
+#[tokio::test]
+#[ignore = "needs Python with PyArrow and NumPy, see tests/functions.rs"]
+async fn a_function_waits_for_what_is_in_the_stream() {
+    let (dir, served) = (TempDir::new().unwrap(), serve(2, Duration::from_hours(24)));
+    let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let own = || crate_dir.join("../../.venv/bin/python");
+    let python = std::env::var_os("TIMELAKE_TEST_PYTHON").map_or_else(own, PathBuf::from);
+    let program = crate_dir.join("tests/functions/silent.py");
+    let more = format!(
+        "functions:\n  - {{name: silent, program: {}, python: {}, settle: 100ms}}\n",
+        program.display(),
+        python.display()
+    );
+    let config = || config(&dir, "", &more);
+
+    let (stream, first) = (served.stream.clone(), Process::start(&served, config(), None).await);
+    let sending = tokio::spawn(async move {
+        // For so long that the wait after the first records is over before the last one comes.
+        for second in 0..16 {
+            stream.put("a", reading("a", second, 1));
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    });
+    first.until("the first records", |stats| stats.functions["silent"].rows > 0).await;
+    first.stop().await;
+    sending.await.unwrap();
+    let second = Process::start(&served, config(), None).await;
+    second.until("the call after the last record", |stats| stats.functions["silent"].events > 0).await;
+    second.stop().await;
+
+    // Two seconds after the last record, and not after those that the first process had seen.
+    let events = "SELECT device, date_trunc('millisecond', time) = (SELECT max(date_trunc('millisecond', _ingest_ts)) \
+                  FROM iot.r) + INTERVAL '2 seconds' FROM iot.r_events";
+    assert_eq!(rows(&dir, events).await, ["a true"]);
+}
+
 /// A second process waits, and goes on where the first one ended. Nothing is stored twice.
 #[tokio::test]
 async fn another_process_goes_on() {

@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use chrono::{DateTime, Utc};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::de::DeserializeOwned;
-use timelake_ingest::{Changed, Config, LeftOut, RuleSets, Service, retry_rules};
+use timelake::TableName;
+use timelake_ingest::{Changed, Config, LeftOut, Order, Replay, RuleSets, Service, retry_rules};
 use timelake_service::Signals;
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -32,6 +34,9 @@ enum Command {
     /// Work on the pipeline's rules, also while it runs.
     #[command(subcommand)]
     Rules(RulesCommand),
+    /// Work on the pipeline's functions, also while it runs.
+    #[command(subcommand)]
+    Functions(FunctionsCommand),
 }
 
 /// Which pipeline, and which of its rule sets.
@@ -80,6 +85,61 @@ enum RulesCommand {
         #[arg(long)]
         forget: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum FunctionsCommand {
+    /// Call a function with the rows that the table has already, and with nothing remembered. The running function isn't
+    /// touched, and nothing is sent.
+    Replay(ReplayArgs),
+}
+
+#[derive(clap::Args)]
+struct ReplayArgs {
+    /// The pipeline's configuration (YAML).
+    #[arg(env = "TIMELAKE_INGEST_CONFIG")]
+    config: PathBuf,
+    /// The function's name.
+    #[arg(long)]
+    function: String,
+    /// By which time it sees the rows.
+    #[arg(long, value_enum, default_value_t)]
+    order: By,
+    /// Only rows that arrived until then, such as `2026-01-31T00:00:00Z`.
+    #[arg(long)]
+    until: Option<DateTime<Utc>>,
+    /// The table for its rows, which is created if it isn't there. Its events go to `<TABLE>_events`. Without it, the
+    /// command only says how many there are.
+    #[arg(long, value_name = "TABLE")]
+    into: Option<TableName>,
+}
+
+#[derive(Clone, Copy, Default, ValueEnum)]
+enum By {
+    /// When they arrived: what the function would have done then.
+    #[default]
+    Arrival,
+    /// Their own time: what it would have done had every row come at once.
+    EventTime,
+}
+
+/// Replays a function, and says what it came to.
+async fn replay(args: ReplayArgs, config: Config) -> Result<()> {
+    let mut replay = Replay::default();
+    replay.order = match args.order {
+        By::Arrival => Order::Arrival,
+        By::EventTime => Order::EventTime,
+    };
+    replay.until = args.until.map(|until| until.timestamp_micros());
+    if let Some(rows) = args.into {
+        let events = TableName::new(rows.namespace(), &format!("{}_events", rows.name()))?;
+        replay.into = Some((rows, events));
+    }
+    let done = replay.run(&config, &args.function).await?;
+    let (rows, events) = done.results;
+    println!("{} rows seen, {} of them too old for it", done.seen, done.late);
+    println!("{rows} rows and {events} events returned");
+    Ok(())
 }
 
 impl RulesCommand {
@@ -142,15 +202,19 @@ fn main() -> Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(stderr).with_ansi(stderr().is_terminal()).init();
 
-    let command = args.command.map(|Command::Rules(command)| command);
-    let path = command.as_ref().map(RulesCommand::config).cloned().or(args.config);
-    let config = Config::read(&path.context("the configuration is missing")?)?;
+    let path = match &args.command {
+        Some(Command::Rules(command)) => Some(command.config()),
+        Some(Command::Functions(FunctionsCommand::Replay(args))) => Some(&args.config),
+        None => args.config.as_ref(),
+    };
+    let config = Config::read(path.context("the configuration is missing")?)?;
     if args.check {
         return Ok(());
     }
     let runtime = Runtime::new()?;
-    let ended = match command {
-        Some(command) => runtime.block_on(work_on_rules(command, config)),
+    let ended = match args.command {
+        Some(Command::Rules(command)) => runtime.block_on(work_on_rules(command, config)),
+        Some(Command::Functions(FunctionsCommand::Replay(args))) => runtime.block_on(replay(args, config)),
         None => runtime.block_on(run(config)),
     };
     // Without waiting for threads: one that looks up a host can hang for a long time.

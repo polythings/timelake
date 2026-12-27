@@ -559,6 +559,19 @@
     "issues": [701]
   },
   {
+    "number": 57,
+    "slug": "0057-functions-read-commits",
+    "title": "Functions on incoming data read the table's commits",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "After the commit. The commit is most of the time from a reading to its result: with up to 10,000 rows/s, the function adds 0.02 to 0.2 s. Running it before the commit would save that commit, at most `max_age`, and make storage depend on users' code. A job takes ten times as long, and three times the processor time.",
+    "specs": [50],
+    "issues": [642]
+  },
+  {
     "number": 60,
     "slug": "0060-the-catalog-plans-scans-if-asked",
     "title": "The catalog plans a scan for a client that asks, and doesn't tell clients to ask",

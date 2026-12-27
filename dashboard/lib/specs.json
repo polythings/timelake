@@ -609,5 +609,18 @@
     "related": [1, 2, 7, 9, 12, 13, 21, 24],
     "issues": [189, 190, 191, 193],
     "milestones": ["formats"]
+  },
+  {
+    "number": 50,
+    "slug": "0050-functions-on-incoming-data",
+    "title": "Functions on incoming data",
+    "area": "Services",
+    "status": "in-progress",
+    "updated": "2026-12-26",
+    "versions": ["unreleased"],
+    "summary": "Users' own code on data as it arrives: a metric, a detector, or a control loop. A program in Python defines functions. Timelake decides when each runs and with which rows, keeps what it remembers, and stores what it returns. The same function over the table's history comes to the same results, so it can be tried on last year's data before it is switched on.",
+    "related": [14, 36, 37, 39],
+    "issues": [642, 638, 639, 487, 577],
+    "milestones": ["fresh-data"]
   }
 ]

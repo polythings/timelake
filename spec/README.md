@@ -54,7 +54,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 <!-- index:start -->
 
-47 specs: 19 done, 13 in progress, 15 planned. Milestones group them on the [roadmap](milestones/README.md).
+48 specs: 19 done, 14 in progress, 15 planned. Milestones group them on the [roadmap](milestones/README.md).
 
 ### Tables and storage
 
@@ -134,6 +134,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 41 | [Device sync](0041-device-sync.md) | Planned | – | 2026-11-30 |
 | 42 | [Edge gateway](0042-edge-gateway.md) | Planned | – | 2026-11-30 |
 | 43 | [Server mode](0043-server-mode.md) | Planned | – | 2026-10-15 |
+| 50 | [Functions on incoming data](0050-functions-on-incoming-data.md) | In progress | unreleased | 2026-12-26 |
 
 ### Benchmarks
 

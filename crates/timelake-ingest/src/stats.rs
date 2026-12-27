@@ -1,12 +1,13 @@
 //! What a pipeline has done since it was opened, and what it can't do now.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::functions::{FunctionStats, Status};
 use crate::maintenance::Maintenance;
 
 /// The wait before the first retry; it doubles up to the longest.
@@ -92,6 +93,8 @@ pub struct Stats {
     pub connected: BTreeMap<String, bool>,
     /// Those of them that read a stream.
     pub streams: BTreeMap<String, StreamStats>,
+    /// The functions, by name.
+    pub functions: BTreeMap<String, FunctionStats>,
 }
 
 /// The time that the batches took in each step since the pipeline was opened. Steps of several batches can run at the
@@ -205,6 +208,10 @@ pub(crate) struct Counters {
     failing: Mutex<BTreeMap<u64, Failure>>,
     retries: AtomicU64,
     stopped: OnceLock<String>,
+    /// When the last batch arrived that is committed (µs), as all before it are.
+    pub committed_until: AtomicI64,
+    /// By name.
+    functions: Mutex<BTreeMap<String, Arc<Status>>>,
     #[cfg(feature = "kinesis")]
     streams: Mutex<BTreeMap<String, Arc<StreamStatus>>>,
 }
@@ -277,6 +284,8 @@ impl Counters {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
         // By themselves: a lock that is taken in the expression below is held until its end.
         let rule_skipped_commits = self.skipped().values().map(|skipped| skipped.count).sum();
+        let functions = self.functions.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let functions = functions.into_iter().map(|(name, status)| (name, status.get())).collect();
         let batch_ids_lost = self.failing().values().any(|failure| failure.ids_lost);
         Stats {
             batches: get(&self.batches),
@@ -319,8 +328,37 @@ impl Counters {
             commits_behind: self.maintenance.commits_behind(),
             connected: self.connected(),
             streams: self.streams(),
+            functions,
             ..Stats::default()
         }
+    }
+
+    /// Where the function `name` reports what it does.
+    pub(crate) fn function(&self, name: &str) -> Arc<Status> {
+        self.functions.lock().unwrap_or_else(PoisonError::into_inner).entry(name.into()).or_default().clone()
+    }
+
+    /// Until when (µs) the table has all that the streams of the inputs `names` got: `i64::MIN` if nobody knows, since
+    /// one can't be read. `None` while another process reads one.
+    #[cfg(feature = "kinesis")]
+    pub(crate) fn streams_until(&self, names: &[String]) -> Option<i64> {
+        let streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = i64::MAX;
+        for name in names {
+            let StreamNow { reads, failing, complete_until, .. } = &*streams.get(name)?.lock();
+            if !reads && failing.is_none() {
+                return None;
+            }
+            let until = complete_until.values().min().map_or(i64::MIN, |until| until.saturating_mul(1_000));
+            all = all.min(until);
+        }
+        Some(all)
+    }
+
+    #[cfg(not(feature = "kinesis"))]
+    #[expect(clippy::unused_self, clippy::unnecessary_wraps, reason = "as with an input that reads a stream")]
+    pub(crate) fn streams_until(&self, _names: &[String]) -> Option<i64> {
+        Some(i64::MAX)
     }
 
     /// Where the input `name` reports how far it is with its stream.

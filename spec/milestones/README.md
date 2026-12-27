@@ -38,7 +38,7 @@ Specs: [REST catalog](../0032-rest-catalog.md) (in progress), [DuckDB extension]
 
 **In progress**. New rows visible within a second, before they are committed; MQTT, HTTP, and Kafka in, with rules and alerts as data arrives.
 
-Specs: [Hot tier and seconds-fresh reads](../0014-hot-tier.md) (planned), [Ingestion and rules](../0036-ingest-and-rules.md) (in progress), [Data to events](../0037-data-to-events.md) (in progress).
+Specs: [Hot tier and seconds-fresh reads](../0014-hot-tier.md) (planned), [Ingestion and rules](../0036-ingest-and-rules.md) (in progress), [Data to events](../0037-data-to-events.md) (in progress), [Functions on incoming data](../0050-functions-on-incoming-data.md) (in progress).
 
 ## Planned
 

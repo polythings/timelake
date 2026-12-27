@@ -218,3 +218,15 @@ fn rule_sets_are_changed_on_the_command_line() {
     assert_eq!(run(&["remove", "north"], "").1, "changed\n");
     assert_eq!(run(&["show"], "").1, "");
 }
+
+/// A replay reads the pipeline's own configuration, too, and needs one of its functions.
+#[test]
+fn a_replay_needs_a_function() {
+    let dir = TempDir::new().unwrap();
+    let functions = "functions: [{name: level, program: rooms.py}]\n";
+    let mut command = command(&dir, &format!("{}{functions}", local(&dir)));
+    command.args(["functions", "replay", "--function", "levle", "--order", "event-time"]);
+    let mut program = Program::start(command);
+    program.logged("functions: there is none named \"levle\"");
+    assert_eq!(program.ended().code(), Some(1));
+}

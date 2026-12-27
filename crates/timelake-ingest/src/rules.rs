@@ -45,7 +45,8 @@ use timelake::{Lake, Session, Table};
 use uuid::Uuid;
 
 use self::check::Reason;
-use self::events::{Event, Events};
+use self::events::Event;
+pub(crate) use self::events::{Events, NAMESPACE};
 pub use self::in_force::LeftOut;
 use self::in_force::{InForce, Source};
 use self::journal::{Journal, Known, RowsFile};

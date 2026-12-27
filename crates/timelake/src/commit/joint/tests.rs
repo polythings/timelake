@@ -152,7 +152,8 @@ async fn appends_that_wait_go_into_one_commit() {
     assert_eq!(lvi::read(&table, &table.last_value_index().unwrap()).await.unwrap().num_rows(), 5);
 }
 
-/// Which rows came with which append isn't in the table, so nobody gets those of another one as their own.
+/// Which rows came with which append isn't in the table, so nobody gets those of another one as their own. Whoever asks
+/// for all rows of the commit gets them.
 #[tokio::test]
 async fn the_rows_of_an_append_with_others_cannot_be_told() {
     let mut line = Line::new(opts()).await;
@@ -162,6 +163,9 @@ async fn the_rows_of_an_append_with_others_cannot_be_told() {
     let (table, together) = done[1].as_ref().unwrap();
     assert!(table.rows_of_append(together.commit.snapshot_id).await.unwrap().is_none());
     assert!(table.rows_of_batch("a").await.unwrap().is_none());
+    let all = table.rows_of_commit(together.commit.snapshot_id).await.unwrap().unwrap();
+    assert_eq!(all.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    assert!(table.rows_of_commit(1).await.unwrap().is_none());
 
     let (table, single) = table.append(&[batch(&[row(3)])], batch_id("b")).await.unwrap();
     assert_eq!(table.rows_of_append(single.commit.snapshot_id).await.unwrap().unwrap()[0].num_rows(), 1);

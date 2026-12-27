@@ -50,6 +50,7 @@ export const SPEC_PAGES: Record<string, () => Promise<{ default: MDXContent }>> 
   "0045-iiot-benchmark": () => import("@spec/0045-iiot-benchmark.md"),
   "0046-agent-benchmark": () => import("@spec/0046-agent-benchmark.md"),
   "0047-format-boundaries": () => import("@spec/0047-format-boundaries.md"),
+  "0050-functions-on-incoming-data": () => import("@spec/0050-functions-on-incoming-data.md"),
   architecture: () => import("@spec/architecture.md"),
   "deployment-and-cost": () => import("@spec/deployment-and-cost.md"),
   engine: () => import("@spec/engine.md"),
@@ -127,6 +128,7 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0051-a-client-asks-for-its-appends-to-go-on-top": () =>
     import("@spec/decisions/0051-a-client-asks-for-its-appends-to-go-on-top.md"),
   "0052-batches-read-again": () => import("@spec/decisions/0052-batches-read-again.md"),
+  "0057-functions-read-commits": () => import("@spec/decisions/0057-functions-read-commits.md"),
   "0060-the-catalog-plans-scans-if-asked": () => import("@spec/decisions/0060-the-catalog-plans-scans-if-asked.md"),
   "0061-the-catalog-announces-no-commits": () => import("@spec/decisions/0061-the-catalog-announces-no-commits.md"),
   "0063-newest-row-from-the-index": () => import("@spec/decisions/0063-newest-row-from-the-index.md"),

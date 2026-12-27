@@ -1,6 +1,7 @@
 //! A pipeline's configuration: one YAML (or JSON) file with its inputs, processors, rules, and
 //! outputs (spec 36).
 
+mod functions;
 mod rule_sets;
 mod rules;
 
@@ -22,6 +23,7 @@ use crate::error::{Error, Result};
 #[cfg(feature = "kinesis")]
 use crate::payload::Payload;
 
+pub use functions::FunctionConfig;
 pub use rule_sets::{
     Match, Removed, RuleEngineConfig, RuleHttpConfig, RuleSet, RuleSetChange, Selector, SettingConfig, SettingId,
 };
@@ -65,6 +67,9 @@ pub struct Config {
     /// What to look for in the rows once they are committed.
     #[serde(default)]
     pub rules: Vec<RuleConfig>,
+    /// What to compute from the rows once they are committed.
+    #[serde(default)]
+    pub functions: Vec<FunctionConfig>,
     /// What there is to the rules besides, and how they change while the pipeline runs.
     #[serde(default)]
     pub rule_engine: RuleEngineConfig,
@@ -875,6 +880,7 @@ impl Config {
                 applied.map_err(|why| Error::config(format!("{}: {why}", setting.name())))?;
             }
         }
+        functions::validate(&self.functions)?;
         for (key, zero) in [
             ("buffer.max_age", self.buffer.max_age.is_zero()),
             ("buffer.max_bytes", self.buffer.max_bytes == 0),
@@ -983,18 +989,25 @@ fn from_optional_text<'de, D: Deserializer<'de>, T: FromStr<Err: fmt::Display>>(
 fn duration_or_never<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
     match String::deserialize(d)?.as_str() {
         "never" => Ok(None),
-        text => timelake::parse_duration(text).map(Some).map_err(de::Error::custom),
+        text => parse_duration(text).map(Some),
     }
 }
 
-/// `10s`, `5m`, `90d`.
+/// `250ms`, and what the settings of a table take: `10s`, `5m`, `90d`.
+fn parse_duration<E: de::Error>(text: &str) -> Result<Duration, E> {
+    match text.trim().strip_suffix("ms").and_then(|number| number.trim_end().parse().ok()) {
+        Some(millis) => Ok(Duration::from_millis(millis)),
+        None => timelake::parse_duration(text).map_err(E::custom),
+    }
+}
+
 fn duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
-    timelake::parse_duration(&String::deserialize(d)?).map_err(de::Error::custom)
+    parse_duration(&String::deserialize(d)?)
 }
 
 fn optional_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
     let text = Option::<String>::deserialize(d)?;
-    text.map(|s| timelake::parse_duration(&s).map_err(de::Error::custom)).transpose()
+    text.map(|s| parse_duration(&s)).transpose()
 }
 
 /// The inverse of [`duration`]. Only whole seconds can be written.
@@ -1104,6 +1117,17 @@ limits: {max_held_bytes: 134217728}
         assert_eq!(examples.len(), 2, "{examples:?}");
         for json in examples {
             serde_json::from_str::<RuleSetChange>(json).unwrap_or_else(|e| panic!("{e}: {json}"));
+        }
+    }
+
+    #[test]
+    fn durations_can_be_milliseconds() {
+        let of = |text: &str| parse_duration::<de::value::Error>(text).map_err(|e| e.to_string());
+        for (text, millis) in [("250ms", 250), (" 40 ms ", 40), ("2s", 2_000), ("1m", 60_000)] {
+            assert_eq!(of(text), Ok(Duration::from_millis(millis)), "{text}");
+        }
+        for wrong in ["ms", "1.5ms", "-1ms", "1 mms", ""] {
+            assert!(of(wrong).is_err(), "{wrong}");
         }
     }
 

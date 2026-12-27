@@ -138,10 +138,16 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   that has to follow another one (`expected`), and look at a group of series as one (`per`). `min_interval` joins events
   that come too fast into one that counts them, and with `late_rows: count` every row counts once, whenever it arrives.
   A commit that a rule fails on is looked at again with the next ones, or with `timelake-ingest rules retry`.
+- `timelake-ingest` calls functions of your own in Python with the rows that it has committed
+  ([docs](https://timelake.dev/docs/ingestion/functions)): metrics over a time window, which are computed again for late
+  rows, and detectors or control loops that remember something for each series and can ask to be called at a time. What
+  they return goes to a table of their own, and to the events table, also requests for an action. Position, memory, and
+  results are stored together, so nothing is repeated or left out after a crash. `timelake-ingest functions replay` calls
+  a function with the rows that the table has already, and comes to the same results.
 - `Table::find_batches` in Rust says which of several batch ids a table has, and in which append each came.
   `Table::rows_of_append` returns the rows that an append wrote, as long as the table has its snapshot, and
   `Table::rows_of_batch` those of one batch, or nothing if the snapshot is gone or the append has rows of other batches.
-  Neither returns the rows of a commit that several appends share.
+  Neither returns the rows of a commit that several appends share: `Table::rows_of_commit` returns all of them.
 - The rules of `timelake-ingest` can change while it runs. Named rule sets, stored in `_timelake/` of the lake, hold rules,
   settings, known series, and retired ones; the library, `timelake-ingest rules`, and HTTP with a token replace one in a single
   step or change a part of it. A setting gives some series or groups other limits, another severity, or `params` of their

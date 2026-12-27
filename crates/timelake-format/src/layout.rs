@@ -324,6 +324,8 @@ mod tests {
             data_file_uri(&partition_dir(t, &day, None), v7),
             format!("{}/_all/v12.parquet", ingest_dir(t, "gateways", "rules", v4)),
             format!("{}/shard-1/v3.json", ingest_dir(t, "gateways", "telemetry", v4)),
+            format!("{}/too_warm/v0.json", ingest_dir(t, "gateways", "functions", v4)),
+            format!("{}/too_warm/v7.parquet", ingest_dir(t, "gateways", "functions", v4)),
             format!("{}/_all/rows/{v4}.arrows", ingest_dir(t, "gateways", "rules", v4)),
         ];
         for uri in own {

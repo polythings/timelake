@@ -1,0 +1,144 @@
+export const metadata = { title: "Functions on incoming data" }
+
+# Functions on incoming data
+
+A [pipeline](/docs/ingestion) can call your own functions in Python with the rows that it has committed: to compute a metric, to find out that something is wrong, or to ask for an action. Timelake decides when a function runs and with which rows, keeps what it remembers, and stores what it returns. [The same function over the table’s history](#replay) comes to the same results.
+
+A limit, a rate of change, or a series without new rows needs no code: use [rules](/docs/ingestion#rules).
+
+```python
+# rooms.py
+import timelake_functions as tl
+
+@tl.function(per=["room"], reads=["temperature"], state={"level": float})
+def too_warm(rows, state, out):
+    for temperature in rows["temperature"].tolist():
+        state.level = temperature if state.level is None else 0.9 * state.level + 0.1 * temperature
+    out.incident(state.level > 30, value=state.level)
+```
+
+```yaml
+name: rooms
+warehouse: s3://my-bucket/lake
+
+functions:
+  - name: too_warm
+    program: rooms.py
+
+inputs:
+  - {type: http, name: api}
+
+outputs:
+  table:
+    name: iot.rooms
+    create:
+      schema: "time:timestamptz, room:string, temperature:double"
+      time_column: time
+      series_key: [room]
+```
+
+`too_warm` keeps a smoothed temperature for each room. When it goes over 30, an event `raised` is stored in the table `iot.rooms_events`, and `cleared` once it is at 30 or below again.
+
+The interpreter needs the packages `pyarrow` and `numpy`. The module `timelake_functions` comes with `timelake-ingest`.
+
+## Two kinds of functions
+
+| | `@tl.function` | `@tl.metric` |
+|---|---|---|
+| Remembers | the values that `state` names, for each group | nothing |
+| Sees | each row once, in the order in which rows arrived | the rows of the last `lookback` before each result, by their times |
+| A late or corrected row | comes after the rows that arrived before it, or not at all if it is older than `max_age` when it arrives | computes the results again that it changes |
+| Use it for | detectors, control loops, counters | means, rates, and other values of a time window |
+
+`per` names one or more columns of the table’s series key. The function is called for each of their values by itself, with rows that arrived together, and the calls for one group are in order. `reads` names the other columns that it needs.
+
+```python
+@tl.metric(per=["room"], reads=["temperature"], rows={"mean": float}, lookback="5m")
+def five_minutes(rows, out):
+    times, values = rows.time, rows["temperature"]
+    since = np.searchsorted(times, times - np.timedelta64(5, "m"), side="right")
+    for i in rows.new:
+        out.row(times[i], mean=values[since[i] : i + 1].mean())
+```
+
+A complete program with a metric, a detector, and a control loop with a set point is [`rooms.py`](https://github.com/polythings/timelake/blob/main/crates/timelake-ingest/examples/functions/rooms.py).
+
+### What a function gets
+
+- **`rows["name"]`** is a column of the rows as a NumPy array, `rows.time` are their times, and `rows.key` the values of `per`.
+- **`rows.new`** are the places of the rows that a metric has to compute a result for. The rows before them are those of `lookback`.
+- **`rows.recent`** are the new rows and those before them, by time, as far as `recent` goes back: `@tl.function(…, recent="5m")`.
+- **`state.name`** is a value of the state, `None` at first. Its types are `float`, `int`, `bool`, `str`, and `datetime`.
+- **`out.now`** is the time by which the function has to go: when the rows arrived, or the time that it asked for. Use it instead of the machine’s clock, or a replay comes to other results.
+
+`max_age` is 10 minutes unless you say otherwise. A function never sees a row that was older than that when it arrived, so that a detector or a control loop doesn’t act on old data after a sender was offline. `max_age=None` shows it all rows.
+
+### What a function returns
+
+- **`out.row(time, name=value)`** stores a row in the function’s table, `iot.rooms_too_warm`, with the columns that `rows` declares. One with the same group and time takes the place of the one before.
+- **`out.incident(is_open, value=…)`** stores an event `raised` or `cleared` when the answer changes, in the [events table](/docs/ingestion#the-events-table) with the function’s name as its `rule`. It also takes `severity` and `message`.
+- **`out.event(value=…, message=…)`** stores an event `fired`, which has no end.
+- **`out.request(target, valid_for="10s", name=value)`** stores an event `fired` that asks for an action, with `target` and the values as `params`.
+- **`out.wake(time)`** stores nothing: the function is called at this time, without rows, unless it asks for another one before. For “nothing for 30 seconds”, ask for `out.now + np.timedelta64(30, "s")` in each call.
+
+Rows and events of one call are stored both or not at all. After a crash the function goes on where it was, and nothing is repeated or left out.
+
+**A request is stored, and not carried out.** Your application reads the events table and acts. It has to leave out requests that it has seen (by `id`) and those that are too old: `params` has the time `expires`.
+
+## When it runs
+
+A function gets rows after their commit, so its results come after `buffer.max_age` and the time that the function takes. Storing never waits for a function: one that is slow or fails only falls behind itself. While the service runs, the rows come from its memory; what other processes wrote to the table is read from there, every `look_every`.
+
+- **It begins** with the rows that are committed after the pipeline was first opened with it. For the rows before, use a [replay](#replay).
+- **It is called for a time that it asked for** once it has seen all rows that arrived until then, with all that a stream had by then.
+- **If a call fails, hangs, or ends the process,** the process is started again, and the call is made again with growing waits. The reason is in the log. A function that fails on one group stands still for all groups.
+- **With several processes for one pipeline,** one runs the function. Another one takes over when it hasn’t stored anything for `takeover_after`. With a stream as input, it is the process that reads the stream.
+- **If you change the columns of `state`,** give the function another name: what is stored has the old ones. A change of the code alone needs nothing but a restart.
+
+## Settings
+
+| Setting | Default | |
+|---|---|---|
+| `name` | | The function’s name in the program |
+| `program` | | The Python file |
+| `python` | `python3` | The interpreter |
+| `table` | `<output table>_<name>` | The table for the rows that it returns |
+| `timeout` | `30s` | How long one call of the process may take. It has rows of many groups |
+| `max_rows` | `50000` | How many rows one call of the process has |
+| `keep` | `0s` | How much longer than needed a metric’s rows stay in memory, so that late rows find those around them there and not in the table |
+| `settle` | `1s` | How much later the function is called for a time that it asked for, so that rows of other processes are there |
+| `look_every` | `10s` | How often to look for rows of other processes |
+| `takeover_after` | `30s` | After how long without a sign of the process that runs the function another one goes on with it |
+
+## Metrics
+
+[The service’s `/metrics`](/docs/ingestion#as-a-service) has these for each `function`, and a library has them as `stats().functions`:
+
+| Metric | |
+|---|---|
+| `timelake_ingest_function_delay_seconds` | From the arrival of the last rows to their results in the tables |
+| `timelake_ingest_function_commits_behind` | Commits of the table that it hasn’t seen. A function that is too slow falls further and further behind |
+| `timelake_ingest_function_failing` | 1 while it stands still because of a failure. Set an alarm for this one |
+| `timelake_ingest_function_failures_total` | How often it began again from what was stored |
+| `timelake_ingest_function_rows_total`, `…_late_rows_total` | Rows that it was called with, and those that were too old |
+| `timelake_ingest_function_results_total`, `…_events_total` | Rows that it returned, and events and requests |
+| `timelake_ingest_function_busy_seconds_total`, `…_program_seconds_total` | The time from new rows to their results, and how much of it is the program’s. If the first one rises by close to a second per second, the function can’t take more |
+
+## Replay
+
+A replay calls a function with the rows that the table has already, from the first one on, and with nothing remembered. The running function isn’t touched, and nothing is sent.
+
+```sh
+timelake-ingest functions replay pipeline.yaml --function too_warm --into iot.trial
+```
+
+The rows go to `iot.trial`, and the events to `iot.trial_events`. Without `--into`, the command only says how many there are. In the library it is `Replay`.
+
+| `--order` | |
+|---|---|
+| `arrival` | As the rows arrived: what the function would have done then. The default |
+| `event-time` | By the rows’ own times: what it would have done if every row had come at once |
+
+`--until 2026-01-31T00:00:00Z` leaves out what arrived later.
+
+Two things differ from what the live function did, since the table doesn’t have them: of a row that was sent twice it only has the last copy, with the arrival of that one, and rows of several writers are in the order of their clocks.
