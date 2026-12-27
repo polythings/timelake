@@ -3,10 +3,11 @@
 //! A join tells the scan of its other side which keys it looks for. Many plan nodes that such a filter goes through take
 //! its columns by their names, and DataFusion 55 finds the first column of that name. Below a join of two tables that both
 //! have an `id`, that can be the wrong one, and the scan leaves out rows that the query needs, without an error
-//! ([#731](https://github.com/polythings/timelake/issues/731)).
+//! ([#731](https://github.com/polythings/timelake/issues/731)). The same happens where a column has another name below, and
+//! its name is that of another column there: a semi join by `b.v = c.k` passes a filter on `b.v` on to `c.v`.
 //!
-//! So [`BySingleNames`] runs DataFusion's rule with a [`Gate`] above each node that has several columns of one name. It
-//! lets the filters through that use none of these. The gates are gone when the plan runs. Such a plan is slower than it
+//! So [`BySingleNames`] runs DataFusion's rule with a [`Gate`] above each node with such names. It lets the filters
+//! through that use none of these. The gates are gone when the plan runs. Such a plan is slower than it
 //! could be, as its scans read rows that a join leaves out. A query that doesn't need both columns has only one of them.
 //!
 //! DataFusion 56 takes the columns by their places
@@ -18,16 +19,21 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow::datatypes::Schema;
-use datafusion::common::internal_err;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
+use datafusion::common::{JoinType, internal_err};
 use datafusion::config::ConfigOptions;
 use datafusion::error::Result as DfResult;
 use datafusion::execution::TaskContext;
+use datafusion::physical_expr::PhysicalExprRef;
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
+use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::filter_pushdown::{ChildFilterDescription, FilterDescription, FilterPushdownPhase};
+use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties, SendableRecordBatchStream,
 };
@@ -43,7 +49,7 @@ pub(super) fn physical_optimizer_rules() -> Vec<Rule> {
     PhysicalOptimizer::new().rules.into_iter().map(gated).collect()
 }
 
-/// A rule that gives filters to scans, kept from filters by a name that several columns have.
+/// A rule that gives filters to scans, kept from filters by a name that leads to another column.
 #[derive(Debug)]
 struct BySingleNames(Rule);
 
@@ -58,7 +64,7 @@ impl PhysicalOptimizerRule for BySingleNames {
 
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> DfResult<Arc<dyn ExecutionPlan>> {
         let gated = plan.transform_up(|node| {
-            let shared = shared_names(&node.schema());
+            let shared = misleading_names(&node);
             Ok(if shared.is_empty() {
                 Transformed::no(node)
             } else {
@@ -79,13 +85,63 @@ impl PhysicalOptimizerRule for BySingleNames {
     }
 }
 
+/// The names of `node`'s columns by which a filter finds another column than its own, in `node` or in a child.
+fn misleading_names(node: &Arc<dyn ExecutionPlan>) -> HashSet<String> {
+    let mut names = shared_names(&node.schema());
+    if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+        // Filters on the keys of the side that a semi join returns go to the other side as well.
+        let other = match join.join_type() {
+            JoinType::LeftSemi => join.right(),
+            JoinType::RightSemi => join.left(),
+            _ => return names,
+        };
+        let of_other = |(left, right): &(PhysicalExprRef, PhysicalExprRef)| {
+            if join.join_type() == &JoinType::LeftSemi {
+                (left.clone(), right.clone())
+            } else {
+                (right.clone(), left.clone())
+            }
+        };
+        let keys: Vec<_> = join.on().iter().map(of_other).collect();
+        names.extend(renamed(
+            keys.iter().filter_map(|(own, below)| Some((own.downcast_ref::<Column>()?.name(), below))),
+            other,
+        ));
+    } else if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
+        let keys = aggregate.group_expr().expr().iter().map(|(below, name)| (name.as_str(), below));
+        names.extend(renamed(keys, aggregate.input()));
+    } else if node.is::<UnionExec>() {
+        // The columns of a union's inputs go by their places.
+        for input in node.children() {
+            let (own, below) = (node.schema(), input.schema());
+            let elsewhere = |(at, name): (usize, &str)| below.index_of(name).is_ok_and(|found| found != at);
+            let fields = own.fields().iter().map(|f| f.name().as_str()).enumerate();
+            names.extend(fields.filter(|field| elsewhere(*field)).map(|(_, name)| name.to_owned()));
+        }
+    }
+    names
+}
+
+/// The names of `keys` that `input` has for another column than the key's expression.
+fn renamed<'a>(
+    keys: impl Iterator<Item = (&'a str, &'a PhysicalExprRef)>,
+    input: &Arc<dyn ExecutionPlan>,
+) -> Vec<String> {
+    let schema = input.schema();
+    let elsewhere = |(name, key): &(&str, &PhysicalExprRef)| {
+        let is_it = |found| key.downcast_ref::<Column>().is_some_and(|c| c.index() == found);
+        schema.index_of(name).is_ok_and(|found| !is_it(found))
+    };
+    keys.filter(elsewhere).map(|(name, _)| name.to_owned()).collect()
+}
+
 /// The names that several columns of `schema` have.
 fn shared_names(schema: &Schema) -> HashSet<String> {
     let mut seen = HashSet::new();
     schema.fields().iter().filter(|f| !seen.insert(f.name())).map(|f| f.name().clone()).collect()
 }
 
-/// Lets filters through to `input` that use none of the `shared` names. It is only there while filters are given to scans.
+/// Lets filters through to `input` that use none of the `shared` names, which lead to several columns. It is only there while filters are given to scans.
 #[derive(Debug)]
 struct Gate {
     input: Arc<dyn ExecutionPlan>,
@@ -163,7 +219,7 @@ mod tests {
         let ctx = SessionContext::new_with_config(config);
         for (name, rows) in [
             ("machines", "SELECT value AS id FROM generate_series(0, 9)"),
-            ("readings", "SELECT value AS id, value % 10 AS machine FROM generate_series(0, 999)"),
+            ("readings", "SELECT value AS id, (value + 1) % 10 AS machine FROM generate_series(0, 999)"),
             ("picked", "VALUES (5), (500)"),
         ] {
             let path = dir.path().join(format!("{name}.parquet"));
@@ -172,8 +228,17 @@ mod tests {
             ctx.sql(&format!("COPY ({rows}) TO '{path}'")).await.unwrap().collect().await.unwrap();
             ctx.register_parquet(name, path, ParquetReadOptions::default()).await.unwrap();
         }
-        let sql = "SELECT * FROM machines m JOIN (readings r JOIN picked p ON r.id = p.id) ON r.machine = m.id";
-        let rows = ctx.sql(sql).await.unwrap().collect().await.unwrap();
-        assert_ne!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2, "DataFusion answers this itself: {sql}");
+        for (from, right) in [
+            ("machines m JOIN (readings r JOIN picked p ON r.id = p.id) ON r.machine = m.id", 2),
+            // The filter on `m.id` has to look for `r.machine`, not for `r.id`.
+            (
+                "picked JOIN (machines m LEFT SEMI JOIN readings r ON r.machine = m.id AND r.id > m.id) ON m.id = picked.id",
+                1,
+            ),
+        ] {
+            let rows = ctx.sql(&format!("SELECT * FROM {from}")).await.unwrap().collect().await.unwrap();
+            let rows: usize = rows.iter().map(RecordBatch::num_rows).sum();
+            assert_ne!(rows, right, "DataFusion answers this itself: {from}");
+        }
     }
 }

@@ -22,8 +22,8 @@ COLUMNS = ("id", "k", "v")
 SIZES = (9, 14, 24, 6)
 """The rows of `x.t0` to `x.t3`."""
 QUERIES = 300
-FOUND_WRONG = ()
-"""Queries that DataFusion 55 answers wrong without the engine's rules (#716, #731)."""
+FOUND_WRONG = (217, 2899)
+"""Queries that were wrong with the first version of the engine's rules (#731)."""
 ONLY_LEFT = ("LEFT SEMI JOIN", "LEFT ANTI JOIN")
 
 

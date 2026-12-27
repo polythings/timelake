@@ -287,7 +287,7 @@ async fn columns_of_one_name_are_told_apart() {
     let ctx = session(lake.clone());
     for (table, columns, rows) in [
         ("machines", vec!["id"], "SELECT value FROM generate_series(0, 9)"),
-        ("readings", vec!["id", "machine"], "SELECT value, value % 10 FROM generate_series(0, 999)"),
+        ("readings", vec!["id", "machine"], "SELECT value, (value + 1) % 10 FROM generate_series(0, 999)"),
         ("picked", vec!["id"], "SELECT column1 FROM (VALUES (5), (500))"),
     ] {
         let fields: Vec<_> = columns.iter().map(|name| Field::new(*name, DataType::Int64, true)).collect();
@@ -304,8 +304,11 @@ async fn columns_of_one_name_are_told_apart() {
         "(x.machines m JOIN x.readings r ON r.machine = m.id) JOIN x.picked p ON r.id = p.id",
     ] {
         let rows = answer(&ctx, &format!("SELECT m.id, r.id, p.id FROM {from}")).await;
-        assert_eq!(rows, [[Some(0), Some(500), Some(500)], [Some(5), Some(5), Some(5)]], "{from}");
+        assert_eq!(rows, [[Some(1), Some(500), Some(500)], [Some(6), Some(5), Some(5)]], "{from}");
     }
+    // A semi join gives a filter on its key to the other side, where the key has another name.
+    let sql = "SELECT m.id FROM x.picked p JOIN (x.machines m LEFT SEMI JOIN x.readings r ON r.machine = m.id AND r.id > m.id) ON m.id = p.id";
+    assert_eq!(answer(&ctx, sql).await, [[Some(5)]], "{sql}");
     // The scan still learns what is looked for.
     let sql = "SELECT r.machine FROM x.readings r JOIN x.picked p ON r.id = p.id";
     let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();

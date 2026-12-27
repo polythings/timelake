@@ -250,7 +250,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   - `IS NOT DISTINCT FROM` and `INTERSECT` didn't find NULL in tables of the lake.
 
   Of 4,500 random joins of small tables on local disk, 0.7.0 got 148 wrong, and 49 with `filter-pushdown = false`, which
-  is the default on object storage. That avoids the first, and most cases of the last.
+  is the default on object storage. That avoids the first, and most cases of the last. Another fault of such queries is
+  still there: `SELECT DISTINCT` over some grouped subqueries
+  ([#747](https://github.com/polythings/timelake/issues/747)).
 - The TypeScript writer stored `NaN` and `Infinity` as null, without an error, since JSON has no such numbers, and an
   invalid `Date`, too. A `float` or `double` column keeps these numbers now, other columns of numbers refuse them, and an
   invalid `Date` is an error. `append` with an Arrow IPC stream was never affected.
