@@ -74,12 +74,15 @@ million rows ([#66](https://github.com/polythings/timelake/issues/66)); "main" i
 
 | | `staged`, main | `staged`, limit | `inline`, limit |
 |---|--:|--:|--:|
-| Runs | 1 | 2 | 1 |
-| Until queries see all rows, s | 94 | 92 | 344 |
-| Until everything is compacted, s | 147 | 138–141 | 393 |
+| Runs | 3 | 2 | 1 |
+| Until queries see all rows, s | 92–94 | 92 | 344 |
+| Until everything is compacted, s | 127–147 | 138–141 | 393 |
 | Price of the requests, $ | 0.049 | 0.049 | 0.095 |
-| The slowest live append, s | 10.5 | 30.8–32.0 | 31.5 |
-| Data files at the end | 373 | 735–736 | 731 |
+| The slowest live append, s | 10.5–10.8 | 30.8–32.0 | 31.5 |
+| Data files at the end | 369–373 | 735–736 | 731 |
+
+The runs of "main" differ in the last step, a `maintain` after the load, which took 2, 13, and 18 s: live appends go on
+and compact as well.
 
 The limit keeps a live append from merging the loaded files with the table's. But the refresh of the rollups isn't limited:
 in one run, a live append wrote 18.4 million rows of them, which took 31.6 of its 32.0 s. So the slowest live append needs a
@@ -89,5 +92,5 @@ limit for both.
 batches.
 
 Runs: `runs/loading-history/`, one file per run, named by its start (UTC) and way. `141029Z-staged` and the runs `inline`
-and `once` had other cases in the same file. The runs from 220921Z on are those of the later code, and `-limit` marks the
-branch with the limit.
+and `once` had other cases in the same file. The runs from 220921Z on, and `004327Z` and `004647Z` of the next day, are
+those of the later code. `-limit` marks the branch with the limit.
