@@ -1664,7 +1664,7 @@ async fn the_file_of_the_pipeline_that_opened_last_counts_for_all() {
 /// How many appends each commit of the table has, the newest one first.
 async fn appends(dir: &TempDir) -> Vec<u64> {
     let table = lake(dir).table("iot.r").await.unwrap();
-    table.info().await.unwrap().snapshots.iter().map(|snapshot| snapshot.appends as u64).collect()
+    table.info().await.unwrap().snapshots.iter().map(|snapshot| u64::try_from(snapshot.appends).unwrap()).collect()
 }
 
 /// The parts of one pipeline share its worker, so its appends never wait for each other, and each is a commit of its own.
@@ -1687,6 +1687,9 @@ async fn no_two_parts_of_a_pipeline_share_a_commit() {
     assert_eq!(count(&dir, "SELECT count(*) FROM iot.r").await, 30);
 }
 
+/// The line of a device, at a second, with a value.
+type Line = dyn Fn(u32, u32, u32) -> String;
+
 /// Pipelines that share an open lake can have their rows in one commit.
 #[test]
 fn batches_of_a_commit_that_pipelines_shared_come_again() {
@@ -1699,7 +1702,7 @@ fn batches_of_a_commit_that_pipelines_shared_come_again() {
     ];
     let has_time = |n: u32, second: u32, value: u32| format!("m,device=d{n} value={value} {}", 1_767_225_600 + second);
     let no_time = |n: u32, _: u32, value: u32| format!("m,device=d{n} value={value}");
-    let lines: [(&str, &dyn Fn(u32, u32, u32) -> String); 2] = [("with times", &has_time), ("without", &no_time)];
+    let lines: [(&str, &Line); 2] = [("with times", &has_time), ("without", &no_time)];
     let (mut shared, mut report) = (0, vec![]);
     for (rule, (kind, line)) in rules.iter().flat_map(|rule| lines.map(|line| (rule, line))) {
         let config = |dir: &TempDir| {
@@ -1742,7 +1745,9 @@ fn batches_of_a_commit_that_pipelines_shared_come_again() {
                         reach(pipeline.clone(), table.clone(), receipt).await;
                     };
                     futures::future::join_all((0..).zip(&all).map(|(n, pipeline)| one(n, pipeline))).await;
-                    all.into_iter().for_each(|(pipeline, _)| std::mem::forget(pipeline));
+                    for (pipeline, _) in all {
+                        std::mem::forget(pipeline);
+                    }
                 }
             });
             process.shutdown_background();
