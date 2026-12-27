@@ -195,6 +195,37 @@ async fn the_rows_of_a_batch_are_told_from_those_of_other_appends() {
     }
 }
 
+/// A commit loses a race, and one of its appends isn't part of the next attempt: another process has stored its batch, or
+/// its caller has given up. The places are those of the appends that are left, one of which has no rows.
+#[tokio::test]
+async fn the_places_are_those_of_the_appends_that_are_left() {
+    for gives_up in [false, true] {
+        let mut line = Line::new(opts()).await;
+        line.append(&[row(1), (T0 + 86_400_000_000, 2, 2.0)], batch_id("a")).await;
+        line.append(&[row(3), (T0 + 86_400_000_000, 4, 4.0)], batch_id("b")).await;
+        line.append(&[], batch_id("empty")).await;
+        line.row(5, batch_id("c")).await;
+        let mut held = line.store.hold(Op::Put, "v2.metadata.json");
+        line.turn = None;
+        held.arrived().await;
+        let other = reopen(&line.store).table("iot.r").await.unwrap();
+        other.append(&[batch(&[row(6)])], batch_id(if gives_up { "d" } else { "b" })).await.unwrap();
+        if gives_up {
+            give_up(line.appends.remove(1)).await;
+        }
+        held.release();
+        let (store, done) = line.go().await;
+        assert_eq!(done.iter().map(|done| done.as_ref().unwrap().1.commit.attempts).max(), Some(2));
+        let table = newest(&store).await;
+        let summary = &table.metadata().current_snapshot().unwrap().summary().additional_properties;
+        assert_eq!((table.version(), summary[APPENDS].as_str()), (3, "3"));
+        assert_eq!(devices_of(&table, "a").await, Some(vec![1, 2]));
+        assert_eq!(devices_of(&table, "empty").await, Some(vec![]));
+        assert_eq!(devices_of(&table, "c").await, Some(vec![5]));
+        assert_eq!(devices_of(&table, "b").await, (!gives_up).then(|| vec![6]));
+    }
+}
+
 /// It needn't be the first one. Its id is also where 0.7.0 looks for it: in the summary.
 #[tokio::test]
 async fn the_only_batch_of_a_commit_can_be_of_any_append() {
