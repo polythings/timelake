@@ -344,21 +344,25 @@ uv run timebench backfill --way deferred --cases machine                      # 
 `timebench backfill` ([spec 15](../spec/0015-backfill.md)) measures what it costs to load the history of new equipment
 and to bring the rollups up to date. The table has 40 machines of 50 sensors, a reading every 10 minutes for a year (105
 million rows), and an hourly and a daily rollup. The data is made up. Each case runs in a process of its own and loads
-new series, while another process appends a reading of every series each second.
+new series, or a machine of its own that the table has, while another process appends a reading of every series each
+second.
 
 | Case | What it loads |
 |---|---|
 | `machine` | a machine of 50 sensors, a year |
 | `machine-by-month` | the same, a month per append |
 | `one-sensor` | one series, a year |
+| `between-readings` | a year of a machine that the table has, each reading between two of its own |
+| `same-readings` | a year of a machine that the table has, at the times that it has |
 | `all-for-a-month` | every series, a month before the table's first day |
 | `many-batches` | 1,000 appends (`--batches`) in a random order, each a week of 5 sensors |
 | `level-from-rows` | nothing: it creates a rollup of 30 minutes, from the table's rows |
 | `level-from-rollup` | nothing: it creates a rollup of 6 hours, from the hourly one |
 
-`--way` says who compacts: each append (`inline`), only the maintenance at the end (`deferred`), or that with all rows in
-one append (`once`). `--set NAME=VALUE` changes a setting of the table, `--rollup-refresh` the interval at which appends
-refresh the rollups, and `--live-no-maintain` takes the maintenance from the live appends.
+`--way` says who compacts: each append (`inline`), only the maintenance at the end (`deferred`), or that with all rows
+in one append (`once`). With `staged`, the slices are the parts of one load (`Table.load`), which is published at the
+end; `--on-conflict` says which row counts there. `--set NAME=VALUE` changes a setting of the table, `--rollup-refresh`
+the interval at which appends refresh the rollups, and `--live-no-maintain` takes the maintenance from the live appends.
 
 A result has a line per case with the time, rows, requests, bytes, their price, and the peak memory of each phase (load,
 refresh, maintain), the times of three queries before, between, and after them, and whether table and rollups agree on

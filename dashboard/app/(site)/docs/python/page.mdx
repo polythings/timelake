@@ -43,6 +43,9 @@ Properties: `name`, `location`, `version`, `schema` (pyarrow). Methods that comm
 | Method | Returns |
 | --- | --- |
 | `append(data, batch_id=None, maintain=None, batch_ids=None, batch_number=None)` | dict: `rows`, `files`, `bytes`, `version`, `commit_ms`, `attempts`, `duplicate`, `index_deleted` (another program had deleted the [last-value index](/docs/architecture#last-value-index), so the table goes on without one until `maintain()` builds it); `maintenance` when inline maintenance did work, or `maintenance_error` if it failed after the append committed (the data is in the table: run `maintain()` later rather than retrying the append). Both are there if only the refresh of a rollup failed. `version` is the version after the append and its inline maintenance, or the append's if that failed. Appends of several threads can [go into one commit](/docs/architecture#several-writers-in-one-process): they get the same `version`, and one of them the `maintenance`. A skipped duplicate batch reports 0 rows, files, and bytes. `maintain` overrides the table’s auto-maintain setting. |
+| `load(load_id, on_conflict="existing")` | `Load`: begins a load of history in parts, or goes on with it ([below](#load-history)). |
+| `loads()` | list of dicts, the loads that aren’t published: `id`, `parts`, `rows`, `bytes`, `begun_at_ms`, `added_at_ms`, `publishing`. |
+| `discard_loads(idle)` | Discards the loads that got no part for `idle`, such as `"7d"`, and returns them. |
 | `batch_number(input)` | The number of the last batch of `input` that this version of the table has, or `None` ([details](/docs/architecture#batch-numbers)). |
 | `upgrade(dry_run=False, compact=True, keep_snapshots="7d")` | dict: `steps` (empty if the table was current), `version_before`, `snapshot_before`, `keep_snapshots_until_ms`. Brings the table to the current format; see [Upgrading](/docs/upgrading). |
 | `set_properties(properties)` | Changes table [settings](/docs/settings), such as `{"read_dedup": "false"}`; a value of `None` returns one to its default. One commit of new metadata, no new snapshot. `ValueError` for an unknown setting, a bad value, or one fixed at creation. |
@@ -149,6 +152,24 @@ result = lake.sql("SELECT * FROM iot.readings WHERE time > now() - INTERVAL '1 h
 pdf = result.to_pandas()
 pldf = pl.from_arrow(result)
 ```
+
+### Load history
+
+A load writes history beside a table that is in use, and shows all of it at once, as [`timelake load`](/docs/cli#load) does for files.
+
+```python
+load = table.load("pump-7")
+for month in months:
+    load.add(month.name, month.rows)
+done = load.publish()
+print(done["rows"], done["rows_left_out"])
+```
+
+- `add(name, data)` writes the rows as a part. If the load has a part of that name, it writes nothing and returns `duplicate`, so the whole script can run again after an interruption. Give the same rows the same name each time.
+- `publish()` commits all parts at once, and then refreshes the rollups. It can be called again after an error, also by another process.
+- `discard()` deletes the parts. Until then, or until they are published, they take up storage.
+- Several processes can add parts to one load. One of them publishes it when all are done.
+- If the table has a row with the same series and time, that one counts. With `on_conflict="loaded"`, the loaded one does.
 
 ### Retries with a batch id
 

@@ -1,0 +1,34 @@
+main
+   5.09
+   start [1 open, 0 connecting] 0.004 | footers begin [3 open, 0 connecting] 0.047 | footers end [409 open, 48 connecting] 0.479 | main ends [456 open, 1 connecting] 0.829
+   | slowest first bytes [194, 196, 201, 212] ms | {'TcpActiveOpens': 511, 'TcpRetransSegs': 8}
+main
+   5.24
+   start [1 open, 0 connecting] 0.004 | footers begin [3 open, 0 connecting] 0.059 | footers end [416 open, 26 connecting] 0.597 | main ends [442 open, 0 connecting] 0.983
+   | slowest first bytes [247, 248, 258, 263] ms | {'TcpActiveOpens': 471, 'TcpRetransSegs': 14}
+main
+   5.18
+   start [1 open, 0 connecting] 0.004 | footers begin [3 open, 0 connecting] 0.050 | footers end [418 open, 33 connecting] 0.510 | main ends [418 open, 33 connecting] 0.837
+   | slowest first bytes [210, 373, 375, 396] ms | {'TcpActiveOpens': 453, 'TcpRetransSegs': 7, 'TcpExtTCPTimeouts': 1}
+main
+   5.23
+   start [1 open, 0 connecting] 0.004 | footers begin [3 open, 0 connecting] 0.053 | footers end [402 open, 23 connecting] 0.550 | main ends [402 open, 23 connecting] 0.844
+   | slowest first bytes [220, 229, 236, 424] ms | {'TcpActiveOpens': 429, 'TcpRetransSegs': 27}
+c099 share, 96                          limit        0.63 s (from 0.55 to 0.86)  cpu  1.19  peak   262 MiB
+     wall p50 0.63 p95 0.84 max 0.86, 40 runs; first byte p50 26 p95 130 p99 182 max 401 ms, 596 requests a run; lost SYNs 0, segments sent again 10, errors 0
+c099 share, 64                          limit        0.63 s (from 0.56 to 0.80)  cpu  1.15  peak   250 MiB
+     wall p50 0.64 p95 0.79 max 0.80, 40 runs; first byte p50 25 p95 166 p99 226 max 331 ms, 596 requests a run; lost SYNs 0, segments sent again 5, errors 0
+c099 share, 48                          limit        0.63 s (from 0.57 to 0.77)  cpu  1.14  peak   248 MiB
+     wall p50 0.63 p95 0.74 max 0.77, 40 runs; first byte p50 24 p95 95 p99 125 max 367 ms, 596 requests a run; lost SYNs 0, segments sent again 1, errors 0
+c099 share, 32                          limit        0.64 s (from 0.60 to 0.70)  cpu  1.11  peak   245 MiB
+     wall p50 0.64 p95 0.70 max 0.70, 40 runs; first byte p50 24 p95 42 p99 67 max 149 ms, 596 requests a run; lost SYNs 0, segments sent again 1, errors 0
+c099 share, 24                          limit        0.68 s (from 0.66 to 0.82)  cpu  1.08  peak   242 MiB
+     wall p50 0.68 p95 0.75 max 0.82, 40 runs; first byte p50 23 p95 32 p99 41 max 151 ms, 596 requests a run; lost SYNs 0, segments sent again 0, errors 0
+c099 share, 16                          limit        0.82 s (from 0.78 to 0.86)  cpu  1.07  peak   241 MiB
+     wall p50 0.82 p95 0.85 max 0.86, 40 runs; first byte p50 23 p95 31 p99 42 max 177 ms, 596 requests a run; lost SYNs 0, segments sent again 0, errors 0
+c099 share, 0                           limit        0.75 s (from 0.61 to 1.02)  cpu  1.24  peak   281 MiB
+     wall p50 0.75 p95 0.96 max 1.02, 40 runs; first byte p50 35 p95 225 p99 262 max 456 ms, 596 requests a run; lost SYNs 0, segments sent again 14, errors 0
+c099 main, 64                           limit        0.68 s (from 0.56 to 0.89)  cpu  1.26  peak   434 MiB
+     wall p50 0.70 p95 0.88 max 0.89, 40 runs; first byte p50 24 p95 132 p99 205 max 370 ms, 825 requests a run; lost SYNs 0, segments sent again 3, errors 0
+c099 main                               limit        0.86 s (from 0.75 to 5.24)  cpu  1.44  peak   467 MiB
+     wall p50 0.86 p95 5.23 max 5.24, 40 runs; first byte p50 82 p95 217 p99 270 max 497 ms, 846 requests a run; lost SYNs 0, segments sent again 266, errors 0

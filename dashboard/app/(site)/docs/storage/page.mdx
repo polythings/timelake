@@ -36,6 +36,7 @@ Timelake’s own options work with every backend:
 | `timelake_freshness_check` | How a reader that already has a table version checks for a newer one: `head` (a HEAD of the next metadata file) or `list` (a LIST of that exact name). Default `head`; `list` on Tigris. `list` needs S3, GCS, or Azure. |
 | `timelake_list_prefix` | What a LIST of a table’s versions asks for: `name` (the files whose names start with `metadata/v`) or `directory` (all of `metadata/`, from which Timelake picks the versions). Default `directory` in [S3 directory buckets](#s3-directory-buckets), `name` otherwise. With `directory`, `timelake_freshness_check` can’t be `list`. |
 | `timelake_warm_connections` | How many connections a table’s first load opens ahead of the data reads, with small HEAD requests. Default `0`. |
+| `timelake_open_reads` | How many reads of data a lake object has open at the same time. Default `64`; `0` for no limit. See [trade-offs](#request-options-trade-offs). |
 | `timelake_request_rate` | How many requests a second go to the store: `adaptive` (no limit until the store throttles), a number (a cap), or `off`. Default `adaptive`. See [trade-offs](#request-options-trade-offs). |
 | `timelake_overwrite_interval` | How long to wait between two writes of a table’s version hint, and between two of its head, which every commit overwrites: a duration such as `1s`. Default `1s` on Cloudflare R2 and Google Cloud Storage, `0s` elsewhere. See [trade-offs](#request-options-trade-offs). |
 | `timelake_cache` | The [block cache](#block-cache): `off`, `memory`, or `disk` (memory and a directory shared by every process on the machine). Default `memory` for object stores and HTTPS, `off` for local disk. |
@@ -130,6 +131,14 @@ Then each query reads its data: one GET per run of missing blocks, a few per fil
 **`timelake_warm_connections`.** Opens connections early so data reads don’t wait for TCP and TLS setup.
 
 - **Why it is off:** measured on S3 and Tigris, it saved at most about 20 ms on first scans and nothing on point queries, and each connection costs a HEAD request. Try it if your client is far from the store.
+
+**`timelake_open_reads`.** How many reads of data the lake object has open at the same time. A read is open until its last byte has arrived.
+
+- **What it protects against:** each open read has a connection of its own, and each new connection looks up the store’s name. AWS takes 1,024 packets a second from a network interface to its resolver, and drops the rest. A lost look-up is sent again only after 5 seconds. Without a limit, a query over hundreds of files, or over a few large ones through the [block cache](#block-cache), can go past that.
+- **Why the default is 64:** on S3, a sum over six files of 189 MB took 5.2 seconds without a limit, 0.8 with 64, and 1.0 with 128. An export from 365 small files took 5.2 seconds in its slowest runs both without a limit and with 128, and at most 0.7 with 64. With 32, both were slower than with 64.
+- **When to try more:** the machine has a DNS cache of its own, its network is fast and large scans don’t use all of it, or it is far from the store.
+- Reads of table metadata and all writes don’t wait, so a commit doesn’t wait behind a scan.
+- Each lake object and each process has its own limit, and they add up, while the allowance for look-ups is one for the machine’s network interface. If many processes query at the same time, give each a lower number.
 
 **`timelake_request_rate`: `adaptive`, a number, or `off`.** A store answers 429 or 503 when it gets more requests than it takes. S3 starts at 5,500 reads and 3,500 writes a second per prefix, and raises that over minutes.
 

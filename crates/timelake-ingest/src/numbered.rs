@@ -2,10 +2,11 @@
 //! `v<number>`, that is created only if it isn't there, like the versions of a table. So this asks
 //! nothing of a store that commits don't ask, and works on a local disk.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use object_store::{Error, ObjectStore, ObjectStoreExt, PutMode, Result};
 
@@ -31,7 +32,26 @@ pub(crate) fn number(name: &str, extension: &str) -> Option<u64> {
     name.strip_prefix('v')?.strip_suffix(extension)?.strip_suffix('.')?.parse().ok()
 }
 
+/// The values in the folders of `folder`, each with the number of its newest file.
+pub(crate) async fn all_in(objects: &dyn ObjectStore, folder: &Path, extension: &str) -> Result<BTreeMap<String, u64>> {
+    let mut all = BTreeMap::new();
+    let mut files = objects.list(Some(folder));
+    while let Some(file) = files.try_next().await? {
+        let path = file.location.prefix_match(folder).map(Iterator::collect::<Vec<_>>);
+        let Some([value, name]) = path.as_deref() else { continue };
+        let Some(number) = number(name.as_ref(), extension) else { continue };
+        let newest = all.entry(value.as_ref().to_string()).or_default();
+        *newest = number.max(*newest);
+    }
+    Ok(all)
+}
+
 impl Version {
+    /// The file with this number, which is gone.
+    pub(crate) fn gone(number: u64) -> Self {
+        Self { number, older: vec![] }
+    }
+
     pub(crate) fn number(&self) -> u64 {
         self.number
     }

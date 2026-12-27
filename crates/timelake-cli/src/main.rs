@@ -17,7 +17,7 @@ use timelake::arrow::array::RecordBatch;
 use timelake::arrow::datatypes::SchemaRef;
 use timelake::{Error, Lake, MaintainOptions, MaintainReport, MaintainSteps, Session, TableName, UpgradeOptions};
 
-use crate::load::{Destination, LoadArgs, TableDef};
+use crate::load::{Destination, HistoryArgs, LoadArgs, TableDef};
 
 #[derive(Parser)]
 #[expect(clippy::doc_markdown, reason = "doc comments are clap help text, shown verbatim")]
@@ -56,6 +56,27 @@ enum Cmd {
         def: TableDef,
         #[command(flatten)]
         load: LoadArgs,
+    },
+    /// Load history from Parquet or CSV files into a table, also while it is written to. Readers see all of it at once, when
+    /// everything is there. A load that was cut short goes on when it is run again, and nothing is loaded twice.
+    Load {
+        table: String,
+        files: Vec<String>,
+        #[command(flatten)]
+        history: HistoryArgs,
+    },
+    /// List the loads into a table that aren't published, or discard some. Their files stay until then.
+    Loads {
+        table: String,
+        /// Discard the load with this id.
+        #[arg(long)]
+        discard: Vec<String>,
+        /// Discard the loads that got no rows for this long, e.g. 7d.
+        #[arg(long, value_parser = timelake::parse_duration)]
+        discard_idle: Option<std::time::Duration>,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
     },
     /// Run SQL (argument or stdin). Tables are `namespace.table`.
     Sql(SqlArgs),
@@ -225,6 +246,12 @@ async fn run(cli: Cli) -> Result<()> {
             Box::pin(load::load_files(table, &files, &load)).await
         }
         Cmd::Import { table, files, def, load } => import(&lake, &table, &files, &def, &load).await,
+        Cmd::Load { table, files, history } => {
+            Box::pin(load::load_history(lake.table(&table).await?, &files, &history)).await
+        }
+        Cmd::Loads { table, discard, discard_idle, json } => {
+            load::loads(&lake.table(&table).await?, &discard, discard_idle, json).await
+        }
         Cmd::Sql(args) => sql(lake, args, started).await,
         Cmd::Latest { table, format } => {
             let result = Session::new(lake).latest_with_stats(&table).await?;

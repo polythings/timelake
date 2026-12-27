@@ -3,17 +3,17 @@ number: 22
 title: Block cache
 area: Reading
 status: done
-updated: 2026-12-25
+updated: 2026-12-26
 versions: [0.5.0, 0.7.0, unreleased]
 related: [3, 7, 21, 23]
-issues: [42, 71, 85, 88, 278, 469]
+issues: [42, 71, 85, 88, 278, 469, 671, 713]
 ---
 
 # 22. Block cache
 
-**Done** · updated 2026-12-25 · versions 0.5.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
+**Done** · updated 2026-12-26 · versions 0.5.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 3](0003-object-store-catalog.md), [spec 7](0007-table-head.md), [spec 21](0021-reader.md), [spec 23](0023-filter-pushdown.md)
-· decision records: [The block cache is in memory, with blocks and requests of 1 MiB](decisions/0024-block-cache-one-mebibyte.md), [Queries don't read ahead](decisions/0027-no-read-ahead.md), [No cache service for several machines yet, the disk cache first](decisions/0042-no-shared-cache-service.md)
+· decision records: [The block cache is in memory, with blocks and requests of 1 MiB](decisions/0024-block-cache-one-mebibyte.md), [Queries don't read ahead](decisions/0027-no-read-ahead.md), [No cache service for several machines yet, the disk cache first](decisions/0042-no-shared-cache-service.md), [A lake has at most 64 reads of data open at the same time](decisions/0047-open-reads.md)
 
 ## Summary
 
@@ -62,6 +62,11 @@ for a newer table version, which P6 addresses.
   sessions share it; DataFusion's own cache of footers (one per session) isn't used for a lake's files. A scan holds the
   footers of its files while it runs, so it reads each at most once with any budget.
 - Not in the budget: loaded table versions with their file lists (#278), and the footers a running query holds.
+- Reads open at once (`timelake_open_reads`, default 64, [why](decisions/0047-open-reads.md)): the limit is where requests are
+  sent, below the block cache, and counts a read of a data file until its last byte has arrived. A task of its own reads
+  the body, so a stream that nobody polls for a while doesn't keep its place. Reads of metadata and writes don't wait.
+  It keeps the number of new connections low, and so the name look-ups, of which AWS drops those above 1,024 packets a
+  second for each network interface.
 - Request rate (`timelake_request_rate = adaptive | <requests a second> | off`): when the store answers 429 or 503, the
   rate of all requests to it halves, then grows by 5% of the throttled rate a second, and the limit is lifted at twice
   that rate. `object_store` retries each throttled request by itself, which leaves the rate of the others as it was. A
@@ -95,3 +100,4 @@ for a newer table version, which P6 addresses.
 - 2026-12-23: metadata caches bounded by bytes, one copy of each footer (#43).
 - 2026-12-23: request rate lowered when the store throttles (#42).
 - 2026-12-25: a 429 to a write of a version hint, a head, or a new version doesn't lower the request rate (#469).
+- 2026-12-26: a limit on the reads of data that are open at once (#671, #713).
