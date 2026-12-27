@@ -51,12 +51,13 @@ rules without an end. The columns besides the first ones:
 - `seq` is kept in the rules' state. A state that begins anew starts with the time in microseconds, so that its numbers
   are higher than all before, also if somebody removed the files.
 - The columns of the series key that a group doesn't have are null.
-- **No event replaces another** (D50). The table keeps one row for each series key and time. `setting` joins the key.
+- **No event replaces another** (D50). The table keeps one row for each series key and time. `setting` and `part`
+  join the key, since each part has a state of its own (D67).
   And each event of a rule, setting, and group is later than the one before it: if its `time` isn't, it gets the next
   microsecond. The state has the time of the last one. That matters for two occurrences with the same time, for one
   that arrives late, and for a limit that moves twice on the same newest row. `since` and `until` keep the times of the
   rows, which can come in any order in a group: `since` is before `until` all the same.
-- `incident` is made from the pipeline, the table, the rule, `setting`, the group, and the time of its event `raised`:
+- `incident` is made from the pipeline, the table, the part, the rule, `setting`, the group, and the time of its event `raised`:
   two incidents of a group can have one `since`. `id` is made from it and `state`, and that of a repeat from its `time`
   too, since a repeat has the incident of the first event.
 - **The columns of the series key have the widest type** that Iceberg lets their own become: `long` for `int`, `double`
@@ -146,3 +147,4 @@ by how often a series usually sends, with its rate and its gaps. Where it goes i
 - 2026-12-25: D36 accepted
 - 2026-12-25: the design of delivery, and of events that fire once and cover a span (rules, part 2)
 - 2026-12-25: the events table has spans, counts, reasons, and numbers (#482)
+- 2026-12-25: `part` belongs to the key of the events table and to the ids (D67 in spec 36)
