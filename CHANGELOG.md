@@ -143,8 +143,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `Table::rows_of_batch` those of one batch, or nothing if the snapshot is gone or the append has rows of other batches.
   If several appends share a commit, `rows_of_batch` still finds the rows of each (#714): the file with the commit's batch
   ids now says which data files are whose, and is also written if the commit has a single id. `rows_of_append` returns none.
-  A writer with Timelake 0.7.0 or older doesn't find the ids of a commit that has several, and stores a repeated batch
-  twice: update every process that writes to the table.
+  A writer with Timelake 0.7.0 or older doesn't find the ids of a commit that has several, so it writes a batch again
+  that is repeated. With `dedup`, queries still return its rows once, if they have the same times as before; without,
+  they return them twice. Update all programs that write to the same table together.
 - The rules of `timelake-ingest` can change while it runs. Named rule sets, stored in `_timelake/` of the lake, hold rules,
   settings, known series, and retired ones; the library, `timelake-ingest rules`, and HTTP with a token replace one in a single
   step or change a part of it. A setting gives some series or groups other limits, another severity, or `params` of their

@@ -51,6 +51,15 @@ Events of rows without a time of their own. All 20 cases had a shared commit:
 | `range` with `count: 2` | 12 | 12 | 2 | 12 |
 | `too_often` with `count: 2` | 6 | 6 | 1 | 6 |
 
+What the released 0.7.0 finds, in 40 tables that this version wrote with 8 threads (the Python package, debug build):
+
+| The id's commit has | Ids | Found by 0.7.0 |
+|---|---:|---:|
+| this id alone | 66 | 66 |
+| several ids | 174 | 0 |
+
+That is so with and without this change. The commits with several ids came with decision 11.
+
 A commit for each append was measured for decision 11: 9 appends a second instead of 28.
 
 **Raw results:** None in the repository.
@@ -72,7 +81,6 @@ sizes differ clearly: the times are within the noise.
 ## What the measurements can't show
 
 - Times on S3, where a larger metadata file is uploaded with each commit.
-- A mix of versions: 0.7.0 doesn't find the ids of a commit that has several, with or without this change.
 
 ## What would change our mind
 
