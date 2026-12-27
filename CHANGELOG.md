@@ -942,6 +942,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   On S3, an export of one customer from 365 small files took 0.67 seconds instead of 0.94 without the block cache, and
   0.79 instead of 0.94 with it.
   `datafusion.execution.parquet.metadata_size_hint` still sets the size, if it is another than DataFusion's default.
+- A lake has at most 64 reads of data open at the same time on object storage (#671, #713). On S3, queries that opened
+  hundreds of connections at once sent more name look-ups than AWS takes, and waited 5 seconds for those that got lost. A
+  sum over six large files took 0.8 seconds instead of 5.2, and the slowest of 15 exports from 365 files 0.7 instead of
+  5.2. The new storage option `timelake_open_reads` changes the number, and `0` takes the limit away.
 - Rust and Python: commits that one lake object makes to the same table wait in a queue, first come, first served, and
   appends that wait there go into one commit (#563). So the threads and tasks of one process no longer race for the next
   version, and a table takes more appends a second than commits. On S3 with 8 writers in one process, each with an append

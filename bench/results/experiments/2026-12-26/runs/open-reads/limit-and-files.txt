@@ -1,0 +1,23 @@
+   5.23
+   start [1 open, 0 connecting] 0.004 | footers begin [3 open, 0 connecting] 0.040 | footers end [408 open, 11 connecting] 0.552 | first or last file [408 open, 11 connecting] 0.558 | first or last file [408 open, 11 connecting] 0.558 | first or last file [408 open, 11 connecting] 0.558 | first or last file [408 open, 11 connecting] 0.558 | first or last file [408 open, 11 connecting] 0.558 | first or last file [408 open, 11 connecting] 0.558 | first or last file [408 open, 11 connecting] 0.558 | first or last file [408 open, 11 connecting] 0.558 | first or last file [408 open, 11 connecting] 0.798
+   | slowest first bytes [275, 291, 296, 479] ms | {'TcpActiveOpens': 437, 'TcpRetransSegs': 6}
+c099 32 footers, 64 files               gather       0.64 s (from 0.62 to 0.70)  cpu  1.23  peak   244 MiB
+     wall p50 0.64 p95 0.70 max 0.70, 30 runs; first byte p50 24 p95 39 p99 59 max 103 ms, 596 requests a run; lost SYNs 0, segments sent again 2, errors 0
+c099 64 footers, 256 files              gather       0.66 s (from 0.58 to 0.80)  cpu  1.24  peak   249 MiB
+     wall p50 0.66 p95 0.78 max 0.80, 30 runs; first byte p50 25 p95 149 p99 188 max 404 ms, 596 requests a run; lost SYNs 0, segments sent again 2, errors 0
+c099 64 footers, 128 files              gather       0.62 s (from 0.58 to 0.84)  cpu  1.24  peak   251 MiB
+     wall p50 0.62 p95 0.77 max 0.84, 30 runs; first byte p50 25 p95 142 p99 197 max 223 ms, 596 requests a run; lost SYNs 0, segments sent again 5, errors 0
+c099 64 footers, 64 files               gather       0.64 s (from 0.56 to 0.78)  cpu  1.24  peak   249 MiB
+     wall p50 0.64 p95 0.78 max 0.78, 30 runs; first byte p50 25 p95 127 p99 187 max 232 ms, 596 requests a run; lost SYNs 0, segments sent again 3, errors 0
+c099 64 footers                         gather       0.64 s (from 0.56 to 0.87)  cpu  1.21  peak   250 MiB
+     wall p50 0.64 p95 0.86 max 0.87, 30 runs; first byte p50 25 p95 142 p99 221 max 455 ms, 596 requests a run; lost SYNs 0, segments sent again 2, errors 0
+c099 16 footers                         gather       0.82 s (from 0.79 to 0.89)  cpu  1.14  peak   240 MiB
+     wall p50 0.82 p95 0.84 max 0.89, 30 runs; first byte p50 23 p95 31 p99 40 max 73 ms, 596 requests a run; lost SYNs 0, segments sent again 0, errors 0
+c099 all cached, 1 MiB, 64 footers      gather       0.71 s (from 0.55 to 0.90)  cpu  1.33  peak   434 MiB
+     wall p50 0.71 p95 0.83 max 0.90, 30 runs; first byte p50 24 p95 115 p99 151 max 346 ms, 824 requests a run; lost SYNs 0, segments sent again 8, errors 0
+c099 all cached, 256 KiB                gather       0.86 s (from 0.62 to 1.07)  cpu  1.27  peak   491 MiB
+     wall p50 0.87 p95 0.98 max 1.07, 30 runs; first byte p50 26 p95 184 p99 200 max 432 ms, 727 requests a run; lost SYNs 0, segments sent again 7, errors 0
+c099 all cached, 1 MiB                  gather       0.90 s (from 0.75 to 5.23)  cpu  1.56  peak   465 MiB
+     wall p50 0.90 p95 0.97 max 5.23, 30 runs; first byte p50 83 p95 224 p99 262 max 510 ms, 852 requests a run; lost SYNs 0, segments sent again 222, errors 0
+c099 as it is                           gather       0.75 s (from 0.62 to 0.92)  cpu  1.33  peak   283 MiB
+     wall p50 0.76 p95 0.91 max 0.92, 30 runs; first byte p50 33 p95 230 p99 261 max 486 ms, 596 requests a run; lost SYNs 0, segments sent again 19, errors 0
