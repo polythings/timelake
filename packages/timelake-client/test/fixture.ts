@@ -1,6 +1,7 @@
 // A small, deterministic warehouse written by the Rust engine (the `timelake` CLI) into a temp
 // dir and served over HTTP with Range support, so tests compare the client against the engine
 // without any network access.
+import { test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -13,6 +14,18 @@ const CLI = process.env.TIMELAKE_CLI ?? path.resolve(import.meta.dir, "../../../
 // count against the 5 s timeout of the first `beforeAll` that builds a fixture. Run it once here,
 // when the test files import this module, where no timeout applies.
 if (existsSync(CLI)) spawnSync(CLI, ["--version"])
+
+/**
+ * The time limit, in ms, of what starts three or more programs. One takes about 0.05 to 0.1 s, and the slowest of
+ * these tests took 1.0 s in 60 CI runs, but a runner that stalled has used up Bun's 5 s.
+ */
+export const PROGRAMS_MS = 30_000
+
+/** A test that starts three or more programs. */
+export const testPrograms = (name: string, run: () => Promise<void>) => test(name, run, PROGRAMS_MS)
+
+/** The time limit of one program. One that hangs fails with its name, before the limit of such a test. */
+const PROGRAM_MS = 20_000
 
 export const SERIES = 12
 export const START = Date.parse("2026-01-01T00:00:00Z")
@@ -90,7 +103,11 @@ export function buildFixture(name = "lake"): Fixture {
   const server = serve(root)
   const url = `http://127.0.0.1:${server.port}/${name}`
   const cli = (...args: string[]) => {
-    const r = spawnSync(CLI, ["-w", url, "-o", `timelake_local_root=${root}`, ...args], { encoding: "utf8" })
+    const r = spawnSync(CLI, ["-w", url, "-o", `timelake_local_root=${root}`, ...args], {
+      encoding: "utf8",
+      timeout: PROGRAM_MS,
+    })
+    if (r.signal) throw new Error(`timelake ${args.join(" ")}: stopped by ${r.signal}, its limit is ${PROGRAM_MS} ms`)
     if (r.status !== 0) throw new Error(`timelake ${args.join(" ")}: ${r.stderr}`)
     return r.stdout
   }
