@@ -231,7 +231,8 @@ impl Table {
             snapshots: snapshots.iter().take(LISTED_SNAPSHOTS).map(|s| SnapshotInfo::from(s.as_ref())).collect(),
             warnings: [(no_index, NO_INDEX), (self.others_refuse(), OTHERS_REFUSE)]
                 .into_iter()
-                .filter_map(|(applies, warning)| applies.then(|| warning.to_string()))
+                .filter(|(applies, _)| *applies)
+                .map(|(_, warning)| warning.to_string())
                 .chain(ahead(metadata.last_updated_ms(), chrono::Utc::now().timestamp_millis()))
                 .collect(),
         })

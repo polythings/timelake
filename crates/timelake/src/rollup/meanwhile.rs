@@ -295,7 +295,7 @@ async fn waits(at: Before, store: Arc<FaultyStore>, shared: bool, meanwhile: Mea
     held.release();
     let done = running.await;
     process.run(crate::flush()).await;
-    assert!(matches!(*done, Ok(()) | Err(Error::Conflict(_) | Error::RollupNotRefreshed { .. })), "{case}: {done:?}");
+    assert!(matches!(*done, Ok(_) | Err(Error::Conflict(_) | Error::RollupNotRefreshed { .. })), "{case}: {done:?}");
     crate::flush().await;
     check_answers(&store, &case).await;
     maintain(&store).await.unwrap();

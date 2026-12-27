@@ -774,7 +774,7 @@ enum Expiry {
 async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryRun) -> WriteResult<Expiry> {
     let snapshots = table.metadata.snapshot_list();
     let time =
-        |s: &Snapshot| SnapshotTime { id: s.id, sequence_number: s.sequence_number, timestamp_ms: s.timestamp_ms };
+        |s: &SnapshotRef| SnapshotTime { id: s.id, sequence_number: s.sequence_number, timestamp_ms: s.timestamp_ms };
     let times: Vec<SnapshotTime> = snapshots.iter().map(time).collect();
     let (current, referenced) = (table.metadata.current_snapshot_id(), table.metadata.referenced_snapshots());
     let now_ms = host.now_ms();
