@@ -12,9 +12,8 @@ fn zstd(text: &[u8]) -> Vec<u8> {
 }
 
 /// What tells two results apart: the rows, the places of their records, and the records that make none.
-fn result(decoded: &Decoded) -> (String, Vec<Place>, Vec<(Option<usize>, String, Bytes)>) {
-    let rejected = decoded.rejected.iter().map(|r| (r.record, r.reason.clone(), r.payload.clone())).collect();
-    (pretty_format_batches(&decoded.rows).unwrap().to_string(), decoded.records.clone(), rejected)
+fn result(decoded: &Decoded) -> (String, &[Place], &[Rejected]) {
+    (pretty_format_batches(&decoded.rows).unwrap().to_string(), &decoded.records, &decoded.rejected)
 }
 
 /// However a message is compressed, it has the same rows and the same dead letters. A record that is at fault is
@@ -53,7 +52,7 @@ fn a_compressed_message_is_read_like_any_other() {
     }
 }
 
-/// What CloudWatch Logs sends to a stream, with the configuration in the docs: the message is compressed, and not only
+/// What a log service sends to a stream, with the configuration in the docs: the message is compressed, and not only
 /// something in it.
 #[test]
 fn log_lines_are_read_from_a_compressed_message() {
