@@ -231,7 +231,9 @@ impl Faults {
         if fails == 0 || n < fails || (n > fails && !self.stays_down.load(Ordering::Relaxed)) {
             return operation.await;
         }
-        // Those that began at the same time are on their way by then.
+        // Those that begin at the same time are on their way by then. The time alone doesn't make sure of it: it can be
+        // over at the first poll, and then the others are never polled.
+        tokio::task::yield_now().await;
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         if n == fails && self.takes_effect.load(Ordering::Relaxed) {
             operation.await?;
@@ -2830,8 +2832,8 @@ async fn a_shared_expiry_that_fails_to_read_deletes_nothing() {
         let others = usize::from(names.len() > operation);
         if committed { after += others } else { before += others }
     }
-    // How many there are depends on which file is there first: at least 4 and 1 in 40 runs side by side.
-    assert!(before > 0 && after > 0, "failed while others were read: {before} before the commit, {after} after");
+    // All but the last one of each group: 6 manifests and 5 lists, and then 2 of each.
+    assert_eq!((before, after), (9, 2), "failed while others were read, before and after the commit");
 }
 
 /// Writes the metadata file of version `from` of table `iot.<table>` as those of `iot.r`'s versions `to`.
