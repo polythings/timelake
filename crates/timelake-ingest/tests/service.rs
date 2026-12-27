@@ -166,7 +166,7 @@ async fn a_port_in_use_is_an_error() {
 #[tokio::test]
 async fn rule_sets_are_read_and_changed_by_http() {
     let dir = TempDir::new().unwrap();
-    let mut config = config(&dir, "");
+    let mut config = config(&dir, "", "");
     config.rule_engine = serde_json::from_value(serde_json::json!({
         "look_every": "1h", "http": {"listen": "127.0.0.1:0", "token": "secret"}
     }))

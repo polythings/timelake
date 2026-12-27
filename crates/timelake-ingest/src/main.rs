@@ -190,8 +190,8 @@ async fn work_on_rules(command: RulesCommand, config: Config) -> Result<()> {
 }
 
 /// Looks again at what the rules failed on. An error if something is left.
-async fn retry(config: &Path, forget: bool) -> Result<()> {
-    match retry_rules(Config::read(config)?, forget).await? {
+async fn retry(config: Config, forget: bool) -> Result<()> {
+    match retry_rules(config, forget).await? {
         0 => Ok(()),
         left => bail!("{left} commits are left that a rule fails on; the reasons are in the log"),
     }
