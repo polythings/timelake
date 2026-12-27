@@ -676,6 +676,8 @@ pub fn retention_plan(
 pub struct SnapshotTime {
     /// Its id.
     pub id: i64,
+    /// Its sequence number. Snapshots can have the same time if a clock was behind ([`crate::times`]).
+    pub sequence_number: i64,
     /// When it was made (ms since the epoch).
     pub timestamp_ms: i64,
 }
@@ -695,7 +697,7 @@ pub fn expired_snapshots<S: BuildHasher>(
         return vec![];
     }
     let mut newest_first = snapshots.to_vec();
-    newest_first.sort_by_key(|s| std::cmp::Reverse(s.timestamp_ms));
+    newest_first.sort_by_key(|s| std::cmp::Reverse((s.sequence_number, s.timestamp_ms)));
     let cutoff = c.snapshot_cutoff_ms(now_ms);
     newest_first
         .iter()
@@ -1241,7 +1243,7 @@ mod tests {
         let c = contract(&[(property::MIN_SNAPSHOTS, "2"), (property::MAX_SNAPSHOTS, "4")]);
         let now = 10_000_000;
         let snapshots: Vec<SnapshotTime> =
-            (1..=6).map(|id| SnapshotTime { id, timestamp_ms: now - 1000 * (7 - id) }).collect();
+            (1..=6).map(|id| SnapshotTime { id, sequence_number: id, timestamp_ms: now - 1000 * (7 - id) }).collect();
         // All within the retention (1 hour): only those past max_snapshots go.
         assert_eq!(expired_snapshots(&c, &snapshots, Some(6), &HashSet::<i64>::new(), now), [2, 1]);
         assert_eq!(expired_snapshots(&c, &snapshots, Some(6), &HashSet::from([1]), now), [2]);
@@ -1250,6 +1252,21 @@ mod tests {
         assert_eq!(expired_snapshots(&c, &snapshots, Some(3), &HashSet::<i64>::new(), later), [4, 2, 1]);
         let kept = contract(&[(property::KEEP_SNAPSHOTS_UNTIL, &(later + 1).to_string())]);
         assert_eq!(expired_snapshots(&kept, &snapshots, Some(6), &HashSet::<i64>::new(), later), Vec::<i64>::new());
+    }
+
+    /// Changes by a machine whose clock is behind have the time of the change before them, and so does the next one by
+    /// anybody until that time.
+    #[test]
+    fn of_snapshots_with_the_same_time_expiry_keeps_the_last_ones() {
+        let c = contract(&[(property::MIN_SNAPSHOTS, "2"), (property::MAX_SNAPSHOTS, "4")]);
+        let made = 10_000_000;
+        let snapshots: Vec<SnapshotTime> =
+            (1..=6).map(|id| SnapshotTime { id, sequence_number: id, timestamp_ms: made }).collect();
+        for order in [snapshots.clone(), snapshots.into_iter().rev().collect()] {
+            let expired = |now| expired_snapshots(&c, &order, Some(6), &HashSet::<i64>::new(), now);
+            assert_eq!(expired(made - 7_200_000), [2, 1], "the clock is two hours behind");
+            assert_eq!(expired(made + 7_200_000), [4, 3, 2, 1]);
+        }
     }
 
     /// Only versions older than the metadata log go, whatever its length: commits rely on it (see

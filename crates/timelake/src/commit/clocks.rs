@@ -161,8 +161,8 @@ async fn refused_by_others(head: bool) -> Arc<FaultyStore> {
     if head {
         let metadata = storage.read(&metadata_uri(table.location(), table.version())).await.unwrap();
         let metadata = String::from_utf8(metadata.to_vec()).unwrap();
-        let files = table.files().await.unwrap().iter().map(|e| e.to_shared(table.contract().chunk));
-        let files = files.collect::<Result<Vec<_>>>().unwrap();
+        let files = table.files().await.unwrap();
+        let files = files.iter().map(|e| e.to_shared(table.contract().chunk)).collect::<Result<Vec<_>>>().unwrap();
         let head = HeadBuilder::new(table.version(), codec.as_ref(), metadata, &files, 1 << 20).unwrap();
         storage.write(&head_uri(table.location()), head.finish().unwrap().into()).await.unwrap();
         assert!(newest(&store).await.known_files().is_some(), "it isn't loaded from the head");
@@ -186,6 +186,18 @@ async fn a_table_whose_times_go_back_is_read_and_the_next_change_repairs_it() {
     }
 }
 
+/// The metadata of `table` without the times and the log of versions.
+fn all_but_times(table: &Table) -> Value {
+    let mut metadata = serde_json::to_value(table.metadata()).unwrap();
+    for changed in ["last-updated-ms", "metadata-log"] {
+        metadata.as_object_mut().unwrap().remove(changed).unwrap();
+    }
+    for entry in metadata["snapshot-log"].as_array_mut().unwrap() {
+        entry.as_object_mut().unwrap().remove("timestamp-ms").unwrap();
+    }
+    metadata
+}
+
 /// Nobody has to find a change to make: `maintain` writes a version for it, also with nothing else to do, and only then.
 #[tokio::test]
 async fn maintenance_repairs_a_table_that_others_refuse() {
@@ -201,15 +213,41 @@ async fn maintenance_repairs_a_table_that_others_refuse() {
             assert_eq!(wrong(&store, 4).await, None);
             let repaired = newest(&store).await;
             assert_eq!(repaired.version(), table.version() + 1);
-            assert_eq!(repaired.metadata().current_snapshot_id(), table.metadata().current_snapshot_id());
-            assert_eq!(repaired.metadata().snapshots().len(), table.metadata().snapshots().len());
+            assert_eq!(all_but_times(&repaired), all_but_times(&table));
+            let versions = |table: &Table| -> Vec<String> {
+                table.metadata().metadata_log().iter().map(|entry| entry.metadata_file.clone()).collect()
+            };
+            let previous = metadata_uri(table.location(), table.version());
+            assert_eq!(versions(&repaired), [versions(&table), vec![previous]].concat());
             let warnings = repaired.info().await.unwrap().warnings;
             assert!(!warnings.iter().any(|w| w.contains("its times go back")), "{warnings:?}");
 
             let report = run_with(store.clone(), shared, nothing()).await.unwrap();
             assert!(!report.times_put_in_order && report.is_noop());
             assert_eq!(newest(&store).await.version(), repaired.version());
+            Then::RollsBack.happens(&store).await.unwrap();
+            assert_eq!(wrong(&store, 3).await, None);
         }
+    }
+}
+
+/// Later changes get the time of one that came from a clock that was ahead, so somebody has to notice it.
+#[tokio::test]
+async fn info_says_that_a_clock_was_ahead() {
+    let (lake, store) = faulty_lake();
+    let table = table_with(&lake, options(), 0..2).await;
+    let ahead = async |table: &Table| {
+        let warnings = table.info().await.unwrap().warnings;
+        warnings.into_iter().find(|w| w.contains("ahead of this machine's clock"))
+    };
+    assert_eq!(ahead(&table).await, None);
+    change_at(&store, MINUTE_MS / 2, false).await;
+    assert_eq!(ahead(&newest(&store).await).await, None, "clocks always differ a little");
+    change_at(&store, 121 * MINUTE_MS + MINUTE_MS / 2, false).await;
+    for _ in 0..2 {
+        let warning = ahead(&newest(&store).await).await.unwrap();
+        assert!(warning.contains("121m ahead"), "{warning}");
+        append(&newest(&store).await, 9).await.unwrap();
     }
 }
 

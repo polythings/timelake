@@ -1,5 +1,6 @@
 //! What a commit through the catalog does to a table, one at a time.
 
+use iceberg::spec::TableMetadata;
 use serde_json::json;
 use timelake::{MaintainOptions, Session};
 use timelake_format::head::Header;
@@ -39,29 +40,40 @@ async fn a_careless_commit_on_an_old_version_is_refused() {
     assert_eq!(rows(&store).await, "|0|1|1.0|");
 }
 
-/// Readers refuse a table whose times go back by more than a minute, so nobody may make one.
+/// Readers refuse a table whose times go back by more than a minute, and the rows of a client whose clock is behind are
+/// taken all the same: its snapshot gets the catalog's time.
 #[tokio::test]
-async fn a_client_whose_clock_is_behind_is_told_so() {
-    let (_table, store, client) = setup().await;
-    let mut commit = foreign::append(&client, &store.lake(), &[(0, 1, 1.0)]).await;
-    let updated = client.get(TABLE).await.1["metadata"]["last-updated-ms"].as_i64().unwrap();
-    for (behind_ms, taken) in [(120_000, false), (30_000, true)] {
-        commit["updates"][0]["snapshot"]["timestamp-ms"] = json!(updated - behind_ms);
-        let (status, answer) = client.post(TABLE, &commit).await;
-        if taken {
-            assert_eq!(status, 200, "{answer}");
-            continue;
+async fn a_client_whose_clock_is_behind_can_commit() {
+    for behind_ms in [30_000, 120_000, 86_400_000] {
+        let (_table, store, client) = setup().await;
+        let before = client.get(TABLE).await.1["metadata"]["last-updated-ms"].as_i64().unwrap();
+        for rebasing in [false, true] {
+            let row = i64::from(rebasing);
+            let mut commit = foreign::append(&client, &store.lake(), &[(row, 1, 1.0)]).await;
+            let snapshot = &mut commit["updates"][0]["snapshot"];
+            let (id, own) = (snapshot["snapshot-id"].clone(), before - behind_ms);
+            snapshot["timestamp-ms"] = json!(own);
+            let client = if rebasing { Client::rebasing(store.lake()) } else { Client::new(store.lake()) };
+            // Asked again, as a client does that got no answer, it is the same commit.
+            let mut answers = vec![];
+            for _ in 0..2 {
+                let (status, answer) = client.post(TABLE, &commit).await;
+                assert_eq!(status, 200, "{answer}");
+                let metadata = &answer["metadata"];
+                serde_json::from_value::<TableMetadata>(metadata.clone()).unwrap();
+                let time = |list: &str| {
+                    let entries = metadata[list].as_array().unwrap();
+                    entries.iter().find(|e| e["snapshot-id"] == id).unwrap()["timestamp-ms"].as_i64().unwrap()
+                };
+                assert!(time("snapshots") >= before && time("snapshot-log") == time("snapshots"), "{answer}");
+                // The client goes on with what the table has, not with what it sent.
+                assert_eq!(client.get(TABLE).await.1["metadata"], *metadata, "{behind_ms} {rebasing}");
+                answers.push(answer);
+            }
+            assert_eq!(answers[0], answers[1], "{behind_ms} {rebasing}");
         }
-        assert_eq!((status, error(&answer)), (400, "BadRequestException"), "{answer}");
-        assert!(message(&answer).contains("from 120 seconds before the table's last change"), "{answer}");
+        assert_eq!(rows(&store).await, "|0|1|1.0|\n|1|1|1.0|", "{behind_ms}");
     }
-    assert_eq!(rows(&store).await, "|0|1|1.0|");
-    // On top of other commits it gets the catalog's time.
-    let mut commit = foreign::append(&client, &store.lake(), &[(1, 1, 2.0)]).await;
-    commit["updates"][0]["snapshot"]["timestamp-ms"] = json!(updated - 120_000);
-    let (status, answer) = Client::rebasing(store.lake()).post(TABLE, &commit).await;
-    assert_eq!(status, 200, "{answer}");
-    assert_eq!(rows(&store).await, "|0|1|1.0|\n|1|1|2.0|");
 }
 
 /// A transaction with two inserts: one commit with two snapshots, the second on top of the first. What it saw of the

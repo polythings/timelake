@@ -121,6 +121,15 @@ async fn about_to_append_on_top() -> Ready {
     Ready { connect: Client::rebasing, ..about_to_append().await }
 }
 
+/// The same as [`about_to_append`], and its clock is two hours behind, so the catalog gives its snapshot another time
+/// each time.
+async fn about_to_append_late() -> Ready {
+    let mut ready = about_to_append().await;
+    let time = &mut ready.commit["updates"][0]["snapshot"]["timestamp-ms"];
+    *time = (time.as_i64().unwrap() - 7_200_000).into();
+    ready
+}
+
 /// The files that a snapshot with this manifest list needs, as far as they are there.
 async fn files_of(store: &Arc<FaultyStore>, manifest_list: &str) -> HashSet<String> {
     let read = async |uri: &str| store.read_opt(uri.strip_prefix("memory://test/").unwrap()).await;
@@ -300,6 +309,9 @@ sent_twice! {
     an_append_and_another_table: about_to_append, Another, at least 15;
     an_append_and_a_dropped_namespace: about_to_append, NamespaceDropped, at least 15;
     an_append_and_a_purge: about_to_append, Purged, at least 15;
+    a_late_append: about_to_append_late, Nothing, at least 5;
+    a_late_append_and_an_expiry: about_to_append_late, Expired, at least 15;
+    a_late_append_and_a_drop: about_to_append_late, Dropped, at least 15;
     an_append_on_top: about_to_append_on_top, Nothing, at least 5;
     an_append_on_top_and_an_expiry: about_to_append_on_top, Expired, at least 15;
     an_append_on_top_and_a_drop: about_to_append_on_top, Dropped, at least 15;

@@ -3,7 +3,7 @@ number: 20
 title: Maintenance runs, retention and expiry
 area: Maintenance
 status: in-progress
-updated: 2026-12-25
+updated: 2026-12-26
 versions: [0.1.0, 0.3.0, 0.5.0, unreleased]
 related: [13, 19, 27]
 issues: [18, 50, 271, 313, 433, 443]
@@ -11,9 +11,9 @@ issues: [18, 50, 271, 313, 433, 443]
 
 # 20. Maintenance runs, retention and expiry
 
-**In progress** · updated 2026-12-25 · versions 0.1.0, 0.3.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-26 · versions 0.1.0, 0.3.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 13](0013-wasm-writes.md), [spec 19](0019-compaction.md), [spec 27](0027-rollups.md)
-· decision records: [One append does the maintenance that several writers find due](decisions/0016-maintenance-in-turns.md)
+· decision records: [One append does the maintenance that several writers find due](decisions/0016-maintenance-in-turns.md), [A version is never older than the one before it](decisions/0071-times-that-go-back.md)
 
 ## Summary
 
@@ -291,3 +291,5 @@ An expiry that listed the files, or was about to, when another process did that 
 - 2026-12-25: an append's snapshot says how late its rows go. A cold partition was not taken over while others appended to
   the newest one: the merges there hid since when it was cold (#443).
 - 2026-12-25: the report counts the rows that retention dropped, and a load says so (#477).
+- 2026-12-26: `maintain` first repairs a table that other engines refuse because its times go back
+  ([spec 2](0002-commits.md), #744).

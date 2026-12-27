@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 use iceberg::spec::{
-    FormatVersion, PartitionField, Schema, Snapshot, SortOrder, TableMetadata, TableMetadataBuilder,
-    UnboundPartitionField, UnboundPartitionSpec,
+    FormatVersion, PartitionField, Schema, SortOrder, TableMetadata, TableMetadataBuilder, UnboundPartitionField,
+    UnboundPartitionSpec,
 };
 use iceberg::{TableRequirement, TableUpdate};
 use timelake::{Lake, Table, TableName};
@@ -108,14 +108,14 @@ impl Catalog {
                  (assign-uuid, with the table-uuid that stage-create returned)"
             )));
         }
-        let metadata = as_of(defined(name, &self.lake().table_location(name), commit)?, commit)?;
+        let metadata = defined(name, &self.lake().table_location(name), commit)?;
         let base = self.lake().table_to_be(name, metadata).map_err(Error::of_commit)?;
         let first = commit.without_definition();
         first.check(name, base.metadata())?;
         guard::check_request(&base, &first)?;
         let files = guard::new_files(&base, &first).await?;
         let builder = TableMetadataBuilder::new_from_metadata(base.metadata().clone(), None);
-        let next = first.apply(name, builder)?.unwrap_or_else(|| base.metadata().clone());
+        let next = first.apply(name, base.metadata(), builder)?.unwrap_or_else(|| base.metadata().clone());
         guard::check(&base, &next, &files).await?.map_err(|why| Error::BadRequest(format!("{name}: {why}")))?;
         match self.lake().create_table_from_metadata(name, next).await {
             Ok(table) => Ok(Some(table)),
@@ -281,17 +281,6 @@ fn defined(name: &TableName, location: &str, commit: &Commit) -> Result<TableMet
     }
     Err(bad("the ids of its columns, partitions, or sort order aren't those of a new table. Ask for them first \
          (stage-create), and commit what that returns"))
-}
-
-/// `metadata`, of a new table, with the time of the first snapshot of `commit`, if it has one. The client made it before it
-/// asked for the table, and maybe on a machine whose clock is behind this one's. A snapshot can't be older than its table.
-fn as_of(metadata: TableMetadata, commit: &Commit) -> Result<TableMetadata> {
-    let first = commit.snapshots().map(Snapshot::timestamp_ms).min();
-    let Some(first) = first.filter(|first| *first < metadata.last_updated_ms()) else { return Ok(metadata) };
-    let internal = |e: serde_json::Error| Error::Internal(e.to_string());
-    let mut json = serde_json::to_value(&metadata).map_err(internal)?;
-    json["last-updated-ms"] = first.into();
-    serde_json::from_value(json).map_err(internal)
 }
 
 /// Whether `spec`, of a request for a table with `schema`, partitions as `table` does. An engine that plans a statement

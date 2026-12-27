@@ -1,0 +1,103 @@
+---
+number: 71
+title: A version is never older than the one before it
+status: accepted
+decided: 2026-12-26
+confidence: high
+raw-data: all
+specs: [2, 20, 32]
+issues: [744, 583]
+---
+
+# 71. A version is never older than the one before it
+
+**Accepted** · decided 2026-12-26 · confidence: high · raw data: in the repository · specs: [2](../0002-commits.md), [20](../0020-maintenance.md), [32](../0032-rest-catalog.md)
+
+## Question
+
+Each version of a table, and each snapshot, has the time of the clock of the machine that made it. What does Timelake do if
+that clock is behind the table's last change? Until now, it either couldn't commit, or it committed a version that neither
+Timelake nor Spark can read ([#744](https://github.com/polythings/timelake/issues/744)). And what if a clock is ahead?
+
+## Options
+
+For a clock that is behind:
+
+- **The version gets the time of the one before it**, and so does its snapshot.
+- **The change is refused**, with a text that says how far the clock is behind. A device with a wrong clock then can't
+  write at all, and its live rows are lost or late.
+- **Times may go back by up to a minute**, which is what other engines allow. That needs the same rule for everything
+  that is further behind.
+- **The time of the store**, from the `Date` header of its answers. See "ahead". Not measured.
+
+For a table that has such a version already:
+
+- **Timelake reads it with its times put in order, and the next change writes them so.** `timelake maintain` does it if no
+  change is due.
+- **A command of its own** that repairs the table, and an error until then.
+- **Only the instructions to repair it by hand.**
+
+For a clock that is ahead:
+
+- **Nothing notices it, for now.** Later versions get its time, until the other clocks have caught up.
+- **The writer compares its clock with the store's**, by the `Date` header, and dates its version by that. It takes no
+  request more. This is planned as the next change (#744). Not measured.
+- **The first change with a clock that is right sets the time back.** Other engines refuse the table then.
+
+## Measurements
+
+**Setup:** Timelake 0.7.0 (the released program), main at a89472f40, and main with this change (debug builds), on tables on
+local disk with four appends of a row. The table's last change was given a time two minutes ahead of the machine's clock,
+as if another machine had made it: once a change of a setting, and once an append. Each build then changed the table, and
+each engine counted its rows from the newest metadata file: PyIceberg 0.12.0, DuckDB 2.0.1, and Spark 4.1.4 with Iceberg
+for Java 1.12.0. One run on an EC2 machine with Linux, 2026-12-26. There is no timing in it.
+
+TABLE
+
+**Raw results:** [bench/results/experiments/2026-12-26/](../../bench/results/experiments/2026-12-26/clock-behind.md)
+
+**To repeat it:** `bench/scripts/clock_behind.py`, whose first lines say how.
+
+## Decision
+
+A version gets the time of the machine's clock, or that of the version before it if the clock is behind. So the times of a
+table never go back, everybody can read it, and a machine with a wrong clock can write. A table whose times go back
+already is read with its times put in order, and the next change, or `timelake maintain`, writes them so. Only the times
+change. Refusing the change instead would lose the rows of a device whose clock is wrong, and an exact time matters less:
+it is used for expiry and for queries for a table as it was at a certain time. There is no setting for it, since the
+other way makes a table that others can't read.
+
+Several snapshots can have the same time then. So the ones to keep, the newest `min-snapshots`, are found by their sequence
+numbers. By the times alone, an expiry took the oldest of them for the newest.
+
+A writer whose clock is ahead doesn't notice it until the next change of this code. Such a version gives later ones its
+time, until the other clocks have caught up:
+
+- A query for the table as it was at a time in between doesn't find the changes that were made then. `snapshot-log` says
+  that they all came at the later time.
+- Their snapshots, and the files of replaced ones, are kept for that much longer. None is deleted too early, unless the
+  machine with that clock does the maintenance. It also deletes rows that are past the retention by its clock.
+- `timelake info` warns if the last change is more than a minute ahead of its own clock.
+
+On S3, a clock can be off by 15 minutes at most. S3 refuses a request whose time is further from its own
+([RequestTimeTooSkewed](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/RESTAuthentication.html)). Local files
+have no such limit, and other stores may not have one.
+
+## How sure we are
+
+High for a clock that is behind: real programs made the tables and read them, and tests go through every kind of change,
+of the engine, the shared writer, and the REST catalog. Medium for leaving a clock that is ahead for later: it damages no
+table, and we haven't seen how often it happens.
+
+## What the measurements can't show
+
+- Trino and Flink weren't tried. They read metadata with the same library as Spark.
+- The other machine's clock was made up, by editing the metadata file. The metadata is what such a machine writes.
+- How wrong clocks are in practice. The machines of cloud providers are synchronized. Devices and laptops may not be.
+
+## What would change our mind
+
+- The format's version 4 asks for snapshots that are later than their parents, not as late. A table of that version would
+  need a millisecond more.
+- If somebody needs to know when a machine with a wrong clock really made a change, the version would have to say both
+  times.

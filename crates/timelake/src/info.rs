@@ -22,6 +22,24 @@ const NO_INDEX: &str = "the table has no last-value index, so queries for the ne
 const OTHERS_REFUSE: &str = "Spark, Trino, and other engines can't read this version, since a machine whose clock was \
      behind made it, so that its times go back: `timelake maintain` writes one that they read";
 
+/// How far a table's last change may be ahead of this machine's clock before [`Table::info`] says so. Clocks that are
+/// synchronized differ by less.
+const AHEAD_MS: i64 = 60_000;
+
+/// What follows if the clock of a machine that changed the table was ahead, or this machine's is behind.
+fn ahead(updated_ms: i64, now_ms: i64) -> Option<String> {
+    let ahead_ms = updated_ms.saturating_sub(now_ms);
+    let minutes = u64::try_from(ahead_ms / 60_000).unwrap_or(0);
+    (ahead_ms > AHEAD_MS).then(|| {
+        format!(
+            "the table's last change is {} ahead of this machine's clock. If this clock is right, that of another machine \
+             was ahead, and changes get that time, too, until the others are there: queries for the table as of a time \
+             before that don't find them, and their snapshots expire later. Set the clock that is wrong",
+            format_duration(Duration::from_secs(minutes * 60))
+        )
+    })
+}
+
 /// A table version's contract, size and layout, from [`Table::info`].
 ///
 /// Serializes as `timelake info --json` prints it: the chunk and retention by name (`day`, `90d`), snapshot ids
@@ -177,7 +195,7 @@ impl Table {
         }
         let metadata = self.metadata();
         let mut snapshots: Vec<_> = metadata.snapshots().collect();
-        snapshots.sort_by_key(|s| Reverse(s.timestamp_ms()));
+        snapshots.sort_by_key(|s| Reverse((s.sequence_number(), s.timestamp_ms())));
         Ok(TableInfo {
             name: self.name().to_string(),
             version: self.version(),
@@ -214,6 +232,7 @@ impl Table {
             warnings: [(no_index, NO_INDEX), (self.others_refuse(), OTHERS_REFUSE)]
                 .into_iter()
                 .filter_map(|(applies, warning)| applies.then(|| warning.to_string()))
+                .chain(ahead(metadata.last_updated_ms(), chrono::Utc::now().timestamp_millis()))
                 .collect(),
         })
     }

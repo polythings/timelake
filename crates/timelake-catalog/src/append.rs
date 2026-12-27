@@ -281,7 +281,7 @@ async fn next(base: &Table, appends: &[Append], last: &Mutex<Try>) -> timelake::
             }
         });
     }
-    let now = i64::try_from(epoch_millis()).unwrap_or(i64::MAX).max(base.metadata().last_updated_ms());
+    let now = now_ms().max(base.metadata().last_updated_ms());
     let mut top = Top {
         id: base.metadata().current_snapshot_id(),
         sequence_number: base.metadata().last_sequence_number(),
@@ -326,8 +326,10 @@ async fn next(base: &Table, appends: &[Append], last: &Mutex<Try>) -> timelake::
     Ok(ControlFlow::Continue(builder.build()?.metadata))
 }
 
-fn epoch_millis() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()
+/// The time of this machine's clock.
+pub(crate) fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// What the next snapshot goes on top of.

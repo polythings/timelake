@@ -108,6 +108,7 @@ missing.
 | 52 | [A batch that doesn't fit a changed table is read again](0052-batches-read-again.md) | Accepted | 2026-12-26 | Medium | None |
 | 60 | [The catalog plans a scan for a client that asks, and doesn't tell clients to ask](0060-the-catalog-plans-scans-if-asked.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 61 | [The catalog doesn't announce commits](0061-the-catalog-announces-no-commits.md) | Rejected | 2026-12-26 | High | None |
+| 71 | [A version is never older than the one before it](0071-times-that-go-back.md) | Accepted | 2026-12-26 | High | In the repository |
 
 <!-- decisions:end -->
 

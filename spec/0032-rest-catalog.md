@@ -13,7 +13,7 @@ issues: [129]
 
 **In progress** · updated 2026-12-26 · versions unreleased · milestones: [Any engine can attach](milestones/any-engine.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 3](0003-object-store-catalog.md), [spec 7](0007-table-head.md), [spec 27](0027-rollups.md), [spec 34](0034-snowflake.md), [spec 35](0035-multitenancy.md)
-· decision records: [The REST catalog is a crate of its own, not an extension of another one](decisions/0022-own-rest-catalog.md), [A writer that comes too late asks the catalog to wait](decisions/0050-a-writer-asks-a-catalog-to-wait.md), [The catalog puts an append on top of others only if its client asks for it](decisions/0051-a-client-asks-for-its-appends-to-go-on-top.md), [The catalog plans a scan for a client that asks, and doesn't tell clients to ask](decisions/0060-the-catalog-plans-scans-if-asked.md), [The catalog doesn't announce commits](decisions/0061-the-catalog-announces-no-commits.md)
+· decision records: [The REST catalog is a crate of its own, not an extension of another one](decisions/0022-own-rest-catalog.md), [A writer that comes too late asks the catalog to wait](decisions/0050-a-writer-asks-a-catalog-to-wait.md), [The catalog puts an append on top of others only if its client asks for it](decisions/0051-a-client-asks-for-its-appends-to-go-on-top.md), [The catalog plans a scan for a client that asks, and doesn't tell clients to ask](decisions/0060-the-catalog-plans-scans-if-asked.md), [The catalog doesn't announce commits](decisions/0061-the-catalog-announces-no-commits.md), [A version is never older than the one before it](decisions/0071-times-that-go-back.md)
 
 ## Summary
 
@@ -270,6 +270,12 @@ as after any other commit.
   again, by their IDs and by their numbers, `latest` has the new rows, and rollups start over. The layout has to stay, as
   in any other commit.
 - **The table was dropped** meanwhile: 404. If there is another one under its name, that one isn't touched: 409.
+- **A client's clock that is behind:** a snapshot from before the table's last change gets the time of the catalog's
+  clock, and the answer to the commit has it. The times of a table don't go back ([spec 2](0002-commits.md)), and
+  refusing the commit would lose the rows of a device with a wrong clock. The format says of a snapshot's time only that
+  it is for expiry and for people to look at. The first snapshot of a new table is older than the table as the catalog
+  makes it, and gets the time of the commit, too. Clients that use Iceberg for Java refuse such a snapshot themselves,
+  before they send it.
 - A commit runs to its end when the client hangs up.
 
 **Appends on top of others.** An engine makes its snapshot on top of the newest one that it has seen, and requires that
@@ -508,3 +514,5 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
   ([decision 50](decisions/0050-a-writer-asks-a-catalog-to-wait.md)). Not for everybody by default, since an engine that
   replaces rows sends an append, too ([decision 51](decisions/0051-a-client-asks-for-its-appends-to-go-on-top.md)).
 - 2026-12-26: planning scans (decision 60), and why there are no commit events (decision 61).
+- 2026-12-26: a client whose clock is behind can commit (#583). Before, its commit was 400 if it was more than a minute
+  behind, and so was a new table whose first rows took longer than that to write.

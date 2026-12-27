@@ -6,7 +6,7 @@
 //! and a table where that wasn't done, by Timelake up to 0.7.0 or by another program, is read with its times [put in
 //! order](put_in_order). The next version is written so, and `maintain` writes one if others refuse the newest.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const LOGS: [&str; 2] = ["snapshot-log", "metadata-log"];
 const TIME: &str = "timestamp-ms";
@@ -50,6 +50,21 @@ pub fn put_in_order(metadata: &mut Value) {
     }
 }
 
+/// Makes `metadata`, whose file is `previous`, that of the next version, with nothing changed but its times, which are
+/// [in order](put_in_order) then, and an entry for `previous` in the log of versions. Nothing is dropped, also if the log
+/// is longer than the table wants it then. The next change shortens it.
+pub fn put_next_in_order(metadata: &mut Value, previous: &str, now_ms: i64) {
+    let before = json!({"timestamp-ms": metadata[UPDATED], "metadata-file": previous});
+    if let Some(metadata) = metadata.as_object_mut() {
+        let log = metadata.entry("metadata-log").or_insert_with(|| json!([]));
+        if let Some(log) = log.as_array_mut() {
+            log.push(before);
+        }
+        metadata.insert(UPDATED.into(), now_ms.into());
+    }
+    put_in_order(metadata);
+}
+
 /// `time`, which is `earliest` afterwards if it was before that.
 fn raise(time: &mut Value, earliest: i64) -> i64 {
     let Some(found) = time.as_i64() else { return earliest };
@@ -61,13 +76,28 @@ fn raise(time: &mut Value, earliest: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     fn metadata(snapshots: &[i64], versions: &[i64], updated: i64) -> Value {
         let log = |times: &[i64]| -> Vec<Value> { times.iter().map(|time| json!({"timestamp-ms": time})).collect() };
         json!({"last-updated-ms": updated, "snapshot-log": log(snapshots), "metadata-log": log(versions)})
+    }
+
+    #[test]
+    fn the_next_version_has_the_same_table_and_a_longer_log() {
+        let mut found = metadata(&[10, 200], &[10], 100);
+        found["snapshots"] = json!([{"snapshot-id": 1, "timestamp-ms": 10}, {"snapshot-id": 2, "timestamp-ms": 200}]);
+        let mut next = found.clone();
+        put_next_in_order(&mut next, "v3", 150);
+        let mut expected = metadata(&[10, 200], &[10, 100], 200);
+        expected["metadata-log"][1]["metadata-file"] = json!("v3");
+        expected["snapshots"] = found["snapshots"].clone();
+        assert_eq!(next, expected);
+
+        let mut first = json!({"last-updated-ms": 100});
+        put_next_in_order(&mut first, "v1", 300);
+        let log = json!([{"timestamp-ms": 100, "metadata-file": "v1"}]);
+        assert_eq!(first, json!({"last-updated-ms": 300, "metadata-log": log}));
     }
 
     #[test]

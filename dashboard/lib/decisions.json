@@ -544,5 +544,18 @@
     "summary": "The catalog doesn't announce commits. Timelake's writers commit to the bucket without it, so it doesn't know of their commits, and whoever relied on its events would miss those. The bucket sees every one, and S3 can send a notification for each new metadata file. The catalog would also have to keep events that it couldn't deliver, and it keeps no state.",
     "specs": [32],
     "issues": [129, 82]
+  },
+  {
+    "number": 71,
+    "slug": "0071-times-that-go-back",
+    "title": "A version is never older than the one before it",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "A version gets the time of the machine's clock, or that of the version before it if the clock is behind. So the times of a table never go back, everybody can read it, and a machine with a wrong clock can write. A table whose times go back already is read with its times put in order, and the next change, or `timelake maintain`, writes them so. Only the times change. Refusing the change instead would lose the rows of a device whose clock is wrong, and an exact time matters less: it is used for expiry and for queries for a table as it was at a certain time. There is no setting for it, since the other way makes a table that others can't read.",
+    "specs": [2, 20, 32],
+    "issues": [744, 583]
   }
 ]

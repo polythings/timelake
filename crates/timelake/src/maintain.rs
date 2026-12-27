@@ -681,8 +681,12 @@ struct Expired {
 /// after writing down the files only those use.
 async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option<Next<Expired>>> {
     let snapshots: Vec<SnapshotRef> = base.metadata().snapshots().cloned().collect();
-    let times: Vec<SnapshotTime> =
-        snapshots.iter().map(|s| SnapshotTime { id: s.snapshot_id(), timestamp_ms: s.timestamp_ms() }).collect();
+    let time = |s: &SnapshotRef| SnapshotTime {
+        id: s.snapshot_id(),
+        sequence_number: s.sequence_number(),
+        timestamp_ms: s.timestamp_ms(),
+    };
+    let times: Vec<SnapshotTime> = snapshots.iter().map(time).collect();
     let (current, referenced) = (base.metadata().current_snapshot_id(), referenced_snapshots(base.metadata())?);
     let now_ms = chrono::Utc::now().timestamp_millis();
     let ids = lock(lists).snapshots(expired_snapshots(base.contract(), &times, current, &referenced, now_ms));

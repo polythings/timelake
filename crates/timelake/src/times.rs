@@ -3,7 +3,8 @@
 use futures::FutureExt;
 use iceberg::spec::{Operation, Snapshot, Summary, TableMetadata, TableMetadataBuilder};
 use serde_json::Value;
-use timelake_format::times::put_in_order;
+use timelake_format::layout::metadata_uri;
+use timelake_format::times::{put_in_order, put_next_in_order};
 
 use crate::Table;
 use crate::commit::publish_retrying;
@@ -42,7 +43,12 @@ pub(crate) fn in_order(metadata: TableMetadata) -> serde_json::Result<TableMetad
 pub(crate) fn next(metadata: &TableMetadata, previous: Option<String>) -> TableMetadataBuilder {
     let builder = TableMetadataBuilder::new_from_metadata(metadata.clone(), previous);
     let (now, before) = (chrono::Utc::now().timestamp_millis(), metadata.last_updated_ms());
-    if now >= before {
+    // Once a snapshot is removed, the builder drops the log before an entry whose snapshot is gone, and wants the last
+    // one to be the current snapshot's. Other programs may have left it otherwise.
+    let log = metadata.history();
+    let is_whole = log.iter().all(|entry| metadata.snapshot_by_id(entry.snapshot_id).is_some())
+        && log.last().map(|entry| entry.snapshot_id) == metadata.current_snapshot_id();
+    if now >= before || !is_whole {
         return builder;
     }
     let id = i64::MAX;
@@ -66,8 +72,10 @@ pub(crate) async fn repair(table: &Table) -> Result<(Table, bool)> {
         if !base.others_refuse() {
             return Ok(None);
         }
-        // Loading a version puts its times in order.
-        Ok(Some((base.next_metadata().build()?.metadata, base.known_files().cloned(), ())))
+        let mut json = serde_json::to_value(base.metadata())?;
+        let previous = metadata_uri(base.location(), base.version());
+        put_next_in_order(&mut json, &previous, chrono::Utc::now().timestamp_millis());
+        Ok(Some((serde_json::from_value(json)?, base.known_files().cloned(), ())))
     };
     let (table, repaired) = publish_retrying(table, |base| std::future::ready(next(base)).boxed()).await?;
     Ok((table, repaired.is_some()))

@@ -23,7 +23,7 @@ use crate::testing::{
     FaultyStore, Held, Op, append_without_index, batch, change_metadata, half_of_the_cores, new_files, no_maintenance,
     reopen,
 };
-use crate::{MaintainOptions, Session};
+use crate::{MaintainOptions, MaintainReport, Session};
 
 /// What the other one does. The days 12 and 11 are past the retention.
 #[derive(Clone, Copy, Debug, PartialEq)]
