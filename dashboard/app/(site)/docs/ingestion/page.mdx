@@ -365,6 +365,7 @@ By default records have the table’s columns. `decode` changes how an input rea
 | `schema` | The columns records are read as, `name:type,…`, if they aren’t the table’s: for processors that compute the table’s columns |
 | `rename` | `field: column` for fields named differently in the records |
 | `set` | `column: value` for columns a record doesn’t have |
+| `compression` | How each message is [compressed as a whole](#compressed-messages): `auto` (default), `none`, `gzip`, or `zstd` |
 | `envelope`, `records` | Where the records are [inside a JSON message](#records-inside-a-message) |
 | `unknown_fields` | `reject` (default) or `ignore` fields without a column |
 | `join_lines` | `true` (default) or `false`: whether lines of [line protocol](#influxdb-line-protocol) with the same measurement, tags, and time become one row |
@@ -376,6 +377,19 @@ Two kinds of values are rounded:
 
 - **Fractions in `float` and `double` columns** become the nearest value the type has, as in any program: `0.1` isn’t exact in either. That goes for numbers in JSON and in text. An Arrow column that already has a type isn’t rounded: a `Float64` value goes into a `float` column only if it has the same value there, and `0.1` doesn’t. Whole numbers are exact or rejected, so `9007199254740993` doesn’t fit a `double`, which has only the numbers next to it. Use a `long` or a `decimal` column for those.
 - **Times** in JSON, line protocol, and numbers are stored in microseconds, and finer digits are cut off. An Arrow column with finer digits, as `timestamp[ns]` or as text, is rejected.
+
+### Compressed messages
+
+Producers often compress a message before they send it, since most streams and brokers are paid by the byte. The pipeline sees by the first bytes of a message whether it is packed with gzip or zstd, and unpacks it. JSON, line protocol, and Arrow streams never begin with those bytes, so a stream can have packed messages and others. `decode.compression` says otherwise:
+
+- `none` never unpacks a message.
+- `gzip` or `zstd` always does, and a message that isn’t packed like that is a dead letter.
+
+A message that is [stored as it is](#other-formats) can have any bytes, so `auto` doesn’t unpack those.
+
+A record that is rejected is a dead letter with the record’s own text, as in a message that wasn’t packed. If a message can’t be unpacked, the dead letter has the bytes that were sent. An unpacked message may take as much memory as [one batch](#limits), and is gone once it is read.
+
+This is about messages that arrive compressed at the pipeline. The HTTP input unpacks a body by its `Content-Encoding` first, as other servers do, and `max_body` limits what comes out of that.
 
 ### Records inside a message
 
@@ -403,7 +417,7 @@ processors:
   - sql: SELECT t AS time, split_part(topic, '/', 2) AS device, value FROM batch
 ```
 
-- **`envelope.field`** has the message, which has to be JSON: one object, or an array of them. The text in it is `base64` unless `encoding: text` says that it is the message itself. `compression` is `none`, `gzip`, or `zstd`. A field with an object or an array in it is taken as it is.
+- **`envelope.field`** has the message, which has to be JSON: one object, or an array of them. The text in it is `base64` unless `encoding: text` says that it is the message itself. `compression` is as [for a whole message](#compressed-messages): `auto` (default), `none`, `gzip`, or `zstd`. A field with an object or an array in it is taken as it is.
 - **`records`** names the field with the array. Each of its elements is a record. A message without that field is one record, and one with an empty array or `null` there has none.
 
 Every record also has the fields around it, here `topic` and `received_at`. If a name is there more than once, the one nearest to the record counts, also if it is null: first the record’s own field, then one next to the array, then one of the envelope, and `set` last.

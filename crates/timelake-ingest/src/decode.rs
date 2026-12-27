@@ -230,7 +230,10 @@ impl Decoder {
         for (position, message) in (first..).zip(messages) {
             let before = (records.rows.len(), records.out.records.len(), records.out.rejected.len());
             let time = message.inserted.unwrap_or(received_at);
-            let read = self.layout(message).and_then(|layout| records.read(position, &message.payload, &layout, time));
+            let read = self.layout(message).and_then(|layout| {
+                let payload = self.nesting.opened(&message.payload, records.budget)?;
+                records.read(position, &payload, &layout, time)
+            });
             if let Err(reason) = read {
                 // Some of its records may have been read. That is JSON, so none were joined or ignored.
                 let (rows, fitting, rejected) = before;
@@ -261,10 +264,12 @@ impl Decoder {
     ) -> Result<(), String> {
         let read = self.layout(message).and_then(|layout| {
             let batches = match &message.payload {
-                // Its buffers have a budget of their own, since the rows made from them take their place.
-                Payload::ArrowIpc(body) => Cow::Owned(ipc::read(body, &mut budget.clone())?),
                 Payload::Arrow(batches) => Cow::Borrowed(&batches[..]),
-                _ => Cow::Borrowed(&[][..]),
+                payload => match &*self.nesting.opened(payload, budget)? {
+                    // Its buffers have a budget of their own, since the rows made from them take their place.
+                    Payload::ArrowIpc(body) => Cow::Owned(ipc::read(body, &mut budget.clone())?),
+                    _ => Cow::Borrowed(&[][..]),
+                },
             };
             Ok((layout, batches))
         });

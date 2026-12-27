@@ -431,6 +431,8 @@ impl fmt::Debug for Secret {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DecodeConfig {
+    /// How each message is compressed as a whole (default `auto`).
+    pub compression: Compression,
     /// What is around the records of a JSON message, if another service has packed it.
     pub envelope: Option<EnvelopeConfig>,
     /// The field of a JSON message that lists its records, such as `readings`. Each record has the
@@ -457,6 +459,7 @@ pub struct DecodeConfig {
 impl Default for DecodeConfig {
     fn default() -> Self {
         Self {
+            compression: Compression::Auto,
             envelope: None,
             records: None,
             schema: None,
@@ -480,7 +483,7 @@ pub struct EnvelopeConfig {
     /// How the message is written there (default `base64`).
     #[serde(default)]
     pub encoding: ContentEncoding,
-    /// How the message was compressed before that (default `none`).
+    /// How the message was compressed before that (default `auto`).
     #[serde(default)]
     pub compression: Compression,
 }
@@ -500,8 +503,11 @@ pub enum ContentEncoding {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Compression {
-    /// It isn't.
+    /// With gzip or zstd if it begins like that, and not at all otherwise. [Raw](MessageFormat::Raw) messages can be
+    /// anything, so they stay as they are.
     #[default]
+    Auto,
+    /// It isn't.
     None,
     /// With gzip.
     Gzip,
