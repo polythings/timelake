@@ -609,5 +609,18 @@
     "summary": "The size is worked out for each file. For small files it receives a fifth less than 512 KiB without the cache, and a third less with blocks of 64 KiB, and the export was a quarter faster in both. For wide tables it avoids the second read that 64 KiB needs.",
     "specs": [22],
     "issues": [636]
+  },
+  {
+    "number": 70,
+    "slug": "0070-rules-around-join-faults",
+    "title": "Rules of our own around DataFusion's wrong answers to joins",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "high",
+    "rawData": "some",
+    "summary": "Rules of our own, in two files that can each be deleted. Without the filters that joins give to scans, 7 of the 4,000 joins stay wrong, since other filters are passed on by name as well, and joins that select few rows would read whole tables. The rule for #731 stops only the filters on a name that several columns have.",
+    "specs": [23],
+    "issues": [716, 731, 193, 747, 748]
   }
 ]

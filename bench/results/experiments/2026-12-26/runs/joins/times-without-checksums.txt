@@ -1,0 +1,91 @@
+# One folder for both builds, and no checksums: to be replaced
+1 without no join          0.871 0.838
+1 without 2 tables         1.310 1.262
+1 without 4 tables         2.089 2.002
+1 without 12 tables        6.213 5.582
+1 without group by 3       1.561 1.500
+1 without union of 4       2.370 2.122
+1 without grouped joins    2.920 2.348
+1 without key of 3 tables  2.337 2.236
+1 without lookup, one site 7.2 6.7 rows 1
+1 without lookup, all      27.4 26.9 rows 2
+1 without semi, same name  4.5 4.3 rows 50000
+1 without grouped, joined  5.8 5.3 rows 10
+1 without union, joined    7.6 7.3 rows 30054
+1 without both ids         8.5 8.1 rows 50000
+1 without both ids, picked 28.4 23.8 rows 50
+1 with no join          0.862 0.835
+1 with 2 tables         1.335 1.287
+1 with 4 tables         2.089 2.032
+1 with 12 tables        6.205 5.705
+1 with group by 3       1.566 1.524
+1 with union of 4       2.248 2.132
+1 with grouped joins    2.504 2.402
+1 with key of 3 tables  2.472 2.283
+1 with lookup, one site 7.3 6.7 rows 1
+1 with lookup, all      28.3 27.0 rows 2
+1 with semi, same name  4.9 4.6 rows 50000
+1 with grouped, joined  5.7 5.3 rows 10
+1 with union, joined    7.3 7.0 rows 30054
+1 with both ids         8.7 8.1 rows 50000
+1 with both ids, picked 32.4 31.5 rows 50
+2 without no join          0.829 0.803
+2 without 2 tables         1.263 1.228
+2 without 4 tables         2.020 1.951
+2 without 12 tables        5.679 5.462
+2 without group by 3       1.488 1.450
+2 without union of 4       2.260 2.063
+2 without grouped joins    2.965 2.292
+2 without key of 3 tables  2.536 2.184
+2 without lookup, one site 7.5 6.7 rows 1
+2 without lookup, all      27.1 26.6 rows 2
+2 without semi, same name  4.9 4.5 rows 50000
+2 without grouped, joined  6.0 5.6 rows 10
+2 without union, joined    7.6 7.1 rows 30054
+2 without both ids         8.4 7.8 rows 50000
+2 without both ids, picked 26.7 23.0 rows 50
+2 with no join          0.877 0.843
+2 with 2 tables         1.556 1.282
+2 with 4 tables         2.575 2.112
+2 with 12 tables        6.409 5.739
+2 with group by 3       1.683 1.522
+2 with union of 4       2.187 2.128
+2 with grouped joins    2.472 2.381
+2 with key of 3 tables  2.532 2.282
+2 with lookup, one site 7.6 6.9 rows 1
+2 with lookup, all      27.7 27.0 rows 2
+2 with semi, same name  5.0 4.6 rows 50000
+2 with grouped, joined  5.9 5.5 rows 10
+2 with union, joined    7.5 7.1 rows 30054
+2 with both ids         8.2 8.0 rows 50000
+2 with both ids, picked 32.2 31.5 rows 50
+3 without no join          0.833 0.809
+3 without 2 tables         1.272 1.226
+3 without 4 tables         2.069 1.927
+3 without 12 tables        5.827 5.462
+3 without group by 3       1.498 1.444
+3 without union of 4       2.147 2.088
+3 without grouped joins    2.418 2.256
+3 without key of 3 tables  2.241 2.160
+3 without lookup, one site 7.1 6.5 rows 1
+3 without lookup, all      27.0 26.4 rows 2
+3 without semi, same name  4.4 4.2 rows 50000
+3 without grouped, joined  5.4 5.2 rows 10
+3 without union, joined    7.1 6.8 rows 30054
+3 without both ids         8.1 7.8 rows 50000
+3 without both ids, picked 25.8 24.0 rows 50
+3 with no join          0.864 0.845
+3 with 2 tables         1.318 1.289
+3 with 4 tables         2.103 2.049
+3 with 12 tables        6.011 5.705
+3 with group by 3       1.566 1.518
+3 with union of 4       2.162 2.109
+3 with grouped joins    2.440 2.379
+3 with key of 3 tables  2.373 2.284
+3 with lookup, one site 7.0 6.5 rows 1
+3 with lookup, all      28.1 26.8 rows 2
+3 with semi, same name  5.0 4.5 rows 50000
+3 with grouped, joined  5.6 5.2 rows 10
+3 with union, joined    7.5 7.1 rows 30054
+3 with both ids         8.4 8.2 rows 50000
+3 with both ids, picked 32.5 31.7 rows 50

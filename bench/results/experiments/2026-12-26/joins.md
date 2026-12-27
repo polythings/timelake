@@ -1,0 +1,75 @@
+# Experiments of 2026-12-26: random joins against nested loops and DuckDB (#716, #731)
+
+**The question:** which joins does DataFusion 55 answer wrong, do Timelake's own rules around it make them right, and what do they cost?
+
+**The answer:** 119 of 4,000 random joins were wrong without the rules, and none with them. Against DuckDB, 58 of 5,993
+queries were wrong without them; with them, one of 25,965, from another fault (#747). Joins get slower where a filter
+on a name that several columns have is no longer given to a scan
+([decision 70](../../../../spec/decisions/0070-rules-around-join-faults.md)).
+
+**Method:** main at e81aa0588 with DataFusion 55.3.0, and the rules in versions, on an Arm EC2 machine. Tables of 6 to 24 rows with few
+distinct values and NULLs, in files of up to 5 rows, on local disk, 4 partitions. Made-up numbers.
+
+## Plain joins against nested loops
+
+`crates/timelake/tests/joins.rs` with 4,000 seeds: two to five tables, all kinds of joins, `USING`, `NATURAL`, `WHERE`, times in three zones.
+
+| | Wrong | Too few rows | Too many rows |
+|---|--:|--:|--:|
+| Without the rules | 119 | 44 | 69 |
+| Without the rules, joins give scans no filters | 87 | 10 | 76 |
+| Only the rules for keys | 48 | 39 | 5 |
+| Only the rules for keys, joins give scans no filters | 7 | 3 | 4 |
+| All rules | 0 | 0 | 0 |
+
+In the other wrong ones, the number of rows is right, and the rows aren't.
+
+## Queries with joins against DuckDB 2.0.1
+
+Derived tables, common table expressions, the same table several times, columns with other names, `IN`, `NOT IN`, `EXISTS`,
+`DISTINCT`, and `GROUP BY`. Some queries of each set weren't compared: their plans were too deep for the setting of a debug build, one
+failed with an internal error (#748), and some return over 20,000 rows. About 43% return rows.
+
+| | Seeds | Compared | Wrong |
+|---|---|--:|--:|
+| First set, without the rules | 0 to 5,999 | 5,993 | 58 |
+| First set, first version of the rules | 0 to 5,999 | 5,993 | 0 |
+| Second set, first version of the rules | 0 to 9,999 | 9,984 | 3 |
+| Second set, the rules as they are | 0 to 19,999 | 19,972 | 1 |
+
+- Two of the three (217 and 2899) were #731 in another form: a semi join gives a filter on its key to the other side by a
+  name that another column has there. The rules cover that since.
+- The third (2219) is another fault, #747.
+- The second set is `crates/timelake-py/tests/test_joins.py`, whose first 300 queries run in CI. The first set comes from
+  [`first-set.py.txt`](runs/joins/first-set.py.txt).
+
+## Timelake 0.7.0
+
+4,500 random joins of the released Python package against nested loops, on macOS and local disk:
+
+| | Wrong | Too few rows |
+|---|--:|--:|
+| As released | 148 | 113 |
+| Joins give scans no filters | 55 | 12 |
+| `filter-pushdown = false` | 49 | 13 |
+| Both | 44 | 6 |
+
+288 joins that look up `id` in tables of several files: 16 lost rows as released, none with `filter-pushdown = false`.
+
+TIMES
+
+## Plain DataFusion
+
+The shortened queries, and the first 2,500 of the second set, over the same rows without Timelake. Wrong ones of the 2,500:
+
+| | 55.3.0 | 56.0.0 | Its main (57.0.0-dev, 37e95074) |
+|---|--:|--:|--:|
+| Parquet, filters pushed down to the pages (Timelake's default on local disk) | 49 | 25 | 0 |
+| Parquet, filters not pushed down to the pages | 28 | 25 | 0 |
+| Parquet, joins give scans no filters | 26 | 25 | 0 |
+| In memory | 25 | 25 | 0 |
+
+- 56 ends #731, and has the other faults still. The 25 are the same with and without files.
+- #747 (2219) is wrong in 55.3.0 and 56.0.0, and right on main. #748 (3934) fails in all three.
+
+Raw results: [`runs/joins/`](runs/joins).
