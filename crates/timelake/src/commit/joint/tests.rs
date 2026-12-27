@@ -196,14 +196,14 @@ async fn the_rows_of_a_batch_are_told_from_those_of_other_appends() {
 }
 
 /// A commit loses a race, and one of its appends isn't part of the next attempt: another process has stored its batch, or
-/// its caller has given up. The places are those of the appends that are left, one of which has no rows.
+/// its caller has given up. The places are those of the appends that are left, one of which has no id.
 #[tokio::test]
 async fn the_places_are_those_of_the_appends_that_are_left() {
     for gives_up in [false, true] {
         let mut line = Line::new(opts()).await;
         line.append(&[row(1), (T0 + 86_400_000_000, 2, 2.0)], batch_id("a")).await;
         line.append(&[row(3), (T0 + 86_400_000_000, 4, 4.0)], batch_id("b")).await;
-        line.append(&[], batch_id("empty")).await;
+        line.row(7, no_maintenance()).await;
         line.row(5, batch_id("c")).await;
         let mut held = line.store.hold(Op::Put, "v2.metadata.json");
         line.turn = None;
@@ -220,7 +220,6 @@ async fn the_places_are_those_of_the_appends_that_are_left() {
         let summary = &table.metadata().current_snapshot().unwrap().summary().additional_properties;
         assert_eq!((table.version(), summary[APPENDS].as_str()), (3, "3"));
         assert_eq!(devices_of(&table, "a").await, Some(vec![1, 2]));
-        assert_eq!(devices_of(&table, "empty").await, Some(vec![]));
         assert_eq!(devices_of(&table, "c").await, Some(vec![5]));
         assert_eq!(devices_of(&table, "b").await, (!gives_up).then(|| vec![6]));
     }
