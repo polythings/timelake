@@ -6,8 +6,8 @@
 Each table is new, on local disk, with four appends of a row. Its last change is given a time two minutes ahead of this
 machine's, as if another machine had made it. Then this machine changes the table with each build, and each reader
 counts its rows. After that, the last build changes the tables that the others have broken. With a catalog, each other
-engine adds a row through it to a table that was changed two minutes ahead. It takes pyiceberg, duckdb, and for Java,
-pyspark and a JDK (`JAVA_HOME`). Results: spec/decisions/0071-times-that-go-back.md.
+engine adds a row through it to a table that was changed two minutes ahead. It takes pyiceberg[pyiceberg-core], duckdb,
+and for Java, pyspark and a JDK (`JAVA_HOME`). Results: spec/decisions/0071-times-that-go-back.md.
 """
 
 import argparse
@@ -180,12 +180,14 @@ class Spark:
         """Counts the rows, and those of each snapshot, by its id and by its time. It goes by the directory."""
         name = self.catalog(type="hadoop", warehouse=str(table.warehouse))
 
-        def rows(**options: int) -> int:
-            named = {key.replace("_", "-"): value for key, value in options.items()}
-            return self.session.read.format("iceberg").options(**named).load(f"{name}.iot.r").count()
+        def rows(**options: str) -> int:
+            return self.session.read.options(**options).table(f"{name}.iot.r").count()
 
-        by_id = [rows(snapshot_id=snapshot["snapshot-id"]) for snapshot in table.snapshots()]
-        by_time = [rows(as_of_timestamp=snapshot["timestamp-ms"]) for snapshot in table.snapshots()]
+        def utc(time_ms: int) -> str:
+            return dt.datetime.fromtimestamp(time_ms / 1000, dt.UTC).isoformat(" ", "milliseconds")
+
+        by_id = [rows(versionAsOf=str(snapshot["snapshot-id"])) for snapshot in table.snapshots()]
+        by_time = [rows(timestampAsOf=utc(snapshot["timestamp-ms"])) for snapshot in table.snapshots()]
         return f"{rows()}, by snapshot {by_id}, by time {by_time}"
 
     def insert(self, uri: str) -> None:
