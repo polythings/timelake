@@ -269,6 +269,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   refused the rows of such a client ([#583](https://github.com/polythings/timelake/issues/583)). `timelake info` warns if
   a table's last change is in the future, since a clock that was ahead made it.
 - An expiry of snapshots could keep the oldest ones for the newest if several had the same time.
+- `SET datafusion.execution.parquet.metadata_size_hint` applies to the scans of a session that is already open. Before,
+  only the settings that a session was opened with did.
 - `timelake-ingest`: a pipeline whose table was dropped with its files kept, and created again together with its events
   table, no longer writes the old table's last events into the new events table
   ([#704](https://github.com/polythings/timelake/issues/704)).
@@ -771,6 +773,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   left out `realloc`, so the system allocator's growth in place went unused.
 - The WebAssembly reader (the TypeScript client) treated every time column as microseconds: on a `timestamp_ns` column,
   or a Parquet file with millisecond times, time ranges, buckets and pruning gave wrong results without an error.
+- One row with a time far in the future, from a device with a wrong clock, made each append rewrite the whole partition
+  that it wrote to ([#531](https://github.com/polythings/timelake/issues/531)). `compact-cold-after` took the time of that
+  row for how far the data had come, so every partition counted as done. Now rows from the future count as rows of now.
 - A failed write from the TypeScript client (or its compaction) left the multipart upload it had started open, and
   the files it had already finished in the table's directory; S3 and R2 keep and bill such parts. It now aborts the
   upload and deletes the files.
@@ -947,6 +952,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- A query reads less from the end of each data file to get its footer: about as much as a footer takes with the table's
+  columns, row groups, and pages, and at least 64 KiB, instead of always 512 KiB (#636).
+  On S3, an export of one customer from 365 small files took 0.67 seconds instead of 0.94 without the block cache, and
+  0.79 instead of 0.94 with it.
+  `datafusion.execution.parquet.metadata_size_hint` still sets the size, if it is another than DataFusion's default.
 - A lake has at most 64 reads of data open at the same time on object storage (#671, #713). On S3, queries that opened
   hundreds of connections at once sent more name look-ups than AWS takes, and waited 5 seconds for those that got lost. A
   sum over six large files took 0.8 seconds instead of 5.2, and the slowest of 15 exports from 365 files 0.7 instead of

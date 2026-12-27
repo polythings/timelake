@@ -598,6 +598,19 @@
     "issues": [618]
   },
   {
+    "number": 68,
+    "slug": "0068-first-read-of-a-footer",
+    "title": "The first read of a footer is as long as the footer is likely to be",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "The size is worked out for each file. For small files it receives a fifth less than 512 KiB without the cache, and a third less with blocks of 64 KiB, and the export was a quarter faster in both. For wide tables it avoids the second read that 64 KiB needs.",
+    "specs": [22],
+    "issues": [636]
+  },
+  {
     "number": 71,
     "slug": "0071-times-that-go-back",
     "title": "A version is never older than the one before it",

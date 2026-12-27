@@ -1,0 +1,6 @@
+small row groups, 12 files  cache      footers: 512 KiB     p50 0.153 s  p95 0.186  max 0.186     31 GET    25.73 MB
+small row groups, 12 files  cache      footers: 64 KiB      p50 0.153 s  p95 0.187  max 0.187     22 GET    16.29 MB
+small row groups, 12 files  cache      footers: worked out  p50 0.151 s  p95 0.190  max 0.190     22 GET    16.29 MB
+small row groups, 12 files  cache off  footers: 512 KiB     p50 0.145 s  p95 0.196  max 0.196     22 GET     5.35 MB
+small row groups, 12 files  cache off  footers: 64 KiB      p50 0.195 s  p95 0.222  max 0.222     40 GET     4.23 MB
+small row groups, 12 files  cache off  footers: worked out  p50 0.189 s  p95 0.225  max 0.225     40 GET     4.23 MB

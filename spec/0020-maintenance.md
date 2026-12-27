@@ -166,9 +166,13 @@ An expiry that listed the files, or was about to, when another process did that 
       lose, as before. It happens in a table with less than 16 appends in the time that snapshots are kept, or with
       `max-snapshots` below that, and once the first commit with later rows has expired and nobody has merged.
     - Late rows in a cold partition make it due again: the count is from their commit.
-    - A row with a time far in the future makes every partition cold, as before. The count for each is from that commit
-      or from the partition's last file. If the row is removed, and a partition becomes cold later, the count is still
-      from that commit: more appends than one can do the merge, until its snapshot has expired.
+    - A row from the future counts as one of now (unreleased, #531): a partition is cold once the table has later rows
+      and that time has come by the clock. Before, one row in 100 years made every partition cold for good, and each
+      append rewrote the partition that it wrote to as a whole: in 100 appends of 200 rows, merges read 1,009,800 rows
+      instead of 149,800. The count is from the first commit after that time, or from the one with the later rows if
+      that came last. The first is known as long as a commit from before that time is listed. `timelake.newest-time`
+      stays as it is in the rows: with the time of the commits, it tells when both had come.
+    - A process with a clock that is behind finds a partition cold later, and leaves it to another one until then.
     - A table without a time column has no cold partitions, and its snapshots have no such time.
   - The 10 minutes are by the times of the commits. After a commit by a clock that is ahead, the next ones get the same
     time until the others have caught up. Until then, only the count of appends goes on.
@@ -290,6 +294,7 @@ An expiry that listed the files, or was about to, when another process did that 
 - 2026-12-24: one append does the maintenance that several find due (#443).
 - 2026-12-25: an append's snapshot says how late its rows go. A cold partition was not taken over while others appended to
   the newest one: the merges there hid since when it was cold (#443).
+- 2026-12-25: a row from the future makes no partition cold before its time has come (#531).
 - 2026-12-25: the report counts the rows that retention dropped, and a load says so (#477).
 - 2026-12-26: `maintain` first repairs a table that other engines refuse because its times go back
   ([spec 2](0002-commits.md), #744).

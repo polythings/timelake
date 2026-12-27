@@ -159,3 +159,11 @@ Earlier runs, whose builds had a limit on footers only and a first version of th
 - `limit-and-files.txt`: more files at once than partitions, 30 runs. "as it is" has a share and no limit.
 - `distance.txt`: ranges up to 16 KiB, 64 KiB, 256 KiB, or 1 MiB apart in one request ("gap"), with 8, 32, and 64 partitions, 7 runs, medians.
 - `partitions.txt`: 64 partitions instead of 32, 60 runs. This build didn't log requests, so its "errors 0" says nothing.
+
+## How much of a file's end the first read takes (#636)
+
+The setup and the conclusions are in [record 68](../../../../spec/decisions/0068-first-read-of-a-footer.md).
+
+- [`lengths.txt`](runs/footer-reads/lengths.txt): how long the end of a file is. "f" are random numbers, and "s" random texts of 64 characters.
+- [`sizes.txt`](runs/footer-reads/sizes.txt): three queries with three sizes, 15 runs. The last line has the time of each run.
+- [`too-short.txt`](runs/footer-reads/too-short.txt): files whose footer is longer than the estimate, 15 runs.
