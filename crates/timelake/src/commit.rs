@@ -14,6 +14,7 @@
 //! expiry deleted can be taken too ([`verify`]). The version hint and the head are updated in the
 //! background.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -30,8 +31,8 @@ use futures::future::BoxFuture;
 use timelake_format::batch_ids::{BatchId, Known};
 pub use timelake_format::commit::CommitInfo;
 use timelake_format::commit::{
-    BaseSnapshot, FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, VersionId, backoff_millis,
-    manifest_plan, others_first, rewrite_manifests, snapshot_summary,
+    BaseSnapshot, FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, Patience, VersionId,
+    backoff_millis, manifest_plan, others_first, rewrite_manifests, snapshot_summary,
 };
 use timelake_format::ingest_state::IngestState;
 use timelake_format::layout::{manifest_list_uri, manifest_uri, metadata_uri};
@@ -322,10 +323,45 @@ async fn newer(base: &Table) -> Result<Option<Table>> {
     if newest.version == base.version() { Ok(None) } else { rebase(base, Some(newest)).await.map(Some) }
 }
 
-/// The attempts to commit one change, as many as the table's `commit-timeout` allows.
+tokio::task_local! {
+    /// The patience of the run of maintenance that this task does. All its commits have it in common, also those of a
+    /// refresh to a rollup, and of the rollup's own maintenance after that.
+    static PATIENCE: Patience<Instant>;
+    /// Whether a commit of that run was given up for it.
+    static GAVE_UP: Cell<bool>;
+}
+
+/// Does `work`, all steps of a run of maintenance. Once another writer has committed first, its commits go on for
+/// `limit` together.
+pub(crate) async fn with_patience<T>(limit: Option<Duration>, work: impl Future<Output = T>) -> T {
+    if limit.is_none() || PATIENCE.try_with(|_| ()).is_ok() {
+        return work.await;
+    }
+    PATIENCE.scope(Patience::new(limit), GAVE_UP.scope(Cell::new(false), work)).await
+}
+
+/// Whether the run of maintenance that this task does, if it is one, stops trying: a commit has been lost.
+pub(crate) fn patience_is_over() -> bool {
+    let over = PATIENCE.try_with(|patience| patience.is_over(Instant::now(), |then| then.elapsed())).unwrap_or(false);
+    if over {
+        let _ = GAVE_UP.try_with(|gave_up| gave_up.set(true));
+    }
+    over
+}
+
+/// Whether the run of maintenance that this task does has stopped trying. Its other steps would only do work that is
+/// lost again.
+pub(crate) fn gave_up_maintaining() -> bool {
+    GAVE_UP.try_with(Cell::get).unwrap_or(false)
+}
+
+/// The attempts to commit one change, as many as the table's `commit-timeout` allows, or the patience of the run that it
+/// is a step of.
 struct Attempts {
     started: Instant,
     limit: Duration,
+    /// The setting that `limit` is from.
+    setting: &'static str,
     made: usize,
     /// Those that a commit with others made, before this one had to go on alone.
     before: usize,
@@ -337,9 +373,14 @@ struct Attempts {
 
 impl Attempts {
     fn new(table: &Table) -> Self {
+        let limit = table.contract().commit_timeout;
+        let (limit, setting) = PATIENCE
+            .try_with(|patience| patience.of_a_commit(limit))
+            .unwrap_or_else(|_| Patience::<Instant>::new(None).of_a_commit(limit));
         Self {
             started: Instant::now(),
-            limit: table.contract().commit_timeout,
+            limit,
+            setting,
             made: 1,
             before: 0,
             queued: Duration::ZERO,
@@ -350,7 +391,7 @@ impl Attempts {
     /// Another writer committed the version after `base` first: the newest version (`newest`, if a check found one, or a
     /// newer one), to try again on after a wait, or an error if the time is up.
     async fn lost(&mut self, base: &Table, newest: Option<VersionId>) -> Result<Table> {
-        if self.started.elapsed() >= self.limit {
+        if patience_is_over() || self.started.elapsed() >= self.limit {
             return Err(self.gave_up(base.name()));
         }
         self.made += 1;
@@ -360,7 +401,7 @@ impl Attempts {
 
     /// The error of a commit to the table `name` whose time is up.
     fn gave_up(&self, name: &TableName) -> Error {
-        let (why, queued) = (others_first(name, self.started.elapsed()), self.queued.as_secs_f64());
+        let (why, queued) = (others_first(name, self.started.elapsed(), self.setting), self.queued.as_secs_f64());
         Error::Conflict(if queued < 1.0 {
             why
         } else {

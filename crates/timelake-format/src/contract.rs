@@ -281,6 +281,9 @@ pub struct Contract {
     pub version_check_interval: Duration,
     /// How long a commit keeps trying while other writers commit first.
     pub commit_timeout: Duration,
+    /// How long the maintenance after an append goes on once another writer has committed first (`None`: as long as
+    /// `commit_timeout`, for each of its commits).
+    pub inline_commit_timeout: Option<Duration>,
     /// Rows per Parquet data page in the files written (`None`: the writer's default).
     pub data_page_rows: Option<usize>,
     /// How data files encode float columns.
@@ -308,6 +311,7 @@ impl Contract {
     const DEFAULT_ROLLUP_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
     const DEFAULT_VERSION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
     const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_mins(1);
+    const DEFAULT_INLINE_COMMIT_TIMEOUT: Duration = Duration::from_secs(2);
 
     /// Reads the contract from Iceberg table properties, with defaults for what isn't set.
     pub fn from_properties(properties: &HashMap<String, String>) -> Result<Self> {
@@ -368,6 +372,8 @@ impl Contract {
                 .duration(property::VERSION_CHECK_INTERVAL)?
                 .unwrap_or(Self::DEFAULT_VERSION_CHECK_INTERVAL),
             commit_timeout: p.duration(property::COMMIT_TIMEOUT)?.unwrap_or(Self::DEFAULT_COMMIT_TIMEOUT),
+            inline_commit_timeout: p
+                .duration_or_off(property::INLINE_COMMIT_TIMEOUT, Self::DEFAULT_INLINE_COMMIT_TIMEOUT)?,
             data_page_rows: p
                 .get(property::DATA_PAGE_ROWS)
                 .map(|_| p.positive(property::DATA_PAGE_ROWS, 1))

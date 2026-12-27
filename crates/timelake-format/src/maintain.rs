@@ -23,7 +23,9 @@ use crate::append::PartitionFiles;
 use crate::batch_ids::{Committed, IdFiles, Leaving, Limits, Lost, NextRecord, Sources};
 use crate::bounds::{self, Bound};
 use crate::changed_rows::{ChangedRows, OldRows, changed_times};
-use crate::commit::{Attempts, Change, MAX_ATTEMPTS, Published, commit, find, publish, reload, still_there};
+use crate::commit::{
+    Attempts, Change, MAX_ATTEMPTS, Patience, Published, commit_within, find, publish, reload, since, still_there,
+};
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
 use crate::iceberg::{
@@ -82,16 +84,16 @@ pub(crate) async fn maintain_this<H: Host>(
 ) -> WriteResult<(TableState, MaintainReport)> {
     let started = host.now_ms();
     let mut report = MaintainReport::default();
-    let mut table = table;
+    let (mut table, patience) = (table, Patience::new(opts.commit_timeout));
     // Boxed, or the future of every caller has the size of the largest.
     if opts.retention {
-        table = Box::pin(retention(host, table, opts, &mut report)).await?;
+        table = Box::pin(retention(host, table, (opts, &patience), &mut report)).await?;
     }
     if opts.compact {
-        table = Box::pin(compact(host, table, opts, &mut report)).await?;
+        table = Box::pin(compact(host, table, (opts, &patience), &mut report)).await?;
     }
     if opts.expire {
-        table = Box::pin(expire(host, table, &mut report)).await?;
+        table = Box::pin(expire(host, table, &patience, &mut report)).await?;
     }
     report.duration = Duration::from_millis(u64::try_from(host.now_ms().saturating_sub(started)).unwrap_or(0));
     Ok((table, report))
@@ -101,7 +103,7 @@ pub(crate) async fn maintain_this<H: Host>(
 async fn retention<H: Host>(
     host: &H,
     mut table: TableState,
-    opts: &MaintainOptions,
+    (opts, patience): (&MaintainOptions, &Patience<i64>),
     report: &mut MaintainReport,
 ) -> WriteResult<TableState> {
     let looked = past_retention(host, &mut table).await;
@@ -131,7 +133,7 @@ async fn retention<H: Host>(
         let files_dropped = removed.len();
         let rows_dropped = removed.iter().map(|e| e.file.record_count).sum::<u64>();
         let change = Change::Delete { removed, lvi_cutoff: Some(kept_from), dropped_before };
-        match commit(host, newest.clone(), &change, &HashMap::<String, String>::new()).await {
+        match commit_within(host, newest.clone(), &change, &HashMap::<String, String>::new(), patience).await {
             Ok((mut table, _)) => {
                 table.write_pointers(host).await;
                 report.partitions_dropped += partitions;
@@ -140,24 +142,28 @@ async fn retention<H: Host>(
                 report.rollup_rows_skipped += rows_rollups_lack(host, &table, change.removed()).await;
                 return Ok(table);
             }
-            Err(e) => newest = after_lost_race(host, &newest, Some(change.removed()), plans, e).await?,
+            Err(e) => newest = after_lost_race(host, &newest, Some(change.removed()), (plans, patience), e).await?,
         }
         plans += 1;
     }
 }
 
 /// The newest version of `table`, to plan a step again that failed with `error`, because another process has removed
-/// some of its `files` from the table since. The error itself if that isn't why, or if it was plan [`MAX_PLANS`].
+/// some of its `files` from the table since. The error itself if that isn't why, or if it was plan [`MAX_PLANS`],
+/// or if the `patience` of the run is over.
 /// `files` is `None` if the list of them can't be read any more: then there has to be a newer version. If the table was
 /// dropped, the error says that instead, whether or not there is another one with its name.
 async fn after_lost_race<H: Host>(
     host: &H,
     table: &TableState,
     files: Option<&[Entry]>,
-    plan: usize,
+    (plan, patience): (usize, &Patience<i64>),
     error: WriteError,
 ) -> WriteResult<TableState> {
-    if plan >= MAX_PLANS || matches!(error, WriteError::CommitUnknown(_)) {
+    if plan >= MAX_PLANS
+        || matches!(error, WriteError::CommitUnknown(_))
+        || patience.is_over(host.now_ms(), |then| since(host, then))
+    {
         return Err(error);
     }
     let mut newest = match reload(host, table).await {
@@ -209,7 +215,7 @@ async fn rows_rollups_lack<H: Host>(host: &H, table: &TableState, dropped: &[Ent
 async fn compact<H: Host>(
     host: &H,
     table: TableState,
-    opts: &MaintainOptions,
+    (opts, patience): (&MaintainOptions, &Patience<i64>),
     report: &mut MaintainReport,
 ) -> WriteResult<TableState> {
     // `given` is the version to go on with while `base` is a newer one of others: the one given, or the one this run
@@ -223,7 +229,7 @@ async fn compact<H: Host>(
         // They also tell the order of files if a name of a key column has moved.
         read_footers |= !base.columns()?.never_changed() || (base.contract.key_names_moved && !opts.tiered);
         let mut attempt = Attempt { files: None, partitions: partitions.clone(), report: report.clone() };
-        let (merged, matched) = match attempt.run(host, &mut base, opts, read_footers).await {
+        let (merged, matched) = match attempt.run(host, &mut base, (opts, patience), read_footers).await {
             Ok(result) => result,
             Err(e) => {
                 let files = match attempt.files {
@@ -231,7 +237,7 @@ async fn compact<H: Host>(
                     // Planning failed: perhaps on a footer, of any live file, or on the list of them.
                     None => base.live_files(host).await.ok().map(<[Entry]>::to_vec),
                 };
-                let newest = after_lost_race(host, &base, files.as_deref(), plans, e).await?;
+                let newest = after_lost_race(host, &base, files.as_deref(), (plans, patience), e).await?;
                 given.get_or_insert(std::mem::replace(&mut base, newest));
                 // The limit is for all plans together.
                 report.bytes_rewritten = attempt.report.bytes_rewritten;
@@ -270,7 +276,7 @@ impl Attempt {
         &mut self,
         host: &H,
         base: &mut TableState,
-        opts: &MaintainOptions,
+        (opts, patience): (&MaintainOptions, &Patience<i64>),
         read_footers: bool,
     ) -> WriteResult<(Option<TableState>, bool)> {
         let lost = self.report.bytes_rewritten;
@@ -288,76 +294,76 @@ impl Attempt {
             return Ok((None, true));
         }
         // On the heap: the futures of all callers would have its size.
-        let merge = Box::pin(merge_groups(host, base.clone(), plan.groups, &mut self.partitions, &mut self.report));
-        let (merged, unmatched) = merge.await?;
+        let (merged, unmatched) = Box::pin(self.merge_groups(host, base.clone(), plan.groups, patience)).await?;
         self.report.partitions_compacted = self.partitions.len();
         let matched = unmatched.is_empty();
         self.report.files_unmatched.extend(unmatched);
         Ok((merged, matched))
     }
-}
 
-/// Merges the files of each group and commits the result, if there is any. Also returns the paths of files whose
-/// columns can't be matched with the table's: their groups stay as they are.
-async fn merge_groups<H: Host>(
-    host: &H,
-    mut table: TableState,
-    groups: Vec<MergeGroup>,
-    partitions: &mut HashSet<Option<i32>>,
-    report: &mut MaintainReport,
-) -> WriteResult<(Option<TableState>, Vec<String>)> {
-    let files = table.live_files(host).await?.to_vec();
-    let (mut removed, mut added, mut sequence_numbers, mut written) = (vec![], vec![], vec![], vec![]);
-    let (mut outcome, mut unmatched) = (Ok(()), vec![]);
-    for group in groups {
-        let files: Vec<Entry> = group.files.iter().map(|&i| files[i].clone()).collect();
-        // The files are a run in commit order; the new files take the run's place in that order.
-        let sequence_number = files.iter().map(|f| f.sequence_number).max().unwrap_or_default();
-        match rewrite(host, &table, group.partition, &files, report).await {
-            Ok(Rewrite::Unmatched(paths)) => unmatched.extend(paths),
-            Ok(Rewrite::Done(out)) => {
-                partitions.insert(group.partition);
-                for (file, footer) in out {
-                    written.push((file.path.clone(), footer));
-                    sequence_numbers.push(sequence_number);
-                    added.push(file);
+    /// Merges the files of each group and commits the result, if there is any. Also returns the paths of files whose
+    /// columns can't be matched with the table's: their groups stay as they are.
+    async fn merge_groups<H: Host>(
+        &mut self,
+        host: &H,
+        mut table: TableState,
+        groups: Vec<MergeGroup>,
+        patience: &Patience<i64>,
+    ) -> WriteResult<(Option<TableState>, Vec<String>)> {
+        let Self { partitions, report, .. } = self;
+        let files = table.live_files(host).await?.to_vec();
+        let (mut removed, mut added, mut sequence_numbers, mut written) = (vec![], vec![], vec![], vec![]);
+        let (mut outcome, mut unmatched) = (Ok(()), vec![]);
+        for group in groups {
+            let files: Vec<Entry> = group.files.iter().map(|&i| files[i].clone()).collect();
+            // The files are a run in commit order; the new files take the run's place in that order.
+            let sequence_number = files.iter().map(|f| f.sequence_number).max().unwrap_or_default();
+            match rewrite(host, &table, group.partition, &files, report).await {
+                Ok(Rewrite::Unmatched(paths)) => unmatched.extend(paths),
+                Ok(Rewrite::Done(out)) => {
+                    partitions.insert(group.partition);
+                    for (file, footer) in out {
+                        written.push((file.path.clone(), footer));
+                        sequence_numbers.push(sequence_number);
+                        added.push(file);
+                    }
+                    removed.extend(files);
                 }
-                removed.extend(files);
+                Err(e) => {
+                    // At most, but the limit of a run may count too much, not too little.
+                    let bytes = files.iter().map(|e| e.file.file_size).sum();
+                    report.bytes_rewritten = report.bytes_rewritten.saturating_add(bytes);
+                    outcome = Err(e);
+                    break;
+                }
+            }
+        }
+        if outcome.is_ok() && removed.is_empty() {
+            return Ok((None, unmatched));
+        }
+        report.files_written += added.len();
+        let paths: Vec<String> = written.iter().map(|(p, _)| p.clone()).collect();
+        let committed = match outcome {
+            Ok(()) => {
+                let change = Change::Replace { removed, added, sequence_numbers };
+                let more = report.more_to_compact.then(|| (summary::MORE_TO_COMPACT.to_string(), "true".to_string()));
+                commit_within(host, table, &change, &more.into_iter().collect::<HashMap<_, _>>(), patience).await
+            }
+            Err(e) => Err(e),
+        };
+        match committed {
+            Ok((mut table, _)) => {
+                table.footers.extend(written);
+                table.write_pointers(host).await;
+                Ok((Some(table), unmatched))
             }
             Err(e) => {
-                // At most, but the limit of a run may count too much, not too little.
-                let bytes = files.iter().map(|e| e.file.file_size).sum();
-                report.bytes_rewritten = report.bytes_rewritten.saturating_add(bytes);
-                outcome = Err(e);
-                break;
+                // Unreferenced, unless the commit's outcome is unknown: a failed cleanup only wastes space.
+                if !matches!(e, WriteError::CommitUnknown(_)) {
+                    let _ = host.delete(&paths).await;
+                }
+                Err(e)
             }
-        }
-    }
-    if outcome.is_ok() && removed.is_empty() {
-        return Ok((None, unmatched));
-    }
-    report.files_written += added.len();
-    let paths: Vec<String> = written.iter().map(|(p, _)| p.clone()).collect();
-    let committed = match outcome {
-        Ok(()) => {
-            let change = Change::Replace { removed, added, sequence_numbers };
-            let more = report.more_to_compact.then(|| (summary::MORE_TO_COMPACT.to_string(), "true".to_string()));
-            commit(host, table, &change, &more.into_iter().collect::<HashMap<_, _>>()).await
-        }
-        Err(e) => Err(e),
-    };
-    match committed {
-        Ok((mut table, _)) => {
-            table.footers.extend(written);
-            table.write_pointers(host).await;
-            Ok((Some(table), unmatched))
-        }
-        Err(e) => {
-            // Unreferenced, unless the commit's outcome is unknown: a failed cleanup only wastes space.
-            if !matches!(e, WriteError::CommitUnknown(_)) {
-                let _ = host.delete(&paths).await;
-            }
-            Err(e)
         }
     }
 }
@@ -723,13 +729,18 @@ async fn read_footer<H: Host>(host: &H, path: &str, size: u64) -> WriteResult<Ar
 
 /// Expires old snapshots and deletes the files only they referenced. What it deletes, now or in a
 /// later run, is on a list before the version without the snapshots is published ([`RunLists`]).
-async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainReport) -> WriteResult<TableState> {
+async fn expire<H: Host>(
+    host: &H,
+    table: TableState,
+    patience: &Patience<i64>,
+    report: &mut MaintainReport,
+) -> WriteResult<TableState> {
     let mut table = table;
     let lists = RunLists::new(&table.location, &table.id().table_uuid);
     let manifests = Manifests { times: FileTimes::of(&table), ..Manifests::default() };
     let mut run = ExpiryRun { lists, manifests };
     // Built again on the newer version when another writer publishes first, as a commit is.
-    let mut attempts = Attempts::new(host, &table);
+    let mut attempts = Attempts::new(host, &table, patience);
     loop {
         match publish_expiry(host, &table, &mut run).await? {
             Expiry::Nothing => {

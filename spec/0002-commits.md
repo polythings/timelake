@@ -321,10 +321,14 @@ gave up had only been unlucky ten times, and its caller had to send the rows aga
 - A process with a time limit of its own, such as a serverless function, needs a value well below that. If the process is
   stopped first, its files stay behind.
 - It holds for every commit: appends, each step of maintenance, rollup refreshes, changes of settings and columns, and
-  the writer for JavaScript runtimes. The maintenance in an append makes commits of its own, which count from their own
-  start. None of them gives up earlier. A merge whose files another writer has replaced ends at the next attempt anyway,
-  and one that is still of use would throw away the files it has written. In the simulation above, a merge needed 2
-  attempts on average, and a minute is enough for about a hundred.
+  the writer for JavaScript runtimes. In the simulation above, a merge needed 2 attempts on average, and a minute is
+  enough for about a hundred.
+- **The maintenance in an append gives up sooner** (2026-12-26, setting `inline-commit-timeout`, 2 seconds): that long
+  after the first commit it lost, for all its steps together. Once a commit is given up, the other steps don't begin.
+  Beside a writer that commits without a pause, a merge can lose every time: its attempt takes longer than the other's
+  commit. Before, a live append waited a minute for it ([#707](https://github.com/polythings/timelake/issues/707)), with
+  its own rows long committed. What is left undone is still due for the next appends. A merge that gives up throws away
+  the files it has written. The time before the first lost commit doesn't count: reading and merging files, and computing the buckets of a rollup.
 - Dropping a table, and the reads that start over because another process changed what they read, still try ten times.
 - Why a time and not a number of attempts: [decision 12](decisions/0012-commit-timeout.md).
 - Measured on S3 with 8 and 16 writers, each in a process of its own: a wait that doesn't grow (5 to 50 ms, or 0 to 250),
@@ -647,5 +651,6 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   own.
 - 2026-12-26: the version hint is written only if it is unchanged, so it never goes back to an older version (#588).
 - 2026-12-26: a commit can wait for its version hint and head (`timelake_background_writes=off`), for AWS Lambda.
+- 2026-12-26: the maintenance after an append gives up 2 seconds after its first lost commit (`inline-commit-timeout`).
 - 2026-12-26: nothing is added for many processes that append to one table (#592).
 - 2026-12-26: a writer that loses to a REST catalog asks it to wait (`timelake_commit_requests`).

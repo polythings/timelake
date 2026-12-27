@@ -45,7 +45,7 @@ use timelake_format::{Chunk, Contract, duration_micros};
 
 use crate::TableName;
 use crate::alter::{update_properties, with_properties};
-use crate::commit::{back_off, gave_up, publish_retrying, rebase};
+use crate::commit::{back_off, gave_up, gave_up_maintaining, publish_retrying, rebase};
 use crate::error::{Error, Result};
 use crate::info::RollupInfo;
 use crate::lake::Lake;
@@ -627,6 +627,10 @@ pub(crate) async fn refresh_all(raw: &Table, opts: &MaintainOptions, expired: &[
             // Dropped meanwhile.
             Err(Error::NotFound(_)) if matches!(listed(&raw, raw.lake().load(&name).await), Ok(None)) => {}
             Err(e) => done.failed.push((name, e)),
+        }
+        if gave_up_maintaining() {
+            // The others are due again after the next append.
+            break;
         }
     }
     done

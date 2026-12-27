@@ -735,7 +735,19 @@ pub static SETTINGS: &[Setting] = &[
                       by then is finished. If it loses as well, the commit fails with a conflict, and nothing is \
                       committed. `0s` makes one attempt. A writer that something else stops after a time, such as a \
                       serverless function, needs a value well below that time. The maintenance in an append makes \
-                      commits of its own, each with this time.",
+                      commits of its own, and gives up sooner: see `inline-commit-timeout`.",
+    },
+    Setting {
+        name: "inline-commit-timeout",
+        kind: Kind::DurationOrOff,
+        default: DefaultValue::Value("2s"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "How long inline maintenance goes on once another writer has committed first: refreshes, retention, \
+                      compaction, and expiry together. An attempt under way by then is finished. What it hasn't done is \
+                      left to the maintenance of the next appends, and the append's result has the error. The rows of the \
+                      append are committed before all this. `off` gives each of these commits the whole \
+                      `commit-timeout`.",
     },
     Setting {
         name: "rollups",
@@ -950,6 +962,7 @@ mod tests {
             property::ROLLUP_REFRESH_INTERVAL,
             property::VERSION_CHECK_INTERVAL,
             property::COMMIT_TIMEOUT,
+            property::INLINE_COMMIT_TIMEOUT,
             property::DATA_PAGE_ROWS,
             property::FLOAT_ENCODING,
             property::MEMORY_LIMIT,
@@ -960,7 +973,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 54, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 55, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

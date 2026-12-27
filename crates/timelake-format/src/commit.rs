@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Display};
 use std::hash::BuildHasher;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
@@ -65,10 +65,38 @@ pub fn backoff_millis(attempt: usize, random: u64) -> u64 {
     (lo + random % (hi - lo)) * u64::try_from(attempt.min(10)).unwrap_or(10)
 }
 
-/// The text of the error of a writer of `table` that gave up after it had `waited` (`commit-timeout`).
-pub fn others_first(table: impl Display, waited: Duration) -> String {
+/// The text of the error of a writer of `table` that gave up after it had `waited`, as `setting` says.
+pub fn others_first(table: impl Display, waited: Duration, setting: &str) -> String {
     let waited = waited.as_secs_f64();
-    format!("{table}: nothing was committed, as other writers kept committing first for {waited:.1} s (commit-timeout)")
+    format!("{table}: nothing was committed, as other writers kept committing first for {waited:.1} s ({setting})")
+}
+
+/// How long a run of maintenance goes on once another writer has committed first: all its steps together, from the
+/// first time. `I` is a point in time of the writer.
+#[derive(Debug)]
+pub struct Patience<I> {
+    limit: Option<Duration>,
+    first_lost: OnceLock<I>,
+}
+
+impl<I: Copy> Patience<I> {
+    /// `None` leaves each commit the table's `commit-timeout`.
+    pub fn new(limit: Option<Duration>) -> Self {
+        Self { limit, first_lost: OnceLock::new() }
+    }
+
+    /// Whether a commit that has just been lost, `now`, is the last one. `since` tells how long ago a time is.
+    pub fn is_over(&self, now: I, since: impl Fn(I) -> Duration) -> bool {
+        self.limit.is_some_and(|limit| since(*self.first_lost.get_or_init(|| now)) >= limit)
+    }
+
+    /// How long one commit goes on at most, on a table with this `commit-timeout`, and the setting that says so.
+    pub fn of_a_commit(&self, commit_timeout: Duration) -> (Duration, &'static str) {
+        match self.limit {
+            Some(limit) if limit < commit_timeout => (limit, "inline-commit-timeout"),
+            _ => (commit_timeout, "commit-timeout"),
+        }
+    }
 }
 
 /// What a commit changes. `D` is the writer's data file type, `E` its manifest entry type.
@@ -532,9 +560,21 @@ pub async fn commit<H: Host, S: BuildHasher>(
     change: &Change<DataFile, Entry>,
     props: &HashMap<String, String, S>,
 ) -> WriteResult<(TableState, CommitInfo)> {
+    commit_within(host, base, change, props, &Patience::new(None)).await
+}
+
+/// [`commit`], as a step of a run of maintenance that has this `patience`.
+pub(crate) async fn commit_within<H: Host, S: BuildHasher>(
+    host: &H,
+    base: TableState,
+    change: &Change<DataFile, Entry>,
+    props: &HashMap<String, String, S>,
+    patience: &Patience<i64>,
+) -> WriteResult<(TableState, CommitInfo)> {
     let mut written = vec![];
+    let attempts = Attempts::new(host, &base, patience);
     // On the heap, or the future of every append and every merge has its size.
-    let result = Box::pin(commit_written(host, base, change, props, &mut written)).await;
+    let result = Box::pin(commit_written(host, base, (change, props), attempts, &mut written)).await;
     // Of a commit that is in the table, the manifests stay that its last attempt has used.
     let unused = match &result {
         Err(WriteError::CommitUnknown(_)) => return result,
@@ -561,12 +601,11 @@ async fn delete_unused<H: Host>(host: &H, uris: &[String]) {
 async fn commit_written<H: Host, S: BuildHasher>(
     host: &H,
     base: TableState,
-    change: &Change<DataFile, Entry>,
-    props: &HashMap<String, String, S>,
+    (change, props): (&Change<DataFile, Entry>, &HashMap<String, String, S>),
+    mut attempts: Attempts<'_>,
     written: &mut Vec<String>,
 ) -> WriteResult<(TableState, CommitInfo)> {
     let (mut base, mut kept, mut looked) = (base, Kept::default(), false);
-    let mut attempts = Attempts::new(host, &base);
     loop {
         // A second guard against rows that are written twice. `after_refusal` finds such a commit first, so no test gets
         // here.
@@ -618,16 +657,21 @@ async fn commit_written<H: Host, S: BuildHasher>(
     }
 }
 
-/// The attempts to commit one change, as many as the table's `commit-timeout` allows.
-pub(crate) struct Attempts {
+/// The attempts to commit one change, as many as the table's `commit-timeout` allows, or the patience of the run that it
+/// is a step of.
+pub(crate) struct Attempts<'a> {
     started_ms: i64,
+    patience: &'a Patience<i64>,
     limit: Duration,
+    /// The setting that `limit` is from.
+    setting: &'static str,
     made: usize,
 }
 
-impl Attempts {
-    pub(crate) fn new<H: Host>(host: &H, table: &TableState) -> Self {
-        Self { started_ms: host.now_ms(), limit: table.contract.commit_timeout, made: 1 }
+impl<'a> Attempts<'a> {
+    pub(crate) fn new<H: Host>(host: &H, table: &TableState, patience: &'a Patience<i64>) -> Self {
+        let (limit, setting) = patience.of_a_commit(table.contract.commit_timeout);
+        Self { started_ms: host.now_ms(), patience, limit, setting, made: 1 }
     }
 
     /// How the commit went that made `table` the newest version, or found that it is in it.
@@ -658,20 +702,25 @@ impl Attempts {
     }
 
     fn elapsed<H: Host>(&self, host: &H) -> Duration {
-        Duration::from_millis(u64::try_from(host.now_ms().saturating_sub(self.started_ms)).unwrap_or(0))
+        since(host, self.started_ms)
     }
 
     /// Another writer committed the version after `base` first: the newest version, to try again on after a wait, or an
     /// error if the time is up.
     pub(crate) async fn lost<H: Host>(&mut self, host: &H, base: &TableState) -> WriteResult<TableState> {
         let waited = self.elapsed(host);
-        if waited >= self.limit {
-            return Err(WriteError::Conflict(others_first(&base.location, waited)));
+        if self.patience.is_over(host.now_ms(), |then| since(host, then)) || waited >= self.limit {
+            return Err(WriteError::Conflict(others_first(&base.location, waited, self.setting)));
         }
         self.made += 1;
         host.sleep_ms(backoff_millis(self.made, host.random_u64())).await;
         reload(host, base).await
     }
+}
+
+/// How long ago `then` was, a time of `host` in ms.
+pub(crate) fn since<H: Host>(host: &H, then: i64) -> Duration {
+    Duration::from_millis(u64::try_from(host.now_ms().saturating_sub(then)).unwrap_or(0))
 }
 
 /// The newest version of the table `base` is a version of. An error if the table was dropped, or
@@ -826,7 +875,7 @@ async fn after_refusal<H: Host>(
     host: &H,
     base: &TableState,
     new: NewVersion,
-    attempts: &mut Attempts,
+    attempts: &mut Attempts<'_>,
 ) -> WriteResult<Refusal> {
     let (uri, snapshot) = (metadata_uri(&base.location, new.id.version), new.snapshot);
     let unknown = |e: WriteError| WriteError::CommitUnknown(format!("{uri}: {e}"));

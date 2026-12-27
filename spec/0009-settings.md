@@ -45,6 +45,7 @@ A setting declares which levels it allows: the time column and series key only a
 | `latest-by` | a column (`_ingest_ts`) | table | Which copy of a row is the latest write ([spec 10](0010-supplemental-timestamps.md), proposed) |
 | `as_of_inserted` | a timestamp, or none | session | Leave out rows inserted after it, before dedup ([spec 10](0010-supplemental-timestamps.md), proposed) |
 | `compact-cold-after` | a duration, or off (1h) | table, call | Full compaction of partitions whose time range has ended ([spec 12](0012-late-data-and-dedup.md)) |
+| `inline-commit-timeout` | a duration, or off (2s) | table | How long the maintenance after an append goes on once another writer has committed first ([spec 2](0002-commits.md)), built |
 | `version-check-interval` | a duration (1s) | table, session | How long the reader uses a table version without checking for a newer one ([spec 7](0007-table-head.md)), built |
 | `data-page-rows` | a count (20,000; 8,192 when written from WebAssembly) | table | Rows per Parquet data page ([spec 13](0013-wasm-writes.md)), built |
 
