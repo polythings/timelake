@@ -138,13 +138,15 @@ async fn an_append_goes_on_top_of_what_came_before_it() {
 /// that is told to its client only.
 #[tokio::test]
 async fn appends_that_wait_are_committed_together() {
-    let (_, store, client) = setup().await;
+    let (table, store, client) = setup().await;
     let bodies = made_now(&store, &client, 0..8).await;
     // Another attempt of a commit, which has written its files once more.
-    let mut wrong = made_now(&store, &client, [100]).await.remove(0);
-    for (update, id) in [(0, "/snapshot/snapshot-id"), (1, "/snapshot-id")] {
-        *wrong["updates"][update].pointer_mut(id).unwrap() = bodies[1]["updates"][update].pointer(id).unwrap().clone();
-    }
+    let mut wrong = bodies[1].clone();
+    let snapshot = &mut wrong["updates"][0]["snapshot"];
+    let (lake, metadata, id) = (table.lake(), table.metadata(), snapshot["snapshot-id"].as_i64().unwrap());
+    let file = foreign::data_file(lake, metadata, &[(100, 1, 1.0)], Writes::Data).await;
+    let manifest = foreign::manifest(lake, metadata, id, file, Writes::Data).await;
+    foreign::list(lake, metadata, snapshot, vec![manifest]).await;
     let before = store.commits();
     let mut held = store.hold();
     let first = commit(&client, &bodies[0]);

@@ -471,6 +471,7 @@ def systems() -> dict[str, type[System]]:
         DuckLakeSqlite,
         DuckLakeSqliteFiles,
     )
+    from timebench.systems.hudi import Hudi
     from timebench.systems.iceberg import Iceberg, S3Tables
     from timebench.systems.influxdb3 import InfluxDB3
     from timebench.systems.lance import Lance
@@ -494,6 +495,7 @@ def systems() -> dict[str, type[System]]:
             DuckLakeSqlite,
             DuckLakeSqliteFiles,
             DuckLakePostgres,
+            Hudi,
             Paimon,
             DuckLakePostgresFiles,
             Lance,

@@ -39,6 +39,7 @@ def test_no_case_loads_a_reading_twice() -> None:
             for s in part.sensors
             for d in range(part.days)
         ]
+        assert days or case.creates, name
         assert len(days) == len(set(days)), name
     assert len(backfill.cases(shape, 45)["many-batches"].slices) == 45
 
@@ -72,8 +73,9 @@ def test_rows_written_again_are_split_by_cause() -> None:
     assert backfill.split(330, 10, 100) == {"total": 330, "loaded": 10, "beside": 100, "repeated": 220}
 
 
-def test_a_load_reaches_the_rollups(tmp_path: Path) -> None:
-    setup = Setup(str(tmp_path / "lake"), SMALL, way="deferred")
+@pytest.mark.parametrize("way", ["deferred", "staged"])
+def test_a_load_reaches_the_rollups(tmp_path: Path, way: str) -> None:
+    setup = Setup(str(tmp_path / "lake"), SMALL, way=way)
     assert set(backfill.prepare(setup)) == {"rows", *backfill.ROLLUPS}
     case = Case((Slice(("m0000-new",), 0, 3, (0, 1)),))
     out = backfill.in_process(backfill.run_case, setup, case)

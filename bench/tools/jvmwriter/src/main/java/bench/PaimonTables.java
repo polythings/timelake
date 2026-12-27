@@ -30,6 +30,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.disk.IOManager;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.operation.BaseAppendFileStoreWrite;
 import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.options.Options;
@@ -40,6 +41,8 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.StreamTableCommit;
 import org.apache.paimon.table.sink.StreamTableWrite;
 import org.apache.paimon.table.sink.StreamWriteBuilder;
+import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 
@@ -240,6 +243,17 @@ final class PaimonTables implements Tables {
                 to.table.newExpireSnapshots().config(one).expire();
             }
         }
+    }
+
+    @Override
+    public long currentBytes() throws Exception {
+        long bytes = 0;
+        for (String name : catalog.listTables("bench")) {
+            for (Split split : of(name).table.copyWithLatestSchema().newReadBuilder().newScan().plan().splits()) {
+                bytes += ((DataSplit) split).dataFiles().stream().mapToLong(DataFileMeta::fileSize).sum();
+            }
+        }
+        return bytes;
     }
 
     /** Merges the small files of a table without buckets, as {@code CALL sys.compact} does. */

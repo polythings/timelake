@@ -17,7 +17,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypedDict
 
 import numpy as np
 import pyarrow as pa
@@ -53,6 +53,7 @@ SCHEMA = pa.schema(
         ("value", pa.float64()),
     ]
 )
+OnConflict = Literal["existing", "loaded"]
 STORE = "aws-s3"
 """Whose prices requests cost."""
 
@@ -85,11 +86,13 @@ class Slice:
     first: int
     days: int
     sensors: tuple[int, ...] = tuple(range(SENSORS))
+    offset: int = 0
+    """Seconds after the table's own readings."""
 
     def table(self, shape: Shape) -> pa.Table:
         """The rows in the order of time, as a system exports them."""
         steps = np.arange(self.days * shape.per_day, dtype=np.int64)
-        times = START + self.first * DAY + steps * shape.step
+        times = START + self.first * DAY + steps * shape.step + self.offset
         series = len(self.machines) * len(self.sensors)
         seed = "/".join((*self.machines, str(self.first), str(self.sensors[0]))).encode()
         rng = np.random.default_rng(list(seed))
@@ -131,6 +134,8 @@ def cases(shape: Shape, batches: int) -> dict[str, Case]:
         "machine": Case((Slice(("m0010-new",), 0, shape.days),)),
         "machine-by-month": Case(tuple(Slice(("m0011-new",), *month) for month in months)),
         "one-sensor": Case((Slice(("m0012-new",), 0, shape.days, (0,)),)),
+        "between-readings": Case((Slice(shape.names[-1:], 0, shape.days, offset=shape.step // 2),)),
+        "same-readings": Case((Slice(shape.names[:1], 0, shape.days),)),
         "all-for-a-month": Case((Slice(shape.names, -30, 30),)),
         "many-batches": Case(tuple(many[i] for i in order)),
         "level-from-rollup": Case(creates="6 hours"),
@@ -147,7 +152,8 @@ class Setup:
     shape: Shape
     way: str = "inline"
     """``inline``: appends do their maintenance, as by default. ``deferred``: they do none, and the end does all.
-    ``once``: as ``deferred``, with all slices in one append."""
+    ``once``: as ``deferred``, with all slices in one append.
+    ``staged``: the slices are parts of one load, which is published once."""
     pace: float = 1
     """Seconds between live appends."""
     settings: dict[str, str] = field(default_factory=dict)
@@ -156,6 +162,8 @@ class Setup:
     """The rollups' ``refresh_interval``: how often the maintenance of an append refreshes them, or ``off``."""
     live_maintains: bool = True
     """Whether the live appends do maintenance."""
+    on_conflict: OnConflict = "existing"
+    """With ``staged``: which row counts if the table has one with the same series and time."""
 
 
 class Phase(TypedDict, total=False):
@@ -175,6 +183,10 @@ class Phase(TypedDict, total=False):
     rollup_rows: int
     slowest_append_s: float
     conflict: str
+    publish_s: float
+    """From the last part to the commit that shows the rows."""
+    rollups_s: float
+    """The refresh of the rollups after that commit."""
 
 
 class Meter:
@@ -289,6 +301,29 @@ def load(table: timelake.Table, case: Case, shape: Shape, *, maintain: bool, onc
     }
 
 
+def stage(table: timelake.Table, case: Case, shape: Shape, on_conflict: OnConflict) -> Phase:
+    """Loads the case's slices as the parts of one load, whose last step refreshes the rollups."""
+    load = table.load(f"{case.slices[0].machines[0]}-{case.slices[0].first}", on_conflict)
+    seconds = []
+    for i, part in enumerate(case.slices):
+        rows = part.table(shape)
+        started = time.monotonic()
+        load.add(str(i), rows)
+        seconds.append(time.monotonic() - started)
+    started = time.monotonic()
+    done = load.publish()
+    publish = time.monotonic() - started
+    commit = done["commit_ms"] / 1000
+    return {
+        "seconds": sum(seconds) + publish,
+        "slowest_append_s": round(max(seconds), 3),
+        "publish_s": round(commit, 3),
+        "rollups_s": round(publish - commit, 3),
+        "rows": done["rows"],
+        "rollup_rows": done["maintenance"]["rollup_rows"],
+    }
+
+
 def refresh(lake: timelake.Lake) -> Phase:
     """Brings the rollups up to date, the narrowest first."""
     done = [lake.sql(f"REFRESH MATERIALIZED ROLLUP {name}") for name in ROLLUPS]
@@ -336,14 +371,18 @@ def ask(root: str, shape: Shape, machine: str, results: Queue[Any]) -> None:
 
 
 def check(root: str, case: Case) -> dict[str, int]:
-    """Counts the readings of the loaded machines in the table and in each rollup, which have to be the same."""
+    """Counts the readings of the loaded machines in the table and in each rollup, which have to be the same.
+
+    Live appends go on meanwhile, with later readings: those don't count.
+    """
     lake = open_lake(root)
+    end = START + max(s.first + s.days for s in case.slices) * DAY
     machines = sorted({m for s in case.slices for m in s.machines})
     of = f"machine IN ({', '.join(repr(m) for m in machines)})"
 
     def count(what: str, table: str, time_column: str) -> int:
-        before = f" AND {time_column} < to_timestamp({START})" if case.slices[0].first < 0 else ""
-        return lake.sql(f"SELECT {what} AS n FROM {table} WHERE {of}{before}")["n"][0].as_py()
+        before = f"{time_column} < to_timestamp({end})"
+        return lake.sql(f"SELECT {what} AS n FROM {table} WHERE {of} AND {before}")["n"][0].as_py()
 
     return {TABLE: count("count(*)", TABLE, "time")} | {name: count("sum(n)", name, "bucket") for name in ROLLUPS}
 
@@ -382,7 +421,10 @@ def run_case(setup: Setup, case: Case, results: Queue[Any]) -> None:
     machine = case.slices[0].machines[0]
     neighbours = rows_beside(table, case)
     asked = {}
-    meter.phase("load", lambda: load(table, case, shape, maintain=setup.way == "inline", once=setup.way == "once"))
+    if setup.way == "staged":
+        meter.phase("load", lambda: stage(table, case, shape, setup.on_conflict))
+    else:
+        meter.phase("load", lambda: load(table, case, shape, maintain=setup.way == "inline", once=setup.way == "once"))
     asked["loaded"] = in_process(ask, root, shape, machine)
     meter.phase("refresh", lambda: refresh(lake))
     asked["refreshed"] = in_process(ask, root, shape, machine)
@@ -493,7 +535,9 @@ class Appended(NamedTuple):
     commit_s: float = 0
     maintain_s: float = 0
     error: str = ""
-    """Why its maintenance failed, if it did."""
+    """Why it or its maintenance failed, if one did."""
+    stored: bool = True
+    """Whether its rows are in the table."""
 
 
 @dataclass
@@ -532,10 +576,16 @@ def append_live(setup: Setup, stop: Event, results: Queue[Any]) -> None:
     maintain = None if setup.live_maintains else False
     day = Slice(shape.names, shape.days, 1).table(shape)
     series = shape.machines * SENSORS
+    from timelake import ConflictError
+
     out: list[Appended] = []
     while not stop.is_set():
         began, started = time.time(), time.monotonic()
-        done = table.append(day.slice(len(out) % shape.per_day * series, series), maintain=maintain)
+        try:
+            done = table.append(day.slice(len(out) % shape.per_day * series, series), maintain=maintain)
+        except ConflictError as e:
+            out.append(Appended(began, round(time.monotonic() - started, 4), error=str(e), stored=False))
+            continue
         took, commit = time.monotonic() - started, round(done["commit_ms"] / 1000, 4)
         did = done.get("maintenance")
         counts = (
@@ -568,7 +618,8 @@ def latencies(appends: Sequence[Appended], begin: float, end: float) -> dict[str
         "rollup_rows": sum(a.rollup_rows for a in chosen),
         "slowest": max(chosen, key=lambda a: a.seconds)._asdict(),
         "maintenance_errors": sorted({a.error for a in chosen if a.error}),
-        "maintenance_failed": sum(bool(a.error) for a in chosen),
+        "maintenance_failed": sum(bool(a.error) and a.stored for a in chosen),
+        "not_stored": sum(not a.stored for a in chosen),
         "seconds": took,
     }
 

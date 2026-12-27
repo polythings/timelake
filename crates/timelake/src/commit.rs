@@ -100,6 +100,23 @@ pub(crate) async fn commit(
     result?.committed()
 }
 
+/// Whether a newer version than the one that a change was made for has something that the change doesn't respect.
+pub(crate) type IsOutdated<'a> = &'a (dyn Fn(Table) -> BoxFuture<'a, Result<bool>> + Sync);
+
+/// [`commit`] of files that are in the store and were made for the rows of `table`. If it comes to be tried on a version
+/// that `is_outdated` rejects, nothing is committed.
+pub(crate) async fn commit_unless(
+    table: &Table,
+    change: &Change,
+    props: &HashMap<String, String>,
+    is_outdated: IsOutdated<'_>,
+) -> Result<Outcome> {
+    let (mut attempts, data) = (Attempts::new(table), Uploads::default());
+    let bytes = change.added().iter().map(DataFile::file_size_in_bytes).sum();
+    let (_turn, base) = queue::take(table, bytes, &data, &mut attempts, queue::Wait::Turn).await?;
+    commit_unless_outdated(table, base, attempts, change, props, &data, Some(is_outdated)).await
+}
+
 /// How a commit ended.
 pub(crate) enum Outcome {
     Committed(Table, CommitInfo),
@@ -201,11 +218,24 @@ pub(crate) async fn commit_if_it_holds(
 /// Commits `change`, which was made from `table`, on top of `base`, or of a newer version if it holds there.
 async fn commit_with(
     table: &Table,
+    base: Table,
+    attempts: Attempts,
+    change: &Change,
+    props: &HashMap<String, String>,
+    data: &Uploads,
+) -> Result<Outcome> {
+    commit_unless_outdated(table, base, attempts, change, props, data, None).await
+}
+
+/// [`commit_with`], with what rejects a newer version than `table` ([`commit_unless`]).
+async fn commit_unless_outdated(
+    table: &Table,
     mut base: Table,
     mut attempts: Attempts,
     change: &Change,
     props: &HashMap<String, String>,
     data: &Uploads,
+    is_outdated: Option<IsOutdated<'_>>,
 ) -> Result<Outcome> {
     let mut looked = false;
     loop {
@@ -236,6 +266,12 @@ async fn commit_with(
                 index_deleted: false,
             };
             return Ok(Outcome::Committed(base, info));
+        }
+        if let Some(is_outdated) = is_outdated
+            && base.version() != table.version()
+            && is_outdated(base.clone()).await?
+        {
+            return Ok(Outcome::Outdated(base));
         }
         let writer = SnapshotWriter::new(&base, change);
         match writer.commit(props, data).await {
