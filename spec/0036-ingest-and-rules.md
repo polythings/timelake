@@ -880,6 +880,7 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 | D67 | `part` belongs to the series key of the events table and to the ids of events. Each part has a state of its own, and `missing_data` has one beside the others, so two of them can tell of one rule, group, and time: a group whose series come through two parts, or a rule that has become one of another kind. Alternative: a new state takes over the time of the last event, which another process can still write while it is read | Accepted |
 | D68 | Before the first rows of a part are appended, its first state is stored, if a rule has `while`. If these are the first rules about rows, that state judges the newest row of each series, as the clock would. If the pipeline ends before the rules have looked, its own rows are then no news from before. That is one PUT for each part, once. Alternative: take the condition as unknown at each first look, which would lose what the table knows from other writers | Accepted |
 | D69 | A rule set or a setting that can't be read ends nothing, and the rule's own limits don't replace those of a setting that can't be used. Alternative: go by the rest, which raises and clears by limits that nobody wanted | Accepted |
+| D77 | The first rules about rows that come while the pipeline runs begin before the next commit is appended, also without `while` (#683). So the clock never takes rows that nobody has looked at for old ones, in this process or another one that knows the rules. A commit that was under way when the rules came counts as before them. That is one look at the newest rows more, once. Alternative: the clock waits for commits under way, which another process can't see | Accepted |
 
 - **Commit every 10 s by default**, not the 60 s first planned: a sender waits for the commit, and HTTP clients give up
   after about 30 s. It costs six times the commits; `buffer.max_age` changes it.
@@ -911,7 +912,6 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - [#593](https://github.com/polythings/timelake/issues/593) Rules: processes with different buffer.max_age raise and clear events in turns
 - [#594](https://github.com/polythings/timelake/issues/594) Rules: notice a rule set whose files were deleted by hand and stored again
 - [#595](https://github.com/polythings/timelake/issues/595) Rules: a condition in SQL can take all memory
-- [#683](https://github.com/polythings/timelake/issues/683) Rules: a look at the clock between an append and its rows counts only the newest row of each series
 - [#684](https://github.com/polythings/timelake/issues/684) Rules: a new condition on another series reads too much of the table
 
 ## History
@@ -973,3 +973,4 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
   clock leave alone the states of a table that was replaced ([#704](https://github.com/polythings/timelake/issues/704))
 - 2026-12-26: rows that were read before a column was dropped, or changed its type, don't stop the pipeline any more:
   their batch is read again ([#701](https://github.com/polythings/timelake/issues/701))
+- 2026-12-26: the first rules about rows begin before the next commit (#683); D77
