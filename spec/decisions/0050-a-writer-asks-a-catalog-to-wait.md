@@ -100,6 +100,12 @@ attempt reads the table's manifests and rewrites a file, and by then there are n
 catalog to wait: only Timelake's own writers do. In a first version of what was built, beside 16 clients, one delete was
 done after 180 and 259 seconds, long after the clients had stopped.
 
+Three answers weren't 409. Beside 16 clients whose appends go on top, one delete got 500: the catalog couldn't tell
+whether the commit was in the table. The snapshot that came first had expired while the client was still at work, since
+the table keeps 100, which are 5 seconds there. The delete wasn't in the table. Beside 4 clients (on top) and beside 16
+(not on top), one each got 400: it would have rewritten a file while others may have versions of its rows, which isn't
+allowed in a table with `dedup` ([spec 32](../0032-rest-catalog.md)).
+
 **Raw results:** [`catalog-appends.md`](../../bench/results/experiments/2026-12-26/catalog-appends.md) and
 `runs/catalog-appends/` beside it.
 

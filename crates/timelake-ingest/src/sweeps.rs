@@ -29,35 +29,48 @@ const LOOK_AROUND: Duration = Duration::from_mins(1);
 /// Lets the rules do what it is time for. Failures are tried again and never stop the pipeline.
 async fn keep_time(steps: &Steps, counters: &Counters) {
     let mut around = Instant::now() + LOOK_AROUND;
-    let mut known = steps.current().rules.clone();
-    while let Some(rules) = steps.current().rules.clone().filter(|rules| rules.look_at_rows()) {
+    let mut asked = Instant::now();
+    let mut known = steps.current().rules.clone().map(|rules| (rules.changes(), rules));
+    loop {
         tokio::time::sleep(TICK).await;
+        let Some(rules) = steps.current().rules.clone() else { continue };
         // Another schema makes other rules, which haven't read any state.
-        let is_new = !known.as_ref().is_some_and(|known| Arc::ptr_eq(known, &rules));
+        let seen = known.filter(|(_, known)| Arc::ptr_eq(known, &rules)).map(|(changes, _)| changes);
         let looks_around = around <= Instant::now();
+        let asks = rules.look_every().is_some_and(|every| asked.elapsed() >= every);
         let mut retry = counters.retry("do what it is time for by the rules");
-        loop {
+        let changes = loop {
             let rules = rules.clone();
             let work = async move {
-                if is_new {
+                if seen.is_none() {
                     rules.publish_left().await?;
                 }
-                if looks_around {
+                if asks {
+                    rules.reload().await?;
+                }
+                let changes = rules.changes();
+                if seen.is_some_and(|seen| seen != changes) {
+                    rules.look_around(false).await?;
+                } else if looks_around {
                     rules.look_around(true).await?;
                 }
-                rules.on_time(chrono::Utc::now().timestamp_micros()).await
+                rules.on_time(chrono::Utc::now().timestamp_micros()).await?;
+                Ok(changes)
             };
             match on_blocking_thread(work).await {
-                Some(Ok(())) => break,
+                Some(Ok(changes)) => break changes,
                 Some(Err(AppendError::Retry(e))) => retry.after(e).await,
                 Some(Err(AppendError::Never(why))) => retry.after(why).await,
                 None => retry.after("it panicked").await,
             }
-        }
+        };
         if looks_around {
             around = Instant::now() + LOOK_AROUND;
         }
-        known = Some(rules);
+        if asks {
+            asked = Instant::now();
+        }
+        known = Some((changes, rules));
     }
 }
 
@@ -74,31 +87,43 @@ async fn publish_left(steps: &Steps, counters: &Counters) {
     }
 }
 
-/// Looks for missing data as often as the rules say; returns at once if none does. A series counts
+/// Looks for missing data as often as the rules say, and once the rules have changed. A series counts
 /// as heard of when this begins, so that what came in while no pipeline ran has time to arrive.
 /// Failures are tried again and never stop the pipeline.
 async fn sweep_regularly(steps: &Steps, counters: &Counters) {
     let opened = chrono::Utc::now().timestamp_micros();
-    while let Some(every) = steps.current().rules.as_ref().and_then(|rules| rules.sweeps_every()) {
-        tokio::time::sleep(every).await;
-        let mut retry = counters.retry("look for missing data");
-        while let Err(e) = sweep(steps, opened).await {
-            // One that would come again doesn't end anything either: once it is repaired, this goes on.
-            match e {
-                AppendError::Retry(e) => retry.after(e).await,
-                AppendError::Never(why) => retry.after(why).await,
+    let mut swept = Instant::now();
+    let mut seen = None;
+    loop {
+        let current = steps.current().rules.as_ref().map(|rules| (rules.changes(), rules.sweeps_every()));
+        let is_time = match current {
+            None => false,
+            // Rules that are gone can have left something open.
+            Some((changes, None)) => seen != Some(changes),
+            Some((changes, Some(every))) => swept.elapsed() >= every || seen.is_some_and(|seen| seen != changes),
+        };
+        if is_time {
+            let mut retry = counters.retry("look for missing data");
+            while let Err(e) = sweep(steps, opened).await {
+                // One that would come again doesn't end anything either: once it is repaired, this goes on.
+                match e {
+                    AppendError::Retry(e) => retry.after(e).await,
+                    AppendError::Never(why) => retry.after(why).await,
+                }
             }
+            swept = Instant::now();
         }
+        seen = current.map(|(changes, _)| changes);
+        let left = current.and_then(|(_, every)| every).map_or(TICK, |every| every.saturating_sub(swept.elapsed()));
+        tokio::time::sleep(left.min(TICK)).await;
     }
 }
 
 /// Does everything once that the rules do without new rows, in all parts of the source.
 pub(crate) async fn sweep_all(steps: &Steps) -> Result<(), AppendError> {
     let Some(rules) = steps.current().rules.clone() else { return Ok(()) };
-    if rules.look_at_rows() {
-        let looked = on_blocking_thread(async move { rules.look_around(false).await }).await;
-        looked.unwrap_or_else(|| Err(timelake::Error::Invalid("looking at the clock panicked".into()).into()))?;
-    }
+    let looked = on_blocking_thread(async move { rules.look_around(false).await }).await;
+    looked.unwrap_or_else(|| Err(timelake::Error::Invalid("looking at the clock panicked".into()).into()))?;
     sweep(steps, i64::MIN).await
 }
 

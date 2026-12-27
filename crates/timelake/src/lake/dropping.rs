@@ -33,7 +33,6 @@ use futures::future::try_join_all;
 use iceberg::spec::TableMetadata;
 use timelake_format::commit::{COMMITTED_AND_KEPT, Dropped, MAX_ATTEMPTS, Put, VersionId};
 use timelake_format::layout::{head_uri, hint_uri, is_timelakes, metadata_uri, metadata_version};
-use uuid::Uuid;
 
 use super::{Lake, Versions};
 use crate::TableName;
@@ -713,14 +712,7 @@ fn is_foreign(location: &str, uri: &str) -> bool {
 
 /// Whether the file at `uri` has a name that Timelake gives to a file of the table at `location`.
 fn is_own(location: &str, uri: &str) -> bool {
-    // The rows that a rule of an ingestion pipeline has to look at again, in a folder beside its numbered files.
-    let beside = uri.rsplit_once("/rows/").filter(|(_, name)| {
-        let id = name.strip_suffix(".arrows").and_then(|id| Uuid::parse_str(id).ok().zip(Some(id)));
-        id.is_some_and(|(uuid, id)| uuid.to_string() == id)
-    });
-    is_timelakes(location, uri)
-        || is_request(uri)
-        || beside.is_some_and(|(folder, _)| is_timelakes(location, &format!("{folder}/v1.json")))
+    is_timelakes(location, uri) || is_request(uri)
 }
 
 #[cfg(test)]

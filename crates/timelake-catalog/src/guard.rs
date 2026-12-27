@@ -407,14 +407,6 @@ fn check_snapshot(base: &Table, snapshot: &Snapshot) -> Verdict {
         // A last-value index, say, would stand for rows that it doesn't have.
         return Err(format!("{key} in a snapshot's summary is set by Timelake itself"));
     }
-    let rollups = &base.contract().rollups;
-    if !rollups.is_empty() && matches!(summary.operation, Operation::Overwrite | Operation::Delete) {
-        return Err(format!(
-            "its materialized rollups ({}) would keep the rows that this deletes or replaces. Drop them first, and \
-             create them again afterwards",
-            rollups.join(", ")
-        ));
-    }
     Ok(())
 }
 

@@ -33,7 +33,7 @@ fn log() -> (Arc<InMemory>, Arc<kinds::Log>) {
 }
 
 fn fail(kind: &Kind, rule: usize, times: u32) {
-    kind.rules.readings[rule].failures.store(times, Ordering::SeqCst);
+    kind.rules.in_force().readings[rule].failures.store(times, Ordering::SeqCst);
 }
 
 #[tokio::test]

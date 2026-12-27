@@ -15,9 +15,19 @@ async fn states(objects: &InMemory) -> usize {
 
 pub(super) const HIGH: &str = "{name: high, range: {column: value, max: 80}}";
 
+/// The number of the newest state.
+async fn newest(objects: &InMemory) -> u64 {
+    objects.list(None).map(|file| number(&file.unwrap().location)).collect::<Vec<_>>().await.into_iter().max().unwrap()
+}
+
+/// The rules, to change them behind the back of all others.
+pub(super) fn in_force(kind: &mut Kind) -> &mut InForce {
+    Arc::get_mut(kind.rules.in_force.get_mut().unwrap()).unwrap()
+}
+
 /// Lets one of the rules fail the next `times` times that it looks at rows.
 pub(super) fn fail(kind: &Kind, rule: usize, times: u32) {
-    kind.rules.readings[rule].failures.store(times, Ordering::SeqCst);
+    kind.rules.in_force().readings[rule].failures.store(times, Ordering::SeqCst);
 }
 
 /// A process with rules, their files, and their events.
@@ -144,7 +154,7 @@ async fn too_many_occurrences_are_forgotten_beside_a_rule_that_remembers_none() 
     kind.commit("two", &many).await;
     assert_eq!(skipped(&kind), 0);
     let known = kind.rules.journal.read(WHOLE).await.unwrap();
-    let all = known.state.series.values().filter_map(|series| series.rules["all"].waits.as_ref());
+    let all = known.state.series.values().filter_map(|series| series.rules[&Which::new("all", None)].waits.as_ref());
     let remembered: usize = all.map(|waits| waits.hashes.len()).sum();
     assert!((1..=20).contains(&remembered), "{remembered}");
     assert_eq!(log.keys().len(), 4);
@@ -155,7 +165,7 @@ async fn a_rule_for_missing_data_that_fails_keeps_no_other_from_looking() {
     let rules = "{name: fails, missing_data: {after: 1h}}, {name: silent, missing_data: {after: 1h}}";
     let (mut kind, _, log) = alone(rules, "{}").await;
     // There is no such column, so it panics.
-    kind.rules.missing.as_mut().unwrap().rules[0].per = Some(vec![99]);
+    in_force(&mut kind).missing.as_mut().unwrap().rules[0].per = Some(vec![99]);
     let options = AppendOptions { batch_id: Some("one".into()), ..AppendOptions::default() };
     kind.table.append(&kind.batch(&[row(1, "a", 0.0)]), options).await.unwrap();
     for _ in 0..2 {
@@ -212,7 +222,8 @@ async fn rows_that_are_no_longer_remembered_are_counted() {
     let (kind, _, _) = alone(rule, "{max_rule_series: 1, max_occurrences: 100}").await;
     kind.commit("one", &(1..=11).map(|n| row(n * 10, "a", 0.0)).collect::<Vec<_>>()).await;
     let known = kind.rules.journal.read(WHOLE).await.unwrap();
-    let left: usize = known.state.series.values().map(|s| s.rules["r"].waits.as_ref().unwrap().hashes.len()).sum();
+    let left: usize =
+        known.state.series.values().map(|s| s.rules[&Which::new("r", None)].waits.as_ref().unwrap().hashes.len()).sum();
     assert!(left <= 10);
     let forgotten = usize::try_from(kind.rules.counters.snapshot().rule_rows_forgotten).unwrap();
     assert_eq!(forgotten, 11 - left);
@@ -335,21 +346,25 @@ async fn a_group_that_comes_back_has_no_event_at_the_time_of_an_earlier_one() {
 /// Otherwise each look would store the state again, or keep what no rule needs for ever.
 #[tokio::test]
 async fn what_a_rule_remembers_goes_with_the_rule() {
-    let with = Kind::new(&format!("{HIGH}, {{name: low, range: {{column: value, min: 10}}}}")).await;
-    let without = Kind::new(HIGH).await;
+    let kind = Kind::new(HIGH).await;
+    kind.set(r#"{"rules": [{"name": "low", "range": {"column": "value", "min": 10}}]}"#).await;
     let (objects, log) = (Arc::new(InMemory::new()), Arc::<Log>::default());
-    let journal = with.journal(&objects, &log);
-    with.look(&journal, &[row(1, "a", 5.0)], 1).await;
+    let journal = kind.journal(&objects, &log);
+    kind.look(&journal, &[row(1, "a", 5.0)], 1).await;
     journal.publish(WHOLE).await.unwrap();
-    let before = states(&objects).await;
-    // Another process, with the new configuration.
-    let journal = with.journal(&objects, &log);
-    without.look(&journal, &[], 2).await;
-    without.look(&journal, &[row(1, "a", 5.0)], 2).await;
-    assert_eq!(states(&objects).await, before, "nothing new was found");
-    without.look(&journal, &[row(3, "a", 5.0)], 3).await;
+    let before = newest(&objects).await;
+    kind.set("{}").await;
+    kind.look(&journal, &[], 2).await;
+    assert_eq!(newest(&objects).await, before + 1);
+    // Another process, which finds nothing to do.
+    let journal = kind.journal(&objects, &log);
+    kind.look(&journal, &[], 3).await;
+    kind.look(&journal, &[row(1, "a", 5.0)], 3).await;
+    assert_eq!(newest(&objects).await, before + 1);
     let state = journal.read(WHOLE).await.unwrap().state;
     assert!(state.series.values().all(|series| series.rules.is_empty()), "{state:?}");
+    journal.publish(WHOLE).await.unwrap();
+    assert_eq!(log.lines()[1], "2 cleared x/a 1-1.000001 1 x1 change");
 }
 
 /// The time has come while no process looked at the part, and another process finds out.
