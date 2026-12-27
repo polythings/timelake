@@ -121,6 +121,79 @@ Like the gap aggregates, they read each series in time order and merge partial r
 industrial benchmark's 700 analog tags: 0.13 s, against 4.4 s for the same definition written with `lag`, running sums
 and `lead`.
 
+## Distributions
+
+A fan turns at 1,200 rpm for 40 minutes of an hour and is off for 20. Its average is 800 rpm, a speed that it never had. A
+distribution keeps which values there were, and how often or for how long:
+
+| Aggregate | Each value counts |
+|---|---|
+| `distribution(value)` | Once for each row |
+| `time_weighted_distribution(time, value)` | For as long as it held, until the next reading, as in [`time_weighted_mean`](#time-weighted-averages-integrals-and-counters) |
+
+Take the second one if the readings don’t come at even intervals, such as from a device that sends more often while it runs.
+These functions read a distribution:
+
+| Function | Result |
+|---|---|
+| `distribution_groups(d [, rows])` | The groups that the values fall into: a list of `{low, high, mean, stddev, share}` |
+| `distribution_share(d, low, high)` | The share of the values above `low` and up to `high`. `NULL` leaves an end open |
+| `distribution_mean(d [, low, high])` | The mean, of all values or of those above `low` and up to `high` |
+| `distribution_quantile(d, q)` | The value that the share `q` of the values is at or below: 0.5 for the median |
+| `distribution_bins(d)` | A histogram: a list of `{low, high, share}` |
+
+```sql
+SELECT fan, hour, g['mean'] AS rpm, g['share'] AS share
+FROM (
+  SELECT fan, hour, unnest(distribution_groups(d)) AS g
+  FROM (
+    SELECT fan, time_bucket(INTERVAL '1 hour', time) AS hour, time_weighted_distribution(time, rpm) AS d
+    FROM factory.fans GROUP BY 1, 2
+  )
+);
+-- 0 rpm for 0.33 of the time, and 1,200 rpm for 0.67
+```
+
+With a limit of your own, `distribution_share(d, 50, NULL)` is the share of the time above 50 rpm, and
+`coalesce(distribution_mean(d, 50, NULL), distribution_mean(d))` the speed while running, or the mean of all if the fan
+never ran. The limit can be a column, so it can differ between fans, and it can change later: a
+[rollup](/docs/rollups#distributions) stores the distribution, not the answer.
+
+**Groups** are found without knowing how many there are. Values that are spread evenly, a slow ramp, and a long tail are
+one group. A group has at least 5 rows, and 2% of the rows or of the time. If there are at most 8 different values, with
+3 rows or more each, each is a group. The answer is `NULL` if there could be more groups than were found:
+
+- **With fewer than 120 rows,** two or more groups are an answer, but one isn’t: another could have too few rows to
+  show. The second argument sets that number: `distribution_groups(d, 30)` takes one group for an answer from 30 rows
+  on. With so few, a group with a fifth of the rows is missing in one bucket of four, as if there were one less.
+- **If a few rows weigh much,** such as 4 readings in 20 minutes while the fan is off and one a second while it runs.
+
+A fan that reports once a minute has 60 rows an hour. That is enough to tell 1,200 rpm from 0, also if both vary, and
+half as many nearly always are if it runs for two thirds of the hour. Groups that are close to each other, or one that
+is rare, take more rows: ask for a wider bucket then. A wave that spends most of its time near its top and its bottom,
+such as a sine, can count as two groups.
+
+**Time.** A group of rows covers the time from its first reading to its last. So an hour doesn’t have the time before
+its first reading in it, though the value from the hour before still held. A day that is merged from hours does have the
+time between them. A value holds until the next reading however long that takes: a device that stops reporting while it
+runs counts as running until it reports again. [`gap_seconds`](#gaps-in-the-readings) tells how long such silences were.
+
+**How exact it is.** Up to 128 different values, zeros apart, are kept as they are, and all answers are exact. That is
+so for most counts and coarse readings, and for fewer rows than that. More are kept in at most 128 bins of one width, as
+narrow as that allows. Bins without values don’t count. Within a bin, values count as evenly spread:
+
+- A quantile is in the right bin, so it is off by less than a bin’s width. `distribution_bins` shows the width.
+- A share is off by at most what the bins hold in which `low` and `high` lie.
+- **There is no bound in percent.** If values cover several orders of magnitude, such as response times or particle
+  counts, the smaller ones share a bin. Take the distribution of their logarithm: `distribution(ln(value))`.
+- **An outlier** has a bin of its own and leaves the others narrow, unless it is more than some million times as large
+  as they are. An error code such as 3.4e38 puts all other values in one bin: leave it out with `CASE WHEN value < 1e9
+  THEN value END`.
+- NaN and the infinities don’t count, and neither does the time that they held. -0.0 is 0.
+
+The result doesn’t depend on the order of the rows, or on how they are divided. For a limit that is fixed,
+`time_weighted_mean(time, value > 50)` is exact and costs less.
+
 ## First, last, and the value at a time
 
 `first(time, value)` and `last(time, value)` give a group's value at its earliest and latest time.

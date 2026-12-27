@@ -1,0 +1,58 @@
+{
+  "plain": {
+    "create_s": 0.48,
+    "bytes_per_bucket": 12.1
+  },
+  "time_weighted_mean": {
+    "create_s": 0.5,
+    "bytes_per_bucket": 22.8
+  },
+  "distribution": {
+    "create_s": 1.83,
+    "bytes_per_bucket": 92.8
+  },
+  "time_weighted_distribution": {
+    "create_s": 2.04,
+    "bytes_per_bucket": 132.8
+  },
+  "distribution, 6-hour buckets": {
+    "1 series, rollup, median ms": 8.2,
+    "1 series, raw, median ms": 5.6,
+    "100 series, rollup, median ms": 75.1,
+    "100 series, raw, median ms": 66.1,
+    "1000 series, rollup, median ms": 760.8,
+    "1000 series, raw, median ms": 798.1
+  },
+  "distribution, groups, 6-hour buckets": {
+    "1 series, rollup, median ms": 8.2,
+    "1 series, raw, median ms": 5.7,
+    "100 series, rollup, median ms": 79.7,
+    "100 series, raw, median ms": 73.8,
+    "1000 series, rollup, median ms": 785.0,
+    "1000 series, raw, median ms": 840.7
+  },
+  "time_weighted_distribution, 6-hour buckets": {
+    "1 series, rollup, median ms": 10.4,
+    "1 series, raw, median ms": 7.0,
+    "100 series, rollup, median ms": 91.8,
+    "100 series, raw, median ms": 118.3,
+    "1000 series, rollup, median ms": 903.9,
+    "1000 series, raw, median ms": 679.2
+  },
+  "time_weighted_mean, 6-hour buckets": {
+    "1 series, rollup, median ms": 10.1,
+    "1 series, raw, median ms": 5.3,
+    "100 series, rollup, median ms": 12.5,
+    "100 series, raw, median ms": 50.5,
+    "1000 series, rollup, median ms": 33.0,
+    "1000 series, raw, median ms": 275.4
+  },
+  "approx_quantile, 6-hour buckets": {
+    "1 series, rollup, median ms": 5.4,
+    "1 series, raw, median ms": 5.3,
+    "100 series, rollup, median ms": 46.2,
+    "100 series, raw, median ms": 44.2,
+    "1000 series, rollup, median ms": 544.0,
+    "1000 series, raw, median ms": 544.2
+  }
+}

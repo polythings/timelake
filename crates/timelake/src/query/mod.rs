@@ -8,6 +8,7 @@ mod changes;
 mod decimal_literals;
 mod dedup;
 mod depth;
+mod distribution;
 mod flatline;
 mod functions;
 mod gapfill;

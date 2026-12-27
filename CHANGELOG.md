@@ -10,6 +10,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- Distributions: `distribution(value)` keeps which values there were, and `time_weighted_distribution(time, value)` for how
+  long each, in one small state ([#632](https://github.com/polythings/timelake/issues/632),
+  [#125](https://github.com/polythings/timelake/issues/125)). `distribution_quantile`, `distribution_share`,
+  `distribution_mean`, `distribution_bins`, and `distribution_groups` read percentiles, the time above any limit, a
+  histogram, and the groups of values from it, such as 1,200 rpm for 67% of the time and 0 for the rest. A rollup can
+  store it, and then answers for wider buckets with the same result as the readings.
 - An append can carry the ids of several batches: `append(…, batch_ids=[…])` in Python, `batchIds` in JavaScript,
   `AppendOptions::batch_ids` in Rust. They are committed with the rows, all or none, in one commit. If the table has them
   all, the append is a duplicate. If it has some, nothing is written, and the error names those (`BatchesKnownError`,

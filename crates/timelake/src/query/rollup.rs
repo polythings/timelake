@@ -17,6 +17,7 @@ use datafusion::prelude::{DataFrame, SessionContext, ident, lit};
 use futures::StreamExt;
 
 use super::dedup::overlapping_groups;
+use super::distribution;
 use super::outside::outside;
 use super::provider::{Kind, TimelakeProvider, scan_under};
 use super::session::Session;
@@ -28,7 +29,7 @@ use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, complement};
 use crate::rollup::{Aggregate, Definition, RollupFunction};
 use crate::table::{LiveEntry, Table};
-use timelake_format::rollup::{FunctionFamily, GapFunction};
+use timelake_format::rollup::{FunctionFamily, GapFunction, Weight};
 use timelake_format::rows::align_batch;
 
 /// The width of `date_bin(width, <time>)` (`time_bucket` is its alias) in microseconds: a fixed
@@ -102,6 +103,7 @@ pub(crate) fn aggregate_of(e: &Expr, time: &str) -> Option<(RollupFunction, Opti
     let signal = Output::of(name);
     let readings = match (name, signal) {
         ("m4", _) => Some(RollupFunction::M4),
+        ("time_weighted_distribution", _) => Some(RollupFunction::Distribution(Weight::Time)),
         (_, Some(output)) => Some(RollupFunction::signal(output, Method::ForwardFill)),
         _ => None,
     };
@@ -139,6 +141,10 @@ fn aggregate_expr(a: &Aggregate, time: &str) -> Result<Expr> {
         RollupFunction::FirstValue => agg::first_value(column()?, by_time()),
         RollupFunction::LastValue => agg::last_value(column()?, by_time()),
         RollupFunction::M4 => super::m4::m4_udaf().call(vec![ident(time), column()?]),
+        RollupFunction::Distribution(Weight::Rows) => distribution::udaf(Weight::Rows).call(vec![column()?]),
+        RollupFunction::Distribution(Weight::Time) => {
+            distribution::udaf(Weight::Time).call(vec![ident(time), column()?])
+        }
         // The state: a bucket's runs, which wider buckets merge.
         RollupFunction::Signal(_, Method::Linear) => {
             udaf(Output::State).call(vec![ident(time), column()?, lit("linear")])

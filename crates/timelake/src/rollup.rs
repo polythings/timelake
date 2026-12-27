@@ -1069,6 +1069,10 @@ pub(crate) fn layout(t: &DataType) -> Vec<&str> {
     }
 }
 
+/// Rows per row group of a rollup with distributions, about 0.7 MB. One thread reads a row group and merges its states,
+/// which takes most of a query's time: with the default of a million rows, one thread did all of it.
+const DISTRIBUTION_ROW_GROUP: usize = 8 * 1024;
+
 /// Creates rollup `name` of `raw` with `def` (`opts` for the rollup table), computes it, and adds
 /// it to the raw table's rollups. Returns the rows written.
 pub(crate) async fn create(
@@ -1084,6 +1088,10 @@ pub(crate) async fn create(
     let interval = Contract::from_properties(&properties)?.rollup_refresh_interval;
     check_retention(name, def.width, interval, raw.name(), raw.contract())?;
     let mut definition = def.properties()?;
+    let has_distributions = def.aggregates.iter().any(|a| matches!(a.function, RollupFunction::Distribution(_)));
+    if has_distributions && !opts.properties.contains_key(property::ROW_GROUP_ROWS) {
+        definition.insert(property::ROW_GROUP_ROWS.into(), DISTRIBUTION_ROW_GROUP.to_string());
+    }
     // Boxed, or the future of every statement has its size.
     let begun = Box::pin(begin_record(raw)).await?;
     let raw = begun.as_ref().map_or(raw, |begun| &begun.table);

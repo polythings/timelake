@@ -27,16 +27,16 @@ use datafusion::logical_expr::{
 };
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion::prelude::{cast, coalesce, ident, lit};
-use timelake_format::rollup::FunctionFamily;
+use timelake_format::rollup::{FunctionFamily, Weight};
 
 use super::PLANNING_REUSE;
-use super::gaps;
 use super::outside::outside;
 use super::provider::{Kind, TimelakeProvider, scan_under};
 use super::rollup::{aggregate_of, bucket_width, is_time, unalias};
 use super::settings::{READ_DEDUP, ROLLUP_ROUTING, VERSION_CHECK_INTERVAL};
 use super::signal::{Method, Output, state_type, udaf};
 use super::time;
+use super::{distribution, gaps};
 use crate::TableName;
 use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge, subtract};
@@ -74,6 +74,8 @@ const SIGNAL_STATE_ROWS: u64 = 32;
 /// The same for the smaller gap runs and `m4` points, which cost a few readings each: a month's
 /// gaps from the 1-minute rollup 0.24 s against 1.2 s.
 const STATE_ROWS: u64 = 4;
+/// The same for distributions.
+const DISTRIBUTION_ROWS: u64 = 64;
 
 /// Routes by raw table, shared by a session and its optimizer rule.
 pub(super) type RouteMap = Arc<RwLock<HashMap<TableName, Arc<Routes>>>>;
@@ -410,6 +412,8 @@ fn partial(e: &Expr, time: &str) -> Option<(Vec<Expr>, Merge)> {
             (vec![agg::sum(x.clone()), agg::count(x.clone())], Merge::Avg)
         }
         "m4" => (vec![whole], Merge::State(Box::new(|p| super::m4::m4_udaf().call(vec![p])))),
+        "distribution" => (vec![whole], of_distributions(Weight::Rows)),
+        "time_weighted_distribution" => (vec![whole], of_distributions(Weight::Time)),
         _ => {
             if !matches!(params.args.first(), Some(Expr::Column(c)) if c.name == time) {
                 return None;
@@ -432,6 +436,11 @@ fn partial(e: &Expr, time: &str) -> Option<(Vec<Expr>, Merge)> {
             }
         }
     })
+}
+
+/// Merges states of distributions.
+fn of_distributions(by: Weight) -> Merge {
+    Merge::State(Box::new(move |state| distribution::udaf(by).call(vec![state])))
 }
 
 /// How a rollup answers a query.
@@ -473,6 +482,7 @@ impl Candidate {
     fn enough_rows_per_row(&self, q: &Query<'_>) -> bool {
         let needs = q.aggregates.iter().map(|(f, _)| match f {
             RollupFunction::Signal(..) => SIGNAL_STATE_ROWS,
+            RollupFunction::Distribution(_) => DISTRIBUTION_ROWS,
             RollupFunction::M4 | RollupFunction::Gap(..) => STATE_ROWS,
             _ => 0,
         });
@@ -505,6 +515,11 @@ impl Candidate {
         self.in_layout(&a.name, &gaps::state_type())
     }
 
+    /// The rollup column storing the distribution `function` of `column`.
+    fn distribution(&self, function: RollupFunction, column: Option<&str>) -> Option<String> {
+        self.in_layout(&self.stored(function, column)?, &distribution::state_type())
+    }
+
     /// `column`, if the rollup stores it in the layout of `state`.
     fn in_layout(&self, column: &str, state: &DataType) -> Option<String> {
         let schema = self.rollup.schema();
@@ -520,6 +535,7 @@ impl Candidate {
         match function {
             RollupFunction::Signal(Output::State, method) => self.signal_state(Output::State, method, column),
             RollupFunction::Gap(gaps::Output::State, threshold) => self.gap_state(threshold),
+            RollupFunction::Distribution(_) => self.distribution(function, column),
             RollupFunction::Signal(..) | RollupFunction::Gap(..) => None,
             plain => self.stored(plain, column),
         }
@@ -542,6 +558,9 @@ impl Candidate {
             RollupFunction::LastValue => agg::last_value(stored(function)?, by_bucket()),
             // The stored points merge into the wider bucket's.
             RollupFunction::M4 => super::m4::m4_udaf().call(vec![stored(function)?]),
+            RollupFunction::Distribution(by) => {
+                distribution::udaf(by).call(vec![ident(self.distribution(function, column.as_deref())?)])
+            }
             // A mean of means weighted by the rows each counted.
             RollupFunction::Avg => {
                 let n = self.count_of(column.as_deref()?, q)?;

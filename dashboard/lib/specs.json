@@ -360,7 +360,7 @@
     "versions": ["0.1.0", "0.7.0", "unreleased"],
     "summary": "Time-series SQL functions with descriptive names and pandas aliases: bucketing, gap filling, selection, statistics, quantiles, changes, time-weighted aggregates, downsampling, rolling windows. Functions with a design of their own have their own spec; the rest are listed here with their issues. Built so far: `time_bucket`, `time_buckets`, the fills, the signal aggregates, the gap aggregates, `m4`, and `first`, `last` and `value_at`.",
     "related": [29, 30, 31, 33],
-    "issues": [124, 125, 126, 127],
+    "issues": [124, 126, 127],
     "milestones": ["time-series-sql"]
   },
   {
@@ -609,5 +609,18 @@
     "related": [1, 2, 7, 9, 12, 13, 21, 24],
     "issues": [189, 190, 191, 193],
     "milestones": ["formats"]
+  },
+  {
+    "number": 49,
+    "slug": "0049-distributions",
+    "title": "Distributions",
+    "area": "SQL functions",
+    "status": "done",
+    "updated": "2026-12-26",
+    "versions": ["unreleased"],
+    "summary": "A fan that turns at 1,200 rpm for 40 minutes of an hour and is off for 20 has an average of 800 rpm, a speed that it never had. `distribution(value)` and `time_weighted_distribution(time, value)` keep which values there were, and how often or for how long, in one small state. A rollup stores it. Percentiles, histograms, the time above a limit, the mean while running, and the groups that the values fall into are read from it, for any limit that is chosen later and for wider buckets.",
+    "related": [27, 28, 30],
+    "issues": [125, 632],
+    "milestones": ["time-series-sql"]
   }
 ]

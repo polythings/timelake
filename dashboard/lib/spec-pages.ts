@@ -50,6 +50,7 @@ export const SPEC_PAGES: Record<string, () => Promise<{ default: MDXContent }>> 
   "0045-iiot-benchmark": () => import("@spec/0045-iiot-benchmark.md"),
   "0046-agent-benchmark": () => import("@spec/0046-agent-benchmark.md"),
   "0047-format-boundaries": () => import("@spec/0047-format-boundaries.md"),
+  "0049-distributions": () => import("@spec/0049-distributions.md"),
   architecture: () => import("@spec/architecture.md"),
   "deployment-and-cost": () => import("@spec/deployment-and-cost.md"),
   engine: () => import("@spec/engine.md"),
@@ -105,4 +106,5 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0021-rollup-out-of-use": () => import("@spec/decisions/0021-rollup-out-of-use.md"),
   "0022-own-rest-catalog": () => import("@spec/decisions/0022-own-rest-catalog.md"),
   "0037-hint-only-goes-up": () => import("@spec/decisions/0037-hint-only-goes-up.md"),
+  "0044-distribution-bins": () => import("@spec/decisions/0044-distribution-bins.md"),
 }
