@@ -18,6 +18,7 @@ export const ENGINES: Record<string, string> = {
   "s3tables+duckdb": "S3 Tables + DuckDB",
   "delta+duckdb": "Delta Lake",
   "paimon+duckdb": "Paimon",
+  "hudi+duckdb": "Hudi",
   "ducklake+duckdb": "DuckLake (DuckDB file)",
   "ducklake-sqlite+duckdb": "DuckLake (SQLite)",
   "ducklake-postgres+duckdb": "DuckLake (PostgreSQL)",
@@ -41,6 +42,7 @@ export const SYSTEMS: Record<string, string> = {
   s3tables: "S3 Tables (PyIceberg)",
   delta: "Delta Lake",
   paimon: "Paimon",
+  hudi: "Hudi",
   ducklake: "DuckLake (DuckDB file)",
   "ducklake-sqlite": "DuckLake (SQLite)",
   "ducklake-postgres": "DuckLake (PostgreSQL)",
@@ -69,6 +71,7 @@ const SYSTEM_COLORS: Record<string, string> = {
   influxdb3: "var(--chart-9)",
   delta: "var(--chart-11)",
   paimon: "var(--chart-12)",
+  hudi: "var(--chart-13)",
   // One color for all forms of DuckLake: their names tell them apart.
   ducklake: "var(--chart-10)",
   "ducklake-sqlite": "var(--chart-10)",
@@ -216,6 +219,16 @@ export const SYSTEM_INFO: Record<string, SystemInfo> = {
       "Partitions by day whose files stay clustered by series key and time, and deletion vectors where there is a primary key. Default: no partitions, and small files merged after ingest.",
     readers: ["duckdb"],
   },
+  hudi: {
+    summary: "Hudi tables, written with its Java client without Spark and read by DuckDB's community extension.",
+    writes: "An insert per commit, or an upsert where rows arrive twice.",
+    maintenance: "Clustering or compaction in tuned runs, and the deletion of old files. None by default.",
+    when: "While it ingests, every 100 commits in tuned runs, and a separate step after ingest.",
+    maintains: "separate",
+    tuned:
+      "Partitions by day; bulk inserts with clustering by series key and time, or merge-on-read tables with compaction where rows arrive twice. Default: copy-on-write tables without partitions.",
+    readers: ["duckdb"],
+  },
   ducklake: duckLake("a DuckDB file", true),
   "ducklake-sqlite": duckLake("a SQLite file", true),
   "ducklake-postgres": duckLake("a PostgreSQL server on the same machine", true),
@@ -305,7 +318,7 @@ export const READERS: Record<string, string> = {
 export const READER_INFO: Record<string, string> = {
   timelake: "Timelake's own reader (the CLI, on DataFusion), with dedup on read, its indexes and its cache.",
   duckdb:
-    "DuckDB reading the files directly with its Iceberg, Delta, Paimon, DuckLake, Lance, or Parquet support: no Timelake software.",
+    "DuckDB reading the files directly with its Iceberg, Delta, Paimon, Hudi, DuckLake, Lance, or Parquet support: no Timelake software.",
   datafusion: "Apache DataFusion reading the files directly, from Python.",
   postgres: "SQL over PostgreSQL's protocol.",
   clickhouse: "ClickHouse's own SQL over HTTP.",

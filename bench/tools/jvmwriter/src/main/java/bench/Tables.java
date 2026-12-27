@@ -16,6 +16,9 @@ interface Tables extends AutoCloseable {
 
     void maintain() throws Exception;
 
+    /** The bytes of the data files that the tables' newest versions have. */
+    long currentBytes() throws Exception;
+
     /** The next batch in the root, until there is none. */
     interface Batches {
         VectorSchemaRoot root() throws Exception;

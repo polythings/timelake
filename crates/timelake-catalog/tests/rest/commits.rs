@@ -229,6 +229,42 @@ async fn rows_replaced_past_the_catalog_are_gone_from_rollups() {
     }
 }
 
+/// An engine deletes a file, deletes a row, or writes another value, by a commit that takes the old file out. What a query
+/// gets with the help of a rollup is what the rows say, before the rollup's next refresh and after it.
+#[tokio::test]
+async fn rollups_lose_what_an_engine_deletes_or_overwrites() {
+    for (operation, expected, left) in [
+        ("delete", "|2|0|1|5.0|", &[][..]),
+        ("overwrite", "|1|0|1|1.0|\n|2|0|1|5.0|", &[(0, 1, 1.0)]),
+        ("overwrite", "|1|0|2|21.0|\n|2|0|1|5.0|", &[(0, 1, 1.0), (1, 1, 20.0)]),
+    ] {
+        let (table, store, client) = setup().await;
+        let table = append(&table, &[(0, 1, 1.0), (1, 1, 2.0)]).await.unwrap();
+        let old = table.files().await.unwrap()[0].data_file.file_path().to_string();
+        append(&table, &[(0, 2, 5.0)]).await.unwrap();
+        let sums = "SELECT device, time_bucket(INTERVAL '1 minute', time) AS bucket, count(*) AS n, sum(value) AS total \
+                    FROM iot.r GROUP BY device, bucket";
+        query(&store, &format!("CREATE MATERIALIZED ROLLUP iot.r_1m AS {sums}")).await;
+        let read = |from: &str| {
+            format!("SELECT device, date_part('minute', bucket) AS minute, n, total FROM {from} ORDER BY 1, 2")
+        };
+        let by_rollup = read(&format!("({sums})"));
+        assert!(query(&store, &format!("EXPLAIN {by_rollup}")).await.contains("r_1m"), "it can't show anything");
+        assert_eq!(query(&store, &by_rollup).await, "|1|0|2|3.0|\n|2|0|1|5.0|");
+
+        let mut commit = foreign::rewrite(&client, &store.lake(), &old, left).await;
+        commit["updates"][0]["snapshot"]["summary"]["operation"] = operation.into();
+        let (status, answer) = client.post(TABLE, &commit).await;
+        assert_eq!(status, 200, "{answer}");
+
+        assert_eq!(query(&store, &by_rollup).await, expected, "before the refresh");
+        store.lake().table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
+        assert_eq!(query(&store, &read("iot.r_1m")).await, expected, "in the rollup");
+        assert!(query(&store, &format!("EXPLAIN {by_rollup}")).await.contains("r_1m"), "it's used again");
+        assert_eq!(query(&store, &by_rollup).await, expected, "after the refresh");
+    }
+}
+
 /// What Timelake keeps beside a table for its readers: the hint and the head are of the engine's version, the last-value
 /// index of the version before isn't taken for its, and rollups take its rows in.
 #[tokio::test]

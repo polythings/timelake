@@ -66,6 +66,34 @@ async fn cached_reads_give_the_same_answers() {
     assert!(stats.disk_hits > 0, "{stats:?}");
 }
 
+/// A scan reads the end of a file to about the length of its footer, or as much as the session's setting says.
+#[tokio::test]
+async fn a_scan_reads_little_more_than_the_footer() {
+    let warehouse = tempfile::tempdir().unwrap();
+    let mut o = opts();
+    // Footers come from the files, not from the head.
+    o.properties.insert(property::HEAD_FORMAT.into(), "none".into());
+    let t = open(warehouse.path(), &[]).create_table("iot.r", &common::schema(), o).await.unwrap();
+    // Values that don't repeat, so the file is much longer than 512 KiB.
+    let b = batch(T0, 25_000, 1_000_000, 8, |d, j| (f64::from(d) * 1e5 + j as f64).sin());
+    let (t, _) = t.append(&[b], no_maintenance()).await.unwrap();
+    let files = t.files().await.unwrap();
+    assert!(files.iter().all(|f| f.data_file.file_size_in_bytes() > 1_000_000), "{}", files.len());
+
+    let mut fetched = vec![];
+    for setting in [None, Some(400_000)] {
+        let lake = open(warehouse.path(), &[("timelake_cache", "memory"), ("timelake_cache_block_bytes", "4096")]);
+        let s = session(lake.clone());
+        if let Some(bytes) = setting {
+            rows(&s, &format!("SET datafusion.execution.parquet.metadata_size_hint = {bytes}")).await;
+        }
+        rows(&s, "SELECT time FROM iot.r WHERE device = 3 AND time = TIMESTAMP '2026-01-01 01:00:00'").await;
+        fetched.push(lake.storage().cache_stats().unwrap().bytes_fetched);
+    }
+    let more = fetched[1].saturating_sub(fetched[0]);
+    assert!((250_000..=400_000).contains(&more), "{fetched:?}");
+}
+
 #[test]
 fn cache_options_are_checked() {
     let dir = tempfile::tempdir().unwrap();

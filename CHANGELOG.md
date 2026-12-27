@@ -10,6 +10,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- `timelake load` loads history from files into a table that is in use: queries see all of it at once at the end, live
+  appends aren't held up, a load that was cut short goes on where it stopped, and nothing is loaded twice. In Python,
+  `table.load(id)` takes parts with `add` and shows them with `publish`; in Rust, `Table::load`. If the table has a row
+  with the same series and time, that one counts, or the loaded one with `--on-conflict loaded`
+  (`on_conflict="loaded"`). `timelake loads` lists the loads that aren't published and discards them. A load is known by
+  its id for as long as batch ids are ([#679](https://github.com/polythings/timelake/issues/679)).
 - For AWS Lambda and other hosts that stop a process between calls: with the storage option
   `timelake_background_writes=off`, a commit returns after its version hint and head are written. `timelake.flush()` in
   Python waits for those of earlier commits, with an optional `timeout`, and says what isn't written. Before, they could
@@ -45,6 +51,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Benchmarks: Delta Lake as a system, written by delta-rs and read by DuckDB. The lakehouse profile runs it.
 - Benchmarks: Paimon as a system, written through its Java API and read by DuckDB. The time its JVM takes to start is
   recorded by itself. The lakehouse profile runs it.
+- Benchmarks: Hudi as a system, written with its Java client and read by DuckDB. The lakehouse profile runs it.
 - Benchmarks: DuckLake as a system, with its catalog in a DuckDB file, in SQLite, or in PostgreSQL, and with or without
   small inserts kept in the catalog. Results have the size of the catalog and the CPU time of the whole machine, and the
   cost counts the catalog's disk. `bench/profiles/lakehouse.toml` runs it beside Timelake and Iceberg.
@@ -135,6 +142,17 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `Table::rows_of_append` returns the rows that an append wrote, as long as the table has its snapshot, and
   `Table::rows_of_batch` those of one batch, or nothing if the snapshot is gone or the append has rows of other batches.
   Neither returns the rows of a commit that several appends share.
+- The rules of `timelake-ingest` can change while it runs. Named rule sets, stored in `_timelake/` of the lake, hold rules,
+  settings, known series, and retired ones; the library, `timelake-ingest rules`, and HTTP with a token replace one in a single
+  step or change a part of it. A setting gives some series or groups other limits, another severity, or `params` of their
+  own. After a change, rules go on with what they remember, or begin anew with `on_change: restart`; the newest row of
+  each series is judged by the new limits, and incidents of what is gone are cleared. What the table or another rule set
+  makes unusable is left out and reported, and the rows go on. What can't be read ends no incident.
+- `while` lets a rule look only as long as the newest row of another series fulfils a condition, and `missing_data`
+  also reports known series that never sent a row.
+- **Breaking:** namespaces that begin with `_` are Timelake's own. Creating or naming a table in one is an error, and lists
+  of namespaces don't have them. What isn't a table's is in `_timelake/`, such as the rule sets of a pipeline. Tables can
+  still have names that begin with `_`.
 - `Table::earlier_schemas` in Rust returns the schemas that the table had before the one it has now.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog.
   It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
@@ -144,9 +162,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   header `Timelake-Rebase-Appends: true`. Their appends go on top of what others committed first, several in one version,
   where they would try again and give up (`--rebase-appends`). Timelake's own writers and `timelake maintain` ask it to let
   them go first (`timelake_commit_requests`). Engines can ask the catalog which files a query has to read. A commit after
-  which Timelake couldn't read or write the table is refused with the reason, such as one with row-level deletes. An
-  engine is told that its commit failed only if no table needs the files that it wrote, also when a proxy sends the
-  commit twice.
+  which Timelake couldn't read or write the table is refused with the reason, such as one with row-level deletes, and so
+  is one that loses files of the table without saying that it removes them. Deletes and overwrites that write data files
+  again (copy-on-write) are accepted, also in a table with rollups. An engine is told that its commit failed only if no
+  table needs the files that it wrote, also when a proxy sends the commit twice.
   If an engine expires snapshots, the table still knows their batches, so one that is sent again isn't written twice.
   The program listens on this machine only unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or
   `--token-file`) or `--allow-anonymous` where other machines reach it. In the repository, not on crates.io yet ([spec
@@ -253,6 +272,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   is the default on object storage. That avoids the first, and most cases of the last. Another fault of such queries is
   still there: `SELECT DISTINCT` over some grouped subqueries
   ([#747](https://github.com/polythings/timelake/issues/747)).
+- `SET datafusion.execution.parquet.metadata_size_hint` applies to the scans of a session that is already open. Before,
+  only the settings that a session was opened with did.
+- `timelake-ingest`: a pipeline whose table was dropped with its files kept, and created again together with its events
+  table, no longer writes the old table's last events into the new events table
+  ([#704](https://github.com/polythings/timelake/issues/704)).
 - The TypeScript writer stored `NaN` and `Infinity` as null, without an error, since JSON has no such numbers, and an
   invalid `Date`, too. A `float` or `double` column keeps these numbers now, other columns of numbers refuse them, and an
   invalid `Date` is an error. `append` with an Arrow IPC stream was never affected.
@@ -928,6 +952,15 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- A query reads less from the end of each data file to get its footer: about as much as a footer takes with the table's
+  columns, row groups, and pages, and at least 64 KiB, instead of always 512 KiB (#636).
+  On S3, an export of one customer from 365 small files took 0.67 seconds instead of 0.94 without the block cache, and
+  0.79 instead of 0.94 with it.
+  `datafusion.execution.parquet.metadata_size_hint` still sets the size, if it is another than DataFusion's default.
+- A lake has at most 64 reads of data open at the same time on object storage (#671, #713). On S3, queries that opened
+  hundreds of connections at once sent more name look-ups than AWS takes, and waited 5 seconds for those that got lost. A
+  sum over six large files took 0.8 seconds instead of 5.2, and the slowest of 15 exports from 365 files 0.7 instead of
+  5.2. The new storage option `timelake_open_reads` changes the number, and `0` takes the limit away.
 - Rust and Python: commits that one lake object makes to the same table wait in a queue, first come, first served, and
   appends that wait there go into one commit (#563). So the threads and tasks of one process no longer race for the next
   version, and a table takes more appends a second than commits. On S3 with 8 writers in one process, each with an append

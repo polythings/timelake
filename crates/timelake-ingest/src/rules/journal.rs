@@ -28,7 +28,7 @@ use timelake_format::layout::ingest_dir;
 use tokio::sync::OwnedMutexGuard;
 
 use super::events::batch_id;
-use super::state::State;
+use super::state::{State, Whole};
 use crate::destination::AppendError;
 use crate::numbered::{Numbered, Version, number};
 use crate::stats::{Counters, add};
@@ -44,6 +44,17 @@ const ROWS_EXTENSION: &str = ".arrows";
 pub(super) trait EventLog: std::fmt::Debug + Send + Sync {
     /// Appends `rows` as one commit. The same `id` again writes nothing, and returns `false`.
     async fn append(&self, id: &str, rows: &[RecordBatch]) -> Result<bool, AppendError>;
+}
+
+/// For whoever only reads.
+#[derive(Debug)]
+struct NoLog;
+
+#[async_trait]
+impl EventLog for NoLog {
+    async fn append(&self, _: &str, _: &[RecordBatch]) -> Result<bool, AppendError> {
+        Ok(false)
+    }
 }
 
 /// The state of one part, and the file it was read from or written to.
@@ -81,6 +92,10 @@ pub(super) struct Journal {
     counters: Arc<Counters>,
     /// What this process has read or written last, by part. It counts only as long as it is the newest.
     known: Mutex<HashMap<String, Known>>,
+    /// The state of each part whose events this process has written to their table last. If the state itself is
+    /// forgotten, as after an error, it is read again, and these events aren't written once more: nobody knows whether
+    /// their table is still the same one.
+    told: Mutex<HashMap<String, Version>>,
     /// See [`Self::hold`].
     held: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -94,7 +109,16 @@ impl Journal {
         log: Arc<dyn EventLog>,
         counters: Arc<Counters>,
     ) -> Self {
-        Self { objects, folder, table, log, counters, known: Mutex::default(), held: Mutex::default() }
+        Self {
+            objects,
+            folder,
+            table,
+            log,
+            counters,
+            known: Mutex::default(),
+            told: Mutex::default(),
+            held: Mutex::default(),
+        }
     }
 
     /// The states of `pipeline` for `table`, in `<table>/ingest/<pipeline>/rules/<table id>`. With the id, a
@@ -116,6 +140,16 @@ impl Journal {
         self.table == table.metadata().uuid().to_string()
     }
 
+    /// What the states of all parts have that isn't about a series, without doing anything with their events.
+    pub(super) async fn wholes(table: &Table, pipeline: &str) -> Result<Vec<Whole>, AppendError> {
+        let journal = Self::of(table, pipeline, Arc::new(NoLog), Arc::default())?;
+        let mut wholes = vec![];
+        for part in journal.parts().await?.into_keys() {
+            wholes.push(journal.newest(&part).await?.state.whole);
+        }
+        Ok(wholes)
+    }
+
     fn files(&self, part: &str) -> Numbered {
         Numbered::new(self.objects.clone(), self.folder.clone().join(part), EXTENSION)
     }
@@ -135,12 +169,16 @@ impl Journal {
     /// The newest state of `part`, whoever stored it. Its events are in their table then.
     pub(super) async fn read(&self, part: &str) -> Result<Known, AppendError> {
         let mut known = self.newest(part).await?;
+        if self.told().get(part).is_some_and(|told| told.is(&known.version)) {
+            known.events.clear();
+        }
         if !known.events.is_empty() {
             let rows = known.events.iter().map(RecordBatch::num_rows).sum();
             let id = batch_id(&known.events).map_err(timelake::Error::from)?;
             if self.log.append(&id, &known.events).await? {
                 add(&self.counters.events, rows);
             }
+            self.told().insert(part.into(), known.version.clone());
             known.events.clear();
         }
         Ok(known)
@@ -276,6 +314,10 @@ impl Journal {
     fn known(&self) -> MutexGuard<'_, HashMap<String, Known>> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn told(&self) -> MutexGuard<'_, HashMap<String, Version>> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// `rows` as Arrow IPC streams, one for each batch: the schema of the table can have changed between two of them.
@@ -338,6 +380,25 @@ mod tests {
         known.state.series.insert(series.into(), Series::default());
         let count = known.state.series.len();
         journal.write("one", known, event(series)).await.unwrap().then_some(count)
+    }
+
+    /// Whoever takes the state and doesn't put it back, as after an error or if nobody waits for them any more, costs one
+    /// more read. The events aren't written again, not even if their table is another one by now, which has none.
+    #[tokio::test]
+    async fn a_state_that_was_taken_and_lost_does_not_write_its_events_again() {
+        let (shared, log) = (Arc::new(InMemory::new()), Arc::new(Log::default()));
+        let journal = journal(&shared, "t", &log);
+        assert_eq!(add_series(&journal, "a").await, Some(1));
+        journal.publish("one").await.unwrap();
+        assert_eq!(std::mem::take(&mut *log.0.lock().unwrap()).len(), 1);
+        for _ in 0..2 {
+            assert_eq!(journal.read("one").await.unwrap().state.series.len(), 1);
+            assert_eq!(*log.0.lock().unwrap(), [""; 0]);
+        }
+        // Those of the next state are written.
+        assert_eq!(add_series(&journal, "b").await, Some(2));
+        drop(journal.read("one").await.unwrap());
+        assert_eq!(*log.0.lock().unwrap(), [batch_id(&event("b")).unwrap()]);
     }
 
     /// Of two processes with the same part, the one that comes second starts again from what the first

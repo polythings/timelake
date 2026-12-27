@@ -162,7 +162,7 @@ struct Process {
 impl Process {
     async fn start(served: &Served, config: Config, decoder: Option<Counts>) -> Self {
         let inputs = config.inputs.clone();
-        Self::of(Pipeline::open(config).await.unwrap(), &inputs, served, decoder)
+        Self::of(Box::pin(Pipeline::open(config)).await.unwrap(), &inputs, served, decoder)
     }
 
     /// One whose commits begin when the test gives a permit.

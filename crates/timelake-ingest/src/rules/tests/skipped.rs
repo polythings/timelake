@@ -3,7 +3,7 @@
 use object_store::ObjectStoreExt;
 
 use super::kinds::{Kind, Row, is_within, rows};
-use super::limits::{HIGH, alone, fail, row, skipped};
+use super::limits::{HIGH, alone, fail, in_force, row, skipped};
 use super::*;
 
 /// Lets rule 0 fail until it goes on without the commit with `rows`, and nothing else is there to look at.
@@ -126,7 +126,8 @@ async fn a_file_with_rows_that_nobody_can_read_holds_up_no_commit() {
 #[tokio::test]
 async fn events_that_can_not_be_made_hold_up_no_commit() {
     let (mut kind, _, log) = alone(HIGH, "{}").await;
-    kind.rules.readings[0].index = 99;
+    let nothing = Arc::new(timelake::arrow::datatypes::Schema::empty());
+    let schema = std::mem::replace(&mut kind.rules.events.schema, nothing.clone());
     for n in 1..8 {
         kind.commit(&n.to_string(), &[row(n, "a", 90.0)]).await;
         assert_eq!((log.lines().len(), skipped(&kind)), (0, usize::try_from(n).unwrap()));
@@ -134,11 +135,11 @@ async fn events_that_can_not_be_made_hold_up_no_commit() {
     let known = kind.rules.journal.read(WHOLE).await.unwrap();
     assert!(!known.state.whole.waits(None), "it tries them again forever");
     kind.rules.journal.keep(WHOLE, known);
-    kind.rules.readings[0].index = 0;
+    kind.rules.events.schema = schema;
     assert_eq!(kind.rules.retry_all(Otherwise::Keep).await.unwrap(), 0);
     assert_eq!(log.lines(), ["1 raised x/a 1-1.000001 1 x1 rows"]);
     // And if it stays as it is, they can be given up.
-    kind.rules.readings[0].index = 99;
+    kind.rules.events.schema = nothing;
     kind.commit("cleared", &[row(9, "a", 20.0)]).await;
     assert_eq!(skipped(&kind), 1);
     assert_eq!(kind.rules.retry_all(Otherwise::Forget).await.unwrap(), 0);
@@ -150,7 +151,7 @@ async fn a_clock_that_fails_for_a_rule_is_looked_at_again() {
     let of =
         |name| format!("{{name: {name}, settle: 1s, expected: {{start: value > 1, expect: value < 1, within: 5s}}}}");
     let (kind, _, log) = alone(&[of("one"), of("two")].join(", "), "{}").await;
-    kind.rules.readings[0].clock_failures.store(1, Ordering::SeqCst);
+    kind.rules.in_force().readings[0].clock_failures.store(1, Ordering::SeqCst);
     let journal = &kind.rules.journal;
     kind.look(journal, &[row(1, "a", 5.0)], 1).await;
     kind.look(journal, &[], 100).await;
@@ -269,6 +270,15 @@ async fn a_commit_that_is_given_up_ends_a_run_too() {
     }
 }
 
+/// The table has lost a column of the only rule. Returns the rule as it was.
+fn set_aside(kind: &mut Kind) -> ReadingRule {
+    let in_force = in_force(kind);
+    let reading = in_force.readings.pop().unwrap();
+    let variant = reading.variants.all().next().cloned();
+    in_force.set_aside.insert(reading.name.clone(), SetAside { variant, misses_rows: true });
+    reading
+}
+
 /// The table has lost a column of the rule for a while. What came meanwhile can end a run or a wait, also in a group.
 #[tokio::test]
 async fn what_came_while_a_rule_had_no_columns_ends_a_run_and_a_wait() {
@@ -282,20 +292,13 @@ async fn what_came_while_a_rule_had_no_columns_ends_a_run_and_a_wait() {
             let (mut kind, _, log) = alone(&rule, "{}").await;
             let journal = kind.journal(&Arc::default(), &log);
             kind.look(&journal, &[row(1, "a", 90.0)], 1).await;
-            let reading = kind.rules.readings.pop().unwrap();
-            kind.rules.unusable.push(Unusable {
-                index: 0,
-                name: reading.name.clone(),
-                is_about_groups: reading.grouping > 0,
-                misses_rows: true,
-                telling: reading.telling,
-            });
+            let reading = set_aside(&mut kind);
             assert!(kind.rules.look_at_rows());
             if misses {
                 kind.look(&journal, &[row(2, "a", 20.0)], 2).await;
             }
-            kind.rules.unusable.clear();
-            kind.rules.readings.push(reading);
+            in_force(&mut kind).set_aside.clear();
+            in_force(&mut kind).readings.push(reading);
             kind.look(&journal, &[], 1_000).await;
             if rule.contains("range") {
                 kind.look(&journal, &[row(3, "a", 90.0)], 1_000).await;
@@ -317,11 +320,9 @@ async fn what_came_while_a_rule_had_no_columns_ends_a_run_and_a_wait() {
 async fn an_incident_of_a_rule_without_its_columns_is_cleared_when_its_series_is_forgotten() {
     let (mut kind, _, log) = alone(HIGH, "{max_rule_series: 2}").await;
     kind.commit("one", &[row(1, "a", 90.0)]).await;
-    let reading = kind.rules.readings.pop().unwrap();
-    let (name, telling) = (reading.name, reading.telling);
-    kind.rules.unusable.push(Unusable { index: 0, name, is_about_groups: false, misses_rows: true, telling });
+    set_aside(&mut kind);
     // Those with an incident are the last to go, so there is no place for any.
-    kind.rules.most_series = 0;
+    kind.rules.source.most_series = 0;
     let journal = &kind.rules.journal;
     kind.look(journal, &[row(2, "b", 20.0)], 2).await;
     journal.publish(WHOLE).await.unwrap();

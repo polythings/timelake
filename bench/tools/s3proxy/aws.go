@@ -72,6 +72,8 @@ type awsProxy struct {
 	mu      sync.Mutex
 	session aws.Credentials // S3 Express session credentials
 	conns   sync.Map        // net.Conn -> *http.Transport
+
+	cache *answerCache // nil: every request goes to the store
 }
 
 type connKey struct{}
@@ -80,13 +82,13 @@ type connKey struct{}
 type countedKey struct{}
 
 // serveAWS proxies both listeners to the bucket; probes, whose requests aren't counted, may be nil.
-func serveAWS(counting, probes net.Listener, clientBucket, bucket, region string) {
+func serveAWS(counting, probes net.Listener, clientBucket, bucket, region string, cache *answerCache) {
 	cfg, err := config.LoadDefaultConfig(context.Background(), config.WithRegion(region))
 	if err != nil {
 		log.Fatal(err)
 	}
 	p := &awsProxy{
-		clientBucket: clientBucket, bucket: bucket, region: region, cfg: cfg, service: "s3",
+		clientBucket: clientBucket, bucket: bucket, region: region, cfg: cfg, service: "s3", cache: cache,
 		host:   fmt.Sprintf("%s.s3.%s.amazonaws.com", bucket, region),
 		signer: v4.NewSigner(func(o *v4.SignerOptions) { o.DisableURIPathEscaping = true }),
 	}
@@ -178,6 +180,25 @@ func classify(r *http.Request) string {
 }
 
 func (p *awsProxy) RoundTrip(r *http.Request) (*http.Response, error) {
+	if p.cache == nil {
+		return p.fromStore(r)
+	}
+	key := cacheKey(r)
+	if key == "" {
+		return p.fromStore(r)
+	}
+	if resp := p.cache.get(key); resp != nil {
+		return resp, nil
+	}
+	resp, err := p.fromStore(r)
+	if err != nil {
+		return nil, err
+	}
+	return p.cache.keep(key, resp)
+}
+
+// fromStore sends a request to S3, signed again, and counts it.
+func (p *awsProxy) fromStore(r *http.Request) (*http.Response, error) {
 	counted, _ := r.Context().Value(countedKey{}).(bool)
 	count := func(kind string) {
 		if counted {

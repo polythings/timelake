@@ -270,7 +270,11 @@ impl Table {
 
     /// Writes each partition's rows to Parquet, a few partitions at a time. Every partition's write
     /// runs to its end, so one that fails doesn't drop the others halfway with their uploads open.
-    async fn write_partitions(&self, partitions: Vec<PartitionRows>, uploads: &Uploads) -> Result<Vec<DataFile>> {
+    pub(crate) async fn write_partitions(
+        &self,
+        partitions: Vec<PartitionRows>,
+        uploads: &Uploads,
+    ) -> Result<Vec<DataFile>> {
         let props = writer_properties(self)?;
         let rows_per_group = self.contract().row_group_rows;
         // The futures are created up front (not in a stream closure) so the returned future stays
