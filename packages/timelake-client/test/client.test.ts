@@ -8,7 +8,7 @@ import { z } from "zod"
 
 import { Lake, readerVersion, zodSource, type AggOp, type Fetch } from "../src/index"
 import { ParquetFile } from "../src/wasm/timelake_wasm.js"
-import { buildFixture, POINTS, SERIES, START, type Fixture } from "./fixture"
+import { buildFixture, POINTS, PROGRAMS_MS, SERIES, START, testPrograms, type Fixture } from "./fixture"
 
 let fx: Fixture
 let lake: Lake
@@ -16,7 +16,7 @@ let lake: Lake
 beforeAll(() => {
   fx = buildFixture()
   lake = new Lake(fx.url)
-})
+}, PROGRAMS_MS)
 afterAll(() => fx?.close())
 
 const Reading = z.object({
@@ -125,7 +125,7 @@ test("notices a version newer than the head", async () => {
   expect((await t.info()).version).toBe(Number(hint) + 1)
 })
 
-test("a table that was dropped, and the next one under its name", async () => {
+testPrograms("a table that was dropped, and the next one under its name", async () => {
   createSmall("again", 1.5)
   const meta = metadataDir("again")
   const [head, hint] = [
@@ -178,7 +178,7 @@ test("a table that was dropped, and the next one under its name", async () => {
   await expectTheNewOne(reopened())
 })
 
-test("a handle many versions behind reads the newest version once cacheMs is over", async () => {
+testPrograms("a handle many versions behind reads the newest version once cacheMs is over", async () => {
   createSmall("behind", 0)
   const expiring = new Lake(fx.url, { cacheMs: 0 }).table("iot.behind")
   const cached = new Lake(fx.url, { cacheMs: 60_000 }).table("iot.behind")
@@ -194,7 +194,7 @@ test("a handle many versions behind reads the newest version once cacheMs is ove
   expect((await cached.info()).version).toBe(first)
 })
 
-test("without cacheMs, a handle reuses a version for the table's version-check-interval", async () => {
+testPrograms("without cacheMs, a handle reuses a version for the table's version-check-interval", async () => {
   createSmall("checked", 0)
   createSmall("unchecked", 0)
   fx.cli("alter", "iot.checked", "--set", "version-check-interval=0s")
@@ -240,7 +240,7 @@ test("a check for a newer version that failed isn't one", async () => {
   expect(checks).toBe(0)
 })
 
-test("a handle behind the versions maintenance deleted reads the newest version", async () => {
+testPrograms("a handle behind the versions maintenance deleted reads the newest version", async () => {
   createSmall("expired", 0)
   const t = new Lake(fx.url, { cacheMs: 0 }).table("iot.expired")
   const first = (await t.info()).version
@@ -389,24 +389,28 @@ test("latest scans tables without a last-value index (B12)", async () => {
 test.each([
   ["has the index inline", "lost-inline", undefined, 1],
   ["only names the index", "lost-named", "head-inline-bytes=0", 2],
-])("latest of a table whose last-value index was deleted, and whose head %s", async (_, name, setting, files) => {
-  createSmall(name, 1)
-  if (setting) fx.cli("alter", `iot.${name}`, "--set", setting)
-  appendSmall(name, 1, 2)
-  const table = () => new Lake(fx.url).table(`iot.${name}`)
-  const before = await table().latest()
-  expect(before.map((r) => r.velocity)).toEqual([2])
-  const meta = metadataDir(name)
-  for (const file of readdirSync(meta).filter((f) => f.startsWith("lvi-"))) rmSync(path.join(meta, file))
-  const opened = table()
-  expect(await opened.latest()).toEqual(before)
-  // The index in the head counts as a file. Without it, both data files are read.
-  expect(opened.lastStats.files).toBe(files)
-  appendSmall(name, 2, 3)
-  expect((await table().latest()).map((r) => r.velocity)).toEqual([3])
-})
+])(
+  "latest of a table whose last-value index was deleted, and whose head %s",
+  async (_, name, setting, files) => {
+    createSmall(name, 1)
+    if (setting) fx.cli("alter", `iot.${name}`, "--set", setting)
+    appendSmall(name, 1, 2)
+    const table = () => new Lake(fx.url).table(`iot.${name}`)
+    const before = await table().latest()
+    expect(before.map((r) => r.velocity)).toEqual([2])
+    const meta = metadataDir(name)
+    for (const file of readdirSync(meta).filter((f) => f.startsWith("lvi-"))) rmSync(path.join(meta, file))
+    const opened = table()
+    expect(await opened.latest()).toEqual(before)
+    // The index in the head counts as a file. Without it, both data files are read.
+    expect(opened.lastStats.files).toBe(files)
+    appendSmall(name, 2, 3)
+    expect((await table().latest()).map((r) => r.velocity)).toEqual([3])
+  },
+  PROGRAMS_MS,
+)
 
-test("latest scans a table whose last-value index was deleted, until the engine has built one", async () => {
+testPrograms("latest scans a table whose last-value index was deleted, until the engine has built one", async () => {
   createSmall("lost", 1)
   appendSmall("lost", 1, 2)
   const meta = metadataDir("lost")
