@@ -195,6 +195,8 @@ fn all_but_times(table: &Table) -> Value {
     for entry in metadata["snapshot-log"].as_array_mut().unwrap() {
         entry.as_object_mut().unwrap().remove("timestamp-ms").unwrap();
     }
+    // They have no order in iceberg-rust.
+    metadata["snapshots"].as_array_mut().unwrap().sort_by_key(|snapshot| snapshot["snapshot-id"].as_i64());
     metadata
 }
 
