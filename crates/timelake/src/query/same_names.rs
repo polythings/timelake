@@ -86,6 +86,10 @@ impl PhysicalOptimizerRule for BySingleNames {
 }
 
 /// The names of `node`'s columns by which a filter finds another column than its own, in `node` or in a child.
+///
+/// A node whose columns are those of its input, in the same places, can only go wrong by a name that it has twice itself.
+/// Timelake's own nodes that hand on filters are such: `InOrder`, `DedupExec`, and `NewestFirstExec` stand above scans of
+/// one table, and `InTimeOrderExec` can stand above a join.
 fn misleading_names(node: &Arc<dyn ExecutionPlan>) -> HashSet<String> {
     let mut names = shared_names(&node.schema());
     if let Some(join) = node.downcast_ref::<HashJoinExec>() {
@@ -141,7 +145,8 @@ fn shared_names(schema: &Schema) -> HashSet<String> {
     schema.fields().iter().filter(|f| !seen.insert(f.name())).map(|f| f.name().clone()).collect()
 }
 
-/// Lets filters through to `input` that use none of the `shared` names, which lead to several columns. It is only there while filters are given to scans.
+/// Lets filters through to `input` that use none of the `shared` names, which lead to several columns. It is only there
+/// while filters are given to scans.
 #[derive(Debug)]
 struct Gate {
     input: Arc<dyn ExecutionPlan>,

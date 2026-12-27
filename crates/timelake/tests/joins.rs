@@ -226,6 +226,10 @@ async fn random_joins_match_nested_loops() {
         let columns: Vec<_> =
             tables.iter().flat_map(|t| COLUMNS.map(|c| format!("CAST(t{t}.{c} AS BIGINT)"))).collect();
         let sql = format!("SELECT {} FROM {}{sql}", columns.join(", "), joined.sql);
+        // The gates that keep filters from the wrong columns are for planning only.
+        let plan = with.sql(&sql).await.unwrap().create_physical_plan().await.unwrap();
+        let plan = timelake::datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+        assert!(!plan.contains("Gate"), "{sql}: {plan}");
         for (ctx, filters) in [(&with, "with"), (&without, "without")] {
             let rows = answer(ctx, &sql).await;
             if rows != expected {
