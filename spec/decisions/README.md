@@ -112,6 +112,7 @@ missing.
 | 60 | [The catalog plans a scan for a client that asks, and doesn't tell clients to ask](0060-the-catalog-plans-scans-if-asked.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 61 | [The catalog doesn't announce commits](0061-the-catalog-announces-no-commits.md) | Rejected | 2026-12-26 | High | None |
 | 63 | [The newest row of some series comes from the last-value index](0063-newest-row-from-the-index.md) | Accepted | 2026-12-26 | High | In the repository |
+| 68 | [The first read of a footer is as long as the footer is likely to be](0068-first-read-of-a-footer.md) | Accepted | 2026-12-26 | High | In the repository |
 
 <!-- decisions:end -->
 

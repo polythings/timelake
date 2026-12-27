@@ -196,6 +196,30 @@ async fn a_cold_partition_is_merged_while_others_append_to_the_newest() {
     }
 }
 
+/// A device with a wrong clock sent a row from 100 years ahead. The partition of now still gets rows, so it isn't cold:
+/// its files are merged in size tiers, as without that row.
+#[tokio::test]
+async fn a_row_from_the_future_makes_no_partition_cold() {
+    for by in [AutoMaintainBy::EveryAppend, AutoMaintainBy::OneAppend] {
+        let mut rewritten = vec![];
+        for first in [-2 * HOUR, 36_500 * DAY] {
+            let now = now();
+            let (store, _) = What::Merge.before(by, now).await;
+            let mut t = reopen(&store).table("iot.r").await.unwrap();
+            let mut files = vec![];
+            for time in std::iter::once(first).chain(10..40) {
+                let (next, result) =
+                    t.append(&[batch(&[(now + time, 2, 1.0)])], AppendOptions::default()).await.unwrap();
+                files.push(result.maintenance.map_or(0, |report| report.unwrap().files_rewritten));
+                t = next;
+            }
+            rewritten.push(files);
+        }
+        assert!(rewritten[0].contains(&8), "{by:?}: {rewritten:?}");
+        assert_eq!(rewritten[1], rewritten[0], "{by:?}");
+    }
+}
+
 /// With the default settings, a partition becomes cold after the snapshot of its last append has expired. One append
 /// merges it all the same, since enough of those before it are listed.
 #[tokio::test]

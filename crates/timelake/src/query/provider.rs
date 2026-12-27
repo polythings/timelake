@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::{Session as DfSession, TableProvider};
-use datafusion::common::config::TableParquetOptions;
+use datafusion::common::config::{ParquetOptions, TableParquetOptions};
 use datafusion::common::stats::Precision;
 use datafusion::common::{DFSchema, ScalarValue, Statistics};
 use datafusion::common::{JoinType, NullEquality};
@@ -320,7 +320,9 @@ impl<'a> Scan<'a> {
 
     /// Gets the footers of `files` for the scan.
     async fn read_footers(&self, files: impl Iterator<Item = &LiveEntry>) -> DfResult<()> {
-        let prefetch = self.state.table_options().parquet.global.metadata_size_hint;
+        // Only if it was set: DataFusion's default of 512 KiB is more than most files need.
+        let hint = self.state.config_options().execution.parquet.metadata_size_hint;
+        let prefetch = hint.filter(|_| hint != ParquetOptions::default().metadata_size_hint);
         Ok(self.opened.read_footers(self.table, files, prefetch).await?)
     }
 

@@ -16,6 +16,7 @@ const APPENDS: usize = 400;
 /// How many snapshots the table lists, with the default settings.
 const SNAPSHOTS: usize = 100;
 const DAY_MICROS: i64 = 86_400_000_000;
+const DAY_MS: i64 = DAY_MICROS / 1000;
 
 /// A linear congruential generator: the same histories in each run.
 struct Random(u64);
@@ -75,6 +76,8 @@ struct Table {
     commits: Vec<PastCommit>,
     names: usize,
     now_ms: i64,
+    /// Whether the rows are of now. Otherwise, all days are long over by the clock.
+    live: bool,
     /// How many turns of a writer a merge takes besides its commit. An append takes one.
     takes: usize,
     /// How many small files there were in the partition of each append.
@@ -107,7 +110,8 @@ impl Table {
             files: vec![],
             commits: vec![],
             names: 0,
-            now_ms: 0,
+            now_ms: 20_000 * DAY_MS,
+            live: false,
             takes,
             small: vec![],
             merges: 0,
@@ -133,6 +137,9 @@ impl Table {
     /// An append of a few rows to `day`, and the maintenance that the writer finds to do.
     fn append(&mut self, kind: Kind, day: i32) -> Option<MaintainOptions> {
         let newest_time = (i64::from(day) + 1) * DAY_MICROS - 1;
+        if self.live {
+            self.now_ms = self.now_ms.max(i64::from(day) * DAY_MS + DAY_MS / 12);
+        }
         let summary = (kind == Kind::New).then(|| Maintains::Files.summary(Some(newest_time)));
         let sequence_number = self.commit(summary.into_iter().flatten());
         let size = 1_000 + self.random.below(8_000);
@@ -160,7 +167,7 @@ impl Table {
             newest_time: Some(f.newest_time),
             matches: true,
         });
-        let plan = compaction_plan(&self.contract, &files.collect::<Vec<_>>(), opts, 0);
+        let plan = compaction_plan(&self.contract, &files.collect::<Vec<_>>(), opts, self.now_ms * 1000);
         let files = |g: &[usize]| g.iter().map(|&i| self.files[i].clone()).collect();
         (plan.groups.iter().map(|g| files(&g.files)).collect(), plan.more_to_compact)
     }
@@ -216,7 +223,10 @@ fn step(table: &mut Table, writer: &mut Writer, dies: u64, day: i32) -> bool {
 
 /// Runs writers of these `kinds`, with a new day after each 150 appends, and returns the table.
 fn run(seed: u64, kinds: &[Kind], dies: u64, takes: usize) -> Table {
-    let mut table = Table::new(seed, takes);
+    run_on(Table::new(seed, takes), kinds, dies)
+}
+
+fn run_on(mut table: Table, kinds: &[Kind], dies: u64) -> Table {
     let mut writers: Vec<_> = kinds.iter().map(|&kind| Writer { kind, merge: None }).collect();
     let mut appends = 0;
     while appends < APPENDS {
@@ -303,6 +313,36 @@ fn a_day_that_is_over_is_merged_while_others_append_to_the_next() {
             }
         }
         assert!(ended && appends > 16, "{writers} writers, {seed}: {appends}");
+    }
+}
+
+/// A device with a wrong clock sent a row from 100 years ahead. The merges are the same as without it.
+#[test]
+fn a_row_from_the_future_makes_no_more_merges() {
+    for (writers, dies, seed) in [1, 8]
+        .into_iter()
+        .flat_map(|n| [(n, 0), (n, 10)])
+        .flat_map(|(n, dies)| (0..HISTORIES).map(move |s| (n, dies, s)))
+    {
+        // In both, the first row is in a partition of its own.
+        let with_first = |newest_time| {
+            let mut table = Table { live: true, now_ms: 0, ..Table::new(seed, 1) };
+            let sequence_number = table.commit(Maintains::Files.summary(Some(newest_time)));
+            let path = String::new();
+            table.add(&File {
+                path,
+                day: 36_500,
+                size: 1_000,
+                sequence_number,
+                added_by: sequence_number,
+                newest_time,
+            });
+            let table = run_on(table, &vec![Kind::New; writers], dies);
+            (table.files[1..].to_vec(), table.merges, table.lost, table.read, table.small)
+        };
+        let without = with_first(0);
+        assert!(without.1 > 0);
+        assert_eq!(with_first(36_500 * DAY_MICROS), without, "{writers} writers, {dies}, {seed}");
     }
 }
 
