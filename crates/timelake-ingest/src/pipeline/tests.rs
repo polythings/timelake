@@ -558,8 +558,11 @@ async fn open_faulty(dir: &TempDir, more: &str, fault: Fault) -> (Pipeline, Arc<
 }
 
 pub(crate) async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) -> (Pipeline, Arc<Faulty>) {
-    let lake = lake(dir);
-    let table = open_table(&lake, &config.outputs.table).await.unwrap();
+    start_faulty_in(&lake(dir), config, fault).await
+}
+
+async fn start_faulty_in(lake: &Lake, config: Config, fault: Fault) -> (Pipeline, Arc<Faulty>) {
+    let table = open_table(lake, &config.outputs.table).await.unwrap();
     let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
     let when_replaced = config.outputs.table.when_replaced;
     let destination = Arc::new(Faulty {
@@ -571,7 +574,7 @@ pub(crate) async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) ->
         rows_read: AtomicUsize::new(0),
         history: Mutex::default(),
     });
-    (Pipeline::start(&lake, config, &table, destination.clone(), counters).await.unwrap(), destination)
+    (Pipeline::start(lake, config, &table, destination.clone(), counters).await.unwrap(), destination)
 }
 
 /// A batch of a good record and a bad one.

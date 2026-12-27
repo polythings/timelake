@@ -2,6 +2,7 @@
 //! of metadata files, and the state of an ingestion ([`timelake_format::ingest_state`]).
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -164,6 +165,12 @@ pub(crate) async fn find(table: &Table, ids: &[String]) -> Result<HashMap<String
 pub(crate) fn remember(table: &Table, uri: &str, batches: &[BatchId]) {
     let ids = MetadataFile::BatchIds(Arc::new(batches.iter().map(|batch| batch.id.clone()).collect()));
     table.lake().caches().metadata.insert(uri.to_string(), ids);
+}
+
+/// The places of the data files of the batch `id` among those that its commit added, whose ids are in the file `uri`.
+/// `None` if nobody can tell.
+pub(crate) async fn files_of(table: &Table, uri: &str, id: &str) -> Result<Option<Range<usize>>> {
+    Ok(timelake_format::batch_ids::files_of(table.lake().storage().read(uri).await?, id)?)
 }
 
 async fn ids_in(table: &Table, uri: &str) -> Result<Arc<HashSet<String>>> {

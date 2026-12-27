@@ -138,7 +138,7 @@
     "decided": "2026-12-26",
     "confidence": "high",
     "rawData": "some",
-    "summary": "Appends that wait for each other in one process go into one commit by default. With 8 threads that append without a pause, the table takes 28 appends a second instead of 9, for a third of the requests. The cost: a snapshot can have the rows of several appends, so a rollback takes out all of them, and `rows_of_append` can't tell them apart. `one-by-one` keeps one snapshot for each append.",
+    "summary": "Appends that wait for each other in one process go into one commit by default. With 8 threads that append without a pause, the table takes 28 appends a second instead of 9, for a third of the requests. The cost: a snapshot can have the rows of several appends, so a rollback takes out all of them, and `rows_of_append` can't tell them apart. (Since #714 the file with the batch ids says which data files are of which batch, so `rows_of_batch` can.) `one-by-one` keeps one snapshot for each append.",
     "specs": [2],
     "issues": [563, 621]
   },
@@ -570,5 +570,18 @@
     "summary": "The catalog doesn't announce commits. Timelake's writers commit to the bucket without it, so it doesn't know of their commits, and whoever relied on its events would miss those. The bucket sees every one, and S3 can send a notification for each new metadata file. The catalog would also have to keep events that it couldn't deliver, and it keeps no state.",
     "specs": [32],
     "issues": [129, 82]
+  },
+  {
+    "number": 62,
+    "slug": "0062-files-of-a-batch",
+    "title": "The file with a commit's batch ids says which data files are whose",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-26",
+    "confidence": "medium",
+    "rawData": "none",
+    "summary": "The places go into the file with the batch ids. The metadata file, which every commit writes anew and every open reads, doesn't grow, and all that is known of a commit's batches is in one place. Reading the rows of one batch takes one small request more, only if its commit was shared, and only when somebody asks for them. A single id is in the summary as well, since Timelake 0.7.0 and older look only there.",
+    "specs": [2, 36],
+    "issues": [714]
   }
 ]

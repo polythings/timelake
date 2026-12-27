@@ -13,7 +13,7 @@ issues: [26, 39, 312, 518]
 
 **Done** · updated 2026-12-26 · versions 0.1.0, 0.2.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 3](0003-object-store-catalog.md), [spec 11](0011-appends.md)
-· decision records: [Every commit looks at the list of versions before it reports success](decisions/0008-list-after-each-commit.md), [Commits of one process wait in a queue instead of racing](decisions/0009-commit-queue.md), [Processes that write to one table don't take turns, and don't commit each other's appends](decisions/0010-no-turns-between-processes.md), [Appends of one process that wait for each other go into one commit](decisions/0011-one-commit-for-waiting-appends.md), [A writer gives up after a time, not after a number of attempts](decisions/0012-commit-timeout.md), [Timelake has a commit layer of its own on iceberg-rust's types](decisions/0013-own-commit-layer.md), [Ids of batches are in files of their own, not in the table's metadata](decisions/0014-batch-ids-in-files.md), [The version hint only goes up](decisions/0037-hint-only-goes-up.md), [On R2 and Google Cloud Storage, a process overwrites the hint and the head at most once a second](decisions/0039-one-overwrite-a-second.md), [A writer that comes too late asks the catalog to wait](decisions/0050-a-writer-asks-a-catalog-to-wait.md)
+· decision records: [Every commit looks at the list of versions before it reports success](decisions/0008-list-after-each-commit.md), [Commits of one process wait in a queue instead of racing](decisions/0009-commit-queue.md), [Processes that write to one table don't take turns, and don't commit each other's appends](decisions/0010-no-turns-between-processes.md), [Appends of one process that wait for each other go into one commit](decisions/0011-one-commit-for-waiting-appends.md), [A writer gives up after a time, not after a number of attempts](decisions/0012-commit-timeout.md), [Timelake has a commit layer of its own on iceberg-rust's types](decisions/0013-own-commit-layer.md), [Ids of batches are in files of their own, not in the table's metadata](decisions/0014-batch-ids-in-files.md), [The version hint only goes up](decisions/0037-hint-only-goes-up.md), [On R2 and Google Cloud Storage, a process overwrites the hint and the head at most once a second](decisions/0039-one-overwrite-a-second.md), [A writer that comes too late asks the catalog to wait](decisions/0050-a-writer-asks-a-catalog-to-wait.md), [The file with a commit's batch ids says which data files are whose](decisions/0062-files-of-a-batch.md)
 
 ## Summary
 
@@ -214,6 +214,8 @@ knows which row belongs to which batch.
   own, `metadata/batch-ids-<uuid>.parquet`, which the summary names (`timelake.batch-ids`): hundreds of IDs in a summary
   would be in the metadata file, and so in every reader's way, for as long as the snapshot is kept. The file goes out
   with the data, so an append with several IDs makes one request more than one with one, and none one after another.
+  A commit of several appends always has the file if it has IDs, with the columns `first_file` and `files`, and a single
+  ID is then in both places ("Which rows are whose", below).
 - **After expiry.** An expiry moves the IDs of the snapshots that go to the table's record, a file that a table property
   names (`timelake.batch-id-record`), in the same commit. It keeps an ID for `batch-id-retention` (7 days) after its
   commit, `max-batch-ids` (100,000) at most, and 4 MB of IDs at most: every process that appends with IDs reads it once
@@ -499,9 +501,15 @@ bytes, and the version, snapshot, and attempts of the commit.
   commit, so the later of two rows counts also then.
 - **After a lost race** the appends try again together, but for those whose `commit-timeout` is up: they get their error.
 - **The summary** has the ids of all batches (in one file, if they are several) and the properties of all, so
-  `find_batches` finds each. `timelake.appends` is the number of appends, if they are several. Which rows came with which
-  isn't in the table. So `rows_of_append` and `rows_of_batch` return nothing for such a commit, and not the rows of the
-  others. The rules of an ingestion then take the rows that were sent again ([spec 36](0036-ingest-and-rules.md)).
+  `find_batches` finds each. `timelake.appends` is the number of appends, if they are several.
+- **Which rows are whose** is in the file with the ids, which a commit of several appends has also for a single id (#714).
+  That id is in the summary as well, since Timelake 0.7.0 and older look only there.
+  For each batch it says where its data files are among those that the commit added (`first_file`, `files`): the manifest
+  has them in the order of the appends. So `rows_of_batch` reads only the files of the batch's own append, after one
+  request for this file. It returns nothing if the append itself had several batches, or if the file doesn't say.
+  `rows_of_append` returns nothing for any commit of several appends: a snapshot's id doesn't say which of them is meant.
+  In the snapshot's summary, the places would make `metadata.json` larger, which every commit writes anew: by 28 bytes a
+  snapshot if all appends have the same size, and by up to 4 KB if none has that of its neighbour.
 - **A rollback** goes to a snapshot, so it takes out all appends of a commit or none. `timelake info` and `info()` say how
   many a snapshot has. With `one-by-one` each has its own.
 - **Maintenance:** one append does what is due for all, in the partitions that any of them wrote to; the results of the

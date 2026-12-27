@@ -2,6 +2,7 @@
 //! (spec 20), so no separate compaction job is needed.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::{AsArray, RecordBatch};
@@ -226,45 +227,60 @@ impl Table {
     /// particular order: also those that were replaced by later ones, or dropped since. They come from the files that
     /// it wrote, which the table keeps as long as the snapshot, also after a compaction. `None` if the table doesn't
     /// have the snapshot, or it has expired and its files are gone. Also `None` if several appends went into the commit
-    /// ([`Table::append`]): the table doesn't tell their rows apart.
+    /// ([`Table::append`]), as the snapshot doesn't say which one is meant: [`Table::rows_of_batch`] does.
     pub async fn rows_of_append(&self, snapshot_id: i64) -> Result<Option<Vec<RecordBatch>>> {
         let Some(snapshot) = self.metadata().snapshot_by_id(snapshot_id) else { return Ok(None) };
         if snapshot.summary().additional_properties.contains_key(APPENDS) {
             return Ok(None);
         }
-        match self.rows_added_by(snapshot).await {
+        match self.rows_added_by(snapshot, 0..usize::MAX).await {
             // This version of the table can be from before the snapshot expired.
             Err(e) if is_about_a_missing_file(&e) => Ok(None),
             rows => rows.map(Some),
         }
     }
 
-    /// The rows of the batch `id`, as [`Table::rows_of_append`] returns them. `None` if nobody can tell which these are:
+    /// The rows of the batch `id`, as [`Table::rows_of_append`] returns them, also if other appends went into the same
+    /// commit. `None` if nobody can tell which these are:
     /// - The table doesn't know the batch, or its snapshot has expired.
-    /// - Its append had other batches, too, or its commit other appends, and the table doesn't tell their rows apart. The
-    ///   snapshot says so, and no data file is read for that. [`Table::find_batches`] has the snapshot, for the rows of
-    ///   the whole append.
+    /// - Its append had other batches, too, and the table doesn't tell their rows apart. The file with the commit's ids
+    ///   says so, and no data file is read for that. [`Table::find_batches`] has the snapshot, for the rows of the whole
+    ///   append.
     pub async fn rows_of_batch(&self, id: &str) -> Result<Option<Vec<RecordBatch>>> {
         let found = match self.find_batches(&[id.to_string()]).await {
             Err(Error::BatchIdsLost(_)) => return Ok(None),
             found => found?,
         };
         let Some(Some(snapshot)) = found.get(id) else { return Ok(None) };
-        let summary = self.metadata().snapshot_by_id(*snapshot).map(|snapshot| snapshot.summary());
-        if summary.is_some_and(|summary| summary.additional_properties.contains_key(summary::BATCH_IDS)) {
-            return Ok(None);
+        let Some(snapshot) = self.metadata().snapshot_by_id(*snapshot) else { return Ok(None) };
+        let properties = &snapshot.summary().additional_properties;
+        let rows = async {
+            let is_shared = properties.contains_key(APPENDS);
+            let files = match properties.get(summary::BATCH_IDS) {
+                None if !is_shared => Some(0..usize::MAX),
+                Some(uri) if is_shared => batch_ids::files_of(self, uri, id).await?,
+                _ => None,
+            };
+            let Some(files) = files else { return Ok(None) };
+            self.rows_added_by(snapshot, files).await.map(Some)
+        };
+        match rows.await {
+            // This version of the table can be from before the snapshot expired.
+            Err(e) if is_about_a_missing_file(&e) => Ok(None),
+            rows => rows,
         }
-        self.rows_of_append(*snapshot).await
     }
 
-    async fn rows_added_by(&self, snapshot: &Snapshot) -> Result<Vec<RecordBatch>> {
+    /// The rows in those data files that `snapshot` added, which have these `places` in its manifest.
+    async fn rows_added_by(&self, snapshot: &Snapshot, places: Range<usize>) -> Result<Vec<RecordBatch>> {
         let id = snapshot.snapshot_id();
         let format = self.metadata().format_version();
         let manifests = self.lake().manifest_list(snapshot.manifest_list(), format).await?;
         let own = manifests.iter().filter(|manifest| manifest.added_snapshot_id == id);
         let entries = futures::future::try_join_all(own.map(|manifest| self.lake().manifest(manifest))).await?;
         let added = |entry: &&LiveEntry| entry.status == ManifestStatus::Added && entry.snapshot_id == id;
-        let files = entries.iter().flat_map(|entries| entries.iter()).filter(added).cloned().collect();
+        let files = entries.iter().flat_map(|entries| entries.iter()).filter(added);
+        let files = files.skip(places.start).take(places.len()).cloned().collect();
         all_rows(&self.clone().without_check().with_files(Arc::new(files))).await
     }
 

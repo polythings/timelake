@@ -1660,3 +1660,126 @@ async fn the_file_of_the_pipeline_that_opened_last_counts_for_all() {
     assert!(why.contains("valu"), "{why}");
     assert_eq!(new.rule_sets().get("_file").await.unwrap().rules, config(&dir, &rule(95)).rules);
 }
+
+/// How many appends each commit of the table has, the newest one first.
+async fn appends(dir: &TempDir) -> Vec<u64> {
+    let table = lake(dir).table("iot.r").await.unwrap();
+    table.info().await.unwrap().snapshots.iter().map(|snapshot| u64::try_from(snapshot.appends).unwrap()).collect()
+}
+
+/// The parts of one pipeline share its worker, so its appends never wait for each other, and each is a commit of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_two_parts_of_a_pipeline_share_a_commit() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, &format!("{HOT}buffer: {{max_rows: 1}}\n"))).await.unwrap();
+    let deliver = |part: u32| {
+        let pipeline = pipeline.clone();
+        async move {
+            for n in 0..5 {
+                let batch = ndjson(&[reading(&format!("d{part}"), n, 90.0)]).with_id(format!("{part}/{n}"));
+                commit(&pipeline, batch.with_partition(format!("p{part}"))).await;
+            }
+        }
+    };
+    futures::future::join_all((0..6).map(deliver).map(tokio::spawn)).await;
+    let appends = appends(&dir).await;
+    assert_eq!((appends.iter().sum::<u64>(), appends.iter().max()), (30, Some(&1)));
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.r").await, 30);
+}
+
+/// The line of a device, at a second, with a value.
+type Line = dyn Fn(u32, u32, u32) -> String;
+
+/// Pipelines that share an open lake can have their rows in one commit.
+#[test]
+fn batches_of_a_commit_that_pipelines_shared_come_again() {
+    let rules = [
+        "range: {column: value, max: 80}",
+        "range: {column: value, max: 80, count: 2}",
+        "per: [], range: {column: value, max: 80, count: 3}",
+        "settle: 0s, late_rows: count, too_often: {when: value > 80, count: 2, within: 1h}",
+        "settle: 0s, expected: {start: value > 80, expect: value = 2, within: 30s}",
+    ];
+    let has_time = |n: u32, second: u32, value: u32| format!("m,device=d{n} value={value} {}", 1_767_225_600 + second);
+    let no_time = |n: u32, _: u32, value: u32| format!("m,device=d{n} value={value}");
+    let lines: [(&str, &Line); 2] = [("with times", &has_time), ("without", &no_time)];
+    let (mut shared, mut report) = (0, vec![]);
+    for (rule, (kind, line)) in rules.iter().flat_map(|rule| lines.map(|line| (rule, line))) {
+        let config = |dir: &TempDir| {
+            let mut config = with_lines(dir);
+            config.rules = super::config(dir, &format!("rules: [{{name: r, {rule}}}]\n")).rules;
+            config
+        };
+        let batch = |n: u32, second: u32, value: u32| {
+            protocol(&format!("{n}/{second}"), &line(n, second, value)).with_partition(format!("p{n}"))
+        };
+        let mut found = vec![];
+        // Without an end, with one after a commit for each batch, and with one after a commit that they share.
+        for ends in [None, Some("one-by-one"), Some("on"), Some("on, and goes on")] {
+            let dir = TempDir::new().unwrap();
+            let process = Runtime::new().unwrap();
+            process.block_on(async {
+                let pipeline = Pipeline::open(config(&dir)).await.unwrap();
+                for n in 0..6 {
+                    commit(&pipeline, batch(n, n, 90)).await;
+                }
+                pipeline.close(SOON).await.unwrap();
+                if let Some(queue) = ends {
+                    let options = [(
+                        "timelake_commit_queue".to_string(),
+                        queue[..queue.find(',').unwrap_or(queue.len())].to_string(),
+                    )];
+                    let lake = Lake::open(&dir.path().display().to_string(), options.into()).unwrap();
+                    let goes_on = queue != "on" && queue != "one-by-one";
+                    let mut all = vec![];
+                    for _ in 0..6 {
+                        let fault = if goes_on { Fault::None } else { Fault::HangAfter };
+                        all.push(start_faulty_in(&lake, config(&dir), fault).await);
+                    }
+                    let one = async |n: u32, (pipeline, table): &(Pipeline, Arc<Faulty>)| {
+                        if goes_on {
+                            commit(pipeline, batch(n, 10 + n, 95)).await;
+                            return pipeline.close(SOON).await.unwrap();
+                        }
+                        let receipt = pipeline.push(batch(n, 10 + n, 95)).unwrap();
+                        reach(pipeline.clone(), table.clone(), receipt).await;
+                    };
+                    futures::future::join_all((0..).zip(&all).map(|(n, pipeline)| one(n, pipeline))).await;
+                    for (pipeline, _) in all {
+                        std::mem::forget(pipeline);
+                    }
+                }
+            });
+            process.shutdown_background();
+            Runtime::new().unwrap().block_on(async {
+                let most = appends(&dir).await.into_iter().max().unwrap();
+                if ends.is_some_and(|queue| queue != "one-by-one") {
+                    shared += usize::from(most > 1);
+                } else {
+                    assert_eq!(most, 1);
+                }
+                let pipeline = Pipeline::open(config(&dir)).await.unwrap();
+                for n in 0..6 {
+                    commit(&pipeline, batch(n, 10 + n, 95)).await;
+                }
+                for n in 0..6 {
+                    commit(&pipeline, batch(n, 20 + n, 2)).await;
+                }
+                let unknown = pipeline.stats().rule_unknown_times;
+                let without_times = "SELECT state, device, count(*) FROM iot.r_events GROUP BY 1, 2 ORDER BY 1, 2";
+                let count = count(&dir, &format!("SELECT count(*) FROM ({without_times})")).await;
+                let events = if kind == "without" { vec![] } else { events(&dir).await };
+                found.push((count, self::count(&dir, "SELECT count(*) FROM iot.r_events").await, events, unknown));
+            });
+        }
+        let of = |n: usize| (found[n].0, found[n].1, &found[n].2);
+        let same = of(0) == of(1) && of(0) == of(2) && of(0) == of(3);
+        report.push(format!(
+            "{kind}: {rule}: same {same}, events {} / {} / {} / {}, times unknown {} / {} / {} / {}",
+            found[0].1, found[1].1, found[2].1, found[3].1, found[0].3, found[1].3, found[2].3, found[3].3
+        ));
+    }
+    println!("{shared} of {} had a shared commit\n{}", rules.len() * 4, report.join("\n"));
+    assert_eq!(shared, rules.len() * 4);
+    assert!(report.iter().all(|line| line.contains("same true")), "{}", report.join("\n"));
+}

@@ -4,7 +4,7 @@ use std::thread;
 
 use arrow::array::AsArray;
 use arrow::compute::concat_batches;
-use arrow::datatypes::Float64Type;
+use arrow::datatypes::{Float64Type, Int32Type};
 use serde_json::{Value, json};
 use timelake_format::batch_ids::BatchNumber;
 use timelake_format::layout::{head_uri, hint_uri};
@@ -152,20 +152,63 @@ async fn appends_that_wait_go_into_one_commit() {
     assert_eq!(lvi::read(&table, &table.last_value_index().unwrap()).await.unwrap().num_rows(), 5);
 }
 
-/// Which rows came with which append isn't in the table, so nobody gets those of another one as their own.
-#[tokio::test]
-async fn the_rows_of_an_append_with_others_cannot_be_told() {
-    let mut line = Line::new(opts()).await;
-    line.row(1, batch_id("a")).await;
-    line.row(2, no_maintenance()).await;
-    let (_store, done) = line.go().await;
-    let (table, together) = done[1].as_ref().unwrap();
-    assert!(table.rows_of_append(together.commit.snapshot_id).await.unwrap().is_none());
-    assert!(table.rows_of_batch("a").await.unwrap().is_none());
+/// The devices in the rows of the batch `id`.
+async fn devices_of(table: &Table, id: &str) -> Option<Vec<i32>> {
+    let rows = table.rows_of_batch(id).await.unwrap()?;
+    let mut devices: Vec<_> =
+        rows.iter().flat_map(|rows| rows["device"].as_primitive::<Int32Type>().values().to_vec()).collect();
+    devices.sort_unstable();
+    Some(devices)
+}
 
-    let (table, single) = table.append(&[batch(&[row(3)])], batch_id("b")).await.unwrap();
-    assert_eq!(table.rows_of_append(single.commit.snapshot_id).await.unwrap().unwrap()[0].num_rows(), 1);
-    assert_eq!(table.rows_of_batch("b").await.unwrap().unwrap()[0].num_rows(), 1);
+/// The file with the ids says which data files are of which batch, also to another process, and once the files are merged.
+#[tokio::test]
+async fn the_rows_of_a_batch_are_told_from_those_of_other_appends() {
+    let mut line = Line::new(opts()).await;
+    line.append(&[row(1), row(2)], batch_id("a")).await;
+    line.row(3, no_maintenance()).await;
+    line.row(4, batch_ids(&["b", "c"])).await;
+    line.append(&[row(5), (T0 + 86_400_000_000, 6, 5.0)], numbered("input", 7)).await;
+    for (device, id) in [(7, "d"), (8, "e"), (9, "f")] {
+        line.row(device, batch_id(id)).await;
+    }
+    let (store, done) = line.go().await;
+    let snapshot = done[0].as_ref().unwrap().1.commit.snapshot_id;
+    let table = newest(&store).await;
+    let summary = &table.metadata().current_snapshot().unwrap().summary().additional_properties;
+    assert_eq!(summary[APPENDS], "7");
+    let mut merged = table.clone();
+    for device in 10..14 {
+        merged = merged.append(&[batch(&[row(device)])], no_maintenance()).await.unwrap().0;
+    }
+    let (merged, report) = merged.maintain(MaintainOptions::default()).await.unwrap();
+    assert!(report.files_rewritten > 0, "{report:?}");
+    for table in [table, merged] {
+        assert_eq!(devices_of(&table, "a").await, Some(vec![1, 2]));
+        assert_eq!(devices_of(&table, "input-7").await, Some(vec![5, 6]));
+        for (device, id) in [(7, "d"), (8, "e"), (9, "f")] {
+            assert_eq!(devices_of(&table, id).await, Some(vec![device]));
+        }
+        // Two batches of one append, and an append whose id nobody has given.
+        assert_eq!((devices_of(&table, "b").await, devices_of(&table, "c").await), (None, None));
+        assert!(table.rows_of_append(snapshot).await.unwrap().is_none());
+    }
+}
+
+/// It needn't be the first one. Its id is also where 0.7.0 looks for it: in the summary.
+#[tokio::test]
+async fn the_only_batch_of_a_commit_can_be_of_any_append() {
+    let mut line = Line::new(opts()).await;
+    line.row(1, no_maintenance()).await;
+    line.row(2, batch_id("a")).await;
+    line.row(3, no_maintenance()).await;
+    let (store, _) = line.go().await;
+    let table = newest(&store).await;
+    let summary = &table.metadata().current_snapshot().unwrap().summary().additional_properties;
+    assert_eq!((summary[APPENDS].as_str(), summary[summary::BATCH_ID].as_str()), ("3", "a"));
+    assert!(summary.contains_key(summary::BATCH_IDS));
+    assert_eq!(devices_of(&table, "a").await, Some(vec![2]));
+    assert!(table.append(&[batch(&[row(2)])], batch_id("a")).await.unwrap().1.commit.duplicate);
 }
 
 /// An append that doesn't go with those before it has the next turn, and those behind it wait for that one: none

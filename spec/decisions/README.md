@@ -110,6 +110,7 @@ missing.
 | 52 | [A batch that doesn't fit a changed table is read again](0052-batches-read-again.md) | Accepted | 2026-12-26 | Medium | None |
 | 60 | [The catalog plans a scan for a client that asks, and doesn't tell clients to ask](0060-the-catalog-plans-scans-if-asked.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 61 | [The catalog doesn't announce commits](0061-the-catalog-announces-no-commits.md) | Rejected | 2026-12-26 | High | None |
+| 62 | [The file with a commit's batch ids says which data files are whose](0062-files-of-a-batch.md) | Accepted | 2026-12-26 | Medium | None |
 
 <!-- decisions:end -->
 
