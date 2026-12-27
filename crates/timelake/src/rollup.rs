@@ -21,6 +21,8 @@ mod dropped_days;
 #[cfg(test)]
 mod histories;
 #[cfg(test)]
+mod levels;
+#[cfg(test)]
 mod meanwhile;
 mod plan;
 mod refilled;
@@ -803,7 +805,7 @@ impl RefreshOf<'_> {
             return Ok((done, false));
         }
         let raw = done.recorded.as_ref().map_or(raw, |r| r.table.clone());
-        let session = crate::query::refresh_session(lake, raw.name(), name).await?;
+        let session = crate::query::refresh_session(&raw, name).await?;
         let work = Work { raw: &raw, def: &def, session, rows_at_once };
         let written = write::write(&work, &rollup, &buckets, &record).await?;
         let finished = written.is_some();

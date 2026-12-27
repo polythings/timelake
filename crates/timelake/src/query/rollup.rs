@@ -25,7 +25,6 @@ use super::signal::{Method, Output, udaf};
 use super::time;
 use crate::error::{Error, Result};
 use crate::footer;
-use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, complement};
 use crate::rollup::{Aggregate, Definition, Part, RollupFunction};
 use crate::table::{LiveEntry, Table};
@@ -154,21 +153,17 @@ fn aggregate_expr(a: &Aggregate, time: &str) -> Result<Expr> {
     })
 }
 
-/// A session for computing `rollup` from `raw`: reads with dedup on, whatever the table says, so
+/// A session for computing `rollup` from this version of `raw`: reads with dedup on, whatever the table says, so
 /// each reading counts once, and routes to the raw table's other rollups, so a rollup is computed
 /// from a finer one where that one is up to date (hours from minutes) instead of from every row.
 /// A rollup may have any number of buckets.
-pub(crate) async fn refresh_session(
-    lake: &Lake,
-    raw: &crate::TableName,
-    rollup: &crate::TableName,
-) -> Result<SessionContext> {
+pub(crate) async fn refresh_session(raw: &Table, rollup: &crate::TableName) -> Result<SessionContext> {
     let mut config = Session::config();
     config.options_mut().set("timelake.read_dedup", "true")?;
     config.options_mut().set("timelake.max_time_buckets", "0")?;
-    let session = Session::with_config(lake.clone(), config);
+    let session = Session::with_config(raw.lake().clone(), config);
     let options = session.context().state().config().options().clone();
-    super::route::prepare(lake, raw, &options, &session.routes, Some(rollup)).await;
+    super::route::prepare_refresh(raw, rollup, &options, &session.routes).await;
     Ok(session.context().clone())
 }
 

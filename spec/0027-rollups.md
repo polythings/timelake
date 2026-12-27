@@ -520,6 +520,15 @@ up-to-date hourly or minute one. IIoT small: creating a daily rollup 5.2 s from 
 rollup. A rollup isn't computed from one that can have rows from before the record of changed rows (above), as after an
 upgrade from 0.7.0: it would keep them, since only the other one's next refresh looks for them.
 
+All rollups of a run read the version of the raw table that the run began with, and which buckets of a narrower one are
+right is worked out for that version, whatever has been committed since (#746). In 0.7.0, it was worked out for the
+newest version: with an append between two rollups, the next one read the raw rows. If a refresh loses its commit to
+another process, or records what an earlier release dropped, it goes on with a newer version. A rollup that reflects a
+newer version than the one read answers nothing, so a session that keeps a version longer reads the raw rows.
+Seven rollups of a day with 36 million rows, refreshed while a writer appended each second: 1.35 s instead of 1.87 s, and
+153 requests instead of 172. The refreshes after it, of few new rows, took the same
+([runs](../bench/results/experiments/2026-12-30/rollup-levels/README.md)).
+
 #### Time ranges without a bucket, and which rollup (built 2026-10-19)
 
 A query grouped by some of a rollup's key columns and by no `time_bucket`, over a time range, is rewritten as the same
@@ -582,3 +591,4 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
   series, they could come from the wrong one.
 - 2026-12-26: a refresh computes only the series that changed, in the buckets in which they did (#638); settings
   `rollup-refresh-by` and `rollup-skip-equal-rows`.
+- 2026-12-26: a refresh of several rollups computes the wider ones from the narrower ones also while rows come in (#746).

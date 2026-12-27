@@ -950,6 +950,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   hundreds of connections at once sent more name look-ups than AWS takes, and waited 5 seconds for those that got lost. A
   sum over six large files took 0.8 seconds instead of 5.2, and the slowest of 15 exports from 365 files 0.7 instead of
   5.2. The new storage option `timelake_open_reads` changes the number, and `0` takes the limit away.
+- Refreshing several rollups of a table computes the wider ones from the narrower ones also while a writer appends.
+  Before, an append between two of them made the next one read the raw rows. New rows that come in meanwhile are in the
+  next refresh (#746).
 - A refresh of a rollup computes only the series that changed, in the buckets in which they did. Before, one late reading
   computed all series again, in every bucket between the oldest and the newest row of its file. The setting
   `rollup-refresh-by` has the old way (`time`). With `rollup-skip-equal-rows`, a refresh also leaves out rows that are

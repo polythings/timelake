@@ -279,7 +279,7 @@ impl Session {
         // Finding a table's rollups takes another round trip.
         if statement::aggregates(statement, state.aggregate_functions()) {
             let options = state.config().options();
-            let routes = names.iter().map(|n| prepare(&self.lake, n, options, &self.routes, None));
+            let routes = names.iter().map(|n| prepare(&self.lake, n, options, &self.routes));
             futures::future::join_all(routes).await;
         }
         Ok(tables.into_iter().flatten().collect())
@@ -344,7 +344,7 @@ impl Session {
         };
         let plan = planner.plan_sql(select).await?.into_optimized_plan()?;
         let (raw, def, order) = definition_of(&plan, name)?;
-        let ctx = refresh_session(&self.lake, raw.name(), name).await?;
+        let ctx = refresh_session(&raw, name).await?;
         let order: Vec<&str> = order.iter().map(String::as_str).collect();
         let frame = rollup_frame(&ctx, &raw, &def, &Part::whole(Some(0..0)))?.select_columns(&order)?;
         let schema = frame.schema().as_arrow().clone();

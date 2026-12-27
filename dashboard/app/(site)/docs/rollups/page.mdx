@@ -256,8 +256,10 @@ bucket's last reading to the next bucket's first counts too.
 
 Define every rollup on the raw table. When a table has several, each is computed from a narrower one where that one is
 up to date: a daily rollup next to a minute rollup reads the minute rollup's buckets instead of every reading, and the
-narrowest rollups are refreshed first. On the industrial benchmark (30 days, 1,000 tags), creating a daily rollup took
-5.2 s from the raw readings and 1.8 s with a 1-minute rollup in place.
+narrowest rollups are refreshed first. That also holds while a writer appends: all rollups of a run are computed from the
+version of the table that the run started with, and the next run adds the rows that came in between. On the industrial
+benchmark (30 days, 1,000 tags), creating a daily rollup took 5.2 s from the raw readings and 1.8 s with a 1-minute
+rollup in place.
 
 ## Drop a rollup
 

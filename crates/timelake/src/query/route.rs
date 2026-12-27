@@ -83,16 +83,27 @@ pub(super) type RouteMap = Arc<RwLock<HashMap<TableName, Arc<Routes>>>>;
 
 /// Works out the routes of raw table `name` for the next query with session `options`, or forgets
 /// them when it has no rollups to route to. The table version is confirmed current first, so the
-/// rule only routes a version that won't be replaced while it is scanned. Rollup `except` is left
-/// out (the one being refreshed).
-pub(super) async fn prepare(
-    lake: &Lake,
-    name: &TableName,
-    options: &ConfigOptions,
-    routes: &RouteMap,
-    except: Option<&TableName>,
-) {
-    let prepared = routes_for(lake, name, options, except).await;
+/// rule only routes a version that won't be replaced while it is scanned.
+pub(super) async fn prepare(lake: &Lake, name: &TableName, options: &ConfigOptions, routes: &RouteMap) {
+    let prepared = async {
+        let raw = lake.table_recent(name, VERSION_CHECK_INTERVAL.session(options), PLANNING_REUSE).await.ok()?;
+        // Before the check, which can cost a request.
+        if !has_routes(&raw, options) {
+            return None;
+        }
+        let raw = if raw.is_stale().await.ok()? { lake.load(name).await.ok()? } else { raw };
+        routes_of(&raw, options, None).await
+    };
+    keep(name, prepared.await, routes);
+}
+
+/// Works out the routes for a refresh of `rollup`, which reads this version of `raw`, whatever has been committed since:
+/// a narrower rollup that was refreshed from it has all of its rows.
+pub(super) async fn prepare_refresh(raw: &Table, rollup: &TableName, options: &ConfigOptions, routes: &RouteMap) {
+    keep(raw.name(), routes_of(raw, options, Some(rollup)).await, routes);
+}
+
+fn keep(name: &TableName, prepared: Option<Routes>, routes: &RouteMap) {
     let mut map = routes.write().unwrap_or_else(PoisonError::into_inner);
     match prepared {
         Some(r) => map.insert(name.clone(), Arc::new(r)),
@@ -100,22 +111,18 @@ pub(super) async fn prepare(
     };
 }
 
-async fn routes_for(
-    lake: &Lake,
-    name: &TableName,
-    options: &ConfigOptions,
-    except: Option<&TableName>,
-) -> Option<Routes> {
-    let interval = VERSION_CHECK_INTERVAL.session(options);
-    let mut raw = lake.table_recent(name, interval, PLANNING_REUSE).await.ok()?;
-    if raw.contract().rollups.is_empty() || !routable(&raw, options) {
+fn has_routes(raw: &Table, options: &ConfigOptions) -> bool {
+    !raw.contract().rollups.is_empty() && routable(raw, options)
+}
+
+/// The routes of this version of `raw`, without rollup `except` (the one being refreshed).
+async fn routes_of(raw: &Table, options: &ConfigOptions, except: Option<&TableName>) -> Option<Routes> {
+    if !has_routes(raw, options) {
         return None;
     }
-    if raw.is_stale().await.ok()? {
-        raw = lake.load(name).await.ok()?;
-    }
+    let (lake, interval) = (raw.lake(), VERSION_CHECK_INTERVAL.session(options));
     let files = raw.files().await.ok()?;
-    let (raw, files) = (&raw, files.as_slice());
+    let files = files.as_slice();
     let names = raw.contract().rollups.iter().filter_map(|n| n.parse::<TableName>().ok());
     let candidates = names
         .filter(|n| Some(n) != except)
