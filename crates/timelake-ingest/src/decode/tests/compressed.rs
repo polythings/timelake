@@ -22,7 +22,7 @@ fn result(decoded: &Decoded) -> (String, Vec<Place>, Vec<(Option<usize>, String,
 #[test]
 fn a_compressed_message_is_read_like_any_other() {
     let list = r#"[{"device": "a", "count": 1}, {"device": "b", "count": "x"}]"#;
-    let points = Payload::LineProtocol { lines: "m,device=a value=1 1\nm value= 2".into(), unit: EpochUnit::Us };
+    let points = Payload::LineProtocol { lines: "m,device=a value=1 1\nm value= 2".into(), unit: EpochUnit::Micros };
     let kinds =
         [Payload::Json(list.into()), Payload::Ndjson(READINGS.into()), points, Payload::ArrowIpc(stream(None).into())];
     for payload in kinds {
