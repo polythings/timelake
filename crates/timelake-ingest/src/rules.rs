@@ -374,6 +374,7 @@ impl Rules {
         // What a rule failed on may be fine for it now.
         lock(&self.tried).clear();
         self.changes.fetch_add(1, Ordering::SeqCst);
+        lock(&self.prepared).clear();
         tracing::info!(pipeline = %self.counters.pipeline, "the rules have changed");
         self.report();
     }
@@ -591,14 +592,27 @@ impl Rules {
 
     /// Whether [`Self::prepare`] has something to do for `part`.
     pub(crate) fn is_unprepared(&self, part: &str) -> bool {
-        self.in_force().readings.iter().any(|rule| rule.only_while.is_some()) && !lock(&self.prepared).contains(part)
+        let in_force = self.in_force();
+        let can_begin = part == WHOLE && !in_force.readings.is_empty() && self.has_begun.load(Ordering::SeqCst);
+        let has_conditions = in_force.readings.iter().any(|rule| rule.only_while.is_some());
+        (can_begin || has_conditions) && !lock(&self.prepared).contains(part)
     }
 
     /// Stores a first state of `part` if it has none. That comes before the first rows of this pipeline are in the
     /// table: if it ended after it had added them, nobody could tell them from what was there before, and the
     /// conditions of `while` are about that.
+    ///
+    /// The first rules about rows that come while the pipeline runs also begin here, whatever state there is. They judge
+    /// the newest row of each series. If the clock did that once new rows are in the table, it would take these for old
+    /// ones, and nobody would look at any but the newest (#683).
     pub(crate) async fn prepare(&self, part: &str) -> Result<(), AppendError> {
         self.has_seen[usize::from(part != WHOLE)].store(true, Ordering::SeqCst);
+        let changes = self.changes();
+        if self.begins(part, &self.in_force(), &self.journal.read(part).await?.state.whole) {
+            self.look_at_clock(part, self.from()).await?;
+            self.has_prepared(part, changes);
+            return Ok(());
+        }
         let mut refused = 0;
         loop {
             // The look at the clock would read the same file and do the same work. Only that: a state's file is created
@@ -626,8 +640,16 @@ impl Rules {
             }
             again(part, &mut refused).await?;
         }
-        lock(&self.prepared).insert(part.into());
+        self.has_prepared(part, changes);
         Ok(())
+    }
+
+    /// Nobody has to prepare `part` again, unless the rules have changed since there were so many `changes`.
+    fn has_prepared(&self, part: &str, changes: u64) {
+        let mut prepared = lock(&self.prepared);
+        if changes == self.changes() {
+            prepared.insert(part.into());
+        }
     }
 
     /// Looks at the newest row of each series with the rules `changed`. If no rule was there when these rows came, it

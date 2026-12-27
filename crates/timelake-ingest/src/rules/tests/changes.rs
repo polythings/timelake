@@ -953,6 +953,35 @@ async fn the_first_rules_judge_the_newest_rows_whoever_comes_first() {
     }
 }
 
+/// The clock looks between the append of a commit and the rules' look at its rows, which is the first since there are
+/// rules about rows. What was beyond a limit only within that commit is found all the same.
+#[tokio::test]
+async fn the_clock_within_the_first_commit_loses_none_of_its_rows() {
+    let low = json!({"rules": [{"name": "low", "range": {"column": "value", "min": 50}}]});
+    for had_rules_before in [false, true] {
+        let mut one = Alone::new("{name: silent, missing_data: {after: 100000d}}").await;
+        one.commit(&[row(1, "a", 90.0)]).await;
+        if had_rules_before {
+            one.set(low.clone()).await;
+            one.commit(&[row(2, "a", 91.0)]).await;
+            one.set(json!({})).await;
+            one.commit(&[row(3, "a", 92.0)]).await;
+        }
+        one.kind.set(&low.to_string()).await;
+        let process = &one.kind.rules;
+        assert!(process.is_unprepared(WHOLE));
+        process.prepare(WHOLE).await.unwrap();
+        assert!(!process.is_unprepared(WHOLE));
+        let rows = one.kind.rows(&[row(4, "a", 10.0), row(5, "a", 90.0)]);
+        let options = AppendOptions { batch_id: Some("next".into()), ..AppendOptions::default() };
+        one.kind.table.append(&rows, options).await.unwrap();
+        process.look_around(false).await.unwrap();
+        process.watch(WHOLE, &rows, &["next".into()]).await.unwrap();
+        process.publish(WHOLE).await.unwrap();
+        assert_eq!(one.new_events(), ["low x/a raised rows", "low x/a cleared rows"], "{had_rules_before}");
+    }
+}
+
 /// Whoever can't read a rule set, or a setting, doesn't know what it says. So nothing ends by it, and nobody goes by
 /// other limits instead.
 #[tokio::test]
