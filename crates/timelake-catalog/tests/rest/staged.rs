@@ -343,7 +343,8 @@ async fn of_two_that_staged_a_table_one_creates_it() {
 /// catalog's can differ.
 #[tokio::test]
 async fn the_first_rows_can_be_older_than_a_minute_or_from_a_clock_that_is_ahead() {
-    for properties in [by_device(), json!({})] {
+    // The second is a table without a time column.
+    for properties in [by_device(), json!({"owner": "ada"})] {
         for from_now_ms in [-600_000, 600_000] {
             let (store, client) = empty().await;
             let staged = stage(&client, &properties).await;
