@@ -122,6 +122,7 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0041-landing-objects": () => import("@spec/decisions/0041-landing-objects.md"),
   "0042-no-shared-cache-service": () => import("@spec/decisions/0042-no-shared-cache-service.md"),
   "0043-customer-first-in-the-key": () => import("@spec/decisions/0043-customer-first-in-the-key.md"),
+  "0047-open-reads": () => import("@spec/decisions/0047-open-reads.md"),
   "0048-staged-loads": () => import("@spec/decisions/0048-staged-loads.md"),
   "0050-a-writer-asks-a-catalog-to-wait": () => import("@spec/decisions/0050-a-writer-asks-a-catalog-to-wait.md"),
   "0051-a-client-asks-for-its-appends-to-go-on-top": () =>
@@ -130,4 +131,6 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0057-functions-read-commits": () => import("@spec/decisions/0057-functions-read-commits.md"),
   "0060-the-catalog-plans-scans-if-asked": () => import("@spec/decisions/0060-the-catalog-plans-scans-if-asked.md"),
   "0061-the-catalog-announces-no-commits": () => import("@spec/decisions/0061-the-catalog-announces-no-commits.md"),
+  "0063-newest-row-from-the-index": () => import("@spec/decisions/0063-newest-row-from-the-index.md"),
+  "0068-first-read-of-a-footer": () => import("@spec/decisions/0068-first-read-of-a-footer.md"),
 }

@@ -224,6 +224,14 @@ pub const LIST_PREFIX_OPTION: &str = "timelake_list_prefix";
 /// about 20 ms on cold scans and nothing on point queries.
 pub const WARM_CONNECTIONS_OPTION: &str = "timelake_warm_connections";
 
+/// Storage option: how many reads of data a lake may have open at the same time (default 64; 0: no limit): requests for a
+/// range of a data file, footers included, until the last byte is there. Reads of metadata and writes aren't held back.
+///
+/// Each open read has a connection of its own, and a new one looks up the store's name. A network interface on AWS may
+/// send 1,024 packets a second to the resolver. A query with some hundred new connections went past that, lost packets,
+/// and waited five seconds for its second try (spec 22).
+pub const OPEN_READS_OPTION: &str = "timelake_open_reads";
+
 /// Storage option limiting how many requests a second go to the store (spec 22): `adaptive` (the default), `off`, or a
 /// number. `adaptive` sets no limit until the store answers a request with 429 or 503, which ask for fewer: then half
 /// the rate they went at, raised by 5% of that rate each second without another such answer, and lifted at twice that
@@ -264,6 +272,7 @@ pub const METADATA_CACHE_BYTES_OPTION: &str = "timelake_metadata_cache_bytes";
 /// the same version and one loses its rows.
 pub const CONDITIONAL_WRITE_CHECK_OPTION: &str = "timelake_conditional_write_check";
 
+const DEFAULT_OPEN_READS: usize = 64;
 const DEFAULT_CACHE_MEMORY_BYTES: u64 = 256 << 20;
 const DEFAULT_CACHE_DISK_BYTES: u64 = 4 << 30;
 const DEFAULT_CACHE_BLOCK_BYTES: u64 = 1 << 20;
@@ -434,10 +443,9 @@ impl Backend {
         base: &str,
         options: &HashMap<String, String>,
         http: impl HttpConnector,
-        rate: RequestRate,
+        requests: Arc<Requests>,
     ) -> Result<Self> {
         let bucket = url.host_str().unwrap_or_default();
-        let requests = Arc::new(Requests::new(rate));
         let counting = RequestConnector::new(http, requests.clone());
         let plain = |store: Arc<dyn ObjectStore>| Self {
             store,
@@ -604,7 +612,7 @@ impl Storage {
             return Ok(storage);
         }
         let Backend { store, once, lister, endpoint, requests } =
-            Backend::open(url, &base, &options, http, read.request_rate)?;
+            Backend::open(url, &base, &options, http, Arc::new(Requests::new(read.request_rate, read.open_reads)))?;
         let listable = !matches!(scheme, "http" | "https");
         let endpoint = endpoint.or_else(|| options.get("endpoint").cloned());
         let (store, cached) = with_cache(store, &base, endpoint.as_deref(), cache);
@@ -1559,6 +1567,8 @@ struct ReadOptions {
     list_prefix: Option<ListPrefix>,
     /// Connections to open ahead of a cold load.
     warm_connections: usize,
+    /// Reads of data that may be open at the same time; 0 for no limit.
+    open_reads: usize,
     request_rate: RequestRate,
     overwrite_interval: Option<Duration>,
 }
@@ -1566,17 +1576,21 @@ struct ReadOptions {
 impl ReadOptions {
     /// The reader's options among `options`, which loses them.
     fn take(options: &mut HashMap<String, String>) -> Result<Self> {
-        let warm_connections = match options.remove(WARM_CONNECTIONS_OPTION) {
-            Some(n) => n.trim().parse().map_err(|_| {
-                Error::config(format!("{WARM_CONNECTIONS_OPTION} must be a non-negative integer, got {n:?}"))
-            })?,
-            None => 0,
+        let mut take_number = |option: &str, default: usize| match options.remove(option) {
+            Some(n) => n
+                .trim()
+                .parse()
+                .map_err(|_| Error::config(format!("{option} must be a non-negative integer, got {n:?}"))),
+            None => Ok(default),
         };
+        let warm_connections = take_number(WARM_CONNECTIONS_OPTION, 0)?;
+        let open_reads = take_number(OPEN_READS_OPTION, DEFAULT_OPEN_READS)?;
         Ok(Self {
             freshness_check: take_option(options, FRESHNESS_CHECK_OPTION)?,
             version_lookup: take_option(options, VERSION_LOOKUP_OPTION)?.unwrap_or(VersionLookup::List),
             list_prefix: take_option(options, LIST_PREFIX_OPTION)?,
             warm_connections,
+            open_reads,
             request_rate: take_option(options, REQUEST_RATE_OPTION)?.unwrap_or_default(),
             overwrite_interval: options
                 .remove(OVERWRITE_INTERVAL_OPTION)
@@ -1996,14 +2010,9 @@ mod tests {
     #[tokio::test]
     async fn requests_are_counted_for_a_bucket_from_the_options() {
         for (url, options) in stores() {
-            let backend = Backend::open(
-                &Url::parse(url).unwrap(),
-                url,
-                &options,
-                server_with_credentials(),
-                RequestRate::default(),
-            )
-            .unwrap();
+            let backend =
+                Backend::open(&Url::parse(url).unwrap(), url, &options, server_with_credentials(), Arc::default())
+                    .unwrap();
             backend.store.get(&Path::from("a.parquet")).await.unwrap();
             assert_eq!(backend.requests.stats().get, 1, "{url}");
         }
@@ -2399,6 +2408,16 @@ mod tests {
         let fast = Storage::open(&Url::parse("s3://b").unwrap(), HashMap::from([("aws_region".into(), "x".into())]));
         let fast = fast.unwrap();
         assert_eq!((fast.warm_connections, fast.version_lookup), (0, VersionLookup::List));
+
+        let open_reads = |n: Option<&str>| {
+            let mut options = n.map(|n| (OPEN_READS_OPTION.to_string(), n.to_string())).into_iter().collect();
+            ReadOptions::take(&mut options).map(|read| read.open_reads)
+        };
+        assert_eq!((open_reads(None).unwrap(), open_reads(Some("3")).unwrap()), (64, 3));
+        assert_eq!(
+            open_reads(Some("-1")).unwrap_err().to_string(),
+            "timelake_open_reads must be a non-negative integer, got \"-1\""
+        );
         let lookup = HashMap::from([(VERSION_LOOKUP_OPTION.to_string(), "sometimes".to_string())]);
         let err = Storage::open(&Url::parse("memory://").unwrap(), lookup).unwrap_err().to_string();
         assert_eq!(err, "timelake_version_lookup must be list or hint, got \"sometimes\"");

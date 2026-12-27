@@ -363,7 +363,7 @@ What it brings with 1 to 16 clients, and for those that write to the table witho
   table with insertion times that can also be one committed later: of two writers at once, the first to insert may be the
   last to commit. After a compaction there is one version of each row, and the change is accepted. What another engine
   wrote twice in one commit isn't seen (#502);
-- delete or replace rows of a table with rollups, which would keep them, or write to a rollup;
+- write to a rollup, which says what version of its table it reflects;
 - write Timelake's keys into a snapshot's summary, such as a last-value index that doesn't have the new rows;
 - call a snapshot an append that removes files, since rollups and the last-value index go by what a snapshot says it does;
 - expire snapshots that an upgrade keeps for a rollback ([spec 8](0008-format-versions.md)).
@@ -391,9 +391,10 @@ snapshot can't be removed.
 fill: it is a required column, and an engine refuses rows without it. Among the versions of a row the latest insertion
 counts, not the latest commit.
 
-**After an engine's commit** the hint and the head are of its version, and the next refresh of a rollup has its rows. The
-snapshot has no last-value index ([spec 6](0006-last-value-index.md)), and Timelake's appends start none, since it would
-lack the engine's rows. So queries for the newest row of each series stay right, and read the data files for it, which is
+**After an engine's commit** the hint and the head are of its version, and the next refresh of a rollup has its rows. If
+the commit deleted or replaced rows, no query uses the rollups until then ([spec 27](0027-rollups.md)). The snapshot has
+no last-value index ([spec 6](0006-last-value-index.md)), and Timelake's appends start none, since it would lack the
+engine's rows. So queries for the newest row of each series stay right, and read the data files for it, which is
 slower. `timelake maintain` builds an index again.
 
 **After an engine's expiry or rollback** the table knows its batches as after Timelake's own

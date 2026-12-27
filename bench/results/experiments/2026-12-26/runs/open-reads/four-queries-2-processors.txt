@@ -1,0 +1,14 @@
+c099 64 for each scan                   limit        1.57 s (from 1.52 to 1.69)  cpu  2.55  peak   616 MiB
+     wall p50 1.59 p95 1.69 max 1.69, 8 runs; first byte p50 44 p95 171 p99 200 max 226 ms, 1367 requests a run; lost SYNs 0, segments sent again 0, errors 0
+c099 32 for each scan                   limit        1.62 s (from 1.56 to 1.71)  cpu  2.54  peak   616 MiB
+     wall p50 1.63 p95 1.71 max 1.71, 8 runs; first byte p50 39 p95 95 p99 121 max 199 ms, 1378 requests a run; lost SYNs 0, segments sent again 0, errors 0
+c099 128 for all                        limit        1.53 s (from 1.48 to 1.65)  cpu  2.53  peak   598 MiB
+     wall p50 1.54 p95 1.65 max 1.65, 8 runs; first byte p50 46 p95 189 p99 230 max 277 ms, 1414 requests a run; lost SYNs 0, segments sent again 0, errors 0
+c099 64 for all                         limit        1.57 s (from 1.48 to 1.72)  cpu  2.54  peak   576 MiB
+     wall p50 1.60 p95 1.72 max 1.72, 8 runs; first byte p50 42 p95 169 p99 227 max 257 ms, 1413 requests a run; lost SYNs 0, segments sent again 1, errors 0
+c099 32 for all                         limit        1.66 s (from 1.61 to 1.70)  cpu  2.62  peak   589 MiB
+     wall p50 1.67 p95 1.70 max 1.70, 8 runs; first byte p50 39 p95 95 p99 131 max 177 ms, 1413 requests a run; lost SYNs 0, segments sent again 1, errors 0
+c099 share, no limit                    limit        1.62 s (from 1.55 to 1.86)  cpu  2.64  peak   639 MiB
+     wall p50 1.63 p95 1.86 max 1.86, 8 runs; first byte p50 47 p95 271 p99 292 max 352 ms, 1413 requests a run; lost SYNs 0, segments sent again 0, errors 0
+c099 main                               limit        1.41 s (from 1.33 to 1.67)  cpu  2.08  peak   623 MiB
+     wall p50 1.41 p95 1.67 max 1.67, 8 runs; first byte p50 149 p95 354 p99 375 max 545 ms, 876 requests a run; lost SYNs 0, segments sent again 0, errors 0
