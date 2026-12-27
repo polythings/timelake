@@ -2,6 +2,7 @@
 //! outputs (spec 36).
 
 mod functions;
+mod rule_sets;
 mod rules;
 
 use std::collections::{BTreeMap, HashMap};
@@ -13,17 +14,22 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::de::{self, Deserializer, Visitor};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serializer, de::DeserializeOwned};
 use serde_json::Value;
 use timelake::{Chunk, TableName, TableOptions};
+use timelake_format::contract::format_duration;
 
 use crate::error::{Error, Result};
 #[cfg(feature = "kinesis")]
 use crate::payload::Payload;
 
 pub use functions::FunctionConfig;
+pub use rule_sets::{
+    Match, Removed, RuleEngineConfig, RuleHttpConfig, RuleSet, RuleSetChange, Selector, SettingConfig, SettingId,
+};
 pub use rules::{
-    ExpectedRule, FlatlineRule, LateRows, MissingRule, RangeRule, RateRule, RuleConfig, RuleKind, SqlRule, TooOftenRule,
+    ExpectedRule, FlatlineRule, LateRows, MissingRule, OnChange, RangeRule, RateRule, RuleConfig, RuleKind, SqlRule,
+    TooOftenRule, WhileConfig,
 };
 
 const MIB: usize = 1 << 20;
@@ -64,6 +70,9 @@ pub struct Config {
     /// What to compute from the rows once they are committed.
     #[serde(default)]
     pub functions: Vec<FunctionConfig>,
+    /// What there is to the rules besides, and how they change while the pipeline runs.
+    #[serde(default)]
+    pub rule_engine: RuleEngineConfig,
     /// Where records go.
     pub outputs: OutputsConfig,
     /// When buffered rows are committed.
@@ -792,7 +801,7 @@ impl Config {
         // YAML's own value first: it refuses a key given twice, and JSON's keeps the last one.
         let value: yaml_serde::Value = yaml_serde::from_str(text)?;
         let mut value = serde_json::to_value(value).map_err(|e| Error::config(e.to_string()))?;
-        expand(&mut value, &lookup)?;
+        expand_config(&mut value, &lookup)?;
         let config: Self = parse(value)?;
         config.validate()?;
         Ok(config)
@@ -860,6 +869,17 @@ impl Config {
             return Err(Error::config("outputs.events.table: must not be the output table or the dead-letter table"));
         }
         rules::validate(&self.rules, self.buffer.max_age, &self.limits)?;
+        self.rule_engine.validate(self.inputs.iter().filter_map(|input| match input {
+            InputConfig::Http(http) => http.token.as_ref(),
+            InputConfig::Push(_) | InputConfig::Kinesis(_) => None,
+        }))?;
+        self.rule_set().check()?;
+        for setting in &self.rule_engine.settings {
+            if let Some(rule) = self.rules.iter().find(|rule| rule.name == setting.rule) {
+                let applied = setting.applied_to(rule, self.buffer.max_age, &self.limits);
+                applied.map_err(|why| Error::config(format!("{}: {why}", setting.name())))?;
+            }
+        }
         functions::validate(&self.functions)?;
         for (key, zero) in [
             ("buffer.max_age", self.buffer.max_age.is_zero()),
@@ -902,6 +922,23 @@ fn without_value(message: &str) -> String {
         Some((_, expected)) if quotes_value.iter().any(|q| message.starts_with(q)) => format!("expected {expected}"),
         _ => message.into(),
     }
+}
+
+/// Replaces the variables in the values of a configuration. Not in its rules, which are stored in the lake, and whose
+/// `params` go into every event: a variable is an error there ([`RuleSet::check`]).
+fn expand_config(value: &mut Value, lookup: &impl Fn(&str) -> Option<String>) -> Result<()> {
+    let Value::Object(fields) = value else { return expand(value, lookup) };
+    for (key, value) in fields {
+        match (key.as_str(), value) {
+            ("rules", _) => {}
+            ("rule_engine", Value::Object(fields)) => {
+                let others = fields.iter_mut().filter(|(key, _)| !rule_sets::STORED.contains(&key.as_str()));
+                others.map(|(_, value)| value).try_for_each(|value| expand(value, lookup))?;
+            }
+            (_, value) => expand(value, lookup)?,
+        }
+    }
+    Ok(())
 }
 
 /// Replaces the variables in every string of `value` (not in keys).
@@ -971,6 +1008,26 @@ fn duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
 fn optional_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
     let text = Option::<String>::deserialize(d)?;
     text.map(|s| parse_duration(&s)).transpose()
+}
+
+/// The inverse of [`duration`]. Only whole seconds can be written.
+fn as_text<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+    if d.subsec_nanos() > 0 {
+        return Err(serde::ser::Error::custom(format!("{d:?} isn't a whole number of seconds")));
+    }
+    s.serialize_str(&format_duration(*d))
+}
+
+#[expect(clippy::ref_option, reason = "serde passes a reference")]
+fn optional_as_text<S: Serializer>(d: &Option<Duration>, s: S) -> Result<S::Ok, S::Error> {
+    match d {
+        Some(d) => as_text(d, s),
+        None => s.serialize_none(),
+    }
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 /// A number of bytes, or text with a unit: `512KiB`, `128MiB`, `1GiB`.
@@ -1053,6 +1110,13 @@ limits: {max_held_bytes: 134217728}
         for yaml in examples {
             let config = Config::from_yaml_with(&format!("{FULL}{yaml}"), vars);
             assert_ne!(config.unwrap_or_else(|e| panic!("{e}: {yaml}")).rules.len(), 0);
+        }
+        // A change can have all that a rule set has.
+        let examples = docs.split("```json\n").skip(1).map(|rest| rest.split("```").next().unwrap());
+        let examples: Vec<_> = examples.filter(|json| json.contains("\"settings\"")).collect();
+        assert_eq!(examples.len(), 2, "{examples:?}");
+        for json in examples {
+            serde_json::from_str::<RuleSetChange>(json).unwrap_or_else(|e| panic!("{e}: {json}"));
         }
     }
 
@@ -1167,6 +1231,21 @@ limits: {max_held_bytes: 134217728}
             assert!(error.contains(named) && error.contains("web"), "{more}: {error}");
         }
         assert!(http(", ack_timeout: 11s").is_ok());
+    }
+
+    #[test]
+    fn whoever_changes_rules_needs_a_token_of_their_own() {
+        let config = |token: &str| {
+            let inputs = "[{type: http, name: web, token: data}, {type: http, name: other, listen: '[::1]:80'}]";
+            let http = format!("{{http: {{token: {token}}}}}");
+            let text = format!("name: p\noutputs: {{table: {{name: iot.r}}}}\ninputs: {inputs}\nrule_engine: {http}");
+            Config::from_yaml_with(&text, vars).map(drop).map_err(|e| e.to_string())
+        };
+        assert_eq!(config("rules"), Ok(()));
+        for (token, why) in [("''", "blank"), ("' '", "blank"), ("data", "token of an input")] {
+            let error = config(token).unwrap_err();
+            assert!(error.contains("rule_engine.http.token") && error.contains(why), "{token}: {error}");
+        }
     }
 
     #[test]

@@ -99,10 +99,14 @@ missing.
 | 31 | [Queries for the newest rows read the newest partitions first, more of them at a time](0031-newest-first.md) | Accepted | 2026-12-24 | High | None |
 | 32 | [The reader has a table provider of its own, not iceberg-datafusion](0032-own-table-provider.md) | Accepted | 2026-10-20 | Medium | None |
 | 37 | [The version hint only goes up](0037-hint-only-goes-up.md) | Accepted | 2026-12-26 | High | In the repository |
+| 38 | [Within a process, one look at a time holds what the rules remember](0038-one-look-at-a-part.md) | Accepted | 2026-12-26 | High | None |
 | 39 | [On R2 and Google Cloud Storage, a process overwrites the hint and the head at most once a second](0039-one-overwrite-a-second.md) | Accepted | 2026-12-26 | Medium | In the repository |
+| 41 | [New rows can land in objects before they are committed, off by default](0041-landing-objects.md) | Accepted | 2026-12-26 | Medium | Partly |
+| 42 | [No cache service for several machines yet, the disk cache first](0042-no-shared-cache-service.md) | Put off | 2026-12-26 | Low | In the repository |
 | 43 | [Customers share a table, with the customer first in the series key](0043-customer-first-in-the-key.md) | Accepted | 2026-12-26 | Medium | In the repository |
+| 48 | [History is written beside the table and published at once](0048-staged-loads.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 50 | [A writer that comes too late asks the catalog to wait](0050-a-writer-asks-a-catalog-to-wait.md) | Accepted | 2026-12-26 | Medium | Partly |
-| 51 | [The catalog puts an append on top of others only if its client asks for it](0051-a-client-asks-for-its-appends-to-go-on-top.md) | Accepted | 2026-12-26 | High | Partly |
+| 51 | [The catalog puts an append on top of others only if its client asks for it](0051-a-client-asks-for-its-appends-to-go-on-top.md) | Accepted | 2026-12-26 | High | In the repository |
 | 52 | [A batch that doesn't fit a changed table is read again](0052-batches-read-again.md) | Accepted | 2026-12-26 | Medium | None |
 | 57 | [Functions on incoming data read the table's commits](0057-functions-read-commits.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 60 | [The catalog plans a scan for a client that asks, and doesn't tell clients to ask](0060-the-catalog-plans-scans-if-asked.md) | Accepted | 2026-12-26 | Medium | In the repository |

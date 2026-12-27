@@ -54,7 +54,7 @@ impl Results {
         let schema = table.schema();
         let keys = table.contract().series_key.iter().filter_map(|key| schema.field_with_name(key).ok());
         let keys: Vec<_> = keys.map(|field| Arc::new(field.clone())).collect();
-        let events = Events::new(lake.clone(), tables.events, counters, table.name(), &keys, &[])?;
+        let events = Events::new(lake.clone(), tables.events, counters, table.name(), &keys)?;
         let needs = |schema: &SchemaRef| Needs {
             key: "functions.table",
             schema: schema.clone(),
@@ -91,7 +91,7 @@ impl Results {
 
     /// `made` as one batch of rows and one of events.
     pub(super) fn joined(&self, made: &Made) -> Result<[RecordBatch; 2], ArrowError> {
-        Ok([concat_batches(&self.rows_schema, &made.rows)?, concat_batches(self.events.schema(), &made.events)?])
+        Ok([concat_batches(&self.rows_schema, &made.rows)?, concat_batches(&self.events.schema, &made.events)?])
     }
 
     /// Writes rows and events to their tables. The same `id` again writes nothing.
@@ -188,7 +188,7 @@ impl Results {
         for name in ["state", "since", "until", "rows", "value", "severity", "target"] {
             columns.insert(name, column(name)?.clone());
         }
-        let fields = self.events.schema().fields();
+        let fields = self.events.schema.fields();
         // The columns of the series key have other names there if these are taken.
         for (key, values) in groups.per().zip(keys) {
             if let Some(place) = self.events.keys().position(|name| name == key) {
@@ -199,7 +199,7 @@ impl Results {
             Some(column) => column,
             None => new_null_array(field.data_type(), count),
         });
-        as_rows(self.events.schema(), &columns.collect::<Vec<_>>())
+        as_rows(&self.events.schema, &columns.collect::<Vec<_>>())
     }
 }
 

@@ -73,8 +73,9 @@ pub struct Stats {
     /// Batches whose records made the pipeline panic. They are dead letters, and each is a bug to
     /// report.
     pub panics: u64,
-    /// The rules that don't do all of their work now, each with the reason. Nothing is compared with one whose column the
-    /// table has lost, or has with a type that the rule can't use. Others go on without a commit that they failed on.
+    /// The rules that don't do all of their work now, each with the reason, and also rule sets, such as
+    /// `rule set "north"`. A rule can't be used, or a setting of it: its column isn't there, say. Or it goes on without a
+    /// commit that it failed on. Or somebody has removed the files of a rule set.
     pub failing_rules: BTreeMap<String, String>,
     /// The failure being retried now, or what stopped the pipeline, if there is one. A call to a stream counts once it
     /// has failed for a minute.
@@ -110,6 +111,9 @@ pub struct Spent {
     pub committing: Duration,
     /// Waiting before a commit for maintenance that is too far behind.
     pub waiting: Duration,
+    /// What the rules do with a batch before it is acknowledged: reading its rows again if the table has them already,
+    /// looking at them, storing their state, and writing events. What they do by the clock isn't here.
+    pub judging: Duration,
     /// Maintenance of all tables after their commits, beside the other steps.
     pub maintaining: Duration,
     /// Attempts that count as [`Stats::failures`], and the waits after them. An append that failed is here, and not in
@@ -186,6 +190,7 @@ pub(crate) struct Counters {
     pub writing: Timer,
     pub committing: Timer,
     pub waiting: Timer,
+    pub judging: Timer,
     pub failing_for: Timer,
     pub panics: AtomicU64,
     pub events: AtomicU64,
@@ -263,14 +268,14 @@ impl Counters {
         let _ = self.stopped.set(why.into());
     }
 
-    /// The rules that can't work with the table's columns now, and why.
+    /// The rules and rule sets that can't be used now, or not all of them, and why.
     pub(crate) fn failing_rules(&self, now: BTreeMap<String, String>) {
         let mut before = self.failing_rules.lock().unwrap_or_else(PoisonError::into_inner);
         for (rule, why) in now.iter().filter(|(rule, why)| before.get(*rule) != Some(why)) {
-            tracing::error!(pipeline = %self.pipeline, %rule, "nothing is compared with a rule: {why}");
+            tracing::error!(pipeline = %self.pipeline, %rule, "a rule doesn't do all of its work: {why}");
         }
         for rule in before.keys().filter(|rule| !now.contains_key(*rule)) {
-            tracing::info!(pipeline = %self.pipeline, %rule, "the rule works with the table's columns again");
+            tracing::info!(pipeline = %self.pipeline, %rule, "the rule does all of its work again");
         }
         *before = now;
     }
@@ -298,6 +303,7 @@ impl Counters {
                 writing: self.writing.total(),
                 committing: self.committing.total(),
                 waiting: self.waiting.total(),
+                judging: self.judging.total(),
                 maintaining: self.maintenance.spent.total(),
                 failing: self.failing_for.total(),
             },
@@ -483,6 +489,11 @@ pub(crate) struct Retry<'c> {
 }
 
 impl Retry<'_> {
+    /// How long the present attempt has taken so far.
+    pub(crate) fn took(&self) -> Duration {
+        self.began.elapsed()
+    }
+
     /// Reports that an attempt failed with `error`, and waits until it is time for the next one.
     pub(crate) async fn after(&mut self, error: impl Into<Failure>) {
         let (error, wait) = (error.into(), self.backoff.next());

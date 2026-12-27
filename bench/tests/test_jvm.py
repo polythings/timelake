@@ -16,11 +16,14 @@ from test_harness import Tiny
 from timebench import harness, jvm
 from timebench.config import BenchConfig
 from timebench.results import read_jsonl
+from timebench.systems.hudi import Hudi
 from timebench.systems.paimon import Paimon
 from timebench.targets import Target, Tuning
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from timebench.systems.jvm import JvmSystem
 
 STAND_IN = """
 import json, sys
@@ -56,8 +59,8 @@ def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> BenchConfig:
 def test_a_command_gets_an_answer_an_error_or_the_end_of_the_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(jvm, "command", lambda: [sys.executable, "-c", STAND_IN])
-    writer = jvm.JvmWriter(tmp_path, format="none", options={})
+    monkeypatch.setattr(jvm, "command", lambda _: [sys.executable, "-c", STAND_IN])
+    writer = jvm.JvmWriter(tmp_path, "none", options={})
     assert writer.start_seconds > 0
     with pytest.raises(jvm.JvmError, match="readings got 2 rows"):
         writer.append("readings", rows(1, 2))
@@ -70,30 +73,35 @@ def test_a_command_gets_an_answer_an_error_or_the_end_of_the_process(
 def test_a_missing_build_is_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(jvm, "HOME", tmp_path)
     with pytest.raises(jvm.JvmError, match=r"infra/jvm\.sh"):
-        jvm.command()
+        jvm.command("hudi")
 
 
 @pytest.mark.usefixtures("built")
 @pytest.mark.parametrize("tuning", [Tuning.TUNED, Tuning.DEFAULT])
-def test_a_run_answers_as_the_reference_does(tuning: Tuning, config: BenchConfig) -> None:
+@pytest.mark.parametrize("name", ["paimon", "hudi"])
+def test_a_run_answers_as_the_reference_does(name: str, tuning: Tuning, config: BenchConfig) -> None:
     spec = harness.RunSpec(
-        config=config, workload=Tiny(), target=Target("local"), systems=["reference", "paimon"], tuning=tuning, runs=1
+        config=config, workload=Tiny(), target=Target("local"), systems=["reference", name], tuning=tuning, runs=1
     )
     records = read_jsonl(harness.run(spec))
-    phases = [r for r in records if r["kind"] in {"ingest", "maintain"} and r["system"] == "paimon"]
+    phases = [r for r in records if r["kind"] in {"ingest", "maintain"} and r["system"] == name]
     assert [r["status"] for r in phases] == ["ok", "ok"], phases
+    assert 0 < phases[1]["current_data_bytes"] <= phases[1]["data_bytes"]
     assert phases[0]["jvm_start_s"] > 0
-    queries = [r for r in records if r["kind"] == "query" and r["system"] == "paimon"]
+    queries = [r for r in records if r["kind"] == "query" and r["system"] == name]
     assert {q["checkpoint"] for q in queries} == {"ingested", "maintained"}
     assert all(q["status"] == "ok" and q["correct"] for q in queries), queries
 
 
 @pytest.mark.usefixtures("built")
 @pytest.mark.parametrize("tuning", [Tuning.TUNED, Tuning.DEFAULT])
-def test_a_row_that_arrives_again_is_kept_once(tuning: Tuning, config: BenchConfig) -> None:
-    system = table(Paimon, config, tuning, dedup=True)
+@pytest.mark.parametrize("kind", [Paimon, Hudi])
+def test_a_row_that_arrives_again_is_kept_once(kind: type[JvmSystem], tuning: Tuning, config: BenchConfig) -> None:
+    system = table(kind, config, tuning, dedup=True)
     system.append("readings", rows(1, 2, 2))
     system.append("readings", rows(2, 3))
     assert values(system) == [1, 2, 3]
     system.maintain()
+    assert isinstance(system, kind)
+    system.release()
     assert values(system) == [1, 2, 3]

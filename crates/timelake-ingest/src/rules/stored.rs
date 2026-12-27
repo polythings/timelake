@@ -14,11 +14,11 @@ use timelake::arrow::array::{BooleanArray, RecordBatch};
 use timelake::arrow::compute::{filter_record_batch, interleave_record_batch};
 use timelake::arrow::error::ArrowError;
 
-use super::Rules;
+use super::in_force::InForce;
 use super::located::Located;
 use crate::stats::add;
 
-impl Rules {
+impl InForce {
     /// The rows of `stored`, in the order of `sent`, which arrived again at `received_at` (µs). Rows that `sent`
     /// doesn't have are put before the first later one of their series, or a rule would take them for late.
     pub(super) fn found_again(
@@ -61,7 +61,7 @@ impl Rules {
         }
         if left_out > 0 {
             tracing::warn!(
-                pipeline = %self.counters.pipeline, table = %self.source,
+                pipeline = %self.counters.pipeline,
                 "the rules don't look at {left_out} rows without a time of their own: their batch was sent again, \
                  and nobody can tell which times they have in the table: its commit had other batches, too, or isn't in \
                  the table's history any more. If the \

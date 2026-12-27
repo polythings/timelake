@@ -287,6 +287,21 @@ def test_deletes_by_rewriting_files(client: RestCatalog, warehouse: Warehouse) -
     assert warehouse.rows("SELECT value FROM iot.readings WHERE device = 2 ORDER BY time") == [("12.0",), ("11.0",)]
 
 
+def test_merges_manifests(client: RestCatalog, warehouse: Warehouse) -> None:
+    """The client writes what older manifests say into its own, which replaces them. No file may get lost that way."""
+    before = warehouse.rows(COUNTS)
+    table = client.load_table("iot.readings")
+    with table.transaction() as transaction:
+        transaction.set_properties({"commit.manifest-merge.enabled": "true", "commit.manifest.min-count-to-merge": "2"})
+    for minute in range(3):
+        table.append(readings((minute, 3, 1.0)))
+    snapshot = table.current_snapshot()
+    assert snapshot is not None
+    (merged,) = snapshot.manifests(table.io)
+    assert merged.existing_files_count, "files that others wrote are kept"
+    assert warehouse.rows(COUNTS) == [*before, ("3", "3", "3.0")]
+
+
 def test_creates_tables(client: RestCatalog, warehouse: Warehouse) -> None:
     client.create_namespace("lab", {"owner": "ada"})
     assert client.list_namespaces() == [("iot",), ("lab",)]

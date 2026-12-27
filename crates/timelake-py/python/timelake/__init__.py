@@ -24,8 +24,9 @@ Other engines read the same tables, e.g. DuckDB: ``SELECT * FROM iceberg_scan('<
 
 from importlib.metadata import version
 
-from timelake._timelake import BatchesKnownError, ConflictError, Lake, RollupError, Table, flush
+from timelake._timelake import BatchesKnownError, ConflictError, Lake, Load, RollupError, Table, flush
 from timelake._types import (
+    AddResult,
     AppendResult,
     ArrowArrayExportable,
     ArrowSchemaExportable,
@@ -36,7 +37,9 @@ from timelake._types import (
     HasArrowSchema,
     MaintainReport,
     MetadataCacheStats,
+    OpenLoad,
     PartitionInfo,
+    PublishResult,
     QueryStats,
     RequestStats,
     ScanStats,
@@ -48,6 +51,7 @@ from timelake._types import (
 __version__ = version("timelake")
 
 __all__ = [
+    "AddResult",
     "AppendResult",
     "ArrowArrayExportable",
     "ArrowSchemaExportable",
@@ -59,9 +63,12 @@ __all__ = [
     "FlushReport",
     "HasArrowSchema",
     "Lake",
+    "Load",
     "MaintainReport",
     "MetadataCacheStats",
+    "OpenLoad",
     "PartitionInfo",
+    "PublishResult",
     "QueryStats",
     "RequestStats",
     "RollupError",

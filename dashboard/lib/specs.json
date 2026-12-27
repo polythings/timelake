@@ -174,11 +174,11 @@
     "title": "Hot tier and seconds-fresh reads",
     "area": "Writing",
     "status": "planned",
-    "updated": "2026-10-12",
+    "updated": "2026-12-26",
     "versions": [],
     "summary": "Data visible to the Timelake reader within about a second of being written, before it is committed to the lake. Freshness comes in three modes: lake only (built), an object-store WAL (about 1 s, no extra infrastructure), and a managed hot store (sub-second); the reader merges the hot tier after each commit's WAL high-water mark.",
     "related": [11, 21, 36],
-    "issues": [40, 53, 86, 107],
+    "issues": [40, 53, 86, 107, 611],
     "milestones": ["fresh-data", "technical-preview"]
   },
   {
@@ -186,12 +186,12 @@
     "slug": "0015-backfill",
     "title": "Backfill",
     "area": "Writing",
-    "status": "planned",
-    "updated": "2026-10-11",
-    "versions": [],
-    "summary": "Load months or years of history into a live table with one command: written in the final layout, staged on an Iceberg branch, validated, published atomically, resumable, with rollups refreshed afterwards. Existing rows win on conflict by default.",
-    "related": [14, 16, 19],
-    "issues": [],
+    "status": "in-progress",
+    "updated": "2026-12-26",
+    "versions": ["unreleased"],
+    "summary": "Load months or years of history into a table that is in use: written in the final layout beside the table, published in one commit, resumable, with rollups refreshed afterwards. Existing rows win on conflict by default. What it costs should depend on the rows that are loaded, not on the size of the table.",
+    "related": [2, 14, 16, 19, 27],
+    "issues": [679, 680],
     "milestones": ["data-lifecycle", "technical-preview"]
   },
   {
@@ -464,7 +464,7 @@
     "versions": ["unreleased"],
     "summary": "A library-first pipeline for ingestion with in-stream rules (thresholds, flatlines, heartbeats, anomalies), deployable embedded, on Lambda, as a container or at the edge, writing alarms to an events table and real-time sinks.",
     "related": [2, 11, 14, 37, 42],
-    "issues": [48, 109, 110, 113, 270, 426, 482, 483, 484, 485, 486, 488, 490, 492, 493],
+    "issues": [48, 109, 110, 113, 270, 426, 482, 483, 484, 485, 486, 488, 490, 492, 493, 704],
     "milestones": ["fresh-data", "technical-preview"]
   },
   {

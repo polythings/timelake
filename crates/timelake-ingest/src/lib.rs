@@ -65,6 +65,9 @@ mod pipeline;
 mod prepare;
 mod receipt;
 mod room;
+#[cfg(feature = "http")]
+mod rule_http;
+mod rule_sets;
 mod rules;
 #[cfg(feature = "http")]
 mod service;
@@ -76,7 +79,7 @@ mod target;
 mod transform;
 mod worker;
 
-pub use config::Config;
+pub use config::{Config, RuleSet, RuleSetChange};
 pub use error::{Error, PushError, Result, WaitError};
 pub use functions::{FunctionStats, Order, Replay, Replayed};
 #[cfg(feature = "http")]
@@ -86,6 +89,8 @@ pub use kinesis::{KinesisReader, RecordDecoder, StreamRecord};
 pub use payload::{Batch, Message, Payload};
 pub use pipeline::{Input, Pipeline, Reservation, retry_rules};
 pub use receipt::{Committed, Receipt, Rejection};
+pub use rule_sets::{Changed, RuleSets, Version};
+pub use rules::LeftOut;
 #[cfg(feature = "http")]
 pub use service::Service;
 pub use stats::{Spent, Stats, StreamStats};

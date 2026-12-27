@@ -48,9 +48,9 @@ const READ_BATCH_ROWS: usize = 4 * 1024;
 /// Batches each input of a compaction reads ahead of the merge (decoding overlaps merging).
 const READ_AHEAD: usize = 1;
 /// Rows per batch the merge hands the writer.
-const MERGED_BATCH_ROWS: usize = 64 * 1024;
+pub(crate) const MERGED_BATCH_ROWS: usize = 64 * 1024;
 /// Groups compaction rewrites at once, at most: each holds the row group it is writing.
-const CONCURRENT_REWRITES: usize = 4;
+pub(crate) const CONCURRENT_REWRITES: usize = 4;
 /// How many manifest lists or manifests expiry reads at once.
 const CONCURRENT_METADATA_READS: usize = 16;
 
@@ -569,7 +569,7 @@ pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions, read_
 
 /// Reads a data file's footer, to read its rows with the table's `columns`: `None` if they can't be
 /// matched with the file's for certain.
-async fn open(
+pub(crate) async fn open(
     table: &Table,
     columns: &TableColumns,
     file: &DataFile,
@@ -602,7 +602,7 @@ fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
 
 /// Reads a data file in a task of its own, a few batches ahead of the merge, aligned to the table
 /// `schema`. A file that isn't in the order of the key is read whole and sorted by `sort` first.
-fn read_ahead(
+pub(crate) fn read_ahead(
     schema: SchemaRef,
     file: ParquetRecordBatchStreamBuilder<ParquetFile>,
     sort: Option<Vec<String>>,

@@ -188,6 +188,50 @@ class AppendResult(_AppendResult, total=False):
     maintenance_error: str
 
 
+class AddResult(TypedDict):
+    """What ``Load.add`` wrote. All 0 if the load had the part (``duplicate``)."""
+
+    rows: int
+    files: int
+    bytes: int
+    duplicate: bool
+
+
+class OpenLoad(TypedDict):
+    """A load that isn't published, from ``Table.loads``. Times are in milliseconds since the epoch.
+
+    ``publishing`` says that publishing it has begun: only ``Load.publish`` can end it.
+    """
+
+    id: str
+    parts: int
+    rows: int
+    bytes: int
+    begun_at_ms: int
+    added_at_ms: int
+    publishing: bool
+
+
+class PublishResult(TypedDict):
+    """What ``Load.publish`` committed. 0 rows, files and bytes if an earlier run published it (``duplicate``).
+
+    ``files_merged`` counts the parts' files that were merged first, with others or against the table's rows.
+    ``rows_left_out`` counts the parts' rows that aren't in the table, since a later part, or with
+    ``on_conflict="existing"`` the table, has one with the same series and time. ``maintenance`` is the refresh of the
+    rollups after the commit.
+    """
+
+    rows: int
+    files: int
+    bytes: int
+    version: int
+    files_merged: int
+    rows_left_out: int
+    commit_ms: float
+    duplicate: bool
+    maintenance: MaintainReport
+
+
 class ColumnInfo(TypedDict):
     """A top-level column: its Arrow ``type`` as Arrow prints it."""
 
