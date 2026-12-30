@@ -53,8 +53,6 @@ Random queries with derived tables, common table expressions, `IN`, `EXISTS`, `D
 Two of the three were #731 in another form, below a semi join. The rules cover it since. The third is another fault, #747, that no rule
 here is for.
 
-TIMETABLE
-
 Plain DataFusion, without Timelake, over the same rows as Parquet:
 
 | | 55.3.0 | 56.0.0 | Its main (57.0.0-dev, 37e95074) |
@@ -89,7 +87,7 @@ brings down the number that it is for. It isn't said that all queries are right:
 
 - Shapes that the random queries don't have: window functions, `LATERAL`, `ASOF`, and columns other than integers and times.
 - What a stopped filter costs with other data. It is the more, the fewer rows the join keeps.
-- Whether DataFusion 57 has all cases of chains with `IS NOT DISTINCT FROM` right: only the two queries above were run on it.
+- Whether DataFusion 57 has all cases of chains with `IS NOT DISTINCT FROM` right: only the queries above were run on it.
 
 ## What would change our mind
 

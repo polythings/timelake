@@ -56,8 +56,6 @@ failed with an internal error (#748), and some return over 20,000 rows. About 43
 
 288 joins that look up `id` in tables of several files: 16 lost rows as released, none with `filter-pushdown = false`.
 
-TIMES
-
 ## Plain DataFusion
 
 The shortened queries, and the first 2,500 of the second set, over the same rows without Timelake. Wrong ones of the 2,500:
