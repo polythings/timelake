@@ -3,7 +3,8 @@
 **The question:** which joins does DataFusion 55 answer wrong, do Timelake's own rules around it make them right, and what do they cost?
 
 **The answer:** 119 of 4,000 random joins were wrong without the rules, and none with them. Against DuckDB, 58 of 5,993
-queries were wrong without them; with them, one of 25,965, from another fault (#747). Joins get slower where a filter
+queries were wrong without them, and none with their first version. With the rules as they are, one of 19,972 other
+queries was, from another fault (#747). Joins get slower where a filter
 on a name that several columns have is no longer given to a scan
 ([decision 70](../../../../spec/decisions/0070-rules-around-join-faults.md)).
 
@@ -12,7 +13,8 @@ distinct values and NULLs, in files of up to 5 rows, on local disk, 4 partitions
 
 ## Plain joins against nested loops
 
-`crates/timelake/tests/joins.rs` with 4,000 seeds: two to five tables, all kinds of joins, `USING`, `NATURAL`, `WHERE`, times in three zones.
+`crates/timelake/tests/joins.rs` with 4,000 seeds: two to five tables, all kinds of joins, `USING`, `NATURAL`, `WHERE`, times in three zones. This is
+the first version of the rules. With the rules as they are, the 600 seeds of the suite are right.
 
 | | Wrong | Too few rows | Too many rows |
 |---|--:|--:|--:|
@@ -42,6 +44,9 @@ failed with an internal error (#748), and some return over 20,000 rows. About 43
 - The third (2219) is another fault, #747.
 - The second set is `crates/timelake-py/tests/test_joins.py`, whose first 300 queries run in CI. The first set comes from
   [`first-set.py.txt`](runs/joins/first-set.py.txt).
+- **To repeat the second set:** [`second-set.py.txt`](runs/joins/second-set.py.txt) runs the queries of that test, as `python second-set.py NAME
+  FIRST COUNT [option=value …]` in the root of the repository, in an environment with the `timelake` package, `duckdb`, and `pyarrow`. It counts queries that
+  fail or return over 20,000 rows, and goes on.
 
 ## Timelake 0.7.0
 

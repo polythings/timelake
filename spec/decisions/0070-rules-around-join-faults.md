@@ -41,6 +41,8 @@ all kinds of joins, `USING`, `NATURAL`, `WHERE`, NULLs, and times in three zones
 | Only the rules for keys, joins give no filters | 7 | 3 |
 | All our rules | 0 | 0 |
 
+This was the first version of the rules. With the rules as they are, the 600 seeds of the suite are right.
+
 Random queries with derived tables, common table expressions, `IN`, `EXISTS`, `DISTINCT`, and `GROUP BY`, compared with DuckDB 2.0.1:
 
 | | Compared | Wrong |
@@ -63,8 +65,10 @@ Plain DataFusion, without Timelake, over the same rows as Parquet:
 
 **Raw results:** [`joins.md`](../../bench/results/experiments/2026-12-26/joins.md).
 
-**To repeat it:** `cargo test -p timelake --test joins` with a higher `SEEDS`, and `pytest crates/timelake-py/tests/test_joins.py`
-with a higher `QUERIES`.
+**To repeat it:** `cargo test -p timelake --test joins` with a higher `SEEDS`, and
+[`second-set.py.txt`](../../bench/results/experiments/2026-12-26/runs/joins/second-set.py.txt) as `python second-set.py rules 0 20000` in the root of
+the repository. A debug build refuses a few of the queries as too deep, 3934 fails with an internal error (#748), and 2219 is wrong until #747 is fixed.
+With a higher `QUERIES`, `test_joins.py` stops at the first query that fails.
 
 ## Decision
 
