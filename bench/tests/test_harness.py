@@ -1027,6 +1027,8 @@ def test_timelake_deletes_by_itself_what_its_stats_say(config: BenchConfig) -> N
     batches = [data for arrival in Tiny().stream() for _, data in arrival]
     work = [system.append("readings", data) for data in batches]
     assert any("partitions_compacted" in w for w in work), work
+    # An append returns before its version hint and head are written, by way of files that are gone a moment later.
+    system.finish_requests()
 
     stats = system.stats()
     assert 0 < stats["expiring_bytes"] < stats["bytes"]
