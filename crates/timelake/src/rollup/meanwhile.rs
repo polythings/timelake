@@ -495,7 +495,7 @@ impl Store for SharedHost {
     }
 }
 
-struct Buffered {
+pub(crate) struct Buffered {
     storage: Storage,
     uri: String,
     bytes: Vec<u8>,
