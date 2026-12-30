@@ -123,6 +123,9 @@ impl Costs {
         for (name, _) in WIDTHS {
             let sql = format!("CREATE MATERIALIZED ROLLUP iot.r_{name} AS {}", Self::query(name));
             s.sql(&format!("{sql} WITH (refresh_interval = 'off')")).await.unwrap().collect().await.unwrap();
+            // Many rows came at once. If they aren't merged now, the first refresh does it, which would count as its cost.
+            let o = MaintainOptions { rollups: RollupRefresh::Never, expire: false, ..MaintainOptions::default() };
+            self.lake().table(&format!("iot.r_{name}")).await.unwrap().maintain(o).await.unwrap();
         }
     }
 
