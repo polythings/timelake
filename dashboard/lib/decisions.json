@@ -498,7 +498,7 @@
     "slug": "0047-open-reads",
     "title": "A lake has at most 64 reads of data open at the same time",
     "status": "accepted",
-    "supersededBy": null,
+    "supersededBy": 71,
     "decided": "2026-12-26",
     "confidence": "medium",
     "rawData": "all",
@@ -609,5 +609,18 @@
     "summary": "The size is worked out for each file. For small files it receives a fifth less than 512 KiB without the cache, and a third less with blocks of 64 KiB, and the export was a quarter faster in both. For wide tables it avoids the second read that 64 KiB needs.",
     "specs": [22],
     "issues": [636]
+  },
+  {
+    "number": 71,
+    "slug": "0071-open-reads-again",
+    "title": "The limit of 64 open reads stays, though most of the 5 s it saved came after the answer",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-30",
+    "confidence": "high",
+    "rawData": "all",
+    "summary": "**The limit of 64 open reads stays.** The answers come about 30% sooner: the sum in 0.77 s instead of 1.09, the export in 0.58 instead of 0.81. The 5 s in record 47 were real, but they were the time until the command had ended, not until the answer. The process waited for name look-ups that got lost, for connections that nobody needed any more. Whoever runs the command line for each query, as a script does, saves that time too.",
+    "specs": [22],
+    "issues": [671, 708, 713]
   }
 ]

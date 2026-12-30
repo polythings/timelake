@@ -6,14 +6,14 @@ status: done
 updated: 2026-12-26
 versions: [0.5.0, 0.7.0, unreleased]
 related: [3, 7, 21, 23]
-issues: [42, 71, 85, 88, 278, 469, 636, 671, 713]
+issues: [42, 71, 85, 88, 278, 469, 636, 671, 708, 713]
 ---
 
 # 22. Block cache
 
 **Done** · updated 2026-12-26 · versions 0.5.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 3](0003-object-store-catalog.md), [spec 7](0007-table-head.md), [spec 21](0021-reader.md), [spec 23](0023-filter-pushdown.md)
-· decision records: [The block cache is in memory, with blocks and requests of 1 MiB](decisions/0024-block-cache-one-mebibyte.md), [Queries don't read ahead](decisions/0027-no-read-ahead.md), [No cache service for several machines yet, the disk cache first](decisions/0042-no-shared-cache-service.md), [A lake has at most 64 reads of data open at the same time](decisions/0047-open-reads.md), [The first read of a footer is as long as the footer is likely to be](decisions/0068-first-read-of-a-footer.md)
+· decision records: [The block cache is in memory, with blocks and requests of 1 MiB](decisions/0024-block-cache-one-mebibyte.md), [Queries don't read ahead](decisions/0027-no-read-ahead.md), [No cache service for several machines yet, the disk cache first](decisions/0042-no-shared-cache-service.md), [A lake has at most 64 reads of data open at the same time](decisions/0047-open-reads.md), [The first read of a footer is as long as the footer is likely to be](decisions/0068-first-read-of-a-footer.md), [The limit of 64 open reads stays, though most of the 5 s it saved came after the answer](decisions/0071-open-reads-again.md)
 
 ## Summary
 
@@ -67,7 +67,7 @@ for a newer table version, which P6 addresses.
   little too long rather than too short, since a second read costs a round trip: for each column 450 bytes, 150 more for
   each row group, and for each page 60, or 180 if the column isn't of numbers. At least 64 KiB. Measured: 3 KB with 5
   columns and 100,000 rows, 231 KB with 102 columns and a million rows, and 685 KB with 302.
-- Reads open at once (`timelake_open_reads`, default 64, [why](decisions/0047-open-reads.md)): the limit is where requests are
+- Reads open at once (`timelake_open_reads`, default 64, [why](decisions/0071-open-reads-again.md)): the limit is where requests are
   sent, below the block cache, and counts a read of a data file until its last byte has arrived. A task of its own reads
   the body, so a stream that nobody polls for a while doesn't keep its place. Reads of metadata and writes don't wait.
   It keeps the number of new connections low, and so the name look-ups, of which AWS drops those above 1,024 packets a
@@ -107,3 +107,4 @@ for a newer table version, which P6 addresses.
 - 2026-12-25: a 429 to a write of a version hint, a head, or a new version doesn't lower the request rate (#469).
 - 2026-12-26: the first read of a footer is as long as the footer is likely to be (#636).
 - 2026-12-26: a limit on the reads of data that are open at once (#671, #713).
+- 2026-12-30: what the limit on open reads saves, measured again: most of the 5 s came after the answer (#708).

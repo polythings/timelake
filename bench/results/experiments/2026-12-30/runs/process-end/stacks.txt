@@ -1,0 +1,60 @@
+A sum over six large files, before the limit, 1 s after its answer. Lines cut at 200 characters.
+
+One of the 33 threads that look up the store's name; all 33 are in the same calls:
+
+#0   poll () from /lib64/libc.so.6
+#1   send_dg () from /lib64/libc.so.6
+#2   __res_context_send () from /lib64/libc.so.6
+#3   __res_context_query () from /lib64/libc.so.6
+#4   __res_context_search () from /lib64/libc.so.6
+#5   _nss_dns_gethostbyname4_r () from /lib64/libc.so.6
+#6   getaddrinfo () from /lib64/libc.so.6
+#7   std::sys::net::connection::socket::lookup_host::{closure#0} () at library/std/src/sys/net/connection/socket/mod.rs:363
+#8   std::sys::helpers::small_c_string::run_with_cstr_stack<std::sys::net::connection::socket::LookupHost> () at library/std/src/sys/helpers/small_c_string.rs:48
+#9   std::sys::helpers::small_c_string::run_with_cstr<std::sys::net::connection::socket::LookupHost> () at library/std/src/sys/helpers/small_c_string.rs:28
+#10  std::sys::net::connection::socket::lookup_host () at library/std/src/sys/net/connection/socket/mod.rs:358
+#11  std::net::socket_addr::{impl#6}::to_socket_addrs () at library/std/src/net/socket_addr.rs:212
+#12  {closure#0} () at src/client/dns.rs:35
+#13  poll<object_store::client::dns::{impl#0}::resolve::{async_block#0}::{closure_env#0}, core::result::Result<alloc::boxed::Box<(dyn core::iter::traits::iterator::Iterator<Item=core::net::socket_addr
+#14  {closure#0}<tokio::runtime::blocking::task::BlockingTask<object_store::client::dns::{impl#0}::resolve::{async_block#0}::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> () 
+#15  with_mut<tokio::runtime::task::core::Stage<tokio::runtime::blocking::task::BlockingTask<object_store::client::dns::{impl#0}::resolve::{async_block#0}::{closure_env#0}>>, core::task::poll::Poll<co
+#16  poll<tokio::runtime::blocking::task::BlockingTask<object_store::client::dns::{impl#0}::resolve::{async_block#0}::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> () at /wor
+#17  {closure#0}<tokio::runtime::blocking::task::BlockingTask<object_store::client::dns::{impl#0}::resolve::{async_block#0}::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> () 
+#18  call_once<core::task::poll::Poll<core::result::Result<alloc::boxed::Box<(dyn core::iter::traits::iterator::Iterator<Item=core::net::socket_addr::SocketAddr> + core::marker::Send), alloc::alloc::G
+#19  do_call<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<tokio::runtime::blocking::task::BlockingTask<object_store::client::dns::{impl#0}::re
+#20  catch_unwind<core::task::poll::Poll<core::result::Result<alloc::boxed::Box<(dyn core::iter::traits::iterator::Iterator<Item=core::net::socket_addr::SocketAddr> + core::marker::Send), alloc::alloc
+#21  catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<tokio::runtime::task::harness::poll_future::{closure_env#0}<tokio::runtime::blocking::task::BlockingTask<object_store::client::dns::{impl#0
+#22  poll_future<tokio::runtime::blocking::task::BlockingTask<object_store::client::dns::{impl#0}::resolve::{async_block#0}::{closure_env#0}>, tokio::runtime::blocking::schedule::BlockingSchedule> () 
+
+The main thread, which has printed the answer and waits for the other 33:
+
+#0   syscall () from /lib64/libc.so.6
+#1   std::sys::sync::futex::unix::futex_wait () at library/std/src/sys/sync/futex/unix.rs:63
+#2   std::sys::sync::condvar::futex::Condvar::wait_optional_timeout () at library/std/src/sys/sync/condvar/futex.rs:49
+#3   std::sys::sync::condvar::futex::Condvar::wait () at library/std/src/sys/sync/condvar/futex.rs:33
+#4   wait<()> () at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/sync/poison/condvar.rs:128
+#5   park () at src/runtime/park.rs:117
+#6   {closure#0} () at src/runtime/park.rs:359
+#7   {closure#0}<tokio::runtime::park::{impl#4}::park::{closure_env#0}, ()> () at src/runtime/park.rs:374
+#8   try_with<tokio::runtime::park::ParkThread, tokio::runtime::park::{impl#4}::with_current::{closure_env#0}<tokio::runtime::park::{impl#4}::park::{closure_env#0}, ()>, ()> () at /rustc/20ddd01716a87
+#9   with_current<tokio::runtime::park::{impl#4}::park::{closure_env#0}, ()> () at src/runtime/park.rs:374
+#10  park () at src/runtime/park.rs:359
+#11  block_on<&mut tokio::sync::oneshot::Receiver<()>> () at src/runtime/park.rs:395
+#12  block_on<&mut tokio::sync::oneshot::Receiver<()>> () at src/runtime/context/blocking.rs:66
+#13  wait () at src/runtime/blocking/shutdown.rs:67
+#14  shutdown () at src/runtime/blocking/pool.rs:328
+#15  drop_glue<tokio::runtime::blocking::pool::BlockingPool> () at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ptr/mod.rs:848
+#16  main () at crates/timelake-cli/src/main.rs:215
+#17  call_once<fn(), ()> () at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/core/src/ops/function.rs:250
+#18  __rust_begin_short_backtrace<fn(), ()> () at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/sys/backtrace.rs:166
+#19  std::rt::lang_start::<()>::{closure#0} () at /rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/rt.rs:206
+#20  core::ops::function::impls::{impl#2}::call_once<(), (dyn core::ops::function::Fn<(), Output=i32> + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe)> () at library/core/src/ops/functi
+#21  std::panicking::catch_unwind::do_call<&(dyn core::ops::function::Fn<(), Output=i32> + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe), i32> () at library/std/src/panicking.rs:573
+#22  std::panicking::catch_unwind<i32, &(dyn core::ops::function::Fn<(), Output=i32> + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe)> () at library/std/src/panicking.rs:541
+#23  std::panic::catch_unwind<&(dyn core::ops::function::Fn<(), Output=i32> + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe), i32> () at library/std/src/panic.rs:359
+#24  std::rt::lang_start_internal::{closure#0} () at library/std/src/rt.rs:175
+#25  std::panicking::catch_unwind::do_call<std::rt::lang_start_internal::{closure_env#0}, isize> () at library/std/src/panicking.rs:573
+#26  std::panicking::catch_unwind<isize, std::rt::lang_start_internal::{closure_env#0}> () at library/std/src/panicking.rs:541
+#27  std::panic::catch_unwind<std::rt::lang_start_internal::{closure_env#0}, isize> () at library/std/src/panic.rs:359
+#28  std::rt::lang_start_internal () at library/std/src/rt.rs:171
+#29  main ()

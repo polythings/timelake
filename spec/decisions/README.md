@@ -104,7 +104,7 @@ missing.
 | 41 | [New rows can land in objects before they are committed, off by default](0041-landing-objects.md) | Accepted | 2026-12-26 | Medium | Partly |
 | 42 | [No cache service for several machines yet, the disk cache first](0042-no-shared-cache-service.md) | Put off | 2026-12-26 | Low | In the repository |
 | 43 | [Customers share a table, with the customer first in the series key](0043-customer-first-in-the-key.md) | Accepted | 2026-12-26 | Medium | In the repository |
-| 47 | [A lake has at most 64 reads of data open at the same time](0047-open-reads.md) | Accepted | 2026-12-26 | Medium | In the repository |
+| 47 | [A lake has at most 64 reads of data open at the same time](0047-open-reads.md) | Superseded by [71](0071-open-reads-again.md), was accepted | 2026-12-26 | Medium | In the repository |
 | 48 | [History is written beside the table and published at once](0048-staged-loads.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 50 | [A writer that comes too late asks the catalog to wait](0050-a-writer-asks-a-catalog-to-wait.md) | Accepted | 2026-12-26 | Medium | Partly |
 | 51 | [The catalog puts an append on top of others only if its client asks for it](0051-a-client-asks-for-its-appends-to-go-on-top.md) | Accepted | 2026-12-26 | High | In the repository |
@@ -113,6 +113,7 @@ missing.
 | 61 | [The catalog doesn't announce commits](0061-the-catalog-announces-no-commits.md) | Rejected | 2026-12-26 | High | None |
 | 63 | [The newest row of some series comes from the last-value index](0063-newest-row-from-the-index.md) | Accepted | 2026-12-26 | High | In the repository |
 | 68 | [The first read of a footer is as long as the footer is likely to be](0068-first-read-of-a-footer.md) | Accepted | 2026-12-26 | High | In the repository |
+| 71 | [The limit of 64 open reads stays, though most of the 5 s it saved came after the answer](0071-open-reads-again.md) | Accepted | 2026-12-30 | High | In the repository |
 
 <!-- decisions:end -->
 

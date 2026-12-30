@@ -131,4 +131,5 @@ export const DECISION_PAGES: Record<string, () => Promise<{ default: MDXContent 
   "0061-the-catalog-announces-no-commits": () => import("@spec/decisions/0061-the-catalog-announces-no-commits.md"),
   "0063-newest-row-from-the-index": () => import("@spec/decisions/0063-newest-row-from-the-index.md"),
   "0068-first-read-of-a-footer": () => import("@spec/decisions/0068-first-read-of-a-footer.md"),
+  "0071-open-reads-again": () => import("@spec/decisions/0071-open-reads-again.md"),
 }
