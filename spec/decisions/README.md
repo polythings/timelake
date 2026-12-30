@@ -113,6 +113,7 @@ missing.
 | 60 | [The catalog plans a scan for a client that asks, and doesn't tell clients to ask](0060-the-catalog-plans-scans-if-asked.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 61 | [The catalog doesn't announce commits](0061-the-catalog-announces-no-commits.md) | Rejected | 2026-12-26 | High | None |
 | 63 | [The newest row of some series comes from the last-value index](0063-newest-row-from-the-index.md) | Accepted | 2026-12-26 | High | In the repository |
+| 67 | [A long refresh is saved in steps, and its memory is limited by query](0067-refreshes-in-steps.md) | Accepted | 2026-12-30 | Medium | In the repository |
 | 68 | [The first read of a footer is as long as the footer is likely to be](0068-first-read-of-a-footer.md) | Accepted | 2026-12-26 | High | In the repository |
 | 71 | [A version is never older than the one before it](0071-times-that-go-back.md) | Accepted | 2026-12-26 | High | In the repository |
 

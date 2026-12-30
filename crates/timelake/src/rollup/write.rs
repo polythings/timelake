@@ -6,7 +6,7 @@
 //! the bucket of a series whose rows are gone: the files with such buckets go, and their other buckets are written
 //! again.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -19,9 +19,10 @@ use timelake_format::rows::{merge_latest, newest_time};
 
 use super::compare::Compared;
 use super::plan::Buckets;
-use super::{Reflects, Work};
+use super::{Computed, Reflects, Work};
 use crate::commit::{Change, Outcome, Wanted, back_off, commit_if_it_holds, commit_index, gave_up};
 use crate::error::{Error, Result};
+use crate::property;
 use crate::ranges::{FAR, merge, subtract};
 use crate::storage::Uploads;
 use crate::table::{LiveEntry, Table};
@@ -36,30 +37,34 @@ pub(super) struct Written {
     pub by_series: u64,
     /// Whether files left the rollup.
     pub replaced: bool,
+    /// Whether that was in vain: another refresh has written meanwhile. It began at the same record, so what is left to
+    /// do is another question.
+    pub lost: bool,
+    /// Otherwise the rollup as it is then, and what its own maintenance has to know.
+    pub committed: Option<(Table, Appended)>,
 }
 
-/// Computes `buckets` and commits them to `rollup` with `record`, what it reflects then. `None` if another refresh has
-/// finished meanwhile: it began at the same record, so what is left to do is another question.
+/// Computes `buckets` and commits them to `rollup` with `record`, what it reflects then.
 pub(super) async fn write(
     work: &Work<'_>,
     rollup: &Table,
     buckets: &Buckets,
     record: &HashMap<String, String>,
-) -> Result<Option<Written>> {
+) -> Result<Written> {
     let mut new = New::default();
     let committed = new.commit(work, rollup, buckets, record).await;
     new.uploads.abort().await;
     if !matches!(committed, Ok(Some(_)) | Err(Error::CommitUnknown(_))) {
         delete(rollup, new.computed.written.iter().chain(&new.kept.written)).await;
     }
-    let Some((table, replaced)) = committed? else { return Ok(None) };
+    let rows = new.computed.rows;
+    let Some((table, replaced)) = committed? else {
+        return Ok(Written { rows, by_series: 0, replaced: false, lost: true, committed: None });
+    };
     let table = with_index(rollup, table).await;
-    if table.contract().auto_maintain {
-        let own = table.current_snapshot().map_or(0, |s| s.sequence_number());
-        // If it fails, a later refresh does it.
-        let _ = table.maintain_what_is_due(Appended::new(own, new.touched())).await;
-    }
-    Ok(Some(Written { rows: new.computed.rows, by_series: new.by_series, replaced }))
+    let own = table.current_snapshot().map_or(0, |s| s.sequence_number());
+    let appended = Appended::new(own, new.touched());
+    Ok(Written { rows, by_series: new.by_series, replaced, lost: false, committed: Some((table, appended)) })
 }
 
 /// `table`, a new version of `before`, with a last-value index if that one had one. New rows are added to the one from
@@ -147,7 +152,7 @@ impl New {
         self.computed.written.iter().chain(&self.kept.written).map(file_partition).collect()
     }
 
-    /// The new version, and whether files left the rollup. `None` if another refresh has finished meanwhile.
+    /// The new version, and whether files left the rollup. `None` if another refresh has written meanwhile.
     async fn commit(
         &mut self,
         work: &Work<'_>,
@@ -159,15 +164,24 @@ impl New {
         let mut rollup = begun.clone();
         if !buckets.computed.is_empty() {
             rollup = work.fitted(begun).await?;
-            if !Reflects::same(begun, &rollup) {
+            if !Reflects::same_progress(begun, &rollup) {
                 return Ok(None);
             }
         }
         // Outdated buckets leave the rollup, also those that would be the same as before.
         let skip_equal = rollup.contract().rollup_skip_equal_rows && buckets.outdated.is_empty();
         let mut compared = Compared::new(work.raw, work.def, buckets.gone, skip_equal)?;
-        for part in &buckets.computed {
-            let rows = compared.new_rows(&rollup, part, work.compute(part).await?).await?;
+        let mut parts: VecDeque<_> = buckets.computed.iter().cloned().collect();
+        while let Some(part) = parts.pop_front() {
+            let computed = match work.compute(&part).await? {
+                Computed::Rows(rows) => rows,
+                Computed::TooMany(first, others) => {
+                    parts.push_front(others);
+                    parts.push_front(first);
+                    continue;
+                }
+            };
+            let rows = compared.new_rows(&rollup, &part, computed).await?;
             if part.among.is_some() {
                 self.by_series += rows.iter().map(|batch| batch.num_rows() as u64).sum::<u64>();
             }
@@ -179,12 +193,12 @@ impl New {
         self.compared = Some(compared);
         for attempt in 1..=MAX_ATTEMPTS {
             let (change, replaced) = self.change(work, &rollup, buckets).await?;
-            let summary = self.summary(&rollup, record)?;
+            let summary = self.summary(&rollup, buckets, record)?;
             let newest = match commit_if_it_holds(&rollup, &change, &summary, &self.uploads).await? {
                 Outcome::Committed(table, _) => return Ok(Some((table, replaced))),
                 Outcome::Outdated(newest) => newest,
             };
-            if !Reflects::same(&rollup, &newest) {
+            if !Reflects::same_progress(begun, &newest) {
                 return Ok(None);
             }
             // Others compacted it, so other files have to go. What is computed stays right.
@@ -196,9 +210,17 @@ impl New {
         Err(gave_up(rollup.name()))
     }
 
-    /// What the snapshot says: `record`, and that maintenance follows, as after an append.
-    fn summary(&self, rollup: &Table, record: &HashMap<String, String>) -> Result<HashMap<String, String>> {
+    /// What the snapshot says: `record`, how far the refresh has come, and that maintenance follows, as after an append.
+    fn summary(
+        &self,
+        rollup: &Table,
+        buckets: &Buckets,
+        record: &HashMap<String, String>,
+    ) -> Result<HashMap<String, String>> {
         let mut summary = record.clone();
+        if rollup.metadata().properties().contains_key(property::ROLLUP_IN_PARTS) {
+            summary.insert(crate::summary::ROLLUP_PROGRESS.into(), buckets.progress.to_string());
+        }
         if rollup.contract().auto_maintain {
             let newest = |files: &Files| newest_time(rollup.contract(), files.latest.as_ref());
             summary.extend(rollup.says_it_maintains(newest(&self.computed)?.max(newest(&self.kept)?)));

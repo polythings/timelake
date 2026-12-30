@@ -43,7 +43,8 @@ def stub_signature(func: ast.FunctionDef) -> list[tuple[str, str | None]]:
     """Parameter names and default values (as source) of a stub function, without ``self`` or ``cls``."""
     args = func.args.args[1:]
     defaults = [None] * (len(args) - len(func.args.defaults)) + [ast.unparse(d) for d in func.args.defaults]
-    return [(a.arg, d) for a, d in zip(args, defaults, strict=True)]
+    defaults += [None if d is None else ast.unparse(d) for d in func.args.kw_defaults]
+    return [(a.arg, d) for a, d in zip(args + func.args.kwonlyargs, defaults, strict=True)]
 
 
 def runtime_signature(obj: Callable[..., object]) -> list[tuple[str, str | None]]:

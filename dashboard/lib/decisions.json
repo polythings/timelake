@@ -611,6 +611,19 @@
     "issues": [618]
   },
   {
+    "number": 67,
+    "slug": "0067-refreshes-in-steps",
+    "title": "A long refresh is saved in steps, and its memory is limited by query",
+    "status": "accepted",
+    "supersededBy": null,
+    "decided": "2026-12-30",
+    "confidence": "medium",
+    "rawData": "all",
+    "summary": "A refresh takes steps of about 50 million rows of the raw table and commits each, so most refreshes are one commit as before, and one that was stopped goes on after its last step. The memory limit applies to each query of a step, so little memory makes more queries and not more commits. The newest buckets come first: it costs nothing, and queries of the newest times then read far fewer rows, although that saved no time here. The rollup's own files are merged once, at the end. A caller can end a refresh by time or by values, and learns whether more is left.",
+    "specs": [27],
+    "issues": [679]
+  },
+  {
     "number": 68,
     "slug": "0068-first-read-of-a-footer",
     "title": "The first read of a footer is as long as the footer is likely to be",

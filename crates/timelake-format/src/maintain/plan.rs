@@ -75,6 +75,12 @@ pub struct MaintainOptions {
     /// compacted); the next run continues. Merges that were lost to another process count too, and after one of them the
     /// run only merges what still fits.
     pub max_bytes: Option<u64>,
+    /// Stop refreshing rollups after about this many values (rows × columns) of the table, for all rollups together;
+    /// the next run continues. Buckets that were computed for nothing, since another process committed first, count too.
+    pub max_values: Option<u64>,
+    /// Stop refreshing rollups after about this time, for all of them together, once the step that is on its way is done
+    /// (the engine only); the next run continues. At least one step is taken if there is one to take.
+    pub max_refresh_time: Option<Duration>,
     /// Which of the table's rollups to bring up to date, after compaction.
     pub rollups: RollupRefresh,
     /// Build the last-value index if the table has none (the engine only): another engine has committed, or a program
@@ -96,6 +102,8 @@ impl Default for MaintainOptions {
             tiered: false,
             cold_after: None,
             max_bytes: None,
+            max_values: None,
+            max_refresh_time: None,
             rollups: RollupRefresh::Always,
             index: true,
             turns: None,
@@ -168,6 +176,8 @@ impl MaintainOptions {
             tiered: true,
             cold_after: contract.compact_cold_after,
             max_bytes: None,
+            max_values: contract.inline_maintenance_values,
+            max_refresh_time: None,
             rollups: RollupRefresh::Due,
             index: false,
             turns,
@@ -230,6 +240,10 @@ pub struct MaintainReport {
     /// Those of them that were computed only for the series that changed. The others are from buckets that were computed
     /// for all series: many of them changed, nothing told which did, or `rollup-refresh-by` says so.
     pub rollup_rows_by_series: u64,
+    /// Rows computed for rollups in vain: another process finished the same refresh first.
+    pub rows_lost: u64,
+    /// A rollup still lacks rows that a later run gives it: this one stopped at `max_values` or `max_refresh_time`.
+    pub more_to_refresh: bool,
     /// Rows rollups will never have, counted for each rollup: retention dropped them, or the rest of their bucket,
     /// before a refresh saw them. Counted by file, so rows that they do have count too once compaction merged both.
     pub rollup_rows_skipped: u64,
@@ -280,6 +294,8 @@ impl MaintainReport {
             && self.partitions_taken_for_dropped.is_empty()
             && self.rollups_refreshed == 0
             && self.rollup_rows_skipped == 0
+            && self.rows_lost == 0
+            && !self.more_to_refresh
             && !self.index_built
     }
 

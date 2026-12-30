@@ -1,0 +1,218 @@
+{"run": "backlog, 8 cores", "program": ["before", "804e6d1268562b80"]}
+{"run": "backlog, 8 cores", "program": ["after", "80306b372e529399"]}
+{"run": "backlog, 8 cores", "program": ["oldest", "1dfae541b59ba5cb"]}
+{"run": "backlog, 8 cores", "rows": 144000000, "backlog": 108000000, "late": 0.02, "files": 146}
+{"run": "backlog, 8 cores", "name": "before, no steps", "s": 70.11, "peak MB": 10357, "read MB": 1223, "GET": 1320, "PUT": 207, "rollup rows": 107999877, "commits": 2, "files": 37, "more": null}
+{"run": "backlog, 8 cores", "name": "after, 2048 MB", "s": 58.63, "peak MB": 1838, "read MB": 1315, "GET": 1430, "PUT": 244, "rollup rows": 107999877, "commits": 4, "files": 23, "more": false}
+{"run": "backlog, 8 cores", "name": "after, 2048 MB", "rollup": "5900ed2291a2", "raw": "5900ed2291a2", "equal": true}
+{"run": "backlog, 8 cores", "name": "after, all done", "newest hour s": 0.23, "rows": 1469797}
+{"run": "backlog, 8 cores", "name": "after, no limit", "s": 52.26, "peak MB": 2573, "read MB": 1310, "GET": 1431, "PUT": 246, "rollup rows": 107999877, "commits": 4, "files": 27, "more": false}
+{"run": "backlog, 8 cores", "name": "before, no steps", "s": 68.64, "peak MB": 10442, "read MB": 1224, "GET": 1320, "PUT": 207, "rollup rows": 107999877, "commits": 2, "files": 37, "more": null}
+{"run": "backlog, 8 cores", "name": "after, 2048 MB", "s": 56.29, "peak MB": 1829, "read MB": 1316, "GET": 1430, "PUT": 241, "rollup rows": 107999877, "commits": 4, "files": 23, "more": false}
+{"run": "backlog, 8 cores", "name": "after, no limit", "s": 53.06, "peak MB": 2561, "read MB": 1310, "GET": 1432, "PUT": 246, "rollup rows": 107999877, "commits": 4, "files": 27, "more": false}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "nothing done", "newest hour s": 0.22, "rows": 1469797}
+{"run": "backlog, 8 cores", "killed": "after: killed"}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "after, after the kill", "newest hour s": 0.3, "rows": 1469797}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "after, the rest", "s": 25.68, "peak MB": 1362, "read MB": 388, "GET": 444, "PUT": 108, "rollup rows": 58004932, "commits": 3, "files": 94, "more": false}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "after, after the rest", "rollup": "5900ed2291a2", "raw": "5900ed2291a2", "equal": true}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "nothing done", "newest hour s": 0.18, "rows": 1469797}
+{"run": "backlog, 8 cores", "killed": "oldest: killed"}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "oldest, after the kill", "newest hour s": 0.19, "rows": 1469797}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "oldest, the rest", "s": 28.1, "peak MB": 1871, "read MB": 256, "GET": 304, "PUT": 105, "rollup rows": 58269945, "commits": 3, "files": 93, "more": false}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "oldest, after the rest", "rollup": "5900ed2291a2", "raw": "5900ed2291a2", "equal": true}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "nothing done", "newest hour s": 0.2, "rows": 1469797}
+{"run": "backlog, 8 cores", "killed": "before: killed"}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "before, after the kill", "newest hour s": 0.19, "rows": 1469797}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "before, the rest", "s": 70.01, "peak MB": 10450, "read MB": 1226, "GET": 1320, "PUT": 207, "rollup rows": 107999877, "commits": 2, "files": 37, "more": null}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "before, after the rest", "rollup": "5900ed2291a2", "raw": "5900ed2291a2", "equal": true}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "after, 2048 MB", "s": 56.07, "peak MB": 1797, "read MB": 1316, "GET": 1430, "PUT": 241, "rollup rows": 107999877, "commits": 4, "files": 23, "more": false}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "after the catch-up", "versions": [36, 1], "files": [23, 4]}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "before", "small s": 0.297, "PUT, GET": [8, 4]}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "after", "small s": 0.29, "PUT, GET": [8, 3]}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "after", "small s": 0.294, "PUT, GET": [8, 3]}
+{"run": "backlog, 8 cores", "part": "killed after 35.2 s of 58.63, then run to the end", "name": "before", "small s": 0.261, "PUT, GET": [9, 3]}
+{"run": "backlog, 32 cores shared", "program": ["before", "5a31a1a2a2f1e6fb"]}
+{"run": "backlog, 32 cores shared", "program": ["after", "35f3a0e6335f47ae"]}
+{"run": "backlog, 32 cores shared", "program": ["oldest", "0f3e5e16f7b96a14"]}
+{"run": "backlog, 32 cores shared", "rows": 345600000, "backlog": 259200000, "late": 0.02, "files": 146}
+{"run": "backlog, 32 cores shared", "name": "before, no steps", "s": 175.13, "peak MB": 24239, "read MB": 1898, "GET": 1980, "PUT": 617, "rollup rows": 259199674, "commits": 2, "files": 183, "more": null}
+{"run": "backlog, 32 cores shared", "name": "after, 4096 MB", "s": 133.93, "peak MB": 3134, "read MB": 2561, "GET": 2673, "PUT": 491, "rollup rows": 259199674, "commits": 7, "files": 104, "more": false}
+{"run": "backlog, 32 cores shared", "name": "after, 4096 MB", "rollup": "3d86768556cd", "raw": "3d86768556cd", "equal": true}
+{"run": "backlog, 32 cores shared", "name": "after, all done", "newest hour s": 0.49, "rows": 3527863}
+{"run": "backlog, 32 cores shared", "part": "killed after 80.4 s of 133.93, then run to the end", "name": "nothing done", "newest hour s": 0.38, "rows": 3527863}
+{"run": "backlog, 32 cores shared", "killed": "after: killed"}
+{"run": "backlog, 32 cores shared", "part": "killed after 80.4 s of 133.93, then run to the end", "name": "after, after the kill", "newest hour s": 0.86, "rows": 3527863}
+{"run": "backlog, 32 cores shared", "part": "killed after 80.4 s of 133.93, then run to the end", "name": "after, the rest", "s": 30.86, "peak MB": 2299, "read MB": 242, "GET": 270, "PUT": 71, "rollup rows": 59291769, "commits": 2, "files": 298, "more": false}
+{"run": "backlog, 32 cores shared", "part": "killed after 80.4 s of 133.93, then run to the end", "name": "after, after the rest", "rollup": "3d86768556cd", "raw": "3d86768556cd", "equal": true}
+{"run": "backlog, 32 cores shared", "part": "killed after 80.4 s of 133.93, then run to the end", "name": "after, 4096 MB", "s": 157.93, "peak MB": 3755, "read MB": 2087, "GET": 2205, "PUT": 443, "rollup rows": 259199674, "commits": 7, "files": 139, "more": false}
+{"run": "backlog, 32 cores shared", "part": "killed after 80.4 s of 133.93, then run to the end", "name": "after the catch-up", "versions": [25, 1], "files": [139, 14]}
+{"run": "12 hours, 8 cores", "program": ["before", "804e6d1268562b80"]}
+{"run": "12 hours, 8 cores", "program": ["after", "80306b372e529399"]}
+{"run": "12 hours, 8 cores", "program": ["oldest", "1dfae541b59ba5cb"]}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "rows": 43200000, "late": 0.02, "files": 74}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "before", "s": 7.56, "peak MB": 2500, "read MB": 186, "GET": 237, "PUT": 28, "rollup rows": 7624050, "commits": 2, "files": 9, "more": null}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "after", "s": 7.03, "peak MB": 1168, "read MB": 186, "GET": 237, "PUT": 28, "rollup rows": 7624050, "commits": 2, "files": 9, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "oldest", "s": 7.23, "peak MB": 1146, "read MB": 186, "GET": 237, "PUT": 28, "rollup rows": 7624050, "commits": 2, "files": 9, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "after, one commit", "s": 6.94, "peak MB": 1161, "read MB": 186, "GET": 237, "PUT": 28, "rollup rows": 7624050, "commits": 2, "files": 9, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "after, 2048 MB", "s": 7.27, "peak MB": 1012, "read MB": 186, "GET": 237, "PUT": 28, "rollup rows": 7624050, "commits": 2, "files": 9, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "after, 1024 MB", "s": 7.37, "peak MB": 1009, "read MB": 186, "GET": 237, "PUT": 28, "rollup rows": 7624050, "commits": 2, "files": 9, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "after, 512 MB", "s": 8.44, "peak MB": 991, "read MB": 186, "GET": 237, "PUT": 28, "rollup rows": 7624050, "commits": 2, "files": 9, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "before", "s": 7.44, "peak MB": 2492, "read MB": 186, "GET": 237, "PUT": 28, "rollup rows": 7624050, "commits": 2, "files": 9, "more": null}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "after", "s": 7.0, "peak MB": 1151, "read MB": 186, "GET": 237, "PUT": 28, "rollup rows": 7624050, "commits": 2, "files": 9, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "oldest", "s": 7.18, "peak MB": 1195, "read MB": 186, "GET": 237, "PUT": 28, "rollup rows": 7624050, "commits": 2, "files": 9, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "after, one commit", "s": 7.64, "peak MB": 1250, "read MB": 186, "GET": 237, "PUT": 28, "rollup rows": 7624050, "commits": 2, "files": 9, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "after", "rollup": "cc88bd660cb7", "raw": "4abbb78c10ed", "equal": false}
+{"run": "12 hours, 8 cores", "killed": "before: run 1 was killed"}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "before at the end", "newest hour s": 0.16, "rows": 1199992}
+{"run": "12 hours, 8 cores", "killed": "after: run 1 was killed"}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "after at the end", "newest hour s": 0.16, "rows": 1199992}
+{"run": "12 hours, 8 cores", "killed": "oldest: run 1 was killed"}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "oldest at the end", "newest hour s": 0.15, "rows": 1199992}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "rest", "s": 7.14, "peak MB": 1221, "read MB": 186, "GET": 237, "PUT": 28, "rollup rows": 7624050, "commits": 2, "files": 9, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "after kills", "rollup": "208a3c4dbb0d", "raw": "f1052cb3d387", "equal": false}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "before", "small s": 0.235, "PUT, GET": [16, 4]}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "after", "small s": 0.281, "PUT, GET": [16, 5]}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "before", "small s": 0.263, "PUT, GET": [16, 4]}
+{"run": "12 hours, 8 cores", "part": "late 0.02", "name": "after", "small s": 0.26, "PUT, GET": [16, 5]}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "rows": 43200000, "late": 0.2, "files": 74}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "before", "s": 23.13, "peak MB": 5114, "read MB": 196, "GET": 233, "PUT": 39, "rollup rows": 14341995, "commits": 2, "files": 1, "more": null}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "after", "s": 18.68, "peak MB": 1339, "read MB": 196, "GET": 233, "PUT": 39, "rollup rows": 14341995, "commits": 2, "files": 1, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "oldest", "s": 18.32, "peak MB": 1405, "read MB": 196, "GET": 233, "PUT": 39, "rollup rows": 14341995, "commits": 2, "files": 1, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "after, one commit", "s": 18.47, "peak MB": 1423, "read MB": 196, "GET": 233, "PUT": 39, "rollup rows": 14341995, "commits": 2, "files": 1, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "after, 2048 MB", "s": 18.89, "peak MB": 1203, "read MB": 196, "GET": 233, "PUT": 39, "rollup rows": 14341995, "commits": 2, "files": 1, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "after, 1024 MB", "s": 18.58, "peak MB": 1099, "read MB": 196, "GET": 233, "PUT": 39, "rollup rows": 14341995, "commits": 2, "files": 1, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "after, 512 MB", "s": 20.31, "peak MB": 1171, "read MB": 196, "GET": 233, "PUT": 39, "rollup rows": 14341995, "commits": 2, "files": 1, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "before", "s": 22.76, "peak MB": 4731, "read MB": 196, "GET": 233, "PUT": 39, "rollup rows": 14341995, "commits": 2, "files": 1, "more": null}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "after", "s": 18.2, "peak MB": 1381, "read MB": 196, "GET": 233, "PUT": 39, "rollup rows": 14341995, "commits": 2, "files": 1, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "oldest", "s": 18.48, "peak MB": 1420, "read MB": 196, "GET": 233, "PUT": 39, "rollup rows": 14341995, "commits": 2, "files": 1, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "after, one commit", "s": 18.33, "peak MB": 1377, "read MB": 196, "GET": 233, "PUT": 39, "rollup rows": 14341995, "commits": 2, "files": 1, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "after", "rollup": "61b7acbb6b68", "raw": "940d18246d92", "equal": false}
+{"run": "12 hours, 8 cores", "killed": "before: run 1 was killed"}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "before at the end", "newest hour s": 0.16, "rows": 1190225}
+{"run": "12 hours, 8 cores", "killed": "after: run 1 was killed"}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "after at the end", "newest hour s": 0.17, "rows": 1190225}
+{"run": "12 hours, 8 cores", "killed": "oldest: run 1 was killed"}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "oldest at the end", "newest hour s": 0.16, "rows": 1190225}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "rest", "s": 18.9, "peak MB": 1480, "read MB": 196, "GET": 233, "PUT": 39, "rollup rows": 14341995, "commits": 2, "files": 1, "more": false}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "after kills", "rollup": "c6e6c2539d67", "raw": "c9f7a9cd462f", "equal": false}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "before", "small s": 0.262, "PUT, GET": [16, 4]}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "after", "small s": 0.298, "PUT, GET": [16, 5]}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "before", "small s": 0.25, "PUT, GET": [16, 4]}
+{"run": "12 hours, 8 cores", "part": "late 0.2", "name": "after", "small s": 0.281, "PUT, GET": [16, 5]}
+{"run": "12 hours, each bucket compared, 8 cores", "program": ["before", "804e6d1268562b80"]}
+{"run": "12 hours, each bucket compared, 8 cores", "program": ["after", "80306b372e529399"]}
+{"run": "12 hours, each bucket compared, 8 cores", "program": ["oldest", "1dfae541b59ba5cb"]}
+{"run": "12 hours, each bucket compared, 8 cores", "part": "late 0.02", "rows": 43200000, "late": 0.02, "files": 74}
+{"run": "12 hours, each bucket compared, 8 cores", "part": "late 0.02", "name": "before", "s": 7.74, "peak MB": 2493, "read MB": 186, "GET": 237, "PUT": 28, "rollup rows": 7624050, "commits": 2, "files": 9, "more": null}
+{"run": "12 hours, each bucket compared, 8 cores", "part": "late 0.02", "name": "before", "buckets": 14399947, "hours with other buckets": 0, "other counts or values": 0, "largest relative difference of a sum": 4.03335516987758e-16, "equal": true}
+{"run": "12 hours, each bucket compared, 8 cores", "part": "late 0.02", "name": "after", "s": 7.21, "peak MB": 1206, "read MB": 186, "GET": 237, "PUT": 28, "rollup rows": 7624050, "commits": 2, "files": 9, "more": false}
+{"run": "12 hours, each bucket compared, 8 cores", "part": "late 0.02", "name": "after", "buckets": 14399947, "hours with other buckets": 0, "other counts or values": 0, "largest relative difference of a sum": 4.03335516987758e-16, "equal": true}
+{"run": "12 hours, each bucket compared, 8 cores", "part": "late 0.02", "name": "after, in small steps", "s": 12.07, "peak MB": 916, "read MB": 186, "GET": 245, "PUT": 86, "rollup rows": 7624050, "commits": 10, "files": 3, "more": false}
+{"run": "12 hours, each bucket compared, 8 cores", "part": "late 0.02", "name": "after, in small steps", "buckets": 14399947, "hours with other buckets": 0, "other counts or values": 0, "largest relative difference of a sum": 3.8686537337210526e-16, "equal": true}
+{"run": "12 hours, each bucket compared, 8 cores", "part": "late 0.2", "rows": 43200000, "late": 0.2, "files": 74}
+{"run": "12 hours, each bucket compared, 8 cores", "part": "late 0.2", "name": "before", "s": 23.24, "peak MB": 4676, "read MB": 196, "GET": 233, "PUT": 39, "rollup rows": 14341995, "commits": 2, "files": 1, "more": null}
+{"run": "12 hours, each bucket compared, 8 cores", "part": "late 0.2", "name": "before", "buckets": 14341995, "hours with other buckets": 0, "other counts or values": 0, "largest relative difference of a sum": 3.976918297164739e-16, "equal": true}
+{"run": "12 hours, each bucket compared, 8 cores", "part": "late 0.2", "name": "after", "s": 18.65, "peak MB": 1476, "read MB": 196, "GET": 233, "PUT": 39, "rollup rows": 14341995, "commits": 2, "files": 1, "more": false}
+{"run": "12 hours, each bucket compared, 8 cores", "part": "late 0.2", "name": "after", "buckets": 14341995, "hours with other buckets": 0, "other counts or values": 0, "largest relative difference of a sum": 3.976918297164739e-16, "equal": true}
+{"run": "12 hours, each bucket compared, 8 cores", "part": "late 0.2", "name": "after, in small steps", "s": 20.62, "peak MB": 1069, "read MB": 196, "GET": 247, "PUT": 123, "rollup rows": 14341995, "commits": 15, "files": 21, "more": false}
+{"run": "12 hours, each bucket compared, 8 cores", "part": "late 0.2", "name": "after, in small steps", "buckets": 14341995, "hours with other buckets": 0, "other counts or values": 0, "largest relative difference of a sum": 3.918434204559377e-16, "equal": true}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "program": ["before", "804e6d1268562b80"]}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "program": ["after", "2abe5465912610fd"]}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "program": ["oldest", "a1ee2d0050197683"]}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "rows": 43200000, "late": 0.02, "files": 74}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "name": "nothing done", "newest hour s": 0.14, "rows": 120000}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "name": "nothing done", "newest hour s": 0.13, "rows": 120000}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "name": "nothing done", "newest hour s": 0.14, "rows": 120000}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "name": "all", "s": 3.61, "peak MB": 754, "read MB": 120, "GET": 183, "PUT": 78, "rollup rows": 1440000, "commits": 10, "files": 3, "more": false}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "name": "all done", "newest hour s": 0.14, "rows": 120000}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "name": "all done", "newest hour s": 0.13, "rows": 120000}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "name": "all done", "newest hour s": 0.16, "rows": 120000}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "killed": "after: killed after 2.2 s"}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "name": "after, after the kill", "newest hour s": 0.13, "rows": 120000}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "name": "after, after the kill", "newest hour s": 0.11, "rows": 120000}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "name": "after, after the kill", "newest hour s": 0.13, "rows": 120000}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "name": "after, the rest", "s": 1.75, "peak MB": 699, "read MB": 72, "GET": 122, "PUT": 33, "rollup rows": 428000, "commits": 4, "files": 3, "more": false}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "killed": "oldest: killed after 2.2 s"}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "name": "oldest, after the kill", "newest hour s": 0.14, "rows": 120000}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "name": "oldest, after the kill", "newest hour s": 0.13, "rows": 120000}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "name": "oldest, after the kill", "newest hour s": 0.15, "rows": 120000}
+{"run": "newest hour, 30 rows a bucket, 8 cores", "name": "oldest, the rest", "s": 1.8, "peak MB": 406, "read MB": 50, "GET": 110, "PUT": 33, "rollup rows": 438000, "commits": 4, "files": 3, "more": false}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "program": ["before", "804e6d1268562b80"]}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "program": ["after", "2abe5465912610fd"]}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "program": ["oldest", "a1ee2d0050197683"]}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "rows": 144000000, "backlog": 108000000, "late": 0.02, "files": 146}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "name": "before, no steps", "s": 120.33, "peak MB": 10354, "read MB": 1221, "GET": 1318, "PUT": 207, "rollup rows": 107999877, "commits": 2, "files": 37, "more": null}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "name": "after, 2048 MB", "s": 68.17, "peak MB": 1840, "read MB": 1732, "GET": 1821, "PUT": 313, "rollup rows": 107999877, "commits": 6, "files": 9, "more": false}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "name": "after, 2048 MB", "rollup": "5900ed2291a2", "raw": "5900ed2291a2", "equal": true}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "name": "after, all done", "newest hour s": 0.18, "rows": 1469797}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "name": "after, no limit", "s": 62.57, "peak MB": 2586, "read MB": 1743, "GET": 1825, "PUT": 316, "rollup rows": 107999877, "commits": 6, "files": 11, "more": false}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "name": "before, no steps", "s": 64.82, "peak MB": 10389, "read MB": 945, "GET": 1039, "PUT": 180, "rollup rows": 107999877, "commits": 2, "files": 49, "more": null}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "name": "after, 2048 MB", "s": 157.11, "peak MB": 1890, "read MB": 1732, "GET": 1820, "PUT": 310, "rollup rows": 107999877, "commits": 6, "files": 9, "more": false}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "name": "after, no limit", "s": 63.23, "peak MB": 2619, "read MB": 1743, "GET": 1826, "PUT": 316, "rollup rows": 107999877, "commits": 6, "files": 11, "more": false}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "nothing done", "newest hour s": 0.2, "rows": 1469797}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "killed": "after: killed"}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "after, after the kill", "newest hour s": 0.29, "rows": 1469797}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "after, the rest", "s": 42.56, "peak MB": 1428, "read MB": 1362, "GET": 1420, "PUT": 214, "rollup rows": 58004932, "commits": 4, "files": 9, "more": false}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "after, after the rest", "rollup": "5900ed2291a2", "raw": "5900ed2291a2", "equal": true}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "nothing done", "newest hour s": 0.23, "rows": 1469797}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "killed": "oldest: killed"}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "oldest, after the kill", "newest hour s": 0.19, "rows": 1469797}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "oldest, the rest", "s": 46.7, "peak MB": 1896, "read MB": 1428, "GET": 1487, "PUT": 223, "rollup rows": 58269945, "commits": 4, "files": 9, "more": false}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "oldest, after the rest", "rollup": "5900ed2291a2", "raw": "5900ed2291a2", "equal": true}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "nothing done", "newest hour s": 0.19, "rows": 1469797}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "killed": "before: killed"}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "before, after the kill", "newest hour s": 0.2, "rows": 1469797}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "before, the rest", "s": 63.28, "peak MB": 10356, "read MB": 944, "GET": 1042, "PUT": 180, "rollup rows": 107999877, "commits": 2, "files": 49, "more": null}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "before, after the rest", "rollup": "5900ed2291a2", "raw": "5900ed2291a2", "equal": true}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "after, 2048 MB", "s": 64.09, "peak MB": 1834, "read MB": 1733, "GET": 1820, "PUT": 310, "rollup rows": 107999877, "commits": 6, "files": 9, "more": false}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "after the catch-up", "versions": [50, 1], "files": [9, 5]}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "before", "small s": 0.289, "PUT, GET": [9, 4]}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "after", "small s": 0.274, "PUT, GET": [8, 3]}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "after", "small s": 0.261, "PUT, GET": [8, 3]}
+{"run": "earlier code that compacted after each step: backlog, 8 cores", "part": "killed after 40.9 s of 68.17, then run to the end", "name": "before", "small s": 0.272, "PUT, GET": [8, 3]}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at 30 minutes", "program": ["before", "5a31a1a2a2f1e6fb"]}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at 30 minutes", "program": ["after", "7a65ba03c93d1a3a"]}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at 30 minutes", "program": ["oldest", "5cbdba72e83cf6db"]}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at 30 minutes", "rows": 345600000, "backlog": 259200000, "late": 0.02, "files": 146}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at 30 minutes", "name": "before, no steps", "s": 154.86, "peak MB": 23686, "read MB": 2053, "GET": 2130, "PUT": 635, "rollup rows": 259199674, "commits": 2, "files": 183, "more": null}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at 30 minutes", "name": "after, 4096 MB", "s": 195.06, "peak MB": 3760, "read MB": 4260, "GET": 4365, "PUT": 709, "rollup rows": 259199674, "commits": 12, "files": 20, "more": false}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at 30 minutes", "name": "after, 4096 MB", "rollup": "3d86768556cd", "raw": "3d86768556cd", "equal": true}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at 30 minutes", "name": "after, all done", "newest hour s": 0.39, "rows": 3527863}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at 30 minutes", "name": "after, no limit", "s": 204.83, "peak MB": 3384, "read MB": 4277, "GET": 4380, "PUT": 711, "rollup rows": 259199674, "commits": 12, "files": 20, "more": false}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at 30 minutes", "part": "killed after 117.0 s of 195.06, then run to the end", "name": "nothing done", "newest hour s": 0.59, "rows": 3527863}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at 30 minutes", "killed": "after: killed"}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at 30 minutes", "part": "killed after 117.0 s of 195.06, then run to the end", "name": "after, after the kill", "newest hour s": 0.38, "rows": 3527863}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at 30 minutes", "part": "killed after 117.0 s of 195.06, then run to the end", "name": "after, the rest", "s": 107.52, "peak MB": 2876, "read MB": 2240, "GET": 2290, "PUT": 354, "rollup rows": 109271769, "commits": 6, "files": 20, "more": false}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at 30 minutes", "part": "killed after 117.0 s of 195.06, then run to the end", "name": "after, after the rest", "rollup": "3d86768556cd", "raw": "3d86768556cd", "equal": true}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at 30 minutes", "part": "killed after 117.0 s of 195.06, then run to the end", "name": "nothing done", "newest hour s": 0.45, "rows": 3527863}
+{"run": "earlier code that compacted after each step: backlog, 8 cores, ended at its check", "program": ["before", "804e6d1268562b80"]}
+{"run": "earlier code that compacted after each step: backlog, 8 cores, ended at its check", "program": ["after", "f99323e0cfa9aa69"]}
+{"run": "earlier code that compacted after each step: backlog, 8 cores, ended at its check", "rows": 144000000, "backlog": 108000000, "late": 0.02, "files": 146}
+{"run": "earlier code that compacted after each step: backlog, 8 cores, ended at its check", "name": "before, no steps", "s": 71.33, "peak MB": 10419, "read MB": 1224, "GET": 1319, "PUT": 207, "rollup rows": 107999877, "commits": 2, "files": 37, "more": null}
+{"run": "earlier code that compacted after each step: backlog, 8 cores, ended at its check", "name": "after, 2048 MB", "s": 65.62, "peak MB": 1832, "read MB": 1732, "GET": 1820, "PUT": 313, "rollup rows": 107999877, "commits": 6, "files": 9, "more": false}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at its check", "program": ["before", "5a31a1a2a2f1e6fb"]}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at its check", "program": ["after", "277070a29dce5820"]}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at its check", "rows": 345600000, "backlog": 259200000, "late": 0.02, "files": 146}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at its check", "name": "before, no steps", "s": 149.94, "peak MB": 23719, "read MB": 2053, "GET": 2130, "PUT": 635, "rollup rows": 259199674, "commits": 2, "files": 183, "more": null}
+{"run": "earlier code that compacted after each step: backlog, 32 cores shared, ended at its check", "name": "after, 4096 MB", "s": 167.76, "peak MB": 3264, "read MB": 4260, "GET": 4365, "PUT": 709, "rollup rows": 259199674, "commits": 12, "files": 20, "more": false}
+{"run": "earlier code that compacted after each step: memory per partition, one day, 32 cores shared", "program": ["before", "5a31a1a2a2f1e6fb"]}
+{"run": "earlier code that compacted after each step: memory per partition, one day, 32 cores shared", "program": ["after", "512b053de4e76375"]}
+{"run": "earlier code that compacted after each step: memory per partition, one day, 32 cores shared", "rows": 172800000, "backlog": 86400000, "late": 0.02, "files": 50}
+{"run": "earlier code that compacted after each step: memory per partition, one day, 32 cores shared", "name": "no limit", "s": 71.18, "peak MB": 3093, "read MB": 1608, "GET": 1637, "PUT": 247, "rollup rows": 86399756, "commits": 4, "files": 17, "more": false}
+{"run": "earlier code that compacted after each step: memory per partition, one day, 32 cores shared", "name": "4096 MB, 16 MB a partition", "s": 87.32, "peak MB": 2830, "read MB": 1601, "GET": 1625, "PUT": 247, "rollup rows": 86399756, "commits": 4, "files": 17, "more": false}
+{"run": "earlier code that compacted after each step: memory per partition, one day, 32 cores shared", "name": "4096 MB, 64 MB a partition", "s": 67.22, "peak MB": 3042, "read MB": 1600, "GET": 1633, "PUT": 247, "rollup rows": 86399756, "commits": 4, "files": 17, "more": false}
+{"run": "earlier code that compacted after each step: memory per partition, one day, 32 cores shared", "name": "4096 MB, 128 MB a partition", "s": 68.02, "peak MB": 3075, "read MB": 1597, "GET": 1632, "PUT": 247, "rollup rows": 86399756, "commits": 4, "files": 17, "more": false}
+{"run": "earlier code that compacted after each step: memory per partition, one day, 32 cores shared", "name": "4096 MB, 256 MB a partition", "s": 67.47, "peak MB": 3330, "read MB": 1595, "GET": 1634, "PUT": 247, "rollup rows": 86399756, "commits": 4, "files": 17, "more": false}
+{"run": "earlier code that compacted after each step: memory per partition, one day, 32 cores shared", "name": "2048 MB, 16 MB a partition", "s": 96.04, "peak MB": 2776, "read MB": 1599, "GET": 1622, "PUT": 247, "rollup rows": 86399756, "commits": 4, "files": 17, "more": false}
+{"run": "earlier code that compacted after each step: memory per partition, one day, 32 cores shared", "name": "2048 MB, 64 MB a partition", "s": 68.77, "peak MB": 2750, "read MB": 1591, "GET": 1621, "PUT": 247, "rollup rows": 86399756, "commits": 4, "files": 17, "more": false}
+{"run": "earlier code that compacted after each step: memory per partition, one day, 32 cores shared", "name": "2048 MB, 128 MB a partition", "s": 68.19, "peak MB": 2910, "read MB": 1589, "GET": 1622, "PUT": 247, "rollup rows": 86399756, "commits": 4, "files": 17, "more": false}
+{"run": "earlier code that compacted after each step: memory per partition, one day, 32 cores shared", "name": "2048 MB, 256 MB a partition", "s": 69.11, "peak MB": 2745, "read MB": 1587, "GET": 1621, "PUT": 247, "rollup rows": 86399756, "commits": 4, "files": 17, "more": false}
+{"run": "earlier code that compacted after each step: memory per partition, one day, 32 cores shared", "name": "1024 MB, 16 MB a partition", "s": 87.63, "peak MB": 2584, "read MB": 1596, "GET": 1616, "PUT": 247, "rollup rows": 86399756, "commits": 4, "files": 17, "more": false}
+{"run": "earlier code that compacted after each step: memory per partition, one day, 32 cores shared", "name": "1024 MB, 64 MB a partition", "s": 68.33, "peak MB": 2787, "read MB": 1590, "GET": 1615, "PUT": 247, "rollup rows": 86399756, "commits": 4, "files": 17, "more": false}
+{"run": "earlier code that compacted after each step: memory per partition, one day, 32 cores shared", "name": "1024 MB, 128 MB a partition", "s": 71.13, "peak MB": 2700, "read MB": 1588, "GET": 1614, "PUT": 247, "rollup rows": 86399756, "commits": 4, "files": 17, "more": false}
+{"run": "earlier code that compacted after each step: memory per partition, one day, 32 cores shared", "name": "1024 MB, 256 MB a partition", "s": 72.37, "peak MB": 2793, "read MB": 1586, "GET": 1614, "PUT": 247, "rollup rows": 86399756, "commits": 4, "files": 17, "more": false}
+{"run": "seven rollups, 8 cores", "what": "steady", "name": "steps", "limit": "15000000", "appends": 240, "s": 239.3, "slowest append s": 1.76, "p95": 1.24, "median": 0.35, "over 1 s": 17, "oldest s": {"1m": 9.9, "5m": 10.1, "15m": 10.1, "1h": 10.1, "6h": 9.7, "1d": 10.0, "7d": 10.0}, "median age s": {"1m": 4.3, "5m": 4.8, "15m": 4.5, "1h": 4.8, "6h": 4.3, "1d": 4.4, "7d": 4.4}, "appends that left some": 0, "rollup rows": 317844, "lost": 0, "peak MB": 1393, "slowest": [[1.76, 59, {"partitions_compacted": 6, "files_rewritten": 12, "files_written": 6, "rows_rewritten": 1729040, "bytes_rewritten": 2770331, "rollups_refreshed": 1, "rollup_rows": 8225, "rollup_rows_by_series": 220, "snapshots_expired": 21, "objects_deleted": 108, "objects_waiting": 212, "seconds": 1.654756744}], [1.38, 81, {"partitions_compacted": 7, "files_rewritten": 14, "files_written": 7, "rows_rewritten": 2017653, "bytes_rewritten": 3251529, "rollups_refreshed": 1, "rollup_rows": 1246, "rollup_rows_by_series": 246, "snapshots_expired": 22, "objects_deleted": 23, "objects_waiting": 235, "seconds": 1.254600346}], [1.35, 147, {"partitions_compacted": 7, "files_rewritten": 20, "files_written": 7, "rows_rewritten": 1758946, "bytes_rewritten": 2916089, "rollups_refreshed": 1, "rollup_rows": 1215, "rollup_rows_by_series": 215, "snapshots_expired": 22, "objects_deleted": 23, "objects_waiting": 237, "seconds": 1.260876678}], [1.28, 92, {"partitions_compacted": 7, "files_rewritten": 14, "files_written": 7, "rows_rewritten": 2017854, "bytes_rewritten": 3256840, "rollups_refreshed": 1, "rollup_rows": 4205, "rollup_rows_by_series": 202, "snapshots_expired": 22, "objects_deleted": 23, "objects_waiting": 232, "seconds": 1.175943719}]]}
+{"run": "seven rollups, 8 cores", "loaded rows": 26280000, "s": 6.1}
+{"run": "seven rollups, 8 cores", "what": "after a load", "name": "steps", "limit": "15000000", "appends": 50, "s": 53.3, "slowest append s": 4.72, "p95": 2.24, "median": 0.86, "over 1 s": 22, "oldest s": {"1m": 36.3, "5m": 37.0, "15m": 49.6, "1h": 60.2, "6h": 55.6, "1d": 62.9, "7d": 62.9}, "median age s": {"1m": 11.5, "5m": 12.3, "15m": 33.0, "1h": 35.5, "6h": 30.9, "1d": 38.0, "7d": 38.0}, "appends that left some": 20, "rollup rows": 33850745, "lost": 0, "peak MB": 1565, "slowest": [[4.72, 0, {"partitions_compacted": 41, "files_rewritten": 89, "files_written": 41, "rows_rewritten": 11581789, "bytes_rewritten": 18666572, "rollups_refreshed": 2, "rollup_rows": 1951101, "rollup_rows_by_series": 1949051, "more_to_refresh": true, "snapshots_expired": 23, "objects_deleted": 24, "objects_waiting": 246, "seconds": 4.6120071110000005}], [2.73, 1, {"partitions_compacted": 7, "files_rewritten": 14, "files_written": 7, "rows_rewritten": 2524805, "bytes_rewritten": 4106902, "rollups_refreshed": 2, "rollup_rows": 2201203, "rollup_rows_by_series": 642053, "more_to_refresh": true, "seconds": 2.649768756}], [2.24, 11, {"partitions_compacted": 6, "files_rewritten": 12, "files_written": 6, "rows_rewritten": 2164286, "bytes_rewritten": 3524489, "rollups_refreshed": 2, "rollup_rows": 2175200, "more_to_refresh": true, "snapshots_expired": 22, "objects_deleted": 23, "objects_waiting": 236, "seconds": 2.159762856}], [2.07, 17, {"partitions_compacted": 7, "files_rewritten": 14, "files_written": 7, "rows_rewritten": 2525131, "bytes_rewritten": 4116017, "rollups_refreshed": 3, "rollup_rows": 680376, "rollup_rows_by_series": 23876, "more_to_refresh": true, "seconds": 1.9878831909999999}]]}
+{"run": "seven rollups, 8 cores", "name": "steps", "s until a rollup has the load": {"1m": 31, "5m": 36, "15m": 38, "6h": 46, "1h": 49, "1d": 53, "7d": 53}}
+{"run": "seven rollups, 8 cores", "name": "steps", "equal": true, "rows": {"n": 35210000, "high": 1183.9}, "program": "7be6f4ec9929"}

@@ -118,6 +118,8 @@ async fn maintain_rows(
     (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
     report.rollup_rows_by_series = refreshed.by_series;
     report.rollup_rows_skipped += refreshed.skipped;
+    report.rows_lost += refreshed.lost;
+    report.more_to_refresh = refreshed.more;
     behind.failed = refreshed.failed;
     if let Some(FirstRecord { table: recorded, refilled }) = refreshed.recorded {
         (newest, *table) = (recorded.clone(), recorded);

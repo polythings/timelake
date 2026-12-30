@@ -42,6 +42,11 @@ impl RolledBack {
         self.0.iter().any(|r| r.contains(&sequence))
     }
 
+    /// Whether one of the snapshots with these numbers was taken out.
+    pub fn any_of(&self, sequences: &RangeInclusive<i64>) -> bool {
+        self.0.iter().any(|r| r.start() <= sequences.end() && sequences.start() <= r.end())
+    }
+
     /// Whether the snapshot with the number `sequence` is in the history of a table, or was until it expired. `history`
     /// is the current snapshot and its ancestors, newest first, as far as the table still has them.
     pub fn keeps(&self, history: impl IntoIterator<Item = Commit>, sequence: i64) -> bool {

@@ -646,6 +646,8 @@ async fn a_rollup_of_a_lost_column_does_not_stop_the_others() {
     let mut broken = of(&rollup);
     broken.aggregates.iter_mut().filter_map(|a| a.column.as_mut()).for_each(|column| *column = "lost".into());
     let search = search_for(&raw, &[of(&rollup), broken]);
-    let done = refresh(&lake, rollup.name(), Some(&raw), RollupRefresh::Always, Some(&search)).await.unwrap();
+    let done = refresh(&lake, rollup.name(), Some(&raw), RollupRefresh::Always, Some(&search), Limits::default())
+        .await
+        .unwrap();
     assert_eq!((done.rows, done.by_series), (48, 48));
 }

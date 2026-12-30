@@ -19,8 +19,8 @@ use timelake::arrow::datatypes::{DataType, FieldRef, Fields, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
 use timelake::datafusion::prelude::SessionConfig;
 use timelake::{
-    AppendOptions, BatchId, BatchNumber, Chunk, Error, MaintainSteps, QueryResult, Session, TableOptions,
-    UpgradeOptions,
+    AppendOptions, BatchId, BatchNumber, Chunk, Error, MaintainOptions, MaintainSteps, QueryResult, Session,
+    TableOptions, UpgradeOptions,
 };
 
 create_exception!(
@@ -530,8 +530,9 @@ impl Table {
 
     /// Compaction (sort + dedup), retention, rollup refresh, a last-value index if there is none, and snapshot expiry.
     /// Returns what was done.
-    #[pyo3(signature = (compact=true, retention=true, expire=true, rollups=true, index=true))]
+    #[pyo3(signature = (compact=true, retention=true, expire=true, rollups=true, index=true, *, max_refresh_values=None, max_refresh_time=None))]
     #[expect(clippy::fn_params_excessive_bools, reason = "Python keyword arguments, each a step to skip")]
+    #[expect(clippy::too_many_arguments, reason = "mirrors the Python keyword arguments")]
     fn maintain<'py>(
         &self,
         py: Python<'py>,
@@ -540,8 +541,13 @@ impl Table {
         expire: bool,
         rollups: bool,
         index: bool,
+        max_refresh_values: Option<u64>,
+        max_refresh_time: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let options = MaintainSteps { compact, retention, rollups, expire, index }.into();
+        let max_refresh_time =
+            max_refresh_time.map(timelake::parse_duration).transpose().map_err(|err| to_py_err(err.into()))?;
+        let steps = MaintainSteps { compact, retention, rollups, expire, index };
+        let options = MaintainOptions { max_values: max_refresh_values, max_refresh_time, ..steps.into() };
         let done = self.try_commit(py, |table| async move { table.maintain(options).await })?;
         let report = done.map_err(|err| maintain_err(py, err))?;
         report_dict(py, &report)

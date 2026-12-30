@@ -49,7 +49,10 @@ class MaintainReport(TypedDict):
     series and time had replaced. ``rollup_rows_by_series`` counts those of ``rollup_rows`` that were computed only for
     the series that changed. ``rollup_rows_skipped`` counts rows that rollups will never have, since retention
     dropped them or the rest of their bucket before a refresh saw them. It goes by the files, so rows that they do have
-    count too once compaction has merged both. ``objects_waiting`` counts files of expired snapshots that stay for
+    count too once compaction has merged both. ``rows_lost`` counts rows computed for nothing, because another
+    process finished the same refresh first. ``more_to_refresh`` says that the run reached a limit before all rollups
+    had all rows (``inline-maintenance-values``, for maintenance after an append).
+    ``objects_waiting`` counts files of expired snapshots that stay for
     running queries until ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files
     that were due for deletion but stay because the newest version uses them: listed by an expiry that was cut short or
     gave up before it published, or by a writer with an outdated version.
@@ -77,6 +80,8 @@ class MaintainReport(TypedDict):
     rollup_rows: int
     rollup_rows_by_series: int
     rollup_rows_skipped: int
+    rows_lost: int
+    more_to_refresh: bool
     index_built: bool
     index_bytes_read: int
     snapshots_expired: int

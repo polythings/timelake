@@ -6,7 +6,7 @@ import sys
 import warnings
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import quote, urlparse
 
 import duckdb
@@ -341,6 +341,25 @@ def test_maintain_starts_from_the_newest_version(lake: timelake.Lake, table: tim
     other.append(readings(START + dt.timedelta(hours=2)), maintain=False)
     assert table.maintain()["files_rewritten"] == 2
     assert table.version > other.version
+
+
+@pytest.mark.parametrize("limit", [{"max_refresh_values": 1}, {"max_refresh_time": "0s"}])
+def test_a_refresh_goes_on_with_the_next_run(lake: timelake.Lake, table: timelake.Table, limit: dict[str, Any]) -> None:
+    table.append(readings(START + dt.timedelta(days=9)), maintain=False)
+    lake.sql(
+        "CREATE MATERIALIZED ROLLUP iot.daily AS SELECT device, time_bucket(INTERVAL '1 day', time) AS day, "
+        "max(value) AS peak FROM iot.readings GROUP BY device, day"
+    )
+    for day in range(4):
+        table.append(readings(START + dt.timedelta(days=day)), maintain=False)
+    in_steps = timelake.Lake(lake.location, storage_options={"timelake_refresh_rows": "1"})
+    first = in_steps.table("iot.readings").maintain(compact=False, **limit)
+    assert first["more_to_refresh"] is True
+    assert first["rollup_rows"] > 0
+    assert table.maintain()["more_to_refresh"] is False
+    assert lake.sql("SELECT count(*) AS n FROM iot.daily").to_pylist() == [{"n": 25}]
+    with pytest.raises(ValueError, match="soon"):
+        table.maintain(max_refresh_time="soon")
 
 
 def test_maintain_report_has_documented_keys(table: timelake.Table) -> None:

@@ -40,7 +40,12 @@ fn past_commits_from<'a>(
 
 /// What happened to the rows of `raw` that `rollup` was computed from.
 pub(crate) fn since_refresh(raw: &Table, rollup: &Table) -> Since {
-    let Some(Reflects::Snapshot { id, sequence }) = Reflects::of(rollup) else { return Since::default() };
+    Reflects::of(rollup).map_or_else(Since::default, |reflects| since(raw, rollup, reflects))
+}
+
+/// What happened to those of them that were there in what a part of the rollup `reflects`.
+pub(super) fn since(raw: &Table, rollup: &Table, reflects: Reflects) -> Since {
+    let Reflects::Snapshot { id, sequence } = reflects else { return Since::default() };
     // Timelake 0.7.0 and older write no field ids, and refresh a rollup as if all rows were still there. So whatever
     // happened before such a refresh counts, too.
     let checked = rollup.summary_value(summary::ROLLUP_FIELD_IDS).is_some();

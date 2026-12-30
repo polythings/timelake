@@ -160,6 +160,35 @@ fn duckdb_is_not_sent_to_an_index_that_does_not_count() {
     assert!(out.contains(&format!("v{}.metadata.json", version + 1)) && !out.contains("read_parquet"), "{out}");
 }
 
+/// Each run with a limit computes a part of what is due, and says whether more is left.
+#[test]
+fn a_refresh_goes_on_with_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    let csv = dir.path().join("readings.csv");
+    let csv_path = csv.to_str().unwrap();
+    std::fs::write(&csv, "time,device,value\n2026-01-09T00:00:00Z,1,1.5\n").unwrap();
+    timelake(&warehouse, &["import", "iot.readings", csv_path, "--time-column", "time", "--series-key", "device"]);
+    let create = "CREATE MATERIALIZED ROLLUP iot.daily AS SELECT device, time_bucket(INTERVAL '1 day', time) AS day, \
+                  max(value) AS peak FROM iot.readings GROUP BY device, day";
+    timelake(&warehouse, &["sql", create]);
+    let days = [1, 2, 3, 4].map(|day| format!("2026-01-0{day}T00:00:00Z,1,{day}.0\n")).concat();
+    std::fs::write(&csv, format!("time,device,value\n{days}")).unwrap();
+    timelake(&warehouse, &["append", "iot.readings", csv_path]);
+
+    let more = "; more to refresh, run again";
+    for limit in [["--max-refresh-values", "1"], ["--max-refresh-values", "1"], ["--max-refresh-time", "10m"]] {
+        let (out, _) = timelake(&warehouse, &[&["maintain", "iot.readings", "--no-compact"], &limit[..]].concat());
+        assert_eq!(out.contains(more), limit[1] == "1", "{limit:?}: {out}");
+        assert!(out.contains("refreshed 1 rollups"), "{limit:?}: {out}");
+    }
+    let (out, _) =
+        timelake(&warehouse, &["sql", "--format", "csv", "SELECT count(*) AS n, sum(peak) AS s FROM iot.daily"]);
+    assert_eq!(out, "n,s\n5,11.5\n");
+    let (_, err) = failing(&warehouse, &["maintain", "--max-refresh-time", "soon"]);
+    assert!(err.contains("--max-refresh-time"), "{err}");
+}
+
 #[test]
 fn rollups_from_sql() {
     let dir = tempfile::tempdir().unwrap();

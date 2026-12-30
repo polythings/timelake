@@ -121,6 +121,18 @@
   },
   {
     "default": {
+      "value": "15000000"
+    },
+    "description": "The maintenance after one append stops refreshing rollups once it has read about this many values of the table, which are rows times its columns, for all rollups together. The next appends go on, without waiting for the refresh interval. Only a single bucket that has more is computed at once. So an append after a load of history doesn't wait until all its buckets are computed. Until they are, queries read the table's rows for them. `off` refreshes all at once.",
+    "kind": "count or off",
+    "levels": ["table"],
+    "name": "inline-maintenance-values",
+    "property": "timelake.inline-maintenance-values",
+    "since": "0.8.0",
+    "sql": "timelake.inline_maintenance_values"
+  },
+  {
+    "default": {
       "derived": "as dedup"
     },
     "description": "The Timelake reader returns only the latest write of each (series, time), before compaction has removed the older copies. Has no effect on tables with dedup off.",
@@ -610,6 +622,18 @@
     "property": "timelake.rollup-created-after",
     "since": "0.8.0",
     "sql": "timelake.rollup_created_after"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
+    "description": "On a rollup: `true` once a refresh has taken more than one step. Its snapshots say then how far that has come. If one doesn't, a release without that has committed.",
+    "kind": "boolean",
+    "levels": [],
+    "name": "rollup-in-parts",
+    "property": "timelake.rollup-in-parts",
+    "since": "0.8.0",
+    "sql": "timelake.rollup_in_parts"
   },
   {
     "default": {

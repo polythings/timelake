@@ -1,0 +1,28 @@
+# A rollup catches up in steps (#679)
+
+**The question:** what do steps that are saved, and a memory limit for each query, cost and save? The numbers, and what was
+decided, are in [decision 67](../../../../../spec/decisions/0067-refreshes-in-steps.md).
+
+**Method:** made-up pumps on S3. "Before" is the same source without the change (`git apply` of the reverse patch), "after"
+has it, and "oldest" takes the oldest buckets first. Each has its own build; `runs.jsonl` has the first 16 digits of the
+SHA-256 of each. A rollback of the rollup brings back the start between two runs.
+
+| Script | What it does |
+|---|---|
+| `steps.py.txt` | makes the data, and does one refresh, query, or check in a process |
+| `backlog.sh.txt` | three days that no refresh has seen, and a kill in the middle |
+| `twelve-hours.sh.txt` | what fits into one step, with 2% and 20% late |
+| `equal.sh.txt` | the same data, each bucket compared with the raw rows |
+| `newest.sh.txt` | a query of the newest hour while a refresh is halfway |
+| `seven.py.txt` | seven rollups, an append a second, and a load of 26 million rows |
+
+**Marks:**
+
+- Runs named "earlier code" are from before the rollup's files were merged only once. Three of them ended early: two when
+  the check of the whole table took more memory than the machine had, one after 30 minutes.
+- In "12 hours", the lines with `"equal": false` are faulty checks, not wrong rollups. They compared sums that were rounded
+  to one decimal, and a different order of adding changes some of those. "12 hours, each bucket compared" is the right one.
+- In "12 hours", the small refreshes of "after" wrote the same times as those of "before" just did, so they had more to
+  read. The backlog has the fair comparison.
+- After the load, the slowest append took 4.72 s. It merged 11.6 million rows of the raw table, which no limit of the
+  refresh covers.

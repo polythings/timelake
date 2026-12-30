@@ -968,6 +968,16 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   computed all series again, in every bucket between the oldest and the newest row of its file. The setting
   `rollup-refresh-by` has the old way (`time`). With `rollup-skip-equal-rows`, a refresh also leaves out rows that are
   stored already. See [Refresh](https://timelake.dev/docs/rollups#refresh).
+- A refresh of a rollup now takes steps of about 50 million rows and commits each, with one query after the other. Its
+  memory no longer grows with the time it covers, one that was stopped goes on after its last step, and queries already use the buckets that are done, the
+  newest first (new storage option `timelake_refresh_rows`, `0` for one commit). `REFRESH` keeps to the session's
+  `memory-limit`, and other refreshes to the new storage option `timelake_refresh_memory_bytes`. `timelake maintain
+  --max-refresh-time` and `--max-refresh-values` (Python: `max_refresh_time`, `max_refresh_values`) end one early.
+- After a load of history, an append no longer waits until the rollups have all of it. The refresh after an append stops
+  after reading about 15 million values (rows × columns) of the table, for all of its rollups together, and the next
+  appends go on (new setting `inline-maintenance-values`, or `off`). The maintenance report says that there is more to do
+  (`more_to_refresh`), and how many rows were computed for nothing since another process finished first
+  (`rows_lost`).
 - Rust and Python: commits that one lake object makes to the same table wait in a queue, first come, first served, and
   appends that wait there go into one commit (#563). So the threads and tasks of one process no longer race for the next
   version, and a table takes more appends a second than commits. On S3 with 8 writers in one process, each with an append

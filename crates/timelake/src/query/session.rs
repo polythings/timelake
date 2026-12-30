@@ -24,12 +24,12 @@ use super::query_stats::{PlanCounters, QueryResult, ScanStats, Shared};
 use super::rewrite::LatestRewrite;
 use super::rollup::{definition_of, refresh_session, rollup_frame};
 use super::route::{RollupRewrite, RouteMap, prepare};
-use super::settings::{SessionSettings, VERSION_CHECK_INTERVAL};
+use super::settings::{SessionSettings, VERSION_CHECK_INTERVAL, session};
 use super::statement::{self, Options, RollupStatement, Statement, only};
 use crate::error::{Error, Result};
 use crate::lake::Lake;
 use crate::lvi;
-use crate::rollup::{Definition, Part, Refresh, RollupRefresh};
+use crate::rollup::{Definition, Limits, Part, Refresh, RollupRefresh};
 use crate::{Chunk, TableOptions, parse_duration, property};
 use crate::{DEFAULT_NAMESPACE, Table, TableName};
 use timelake_format::rollup::FunctionFamily;
@@ -312,7 +312,9 @@ impl Session {
             }
             RollupStatement::Refresh { name } => {
                 let name = self.table_name(&name)?;
-                let done = crate::rollup::refresh(&self.lake, &name, None, RollupRefresh::Always, None).await?;
+                let memory = self.with_options(|options| session::<u64>(options, property::MEMORY_LIMIT));
+                let limits = Limits { memory: memory.filter(|bytes| *bytes > 0), ..Limits::default() };
+                let done = crate::rollup::refresh(&self.lake, &name, None, RollupRefresh::Always, None, limits).await?;
                 (name, done)
             }
         };
@@ -344,9 +346,9 @@ impl Session {
         };
         let plan = planner.plan_sql(select).await?.into_optimized_plan()?;
         let (raw, def, order) = definition_of(&plan, name)?;
-        let ctx = refresh_session(&raw, name).await?;
+        let session = refresh_session(&raw, name, None).await?;
         let order: Vec<&str> = order.iter().map(String::as_str).collect();
-        let frame = rollup_frame(&ctx, &raw, &def, &Part::whole(Some(0..0)))?.select_columns(&order)?;
+        let frame = rollup_frame(session.context(), &raw, &def, &Part::whole(Some(0..0)))?.select_columns(&order)?;
         let schema = frame.schema().as_arrow().clone();
         crate::rollup::create(&raw, name, &def, &schema, rollup_options(&def, options)?).await
     }
@@ -414,6 +416,17 @@ impl Session {
             let query = within(timeout, spent, plan).await?;
             self.memory.limited(query, spent + started.elapsed())
         }
+    }
+
+    /// This session with at most one partition per `bytes` of its memory limit.
+    pub(super) fn with_partitions_of(mut self, bytes: usize) -> Self {
+        self.memory = SessionMemory::with_partitions_of(bytes);
+        self
+    }
+
+    /// The rows of `frame`, a query of this session, computed within its memory limit.
+    pub(crate) async fn rows_of(&self, frame: DataFrame) -> Result<Vec<RecordBatch>> {
+        Ok(self.memory.limited(frame, Duration::ZERO)?.collect().await?)
     }
 
     async fn plan_latest(&self, table: TableName) -> Result<DataFrame> {

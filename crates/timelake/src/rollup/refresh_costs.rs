@@ -298,7 +298,9 @@ impl Costs {
             let table: TableName = format!("iot.r_{name}").parse().unwrap();
             peak_mb();
             let (before, begun) = (lake.storage().request_stats(), Instant::now());
-            let done = super::refresh(&lake, &table, None, RollupRefresh::Always, Some(&search)).await.unwrap();
+            let done = super::refresh(&lake, &table, None, RollupRefresh::Always, Some(&search), Limits::default())
+                .await
+                .unwrap();
             let (took, peak) = (begun.elapsed().as_secs_f64(), peak_mb());
             let of = lake.storage().request_stats().since(&before);
             let right = if var("CHECK", 1) == 1 { self.is_right(name).await.to_string() } else { "-".into() };
