@@ -51,8 +51,8 @@ For a clock that is ahead:
 debug builds), on tables on local disk with four appends of a row. The table's last change was given a time two minutes
 ahead of the machine's clock, as if another machine had made it: once a change of a setting, and once an append. Each
 build then changed the table, and each engine counted its rows from the newest metadata file: PyIceberg 0.12.0, DuckDB
-2.0.1, and Spark 4.1.4 with Iceberg for Java 1.12.0. One run on an EC2 machine with Linux, 2026-12-30. There is no
-timing in it.
+2.0.1, and Spark 4.1.4 with Iceberg for Java 1.12.0. Run on an EC2 machine with Linux, 2026-12-30. A run before that, of
+the build at 411ad3322, had the same results but for the one named below. There is no timing in it.
 
 What the change did, and who could read the table then:
 

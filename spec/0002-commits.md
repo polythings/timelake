@@ -609,8 +609,9 @@ before the one logged in front of it. `iceberg-rust` looks when it reads a versi
   sure of with the metadata files of all releases.
 - **The next commit writes them so**, whichever it is. `maintain` writes a version for it if there is nothing else to do,
   whatever it is told to leave out, and reports it (`times_put_in_order`). That version has everything that the one
-  before it had, also all entries of both logs, so rollbacks and queries for an older snapshot work as before. `info`
-  warns as long as the newest version is refused.
+  before it had, also all entries of both logs, so rollbacks and queries for an older snapshot by its id work as before.
+  A query as of a time can find another snapshot than before, if its time was raised. `info` warns as long as the newest
+  version is refused.
 - **Such a version gets no new head.** Its head would have the times in order while its metadata file hasn't, and nobody
   would find out any more.
 - **Snapshots with the same time** can still be there: 0.7.0's TypeScript writer made them, a time that was put in order is

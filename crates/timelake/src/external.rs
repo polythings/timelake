@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::TimeDelta;
 use futures::future::BoxFuture;
+use iceberg::TableUpdate;
 use iceberg::spec::{
     NestedFieldRef, NullOrder, PartitionField, PrimitiveType, Schema, Snapshot, SortDirection, TableMetadata,
     TableMetadataBuilder, Transform, Type,
@@ -233,6 +234,12 @@ impl Table {
     /// metadata log.
     pub fn metadata_builder(&self) -> TableMetadataBuilder {
         self.next_metadata()
+    }
+
+    /// Those of `changes`, which are a build's that began with [`Table::metadata_builder`], that its caller made. If this
+    /// machine's clock is behind the table's last change, the builder has two of its own, which only date the version.
+    pub fn callers_changes(changes: &[TableUpdate]) -> &[TableUpdate] {
+        times::without_clock(changes)
     }
 
     /// The last sequence number that the table had given before the files of `snapshot` were written. So `snapshot` never

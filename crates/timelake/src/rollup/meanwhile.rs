@@ -446,7 +446,7 @@ async fn a_commit_at_any_time_of_shared_maintenance_without_an_index_is_not_miss
 }
 
 /// The shared writer's host over the engine's storage.
-struct SharedHost(Storage);
+pub(crate) struct SharedHost(pub(crate) Storage);
 
 type StoreResult<T> = std::result::Result<T, StoreError>;
 

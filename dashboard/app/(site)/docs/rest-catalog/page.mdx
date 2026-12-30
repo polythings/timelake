@@ -195,7 +195,7 @@ After such an engine’s commit, a table has no last-value index until the next 
 
 **Replacing all rows,** as `CREATE OR REPLACE TABLE … AS SELECT` does in some engines, keeps the table’s settings and layout, but the table forgets the batches of its old rows. DuckDB 2.0 doesn’t have the statement for Iceberg tables.
 
-**A client whose clock is behind** can commit. If its snapshot isn’t later than the table’s last change, the snapshot gets the time of the catalog, and the answer to the commit has it. Otherwise, engines that use Iceberg for Java would refuse the table ([why](/docs/architecture#clocks-that-disagree)). These engines, such as Spark, look at the clock themselves: if it is more than a minute behind the table, they stop before they ask the catalog.
+**A client whose clock is behind** can commit. If its snapshot isn’t later than the table’s last change, the snapshot gets the time of the catalog’s clock, or one a millisecond after the last change if that clock is behind, too. The answer to the commit has it. Otherwise, engines that use Iceberg for Java would refuse the table ([why](/docs/architecture#clocks-that-disagree)). These engines, such as Spark, look at the clock themselves: if it is more than a minute behind the table, they stop before they ask the catalog.
 
 ## If a commit fails
 

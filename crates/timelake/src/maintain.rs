@@ -66,21 +66,27 @@ impl Table {
     /// If a rollup can't be refreshed, the rest is done, and the error is [`Error::RollupNotRefreshed`]
     /// with the report. Retention then keeps the partitions with rows that the rollup lacks.
     pub async fn maintain(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
+        let started = Instant::now();
         let newest = rebase(self, None).await?;
         let (table, times_put_in_order) = times::repair(&newest).await?;
         let batch_id_files_lost = if opts.expire { batch_ids::replace_lost(&table).await? } else { 0 };
-        table.run(opts, MaintainReport { batch_id_files_lost, times_put_in_order, ..MaintainReport::default() }).await
+        let report = MaintainReport { batch_id_files_lost, times_put_in_order, ..MaintainReport::default() };
+        table.run(opts, started, report).await
     }
 
     /// Like [`Table::maintain`], on this version, for one that was just committed: without a look at files that nothing
     /// but another program deletes, or at the table's times, which the commit has put in order.
     pub(crate) async fn maintain_this(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
-        self.run(opts, MaintainReport::default()).await
+        self.run(opts, Instant::now(), MaintainReport::default()).await
     }
 
-    /// All steps of a run that has done what `report` says.
-    async fn run(&self, opts: MaintainOptions, mut report: MaintainReport) -> Result<(Table, MaintainReport)> {
-        let started = Instant::now();
+    /// All steps of a run that began at `started` and has done what `report` says.
+    async fn run(
+        &self,
+        opts: MaintainOptions,
+        started: Instant,
+        mut report: MaintainReport,
+    ) -> Result<(Table, MaintainReport)> {
         let (mut table, mut behind) = (self.clone(), Behind::default());
         // Boxed, or the future of every caller has their size.
         let rows = Box::pin(maintain_rows(&mut table, &opts, &mut report, &mut behind)).await;

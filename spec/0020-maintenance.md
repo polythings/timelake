@@ -174,8 +174,8 @@ An expiry that listed the files, or was about to, when another process did that 
       stays as it is in the rows: with the time of the commits, it tells when both had come.
     - A process with a clock that is behind finds a partition cold later, and leaves it to another one until then.
     - A table without a time column has no cold partitions, and its snapshots have no such time.
-  - The 10 minutes are by the times of the commits. After a commit by a clock that is ahead, the next ones get the same
-    time until the others have caught up. Until then, only the count of appends goes on.
+  - The 10 minutes are by the times of the commits. After a commit by a clock that is ahead, the next ones get
+    times just after it until the others have caught up. Until then, only the count of appends goes on.
   - Only appends that do maintenance count. Their snapshot says so (`timelake.maintains`): `all`, or `files` for the
     shared writer, which leaves rollups to the engine. Appends of 0.7.0 don't say it. They do all that is due, as before,
     and nobody waits for them.

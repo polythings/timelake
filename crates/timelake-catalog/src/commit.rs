@@ -415,7 +415,7 @@ impl Commit {
         let invalid = |e: iceberg::Error| Error::BadRequest(format!("{name}: {}", e.message()));
         let updates = self.updates_after(before.last_updated_ms())?;
         let built = apply(&updates, name, builder)?.build().map_err(invalid)?;
-        Ok((!built.changes.is_empty()).then_some(built.metadata))
+        Ok((!Table::callers_changes(&built.changes).is_empty()).then_some(built.metadata))
     }
 
     /// Its updates for a table whose last change was at `last_ms`. A snapshot that isn't later gets the time of now, which

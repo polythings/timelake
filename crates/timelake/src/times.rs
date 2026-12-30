@@ -1,6 +1,7 @@
 //! The times in a table's metadata, which may not go back ([`timelake_format::times`]), for iceberg-rust's types.
 
 use futures::FutureExt;
+use iceberg::TableUpdate;
 use iceberg::spec::{Operation, Snapshot, Summary, TableMetadata, TableMetadataBuilder};
 use serde_json::Value;
 use timelake_format::layout::metadata_uri;
@@ -20,6 +21,9 @@ pub(crate) fn read(file: &[u8]) -> serde_json::Result<(TableMetadata, bool)> {
         serde_json::from_value(json).map(|metadata| (metadata, true)).map_err(|_| e)
     })
 }
+
+/// The id of the snapshot by which [`next`] sets a time.
+const CLOCK: i64 = i64::MAX;
 
 /// `metadata` with its times in order, which it nearly always has.
 pub(crate) fn in_order(metadata: TableMetadata) -> serde_json::Result<TableMetadata> {
@@ -52,17 +56,28 @@ pub(crate) fn next(metadata: &TableMetadata, previous: Option<String>) -> TableM
     if at == now || !is_whole {
         return builder;
     }
-    let id = i64::MAX;
     let clock = Snapshot::builder()
-        .with_snapshot_id(id)
+        .with_snapshot_id(CLOCK)
         .with_sequence_number(metadata.last_sequence_number())
         .with_timestamp_ms(at)
         .with_manifest_list("")
         .with_summary(Summary { operation: Operation::Append, additional_properties: [].into() })
         .build();
     match builder.clone().add_snapshot(clock) {
-        Ok(with_time) => with_time.remove_snapshots(&[id]),
+        Ok(with_time) => with_time.remove_snapshots(&[CLOCK]),
         Err(_) => builder,
+    }
+}
+
+/// `changes`, those of a build that began with [`next`], without the two that only set the time.
+pub(crate) fn without_clock(changes: &[TableUpdate]) -> &[TableUpdate] {
+    match changes {
+        [TableUpdate::AddSnapshot { snapshot }, TableUpdate::RemoveSnapshots { snapshot_ids }, rest @ ..]
+            if snapshot.snapshot_id() == CLOCK && snapshot_ids[..] == [CLOCK] =>
+        {
+            rest
+        }
+        all => all,
     }
 }
 

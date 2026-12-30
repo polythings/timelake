@@ -70,10 +70,12 @@ pub async fn maintain<H: Host>(
     table: TableState,
     opts: &MaintainOptions,
 ) -> WriteResult<(TableState, MaintainReport)> {
+    let started = host.now_ms();
     let (table, times_put_in_order) = Box::pin(times::put_in_order(host, table)).await?;
     let lost = if opts.expire { replace_lost_ids(host, &table).await? } else { 0 };
     let (table, mut report) = Box::pin(maintain_this(host, table, opts)).await?;
     (report.batch_id_files_lost, report.times_put_in_order) = (lost, times_put_in_order);
+    report.duration = since(host, started);
     Ok((table, report))
 }
 
@@ -97,8 +99,12 @@ pub(crate) async fn maintain_this<H: Host>(
     if opts.expire {
         table = Box::pin(expire(host, table, &mut report)).await?;
     }
-    report.duration = Duration::from_millis(u64::try_from(host.now_ms().saturating_sub(started)).unwrap_or(0));
+    report.duration = since(host, started);
     Ok((table, report))
+}
+
+fn since<H: Host>(host: &H, started_ms: i64) -> Duration {
+    Duration::from_millis(u64::try_from(host.now_ms().saturating_sub(started_ms)).unwrap_or(0))
 }
 
 /// Drops whole time partitions entirely older than the retention period.

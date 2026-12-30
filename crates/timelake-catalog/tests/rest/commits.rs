@@ -76,6 +76,27 @@ async fn a_client_whose_clock_is_behind_can_commit() {
     }
 }
 
+/// Clients send what the table has already, such as its format version. That writes no version, also if the catalog's
+/// clock is behind the table.
+#[tokio::test]
+async fn a_commit_that_changes_nothing_writes_nothing() {
+    let (table, store, client) = setup().await;
+    let same = json!([
+        {"action": "upgrade-format-version", "format-version": 2},
+        {"action": "set-location", "location": table.location()},
+    ]);
+    for ahead_ms in [0, 120_000] {
+        let mut commit = foreign::append(&client, &store.lake(), &[(ahead_ms, 1, 1.0)]).await;
+        let time = &mut commit["updates"][0]["snapshot"]["timestamp-ms"];
+        *time = json!(time.as_i64().unwrap() + ahead_ms);
+        assert_eq!(client.post(TABLE, &commit).await.0, 200);
+        let commits = store.commits();
+        let (status, answer) = client.post(TABLE, &json!({"requirements": [], "updates": same})).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(store.commits(), commits, "{ahead_ms}");
+    }
+}
+
 /// A transaction with two inserts: one commit with two snapshots, the second on top of the first. What it saw of the
 /// table is the parent of the first.
 #[tokio::test]

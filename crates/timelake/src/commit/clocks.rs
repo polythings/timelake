@@ -8,9 +8,10 @@ use serde_json::Value;
 use timelake_format::head::content::HeadBuilder;
 use timelake_format::layout::{head_uri, metadata_uri};
 use timelake_format::property;
+use timelake_format::table::TableState;
 use timelake_format::times::is_in_order;
 
-use crate::rollup::meanwhile::run_with;
+use crate::rollup::meanwhile::{SharedHost, run_with};
 use crate::testing::commits::{append, table_with};
 use crate::testing::{FaultyStore, Op, answer, change_metadata, faulty_lake, opts, reopen};
 use crate::{MaintainOptions, Result, RollupRefresh, Session, Table, TableOptions};
@@ -267,6 +268,18 @@ async fn info_says_that_a_clock_was_ahead() {
         assert!(warning.contains("121m ahead"), "{warning}");
         append(&newest(&store).await, 9).await.unwrap();
     }
+}
+
+/// Its head would have the times in order. A `maintain` that loads it wouldn't find that the metadata file hasn't.
+#[tokio::test]
+async fn the_shared_writer_makes_no_head_of_a_version_that_others_refuse() {
+    let store = refused_by_others(false).await;
+    let table = newest(&store).await;
+    let host = SharedHost(table.lake().storage().clone());
+    let mut state = TableState::load(&host, table.location()).await.unwrap();
+    assert!(state.others_refuse);
+    state.write_head(&host).await.unwrap();
+    assert!(TableState::load(&host, table.location()).await.unwrap().others_refuse);
 }
 
 /// Another writer can repair it in the meantime.

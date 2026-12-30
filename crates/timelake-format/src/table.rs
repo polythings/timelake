@@ -218,6 +218,10 @@ impl TableState {
             // Turned off, or a codec the shared writer doesn't have: leave no stale head behind.
             return Ok(host.delete(&[uri]).await?);
         };
+        if self.others_refuse {
+            // The head would have the times in order, so nobody would see that the metadata file hasn't.
+            return Ok(());
+        }
         // Before the look at the stored head, so that another writer has less time to replace it after that.
         let found = self.find_files(host, self.contract.head_read_bytes).await;
         let stored = host.get_range(&uri, 0, MAX_HEADER).await.ok();
