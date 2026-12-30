@@ -28,6 +28,10 @@ the rows written.
 - `built-delete.md`: nine runs of `delete`. After these, `auto` goes by time in that case, so it computes all rows of the
   time then. In the `delete` of the files above, `auto` compared the files as well.
 - `built-many-files.md`: a new hour in 2,000 files that aren't compacted.
+- `memory.md`: the peaks of memory, measured again on 2026-12-30, with a process for each run. `spread` is there: 2% late
+  readings from any of the devices.
+- **The column `MB` in the `built-*` files can include the check of the result,** and what the process still held from
+  the runs before. Use `memory.md` for memory.
 - `built-first-10000.md` and `built-first-100000.md`: the state before several changes. It read the keys of all new files,
   also if whole buckets were computed then (`expired`, `copies`). In `delete` with 10,000 series, more rows were written
   than its limit for finding copies, so all counted as changed. `time` was slower as well.

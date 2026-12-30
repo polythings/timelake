@@ -84,8 +84,25 @@ series that is over the limit, so `auto` goes by time here.
 The refresh has up to three such lists for a moment, so the process needs more than 64 MB. Without the list of series,
 whole buckets are computed.
 
-**A new hour in 2,000 files** of 300 or 3,000 rows, not compacted, took as long and as much memory by time as with `auto`:
-2.2 to 4.0 s, and a peak of at most 1.83 GB for the whole process.
+**The peak of memory of the whole process,** when 2% of the readings of a minute are up to 6 hours late, from any of the
+series. The table has 48 million readings in 8 hours. Three runs, each in a process of its own (the highest peak, and the
+median time of the three rollups together):
+
+| | By time | `auto` |
+|---|---:|---:|
+| 100,000 series, peak | 3,608 MB | 972 MB |
+| 100,000 series, time | 13.67 s | 2.51 s |
+| 1 million series, peak | 3,499 MB | 1,252 MB |
+| 1 million series, time | 21.05 s | 3.30 s |
+
+By time, the times include merging the 35 files that the refresh writes. One of the runs by time with 1 million series
+took 45 s, for a reason that we don't know.
+
+**A new hour in 2,000 files** of 300 or 3,000 rows, not compacted, took about as long and as much memory by time as with
+`auto`: medians of 2.6 to 4.6 s, and a peak of at most 1.11 GB for the whole process.
+
+These peaks were measured on 2026-12-30, before the check of the result. An earlier version of this record said 1.83 GB
+for the 2,000 files, which could include the check. So can the column `MB` in the raw files of 2026-12-26.
 
 **What was tried first:** a prototype with all options as switches. One run for each number, and two for "by time". It
 failed 13 of the rollup tests, so these numbers compare ideas.
@@ -125,6 +142,10 @@ SERIES=100000 EVERY=600 HOURS=24 \
 SERIES=10000 EVERY=60 HOURS=6 SCENARIOS=files2000,mixed2000 measure
 SERIES=10000 EVERY=6 HOURS=1 SCENARIOS=files2000,mixed2000 measure
 ```
+
+For the peaks of memory, `TABLE=name` keeps the table. `RUNS=0` creates it for one scenario (`spread`, `files2000`, or
+`mixed2000`), and then each run with `RUNS=1`, `CHECK=0`, and one way in `WAYS` is a process of its own. The sizes for
+`spread` were `SERIES=100000 EVERY=60 HOURS=8` and `SERIES=1000000 EVERY=600 HOURS=8`.
 
 For `delete`, `RUNS=9`. `series` in `WAYS` still compares the files then. The other ways were switches of the prototype.
 Its last state isn't kept, so its measurements can't be repeated from its code. Where both cover the same case, the
