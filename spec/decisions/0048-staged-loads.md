@@ -60,8 +60,8 @@ part, three runs each.
 | All done, s | 43.9–45.4 | 47.1–47.7 | 10.2–10.7 | 47.3–48.8 |
 | Slowest live append, s | 13.4–13.9 | 13.4–13.7 | 0.4 | 9.6–10.0 |
 
-With that code, the first case took the staged load 147 s in one run (94 s until all rows were visible), and the slowest
-live append was 10.5 s.
+With that code, the first case took the staged load 127, 145, and 147 s in three runs (92–94 s until all rows were
+visible), and the slowest live append was 10.5–10.8 s.
 
 **Raw results:** [bench/results/experiments/2026-12-26](../../bench/results/experiments/2026-12-26/loading-history.md).
 
