@@ -179,6 +179,16 @@ above, the slower way took 20% longer with 100,000 series, and 43% longer with 1
   what computing the buckets does.
 - **Copies that a batch id tells of** never get into the table, and cost a refresh nothing.
 
+**Limits of memory:**
+
+- What changed: 64 MB for a list, as above. Many separate times count, too: those next to each other become one.
+- Comparing the files of a correction: 256 MB for the sums by series and bucket. With more, the buckets of the comparison
+  get wider, up to one for each series. If there are still too many, whole buckets are computed.
+- **No limit yet** for rows that are compared with the stored ones: with `rollup-skip-equal-rows`, or if rows can be gone
+  from buckets. The refresh then reads the stored rows of a part, which is up to a day of all series, beside those that
+  it computed. An estimate, not measured: that is fine for up to about 10,000 series in buckets of a minute (14.4
+  million rows), or 600,000 in buckets of an hour.
+
 ## How sure we are
 
 Medium. The gain with late rows is far above the noise in what was built. But the options that were turned down were only

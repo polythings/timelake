@@ -96,7 +96,8 @@ impl Changes {
 
     /// Any series can have changed in `times`.
     pub(crate) fn add_everywhere(&mut self, times: &[Range<i64>]) {
-        self.set_everywhere(merge([std::mem::take(&mut self.everywhere), widened(times, self.width)].concat()));
+        let there = std::mem::take(&mut self.everywhere);
+        self.set_everywhere(merge([there, widened(times, self.width)].concat()));
     }
 
     /// Many separate times take memory, too: beyond half of what there is, those next to each other become one.
@@ -413,9 +414,9 @@ mod tests {
         changes.add(&batch(&[(2, None, 9)])).unwrap();
         assert_eq!((changes.everywhere(), changes.series.len()), (&[0..2, 5..6, 9..10][..], 0));
         assert_eq!(found(&changes).len(), 4 * 9);
-        // Room for five times: the closest ones become one.
+        // Room for five times, and there are seven: the closest ones become one, all with the same gap at once.
         changes.add_everywhere(&[-20..-19, -10..-9, 15..16, 18..19]);
-        assert_eq!(changes.everywhere(), [-20..-19, -10..-9, 0..2, 5..10, 15..19]);
+        assert_eq!(changes.everywhere(), [-20..-19, -10..-9, 0..10, 15..19]);
         let mut exact = Changes::exact(fields(), 1).unwrap();
         exact.add_everywhere(&(0..100).map(|t| 2 * t..2 * t + 1).collect::<Vec<_>>());
         assert_eq!(exact.everywhere().len(), 100);

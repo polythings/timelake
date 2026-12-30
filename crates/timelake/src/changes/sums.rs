@@ -114,6 +114,7 @@ mod tests {
     use arrow::datatypes::{DataType, Field};
 
     use super::*;
+    use crate::ranges::one;
 
     fn none() -> Changes {
         Changes::new(vec![Field::new("device", DataType::Int32, false)], 10).unwrap()
@@ -149,7 +150,7 @@ mod tests {
             let mut changes = none();
             sums.add_differing(&mut changes, &none());
             let start = floor(499 * 10, width);
-            assert_eq!(changes.times(), [start..start + width], "only the bucket of the last row");
+            assert_eq!(changes.times(), one(start..start + width), "only the bucket of the last row");
             assert_eq!(changes.series.len(), 1);
         }
     }
