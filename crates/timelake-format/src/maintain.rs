@@ -36,6 +36,7 @@ use crate::name::TableName;
 use crate::rows::{align_batch, stable_sort};
 use crate::store::{Host, uuid_v4};
 use crate::table::{TableState, commits, live};
+use crate::times::after;
 use crate::{Chunk, property, summary};
 
 mod expired;
@@ -811,7 +812,8 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
         host.put(&uri, bytes).await?;
     }
     let previous = metadata_uri(&table.location, table.version);
-    let mut metadata = table.metadata.without_snapshots(&ids, &previous, host.now_ms())?;
+    let at = after(table.metadata.last_updated_ms(), host.now_ms());
+    let mut metadata = table.metadata.without_snapshots(&ids, &previous, at)?;
     if record.replaces() {
         metadata = metadata.with_property(property::BATCH_ID_RECORD, record.uri())?;
     }

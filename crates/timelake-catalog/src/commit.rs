@@ -9,6 +9,7 @@ use std::sync::Arc;
 use iceberg::spec::{MAIN_BRANCH, Operation, Schema, Snapshot, TableMetadata, TableMetadataBuilder};
 use iceberg::{TableRequirement, TableUpdate};
 use timelake::{Lake, Table, TableName};
+use timelake_format::times::after;
 use uuid::Uuid;
 
 use crate::append;
@@ -417,7 +418,7 @@ impl Commit {
         Ok((!built.changes.is_empty()).then_some(built.metadata))
     }
 
-    /// Its updates for a table whose last change was at `last_ms`. A snapshot from before that gets the time of now, which
+    /// Its updates for a table whose last change was at `last_ms`. A snapshot that isn't later gets the time of now, which
     /// is also what it gets on top of others: the clock of its client is behind, or that of whoever changed the table last
     /// is ahead. Iceberg's readers refuse a table whose times go back by more than a minute, and the client's rows would
     /// be lost if the commit was refused.
@@ -426,8 +427,8 @@ impl Commit {
         let mut updates = self.updates.clone();
         for update in &mut updates {
             let TableUpdate::AddSnapshot { snapshot } = update else { continue };
-            if snapshot.timestamp_ms() < last_ms {
-                last_ms = last_ms.max(append::now_ms());
+            if snapshot.timestamp_ms() <= last_ms {
+                last_ms = after(last_ms, append::now_ms());
                 let mut json = serde_json::to_value(&*update).map_err(internal)?;
                 json["snapshot"]["timestamp-ms"] = last_ms.into();
                 *update = serde_json::from_value(json).map_err(internal)?;

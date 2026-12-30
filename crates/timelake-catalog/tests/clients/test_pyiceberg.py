@@ -111,7 +111,7 @@ def test_a_client_whose_clock_is_behind_writes(
     behind = SimpleNamespace(time=lambda: time.time() - 7_200)
     monkeypatch.setattr("pyiceberg.table.snapshots.time", behind)
     table.append(readings((2, 1, 4.0)))
-    assert table.metadata.last_updated_ms >= updated
+    assert table.metadata.last_updated_ms > updated
     table.append(readings((0, 3, 7.0)))
     assert table.scan().to_arrow().num_rows == 6
     with client.create_table_transaction("iot.copied", schema=SCHEMA) as transaction:
@@ -123,6 +123,7 @@ def test_a_client_whose_clock_is_behind_writes(
         metadata = client.load_table(name).metadata
         times = [entry.timestamp_ms for entry in metadata.snapshot_log] + [metadata.last_updated_ms]
         assert times == sorted(times)
+        assert len(set(times[:-1])) == len(times[:-1])
 
 
 def test_insertion_times_are_the_clients_to_write(client: RestCatalog, warehouse: Warehouse) -> None:

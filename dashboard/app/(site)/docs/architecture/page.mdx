@@ -63,11 +63,11 @@ So a commit waits for three round trips to the store: the uploads, the condition
 
 ### Clocks that disagree
 
-A version has a time, and lists those of the versions and snapshots before it. The time comes from the clock of the machine that makes the version. If that clock is behind the table’s last change, the version gets the time of that change instead. So a machine with a wrong clock can write, and the times never go back. Spark, Trino, and other engines that use Iceberg for Java refuse a table whose times go back by more than a minute.
+A version has a time, and lists those of the versions and snapshots before it. The time comes from the clock of the machine that makes the version. If that clock is behind the table’s last change, the version gets a time one millisecond after that change instead. So a machine with a wrong clock can write, and the times never go back. Spark, Trino, and other engines that use Iceberg for Java refuse a table whose times go back by more than a minute.
 
 Timelake reads such a table anyway. The next change repairs it, whichever it is, and so does `timelake maintain`, also if there is nothing else to do. Only the times change: each that is before the one in front of it gets that one. Rows, snapshots, and their own times stay as they are. Timelake 0.7.0 could [make such tables](/docs/limitations).
 
-If a clock is ahead, the change gets a time in the future, and all changes after it get that time, too, until the other clocks have caught up:
+If a clock is ahead, the change gets a time in the future, and all changes after it get times just after it, until the other clocks have caught up:
 
 - A query for the table as it was at a time in between doesn’t find these changes.
 - Their snapshots are kept for longer than `timelake.snapshot-retention` says ([expiry](#snapshot-expiry)), by as much as the clock was ahead. If there are more than `timelake.max-snapshots`, the oldest ones still go first.

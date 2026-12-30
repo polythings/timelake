@@ -33,7 +33,7 @@ fn ahead(updated_ms: i64, now_ms: i64) -> Option<String> {
     (ahead_ms > AHEAD_MS).then(|| {
         format!(
             "the table's last change is {} ahead of this machine's clock. If this clock is right, that of another machine \
-             was ahead, and changes get that time, too, until the others are there: queries for the table as of a time \
+             was ahead, and changes get times just after it until the others are there: queries for the table as of a time \
              before that don't find them, and their snapshots expire later. Set the clock that is wrong",
             format_duration(Duration::from_secs(minutes * 60))
         )

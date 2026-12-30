@@ -65,7 +65,7 @@ async fn a_client_whose_clock_is_behind_can_commit() {
                     let entries = metadata[list].as_array().unwrap();
                     entries.iter().find(|e| e["snapshot-id"] == id).unwrap()["timestamp-ms"].as_i64().unwrap()
                 };
-                assert!(time("snapshots") >= before && time("snapshot-log") == time("snapshots"), "{answer}");
+                assert!(time("snapshots") > before && time("snapshot-log") == time("snapshots"), "{answer}");
                 // The client goes on with what the table has, not with what it sent.
                 assert_eq!(client.get(TABLE).await.1["metadata"], *metadata, "{behind_ms} {rebasing}");
                 answers.push(answer);

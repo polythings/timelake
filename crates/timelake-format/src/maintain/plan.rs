@@ -686,7 +686,7 @@ pub fn retention_plan(
 pub struct SnapshotTime {
     /// Its id.
     pub id: i64,
-    /// Its sequence number. Snapshots can have the same time if a clock was behind ([`crate::times`]).
+    /// Its sequence number. Snapshots can have the same time, as those that a catalog commits together.
     pub sequence_number: i64,
     /// When it was made (ms since the epoch).
     pub timestamp_ms: i64,
@@ -1280,8 +1280,8 @@ mod tests {
         assert_eq!(expired_snapshots(&kept, &snapshots, Some(6), &HashSet::<i64>::new(), later), Vec::<i64>::new());
     }
 
-    /// Changes by a machine whose clock is behind have the time of the change before them, and so does the next one by
-    /// anybody until that time.
+    /// Those of a TypeScript writer up to 0.7.0 whose clock was behind have the time of the change before them, and those
+    /// that a catalog commits together have one, too.
     #[test]
     fn of_snapshots_with_the_same_time_expiry_keeps_the_last_ones() {
         let c = contract(&[(property::MIN_SNAPSHOTS, "2"), (property::MAX_SNAPSHOTS, "4")]);

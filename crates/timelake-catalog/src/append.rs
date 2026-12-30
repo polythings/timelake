@@ -33,6 +33,7 @@ use iceberg::spec::{
 use iceberg::{TableRequirement, TableUpdate};
 use timelake::{REBASED_MANIFEST_LIST, Table, TableName};
 use timelake_format::layout::manifest_list_uri;
+use timelake_format::times::after;
 use tokio::sync::oneshot;
 
 use crate::catalog::Catalog;
@@ -282,7 +283,7 @@ async fn next(base: &Table, appends: &[Append], last: &Mutex<Try>) -> timelake::
             }
         });
     }
-    let now = now_ms().max(base.metadata().last_updated_ms());
+    let now = after(base.metadata().last_updated_ms(), now_ms());
     let mut top = Top {
         id: base.metadata().current_snapshot_id(),
         sequence_number: base.metadata().last_sequence_number(),

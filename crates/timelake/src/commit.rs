@@ -35,6 +35,7 @@ use timelake_format::commit::{
 };
 use timelake_format::ingest_state::IngestState;
 use timelake_format::layout::{manifest_list_uri, manifest_uri, metadata_uri};
+use timelake_format::times::after;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 
@@ -679,7 +680,7 @@ impl<'a> SnapshotWriter<'a> {
             .with_snapshot_id(self.snapshot_id)
             .with_parent_snapshot_id(metadata.current_snapshot_id())
             .with_sequence_number(self.sequence_number)
-            .with_timestamp_ms(chrono::Utc::now().timestamp_millis().max(metadata.last_updated_ms()))
+            .with_timestamp_ms(after(metadata.last_updated_ms(), chrono::Utc::now().timestamp_millis()))
             .with_manifest_list(list_uri.clone())
             .with_summary(Summary { operation: operation(self.change), additional_properties: summary.clone() })
             .with_schema_id(metadata.current_schema_id())

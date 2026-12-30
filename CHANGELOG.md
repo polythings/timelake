@@ -262,7 +262,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   Timelake, Spark, and other engines that use Iceberg for Java ([#744](https://github.com/polythings/timelake/issues/744)).
   With 0.7.0 and older, `alter`, `rollback`, `upgrade`, and a `maintain` that only expires snapshots, as with
   `--no-compact`, do that if the change before had no new rows either, and report success. No rows are lost. Now a version
-  is never older than the one before it, tables with this fault can be read again, and the next change or `timelake
+  is always later than the one before it, tables with this fault can be read again, and the next change or `timelake
   maintain` repairs them for the other engines (`times_put_in_order` in the report, `timesPutInOrder` in TypeScript). To
   repair one with 0.7.0: [Limitations](https://timelake.dev/docs/limitations).
 - A machine whose clock is more than a minute behind couldn't append, compact, or refresh a rollup, and the REST catalog

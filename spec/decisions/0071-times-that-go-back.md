@@ -23,7 +23,8 @@ Timelake nor Spark can read ([#744](https://github.com/polythings/timelake/issue
 
 For a clock that is behind:
 
-- **The version gets the time of the one before it**, and so does its snapshot.
+- **The version gets a time one millisecond after the one before it**, and so does its snapshot.
+- **It gets the same time as the one before it.** Built first, and measured below.
 - **The change is refused**, with a text that says how far the clock is behind. A device with a wrong clock then can't
   write at all, and its live rows are lost or late.
 - **Times may go back by up to a minute**, which is what other engines allow. That needs the same rule for everything
@@ -61,6 +62,12 @@ What the change did, and who could read the table then:
 | a setting | `append` | refused; the table stays as it was | done; all read it |
 | an append | each of the five | refused; the table stays as it was | done; all read it |
 
+- **The same time as the one before it** (411ad3322) hides rows from Spark. After an append onto an append, two snapshots
+  had one time, and Spark counted 4 rows as of that time, not 5. In Iceberg for Java 1.12.0,
+  [`SnapshotUtil.nullableSnapshotIdAsOfTime`](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/util/SnapshotUtil.java)
+  takes a later entry of the log only if its time is later, too. So a query as of any time until the next change that is
+  later wouldn't find the row either. PyIceberg takes the last of them.
+  With the millisecond, Spark finds the row (RUNS).
 - **Repair:** each of the five changes with this build, on the table that `alter` of 0.7.0 or of main had left, made one
   that all read, Timelake 0.7.0 and Spark among them, with the right number of rows. Spark also counted the right rows for
   each snapshot that was left, by its id.
@@ -73,21 +80,22 @@ What the change did, and who could read the table then:
 
 ## Decision
 
-A version gets the time of the machine's clock, or that of the version before it if the clock is behind. So the times of a
-table never go back, everybody can read it, and a machine with a wrong clock can write. A table whose times go back
-already is read with its times put in order, and the next change, or `timelake maintain`, writes them so. Only the times
-change. Refusing the change instead would lose the rows of a device whose clock is wrong, and an exact time matters less:
-it is used for expiry and for queries for a table as it was at a certain time. There is no setting for it, since the
-other way makes a table that others can't read.
+A version gets the time of the machine's clock, or one a millisecond after that of the version before it if the clock is
+behind. So the times of a table never go back, everybody can read it, and a machine with a wrong clock can write. A
+table whose times go back already is read with its times put in order, and the next change, or `timelake maintain`,
+writes them so. Only the times change. Refusing the change instead would lose the rows of a device whose clock is wrong,
+and an exact time matters less: it is used for expiry and for queries for a table as it was at a certain time. There is
+no setting for it, since the other way makes a table that others can't read.
 
-Several snapshots can have the same time then. So the ones to keep, the newest `min-snapshots`, are found by their sequence
+Several snapshots can have the same time all the same: TypeScript writers up to 0.7.0 made them, and the REST catalog
+commits several together. So the ones to keep, the newest `min-snapshots`, are found by their sequence
 numbers. By the times alone, an expiry took the oldest of them for the newest.
 
-A writer whose clock is ahead doesn't notice it until the next change of this code. Such a version gives later ones its
-time, until the other clocks have caught up:
+A writer whose clock is ahead doesn't notice it until the next change of this code. Later versions get
+times just after such a one, until the other clocks have caught up:
 
 - A query for the table as it was at a time in between doesn't find the changes that were made then. `snapshot-log` says
-  that they all came at the later time.
+  that they all came just after the later time.
 - Their snapshots, and the files of replaced ones, are kept for that much longer. None is deleted too early, unless the
   machine with that clock does the maintenance. It also deletes rows that are past the retention by its clock.
 - `timelake info` warns if the last change is more than a minute ahead of its own clock.
@@ -104,13 +112,13 @@ table, and we haven't seen how often it happens.
 
 ## What the measurements can't show
 
+- A time that goes back in a table that is there already is raised to the one in front of it, not past it. So Spark finds
+  the snapshot in front of it by that time, as it did before the repair.
 - Trino and Flink weren't tried. They read metadata with the same library as Spark.
 - The other machine's clock was made up, by editing the metadata file. The metadata is what such a machine writes.
 - How wrong clocks are in practice. The machines of cloud providers are synchronized. Devices and laptops may not be.
 
 ## What would change our mind
 
-- The format's version 4 asks for snapshots that are later than their parents, not as late. A table of that version would
-  need a millisecond more.
 - If somebody needs to know when a machine with a wrong clock really made a change, the version would have to say both
   times.

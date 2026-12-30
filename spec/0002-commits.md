@@ -599,9 +599,11 @@ order before version 4. But `iceberg-rust` and Iceberg for Java refuse a table i
 before the one logged in front of it. `iceberg-rust` looks when it reads a version, not when it builds one, so Timelake
 0.7.0 could commit a version that it couldn't read.
 
-- **A writer whose clock is behind** gives its version the time of the version it builds on. That goes for every commit,
-  with rows or without, of the engine, of the shared writer, and of the REST catalog. So the times never go back, and a
-  machine with a wrong clock can write. Before, `iceberg-rust` refused its snapshots (#583).
+- **A writer whose clock is behind** gives its version a time one millisecond after that of the version it builds on. That
+  goes for every commit, with rows or without, of the engine, of the shared writer, and of the REST catalog. So the times
+  never go back, and a machine with a wrong clock can write. Before, `iceberg-rust` refused its snapshots (#583).
+- **The same time wouldn't do.** Of snapshots with one time, Iceberg for Java takes the first for a query as of that time or
+  any after it, until there is one with a later time. Spark then wouldn't find the newest rows.
 - **A table whose times go back** is read with its times put in order: each that is before the one in front of it gets
   that one. No time gets earlier. The snapshots' own times stay, and so does what is in order already, which a test makes
   sure of with the metadata files of all releases.
@@ -611,10 +613,11 @@ before the one logged in front of it. `iceberg-rust` looks when it reads a versi
   warns as long as the newest version is refused.
 - **Such a version gets no new head.** Its head would have the times in order while its metadata file hasn't, and nobody
   would find out any more.
-- **Snapshots with the same time** follow from that. What goes by their order, such as an expiry that keeps the newest
-  ones, goes by their sequence numbers.
-- **A clock that is ahead** isn't noticed by the one who writes. Its version is right in itself. The next ones get the same
-  time, until the other clocks have caught up. `info` warns if the last change is more than a minute ahead of its clock.
+- **Snapshots with the same time** can still be there: 0.7.0's TypeScript writer made them, a time that was put in order is
+  the same as the one in front of it, and the catalog commits several together. What goes by their order, such as an expiry
+  that keeps the newest ones, goes by their sequence numbers.
+- **A clock that is ahead** isn't noticed by the one who writes. Its version is right in itself. The next ones get times
+  just after it, until the other clocks have caught up. `info` warns if the last change is more than a minute ahead of its clock.
   What such a time does, how a writer could notice it by the time that the store gives with each answer, and why
   `iceberg-rust`'s limit of a minute isn't followed: [decision 71](decisions/0071-times-that-go-back.md).
 

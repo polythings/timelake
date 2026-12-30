@@ -4,7 +4,7 @@ use futures::FutureExt;
 use iceberg::spec::{Operation, Snapshot, Summary, TableMetadata, TableMetadataBuilder};
 use serde_json::Value;
 use timelake_format::layout::metadata_uri;
-use timelake_format::times::{put_in_order, put_next_in_order};
+use timelake_format::times::{after, put_in_order, put_next_in_order};
 
 use crate::Table;
 use crate::commit::publish_retrying;
@@ -35,27 +35,28 @@ pub(crate) fn in_order(metadata: TableMetadata) -> serde_json::Result<TableMetad
 }
 
 /// A builder of the version after `metadata`, whose file is `previous`. The version gets the time of this machine's
-/// clock, or that of the version before it if the clock is behind.
+/// clock, or one just [after] that of the version before it if the clock is behind.
 ///
 /// iceberg-rust's builder refuses to build a version that is more than a minute before the last snapshot, and builds one
 /// that is before the last version, though nobody can read it. It takes a time only with a snapshot, so the builder adds
 /// one of the right time and removes it again.
 pub(crate) fn next(metadata: &TableMetadata, previous: Option<String>) -> TableMetadataBuilder {
     let builder = TableMetadataBuilder::new_from_metadata(metadata.clone(), previous);
-    let (now, before) = (chrono::Utc::now().timestamp_millis(), metadata.last_updated_ms());
+    let now = chrono::Utc::now().timestamp_millis();
+    let at = after(metadata.last_updated_ms(), now);
     // Once a snapshot is removed, the builder drops the log before an entry whose snapshot is gone, and wants the last
     // one to be the current snapshot's. Other programs may have left it otherwise.
     let log = metadata.history();
     let is_whole = log.iter().all(|entry| metadata.snapshot_by_id(entry.snapshot_id).is_some())
         && log.last().map(|entry| entry.snapshot_id) == metadata.current_snapshot_id();
-    if now >= before || !is_whole {
+    if at == now || !is_whole {
         return builder;
     }
     let id = i64::MAX;
     let clock = Snapshot::builder()
         .with_snapshot_id(id)
         .with_sequence_number(metadata.last_sequence_number())
-        .with_timestamp_ms(before)
+        .with_timestamp_ms(at)
         .with_manifest_list("")
         .with_summary(Summary { operation: Operation::Append, additional_properties: [].into() })
         .build();

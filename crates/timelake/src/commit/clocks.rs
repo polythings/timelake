@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use iceberg::spec::TableMetadata;
+use iceberg::spec::{SnapshotLog, TableMetadata};
 use serde_json::Value;
 use timelake_format::head::content::HeadBuilder;
 use timelake_format::layout::{head_uri, metadata_uri};
@@ -113,6 +113,17 @@ async fn change_at(store: &Arc<FaultyStore>, ahead_ms: i64, rows: bool) {
     .await;
 }
 
+/// The snapshot that Iceberg for Java 1.12 finds for a query as of `at_ms`: of several with one time, the first.
+fn found_by_time(metadata: &TableMetadata, at_ms: i64) -> Option<i64> {
+    let mut found: Option<&SnapshotLog> = None;
+    for entry in metadata.history().iter().filter(|entry| entry.timestamp_ms <= at_ms) {
+        if found.is_none_or(|found| found.timestamp_ms < entry.timestamp_ms) {
+            found = Some(entry);
+        }
+    }
+    found.map(|entry| entry.snapshot_id)
+}
+
 /// What is wrong with the newest version for a reader that isn't Timelake, or with its rows.
 async fn wrong(store: &Arc<FaultyStore>, rows: usize) -> Option<String> {
     let table = newest(store).await;
@@ -122,6 +133,11 @@ async fn wrong(store: &Arc<FaultyStore>, rows: usize) -> Option<String> {
     }
     if !is_in_order(&serde_json::from_slice(&file).unwrap()) {
         return Some("its times go back".into());
+    }
+    let current = table.metadata().current_snapshot_id();
+    let found = found_by_time(table.metadata(), table.metadata().last_updated_ms());
+    if found != current {
+        return Some(format!("a query as of the last change finds the snapshot {found:?}, not {current:?}"));
     }
     let session = Session::new(table.lake().clone());
     let found = answer(&session, "SELECT count(*) AS rows FROM iot.r").await.unwrap();
@@ -233,7 +249,7 @@ async fn maintenance_repairs_a_table_that_others_refuse() {
     }
 }
 
-/// Later changes get the time of one that came from a clock that was ahead, so somebody has to notice it.
+/// Later changes get times just after one that came from a clock that was ahead, so somebody has to notice it.
 #[tokio::test]
 async fn info_says_that_a_clock_was_ahead() {
     let (lake, store) = faulty_lake();

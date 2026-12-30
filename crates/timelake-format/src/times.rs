@@ -2,9 +2,10 @@
 //! before it and of the snapshots that were current. They come from the clocks of the machines that made the changes.
 //!
 //! Readers rely on their order: Iceberg for Java and iceberg-rust [refuse](others_refuse) a table whose times go back by
-//! more than a minute. So a change that is made by a machine whose clock is behind gets the time of the change before it,
-//! and a table where that wasn't done, by Timelake up to 0.7.0 or by another program, is read with its times [put in
-//! order](put_in_order). The next version is written so, and `maintain` writes one if others refuse the newest.
+//! more than a minute. So a change that is made by a machine whose clock is behind gets a time [just after](after) the
+//! change before it, and a table where that wasn't done, by Timelake up to 0.7.0 or by another program, is read with its
+//! times [put in order](put_in_order). The next version is written so, and `maintain` writes one if others refuse the
+//! newest.
 
 use serde_json::{Value, json};
 
@@ -13,6 +14,13 @@ const TIME: &str = "timestamp-ms";
 const UPDATED: &str = "last-updated-ms";
 /// How far a time may be before the one that was logged before it, for the readers that look.
 const ALLOWED_MS: i64 = 60_000;
+
+/// The time of a change by a machine whose clock says `now_ms`, to a table whose last change was at `last_ms`. It is always
+/// a later one: if two snapshots have the same time, Iceberg for Java takes the first of them for a query as of that time,
+/// and as of any time until the next change.
+pub fn after(last_ms: i64, now_ms: i64) -> i64 {
+    now_ms.max(last_ms.saturating_add(1))
+}
 
 /// Whether no time in `metadata`, the content of a metadata file, is before one that was logged before it.
 pub fn is_in_order(metadata: &Value) -> bool {
@@ -50,19 +58,20 @@ pub fn put_in_order(metadata: &mut Value) {
     }
 }
 
-/// Makes `metadata`, whose file is `previous`, that of the next version, with nothing changed but its times, which are
-/// [in order](put_in_order) then, and an entry for `previous` in the log of versions. Nothing is dropped, also if the log
+/// Makes `metadata`, whose file is `previous` and whose times are [in order](put_in_order), that of the next version, with
+/// nothing changed but its time, and an entry for `previous` in the log of versions. Nothing is dropped, also if the log
 /// is longer than the table wants it then. The next change shortens it.
 pub fn put_next_in_order(metadata: &mut Value, previous: &str, now_ms: i64) {
+    put_in_order(metadata);
     let before = json!({"timestamp-ms": metadata[UPDATED], "metadata-file": previous});
+    let at = metadata[UPDATED].as_i64().map_or(now_ms, |last_ms| after(last_ms, now_ms));
     if let Some(metadata) = metadata.as_object_mut() {
         let log = metadata.entry("metadata-log").or_insert_with(|| json!([]));
         if let Some(log) = log.as_array_mut() {
             log.push(before);
         }
-        metadata.insert(UPDATED.into(), now_ms.into());
+        metadata.insert(UPDATED.into(), at.into());
     }
-    put_in_order(metadata);
 }
 
 /// `time`, which is `earliest` afterwards if it was before that.
@@ -89,7 +98,7 @@ mod tests {
         found["snapshots"] = json!([{"snapshot-id": 1, "timestamp-ms": 10}, {"snapshot-id": 2, "timestamp-ms": 200}]);
         let mut next = found.clone();
         put_next_in_order(&mut next, "v3", 150);
-        let mut expected = metadata(&[10, 200], &[10, 100], 200);
+        let mut expected = metadata(&[10, 200], &[10, 200], 201);
         expected["metadata-log"][1]["metadata-file"] = json!("v3");
         expected["snapshots"] = found["snapshots"].clone();
         assert_eq!(next, expected);

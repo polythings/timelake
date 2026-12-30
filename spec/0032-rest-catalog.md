@@ -270,12 +270,12 @@ as after any other commit.
   again, by their IDs and by their numbers, `latest` has the new rows, and rollups start over. The layout has to stay, as
   in any other commit.
 - **The table was dropped** meanwhile: 404. If there is another one under its name, that one isn't touched: 409.
-- **A client's clock that is behind:** a snapshot from before the table's last change gets the time of the catalog's
-  clock, and the answer to the commit has it. The times of a table don't go back ([spec 2](0002-commits.md)), and
-  refusing the commit would lose the rows of a device with a wrong clock. The format says of a snapshot's time only that
-  it is for expiry and for people to look at. The first snapshot of a new table is older than the table as the catalog
-  makes it, and gets the time of the commit, too. Clients that use Iceberg for Java refuse such a snapshot themselves,
-  before they send it.
+- **A client's clock that is behind:** a snapshot that isn't later than the table's last change gets the time of the
+  catalog's clock, or one just after that change if this clock is behind, too, and the answer to the commit has it. The
+  times of a table don't go back ([spec 2](0002-commits.md)), and refusing the commit would lose the rows of a device
+  with a wrong clock. The format says of a snapshot's time only that it is for expiry and for people to look at. The
+  first snapshot of a new table is older than the table as the catalog makes it, and gets the time of the commit, too.
+  Clients that use Iceberg for Java refuse such a snapshot themselves, before they send it.
 - A commit runs to its end when the client hangs up.
 
 **Appends on top of others.** An engine makes its snapshot on top of the newest one that it has seen, and requires that
