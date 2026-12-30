@@ -4,8 +4,9 @@
 
 **The answer:** 119 of 4,000 random joins were wrong without the rules, and none with them. Against DuckDB, 58 of 5,993
 queries were wrong without them, and none with their first version. With the rules as they are, one of 19,972 other
-queries was, from another fault (#747). Joins get slower where a filter
-on a name that several columns have is no longer given to a scan
+queries was, from another fault (#747). Planning takes at most 2% longer. Of seven
+queries over 5 million rows, one got slower, from 26.1 to 31.7 ms: a filter on a name that several columns have is no
+longer given to its scan
 ([decision 70](../../../../spec/decisions/0070-rules-around-join-faults.md)).
 
 **Method:** main at e81aa0588 with DataFusion 55.3.0, and the rules in versions, on an Arm EC2 machine. Tables of 6 to 24 rows with few
@@ -60,6 +61,39 @@ failed with an internal error (#748), and some return over 20,000 rows. About 43
 | Both | 44 | 6 |
 
 288 joins that look up `id` in tables of several files: 16 lost rows as released, none with `filter-pushdown = false`.
+
+## What the rules cost
+
+Timelake at 2a280a055 with and without the rules, release builds, on an Arm EC2 machine with 8 cores and nothing else running, 2026-12-30. In
+ms: the median of three rounds that take turns, each the median of 400 plans or 30 queries.
+
+| Planning (`EXPLAIN`) | Without the rules | With them |
+|---|--:|--:|
+| No join | 0.823 | 0.824 |
+| Join of 2 tables | 1.265 | 1.265 |
+| Join of 4 tables | 2.040 | 2.024 |
+| Join of 12 tables | 5.609 | 5.674 |
+| `GROUP BY` three columns | 1.491 | 1.503 |
+| `UNION ALL` of 4 | 2.142 | 2.144 |
+| Two groupings, joined | 2.346 | 2.353 |
+| A key over 3 tables | 2.231 | 2.271 |
+
+| Queries, 5 million rows on local disk | Without the rules | With them |
+|---|--:|--:|
+| Two lookups, one site | 6.5 | 6.6 |
+| Two lookups, all rows | 26.8 | 26.8 |
+| `IN`, the key's name on both sides | 4.1 | 4.4 |
+| Grouping, joined | 5.2 | 5.3 |
+| `UNION ALL`, joined | 6.8 | 6.9 |
+| Several `id` columns, one site | 7.8 | 7.8 |
+| Several `id` columns, 50 rows picked | 26.1 | 31.7 |
+
+- The last query is slower in every round, by 20 to 24%. Its join keeps 50 rows of 5 million, and the filter that it no longer gives to the scan is on
+  a name that three columns have.
+- Planning the join of 12 tables is slower in every round too, by 0.1 to 3.5%. All differences but the last query's are smaller than
+  those between rounds of the same build.
+- Not measured: object storage, where reading more of a table costs more than here.
+- [`times.txt`](runs/joins/times.txt) has all rounds and the checksums of both builds, [`times.py.txt`](runs/joins/times.py.txt) the queries.
 
 ## Plain DataFusion
 

@@ -55,6 +55,23 @@ Random queries with derived tables, common table expressions, `IN`, `EXISTS`, `D
 Two of the three were #731 in another form, below a semi join. The rules cover it since. The third is another fault, #747, that no rule
 here is for.
 
+What the rules cost, in ms (2a280a055, release builds, Arm EC2 machine with 8 cores, local disk, 2026-12-30, medians of three rounds):
+
+| | Without the rules | With them |
+|---|---:|---:|
+| Plan: no join | 0.823 | 0.824 |
+| Plan: join of 12 tables | 5.609 | 5.674 |
+| Plan: `GROUP BY` three columns | 1.491 | 1.503 |
+| Plan: `UNION ALL` of 4 | 2.142 | 2.144 |
+| Plan: a key over 3 tables | 2.231 | 2.271 |
+| Query: two lookups, one site | 6.5 | 6.6 |
+| Query: grouping, joined | 5.2 | 5.3 |
+| Query: several `id` columns, one site | 7.8 | 7.8 |
+| Query: several `id` columns, 50 rows picked | 26.1 | 31.7 |
+
+The last one is slower in every round, by 20 to 24%, and the plan for 12 tables by 0.1 to 3.5%. All differences but the last are smaller than
+those between rounds of the same build, also for the six that `joins.md` has besides.
+
 Plain DataFusion, without Timelake, over the same rows as Parquet:
 
 | | 55.3.0 | 56.0.0 | Its main (57.0.0-dev, 37e95074) |
@@ -90,7 +107,7 @@ brings down the number that it is for. It isn't said that all queries are right:
 ## What the measurements can't show
 
 - Shapes that the random queries don't have: window functions, `LATERAL`, `ASOF`, and columns other than integers and times.
-- What a stopped filter costs with other data. It is the more, the fewer rows the join keeps.
+- What a stopped filter costs with other data, and on object storage. It is the more, the fewer rows the join keeps.
 - Whether DataFusion 57 has all cases of chains with `IS NOT DISTINCT FROM` right: only the queries above were run on it.
 
 ## What would change our mind
