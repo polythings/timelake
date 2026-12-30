@@ -4,7 +4,11 @@
 //! SERIES=10000 EVERY=60 RUNS=3 cargo test --release -p timelake --lib rollup::refresh_costs -- --ignored --nocapture
 //! ```
 //!
-//! `PLACE` is where the tables go (a temporary directory by default, or `s3://…`). `Costs::happen` has the scenarios, and spec/decisions/0049 what came of it.
+//! `PLACE` is where the tables go (a temporary directory by default, or `s3://…`). `Costs::happen` has the scenarios,
+//! and spec/decisions/0049-refresh-by-series.md what they gave.
+//!
+//! The peak of memory counts what the process still holds from before. For a peak of the refresh alone, `TABLE=name` keeps
+//! the table: the first run, with `RUNS=0`, creates it for one scenario, and each later one refreshes its rollups.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -149,9 +153,8 @@ impl Costs {
         commit(&t, change, HashMap::new(), uploads).await.unwrap();
     }
 
-    /// A minute of readings in six appends, `late` percent of them up to six hours old and from a twentieth of the
-    /// devices.
-    async fn minute(&self, late: i32) {
+    /// A minute of readings in six appends, `late` percent of them up to six hours old and from one of `one_of` devices.
+    async fn minute(&self, late: i32, one_of: i32) {
         let mut random = StdRng::seed_from_u64(7);
         let end = self.times.end;
         for i in 0..6 {
@@ -159,7 +162,7 @@ impl Costs {
             for r in &mut at {
                 if random.random_range(0..100) < late {
                     let ago = random.random_range(0..6 * 3600) * SECOND;
-                    *r = (r.0 - ago + 1, random.random_range(0..(self.series / 20).max(1)));
+                    *r = (r.0 - ago + 1, random.random_range(0..(self.series / one_of).max(1)));
                 }
             }
             if !at.is_empty() {
@@ -195,11 +198,13 @@ impl Costs {
         let new = self.series..self.series + 50;
         let minutes = |of: Range<i64>| of.step_by(usize::try_from(60 * SECOND).unwrap());
         match scenario {
-            "now" => self.minute(0).await,
-            "late" => self.minute(2).await,
-            "late20" => self.minute(20).await,
+            "now" => self.minute(0, 1).await,
+            "late" => self.minute(2, 20).await,
+            "late20" => self.minute(20, 20).await,
+            // The late readings are of all devices.
+            "spread" => self.minute(2, 1).await,
             "late-merged" => {
-                self.minute(2).await;
+                self.minute(2, 20).await;
                 self.maintain(false).await;
             }
             // One late reading of each device.
@@ -211,7 +216,7 @@ impl Costs {
             // One late reading of one device, of the day before.
             "day" => {
                 self.append(&[(end - 24 * HOUR + 1, 3)]).await;
-                self.minute(0).await;
+                self.minute(0, 1).await;
             }
             // An hour that is there already.
             "copies" => self.append(&self.readings(all, &(end - 2 * HOUR..end - HOUR))).await,
@@ -291,17 +296,16 @@ impl Costs {
             peak_mb();
             let (before, begun) = (lake.storage().request_stats(), Instant::now());
             let done = super::refresh(&lake, &table, None, RollupRefresh::Always, Some(&search)).await.unwrap();
-            let took = begun.elapsed().as_secs_f64();
+            let (took, peak) = (begun.elapsed().as_secs_f64(), peak_mb());
             let of = lake.storage().request_stats().since(&before);
             let right = if var("CHECK", 1) == 1 { self.is_right(name).await.to_string() } else { "-".into() };
             println!(
-                "| {scenario} | {way} | {name} | {took:.3} | {} | {} | {} | {} | {} | {} | {right} |",
+                "| {scenario} | {way} | {name} | {took:.3} | {} | {} | {} | {} | {} | {peak} | {right} |",
                 done.rows,
                 of.bytes_read / 1024,
                 of.bytes_written / 1024,
                 of.get,
-                of.put,
-                peak_mb()
+                of.put
             );
         }
         crate::flush().await;
@@ -322,14 +326,18 @@ impl Costs {
 async fn refreshes() {
     let place = std::env::var("PLACE").unwrap_or_else(|_| std::env::temp_dir().join("timelake").display().to_string());
     let end = floor(chrono::Utc::now().timestamp_micros(), 24 * HOUR) - 36 * HOUR;
+    let kept = std::env::var("TABLE").ok();
     let costs = Costs {
-        place: format!("{place}/{}", uuid::Uuid::new_v4()),
+        place: format!("{place}/{}", kept.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string())),
         series: var("SERIES", 1000),
         every: var("EVERY", 10),
         times: end - var("HOURS", 36) * HOUR..end,
     };
-    costs.create().await;
-    crate::flush().await;
+    let is_there = costs.lake().table("iot.r").await.is_ok();
+    if !is_there {
+        costs.create().await;
+        crate::flush().await;
+    }
     let scenarios = var("SCENARIOS", "now,late,late20,late-merged,each,day,copies,machine,delete,expired".to_string());
     let ways = var("WAYS", "time,auto,auto+skip".to_string());
     let ways: Vec<&str> = ways.split(',').collect();
@@ -337,7 +345,9 @@ async fn refreshes() {
     println!("|---|---|---|---|---|---|---|---|---|---|---|");
     for scenario in scenarios.split(',') {
         let base = costs.snapshot("iot.r").await;
-        costs.happen(scenario).await;
+        if !is_there {
+            costs.happen(scenario).await;
+        }
         let mut rollups = vec![];
         for (name, _) in WIDTHS {
             let name = format!("iot.r_{name}");
@@ -354,7 +364,7 @@ async fn refreshes() {
                 }
             }
         }
-        if scenario != "expired" {
+        if scenario != "expired" && kept.is_none() {
             costs.roll_back("iot.r", base).await;
         }
     }

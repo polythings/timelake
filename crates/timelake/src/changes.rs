@@ -4,6 +4,7 @@
 //! Finding the changes and computing from them are apart: whoever knows what it wrote can say so without reading it back.
 
 mod find;
+mod sums;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -18,7 +19,7 @@ use datafusion::common::ScalarValue;
 use datafusion::common::utils::normalize_float_zero;
 
 use crate::error::{Error, Result};
-use crate::ranges::{FAR, Ranges, both, contains, floor, insert, merge, subtract, widened};
+use crate::ranges::{FAR, Ranges, both, contains, floor, insert, joined, merge, subtract, widened};
 
 pub(crate) use find::{Finder, Rewrite, Search};
 
@@ -52,9 +53,6 @@ impl std::fmt::Debug for Changes {
         write!(f, "{n} series by {keys:?} per {width} µs, all in {all:?}")
     }
 }
-
-/// For each series and bucket, the sum of what tells its rows apart: 0 if the same ones were added and taken away.
-type Sums = HashMap<Box<[u8]>, HashMap<i64, u64>>;
 
 /// The encoded keys of some rows. Without key columns, all rows are of one series.
 struct Encoded(Option<Rows>);
@@ -98,7 +96,13 @@ impl Changes {
 
     /// Any series can have changed in `times`.
     pub(crate) fn add_everywhere(&mut self, times: &[Range<i64>]) {
-        self.everywhere = merge([std::mem::take(&mut self.everywhere), widened(times, self.width)].concat());
+        self.set_everywhere(merge([std::mem::take(&mut self.everywhere), widened(times, self.width)].concat()));
+    }
+
+    /// Many separate times take memory, too: beyond half of what there is, those next to each other become one.
+    fn set_everywhere(&mut self, times: Ranges) {
+        let most = self.most_bytes / (2 * RANGE_BYTES);
+        self.everywhere = if times.len() > most { joined(&times, 0, most) } else { times };
     }
 
     /// The rows of `rows` changed, whose columns are the keys and then the time.
@@ -117,42 +121,6 @@ impl Changes {
             self.add_range(series, range);
         }
         Ok(())
-    }
-
-    /// Adds the `hashes` of rows whose columns are the keys and then the time to `sums`, by buckets of `width`, or takes
-    /// them away if the rows are `removed`.
-    fn sum(&self, columns: &[ArrayRef], hashes: &[u64], removed: bool, width: i64, sums: &mut Sums) -> Result<()> {
-        let (time, keys) = self.split(columns)?;
-        let (encoded, times) = (self.encoded(keys)?, micros(time)?);
-        let mut i = 0;
-        while i < times.len() {
-            let (series, bucket, mut sum) = (encoded.row(i), floor(times[i], width), 0u64);
-            while i < times.len() && encoded.row(i) == series && floor(times[i], width) == bucket {
-                sum = sum.wrapping_add(hashes[i]);
-                i += 1;
-            }
-            if !sums.contains_key(series) {
-                sums.insert(series.into(), HashMap::new());
-            }
-            let of = sums.get_mut(series).map(|buckets| buckets.entry(bucket).or_default());
-            if let Some(of) = of {
-                *of = if removed { of.wrapping_sub(sum) } else { of.wrapping_add(sum) };
-            }
-        }
-        Ok(())
-    }
-
-    /// Adds the buckets of `width` in `sums` that have other rows than before, and those that `can_tie` has a part of.
-    fn add_differing(&mut self, sums: &Sums, width: i64, can_tie: &Self) {
-        for (series, buckets) in sums {
-            let ties = can_tie.series.get(series);
-            for (bucket, sum) in buckets {
-                let range = *bucket..bucket.saturating_add(width);
-                if *sum != 0 || ties.is_some_and(|ties| !both(ties, std::slice::from_ref(&range)).is_empty()) {
-                    self.add_range(series, range);
-                }
-            }
-        }
     }
 
     /// Adds what changed in a table with at least these keys, and buckets that these are made of.
@@ -182,7 +150,7 @@ impl Changes {
             self.bytes += series.len() + SERIES_BYTES;
         }
         if self.bytes > self.most_bytes {
-            self.everywhere = self.times();
+            self.set_everywhere(self.times());
             self.series = HashMap::new();
             self.bytes = 0;
         }
@@ -445,6 +413,12 @@ mod tests {
         changes.add(&batch(&[(2, None, 9)])).unwrap();
         assert_eq!((changes.everywhere(), changes.series.len()), (&[0..2, 5..6, 9..10][..], 0));
         assert_eq!(found(&changes).len(), 4 * 9);
+        // Room for five times: the closest ones become one.
+        changes.add_everywhere(&[-20..-19, -10..-9, 15..16, 18..19]);
+        assert_eq!(changes.everywhere(), [-20..-19, -10..-9, 0..2, 5..10, 15..19]);
+        let mut exact = Changes::exact(fields(), 1).unwrap();
+        exact.add_everywhere(&(0..100).map(|t| 2 * t..2 * t + 1).collect::<Vec<_>>());
+        assert_eq!(exact.everywhere().len(), 100);
     }
 
     #[test]

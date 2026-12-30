@@ -113,10 +113,22 @@ failed 13 of the rollup tests, so these numbers compare ideas.
 
 **Raw results:** [`experiments/2026-12-26/refresh-by-series`](../../bench/results/experiments/2026-12-26/refresh-by-series/README.md).
 
-**To repeat it:** the ways that were built: `cargo test --release -p timelake --lib rollup::refresh_costs -- --ignored
---nocapture` (`crates/timelake/src/rollup/refresh_costs.rs`). The others were switches of the prototype. Its last state
-isn't kept, so its measurements can't be repeated from its code. Where both cover the same case, the numbers of what was
-built replace them.
+**To repeat it,** the ways that were built (`crates/timelake/src/rollup/refresh_costs.rs`), with `PLACE` a folder on S3:
+
+```bash
+measure() { cargo test --release -p timelake --lib rollup::refresh_costs -- --ignored --nocapture; }
+export PLACE=s3://bucket/folder RUNS=3 WAYS=time,auto
+SERIES=10000 EVERY=60 HOURS=36 \
+  SCENARIOS=now,late,late20,late-merged,copies,share25,share40,machine,delete,expired measure
+SERIES=100000 EVERY=600 HOURS=24 \
+  SCENARIOS=now,late,late20,late-merged,copies,share2,share30,machine,delete,expired measure
+SERIES=10000 EVERY=60 HOURS=6 SCENARIOS=files2000,mixed2000 measure
+SERIES=10000 EVERY=6 HOURS=1 SCENARIOS=files2000,mixed2000 measure
+```
+
+For `delete`, `RUNS=9`. `series` in `WAYS` still compares the files then. The other ways were switches of the prototype.
+Its last state isn't kept, so its measurements can't be repeated from its code. Where both cover the same case, the
+numbers of what was built replace them.
 
 ## Decision
 
@@ -192,6 +204,7 @@ refreshes at once. What they and the other tests found, each with a test of its 
 - Rollups of many columns, wide keys, and buckets with few series.
 - Stores with a longer way to them: finding the files from before a compaction takes a few more requests.
 - What fewer rows save later, in the rollup's own compaction.
+- Whether each row was right: the check compares the number of rows and sums over them.
 
 ## What would change our mind
 

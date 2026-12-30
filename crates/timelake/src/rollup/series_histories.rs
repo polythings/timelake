@@ -15,7 +15,7 @@ use super::tests::{days_ago, maintain_with};
 use super::*;
 use crate::commit::{Change, commit};
 use crate::storage::Uploads;
-use crate::testing::{FaultyStore, answer, faulty_lake, half_of_the_cores, no_maintenance, reopen};
+use crate::testing::{FaultyStore, Op, answer, faulty_lake, half_of_the_cores, no_maintenance, reopen};
 use crate::{MaintainOptions, OnConflict, Session, TableOptions};
 
 /// Name, bucket, and keys: all of the key, a part of it that can be null, and none.
@@ -593,4 +593,59 @@ async fn a_load_counts_as_a_change_of_its_series() {
     assert_eq!(mean(6).await, before);
     // New devices, for the whole time.
     assert_eq!(loaded(&store, OnConflict::Existing, 40..42, 0..48).await, (2 * 48, 2 * 48));
+}
+
+/// Another process compacts the rollup, or refreshes it too, while a refresh that compared its rows with the stored ones
+/// commits. After a compaction, what it found still holds: the rows are the same, in other files. After another refresh
+/// it looks again.
+#[tokio::test]
+async fn what_was_compared_holds_after_a_compaction_and_not_after_a_refresh() {
+    for (skip, other_refresh) in [("false", false), ("true", false), ("false", true), ("true", true)] {
+        let store = twenty_devices().await;
+        set(&store, "rollup-refresh-by", "series").await;
+        set(&store, "rollup-skip-equal-rows", skip).await;
+        // A second file, to compact.
+        late(&store, 3..5, 7..9, 1).await;
+        assert_eq!(refreshed(&store).await, 4);
+        late(&store, 4..7, 7..8, 2).await;
+        changed_by_others(&store, |r| (r.1 != 9).then_some(r)).await;
+
+        let mut held = store.hold(Op::Put, "iot/r_hour/metadata/v");
+        let refresh = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { refresh_only(&store).await }
+        });
+        held.arrived().await;
+        if other_refresh {
+            late(&store, 11..12, 7..8, 2).await;
+            refresh_only(&store).await;
+        } else {
+            let o = MaintainOptions { retention: false, expire: false, ..MaintainOptions::default() };
+            let (_, done) = reopen(&store).table("iot.r_hour").await.unwrap().maintain(o).await.unwrap();
+            assert!(done.files_rewritten > 1, "{done:?}");
+        }
+        crate::flush().await;
+        held.release();
+        let done = refresh.await.unwrap();
+        crate::flush().await;
+        // The other refresh computed all there was.
+        assert_eq!(done.rollup_rows, if other_refresh { 0 } else { 3 }, "skip: {skip}, {other_refresh}");
+        assert_eq!(refreshed(&store).await, 0, "skip: {skip}, {other_refresh}");
+    }
+}
+
+/// Rollups that are refreshed together share what was found. One of them is made of a column that is gone.
+#[tokio::test]
+async fn a_rollup_of_a_lost_column_does_not_stop_the_others() {
+    let store = twenty_devices().await;
+    changed_by_others(&store, |r| Some(if r.1 == 2 { (r.0, r.1, r.2, None) } else { r })).await;
+    let lake = reopen(&store);
+    let raw = lake.table("iot.r").await.unwrap();
+    let of = |rollup: &Table| Definition::of(rollup).unwrap();
+    let rollup = lake.table("iot.r_hour").await.unwrap();
+    let mut broken = of(&rollup);
+    broken.aggregates.iter_mut().filter_map(|a| a.column.as_mut()).for_each(|column| *column = "lost".into());
+    let search = search_for(&raw, &[of(&rollup), broken]);
+    let done = refresh(&lake, rollup.name(), Some(&raw), RollupRefresh::Always, Some(&search)).await.unwrap();
+    assert_eq!((done.rows, done.by_series), (48, 48));
 }

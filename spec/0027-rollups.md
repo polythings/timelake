@@ -99,11 +99,13 @@ finds them, for rollups and for anything else that is derived from a table.
   an eighth did. How many series there are is in the last-value index of the rollup.
 - **Deletes by another program** from files with a quarter of the rows in their buckets or more go by time: the files with
   the old buckets have to be written again in any case. Corrections, which leave as many rows, go by series.
-- What changed is held in at most 64 MB. Beyond that, whole buckets are computed.
+- What changed is held in at most 64 MB. Beyond that, whole buckets are computed. So they are if a correction wrote so
+  many series again that comparing them, in buckets as wide as it takes, needs more than 256 MB.
 - **After expiry,** a merged file with new rows counts whole: all of its series, in all buckets that it has rows of.
 - **The maintenance report** says how many of the computed rows are from series that changed alone
   (`rollup_rows_by_series`). The others are from whole buckets.
-- `rollup-refresh-by` is `auto` (this), `series` (never whole buckets), or `time`: the way until 0.7.0, which the rest of
+- `rollup-refresh-by` is `auto` (this), `series` (whole buckets only if it isn't known which series
+  changed, or the list of them gets too long), or `time`: the way until 0.7.0, which the rest of
   this section describes. The first refresh, and one after a rollback, go by time as well.
 - `rollup-skip-equal-rows` compares what was computed with the stored rows, and writes only those that differ. Off by
   default.

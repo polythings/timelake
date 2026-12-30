@@ -19,7 +19,8 @@ use futures::StreamExt;
 use iceberg::spec::{DataContentType, ManifestStatus, Operation, SnapshotRef};
 use tokio::sync::Mutex;
 
-use super::{Changes, Sums};
+use super::Changes;
+use super::sums::Sums;
 use crate::commit::history;
 use crate::error::Result;
 use crate::maintain::is_not_found;
@@ -27,9 +28,6 @@ use crate::ranges::{Ranges, floor, merge};
 use crate::summary;
 use crate::table::{LiveEntry, Table};
 
-/// For how many series and buckets the rows of a rewrite are compared at once, at most. With more rows than that, the
-/// buckets are wider.
-const MAX_SUMS: u64 = 1 << 22;
 /// Among how many rows that a rewrite wrote copies of a reading are looked for at once, at most: 8 bytes for each. Tests
 /// have few rows, and need more than one pass too, but measurements, which are optimized, don't.
 const MAX_READINGS: u64 = if cfg!(all(test, debug_assertions)) { 512 } else { 1 << 25 };
@@ -71,7 +69,9 @@ impl Search {
         let keys: HashSet<&String> = keys.into_iter().collect();
         let schema = raw.schema();
         let keys = schema.fields().iter().filter(|f| keys.contains(f.name())).map(|f| f.as_ref().clone()).collect();
-        let values: BTreeSet<String> = values.into_iter().cloned().collect();
+        // A table whose column is gone can't be derived any more. The others can.
+        let is_there = |name: &&String| schema.field_with_name(name).is_ok();
+        let values: BTreeSet<String> = values.into_iter().filter(is_there).cloned().collect();
         Self { keys, width, values: values.into_iter().collect(), known: Mutex::default() }
     }
 
@@ -116,13 +116,6 @@ struct Readings {
 enum Side<'a> {
     Removed,
     Added(Option<&'a mut Readings>),
-}
-
-/// The rows of a rewrite, added up by series and by buckets of `width`.
-struct Summed<'a> {
-    changes: &'a Changes,
-    width: i64,
-    sums: Sums,
 }
 
 /// The files that appends brought, and the commits of other programs that replaced files.
@@ -298,29 +291,28 @@ impl Finder<'_> {
     /// Adds the buckets in which `rewrite` changed rows. A row that it wrote as it was can change a bucket too: it counts
     /// as written later now, so it can win against a copy of the same reading in a file that stayed. And copies that it
     /// wrote together were from different commits before, so another one of them can win. Returns whether that can be
-    /// told: not from files with deletes.
+    /// told: not from files with deletes, or of too many series.
     async fn add_rewritten(&self, rewrite: &Rewrite, changes: &mut Changes) -> Result<bool> {
         let Rewrite { own, stayed } = rewrite;
         if own.iter().any(|f| f.data_file.content_type() != DataContentType::Data) {
             return Ok(false);
         }
-        let rows: u64 = own.iter().map(|f| f.data_file.record_count()).sum();
-        let times = i64::try_from(rows.div_ceil(MAX_SUMS).max(1)).unwrap_or(i64::MAX);
-        let width = changes.width().saturating_mul(times);
         let (removed, added): (Vec<_>, Vec<_>) = own.iter().cloned().partition(|f| f.status == ManifestStatus::Deleted);
         let mut readings = Readings::new(added.iter().map(|f| f.data_file.record_count()).sum());
-        let mut summed = Summed { changes, width, sums: Sums::new() };
-        self.sum(removed, Side::Removed, &mut summed).await?;
+        let mut sums = Sums::new(changes.width());
         let dedup = self.raw.contract().dedup;
-        self.sum(added.clone(), Side::Added(dedup.then_some(&mut readings)), &mut summed).await?;
-        let sums = summed.sums;
+        if !self.sum(removed, Side::Removed, changes, &mut sums).await?
+            || !self.sum(added.clone(), Side::Added(dedup.then_some(&mut readings)), changes, &mut sums).await?
+        {
+            return Ok(false);
+        }
         let mut can_tie = changes.none()?;
         if dedup {
             self.add_copies(added, readings, &mut can_tie).await?;
             let files = stayed.iter().filter(|f| own.iter().any(|of| self.can_tie(f, of))).cloned().collect();
             self.add_rows(files, &mut can_tie).await?;
         }
-        changes.add_differing(&sums, width, &can_tie);
+        sums.add_differing(changes, &can_tie);
         changes.add_everywhere(can_tie.everywhere());
         Ok(true)
     }
@@ -361,12 +353,13 @@ impl Finder<'_> {
         contract.series_key.iter().chain(&contract.ingest_time_column).map(String::as_str).collect()
     }
 
-    async fn sum(&self, files: Vec<LiveEntry>, mut side: Side<'_>, to: &mut Summed<'_>) -> Result<()> {
+    /// Adds the rows of `files` to `sums`, by the series of `changes`. Returns whether there is room for them.
+    async fn sum(&self, files: Vec<LiveEntry>, mut side: Side<'_>, changes: &Changes, sums: &mut Sums) -> Result<bool> {
         if files.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
-        let time = to.changes.keys().count();
-        let keys: Vec<&str> = to.changes.keys().collect();
+        let keys: Vec<&str> = changes.keys().collect();
+        let time = keys.len();
         let of = self.raw.clone().without_check().with_files(Arc::new(files));
         let inserted = self.raw.contract().ingest_time_column.iter();
         let mut columns: Vec<&str> = self.search.values.iter().chain(inserted).map(String::as_str).collect();
@@ -379,12 +372,14 @@ impl Finder<'_> {
             let rows = rows?;
             let columns = rows.columns();
             let hashed = hashes(&columns[..summed])?;
-            to.changes.sum(&columns[..=time], &hashed, matches!(side, Side::Removed), to.width, &mut to.sums)?;
+            if !sums.add(changes, &columns[..=time], &hashed, matches!(side, Side::Removed))? {
+                return Ok(false);
+            }
             if let Side::Added(Some(readings)) = &mut side {
                 readings.add(&reading_hashes(columns[time..=time].iter().chain(&columns[summed..]))?);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Whether two files can have copies of a reading that only the order of their commits tells apart.

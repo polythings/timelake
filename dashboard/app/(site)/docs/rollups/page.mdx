@@ -122,7 +122,7 @@ Two settings of the rollup say how:
 
 - **`rollup_refresh_by`** is what a refresh computes again.
   - `auto` (the default): the series that changed, in the buckets in which they did. If at least a quarter of the rows in a bucket are new, or a quarter of its series changed, all of it is computed: finding out which ones costs more than it saves then. The same goes for rows that another program deleted from large files.
-  - `series`: always only the series that changed. It writes the fewest rows, and takes longer if most series changed.
+  - `series`: only the series that changed, however many did. It writes the fewest rows, and takes longer if most series changed. Whole buckets are still computed if Timelake can't tell which series changed, or if there are too many to keep in memory.
   - `time`: all series, in all buckets from the oldest to the newest row of each new file. This is what Timelake 0.7.0 does. One late reading in a file then computes hours of all series again.
 - **`rollup_skip_equal_rows`** (off by default) reads the stored rows of what a refresh computed, and writes only those that differ. This makes a refresh longer. It pays if many readings arrive more than once, since their buckets are then mostly what they were.
 

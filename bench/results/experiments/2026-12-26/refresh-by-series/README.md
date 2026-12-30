@@ -46,5 +46,7 @@ code. It failed 13 of the rollup tests, so these numbers compare ideas. They don
   they were appended, before compactions. `ingested`: rows with a later insertion time than the last refresh. `record`:
   as if each commit had kept a list of its series and buckets. `pairs` is `lineage` without a limit from which whole
   buckets are computed. `+diff` writes only rows that differ from the stored ones.
-- Columns: seconds, rows computed, rows written, KB read and written, requests, the peak of memory in MB, and whether the
-  rollup had the right rows (`-`: not checked; `NO` in some, where the last digits of sums differ).
+- Columns: seconds, rows computed, rows written, KB read and written, requests, the peak of memory in MB, and `right`:
+  whether the number of the rollup's rows and the sums over them are what the readings give, some of them weighted by
+  device and bucket (`-`: not checked; `NO` in some, where the last digits of sums differ). That doesn't check each row:
+  the random histories in the tests do.
