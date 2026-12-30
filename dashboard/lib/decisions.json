@@ -498,7 +498,7 @@
     "slug": "0047-open-reads",
     "title": "A lake has at most 64 reads of data open at the same time",
     "status": "accepted",
-    "supersededBy": 71,
+    "supersededBy": 77,
     "decided": "2026-12-26",
     "confidence": "medium",
     "rawData": "all",
@@ -611,8 +611,8 @@
     "issues": [636]
   },
   {
-    "number": 71,
-    "slug": "0071-open-reads-again",
+    "number": 77,
+    "slug": "0077-open-reads-again",
     "title": "The limit of 64 open reads stays, though most of the 5 s it saved came after the answer",
     "status": "accepted",
     "supersededBy": null,

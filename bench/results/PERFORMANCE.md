@@ -12,7 +12,7 @@ took 0.81 s instead of 5.24.
 
 **Corrected on 2026-12-30:** these are times until the process had ended, not until the answer. Measured again, the answer to the sum
 takes 0.77 s instead of 1.09, and the export 0.58 instead of 0.81. The rest of the 5 s was the process waiting for lost
-look-ups after its answer ([record 71](../../spec/decisions/0071-open-reads-again.md)).
+look-ups after its answer ([record 77](../../spec/decisions/0077-open-reads-again.md)).
 
 A separate limit on footers and a share of the block cache for each scan were measured and left
 out. [Record 47](../../spec/decisions/0047-open-reads.md) has the setup, all the numbers, and the reasons.

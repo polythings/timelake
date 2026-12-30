@@ -2,7 +2,7 @@
 
 ## Is it the answer that takes 5 seconds, or the end of the process? (#708, #713)
 
-The setup and the conclusions are in [record 71](../../../../spec/decisions/0071-open-reads-again.md). The files are in
+The setup and the conclusions are in [record 77](../../../../spec/decisions/0077-open-reads-again.md). The files are in
 [`runs/process-end`](runs/process-end).
 
 - `times.txt`: the sha256 of both builds, and 20 runs of a sum and of an export with each. "Before" has no limit on open reads, "after" has 64. "Datagrams

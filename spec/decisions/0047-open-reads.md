@@ -7,12 +7,12 @@ confidence: medium
 raw-data: all
 specs: [22]
 issues: [636, 671, 713]
-superseded-by: 71
+superseded-by: 77
 ---
 
 # 47. A lake has at most 64 reads of data open at the same time
 
-**Superseded by [71](0071-open-reads-again.md), was accepted** · decided 2026-12-26 · confidence: medium · raw data: in the repository · specs: [22](../0022-block-cache.md)
+**Superseded by [77](0077-open-reads-again.md), was accepted** · decided 2026-12-26 · confidence: medium · raw data: in the repository · specs: [22](../0022-block-cache.md)
 
 ## Question
 

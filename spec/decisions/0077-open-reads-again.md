@@ -1,5 +1,5 @@
 ---
-number: 71
+number: 77
 title: The limit of 64 open reads stays, though most of the 5 s it saved came after the answer
 status: accepted
 decided: 2026-12-30
@@ -9,7 +9,7 @@ specs: [22]
 issues: [671, 708, 713]
 ---
 
-# 71. The limit of 64 open reads stays, though most of the 5 s it saved came after the answer
+# 77. The limit of 64 open reads stays, though most of the 5 s it saved came after the answer
 
 **Accepted** · decided 2026-12-30 · confidence: high · raw data: in the repository · specs: [22](../0022-block-cache.md)
 
