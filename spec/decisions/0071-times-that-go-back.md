@@ -40,18 +40,19 @@ For a table that has such a version already:
 
 For a clock that is ahead:
 
-- **Nothing notices it, for now.** Later versions get its time, until the other clocks have caught up.
+- **Nothing notices it, for now.** Later versions get times just after it, until the other clocks have caught up.
 - **The writer compares its clock with the store's**, by the `Date` header, and dates its version by that. It takes no
   request more. This is planned as the next change (#744). Not measured.
 - **The first change with a clock that is right sets the time back.** Other engines refuse the table then.
 
 ## Measurements
 
-**Setup:** Timelake 0.7.0 (the released program), main at b81a6ad56, and main with this change (411ad3322, debug builds), on tables on
-local disk with four appends of a row. The table's last change was given a time two minutes ahead of the machine's clock,
-as if another machine had made it: once a change of a setting, and once an append. Each build then changed the table, and
-each engine counted its rows from the newest metadata file: PyIceberg 0.12.0, DuckDB 2.0.1, and Spark 4.1.4 with Iceberg
-for Java 1.12.0. One run on an EC2 machine with Linux, 2026-12-26. There is no timing in it.
+**Setup:** Timelake 0.7.0 (the released program), main at b81a6ad56, and main with this change (237a9e7bd on its branch,
+debug builds), on tables on local disk with four appends of a row. The table's last change was given a time two minutes
+ahead of the machine's clock, as if another machine had made it: once a change of a setting, and once an append. Each
+build then changed the table, and each engine counted its rows from the newest metadata file: PyIceberg 0.12.0, DuckDB
+2.0.1, and Spark 4.1.4 with Iceberg for Java 1.12.0. One run on an EC2 machine with Linux, 2026-12-30. There is no
+timing in it.
 
 What the change did, and who could read the table then:
 
@@ -66,8 +67,8 @@ What the change did, and who could read the table then:
   had one time, and Spark counted 4 rows as of that time, not 5. In Iceberg for Java 1.12.0,
   [`SnapshotUtil.nullableSnapshotIdAsOfTime`](https://github.com/apache/iceberg/blob/apache-iceberg-1.12.0/core/src/main/java/org/apache/iceberg/util/SnapshotUtil.java)
   takes a later entry of the log only if its time is later, too. So a query as of any time until the next change that is
-  later wouldn't find the row either. PyIceberg takes the last of them.
-  With the millisecond, Spark finds the row (RUNS).
+  later wouldn't find the row either. PyIceberg takes the last of them. With the millisecond, Spark finds the right rows
+  for the time of every snapshot, in all runs.
 - **Repair:** each of the five changes with this build, on the table that `alter` of 0.7.0 or of main had left, made one
   that all read, Timelake 0.7.0 and Spark among them, with the right number of rows. Spark also counted the right rows for
   each snapshot that was left, by its id.
