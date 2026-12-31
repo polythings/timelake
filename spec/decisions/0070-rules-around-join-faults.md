@@ -83,8 +83,14 @@ Plain DataFusion, without Timelake, over the same rows as Parquet:
 **Raw results:** [`joins.md`](../../bench/results/experiments/2026-12-26/joins.md).
 
 **To repeat it:** `cargo test -p timelake --test joins` with a higher `SEEDS`, and
-[`second-set.py.txt`](../../bench/results/experiments/2026-12-26/runs/joins/second-set.py.txt) as `python second-set.py rules 0 20000` in the root of
-the repository. A debug build refuses a few of the queries as too deep, 3934 fails with an internal error (#748), and 2219 is wrong until #747 is fixed.
+[`second-set.py.txt`](../../bench/results/experiments/2026-12-26/runs/joins/second-set.py.txt), in the root of the repository and with `timelake`,
+`duckdb`, `pyarrow`, and `pytest` installed (`uv sync`):
+
+```bash
+python bench/results/experiments/2026-12-26/runs/joins/second-set.py.txt rules 0 20000
+```
+
+A debug build refuses a few of the queries as too deep, 3934 fails with an internal error (#748), and 2219 is wrong until #747 is fixed.
 With a higher `QUERIES`, `test_joins.py` stops at the first query that fails.
 
 ## Decision

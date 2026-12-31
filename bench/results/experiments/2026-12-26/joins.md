@@ -4,9 +4,9 @@
 
 **The answer:** 119 of 4,000 random joins were wrong without the rules, and none with them. Against DuckDB, 58 of 5,993
 queries were wrong without them, and none with their first version. With the rules as they are, one of 19,972 other
-queries was, from another fault (#747). Planning takes at most 2% longer. Of seven
-queries over 5 million rows, one got slower, from 26.1 to 31.7 ms: a filter on a name that several columns have is no
-longer given to its scan
+queries was, from another fault (#747). Comparing medians of three rounds, planning takes at most 2% longer (single
+rounds: up to 3.7%). Of seven queries over 5 million rows, one got slower, from 26.1 to 31.7 ms: a filter on a name that
+several columns have is no longer given to its scan
 ([decision 70](../../../../spec/decisions/0070-rules-around-join-faults.md)).
 
 **Method:** main at e81aa0588 with DataFusion 55.3.0, and the rules in versions, on an Arm EC2 machine. Tables of 6 to 24 rows with few
@@ -45,8 +45,14 @@ failed with an internal error (#748), and some return over 20,000 rows. About 43
 - The third (2219) is another fault, #747.
 - The second set is `crates/timelake-py/tests/test_joins.py`, whose first 300 queries run in CI. The first set comes from
   [`first-set.py.txt`](runs/joins/first-set.py.txt).
-- **To repeat the second set:** [`second-set.py.txt`](runs/joins/second-set.py.txt) runs the queries of that test, as `python second-set.py NAME
-  FIRST COUNT [option=value …]` in the root of the repository, in an environment with the `timelake` package, `duckdb`, and `pyarrow`. It counts queries that
+- **To repeat the second set:** [`second-set.py.txt`](runs/joins/second-set.py.txt) runs the queries of that test. In the root of the repository, in an
+  environment with the `timelake` package, `duckdb`, `pyarrow`, and `pytest` (`uv sync` makes one in `.venv`):
+
+  ```bash
+  python bench/results/experiments/2026-12-26/runs/joins/second-set.py.txt rules 0 20000
+  ```
+
+  The arguments are a name for the output, the first seed, the number of seeds, and settings as `option=value`. It counts queries that
   fail or return over 20,000 rows, and goes on.
 
 ## Timelake 0.7.0
