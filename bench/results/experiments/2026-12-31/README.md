@@ -9,6 +9,10 @@ c8gd.2xlarge (8 cores, 16 GB) that did nothing else, with its local disk. `setup
 git tree of `crates/` that it was made from. If nothing else is said, there are 1,000 series with a reading every 10
 seconds for 7 days (60 million rows), and the rollup is hourly (168,000 buckets).
 
+Three corrections of rare cases came after that build: the bin of a tiny negative value beside a huge one, the mean of a
+range beside huge values, and groups of fewer than 5 rows. On an m8gd.8xlarge, charts of groups took as long with them as
+without (147 and 144 ms for 1,000 series, 34 ms for 100).
+
 ## Size
 
 One run.
@@ -154,10 +158,16 @@ Mean and worst error of 20 runs, in points of the share of the values. One hour 
 | counts of about 4 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 0.17 / 0.45 | 0.00 / 0.00 |
 | 1% spikes | 0.02 / 0.06 | 0.02 / 0.10 | 0.05 / 0.16 | 0.09 / 0.49 | 0.03 / 0.09 | 0.03 / 0.09 | 0.08 / 0.97 |
 
+## Groups
+
+Wrong numbers of groups for the 28 shapes, with 30 to 3,600 rows: `groups.txt`, from the build with those corrections. Of
+40 buckets with 60 rows of three speeds and off, the build before found a group too many in one, and now in none. All
+others are the same.
+
 Runs: `runs/distributions/`.
 
 ## To repeat it
 
-`uv run python bench/scripts/distributions.py MODE`, with `errors`, `rollup`, `hours`, `density`, and `refresh`. It needs a
+`uv run python bench/scripts/distributions.py MODE`, with `errors`, `rollup`, `hours`, `density`, `refresh`, and `groups`. It needs a
 release build of the Python package, and Linux for the peak of the memory. For the rows at once, change
 `DISTRIBUTIONS_AT_ONCE` in `crates/timelake/src/rollup.rs`.

@@ -285,3 +285,61 @@ fn too_many_groups_are_no_answer() {
     assert_eq!(powers(32), None);
     assert_eq!(powers(8).unwrap().len(), 8);
 }
+
+/// A value that is divided to -0 by the width of the bins is still below 0.
+#[test]
+fn a_small_negative_value_beside_a_large_one() {
+    let values: Vec<f64> = [-1e-290].into_iter().chain((1..=128).map(f64::from)).collect();
+    let whole = bins(values.iter().copied().chain([f64::MAX])).settled();
+    for at in [1, 64, 129] {
+        let mut parts = bins(values[..at].iter().copied()).settled();
+        parts.merge(&bins(values[at..].iter().copied()).settled());
+        parts = parts.settled();
+        parts.merge(&bins([f64::MAX]));
+        assert_eq!(parts.settled(), whole, "{at}");
+    }
+    assert!(Shape::of(&whole).quantile(0.0).unwrap() < 0.0);
+}
+
+/// Large values don't change what is said of others.
+#[test]
+fn a_range_without_the_large_values() {
+    let two = Shape::of(&bins([1e-200, 1e308]));
+    assert_eq!(two.range(0.0, 2.0).unwrap().mean, 1e-200);
+    let ordinary = (0..200).map(|i| f64::from(i % 10 + 1));
+    let found = Shape::of(&bins(ordinary.chain([f64::MAX; 20]))).groups(120.0).unwrap();
+    assert_eq!(found.len(), 2);
+    assert!((found[0].stddev - 8.25_f64.sqrt()).abs() < 1e-9, "{found:?}");
+}
+
+/// Values that vary have at least 5 rows in each group, also if valleys and gaps together cut out fewer.
+#[test]
+fn no_group_has_too_few_rows() {
+    let least = |values: &[f64]| {
+        let distinct = values.iter().map(|v| v.to_bits()).collect::<std::collections::HashSet<_>>().len();
+        let found = Shape::of(&bins(values.iter().copied())).groups(1.0).unwrap_or_default();
+        #[expect(clippy::cast_precision_loss, reason = "a small number")]
+        let rows = values.len() as f64;
+        // A few fixed levels can have 3.
+        (distinct > 8).then(|| found.iter().map(|g| g.share * rows).fold(f64::INFINITY, f64::min))
+    };
+    let example = [
+        14.45, 14.5, 15.2, 15.22, 15.4, 15.5, 15.7, 15.83, 15.95, 70.65, 70.65, 70.89, 71.2, 71.27, 71.3, 71.4, 71.4,
+        71.9, 72.03, 72.13, 72.2, 72.3, 72.61, 72.78, 73.2, 73.38, 73.53, 73.53, 73.59, 73.66, 73.9, 73.97, 73.97,
+        81.06, 81.49, 82.14, 82.18, 82.21, 82.69, 83.3, 83.4, 83.6, 92.2, 92.2, 92.2, 92.2, 92.2, 92.25, 92.28, 92.28,
+        92.3, 92.3, 92.3, 92.3, 92.31, 92.31, 92.32, 92.32, 92.33, 92.36, 92.4,
+    ];
+    let counts: Vec<f64> = groups(example).unwrap().iter().map(|group| (group.1 * 61.0).round()).collect();
+    assert_eq!(counts, [9.0, 24.0, 9.0, 19.0]);
+    let mut r = Random(61);
+    for case in 0..20_000 {
+        let levels: Vec<(f64, f64)> = (0..=r.below(5)).map(|_| (100.0 * r.even(), 2.0 * r.even())).collect();
+        let values: Vec<f64> = (0..12 + r.below(139))
+            .map(|_| {
+                let (mean, stddev) = levels[r.below(levels.len())];
+                r.normal(mean, stddev)
+            })
+            .collect();
+        assert!(least(&values).is_none_or(|rows| rows > 4.999), "case {case}: {values:?}");
+    }
+}

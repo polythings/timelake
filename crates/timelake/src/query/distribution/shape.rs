@@ -106,24 +106,13 @@ impl Shape {
 
     /// The values above `low` and up to `high`, if there are any.
     pub(super) fn range(&self, low: f64, high: f64) -> Option<Group> {
+        let kept: Vec<Part> =
+            self.parts.iter().map(|part| part.cut(low, high)).filter(|part| part.weight > 0.0).collect();
+        let (from, to) = (kept.first()?.low, kept.last()?.high);
         // Of large values, neither the sum nor a square may become infinite. A power of two changes no digit.
-        let largest = self.parts.iter().fold(0.0_f64, |largest, part| largest.max(part.low.abs()).max(part.high.abs()));
-        let scale = if largest > 1e140 { 2.0_f64.powi(-600) } else { 1.0 };
-        let (mut weight, mut sum, mut from, mut to) = (0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY);
-        let mut kept = vec![];
-        for part in &self.parts {
-            let part = part.cut(low, high);
-            if part.weight > 0.0 {
-                weight += part.weight;
-                sum += part.weight * (part.middle() * scale);
-                (from, to) = (from.min(part.low), to.max(part.high));
-                kept.push(part);
-            }
-        }
-        if weight <= 0.0 {
-            return None;
-        }
-        let mean = sum / weight;
+        let scale = if from.abs().max(to.abs()) > 1e140 { 2.0_f64.powi(-600) } else { 1.0 };
+        let weight: f64 = kept.iter().map(|part| part.weight).sum();
+        let mean = kept.iter().map(|part| part.weight * (part.middle() * scale)).sum::<f64>() / weight;
         // The values of a bin are spread over it.
         let spread =
             |part: &Part| (part.middle() * scale - mean).powi(2) + ((part.high - part.low) * scale).powi(2) / 12.0;
@@ -137,17 +126,16 @@ impl Shape {
     pub(super) fn groups(&self, enough: f64) -> Option<Vec<Group>> {
         let few = self.parts.len() <= MOST_GROUPS && self.parts.iter().all(|part| part.low >= part.high);
         let step = if few { 0.0 } else { self.usual_step() };
-        let mut cuts = if few && self.parts.iter().all(|part| self.is_group(part.rows, part.weight, LEVEL_ROWS)) {
+        let cuts = if few && self.parts.iter().all(|part| self.is_group(part.rows, part.weight, LEVEL_ROWS)) {
             // A few fixed levels.
             self.parts.windows(2).map(|pair| f64::midpoint(pair[0].high, pair[1].low)).collect()
         } else {
             let mut cuts = self.valleys(step);
             self.gaps(0, self.parts.len(), step, &mut cuts);
-            cuts
+            cuts.sort_unstable_by(f64::total_cmp);
+            // A valley and a gap can be the same, or leave next to nothing between them.
+            self.with_enough(cuts)
         };
-        cuts.sort_unstable_by(f64::total_cmp);
-        // A valley and a gap can be the same, or leave next to nothing between them.
-        let cuts = self.with_enough(&cuts);
         if cuts.len() >= MOST_GROUPS
             || self.parts.is_empty()
             || cuts.is_empty() && (self.total().rows < enough || self.few_apart(step))
@@ -272,26 +260,37 @@ impl Shape {
                 Some(_) => {}
             }
         }
-        self.with_enough(&cuts)
+        self.with_enough(cuts)
     }
 
-    /// The `cuts` that leave enough rows for a group on both sides.
-    fn with_enough(&self, cuts: &[f64]) -> Vec<f64> {
-        let mut kept: Vec<f64> = vec![];
-        let mut before = Sum::default();
-        // A level can have fewer rows than other groups.
-        let is_group = |from: Sum, to: Sum| self.is_group(to.rows - from.rows, to.weight - from.weight, LEVEL_ROWS);
-        for &cut in cuts {
-            let sum = self.up_to(cut);
-            if is_group(before, sum) {
-                kept.push(cut);
-                before = sum;
-            }
+    /// The `cuts`, which are in order, without those that leave too few rows for a group on a side. Of the two beside such
+    /// a group, the one in the narrower gap goes.
+    fn with_enough(&self, mut cuts: Vec<f64>) -> Vec<f64> {
+        loop {
+            let sums: Vec<Sum> = [Sum::default()]
+                .into_iter()
+                .chain(cuts.iter().map(|&cut| self.up_to(cut)))
+                .chain([self.total()])
+                .collect();
+            let is_group = |i: usize| {
+                self.is_group(sums[i + 1].rows - sums[i].rows, sums[i + 1].weight - sums[i].weight, LEAST_ROWS)
+            };
+            let beside_few = (0..cuts.len()).filter(|&i| !is_group(i) || !is_group(i + 1));
+            let Some(narrowest) = beside_few.min_by(|&a, &b| self.gap_at(cuts[a]).total_cmp(&self.gap_at(cuts[b])))
+            else {
+                return cuts;
+            };
+            cuts.remove(narrowest);
         }
-        if !is_group(before, self.total()) {
-            kept.pop();
+    }
+
+    /// How far the parts on both sides of `cut` are apart: 0 if it is within one.
+    fn gap_at(&self, cut: f64) -> f64 {
+        let at = self.parts.partition_point(|part| part.high <= cut);
+        match (at.checked_sub(1).and_then(|before| self.parts.get(before)), self.parts.get(at)) {
+            (Some(before), Some(after)) => (after.low - before.high).max(0.0),
+            _ => 0.0,
         }
-        kept
     }
 }
 

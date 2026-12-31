@@ -105,7 +105,9 @@ impl Bins {
         let mut exponent = power(largest) - PRECISION.cast_signed() - 1;
         exponent = self.exponent.map_or(exponent, |e| e.max(exponent));
         #[expect(clippy::cast_possible_truncation, reason = "a whole number below 2^33")]
-        let number = |start: f64| (start / width(exponent)).floor() as i64;
+        let whole = |start: f64| (start / width(exponent)).floor() as i64;
+        // A negative value can be so small beside the width that it is divided to -0, but its bin is still that below 0.
+        let number = |start: f64| if start < 0.0 { whole(start).min(-1) } else { whole(start) };
         let mut bins: Vec<Numbered> = self.rest.iter().map(|bin| (number(bin.start), bin.rows, bin.weight)).collect();
         loop {
             bins.dedup_by(|next, bin| {
