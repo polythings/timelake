@@ -282,7 +282,7 @@
     "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A caching layer under every read: immutable objects (data files, manifests, index files) in 1 MiB blocks, in memory and optionally on local disk shared by processes, with a read's missing blocks fetched together in GETs of at most 1 MiB. Repeat queries on S3 run at local speed.",
     "related": [3, 7, 21, 23],
-    "issues": [42, 71, 85, 88, 278, 469, 636, 671, 713],
+    "issues": [42, 71, 85, 88, 278, 469, 636, 671, 708, 713],
     "milestones": ["fast-first-queries"]
   },
   {
@@ -291,7 +291,7 @@
     "title": "Filter pushdown",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-12-24",
+    "updated": "2026-12-30",
     "versions": ["0.7.0", "unreleased"],
     "summary": "Late materialization: the reader applies filters while decoding Parquet and decodes the other columns only for rows that pass. It helps on local disk and costs a round trip per row group on object storage, so the default turns it on for local files only.",
     "related": [21, 22],
@@ -343,11 +343,11 @@
     "title": "Materialized rollups",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-12-26",
+    "updated": "2026-12-31",
     "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A rollup is a Timelake table of aggregates per time bucket, defined in SQL, refreshed incrementally from the raw table's changed buckets, and used automatically by the reader with exact answers. Coarser queries and fewer keys are answered by re-aggregating a rollup, and wider rollups are computed from narrower ones.",
     "related": [12, 28, 30, 31],
-    "issues": [15, 136, 616, 638],
+    "issues": [15, 136, 616, 638, 763],
     "milestones": ["time-series-sql", "millions-of-series"]
   },
   {

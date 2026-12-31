@@ -1,0 +1,30 @@
+=== with seeds 0 to 5999 duckdb 2.0.1
+compared 5993 with rows 2594 wrong 0 too few 0
+shapes {'SEMI': 2226, 'ANTI': 2291, 'FULL': 2308, 'RIGHT': 2212, 'LEFT JOIN': 3603, 'USING': 3025, 'WITH': 2972, 'IN (': 5481, 'NOT IN': 1213, 'EXISTS': 2099, 'DISTINCT FROM': 3379, 'GROUP': 4339}
+  skipped 4 Timelake: the plan of the query is at least 103 levels deep, more than timelake.max_query_depth, 100. Each operator of a chain such as a + b + c is a  [715, 724, 4625]
+  skipped 1 Timelake: the plan of the query is at least 101 levels deep, more than timelake.max_query_depth, 100. Each operator of a chain such as a + b + c is a  [3927]
+  skipped 1 Timelake: the plan of the query is at least 112 levels deep, more than timelake.max_query_depth, 100. Each operator of a chain such as a + b + c is a  [5032]
+  skipped 1 Timelake: the plan of the query is at least 109 levels deep, more than timelake.max_query_depth, 100. Each operator of a chain such as a + b + c is a  [5441]
+=== off seeds 0 to 2999 duckdb 2.0.1
+compared 2998 with rows 1275 wrong 0 too few 0
+shapes {'SEMI': 1112, 'ANTI': 1168, 'FULL': 1133, 'RIGHT': 1115, 'LEFT JOIN': 1801, 'USING': 1524, 'WITH': 1473, 'IN (': 2753, 'NOT IN': 578, 'EXISTS': 1070, 'DISTINCT FROM': 1707, 'GROUP': 2188}
+  skipped 2 Timelake: the plan of the query is at least 103 levels deep, more than timelake.max_query_depth, 100. Each operator of a chain such as a + b + c is a  [715, 724]
+=== without seeds 0 to 5999 duckdb 2.0.1
+compared 5993 with rows 2594 wrong 58 too few 15
+shapes {'SEMI': 2226, 'ANTI': 2291, 'FULL': 2308, 'RIGHT': 2212, 'LEFT JOIN': 3603, 'USING': 3025, 'WITH': 2972, 'IN (': 5481, 'NOT IN': 1213, 'EXISTS': 2099, 'DISTINCT FROM': 3379, 'GROUP': 4339}
+  skipped 4 Timelake: the plan of the query is at least 103 levels deep, more than timelake.max_query_depth, 100. Each operator of a chain such as a + b + c is a  [715, 724, 4625]
+  skipped 1 Timelake: the plan of the query is at least 101 levels deep, more than timelake.max_query_depth, 100. Each operator of a chain such as a + b + c is a  [3927]
+  skipped 1 Timelake: the plan of the query is at least 112 levels deep, more than timelake.max_query_depth, 100. Each operator of a chain such as a + b + c is a  [5032]
+  skipped 1 Timelake: the plan of the query is at least 109 levels deep, more than timelake.max_query_depth, 100. Each operator of a chain such as a + b + c is a  [5441]
+  wrong 697 2 3 SELECT a1.v AS g, count(*) AS n, sum(a3.id) AS s FROM (x.t1 a1 JOIN (x.t0 a2 JOIN x.t3 a3 USING (v)) ON (a2.k IS NOT DISTINCT FROM a1.v)) GROUP BY a1.v
+  wrong 1596 8 20 SELECT a1.id AS o0, a1.k AS o1, a1.v AS o2, a2.id AS o3, a2.k AS o4, a2.v AS o5 FROM ((x.t1 a1 JOIN x.t0 a2 ON (a2.k = a1.k)) LEFT SEMI JOIN x.t2 a3 ON (a3.v = a2.id))
+  wrong 3438 4 1 SELECT a1.id AS o0, a1.k AS o1, a1.v AS o2, a2.id AS o3, a2.k AS o4, a2.v AS o5 FROM (x.t1 a1 RIGHT JOIN x.t3 a2 USING (k)) WHERE (a1.id IS NOT DISTINCT FROM (a2.id + a2.v))
+  wrong 3948 0 1 SELECT a1.id AS o0, a1.k AS o1, a1.v AS o2, a2.id AS o3, a2.k AS o4, a2.v AS o5, a3.id AS o6, a3.k AS o7, a3.v AS o8 FROM (x.t1 a1 JOIN (x.t0 a2 LEFT JOIN x.t3 a3 USING (id)) ON ((a2.v + a3.k) = a1.id) AND (a3.id = a1.id))
+  wrong 2174 48 1 SELECT a1.id AS o0, a1.k AS o1, a1.v AS o2, a2.id AS o3, a2.k AS o4, a2.v AS o5, a3.id AS o6, a3.k AS o7, a3.v AS o8 FROM (x.t3 a1 JOIN (x.t3 a2 JOIN x.t3 a3 ON (a3.v = a2.v)) ON ((a2.k + a3.v) = a1.id) AND (a1.id = (a3.v + a2.id)))
+  wrong 1637 4 3 SELECT a1.v AS g, count(*) AS n, sum(a1.v) AS s FROM (x.t3 a1 LEFT JOIN (x.t0 a2 JOIN x.t1 a3 ON (a2.k IS NOT DISTINCT FROM a3.v)) ON (a1.k = a3.v) AND (a1.k = a2.k)) WHERE (coalesce(a1.id, 3) < 5) AND (coalesce(a2.v, 3) < 5) GROUP BY a1.v
+  wrong 1198 3 0 SELECT a1.id AS o0, a1.k AS o1, a1.v AS o2, a2.id AS o3, a2.k AS o4, a2.v AS o5, a3.id AS o6, a3.k AS o7, a3.v AS o8 FROM (x.t1 a1 JOIN (x.t1 a2 JOIN x.t3 a3 ON (a2.v = (a3.v + a3.k))) ON (a2.id IS NOT DISTINCT FROM a1.k) AND (a1.id < a3.id))
+  wrong 5638 46 40 SELECT a1.id AS o0, a1.k AS o1, a1.v AS o2, a2.id AS o3, a2.k AS o4, a2.v AS o5, a3.id AS o6, a3.k AS o7, a3.v AS o8 FROM ((x.t0 a1 JOIN x.t2 a2 ON (a1.v IS NOT DISTINCT FROM a2.v) AND (a1.v = a2.v)) JOIN x.t1 a3 ON (a2.v IS NOT DISTINCT FROM (a3.v + a3.v)))
+  wrong 5020 403 424 SELECT a1.id AS o0, a1.k AS o1, a1.v AS o2, a2.id AS o3, a2.k AS o4, a2.v AS o5, a3.id AS o6, a3.k AS o7, a3.v AS o8, a4.id AS o9, a4.k AS o10, a4.v AS o11 FROM ((x.t2 a1 JOIN x.t2 a2 USING (k)) JOIN (x.t1 a3 JOIN x.t2 a4 USING (v)) ON (a2.k = a3.v)) WHERE EXISTS (SELECT 1 FROM x.t2 a5 WHERE a5.v = a2.v)
+  wrong 3992 3 3 SELECT a1.id AS o0, a1.k AS o1, a1.v AS o2, a4.id AS o3, a4.k AS o4, a4.v AS o5, a5.id AS o6, a5.k AS o7, a5.v AS o8 FROM ((SELECT a2.v AS id, max(a3.k) AS k, count(*) AS v FROM (x.t1 a2 JOIN x.t0 a3 USING (v)) GROUP BY a2.v) a1 LEFT JOIN (x.t1 a4 JOIN x.t0 a5 ON (a4.id = a5.id)) ON ((a4.id + a5.k) = a1.k))
+  wrong 1150 25 1 SELECT a1.id AS o0, a1.k AS o1, a1.v AS o2, a4.id AS o3, a4.k AS o4, a4.v AS o5, a5.id AS o6, a5.k AS o7, a5.v AS o8 FROM ((SELECT a2.k AS id, max(a2.id) AS k, count(*) AS v FROM x.t1 a2 WHERE (coalesce(a2.v, 3) < 5) GROUP BY a2.k) a1 JOIN (x.t3 a4 JOIN x.t2 a5 ON (a5.v = a4.v) AND (a5.id = a4.id)) ON ((a4.k + a5.id) = a1.v))
+  wrong 2019 18 0 WITH c0 AS (SELECT (a1.v + a1.id) AS id, a1.v AS k, (a1.k + a1.k) AS v FROM x.t3 a1) SELECT a2.id AS o0, a2.k AS o1, a2.v AS o2, a3.id AS o3, a3.k AS o4, a3.v AS o5, a4.id AS o6, a4.k AS o7, a4.v AS o8 FROM (c0 a2 JOIN (c0 a3 JOIN x.t0 a4 USING (v)) ON ((a4.k + a3.id) = a2.v)) WHERE EXISTS (SELECT 1 FROM x.t2 a5 WHERE a5.v = a4.id) AND (a4.v IS NOT NULL)

@@ -3,15 +3,15 @@ number: 27
 title: Materialized rollups
 area: Reading
 status: done
-updated: 2026-12-26
+updated: 2026-12-31
 versions: [0.5.0, 0.7.0, unreleased]
 related: [12, 28, 30, 31]
-issues: [15, 136, 616, 638]
+issues: [15, 136, 616, 638, 763]
 ---
 
 # 27. Materialized rollups
 
-**Done** · updated 2026-12-26 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
+**Done** · updated 2026-12-31 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 12](0012-late-data-and-dedup.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md)
 · decision records: [A rollup that another program rewrote is out of use until it is created again](decisions/0021-rollup-out-of-use.md), [New rows can land in objects before they are committed, off by default](decisions/0041-landing-objects.md), [A refresh computes only the series that changed](decisions/0049-refresh-by-series.md)
 
@@ -351,7 +351,14 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
       again, create the rollup again ([#575](https://github.com/polythings/timelake/issues/575): a way that keeps the
       buckets of other series). The same goes for a dropped day whose rows are all written again.
     - The same if it deleted whole files of the oldest partitions in a table without a last-value index, and newer files
-      of them stay, also if the snapshots or the record tell of it: a retention of 0.7.0 can have done that.
+      of them stay, also if the snapshots or the record tell of it: a retention of 0.7.0 can have done that. Corrections
+      of these partitions since the last refresh are lost for the rollup then, too.
+    - But that retention takes all files that its partitions have in the version it begins from, and fails if one of
+      them is gone by its commit. So if a delete says nothing of who made it, and files stay before the end of the
+      partitions it took files from, a refresh compares the versions back to the newest file that was deleted. If none
+      of them had exactly the deleted files there, another program made the delete, and its rows count as changed (#763).
+      If a snapshot in between has expired, the partitions count as dropped, as before. Only such a delete makes the
+      refresh read the lists of earlier versions.
   - **From an earlier release.** 0.7.0 and older refresh a rollup as if no row had been deleted. A rollup without field
     ids (see below) was written by one of them last, so the first refresh looks at all changes that the snapshots and
     the record tell of, not only at those after the last refresh. For commits from before the record it compares counts:
@@ -582,3 +589,5 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
   series, they could come from the wrong one.
 - 2026-12-26: a refresh computes only the series that changed, in the buckets in which they did (#638); settings
   `rollup-refresh-by` and `rollup-skip-equal-rows`.
+- 2026-12-31: a delete that doesn't say who made it only counts as a retention of 0.7.0 if that could have made it.
+  Before, corrections of earlier days were lost with it (#763).
