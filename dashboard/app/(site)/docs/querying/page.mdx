@@ -196,15 +196,16 @@ The result doesn’t depend on the order of the rows, or on how they are divided
 
 ### Percentiles: exact, estimated, and from a rollup
 
-| Call | Result | Read from |
+| Function | Result | Read from |
 |---|---|---|
-| `quantile(x, q)` | Exact, interpolated between two values | The raw rows |
-| `approx_quantile(x, q)` | An estimate by a t-digest, without a stated bound | The raw rows |
-| `distribution_quantile(distribution(x), q)` | A value of the data if there are up to 128 different ones, and otherwise off by less than a bin’s width | A rollup with `distribution(x)` where it is up to date, and otherwise the raw rows |
+| `quantile` | Exact, interpolated between two values | The raw rows |
+| `approx_quantile` | An estimate by a t-digest, without a stated bound | The raw rows |
+| `distribution_quantile` | A value of the data if there are up to 128 different ones, and otherwise off by less than a bin’s width | A rollup with `distribution(x)` where it is up to date, and otherwise the raw rows |
 
-The third one gives the same number from the rollup and from the raw rows. The other two are never answered from a
-distribution, since the result could be further off than theirs: with values over several orders of magnitude, by many
-percentiles. [`rollup-routing`](/docs/rollups#query-a-rollup) turns rollups off, for a table or a session.
+The third one, as `distribution_quantile(distribution(x), 0.95)`, gives the same number from the rollup and from the
+raw rows. The other two are never answered from a distribution, since the result could be further off than theirs:
+with values over several orders of magnitude, by many percentiles. [`rollup-routing`](/docs/rollups#query-a-rollup)
+turns rollups off, for a table or a session.
 
 ## First, last, and the value at a time
 
