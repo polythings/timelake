@@ -132,7 +132,7 @@ impl Lake {
         properties.remove(property::KEY_FIELD_IDS);
         let gone: Vec<String> =
             metadata.properties().keys().filter(|key| !properties.contains_key(*key)).cloned().collect();
-        let builder = times::next(&metadata, None);
+        let builder = times::unwritten(&metadata);
         let completed = with_key_ids(builder.set_properties(properties)?.remove_properties(&gone)?.build()?.metadata)?;
         for (key, given) in own {
             let ours = completed.properties().get(key);

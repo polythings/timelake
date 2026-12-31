@@ -772,7 +772,7 @@ pub(crate) async fn with_own_records(base: &Table, next: TableMetadata) -> Resul
     }
     let new: Vec<&SnapshotRef> = now.snapshots().filter(|s| before.snapshot_by_id(s.snapshot_id()).is_none()).collect();
     let rolled_back = rolled_back_with(base, &new, now.current_snapshot_id());
-    let mut builder = times::next(now, None).set_properties(rolled_back)?;
+    let mut builder = times::unwritten(now).set_properties(rolled_back)?;
     if let Some(from) = from.filter(|_| went_back) {
         builder = batch_ids::roll_back_state(base, builder, from)?;
     }
