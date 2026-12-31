@@ -229,6 +229,7 @@ impl TimelakeMetadata for Metadata {
             .filter_map(|s| {
                 Some(SnapshotRef {
                     id: s.snapshot_id,
+                    sequence_number: s.sequence_number,
                     timestamp_ms: s.timestamp_ms,
                     last_value_index: s.summary.get(summary::LAST_VALUE_INDEX).cloned(),
                     manifest_list: s.manifest_list?,
@@ -289,6 +290,8 @@ pub struct Column {
 pub struct SnapshotRef {
     /// Its id.
     pub id: i64,
+    /// Its sequence number (0 in format v1).
+    pub sequence_number: i64,
     /// When it was made (ms since the epoch).
     pub timestamp_ms: i64,
     /// Its manifest list.

@@ -114,9 +114,9 @@ impl TableMeta {
                 WriteError::invalid(format!("snapshot {id} has no manifest list, which this reader needs"))
             })?),
         };
-        let mut snapshots: Vec<SnapshotInfo> = all.iter().map(SnapshotInfo::from).collect();
-        snapshots.sort_by_key(|s| Reverse(s.timestamp_ms));
-        snapshots.truncate(LISTED_SNAPSHOTS);
+        let mut newest: Vec<_> = all.iter().collect();
+        newest.sort_by_key(|s| Reverse((s.sequence_number, s.timestamp_ms)));
+        let snapshots = newest.into_iter().take(LISTED_SNAPSHOTS).map(SnapshotInfo::from).collect();
         let columns = FileColumns::new(&metadata)?;
         let last_value_index = current.filter(|_| contract.index_counts()).and_then(|s| s.last_value_index.clone());
         Ok(Self {

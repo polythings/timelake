@@ -21,7 +21,7 @@ mod dropped_days;
 #[cfg(test)]
 mod histories;
 #[cfg(test)]
-mod meanwhile;
+pub(crate) mod meanwhile;
 mod plan;
 mod refilled;
 #[cfg(test)]

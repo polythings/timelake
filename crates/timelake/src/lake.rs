@@ -38,6 +38,7 @@ use crate::schema::{UTC, normalize_schema};
 use crate::settings::{self, Level};
 use crate::storage::{ETag, Listed, Storage};
 use crate::table::{FreshnessCheck, LiveEntry, Table, column_history};
+use crate::times;
 use crate::warehouse::Warehouse;
 use timelake_format::commit::{Dropped, Newest as NewestVersion, newest_version, same_table};
 use timelake_format::iceberg::{Status, inherit_sequence};
@@ -536,9 +537,10 @@ impl Lake {
 
     /// Version `version` from the content of its metadata file.
     fn read_table(&self, name: &TableName, location: &str, version: u64, file: &[u8], e_tag: ETag) -> Result<Table> {
-        let metadata: TableMetadata = serde_json::from_slice(file)
-            .map_err(|e| Error::invalid(format!("{}: {e}", metadata_uri(location, version))))?;
-        Ok(Table::new(self.clone(), name.clone(), location.to_string(), version, metadata)?.read_from(e_tag))
+        let (metadata, others_refuse) =
+            times::read(file).map_err(|e| Error::invalid(format!("{}: {e}", metadata_uri(location, version))))?;
+        let table = Table::new(self.clone(), name.clone(), location.to_string(), version, metadata)?;
+        Ok(table.read_from(e_tag).refused_by_others(others_refuse))
     }
 
     /// Loads exactly `version`, which isn't recorded as seen: it needn't be the newest.
@@ -863,7 +865,7 @@ pub(crate) fn with_key_ids(metadata: TableMetadata) -> Result<TableMetadata> {
     let contract = Contract::of_table(metadata.properties(), &column_history(&metadata))?;
     let Some(ids) = &contract.key_ids else { return Ok(metadata) };
     let ids = HashMap::from([(property::KEY_FIELD_IDS.to_string(), ids.to_string())]);
-    Ok(TableMetadataBuilder::new_from_metadata(metadata, None).set_properties(ids)?.build()?.metadata)
+    Ok(times::next(&metadata, None).set_properties(ids)?.build()?.metadata)
 }
 
 /// `schema` with the insertion-time column (`_ingest_ts`, a timestamp, never null) at the end, or

@@ -35,6 +35,7 @@ use crate::metadata::{NewSnapshot, TimelakeMetadata};
 use crate::rows::merge_latest;
 use crate::store::{Host, Store, uuid_v4};
 use crate::table::{TableState, live};
+use crate::times::after;
 use crate::{Contract, property, summary};
 
 mod dropped;
@@ -1020,9 +1021,7 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
     let current = BaseSnapshot { summary: base_summary.as_ref(), by_field_id_after };
     let summary = snapshot_summary(props, &current, index.location.as_deref(), added, removed);
     let state = IngestState::in_summary(&summary).property(sequence_number)?;
-    // Snapshot and metadata logs must stay in time order, so a writer whose clock is behind the
-    // last one's dates its commit at the table's last update.
-    let now = host.now_ms().max(base.metadata.last_updated_ms());
+    let now = after(base.metadata.last_updated_ms(), host.now_ms());
     let snapshot = NewSnapshot {
         snapshot_id,
         sequence_number,

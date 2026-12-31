@@ -71,6 +71,7 @@ pub mod store;
 pub mod table;
 #[cfg(feature = "write")]
 pub mod text;
+pub mod times;
 pub mod types;
 pub mod value;
 pub mod version;

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use iceberg::spec::{MAIN_BRANCH, Operation, Schema, Snapshot, TableMetadata, TableMetadataBuilder};
 use iceberg::{TableRequirement, TableUpdate};
 use timelake::{Lake, Table, TableName};
+use timelake_format::times::after;
 use uuid::Uuid;
 
 use crate::append;
@@ -224,7 +225,7 @@ pub(crate) async fn next(
         return Ok(ControlFlow::Break(Nothing::ToDo));
     }
     let checked = commit.check(base.name(), base.metadata()).and_then(|()| guard::check_request(base, commit));
-    let next = match checked.and_then(|()| commit.apply(base.name(), base.metadata_builder())) {
+    let next = match checked.and_then(|()| commit.apply(base.name(), base.metadata(), base.metadata_builder())) {
         Ok(Some(next)) => next,
         Ok(None) => return Ok(ControlFlow::Break(Nothing::ToDo)),
         Err(e) => return Ok(ControlFlow::Break(Nothing::Refused(e))),
@@ -404,11 +405,38 @@ impl Commit {
         Ok(())
     }
 
-    /// The table's next metadata, or `None` if the commit changes nothing of what the builder has.
-    pub(crate) fn apply(&self, name: &TableName, builder: TableMetadataBuilder) -> Result<Option<TableMetadata>> {
+    /// The metadata after `before`, which `builder` begins with, or `None` if the commit changes nothing.
+    pub(crate) fn apply(
+        &self,
+        name: &TableName,
+        before: &TableMetadata,
+        builder: TableMetadataBuilder,
+    ) -> Result<Option<TableMetadata>> {
         let invalid = |e: iceberg::Error| Error::BadRequest(format!("{name}: {}", e.message()));
-        let built = apply(&self.updates, name, builder)?.build().map_err(invalid)?;
-        Ok((!built.changes.is_empty()).then_some(built.metadata))
+        let updates = self.updates_after(before.last_updated_ms())?;
+        let built = apply(&updates, name, builder)?.build().map_err(invalid)?;
+        Ok((!Table::callers_changes(&built.changes).is_empty()).then_some(built.metadata))
+    }
+
+    /// Its updates for a table whose last change was at `last_ms`. A snapshot that isn't later gets the time of now, which
+    /// is also what it gets on top of others: the clock of its client is behind, or that of whoever changed the table last
+    /// is ahead. Iceberg's readers refuse a table whose times go back by more than a minute, and the client's rows would
+    /// be lost if the commit was refused.
+    fn updates_after(&self, mut last_ms: i64) -> Result<Vec<TableUpdate>> {
+        let internal = |e: serde_json::Error| Error::Internal(e.to_string());
+        let mut updates = self.updates.clone();
+        for update in &mut updates {
+            let TableUpdate::AddSnapshot { snapshot } = update else { continue };
+            if snapshot.timestamp_ms() <= last_ms {
+                last_ms = after(last_ms, append::now_ms());
+                let mut json = serde_json::to_value(&*update).map_err(internal)?;
+                json["snapshot"]["timestamp-ms"] = last_ms.into();
+                *update = serde_json::from_value(json).map_err(internal)?;
+            } else {
+                last_ms = snapshot.timestamp_ms();
+            }
+        }
+        Ok(updates)
     }
 }
 
