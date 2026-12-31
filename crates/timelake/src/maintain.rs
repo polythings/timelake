@@ -11,7 +11,7 @@ use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
 use arrow::datatypes::SchemaRef;
 use futures::{StreamExt, TryStreamExt, stream};
-use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata, TableMetadataBuilder};
+use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata};
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use timelake_format::batch_ids::NextRecord;
@@ -38,6 +38,7 @@ use crate::rollup::{
 use crate::storage::{ParquetFile, Uploads};
 use crate::summary;
 use crate::table::{LiveEntry, Table};
+use crate::times;
 use crate::upgrade::{build_index, lacks_index};
 use crate::write::{PartitionWriter, file_partition, row_groups, writer_properties};
 
@@ -57,26 +58,35 @@ const CONCURRENT_METADATA_READS: usize = 16;
 impl Table {
     /// Runs maintenance on the table's newest version, whichever this one is: refreshing rollups, then
     /// retention, then compaction, then the last-value index if there is none, then snapshot expiry and file cleanup.
+    /// Before that, and whatever `opts` says, it repairs a table that other engines refuse because its times go back
+    /// ([`MaintainReport::times_put_in_order`]).
     /// Returns the new table version. If another process replaces files that a step works on, the step starts again with
     /// what is left, and fails after [`MAX_PLANS`] times ([`Error::Conflict`]).
     ///
     /// If a rollup can't be refreshed, the rest is done, and the error is [`Error::RollupNotRefreshed`]
     /// with the report. Retention then keeps the partitions with rows that the rollup lacks.
     pub async fn maintain(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
-        let table = rebase(self, None).await?;
+        let started = Instant::now();
+        let newest = rebase(self, None).await?;
+        let (table, times_put_in_order) = times::repair(&newest).await?;
         let batch_id_files_lost = if opts.expire { batch_ids::replace_lost(&table).await? } else { 0 };
-        table.run(opts, MaintainReport { batch_id_files_lost, ..MaintainReport::default() }).await
+        let report = MaintainReport { batch_id_files_lost, times_put_in_order, ..MaintainReport::default() };
+        table.run(opts, started, report).await
     }
 
     /// Like [`Table::maintain`], on this version, for one that was just committed: without a look at files that nothing
-    /// but another program deletes.
+    /// but another program deletes, or at the table's times, which the commit has put in order.
     pub(crate) async fn maintain_this(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
-        self.run(opts, MaintainReport::default()).await
+        self.run(opts, Instant::now(), MaintainReport::default()).await
     }
 
-    /// All steps of a run that has done what `report` says.
-    async fn run(&self, opts: MaintainOptions, mut report: MaintainReport) -> Result<(Table, MaintainReport)> {
-        let started = Instant::now();
+    /// All steps of a run that began at `started` and has done what `report` says.
+    async fn run(
+        &self,
+        opts: MaintainOptions,
+        started: Instant,
+        mut report: MaintainReport,
+    ) -> Result<(Table, MaintainReport)> {
         let (mut table, mut behind) = (self.clone(), Behind::default());
         // Boxed, or the future of every caller has their size.
         let rows = Box::pin(maintain_rows(&mut table, &opts, &mut report, &mut behind)).await;
@@ -677,8 +687,12 @@ struct Expired {
 /// after writing down the files only those use.
 async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option<Next<Expired>>> {
     let snapshots: Vec<SnapshotRef> = base.metadata().snapshots().cloned().collect();
-    let times: Vec<SnapshotTime> =
-        snapshots.iter().map(|s| SnapshotTime { id: s.snapshot_id(), timestamp_ms: s.timestamp_ms() }).collect();
+    let time = |s: &SnapshotRef| SnapshotTime {
+        id: s.snapshot_id(),
+        sequence_number: s.sequence_number(),
+        timestamp_ms: s.timestamp_ms(),
+    };
+    let times: Vec<SnapshotTime> = snapshots.iter().map(time).collect();
     let (current, referenced) = (base.metadata().current_snapshot_id(), referenced_snapshots(base.metadata())?);
     let now_ms = chrono::Utc::now().timestamp_millis();
     let ids = lock(lists).snapshots(expired_snapshots(base.contract(), &times, current, &referenced, now_ms));
@@ -757,7 +771,7 @@ pub(crate) async fn with_own_records(base: &Table, next: TableMetadata) -> Resul
     }
     let new: Vec<&SnapshotRef> = now.snapshots().filter(|s| before.snapshot_by_id(s.snapshot_id()).is_none()).collect();
     let rolled_back = rolled_back_with(base, &new, now.current_snapshot_id());
-    let mut builder = TableMetadataBuilder::new_from_metadata(now.clone(), None).set_properties(rolled_back)?;
+    let mut builder = times::next(now, None).set_properties(rolled_back)?;
     if let Some(from) = from.filter(|_| went_back) {
         builder = batch_ids::roll_back_state(base, builder, from)?;
     }

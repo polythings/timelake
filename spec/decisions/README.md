@@ -114,6 +114,7 @@ missing.
 | 63 | [The newest row of some series comes from the last-value index](0063-newest-row-from-the-index.md) | Accepted | 2026-12-26 | High | In the repository |
 | 68 | [The first read of a footer is as long as the footer is likely to be](0068-first-read-of-a-footer.md) | Accepted | 2026-12-26 | High | In the repository |
 | 70 | [Rules of our own around DataFusion's wrong answers to joins](0070-rules-around-join-faults.md) | Accepted | 2026-12-26 | High | Partly |
+| 71 | [A version is never older than the one before it](0071-times-that-go-back.md) | Accepted | 2026-12-26 | High | In the repository |
 
 <!-- decisions:end -->
 

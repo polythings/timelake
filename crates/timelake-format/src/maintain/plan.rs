@@ -251,6 +251,9 @@ pub struct MaintainReport {
     /// Files with batch ids that another program had deleted, now replaced by empty ones. The batches that were in them
     /// count as new. Only a run by itself looks for them, not the maintenance after an append.
     pub batch_id_files_lost: usize,
+    /// Whether other engines refused the table because its [times went back](crate::times), and this run wrote a
+    /// version that they read. An append does so by itself, and its maintenance doesn't report it.
+    pub times_put_in_order: bool,
     /// Time taken.
     #[serde(rename = "seconds", serialize_with = "seconds")]
     pub duration: Duration,
@@ -270,6 +273,7 @@ impl MaintainReport {
             && self.objects_kept == 0
             && self.objects_outside == 0
             && self.batch_id_files_lost == 0
+            && !self.times_put_in_order
             && self.partitions_taken_for_dropped.is_empty()
             && self.rollups_refreshed == 0
             && self.rollup_rows_skipped == 0
@@ -682,6 +686,8 @@ pub fn retention_plan(
 pub struct SnapshotTime {
     /// Its id.
     pub id: i64,
+    /// Its sequence number. Snapshots can have the same time, as those that a catalog commits together.
+    pub sequence_number: i64,
     /// When it was made (ms since the epoch).
     pub timestamp_ms: i64,
 }
@@ -701,7 +707,7 @@ pub fn expired_snapshots<S: BuildHasher>(
         return vec![];
     }
     let mut newest_first = snapshots.to_vec();
-    newest_first.sort_by_key(|s| std::cmp::Reverse(s.timestamp_ms));
+    newest_first.sort_by_key(|s| std::cmp::Reverse((s.sequence_number, s.timestamp_ms)));
     let cutoff = c.snapshot_cutoff_ms(now_ms);
     newest_first
         .iter()
@@ -1263,7 +1269,7 @@ mod tests {
         let c = contract(&[(property::MIN_SNAPSHOTS, "2"), (property::MAX_SNAPSHOTS, "4")]);
         let now = 10_000_000;
         let snapshots: Vec<SnapshotTime> =
-            (1..=6).map(|id| SnapshotTime { id, timestamp_ms: now - 1000 * (7 - id) }).collect();
+            (1..=6).map(|id| SnapshotTime { id, sequence_number: id, timestamp_ms: now - 1000 * (7 - id) }).collect();
         // All within the retention (1 hour): only those past max_snapshots go.
         assert_eq!(expired_snapshots(&c, &snapshots, Some(6), &HashSet::<i64>::new(), now), [2, 1]);
         assert_eq!(expired_snapshots(&c, &snapshots, Some(6), &HashSet::from([1]), now), [2]);
@@ -1272,6 +1278,21 @@ mod tests {
         assert_eq!(expired_snapshots(&c, &snapshots, Some(3), &HashSet::<i64>::new(), later), [4, 2, 1]);
         let kept = contract(&[(property::KEEP_SNAPSHOTS_UNTIL, &(later + 1).to_string())]);
         assert_eq!(expired_snapshots(&kept, &snapshots, Some(6), &HashSet::<i64>::new(), later), Vec::<i64>::new());
+    }
+
+    /// Those of a TypeScript writer up to 0.7.0 whose clock was behind have the time of the change before them, and those
+    /// that a catalog commits together have one, too.
+    #[test]
+    fn of_snapshots_with_the_same_time_expiry_keeps_the_last_ones() {
+        let c = contract(&[(property::MIN_SNAPSHOTS, "2"), (property::MAX_SNAPSHOTS, "4")]);
+        let made = 10_000_000;
+        let snapshots: Vec<SnapshotTime> =
+            (1..=6).map(|id| SnapshotTime { id, sequence_number: id, timestamp_ms: made }).collect();
+        for order in [snapshots.clone(), snapshots.into_iter().rev().collect()] {
+            let expired = |now| expired_snapshots(&c, &order, Some(6), &HashSet::<i64>::new(), now);
+            assert_eq!(expired(made - 7_200_000), [2, 1], "the clock is two hours behind");
+            assert_eq!(expired(made + 7_200_000), [4, 3, 2, 1]);
+        }
     }
 
     /// Only versions older than the metadata log go, whatever its length: commits rely on it (see

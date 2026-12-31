@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::TimeDelta;
 use futures::future::BoxFuture;
+use iceberg::TableUpdate;
 use iceberg::spec::{
     NestedFieldRef, NullOrder, PartitionField, PrimitiveType, Schema, Snapshot, SortDirection, TableMetadata,
     TableMetadataBuilder, Transform, Type,
@@ -24,7 +25,7 @@ use crate::maintain::with_own_records;
 use crate::storage::{Storage, base_of};
 use crate::table::{Table, column_history};
 use crate::warehouse::Warehouse;
-use crate::{TableName, TableOptions, property, rollup};
+use crate::{TableName, TableOptions, property, rollup, times};
 
 /// How far the clocks can be apart by which a store gives two files their times. S3 gives whole seconds. Of a table that
 /// gets a commit each second, an expiry leaves about 20 seconds of versions, and the oldest has to be older than this.
@@ -131,7 +132,7 @@ impl Lake {
         properties.remove(property::KEY_FIELD_IDS);
         let gone: Vec<String> =
             metadata.properties().keys().filter(|key| !properties.contains_key(*key)).cloned().collect();
-        let builder = TableMetadataBuilder::new_from_metadata(metadata, None);
+        let builder = times::next(&metadata, None);
         let completed = with_key_ids(builder.set_properties(properties)?.remove_properties(&gone)?.build()?.metadata)?;
         for (key, given) in own {
             let ours = completed.properties().get(key);
@@ -235,6 +236,12 @@ impl Table {
         self.next_metadata()
     }
 
+    /// Those of `changes`, which are a build's that began with [`Table::metadata_builder`], that its caller made. If this
+    /// machine's clock is behind the table's last change, the builder has two of its own, which only date the version.
+    pub fn callers_changes(changes: &[TableUpdate]) -> &[TableUpdate] {
+        times::without_clock(changes)
+    }
+
     /// The last sequence number that the table had given before the files of `snapshot` were written. So `snapshot` never
     /// had that number in this table, or a lower one, also if those that had them have expired. `None` if nothing tells any
     /// more.
@@ -260,7 +267,7 @@ impl Table {
         let Some(version) = older.filter_map(|file| metadata_version(&file.uri)).max() else { return Ok(None) };
         let file = storage.read_opt(&metadata_uri(self.location(), version)).await?;
         // The marker of a table that was dropped before this one isn't metadata.
-        let metadata = file.and_then(|file| serde_json::from_slice::<TableMetadata>(&file).ok());
+        let metadata = file.and_then(|file| times::read(&file).ok()).map(|(metadata, _)| metadata);
         Ok(metadata.filter(|m| m.uuid() == self.metadata().uuid()).map(|m| m.last_sequence_number()))
     }
 

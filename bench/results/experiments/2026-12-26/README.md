@@ -2,7 +2,8 @@
 
 Also of this day: [writers from Python](writers.md), [many processes](many-processes.md), [one write a second to an
 object](overwrites.md), [a version hint that only goes up](hint.md), [a landing place for new rows and a cache that
-machines share](landing.md), and [history loaded into a live table](loading-history.md).
+machines share](landing.md), [history loaded into a live table](loading-history.md), and [a change by a machine whose
+clock is behind](clock-behind.md).
 
 ## Writers from TypeScript on one table
 
