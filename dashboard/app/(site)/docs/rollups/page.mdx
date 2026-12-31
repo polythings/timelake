@@ -285,7 +285,7 @@ The answers are the same as from the readings, bit for bit: the bins of several 
 readings. The column holds the bins, as a struct of lists that other engines can read, and if
 you query the rollup itself, the function that made it merges them, here `time_weighted_distribution(rpm)`. The other one
 is an error. This state is the largest that a rollup
-stores, about 90 bytes for each bucket and series, or 130 if weighted by time. So it is used if the
+stores, about 90 bytes for each bucket and series, or 136 if weighted by time. So it is used if the
 table has 64 readings or more for each row of the rollup, on average, and pays from some hundred on: take buckets wide enough for that. [`quantile` and
 `approx_quantile`](/docs/querying#percentiles-exact-estimated-and-from-a-rollup) are never answered from it.
 

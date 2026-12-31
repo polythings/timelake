@@ -15,10 +15,10 @@ One run.
 
 | What a bucket holds | Bytes per bucket and series | Seconds to compute |
 |---|--:|--:|
-| Average, minimum, maximum, and count | 12.4 | 0.68 |
-| `time_weighted_mean` | 23.8 | 0.67 |
-| `distribution` | 89.8 | 2.02 |
-| `time_weighted_distribution` | 132.3 | 2.16 |
+| Average, minimum, maximum, and count | 12.4 | 0.69 |
+| `time_weighted_mean` | 23.8 | 0.66 |
+| `distribution` | 90.4 | 2.05 |
+| `time_weighted_distribution` | 135.9 | 2.15 |
 
 ## Percentiles of each hour of a day
 
@@ -26,9 +26,9 @@ The 95th percentile, median of 15 runs in turns, in ms:
 
 | Series | `distribution_quantile`, rollup | The same, raw rows | `approx_quantile`, raw rows | `quantile`, raw rows |
 |--:|--:|--:|--:|--:|
-| 10 | 8.7 | 10.6 | 10.2 | 8.2 |
-| 100 | 18.1 | 58.2 | 57.4 | 39.1 |
-| 1,000 | 35.7 | 126.0 | 111.7 | 93.1 |
+| 10 | 8.5 | 10.3 | 9.9 | 7.9 |
+| 100 | 17.7 | 57.0 | 55.9 | 37.8 |
+| 1,000 | 37.6 | 127.4 | 110.2 | 94.2 |
 
 ## Charts of the whole week in buckets of 6 hours
 
@@ -36,11 +36,11 @@ Medians of 7, in ms, rollup / raw rows:
 
 | Chart | 1 series | 100 series | 1,000 series |
 |---|--:|--:|--:|
-| 95th percentile, `distribution` | 9.1 / 6.0 | 35.7 / 59.9 | 154.8 / 710.0 |
-| Groups, `distribution` | 9.5 / 6.1 | 40.3 / 64.8 | 192.2 / 751.7 |
-| Share above 50, `time_weighted_distribution` | 11.0 / 6.2 | 50.2 / 107.5 | 204.2 / 624.6 |
-| `time_weighted_mean` | 10.6 / 6.0 | 12.4 / 51.1 | 30.6 / 276.5 |
-| 95th percentile, `approx_quantile`, which no rollup has | 5.6 | 45.2 | 557.8 |
+| 95th percentile, `distribution` | 8.9 / 5.8 | 35.4 / 59.3 | 152.2 / 701.8 |
+| Groups, `distribution` | 8.9 / 6.0 | 39.7 / 62.7 | 190.1 / 745.3 |
+| Share above 50, `time_weighted_distribution` | 10.8 / 6.1 | 49.0 / 107.8 | 203.2 / 611.2 |
+| `time_weighted_mean` | 10.3 / 5.8 | 12.6 / 50.8 | 30.2 / 285.3 |
+| 95th percentile, `approx_quantile`, which no rollup has | 5.9 | 44.6 | 547.7 |
 
 ## How many readings a bucket needs
 
@@ -49,12 +49,12 @@ that it is used whatever its buckets have.
 
 | Readings an hour | Hours of a day: 10 series | 100 series | 1,000 series | Days of a week: 10 series | 100 series | 1,000 series |
 |--:|--:|--:|--:|--:|--:|--:|
-| 4 | 3.3 / 3.5 | 5.0 / 4.8 | 10.4 / 9.1 | 4.3 / 4.4 | 7.6 / 5.6 | 18.5 / 14.7 |
-| 12 | 4.1 / 4.4 | 6.9 / 5.6 | 13.9 / 14.4 | 5.9 / 4.9 | 10.5 / 7.5 | 33.1 / 29.8 |
-| 30 | 4.7 / 4.9 | 9.1 / 7.3 | 21.5 / 20.4 | 6.6 / 5.7 | 15.8 / 11.3 | 51.3 / 56.1 |
-| 60 | 5.7 / 5.6 | 11.6 / 9.0 | 33.6 / 33.5 | 8.2 / 6.4 | 23.2 / 16.0 | 77.7 / 101.3 |
-| 120 | 6.6 / 6.0 | 14.4 / 11.3 | 59.6 / 58.1 | 9.9 / 8.9 | 34.6 / 23.6 | 126.4 / 219.4 |
-| 360 | 6.2 / 10.9 | 15.4 / 58.5 | 35.0 / 123.6 | 9.8 / 12.7 | 32.2 / 58.2 | 126.7 / 666.1 |
+| 4 | 3.1 / 3.3 | 4.8 / 4.4 | 10.4 / 8.8 | 4.2 / 4.0 | 7.4 / 5.2 | 20.1 / 14.3 |
+| 12 | 3.7 / 3.8 | 6.6 / 5.2 | 14.0 / 13.9 | 5.1 / 4.6 | 10.5 / 7.4 | 31.7 / 28.6 |
+| 30 | 4.8 / 4.7 | 9.0 / 6.7 | 21.5 / 20.1 | 6.3 / 6.0 | 15.7 / 11.7 | 51.0 / 57.9 |
+| 60 | 5.1 / 5.1 | 11.2 / 8.1 | 32.9 / 32.9 | 7.7 / 6.7 | 22.9 / 14.7 | 79.9 / 100.2 |
+| 120 | 6.4 / 5.5 | 14.1 / 10.7 | 59.1 / 57.1 | 9.5 / 7.0 | 34.1 / 23.3 | 127.2 / 216.1 |
+| 360 | 5.7 / 10.1 | 14.7 / 57.0 | 33.5 / 121.0 | 9.2 / 11.1 | 31.9 / 55.6 | 125.0 / 659.6 |
 
 From 60 readings on, 1,000 series over a week gain from the rollup, and from somewhere between 120 and 360 everything
 does. Between, 100 series lose up to 11 ms. With 120 readings, a state still has each value as it is, which is its
@@ -67,16 +67,17 @@ process's, of its resident memory.
 
 | What a bucket has | 1 hour: all of it, s | Peak MB | 10 minutes: all of it, s | Peak MB | Late rows: 1 hour, s | 10 minutes, s |
 |---|--:|--:|--:|--:|--:|--:|
-| Average, minimum, maximum, and count | 0.77 | 330 | 0.93 | 400 | 0.04 | 0.06 |
-| These and `distribution` | 2.29 | 1,179 | 6.61 | 1,524 | 0.05 | 0.60 |
-| These and `time_weighted_distribution` | 2.52 | 1,432 | 7.48 | 1,923 | 0.05 | 0.71 |
+| Average, minimum, maximum, and count | 0.77 | 327 | 0.94 | 398 | 0.04 | 0.07 |
+| These and `distribution` | 2.33 | 1,179 | 6.62 | 1,515 | 0.05 | 0.61 |
+| These and `time_weighted_distribution` | 2.59 | 1,459 | 7.47 | 1,940 | 0.05 | 0.71 |
 
 A bucket of 10 minutes has 60 readings, so its distribution is nearly as large as they are: such a rollup costs seven
 times as long as one without, and queries for a percentile don't use it.
 
 **Rows at once.** How many rows of the rollup a refresh collects before it sorts and writes them, for 10-minute buckets
 (a million). On an m8gd.8xlarge (32 cores), medians of 3. Tests and Clippy ran beside the first of the runs with 131,072
-rows; the third, with nothing beside it, took as long (6.23 and 7.17 s). `batches.txt` has the sha256 of both builds:
+rows; the third, with nothing beside it, took as long (6.23 and 7.17 s). `batches.txt` has the sha256 of both builds, which
+didn't keep the first value of a run apart yet:
 
 | Rows at once | `distribution`, s | Peak MB | `time_weighted_distribution`, s | Peak MB |
 |--:|--:|--:|--:|--:|

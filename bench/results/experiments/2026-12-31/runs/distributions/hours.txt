@@ -1,4 +1,4 @@
-{"create_s": 2.03, "bytes_per_bucket": 90.3}
-10 series, ms: {'rollup': 8.7, 'raw rows': 10.6, 'approx_quantile, raw rows': 10.2, 'quantile, raw rows': 8.2}
-100 series, ms: {'rollup': 18.1, 'raw rows': 58.2, 'approx_quantile, raw rows': 57.4, 'quantile, raw rows': 39.1}
-1000 series, ms: {'rollup': 35.7, 'raw rows': 126.0, 'approx_quantile, raw rows': 111.7, 'quantile, raw rows': 93.1}
+{"create_s": 2.0, "bytes_per_bucket": 90.3}
+10 series, ms: {'rollup': 8.5, 'raw rows': 10.3, 'approx_quantile, raw rows': 9.9, 'quantile, raw rows': 7.9}
+100 series, ms: {'rollup': 17.7, 'raw rows': 57.0, 'approx_quantile, raw rows': 55.9, 'quantile, raw rows': 37.8}
+1000 series, ms: {'rollup': 37.6, 'raw rows': 127.4, 'approx_quantile, raw rows': 110.2, 'quantile, raw rows': 94.2}

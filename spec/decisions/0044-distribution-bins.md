@@ -119,31 +119,31 @@ billion times 2, which is no answer.
 
 **In a rollup, measured again on 2026-12-31,** after refreshes had changed: a c8gd.2xlarge that did nothing else, 1,000
 series with a reading every 10 seconds for 7 days, hourly buckets. A bucket and series takes 12.4 bytes with an average,
-minimum, maximum, and count, 89.8 with a distribution, and 132.3 with one weighted by time. The 95th percentile of each
+minimum, maximum, and count, 90.4 with a distribution, and 135.9 with one weighted by time. The 95th percentile of each
 hour of a day, median of 15, in ms:
 
 | Series | `distribution_quantile`, rollup | The same, raw rows | `approx_quantile`, raw rows | `quantile`, raw rows |
 |--:|--:|--:|--:|--:|
-| 10 | 8.7 | 10.6 | 10.2 | 8.2 |
-| 100 | 18.1 | 58.2 | 57.4 | 39.1 |
-| 1,000 | 35.7 | 126.0 | 111.7 | 93.1 |
+| 10 | 8.5 | 10.3 | 9.9 | 7.9 |
+| 100 | 17.7 | 57.0 | 55.9 | 37.8 |
+| 1,000 | 37.6 | 127.4 | 110.2 | 94.2 |
 
 A refresh of everything, and of one late row in each of 20 series, medians of 3:
 
 | What a bucket has | 1 hour: all of it, s | Peak MB | 10 minutes: all of it, s | Peak MB | Late rows: 1 hour, s | 10 minutes, s |
 |---|--:|--:|--:|--:|--:|--:|
-| Average, minimum, maximum, and count | 0.77 | 330 | 0.93 | 400 | 0.04 | 0.06 |
-| These and `distribution` | 2.29 | 1,179 | 6.61 | 1,524 | 0.05 | 0.60 |
-| These and `time_weighted_distribution` | 2.52 | 1,432 | 7.48 | 1,923 | 0.05 | 0.71 |
+| Average, minimum, maximum, and count | 0.77 | 327 | 0.94 | 398 | 0.04 | 0.07 |
+| These and `distribution` | 2.33 | 1,179 | 6.62 | 1,515 | 0.05 | 0.61 |
+| These and `time_weighted_distribution` | 2.59 | 1,459 | 7.47 | 1,940 | 0.05 | 0.71 |
 
 From how many readings in a bucket the rollup is faster, in ms, rollup / raw rows:
 
 | Readings an hour | Hours of a day: 100 series | 1,000 series | Days of a week: 100 series | 1,000 series |
 |--:|--:|--:|--:|--:|
-| 30 | 9.1 / 7.3 | 21.5 / 20.4 | 15.8 / 11.3 | 51.3 / 56.1 |
-| 60 | 11.6 / 9.0 | 33.6 / 33.5 | 23.2 / 16.0 | 77.7 / 101.3 |
-| 120 | 14.4 / 11.3 | 59.6 / 58.1 | 34.6 / 23.6 | 126.4 / 219.4 |
-| 360 | 15.4 / 58.5 | 35.0 / 123.6 | 32.2 / 58.2 | 126.7 / 666.1 |
+| 30 | 9.0 / 6.7 | 21.5 / 20.1 | 15.7 / 11.7 | 51.0 / 57.9 |
+| 60 | 11.2 / 8.1 | 32.9 / 32.9 | 22.9 / 14.7 | 79.9 / 100.2 |
+| 120 | 14.1 / 10.7 | 59.1 / 57.1 | 34.1 / 23.3 | 127.2 / 216.1 |
+| 360 | 14.7 / 57.0 | 33.5 / 121.0 | 31.9 / 55.6 | 125.0 / 659.6 |
 
 The rows that a refresh sorts and writes at once, for a million buckets of 10 minutes, on an m8gd.8xlarge (32 cores),
 medians of 3:
@@ -159,8 +159,9 @@ medians of 3:
 by the number of rows. None in the repository for the prototypes.
 
 **To repeat it:** `uv run python bench/scripts/distributions.py` with `groups`, `errors`, `rollup`, `row-groups`, `hours`,
-`density`, or `refresh`, with a release build of the engine. That `groups` makes the table of 2026-12-26 with 28 shapes. The wrong numbers of
-groups above, down to 12 rows, are from a harness that isn't in the repository. The other kinds of bins would have to be built again.
+`density`, or `refresh`, with a release build of the engine. That `groups` makes the table of 2026-12-26 with 28 shapes.
+The wrong numbers of groups above, down to 12 rows, are from a harness that isn't in the repository. The other kinds of
+bins would have to be built again.
 
 ## Decision
 
@@ -181,8 +182,8 @@ exists. `distribution_quantile(distribution(x), q)` says what it is, and gives t
 the raw rows. `timelake.rollup-routing` turns that off, like every use of rollups.
 
 **A distribution in a rollup is used if the table has 64 readings or more for each of its rows,** on average, not in each
-bucket: planning knows the rows of the files. Around that number, both take about the same time for 1,000
-series, and over a week the rollup starts to win. For 100 series and up to 120 readings, it costs up to 11 ms.
+bucket: planning knows the rows of the files. Around that number, both take about the same time for 1,000 series, and
+over a week the rollup starts to win. For 100 series and up to 120 readings, it costs up to 11 ms.
 
 **131,072 rows at once.** That takes two fifths off the peak of the memory for a million buckets, and 15 to 23% more time.
 Fewer rows than that, as in most hourly rollups, aren't affected.
