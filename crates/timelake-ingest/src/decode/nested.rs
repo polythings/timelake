@@ -1,5 +1,5 @@
-//! JSON messages whose records are inside: in an envelope that another service put around them, or in an
-//! array, next to the fields that all of them share.
+//! Messages whose records are inside: compressed as a whole, in an envelope that another service put around them, or in
+//! an array, next to the fields that all of them share.
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -15,12 +15,14 @@ use super::rows::{Layout, Text, Value, quoted};
 use crate::compression;
 use crate::config::{Compression, ContentEncoding, DecodeConfig, EnvelopeConfig};
 use crate::error::{Error, Result};
-use crate::memory::{Budget, Limited};
+use crate::memory::Budget;
 use crate::payload::Payload;
 
-/// Where the records of a JSON message are.
+/// Where the records of a message are.
 #[derive(Clone, Debug)]
 pub(super) struct Nesting {
+    /// `decode.compression`.
+    compression: Compression,
     envelope: Option<EnvelopeConfig>,
     /// `decode.records`.
     records: Option<String>,
@@ -85,13 +87,30 @@ fn push_name(text: &mut Vec<u8>, name: &str) {
 
 impl Nesting {
     pub(super) fn new(input: &str, config: &DecodeConfig) -> Result<Self> {
-        let DecodeConfig { envelope, records, .. } = config;
+        let DecodeConfig { compression, envelope, records, .. } = config;
         for (key, field) in [("envelope.field", envelope.as_ref().map(|e| &e.field)), ("records", records.as_ref())] {
             if field.is_some_and(String::is_empty) {
                 return Err(Error::config(format!("input {input:?}: decode.{key}: must not be empty")));
             }
         }
-        Ok(Self { envelope: envelope.clone(), records: records.clone() })
+        Ok(Self { compression: *compression, envelope: envelope.clone(), records: records.clone() })
+    }
+
+    /// `payload` as it was before it was compressed as a whole. Its text is there only while it is read, so `budget` says
+    /// how large it may be, and doesn't count it.
+    pub(super) fn opened<'p>(&self, payload: &'p Payload, budget: &Budget) -> Result<Cow<'p, Payload>, String> {
+        let body = match payload {
+            Payload::Arrow(_) => return Ok(Cow::Borrowed(payload)),
+            // Its bytes can mean anything, also where they begin as compressed ones do.
+            Payload::Raw(_) if self.compression == Compression::Auto => return Ok(Cow::Borrowed(payload)),
+            Payload::Json(body)
+            | Payload::Ndjson(body)
+            | Payload::ArrowIpc(body)
+            | Payload::LineProtocol { lines: body, .. }
+            | Payload::Raw(body) => body,
+        };
+        let opened = compression::unpacked(self.compression, body, &mut budget.anew())?;
+        Ok(opened.map_or(Cow::Borrowed(payload), |body| Cow::Owned(payload.with_body(body.into()))))
     }
 
     /// Calls `each` with the records of a JSON message and their positions. Errs if it is an array that
@@ -195,17 +214,7 @@ fn unpacked<'a>(
         ContentEncoding::Base64 => BASE64.decode(&*text).map_err(|e| format!("isn't base64: {e}"))?,
         ContentEncoding::Text => text.into_owned().into_bytes(),
     };
-    let message = if envelope.compression == Compression::None {
-        packed
-    } else {
-        let mut out = Limited::new(budget);
-        let read = compression::reader(envelope.compression, &packed).and_then(|mut r| std::io::copy(&mut r, &mut out));
-        match (read, out.over) {
-            (Ok(_), _) => out.text,
-            (Err(_), Some(why)) => return Err(format!("can't be decompressed: {why}")),
-            (Err(e), None) => return Err(format!("can't be decompressed: {e}")),
-        }
-    };
+    let message = compression::unpacked(envelope.compression, &packed, budget)?.unwrap_or(packed);
     serde_json::from_slice::<&RawValue>(&message).map_err(|e| format!("doesn't have JSON in it: {e}"))?;
     Ok(message.into())
 }

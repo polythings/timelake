@@ -11,22 +11,6 @@ fn envelope(payload: &[u8]) -> String {
     json!({"topic": "site/7", "payload": BASE64.encode(payload)}).to_string()
 }
 
-fn gzip(text: &[u8]) -> Vec<u8> {
-    let mut out = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
-    out.write_all(text).unwrap();
-    out.finish().unwrap()
-}
-
-/// The rows as lines of JSON.
-fn lines(decoded: &Decoded) -> Vec<Json> {
-    let text = text(&decoded.rows, &mut Budget::new(LIMIT)).unwrap();
-    std::str::from_utf8(&text).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
-}
-
-fn reasons(decoded: &Decoded) -> Vec<(Option<usize>, &str)> {
-    decoded.rejected.iter().map(|r| (r.record, &r.reason[..])).collect()
-}
-
 #[test]
 fn a_message_is_taken_out_of_its_envelope() {
     let record = br#"{"device": "a", "count": 3}"#;
@@ -51,7 +35,11 @@ fn a_message_is_taken_out_of_its_envelope() {
             let out = decode(&d, &payload);
             assert_eq!(reasons(&out), [], "{settings}");
             assert_eq!(positions(&out), (0..rows).collect::<Vec<_>>(), "{settings}");
-            assert_eq!(lines(&out), vec![json!({"topic": "site/7", "device": "a", "count": 3}); rows], "{settings}");
+            assert_eq!(
+                json_rows(&out),
+                vec![json!({"topic": "site/7", "device": "a", "count": 3}); rows],
+                "{settings}"
+            );
         }
     }
 }
@@ -76,7 +64,7 @@ fn a_record_has_the_fields_around_it() {
     let row = |n: i32, a: &str| json!({"a": a, "b": "list", "c": "envelope", "d": "message", "e": "set", "n": n});
     let mut null = row(3, "list");
     null.as_object_mut().unwrap().remove("b");
-    assert_eq!((lines(&out), reasons(&out)), (vec![row(1, "own"), row(2, "list"), null], vec![]));
+    assert_eq!((json_rows(&out), reasons(&out)), (vec![row(1, "own"), row(2, "list"), null], vec![]));
 }
 
 /// A dead letter has all there is to know of its record, and none of the others. Corrected and sent
@@ -104,8 +92,8 @@ fn a_bad_record_is_rejected_with_what_is_around_it() {
             out.rejected.iter().map(|r| vec![Place { message: 0, record: r.record.unwrap() }]).collect();
         assert_eq!(d.records_at(&messages, &places, &mut Budget::new(LIMIT)).unwrap(), bad);
         let corrected = decode(&d, &Payload::Json(alone(r#"{"count": 2}"#).into()));
-        assert_eq!(lines(&corrected)[0]["count"], 2);
-        assert_eq!(lines(&corrected)[0]["device"], "a");
+        assert_eq!(json_rows(&corrected)[0]["count"], 2);
+        assert_eq!(json_rows(&corrected)[0]["device"], "a");
     }
 }
 
@@ -168,7 +156,7 @@ fn a_list_may_be_missing_or_empty() {
         (r#"{"device": "a", "readings": null}"#, vec![]),
     ] {
         let out = json(&d, sent);
-        assert_eq!((lines(&out), reasons(&out)), (rows, vec![]), "{sent}");
+        assert_eq!((json_rows(&out), reasons(&out)), (rows, vec![]), "{sent}");
     }
 }
 
@@ -226,13 +214,13 @@ fn a_raw_message_is_one_value() {
 
     let d = decoder("schema: 'device:string, payload:string'");
     let out = read(&d, &[message("5 °C".as_bytes()), message(b"\xff")]);
-    assert_eq!(lines(&out), [json!({"device": "a", "payload": "5 °C"})]);
+    assert_eq!(json_rows(&out), [json!({"device": "a", "payload": "5 °C"})]);
     assert_eq!(out.rejected[0].reason, "column \"payload\": a message of 1 bytes isn't UTF-8 text");
     assert_eq!((out.rejected[0].message, &out.rejected[0].payload[..]), (1, &b"\xff"[..]));
 
     let d = decoder("rename: {payload: value}");
     let out = read(&d, &[message(b"21.5"), message(b"warm")]);
-    assert_eq!(lines(&out), [json!({"device": "a", "value": 21.5})]);
+    assert_eq!(json_rows(&out), [json!({"device": "a", "value": 21.5})]);
     assert_eq!(out.rejected[0].payload, &b"warm"[..]);
     let places = [vec![Place { message: 0, record: 0 }]];
     assert_eq!(d.records_at(&[message(b"21.5")], &places, &mut Budget::new(LIMIT)).unwrap(), [&b"21.5"[..]]);

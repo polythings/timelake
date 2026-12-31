@@ -5,6 +5,7 @@ use std::sync::Arc;
 use rand::rngs::StdRng;
 use rand::seq::{IndexedRandom, SliceRandom};
 use rand::{RngExt, SeedableRng};
+use serde_json::Value as Json;
 use timelake::arrow::array::{
     Array, ArrayRef, AsArray, DictionaryArray, Int32Array, Int64Array, StringArray, StructArray, UnionArray,
     new_null_array,
@@ -22,6 +23,7 @@ use timelake::arrow::util::pretty::pretty_format_batches;
 use super::*;
 use crate::config::EpochUnit;
 
+mod compressed;
 mod nested;
 
 const SCHEMA: &str = "time:timestamptz, device:string, value:double, count:int";
@@ -52,6 +54,22 @@ fn decode(decoder: &Decoder, payload: &Payload) -> Decoded {
 /// The positions of the records that became rows.
 fn positions(decoded: &Decoded) -> Vec<usize> {
     decoded.records.iter().map(|place| place.record).collect()
+}
+
+fn gzip(text: &[u8]) -> Vec<u8> {
+    let mut out = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+    out.write_all(text).unwrap();
+    out.finish().unwrap()
+}
+
+/// The rows as lines of JSON.
+fn json_rows(decoded: &Decoded) -> Vec<Json> {
+    let text = text(&decoded.rows, &mut Budget::new(LIMIT)).unwrap();
+    std::str::from_utf8(&text).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+fn reasons(decoded: &Decoded) -> Vec<(Option<usize>, &str)> {
+    decoded.rejected.iter().map(|r| (r.record, &r.reason[..])).collect()
 }
 
 fn json(decoder: &Decoder, text: &str) -> Decoded {

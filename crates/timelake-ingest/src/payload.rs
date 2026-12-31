@@ -51,6 +51,18 @@ impl Payload {
             Self::Arrow(batches) => compacted(batches),
         }
     }
+
+    /// The same kind of payload with other bytes.
+    pub(crate) fn with_body(&self, body: Bytes) -> Self {
+        match self {
+            Self::Json(_) => Self::Json(body),
+            Self::Ndjson(_) => Self::Ndjson(body),
+            Self::LineProtocol { unit, .. } => Self::LineProtocol { lines: body, unit: *unit },
+            Self::ArrowIpc(_) => Self::ArrowIpc(body),
+            Self::Raw(_) => Self::Raw(body),
+            Self::Arrow(batches) => Self::Arrow(batches.clone()),
+        }
+    }
 }
 
 /// Records that arrived as one piece, such as a message of a broker or the body of a request.

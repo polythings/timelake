@@ -35,7 +35,17 @@ Run it [as a service](/docs/ingestion#as-a-service). To append with a Lambda fun
 
 **After a crash**, the next process goes on where the table is. It reads the records again that were on their way to the table, and the table doesn’t store a batch that it has a second time ([the cases in which it does](#when-rows-are-written-twice)). It begins after `takeover_after`, 30 s by default, since a process that has crashed can’t give up its place. With `takeover_after: never`, for a pipeline that has only one process, it begins at once. The records wait in the stream until then.
 
-**Records that are compressed as a whole**, for example JSON packed with gzip, can’t be read by configuration yet ([issue 619](https://github.com/polythings/timelake/issues/619)). They need [a decoder](#a-decoder-of-your-own) of a few lines in Rust. A compressed message in a field of another one can be read, with [`envelope`](/docs/ingestion#records-inside-a-message).
+**Records that are packed with gzip or zstd** are [unpacked by themselves](/docs/ingestion#compressed-messages). For example, CloudWatch Logs sends each group of log lines as one JSON message, packed with gzip. This makes a row of each line:
+
+```yaml
+    decode:
+      records: logEvents
+      rename: { timestamp: time, logGroup: log_group, logStream: log_stream }
+      time_unit: ms
+      unknown_fields: ignore
+```
+
+The table for it has the columns `time`, `log_group`, `log_stream`, and `message`.
 
 | Setting | Default | |
 |---|---|---|

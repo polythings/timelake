@@ -52,6 +52,12 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   letter is the same objects with only this record in them, and is read the same way again. Both are settings and not a
   processor's work, since the columns that records are read as have no nested types. A format that the pipeline doesn't
   know is stored as bytes, or decoded before it.
+- **A message that is compressed as a whole** (`decode.compression`, `compression.rs`) is unpacked while it is decoded,
+  one message at a time, and its text is dropped after that. What waits in the pipeline are the packed bytes. By default
+  the first bytes say whether it is: neither JSON nor line protocol nor an Arrow stream can begin like gzip or zstd.
+  Only raw messages can, so those are unpacked only if the setting names a compression. A dead letter has the record's
+  own text, or the packed bytes if they can't be unpacked. Until #619 this needed a `RecordDecoder`, which unpacks what
+  was read all at once.
 - **A batch can have several messages** (`payload.rs`), each with its source and fields of its own: a broker's messages
   are small, and each batch has a cost. They are decoded together. If that fails, the halves are tried until the
   messages at fault are alone, since they only came at the same time.
@@ -973,3 +979,5 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
   clock leave alone the states of a table that was replaced ([#704](https://github.com/polythings/timelake/issues/704))
 - 2026-12-26: rows that were read before a column was dropped, or changed its type, don't stop the pipeline any more:
   their batch is read again ([#701](https://github.com/polythings/timelake/issues/701))
+- 2026-12-26: messages that are compressed as a whole are unpacked, by default if their first bytes say that they are
+  ([#619](https://github.com/polythings/timelake/issues/619))

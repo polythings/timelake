@@ -14,6 +14,8 @@ use timelake::arrow::json::LineDelimitedWriter;
 use super::nested::Nesting;
 use super::rows::Layout;
 use super::{Place, ipc, line_protocol};
+use crate::compression;
+use crate::config::Compression;
 use crate::memory::{Budget, Limited, written_out};
 use crate::payload::{Message, Payload};
 use crate::slices::Slices;
@@ -39,7 +41,8 @@ pub(super) fn records_at(
         let records = |places: &[Place]| places.iter().map(|p| p.record).collect::<Vec<_>>();
         let records: Vec<_> = alike.iter().map(|places| records(places.as_ref())).collect();
         let records: Vec<_> = records.iter().map(Vec::as_slice).collect();
-        texts.extend(messages[message(alike[0].as_ref())].payload.records_at(&records, budget, nesting, layout)?);
+        let payload = nesting.opened(&messages[message(alike[0].as_ref())].payload, budget)?;
+        texts.extend(payload.records_at(&records, budget, nesting, layout)?);
     }
     Ok(texts)
 }
@@ -54,6 +57,11 @@ impl Payload {
     fn count(&self) -> usize {
         let mut count = 0;
         match self {
+            Self::Json(body) | Self::Ndjson(body) | Self::LineProtocol { lines: body, .. }
+                if compression::of(body) != Compression::None =>
+            {
+                return 1;
+            }
             Self::Json(body) => {
                 if items(body, |_, _| count += 1).is_err() {
                     return 1;

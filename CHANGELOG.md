@@ -113,6 +113,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timelake-ingest` reads records that are inside a JSON message: in an envelope (`decode.envelope`), as AWS IoT Core
   rules make them, also as base64 and compressed, and in an array next to the fields they share (`decode.records`). A
   rejected one is a dead letter by itself, with what was around it.
+- `timelake-ingest` unpacks messages that are compressed as a whole with gzip or zstd, as CloudWatch Logs sends them to a
+  stream. By default it sees that by a message's first bytes; `decode.compression` and `envelope.compression` say
+  otherwise ([docs](https://timelake.dev/docs/ingestion#compressed-messages),
+  [#619](https://github.com/polythings/timelake/issues/619)).
 - `timelake-ingest` reads Amazon Kinesis data streams ([docs](https://timelake.dev/docs/ingestion/kinesis)): all shards,
   also while they are split and merged, with the records of a partition key in order. How far it has read is in files
   next to the table, so it needs no other service. After a crash it goes on with the batch that was on its way, however
