@@ -436,7 +436,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   rollup isn't used now until its next refresh, which replaces the buckets of that time. `EXPLAIN` names the rollups that
   aren't used (`unused_rollups`), and so does `timelake info`. Expiry records which time was changed
   (`timelake.changed-rows`). Buckets stay if nothing tells whether their rows were deleted or dropped by retention, and
-  `timelake info` on the rollup says up to which time. For changes from before the upgrade, see the upgrade guide.
+  `timelake info` on the rollup says up to which time. A delete that doesn't say who made it only counts as dropped by
+  retention if a retention of Timelake 0.7.0 could have made it
+  ([#763](https://github.com/polythings/timelake/issues/763)). For changes from before the upgrade, see the upgrade
+  guide.
 - Rollups: a refresh is one commit now, however many buckets it computes. One of more than about a million rows took
   several. If one stopped in between, or if two ran at the same time, and the raw table was rolled back, queries could
   count rows that were gone, and no later refresh took them out
