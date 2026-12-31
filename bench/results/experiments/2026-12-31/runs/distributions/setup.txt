@@ -1,0 +1,5 @@
+tree of crates: 5d9ee8edfd9449a77fa05412008ec3c31e8e3a04
+CPU(s):                                  8
+Mem:              15           0           3           0          10          14
+/dev/nvme0n1    442G   19G  424G   5% /work
+bd3f70c9e2a3f5e49255c3a3c929b9d60eadaeb13107c17db0e64e63af2ff942  crates/timelake-py/python/timelake/_timelake.abi3.so

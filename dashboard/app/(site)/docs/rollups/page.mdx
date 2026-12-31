@@ -284,7 +284,9 @@ FROM factory.fans GROUP BY fan, bucket;
 The answers are the same as from the readings, bit for bit: the bins of several buckets merge into those of all their
 readings. The column holds the bins, as a struct of lists that other engines can read, and `distribution(rpm)` or
 `time_weighted_distribution(rpm)` merges them if you query the rollup itself. This state is the largest that a rollup
-stores, so it is used where a bucket has 64 readings or more. Such a rollup is created with row groups of 8,192 rows,
+stores, about 90 bytes for each bucket and series, or 130 if weighted by time. So it is used where a bucket has 64
+readings or more, and pays from some hundred on: take buckets wide enough for that. [`quantile` and
+`approx_quantile`](/docs/querying#percentiles-exact-estimated-and-from-a-rollup) are never answered from it. Such a rollup is created with row groups of 8,192 rows,
 since one thread reads and merges a row group; set `timelake.row-group-rows` in `WITH (…)` for another size.
 
 ## Gaps

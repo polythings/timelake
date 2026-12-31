@@ -1,0 +1,79 @@
+a2d5900e53f69f1248277d638ad5d80113d0b916f86601e0e1e0c46ef4141b8c  crates/timelake-py/python/timelake/_timelake.abi3.so
+0 {"rollup": "plain", "buckets": "1 hour", "refresh": "first", "s": 0.45, "peak MB": 539}
+0 {"rollup": "plain", "buckets": "1 hour", "refresh": "late", "s": 0.02, "peak MB": 164}
+0 {"rollup": "with distribution", "buckets": "1 hour", "refresh": "first", "s": 1.8, "peak MB": 1506}
+0 {"rollup": "with distribution", "buckets": "1 hour", "refresh": "late", "s": 0.04, "peak MB": 169}
+0 {"rollup": "with time_weighted_distribution", "buckets": "1 hour", "refresh": "first", "s": 2.0, "peak MB": 1709}
+0 {"rollup": "with time_weighted_distribution", "buckets": "1 hour", "refresh": "late", "s": 0.04, "peak MB": 174}
+0 {"rollup": "plain", "buckets": "10 minutes", "refresh": "first", "s": 0.62, "peak MB": 632}
+0 {"rollup": "plain", "buckets": "10 minutes", "refresh": "late", "s": 0.06, "peak MB": 190}
+0 {"rollup": "with distribution", "buckets": "10 minutes", "refresh": "first", "s": 6.31, "peak MB": 2098}
+0 {"rollup": "with distribution", "buckets": "10 minutes", "refresh": "late", "s": 0.64, "peak MB": 487}
+0 {"rollup": "with time_weighted_distribution", "buckets": "10 minutes", "refresh": "first", "s": 7.14, "peak MB": 2570}
+0 {"rollup": "with time_weighted_distribution", "buckets": "10 minutes", "refresh": "late", "s": 0.75, "peak MB": 589}
+1 {"rollup": "plain", "buckets": "1 hour", "refresh": "first", "s": 0.45, "peak MB": 568}
+1 {"rollup": "plain", "buckets": "1 hour", "refresh": "late", "s": 0.03, "peak MB": 165}
+1 {"rollup": "with distribution", "buckets": "1 hour", "refresh": "first", "s": 1.79, "peak MB": 1518}
+1 {"rollup": "with distribution", "buckets": "1 hour", "refresh": "late", "s": 0.04, "peak MB": 171}
+1 {"rollup": "with time_weighted_distribution", "buckets": "1 hour", "refresh": "first", "s": 2.0, "peak MB": 1689}
+1 {"rollup": "with time_weighted_distribution", "buckets": "1 hour", "refresh": "late", "s": 0.04, "peak MB": 170}
+1 {"rollup": "plain", "buckets": "10 minutes", "refresh": "first", "s": 0.62, "peak MB": 626}
+1 {"rollup": "plain", "buckets": "10 minutes", "refresh": "late", "s": 0.06, "peak MB": 189}
+1 {"rollup": "with distribution", "buckets": "10 minutes", "refresh": "first", "s": 6.27, "peak MB": 2039}
+1 {"rollup": "with distribution", "buckets": "10 minutes", "refresh": "late", "s": 0.64, "peak MB": 503}
+1 {"rollup": "with time_weighted_distribution", "buckets": "10 minutes", "refresh": "first", "s": 7.15, "peak MB": 2519}
+1 {"rollup": "with time_weighted_distribution", "buckets": "10 minutes", "refresh": "late", "s": 0.76, "peak MB": 624}
+2 {"rollup": "plain", "buckets": "1 hour", "refresh": "first", "s": 0.46, "peak MB": 559}
+2 {"rollup": "plain", "buckets": "1 hour", "refresh": "late", "s": 0.03, "peak MB": 168}
+2 {"rollup": "with distribution", "buckets": "1 hour", "refresh": "first", "s": 1.78, "peak MB": 1486}
+2 {"rollup": "with distribution", "buckets": "1 hour", "refresh": "late", "s": 0.04, "peak MB": 176}
+2 {"rollup": "with time_weighted_distribution", "buckets": "1 hour", "refresh": "first", "s": 2.01, "peak MB": 1717}
+2 {"rollup": "with time_weighted_distribution", "buckets": "1 hour", "refresh": "late", "s": 0.04, "peak MB": 172}
+2 {"rollup": "plain", "buckets": "10 minutes", "refresh": "first", "s": 0.6, "peak MB": 678}
+2 {"rollup": "plain", "buckets": "10 minutes", "refresh": "late", "s": 0.05, "peak MB": 187}
+2 {"rollup": "with distribution", "buckets": "10 minutes", "refresh": "first", "s": 6.23, "peak MB": 2223}
+2 {"rollup": "with distribution", "buckets": "10 minutes", "refresh": "late", "s": 0.65, "peak MB": 510}
+2 {"rollup": "with time_weighted_distribution", "buckets": "10 minutes", "refresh": "first", "s": 7.17, "peak MB": 2568}
+2 {"rollup": "with time_weighted_distribution", "buckets": "10 minutes", "refresh": "late", "s": 0.76, "peak MB": 641}
+=== a million rows at once
+ ~ timelake==0.7.0 (from file:///work/w/a9bd0a81c0f7-rel/crates/timelake-py)
+bf227a15e5f99aeeb8c48f0fa495e33d4a5fbee9dc09509787bf3f53ca574e98  crates/timelake-py/python/timelake/_timelake.abi3.so
+0 {"rollup": "plain", "buckets": "1 hour", "refresh": "first", "s": 0.43, "peak MB": 539}
+0 {"rollup": "plain", "buckets": "1 hour", "refresh": "late", "s": 0.03, "peak MB": 161}
+0 {"rollup": "with distribution", "buckets": "1 hour", "refresh": "first", "s": 1.8, "peak MB": 1510}
+0 {"rollup": "with distribution", "buckets": "1 hour", "refresh": "late", "s": 0.04, "peak MB": 170}
+0 {"rollup": "with time_weighted_distribution", "buckets": "1 hour", "refresh": "first", "s": 1.98, "peak MB": 1772}
+0 {"rollup": "with time_weighted_distribution", "buckets": "1 hour", "refresh": "late", "s": 0.04, "peak MB": 170}
+0 {"rollup": "plain", "buckets": "10 minutes", "refresh": "first", "s": 0.6, "peak MB": 648}
+0 {"rollup": "plain", "buckets": "10 minutes", "refresh": "late", "s": 0.05, "peak MB": 188}
+0 {"rollup": "with distribution", "buckets": "10 minutes", "refresh": "first", "s": 5.11, "peak MB": 3448}
+0 {"rollup": "with distribution", "buckets": "10 minutes", "refresh": "late", "s": 0.63, "peak MB": 468}
+0 {"rollup": "with time_weighted_distribution", "buckets": "10 minutes", "refresh": "first", "s": 6.21, "peak MB": 4486}
+0 {"rollup": "with time_weighted_distribution", "buckets": "10 minutes", "refresh": "late", "s": 0.75, "peak MB": 587}
+1 {"rollup": "plain", "buckets": "1 hour", "refresh": "first", "s": 0.45, "peak MB": 560}
+1 {"rollup": "plain", "buckets": "1 hour", "refresh": "late", "s": 0.03, "peak MB": 167}
+1 {"rollup": "with distribution", "buckets": "1 hour", "refresh": "first", "s": 1.82, "peak MB": 1544}
+1 {"rollup": "with distribution", "buckets": "1 hour", "refresh": "late", "s": 0.04, "peak MB": 174}
+1 {"rollup": "with time_weighted_distribution", "buckets": "1 hour", "refresh": "first", "s": 2.04, "peak MB": 1778}
+1 {"rollup": "with time_weighted_distribution", "buckets": "1 hour", "refresh": "late", "s": 0.04, "peak MB": 172}
+1 {"rollup": "plain", "buckets": "10 minutes", "refresh": "first", "s": 0.59, "peak MB": 650}
+1 {"rollup": "plain", "buckets": "10 minutes", "refresh": "late", "s": 0.05, "peak MB": 192}
+1 {"rollup": "with distribution", "buckets": "10 minutes", "refresh": "first", "s": 5.09, "peak MB": 3487}
+1 {"rollup": "with distribution", "buckets": "10 minutes", "refresh": "late", "s": 0.64, "peak MB": 502}
+1 {"rollup": "with time_weighted_distribution", "buckets": "10 minutes", "refresh": "first", "s": 6.27, "peak MB": 4482}
+1 {"rollup": "with time_weighted_distribution", "buckets": "10 minutes", "refresh": "late", "s": 0.75, "peak MB": 554}
+2 {"rollup": "plain", "buckets": "1 hour", "refresh": "first", "s": 0.45, "peak MB": 589}
+2 {"rollup": "plain", "buckets": "1 hour", "refresh": "late", "s": 0.03, "peak MB": 169}
+2 {"rollup": "with distribution", "buckets": "1 hour", "refresh": "first", "s": 1.77, "peak MB": 1481}
+2 {"rollup": "with distribution", "buckets": "1 hour", "refresh": "late", "s": 0.04, "peak MB": 175}
+2 {"rollup": "with time_weighted_distribution", "buckets": "1 hour", "refresh": "first", "s": 2.02, "peak MB": 1748}
+2 {"rollup": "with time_weighted_distribution", "buckets": "1 hour", "refresh": "late", "s": 0.04, "peak MB": 179}
+2 {"rollup": "plain", "buckets": "10 minutes", "refresh": "first", "s": 0.6, "peak MB": 622}
+2 {"rollup": "plain", "buckets": "10 minutes", "refresh": "late", "s": 0.05, "peak MB": 189}
+2 {"rollup": "with distribution", "buckets": "10 minutes", "refresh": "first", "s": 5.05, "peak MB": 3454}
+2 {"rollup": "with distribution", "buckets": "10 minutes", "refresh": "late", "s": 0.63, "peak MB": 485}
+2 {"rollup": "with time_weighted_distribution", "buckets": "10 minutes", "refresh": "first", "s": 6.23, "peak MB": 4488}
+2 {"rollup": "with time_weighted_distribution", "buckets": "10 minutes", "refresh": "late", "s": 0.76, "peak MB": 604}
+Updated 1 path from the index
+[aws 20:10:41] took 427 s
+[aws 20:10:41] exit 0

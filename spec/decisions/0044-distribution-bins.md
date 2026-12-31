@@ -30,6 +30,9 @@ answer.
 - **64, 96, or 192 bins** instead of 128.
 - **8 distinct values as they are,** or as many as there are bins.
 - **Row groups** of a million rows in the rollup, as in any table, or of fewer.
+- **Answering `approx_quantile` and `quantile`** on the raw table from a stored distribution, or only
+  `distribution_quantile`.
+- **131,072 rows of a rollup with distributions at once** in a refresh, or a million, as in other rollups.
 - For the groups: **one gap at a time,** or several at once, and **null below 120 rows** for every bucket, or an answer
   where the groups are clear.
 
@@ -114,12 +117,49 @@ An outlier among values that are within a factor of ten: up to a million times a
 the median is off by 0.07 points. At 10 million times they have 29 bins (0.07 points, the 5th percentile 0.28), and at a
 billion times 2, which is no answer.
 
-**Raw results:** those of the engine are in [the experiments of
-2026-12-26](../../bench/results/experiments/2026-12-26/distributions.md), and those of the groups by the number of rows.
-None in the repository for the prototypes.
+**In a rollup, measured again on 2026-12-31,** after refreshes had changed: a c8gd.2xlarge that did nothing else, 1,000
+series with a reading every 10 seconds for 7 days, hourly buckets. A bucket and series takes 12.4 bytes with an average,
+minimum, maximum, and count, 89.8 with a distribution, and 132.3 with one weighted by time. The 95th percentile of each
+hour of a day, median of 15, in ms:
 
-**To repeat it:** `uv run python bench/scripts/distributions.py groups`, `errors`, `rollup`, or `row-groups`, with the
-engine. The other kinds of bins would have to be built again.
+| Series | `distribution_quantile`, rollup | The same, raw rows | `approx_quantile`, raw rows | `quantile`, raw rows |
+|--:|--:|--:|--:|--:|
+| 10 | 8.7 | 10.6 | 10.2 | 8.2 |
+| 100 | 18.1 | 58.2 | 57.4 | 39.1 |
+| 1,000 | 35.7 | 126.0 | 111.7 | 93.1 |
+
+A refresh of everything, and of one late row in each of 20 series, medians of 3:
+
+| What a bucket has | 1 hour: all of it, s | Peak MB | 10 minutes: all of it, s | Peak MB | Late rows: 1 hour, s | 10 minutes, s |
+|---|--:|--:|--:|--:|--:|--:|
+| Average, minimum, maximum, and count | 0.77 | 330 | 0.93 | 400 | 0.04 | 0.06 |
+| These and `distribution` | 2.29 | 1,179 | 6.61 | 1,524 | 0.05 | 0.60 |
+| These and `time_weighted_distribution` | 2.52 | 1,432 | 7.48 | 1,923 | 0.05 | 0.71 |
+
+From how many readings in a bucket the rollup is faster, in ms, rollup / raw rows:
+
+| Readings an hour | Hours of a day: 100 series | 1,000 series | Days of a week: 100 series | 1,000 series |
+|--:|--:|--:|--:|--:|
+| 30 | 9.1 / 7.3 | 21.5 / 20.4 | 15.8 / 11.3 | 51.3 / 56.1 |
+| 60 | 11.6 / 9.0 | 33.6 / 33.5 | 23.2 / 16.0 | 77.7 / 101.3 |
+| 120 | 14.4 / 11.3 | 59.6 / 58.1 | 34.6 / 23.6 | 126.4 / 219.4 |
+| 360 | 15.4 / 58.5 | 35.0 / 123.6 | 32.2 / 58.2 | 126.7 / 666.1 |
+
+The rows that a refresh sorts and writes at once, for a million buckets of 10 minutes, on an m8gd.8xlarge (32 cores),
+medians of 3:
+
+| Rows at once | `distribution`, s | Peak MB | `time_weighted_distribution`, s | Peak MB |
+|--:|--:|--:|--:|--:|
+| 1,048,576, as for other rollups | 5.09 | 3,454 | 6.23 | 4,486 |
+| **131,072** | 6.27 | 2,098 | 7.15 | 2,568 |
+
+**Raw results:** those of the engine are in the experiments of
+[2026-12-26](../../bench/results/experiments/2026-12-26/distributions.md) and
+[2026-12-31](../../bench/results/experiments/2026-12-31/README.md), which has the build's sha256, and those of the groups
+by the number of rows. None in the repository for the prototypes.
+
+**To repeat it:** `uv run python bench/scripts/distributions.py` with `groups`, `errors`, `rollup`, `row-groups`, `hours`,
+`density`, or `refresh`, with a release build of the engine. The other kinds of bins would have to be built again.
 
 ## Decision
 
@@ -133,19 +173,33 @@ A rollup with distributions gets row groups of 8,192 rows, unless its definition
 group and merges its states, which is most of the work. With the default, 1,000 series took 5.6 times as long, about as
 long as from the raw rows. From 1,024 to 16,384 rows the times are close, and at 8,192 the file is the smallest.
 
+**`quantile` and `approx_quantile` always read the raw rows.** The first is exact and interpolates. The second is at most
+0.52 points off on average for every shape, and a distribution about 5 to 13 for four of them. Whether it would be depends on
+the values in each bucket, which aren't known when a query is planned. So neither gets a worse answer because a rollup
+exists. `distribution_quantile(distribution(x), q)` says what it is, and gives the same number from the rollup and from
+the raw rows. `timelake.rollup-routing` turns that off, like every use of rollups.
+
+**A rollup is used where a bucket has 64 readings or more.** Around that number, both take about the same time for 1,000
+series, and over a week the rollup starts to win. For 100 series and up to 120 readings, it costs up to 11 ms.
+
+**131,072 rows at once.** That takes two fifths off the peak of the memory for a million buckets, and 15 to 23% more time.
+Fewer rows than that, as in most hourly rollups, aren't affected.
+
 Several groups are an answer for any number of rows: chance rarely makes one too many. With few rows a rare group can be
 missing, and from 60 on it seldom is. One group is an answer from 120 rows on, which is an argument, because another one
 can have too few rows to show.
 
 ## How sure we are
 
-High for the bins: the differences are large, and that merging is exact is tested. Medium for the rule of the groups,
+High for the bins: the differences are large, and that merging is exact is tested, also through random histories of late
+rows, corrections, deletions, and refreshes in steps. Medium for the rule of the groups,
 whose shapes are made up. Its limit of 4 standard deviations is from a sweep: at 3.5, 10% of the buckets with 1,440
 evenly spread values had a group too many, at 4 0.3%. The final rule, which finds several gaps at once, has 1.3%.
 
 ## What the measurements can't show
 
-Real signals, and how often their groups are what a person would say. Relative bins of other widths than 1%, and other
+A refresh that stores distributions takes 3.6 to 4.8 times as much memory as one without, and what most of it is wasn't
+looked into. Real signals, and how often their groups are what a person would say. Relative bins of other widths than 1%, and other
 sketches for quantiles, weren't measured.
 
 ## What would change our mind

@@ -1,0 +1,4 @@
+{"create_s": 2.03, "bytes_per_bucket": 90.3}
+10 series, ms: {'rollup': 8.7, 'raw rows': 10.6, 'approx_quantile, raw rows': 10.2, 'quantile, raw rows': 8.2}
+100 series, ms: {'rollup': 18.1, 'raw rows': 58.2, 'approx_quantile, raw rows': 57.4, 'quantile, raw rows': 39.1}
+1000 series, ms: {'rollup': 35.7, 'raw rows': 126.0, 'approx_quantile, raw rows': 111.7, 'quantile, raw rows': 93.1}

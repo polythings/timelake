@@ -3,7 +3,7 @@ number: 49
 title: Distributions
 area: SQL functions
 status: done
-updated: 2026-12-26
+updated: 2026-12-31
 versions: [unreleased]
 related: [27, 28, 30]
 issues: [125, 632]
@@ -11,7 +11,7 @@ issues: [125, 632]
 
 # 49. Distributions
 
-**Done** · updated 2026-12-26 · versions unreleased · milestone: [Time-series SQL](milestones/time-series-sql.md)
+**Done** · updated 2026-12-31 · versions unreleased · milestone: [Time-series SQL](milestones/time-series-sql.md)
 · related: [spec 27](0027-rollups.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md)
 · decision records: [Distributions in bins of one width, that merge exactly](decisions/0044-distribution-bins.md)
 
@@ -83,27 +83,51 @@ c8gd.2xlarge (8 cores) that did nothing else, with its local disk. One run.
 
 | What a bucket holds | Bytes per bucket and series | Seconds to compute |
 |---|--:|--:|
-| Average, minimum, maximum, and count | 12.1 | 0.51 |
-| `time_weighted_mean` | 22.8 | 0.52 |
-| `distribution` | 88.4 | 1.83 |
-| `time_weighted_distribution` | 130.5 | 2.05 |
+| Average, minimum, maximum, and count | 12.4 | 0.68 |
+| `time_weighted_mean` | 23.8 | 0.67 |
+| `distribution` | 89.8 | 2.02 |
+| `time_weighted_distribution` | 132.3 | 2.16 |
 
-Charts in buckets of 6 hours, medians of 7, in ms, rollup / raw rows:
+The 95th percentile of each hour of a day, median of 15, in ms:
+
+| Series | `distribution_quantile`, rollup | The same, raw rows | `approx_quantile`, raw rows | `quantile`, raw rows |
+|--:|--:|--:|--:|--:|
+| 10 | 8.7 | 10.6 | 10.2 | 8.2 |
+| 100 | 18.1 | 58.2 | 57.4 | 39.1 |
+| 1,000 | 35.7 | 126.0 | 111.7 | 93.1 |
+
+Charts of the week in buckets of 6 hours, medians of 7, in ms, rollup / raw rows:
 
 | Chart | 1 series | 100 series | 1,000 series |
 |---|--:|--:|--:|
-| 95th percentile, `distribution` | 8.3 / 6.3 | 67.0 / 60.1 | 126.2 / 714.5 |
-| Groups, `distribution` | 8.4 / 6.1 | 70.7 / 64.4 | 156.2 / 755.0 |
-| Share above 50, `time_weighted_distribution` | 9.8 / 6.8 | 82.3 / 108.0 | 157.2 / 624.1 |
-| `time_weighted_mean` | 10.8 / 6.1 | 13.4 / 51.8 | 33.4 / 278.5 |
-| 95th percentile, `approx_quantile`, which no rollup has | 6.1 | 47.3 | 562.4 |
+| 95th percentile, `distribution` | 9.1 / 6.0 | 35.7 / 59.9 | 154.8 / 710.0 |
+| Groups, `distribution` | 9.5 / 6.1 | 40.3 / 64.8 | 192.2 / 751.7 |
+| Share above 50, `time_weighted_distribution` | 11.0 / 6.2 | 50.2 / 107.5 | 204.2 / 624.6 |
+| `time_weighted_mean` | 10.6 / 6.0 | 12.4 / 51.1 | 30.6 / 276.5 |
+| 95th percentile, `approx_quantile`, which no rollup has | 5.6 | 45.2 | 557.8 |
 
-So a rollup with distributions pays for many series, or for data that is dropped. For a few series the raw rows are as
-fast. A rollup is used where a bucket has 64 rows or more, since merging a state costs as much as adding about 60.
+A refresh of everything, and of one late row in each of 20 series, medians of 3:
+
+| What a bucket has | 1 hour: all of it, s | Peak MB | 10 minutes: all of it, s | Peak MB | Late rows: 1 hour, s | 10 minutes, s |
+|---|--:|--:|--:|--:|--:|--:|
+| Average, minimum, maximum, and count | 0.77 | 330 | 0.93 | 400 | 0.04 | 0.06 |
+| These and `distribution` | 2.29 | 1,179 | 6.61 | 1,524 | 0.05 | 0.60 |
+| These and `time_weighted_distribution` | 2.52 | 1,432 | 7.48 | 1,923 | 0.05 | 0.71 |
+
+So a rollup with distributions pays for many series, for data that is dropped, and for buckets with some hundred readings
+or more. For a few series the raw rows are as fast. A rollup is used where a bucket has 64 rows or more, since merging a
+state costs as much as adding about 60.
+
+**Which function is answered from it:** only the `distribution` ones. `quantile` is exact, and `approx_quantile` is closer
+for some shapes than a distribution is, so both read the raw rows even if a rollup has the distribution of their column.
+
+**A refresh** sorts and writes at most 131,072 rows with distributions at once, instead of a million, since each takes up
+to 3 KB in memory. States of another layout, from another version, are refused, as for the other states.
 
 **Errors:** at most 0.4 points of the rank on average for 23 of 28 shapes, and zero for up to 128 different values. The
-worst is a tail over many orders of magnitude, with 13 points. Tables: [experiments of
-2026-12-26](../bench/results/experiments/2026-12-26/distributions.md).
+worst is a tail over many orders of magnitude, with 13 points. Tables: experiments of
+[2026-12-26](../bench/results/experiments/2026-12-26/distributions.md) and
+[2026-12-31](../bench/results/experiments/2026-12-31/README.md).
 
 **Bins no narrower than a billionth of the largest value.** A millionth was too coarse: an outlier 100,000 times as
 large as the rest left 6 bins for them. With a billionth, one a million times as large leaves the rest as they were, and
@@ -140,3 +164,5 @@ chance among 20 of them like groups. So the state has both numbers, for about a 
 ## History
 
 - 2026-12-26: built.
+- 2026-12-31: tested through refreshes by series, in steps, and after deletions; less memory for a refresh; measured
+  again.

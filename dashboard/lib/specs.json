@@ -616,7 +616,7 @@
     "title": "Distributions",
     "area": "SQL functions",
     "status": "done",
-    "updated": "2026-12-26",
+    "updated": "2026-12-31",
     "versions": ["unreleased"],
     "summary": "A fan that turns at 1,200 rpm for 40 minutes of an hour and is off for 20 has an average of 800 rpm, a speed that it never had. `distribution(value)` and `time_weighted_distribution(time, value)` keep which values there were, and how often or for how long, in one small state. A rollup stores it. Percentiles, histograms, the time above a limit, the mean while running, and the groups that the values fall into are read from it, for any limit that is chosen later and for wider buckets.",
     "related": [27, 28, 30],

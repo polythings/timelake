@@ -207,6 +207,10 @@ fn quantiles_shares_and_means() {
     for percent in 1..=100 {
         assert_eq!(hundred.quantile(f64::from(percent) / 100.0), Some(f64::from(percent)));
     }
+    // A fan that never ran: 0% of the time above the limit, no mean while running, and the mean of all.
+    let off = Shape::of(&bins((0..=100).map(|i| f64::from(i) / 50.0)));
+    assert_eq!((off.share(50.0, f64::INFINITY), off.range(50.0, f64::INFINITY)), (Some(0.0), None));
+    assert!((off.range(f64::NEG_INFINITY, f64::INFINITY).unwrap().mean - 1.0).abs() < 1e-9);
     let none = Shape::of(&bins([f64::NAN]));
     assert_eq!((none.quantile(0.5), none.share(0.0, 1.0)), (None, None));
 }

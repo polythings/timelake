@@ -1,5 +1,7 @@
 # Experiments of 2026-12-26: distributions (#125, #632)
 
+Measured again, with the refreshes of today, on [2026-12-31](../2026-12-31/README.md).
+
 How exact, how large, and how fast the engine's distributions are. The decision, with what else was tried, is in
 [record 44](../../../../spec/decisions/0044-distribution-bins.md).
 
