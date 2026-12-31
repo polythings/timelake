@@ -220,7 +220,11 @@ fn gate(op: Op, pattern: &str) -> (Held, Gate) {
 async fn pass(gates: &Mutex<Vec<Gate>>, op: Op, path: &str) {
     let gate = {
         let mut gates = gates.lock().unwrap_or_else(PoisonError::into_inner);
-        let found = gates.iter().position(|g| g.op == op && path.contains(&g.pattern));
+        let fits = |pattern: &str| match pattern.split_once('*') {
+            Some((first, then)) => path.split_once(first).is_some_and(|(_, rest)| rest.contains(then)),
+            None => path.contains(pattern),
+        };
+        let found = gates.iter().position(|g| g.op == op && fits(&g.pattern));
         found.map(|i| gates.remove(i))
     };
     if let Some(gate) = gate {
@@ -409,13 +413,18 @@ impl FaultyStore {
         self.faults().push(Fault { op, pattern: pattern.to_string() });
     }
 
-    /// Holds the next `op` on a path containing `pattern` before it takes effect, so a test can
+    /// Holds the next `op` on a path containing `pattern`, which can have one `*`, before it takes effect, so a test can
     /// run other work in between without a clock. [`Op::Get`], [`Op::Put`], [`Op::Delete`] and
     /// [`Op::List`] only.
     pub(crate) fn hold(&self, op: Op, pattern: &str) -> Held {
         let (held, gate) = gate(op, pattern);
         self.gates.lock().unwrap_or_else(PoisonError::into_inner).push(gate);
         held
+    }
+
+    /// Forgets the gates of [`Self::hold`] that no request has come to.
+    pub(crate) fn open_gates(&self) {
+        self.gates.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
     /// Holds request `n`, whatever it is, counting from 1 from here.
