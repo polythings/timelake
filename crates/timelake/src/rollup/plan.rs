@@ -6,7 +6,9 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::windows;
+use timelake_format::progress::Progress;
+
+use super::Reflects;
 use crate::changes::Changes;
 use crate::error::Result;
 use crate::query::time::HOUR_MICROS;
@@ -26,8 +28,7 @@ const MAX_STRETCHES: usize = 16;
 /// How many rows one query for some series gives, about.
 const ROWS_AT_ONCE: u64 = 1 << 20;
 
-/// The buckets that a refresh takes out of a rollup, and those that it computes.
-#[derive(Default)]
+/// The buckets that one step of a refresh takes out of a rollup, and those that it computes.
 pub(crate) struct Buckets {
     /// Rows of them can be gone from the raw table, of any series.
     pub outdated: Ranges,
@@ -35,6 +36,10 @@ pub(crate) struct Buckets {
     pub computed: Vec<Part>,
     /// Series can be gone from buckets that aren't outdated: those that are stored and not computed again.
     pub gone: bool,
+    /// What the rollup reflects once these are written.
+    pub reflects: Reflects,
+    /// How far the refresh has come then.
+    pub progress: Progress,
 }
 
 /// What a refresh computes with one query.
@@ -51,6 +56,25 @@ impl Part {
     pub(crate) fn whole(range: Option<Range<i64>>) -> Self {
         Self { range, among: None }
     }
+
+    /// How long its time is, if it has an end.
+    pub(super) fn long(&self) -> Option<i64> {
+        let range = self.range.as_ref().filter(|range| range.start > -FAR && range.end < FAR)?;
+        Some(range.end.saturating_sub(range.start))
+    }
+
+    /// Its first buckets, `long` in all, and the others. `None` if it has no more.
+    pub(super) fn cut(&self, long: i64) -> Result<Option<(Self, Self)>> {
+        let Some(range) = self.range.as_ref().filter(|_| self.long().is_some_and(|all| all > long)) else {
+            return Ok(None);
+        };
+        let at = range.start.saturating_add(long);
+        let of = |range: Range<i64>| {
+            let among = self.among.as_ref().map(|among| among.within(std::slice::from_ref(&range))).transpose()?;
+            Ok::<_, crate::Error>(Self { range: Some(range), among: among.map(Arc::new) })
+        };
+        Ok(Some((of(range.start..at)?, of(at..range.end)?)))
+    }
 }
 
 impl Buckets {
@@ -63,8 +87,13 @@ impl Buckets {
 }
 
 /// How to compute `changes` of a table with about `series` series. With `always`, only for the series that changed,
-/// however many did.
-pub(super) fn parts(changes: &Changes, series: usize, always: bool) -> Result<Vec<Part>> {
+/// however many did. `windows` cuts times into those of one query each.
+pub(super) fn parts(
+    changes: &Changes,
+    series: usize,
+    always: bool,
+    windows: impl Fn(&[Range<i64>]) -> Ranges,
+) -> Result<Vec<Part>> {
     let (width, counts) = (changes.width(), changes.series_by_time());
     let all = counts.iter().map(|(_, n)| *n).max().unwrap_or(0).max(series);
     let of = |one_of: usize| {
@@ -74,7 +103,7 @@ pub(super) fn parts(changes: &Changes, series: usize, always: bool) -> Result<Ve
     let many = merge(of(ONE_OF).collect());
     let whole: Ranges = merge(of(ONE_OF_BESIDE).collect());
     let whole: Ranges = whole.into_iter().filter(|t| !both(&many, std::slice::from_ref(t)).is_empty()).collect();
-    let mut out: Vec<_> = windows(&whole, width).into_iter().map(|range| Part::whole(Some(range))).collect();
+    let mut out: Vec<_> = windows(&whole).into_iter().map(|range| Part::whole(Some(range))).collect();
     let some = subtract(&changes.times(), &whole);
     for stretch in joined(&some, GAP_MICROS.max(width), MAX_STRETCHES) {
         for range in with_rows(&counts, &stretch, width) {
@@ -83,6 +112,18 @@ pub(super) fn parts(changes: &Changes, series: usize, always: bool) -> Result<Ve
         }
     }
     Ok(out)
+}
+
+/// The times of `changes`, each with the part of the work for a whole bucket that the changed series are, about.
+pub(super) fn work(changes: &Changes, series: usize) -> Vec<(Range<i64>, f64)> {
+    let counts = changes.series_by_time();
+    let all = counts.iter().map(|(_, n)| *n).max().unwrap_or(0).max(series).max(1);
+    #[expect(clippy::cast_precision_loss, reason = "an estimate")]
+    let part = |n: usize| (n.saturating_mul(ONE_OF) as f64 / all as f64).min(1.0);
+    let whole = changes.everywhere().iter().map(|times| (times.clone(), 1.0));
+    let mut out: Vec<_> = counts.iter().map(|(times, n)| (times.clone(), part(*n))).chain(whole).collect();
+    out.sort_by_key(|(times, _)| times.start);
+    out
 }
 
 /// `stretch` cut at buckets of `width`, so that about [`ROWS_AT_ONCE`] of them changed in each piece, by the `counts` of
@@ -137,23 +178,23 @@ mod tests {
     fn a_bucket_is_computed_for_all_series_once_many_changed() {
         // All of ten series changed in the bucket at 600, and one in the one at 0.
         let of = changes((0..10).map(|d| (d, 600)).chain([(3, 0)]));
-        assert_eq!(planned(&parts(&of, 10, false).unwrap()), [(600..660, true), (0..60, false)]);
-        assert_eq!(planned(&parts(&of, 10, true).unwrap()), [(0..660, false)]);
+        assert_eq!(planned(&parts(&of, 10, false, <[_]>::to_vec).unwrap()), [(600..660, true), (0..60, false)]);
+        assert_eq!(planned(&parts(&of, 10, true, <[_]>::to_vec).unwrap()), [(0..660, false)]);
         // The table has more series than changed anywhere.
-        assert_eq!(planned(&parts(&of, 100, false).unwrap()), [(0..660, false)]);
+        assert_eq!(planned(&parts(&of, 100, false, <[_]>::to_vec).unwrap()), [(0..660, false)]);
         let mut of = changes([(3, 0), (3, 600)]);
         of.add_everywhere(&[600..601; 1]);
-        assert_eq!(planned(&parts(&of, 100, true).unwrap()), [(600..660, true), (0..60, false)]);
+        assert_eq!(planned(&parts(&of, 100, true, <[_]>::to_vec).unwrap()), [(600..660, true), (0..60, false)]);
     }
 
     #[test]
     fn a_bucket_with_some_changes_is_computed_whole_beside_one_with_many() {
         // Of eight series, two changed at 0 and 120, and one in between and after a gap.
         let of = changes([(1, 0), (2, 0), (3, 60), (1, 120), (2, 120), (3, 600)]);
-        assert_eq!(planned(&parts(&of, 8, false).unwrap()), [(0..180, true), (600..660, false)]);
+        assert_eq!(planned(&parts(&of, 8, false, <[_]>::to_vec).unwrap()), [(0..180, true), (600..660, false)]);
         // Of nine, that is too few in between.
         let of = changes([(1, 0), (2, 0), (4, 0), (3, 60), (1, 120), (2, 120), (4, 120)]);
-        let planned = planned(&parts(&of, 9, false).unwrap());
+        let planned = planned(&parts(&of, 9, false, <[_]>::to_vec).unwrap());
         assert_eq!(planned, [(0..60, true), (120..180, true), (60..120, false)]);
     }
 
@@ -206,7 +247,7 @@ mod tests {
         let mut changes = none();
         changes.add_all(&found).unwrap();
         println!("with a copy for one rollup: {} MB", mb("VmRSS") - first);
-        let parts = parts(&changes, 0, true).unwrap();
+        let parts = parts(&changes, 0, true, <[_]>::to_vec).unwrap();
         println!("with {} parts: {} MB, at most {} MB", parts.len(), mb("VmRSS") - first, mb("VmHWM") - first);
     }
 }

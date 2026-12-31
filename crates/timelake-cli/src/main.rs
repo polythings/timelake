@@ -87,24 +87,7 @@ enum Cmd {
         format: Format,
     },
     /// Compact, apply retention, refresh rollups, expire snapshots. All tables if none given.
-    Maintain {
-        tables: Vec<String>,
-        /// Don't compact small or unsorted files.
-        #[arg(long)]
-        no_compact: bool,
-        /// Don't drop partitions older than the table's retention.
-        #[arg(long)]
-        no_retention: bool,
-        /// Don't expire old snapshots (nor delete the files only they use).
-        #[arg(long)]
-        no_expire: bool,
-        /// Don't refresh the tables' rollups.
-        #[arg(long)]
-        no_rollups: bool,
-        /// Don't build a last-value index for tables without one. That reads the series and time of every row.
-        #[arg(long)]
-        no_index: bool,
-    },
+    Maintain(MaintainArgs),
     /// Bring tables to the current format: format version, last-value index, sorted and compacted
     /// files, head object. Each step is a commit; no snapshot expires for --keep-snapshots, so
     /// `rollback` brings back the rows and files from before. All tables if none given.
@@ -163,6 +146,47 @@ enum Cmd {
     },
     /// Rewrite timelake-tables.json, the table index for readers that cannot list (HTTPS, browsers).
     Index,
+}
+
+/// Which tables to maintain, and what to leave out.
+#[derive(clap::Args)]
+struct MaintainArgs {
+    tables: Vec<String>,
+    /// Don't compact small or unsorted files.
+    #[arg(long)]
+    no_compact: bool,
+    /// Don't drop partitions older than the table's retention.
+    #[arg(long)]
+    no_retention: bool,
+    /// Don't expire old snapshots (nor delete the files only they use).
+    #[arg(long)]
+    no_expire: bool,
+    /// Don't refresh the tables' rollups.
+    #[arg(long)]
+    no_rollups: bool,
+    /// Don't build a last-value index for tables without one. That reads the series and time of every row.
+    #[arg(long)]
+    no_index: bool,
+    /// Stop refreshing rollups after reading about this many values (rows × columns); the next run goes on.
+    #[arg(long, value_name = "N")]
+    max_refresh_values: Option<u64>,
+    /// Stop refreshing rollups after about this time, such as 5m, once the step on its way is done; the next run goes
+    /// on.
+    #[arg(long, value_name = "TIME", value_parser = timelake::parse_duration)]
+    max_refresh_time: Option<std::time::Duration>,
+}
+
+impl MaintainArgs {
+    fn options(&self) -> MaintainOptions {
+        let steps = MaintainSteps {
+            compact: !self.no_compact,
+            retention: !self.no_retention,
+            rollups: !self.no_rollups,
+            expire: !self.no_expire,
+            index: !self.no_index,
+        };
+        MaintainOptions { max_values: self.max_refresh_values, max_refresh_time: self.max_refresh_time, ..steps.into() }
+    }
 }
 
 #[derive(clap::Args)]
@@ -257,15 +281,9 @@ async fn run(cli: Cli) -> Result<()> {
             let result = Session::new(lake).latest_with_stats(&table).await?;
             print_batches(result.schema, &result.batches, format)
         }
-        Cmd::Maintain { tables, no_compact, no_retention, no_expire, no_rollups, no_index } => {
-            let steps = MaintainSteps {
-                compact: !no_compact,
-                retention: !no_retention,
-                rollups: !no_rollups,
-                expire: !no_expire,
-                index: !no_index,
-            };
-            maintain(&lake, tables, steps.into()).await
+        Cmd::Maintain(args) => {
+            let options = args.options();
+            maintain(&lake, args.tables, options).await
         }
         Cmd::Upgrade { tables, dry_run, no_compact, keep_snapshots } => {
             let opts = UpgradeOptions { dry_run, compact: !no_compact, keep_snapshots };
@@ -491,6 +509,11 @@ fn maintained(r: &MaintainReport) -> String {
         0 => String::new(),
         n => format!(", {n} of them only for the series that changed"),
     };
+    let rows_lost = match r.rows_lost {
+        0 => String::new(),
+        n => format!(", {n} rows computed for nothing: another process finished first"),
+    };
+    let refresh_more = if r.more_to_refresh { "; more to refresh, run again" } else { "" };
     let index = if r.index_built {
         format!(", built the last-value index ({:.1} MB read)", info::megabytes(r.index_bytes_read))
     } else {
@@ -498,7 +521,7 @@ fn maintained(r: &MaintainReport) -> String {
     };
     format!(
         "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), \
-         dropped {} partitions ({} files, {} rows), refreshed {} rollups ({} rows{by_series}{skipped}){index}, expired {} snapshots, deleted {} \
+         dropped {} partitions ({} files, {} rows), refreshed {} rollups ({} rows{by_series}{skipped}{rows_lost}{refresh_more}){index}, expired {} snapshots, deleted {} \
          objects{waiting}{kept}{outside}{lost}{repaired} in {:.2}s",
         r.partitions_compacted,
         r.files_rewritten,

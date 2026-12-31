@@ -293,6 +293,9 @@ class Table:
         expire: bool = True,
         rollups: bool = True,
         index: bool = True,
+        *,
+        max_refresh_values: int | None = None,
+        max_refresh_time: str | None = None,
     ) -> MaintainReport:
         """Compacts (sort and dedup), applies retention, refreshes the table's rollups and expires old snapshots.
 
@@ -301,6 +304,18 @@ class Table:
 
         Works on the newest version of the table, whichever one this handle has. Files that another process replaces
         meanwhile are left to it, and the run goes on with the rest.
+
+        With a limit, the refresh of rollups stops between two steps, and ``more_to_refresh`` is true if more is left to
+        do. The next run goes on there.
+
+        Args:
+            compact: Merge small or unsorted files.
+            retention: Drop partitions older than the retention.
+            expire: Expire old snapshots.
+            rollups: Refresh the rollups.
+            index: Build a last-value index if there is none.
+            max_refresh_values: Refresh rollups until about this many values (rows times columns) are read.
+            max_refresh_time: Refresh rollups for about this time, such as ``"5m"``. One step is taken in any case.
 
         Raises:
             ConflictError: Other processes replaced the files it was working on several times in a row, or kept

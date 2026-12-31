@@ -19,6 +19,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::changed_rows::ChangedRows;
+use crate::contract::parse_number_or_off;
 use crate::history::RolledBack;
 use crate::ingest_state::Stored;
 use crate::keys::KeyIds;
@@ -109,6 +110,8 @@ pub enum Kind {
     Duration,
     /// A duration, or `off`.
     DurationOrOff,
+    /// A non-negative integer, or `off`.
+    CountOrOff,
     /// One of a fixed set of names ([`Choice`]): how the docs list them, and the type's parser.
     OneOf {
         /// The names, as the docs list them.
@@ -159,6 +162,7 @@ impl Kind {
             },
             Self::Duration => parse_duration(s).map(drop),
             Self::DurationOrOff => parse_duration_or_off(s).map(drop),
+            Self::CountOrOff => parse_number_or_off::<u64>(s).map(drop),
             Self::OneOf { check, .. } => check(s),
             Self::Version => parses::<FormatVersion>(s),
             Self::KeyIds => parses::<KeyIds>(s),
@@ -182,6 +186,7 @@ impl fmt::Display for Kind {
             Self::EpochMillis => "milliseconds since the epoch",
             Self::Duration => "duration",
             Self::DurationOrOff => "duration or off",
+            Self::CountOrOff => "count or off",
             Self::OneOf { names, .. } => return f.write_str(&names()),
             Self::HeadFormat => "codec name or none",
             Self::Version => "semantic version",
@@ -414,6 +419,18 @@ pub static SETTINGS: &[Setting] = &[
                       data newer than the partition's end by this much and the partition has two small files, \
                       whether the append touched it or not. Rows from the future count as rows of now. `off` leaves \
                       it to the size tiers.",
+    },
+    Setting {
+        name: "inline-maintenance-values",
+        kind: Kind::CountOrOff,
+        default: DefaultValue::Value("15000000"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "The maintenance after one append stops refreshing rollups once it has read about this many \
+                      values of the table, which are rows times its columns, for all rollups together. The next \
+                      appends go on, without waiting for the refresh interval. Only a single bucket that has more is \
+                      computed at once. So an append after a load of history doesn't wait until all its buckets are \
+                      computed. Until they are, queries read the table's rows for them. `off` refreshes all at once.",
     },
     Setting {
         name: "read-dedup",
@@ -834,6 +851,15 @@ pub static SETTINGS: &[Setting] = &[
                       partitions that were dropped since.",
     },
     Setting {
+        name: "rollup-in-parts",
+        kind: Kind::Boolean,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "On a rollup: `true` once a refresh has taken more than one step. Its snapshots say then how far \
+                      that has come. If one doesn't, a release without that has committed.",
+    },
+    Setting {
         name: "rollup-source-uuid",
         kind: Kind::Uuid,
         default: DefaultValue::Unset("none"),
@@ -940,6 +966,7 @@ mod tests {
             property::EXPIRED_FILE_RETENTION,
             property::COMPACT_MIN_FILES,
             property::COMPACT_COLD_AFTER,
+            property::INLINE_MAINTENANCE_VALUES,
             property::INGEST_TIME_COLUMN,
             property::READ_DEDUP,
             property::READ_DEDUP_STRATEGY,
@@ -968,6 +995,7 @@ mod tests {
             property::ROLLUP_BUCKET,
             property::ROLLUP_AGGREGATES,
             property::ROLLUP_CREATED_AFTER,
+            property::ROLLUP_IN_PARTS,
             property::ROLLUP_SOURCE_UUID,
             property::ROLLUP_REFRESH_INTERVAL,
             property::ROLLUP_REFRESH_BY,
@@ -984,7 +1012,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 56, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 58, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

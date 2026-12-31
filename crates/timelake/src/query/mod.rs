@@ -56,8 +56,8 @@ pub(crate) mod time;
 pub use depth::with_stack_for;
 pub use query_stats::{QueryResult, QueryStats, ScanStats};
 pub(crate) use rollup::{
-    all_rows, counted, has_time_in, keys_times_and, last_time_in, readings_in, refresh_session, rollup_frame, rows_in,
-    rows_older_than, stored_rows, sure_readings,
+    all_rows, counted, has_time_in, keys_times_and, last_time_in, read_instead, readings_in, refresh_session,
+    rollup_frame, rows_in, rows_older_than, stored_rows, sure_readings,
 };
 pub use session::{Session, plan_query};
 pub use settings::{SessionSettings, session_key};

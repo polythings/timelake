@@ -109,7 +109,7 @@
     "title": "Settings",
     "area": "Tables and storage",
     "status": "done",
-    "updated": "2026-10-20",
+    "updated": "2026-12-30",
     "versions": ["0.5.0", "unreleased"],
     "summary": "Every engine feature has a setting that turns it on or off or picks its behaviour, at the table, session or call level, declared once in a registry that drives validation, `SHOW`, the CLI and the docs.",
     "related": [4, 21],
@@ -347,7 +347,7 @@
     "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A rollup is a Timelake table of aggregates per time bucket, defined in SQL, refreshed incrementally from the raw table's changed buckets, and used automatically by the reader with exact answers. Coarser queries and fewer keys are answered by re-aggregating a rollup, and wider rollups are computed from narrower ones.",
     "related": [12, 28, 30, 31],
-    "issues": [15, 136, 616, 638, 763],
+    "issues": [15, 136, 616, 638, 679, 763],
     "milestones": ["time-series-sql", "millions-of-series"]
   },
   {

@@ -187,7 +187,7 @@ pub(super) async fn check_buckets(store: &Arc<FaultyStore>, case: &str) {
 }
 
 /// Why queries on `iot.r` don't use its rollups, as `EXPLAIN` has it.
-async fn unused(store: &Arc<FaultyStore>) -> Vec<String> {
+pub(super) async fn unused(store: &Arc<FaultyStore>) -> Vec<String> {
     let s = Session::new(reopen(store));
     let sql = "EXPLAIN SELECT time_bucket(INTERVAL '1 day', time) AS b, count(*) FROM iot.r GROUP BY b";
     let mut out = vec![];
@@ -831,7 +831,9 @@ async fn a_rollup_takes_no_deleted_rows_from_another() {
     let hours = stored(&store, "r_hour").await;
 
     let refreshed = store.fork();
-    refresh(&reopen(&refreshed), &"iot.r_day".parse().unwrap(), None, RollupRefresh::Always, None).await.unwrap();
+    refresh(&reopen(&refreshed), &"iot.r_day".parse().unwrap(), None, RollupRefresh::Always, None, Limits::default())
+        .await
+        .unwrap();
     crate::flush().await;
     let created = store.fork();
     let (name, width) = WIDTHS.iter().find(|(name, _)| *name == "r_day").unwrap();
@@ -858,10 +860,9 @@ async fn an_append_before_the_record_of_a_drop_can_be_rolled_back() {
 
     let mut record = store.hold(Op::Put, &format!("iot/r/metadata/v{}.metadata.json", t.version() + 1));
     let lake = reopen(&store);
-    let refreshing =
-        tokio::spawn(
-            async move { refresh(&lake, &"iot.r_hour".parse().unwrap(), None, RollupRefresh::Always, None).await },
-        );
+    let refreshing = tokio::spawn(async move {
+        refresh(&lake, &"iot.r_hour".parse().unwrap(), None, RollupRefresh::Always, None, Limits::default()).await
+    });
     record.arrived().await;
     append_without_index(&t, &[batch(&[(days_ago(11) + HOUR / 2, 1, 1.0)])]).await;
     record.release();
@@ -1156,7 +1157,11 @@ async fn any_order(seed: u64) {
 }
 
 /// One step of [`any_order`], and what it was.
-async fn random_step(store: &Arc<FaultyStore>, step: usize, pick: &mut impl FnMut(usize) -> usize) -> String {
+pub(super) async fn random_step(
+    store: &Arc<FaultyStore>,
+    step: usize,
+    pick: &mut impl FnMut(usize) -> usize,
+) -> String {
     let raw = reopen(store).table("iot.r").await.unwrap();
     // Up to 30 hours of readings of a device.
     let [first, hours] = [pick(240), 1 + pick(30)].map(|n| i64::try_from(n).unwrap() * HOUR);

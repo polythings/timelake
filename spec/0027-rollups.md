@@ -6,14 +6,14 @@ status: done
 updated: 2026-12-31
 versions: [0.5.0, 0.7.0, unreleased]
 related: [12, 28, 30, 31]
-issues: [15, 136, 616, 638, 763]
+issues: [15, 136, 616, 638, 679, 763]
 ---
 
 # 27. Materialized rollups
 
 **Done** · updated 2026-12-31 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 12](0012-late-data-and-dedup.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md)
-· decision records: [A rollup that another program rewrote is out of use until it is created again](decisions/0021-rollup-out-of-use.md), [New rows can land in objects before they are committed, off by default](decisions/0041-landing-objects.md), [A refresh computes only the series that changed](decisions/0049-refresh-by-series.md)
+· decision records: [A rollup that another program rewrote is out of use until it is created again](decisions/0021-rollup-out-of-use.md), [New rows can land in objects before they are committed, off by default](decisions/0041-landing-objects.md), [A refresh computes only the series that changed](decisions/0049-refresh-by-series.md), [A long refresh is saved in steps, and its memory is limited by query](decisions/0067-refreshes-in-steps.md)
 
 ## Summary
 
@@ -117,10 +117,12 @@ sequence number above the recorded one. Compaction keeps the newest data sequenc
 either, so a rollup keeps history the raw table has dropped. The changed buckets are recomputed from the raw table
 (read with dedup on), a window of at least a day at a time, and written to the rollup in parts of about a million rows.
 Dedup on read keeps the newest copy of each bucket, and the rollup's own compaction removes the rest.
-- **A refresh is one commit** (#405), the first build of a rollup too. It brings the files of all parts and records the
-  new raw snapshot, so readers see the rollup from before the refresh or from after it. Until 0.7.0, each part was a
-  commit, and the last one had the record. If the refresh stopped in between and the raw table was rolled back then,
-  buckets of rows that were gone stayed in the rollup: the record fitted, and nothing said which ones they were.
+- **A step of a refresh is one commit** (#405, #679), and most refreshes have one step. The first build of a rollup
+  takes steps, too. A commit brings the files of all parts and a record of what is done. Someone who reads the rollup
+  itself sees it from before a step or from after it, so while a longer refresh is on its way, some buckets are newer
+  than others. Queries on the raw table know which. Until 0.7.0, each part was a commit, and only the last one had a
+  record. If the refresh stopped in between and the raw table was rolled back then, buckets of rows that were gone
+  stayed in the rollup: the record fitted, and nothing said which ones they were.
   - It holds the rows of one part in memory, and the end of each of its files. The ends of earlier parts are sent first.
   - If it fails, it deletes the files it wrote, unless it can't tell whether its commit got through. If its process ends,
     they stay in the store until orphan files are deleted (#50). The grace period there has to be longer than the longest
@@ -128,6 +130,62 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
 - `timelake maintain` and `REFRESH MATERIALIZED ROLLUP` refresh every time. Inline maintenance after an append
   refreshes a rollup once its last refresh is older than `timelake.rollup-refresh-interval` (default 1 minute, `off`
   for never), so a busy table doesn't commit to its rollups on every append.
+- **A refresh takes steps, a commit for each** (#679). So one that was stopped goes on after its last step, and a caller can
+  end it between two. A step has several queries, so memory doesn't depend on how much is new
+  ([decision 67](decisions/0067-refreshes-in-steps.md)).
+  - **How long a step is:** about 50 million rows of the raw table (storage option `timelake_refresh_rows`, `0` for one
+    commit), one bucket at least. The rows of a time are estimated from the files' bounds and counts: of the rollup that
+    the query is routed to in the times that this one has right, and of the raw table in the others. If only some series
+    are computed, a step has more time. What fits into one step is one commit, with the requests of one. If the caller
+    gave a time, the first step has one query, and each later one only as much as the time that is left is enough for, by
+    the pace so far.
+  - **Memory:** `timelake_refresh_memory_bytes`, or the `memory-limit` of the session that runs `REFRESH`, is for the
+    queries, and changes nothing about the commits. One query reads about 5 million rows, or as few as fit a quarter of the
+    limit if each row has a bucket of its own. It has a partition per 64 MB of the limit at most, and writes to the disk
+    what doesn't fit. One that fails for lack of memory is done again in two halves; the next ones are as short, and twice
+    as long after eight that fit. If one bucket alone is too much, the refresh fails, and the error names both settings.
+    The caches, what is read, and the rows on their way to a file aren't counted.
+  - **Which buckets:** those that changed up to a raw snapshot G, the goal, from the newest to the oldest, each computed
+    from the newest raw snapshot. Once they are through, the rollup reflects G, and what came later is next. So a goal is
+    reached however many rows keep coming, and wherever.
+  - **What the rollup says:** until then it still reflects the raw snapshot from before (S, or none in a first refresh).
+    The snapshot of each step has a note, `timelake.rollup-progress`: `{"goal": {"id": …, "sequence": …, "from": …,
+    "until": …, "first": …}, "newest": …}`. All buckets that start from `from` on and before `until` (µs) have all rows
+    up to G. `newest` is the last raw snapshot that some buckets are computed from, if that can be after the one that
+    the rollup reflects.
+  - **Queries use both parts:** the buckets that are done by G, the others by S. If rows were deleted after S, only those
+    that are done are used until the end.
+  - **A lost note costs work, not answers, with one exception.** A program without the note, 0.7.0 among them, starts at
+    S, and the note leaves with its commit. The exception: if the raw table is rolled back to a snapshot between S and
+    `newest`, 0.7.0 can use buckets with rows that are gone, until this version refreshes the rollup
+    ([decision 67](decisions/0067-refreshes-in-steps.md)).
+  - **A query on an older version** of the raw table than `newest` doesn't use the rollup, since it can have newer rows.
+  - **A rollback** can take out a raw snapshot that buckets are from, while S is still in the history. If it took out
+    one from G to `newest`, nothing counts as done. If it took out one after S and up to `newest`, all buckets that
+    aren't done are computed again. A first refresh begins again as a first one then, and takes what is left of dropped
+    partitions. The note has `first` for that: up to when partitions had been dropped as it began. If more were dropped
+    since, buckets of that time can have rows that are gone. So those that start before the time in
+    `timelake.dropped-before` stay as they are, and `rows_skipped` counts the readings that they may lack. Without the
+    note, nothing tells whether it was a first refresh, so the same goes, and the property `timelake.rollup-in-parts`,
+    which is set before the first step, says that any snapshot after S can be one.
+  - **The rollup's own maintenance** runs once, after the last step that a refresh takes, so that the files of a day aren't
+    merged after each. If the process ends before, the next refresh does it.
+  - **Two refreshes at once:** a step is only committed on the note that it began with. The other one has written the same
+    buckets then, and this work is lost (`rows_lost`). After an append, the refresh that lost leaves the rest to the
+    other one.
+  - **One commit in any case** if a file has no time bounds, or if the last refresh was by 0.7.0 or older, which kept no
+    record of the columns.
+- **A refresh after an append has a limit** (#679, `timelake.inline-maintenance-values`, 15 million rows × columns of
+  the raw table, for all rollups of the table together). After a load of history, one append would otherwise compute
+  everything, and take as long. The rollup whose last commit is oldest comes first, then the others from the narrowest
+  on, each with what is left. If the first one isn't the narrowest, it gets up to half of the limit. If a rollup that
+  isn't the first can't have all that it lacks, the ones after it wait, since they would read raw rows in its place. The
+  exception is a single bucket with more values than the limit: it is computed if nothing else was, so there is one at
+  most in an append. A step that fails doesn't count towards the limit, so that a rollup that fails each time
+  doesn't take the turns of the others: that costs at most the reading of one step for each failing rollup in an append.
+  `timelake maintain` and `REFRESH` have no limit.
+- **A caller's limit:** `maintain` takes one by time and one by values. It ends between two steps, after one at least if
+  there is one to take, reports `more_to_refresh`, and gives rollups their turns as after an append.
 - **What the raw table dropped stays as it was computed.** Retention drops whole partitions, and the commit that does
   records in `timelake.dropped-before` up to where. The time only moves forward. A bucket that starts before it may have
   lost rows, and a refresh leaves it alone (except the first refresh, which takes what there is): computed again from a
@@ -599,5 +657,7 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 - 2026-12-26: a refresh computes only the series that changed, in the buckets in which they did (#638); settings
   `rollup-refresh-by` and `rollup-skip-equal-rows`.
 - 2026-12-26: a refresh of several rollups computes the wider ones from the narrower ones also while rows come in (#746).
+- 2026-12-30: a refresh takes steps, goes on where it was stopped, and keeps to a memory limit; after an append it has a
+  limit (#679).
 - 2026-12-31: a delete that doesn't say who made it only counts as a retention of 0.7.0 if that could have made it.
   Before, corrections of earlier days were lost with it (#763).

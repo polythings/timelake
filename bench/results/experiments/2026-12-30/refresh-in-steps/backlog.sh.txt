@@ -1,0 +1,35 @@
+# A backlog of days over all series at the narrowest width, with a memory limit far below what one commit takes. SERIES, DAYS, LIMIT_MB.
+set -e
+export RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+W=$PWD; T=$W/target/steps; mkdir -p $T; SERIES=${SERIES:-25000}; DAYS=${DAYS:-3}; LIMIT_MB=${LIMIT_MB:-2048}
+lib() { sha256sum "$("$T/$1/src/.venv/bin/python" -c "import timelake; print(timelake._timelake.__file__)")" | cut -c1-64; }
+for name in before after oldest; do
+  mkdir -p $T/$name; rsync -a --delete --exclude /target --exclude /.venv --exclude /.git --exclude node_modules ./ $T/$name/src/; cd $T/$name/src
+  [ $name != before ] || GIT_CEILING_DIRECTORIES=$T/$name git apply before.patch
+  [ $name != oldest ] || sed -i 's/const NEWEST_FIRST: bool = true;/const NEWEST_FIRST: bool = false;/' crates/timelake/src/rollup/steps.rs
+  CARGO_TARGET_DIR=$T/$name/target uv sync --frozen -q --reinstall-package timelake > $T/$name.log 2>&1 || { tail -30 $T/$name.log; exit 1; }
+  echo "PROGRAM $name $(lib $name | cut -c1-16)"; cd $W
+done
+[ $(for n in before after oldest; do lib $n; done | grep -E "^.{64}\$" | sort -u | wc -l) = 3 ] || { echo "THE SAME PROGRAM"; exit 1; }
+nproc; free -m | sed -n 2p
+root=$S3_PREFIX/backlog; aws s3 rm --recursive --only-show-errors $root/ || true; trap 'aws s3 rm --recursive --only-show-errors $root/' EXIT
+py() { local n=$1; shift; $T/$n/src/.venv/bin/python steps.py "$@"; }
+py after $root --do backlog --late 0.02 --series $SERIES --days $DAYS; mark=$(py after $root --do mark)
+limit="{\"timelake_refresh_memory_bytes\": \"$((LIMIT_MB << 20))\"}"
+H=$(((DAYS + 1) * 24)); see() { py after $root --do "$1" --name "$2" --hours $H --series $SERIES; }
+again() { py after $root --do reset --name $mark; }
+one() { again; py $2 $root --do refresh --name "$1" --options "$3" | tee /tmp/one-$$; }
+for run in $(seq ${RUNS:-2}); do
+  [ -n "$NO_BEFORE" ] || one "before, no steps" before '{}'
+  one "after, $LIMIT_MB MB" after "$limit"
+  [ $run != 1 ] || { s=$(python3 -c "import json;print(json.loads(open('/tmp/one-$$').read())['s'])"); see check "after, $LIMIT_MB MB"; see query "after, all done"; }
+  [ -n "$QUICK" ] || one "after, no limit" after '{}'
+done
+half=$(python3 -c "print(round($s * 0.6, 1))"); echo "#### killed after $half s of $s, then run to the end"
+for name in after $([ -n "$QUICK" ] || echo oldest before); do
+  [ $name = before ] && o='{}' || o="$limit"
+  again; see query "nothing done"; py $name $root --do refresh --name "$name, not killed" --options "$o" --kill $half || echo "$name: killed"
+  see query "$name, after the kill"; py $name $root --do refresh --name "$name, the rest" --options "$o"; see check "$name, after the rest"
+done
+one "after, $LIMIT_MB MB" after "$limit"; see clean "after the catch-up"
+[ -n "$QUICK" ] || for name in before after after before; do py $name $root --do small --name $name --hours $((H + (i = i + 1))) --series $SERIES; done

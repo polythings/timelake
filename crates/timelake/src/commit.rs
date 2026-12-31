@@ -190,7 +190,7 @@ async fn holds(change: &Change, props: &HashMap<String, String>, before: &Table,
     if !refreshes && !matches!(change, Change::Index { .. } | Change::Overwrite { .. }) {
         return Ok(true);
     }
-    if !same_rows(before, now) || refreshes && !Reflects::same(before, now) {
+    if !same_rows(before, now) || refreshes && !Reflects::same_progress(before, now) {
         return Ok(false);
     }
     if change.removed().is_empty() {

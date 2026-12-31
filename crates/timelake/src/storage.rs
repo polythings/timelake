@@ -84,6 +84,10 @@ pub struct Storage {
     commit_queue: CommitQueue,
     /// Whether a commit returns before its version hint and head are written.
     background_writes: bool,
+    /// About how many rows one step of a refresh reads, `None` for all at once.
+    refresh_rows: Option<u64>,
+    /// How many bytes of memory the queries of a refresh may take.
+    refresh_memory: Option<u64>,
     /// Whether writers ask a catalog to wait, and a catalog does.
     commit_requests: bool,
     /// Whether conditional writes need no test: one passed, the option is `off`, or the files are on the local disk.
@@ -200,6 +204,16 @@ pub const BACKGROUND_WRITES_OPTION: &str = "timelake_background_writes";
 /// and whether a catalog does so: `on` (the default) or `off`.
 pub const COMMIT_REQUESTS_OPTION: &str = "timelake_commit_requests";
 
+/// Storage option: about how many rows of the raw table one step of a rollup's refresh reads (default 50,000,000),
+/// one bucket at least (spec 27). Each step is a commit, and a refresh that was stopped goes on after the last one. Fewer
+/// rows save more often, with more commits and files. With `0`, a refresh is one commit.
+pub const REFRESH_ROWS_OPTION: &str = "timelake_refresh_rows";
+
+/// Storage option: how many bytes of memory the queries of one refresh may take (default `0`: no limit). Each
+/// reads less time to fit, and what still doesn't is written to the disk. `REFRESH ROLLUP` in a session with a `memory-limit`
+/// goes by that.
+pub const REFRESH_MEMORY_BYTES_OPTION: &str = "timelake_refresh_memory_bytes";
+
 /// Storage option mapping a warehouse URL onto a local directory (see [`Storage::open`]).
 pub const LOCAL_ROOT_OPTION: &str = "timelake_local_root";
 
@@ -273,6 +287,7 @@ pub const METADATA_CACHE_BYTES_OPTION: &str = "timelake_metadata_cache_bytes";
 pub const CONDITIONAL_WRITE_CHECK_OPTION: &str = "timelake_conditional_write_check";
 
 const DEFAULT_OPEN_READS: usize = 64;
+const DEFAULT_REFRESH_ROWS: u64 = 50_000_000;
 const DEFAULT_CACHE_MEMORY_BYTES: u64 = 256 << 20;
 const DEFAULT_CACHE_DISK_BYTES: u64 = 4 << 30;
 const DEFAULT_CACHE_BLOCK_BYTES: u64 = 1 << 20;
@@ -417,8 +432,13 @@ fn take_commit_queue(options: &mut HashMap<String, String>) -> Result<CommitQueu
 
 /// Removes option `key`, a number of bytes, from `options`.
 fn take_bytes(options: &mut HashMap<String, String>, key: &str, default: u64) -> Result<u64> {
+    take_number(options, key, "bytes", default)
+}
+
+/// Removes option `key`, a number of `what`, from `options`.
+fn take_number(options: &mut HashMap<String, String>, key: &str, what: &str, default: u64) -> Result<u64> {
     options.remove(key).map_or(Ok(default), |v| {
-        v.trim().parse().map_err(|_| Error::config(format!("{key} must be a number of bytes, got {v:?}")))
+        v.trim().parse().map_err(|_| Error::config(format!("{key} must be a number of {what}, got {v:?}")))
     })
 }
 
@@ -589,9 +609,19 @@ impl Storage {
         let metadata_cache_bytes = take_bytes(&mut options, METADATA_CACHE_BYTES_OPTION, DEFAULT_METADATA_CACHE_BYTES)?;
         let commit_queue = take_commit_queue(&mut options)?;
         let background_writes = take_switch(&mut options, BACKGROUND_WRITES_OPTION)?.unwrap_or(true);
+        let refresh_rows = take_number(&mut options, REFRESH_ROWS_OPTION, "rows", DEFAULT_REFRESH_ROWS)?;
+        let refresh_memory = take_bytes(&mut options, REFRESH_MEMORY_BYTES_OPTION, 0)?;
         let commit_requests = take_switch(&mut options, COMMIT_REQUESTS_OPTION)?.unwrap_or(true);
         let store = Self::open_store(url, options, ReqwestConnector::default())?;
-        Ok(Self { metadata_cache_bytes, commit_queue, background_writes, commit_requests, ..store })
+        Ok(Self {
+            metadata_cache_bytes,
+            commit_queue,
+            background_writes,
+            refresh_rows: Some(refresh_rows).filter(|rows| *rows > 0),
+            refresh_memory: Some(refresh_memory).filter(|bytes| *bytes > 0),
+            commit_requests,
+            ..store
+        })
     }
 
     pub(crate) fn open_store(
@@ -656,6 +686,8 @@ impl Storage {
             metadata_cache_bytes: DEFAULT_METADATA_CACHE_BYTES,
             commit_queue: CommitQueue::default(),
             background_writes: true,
+            refresh_rows: Some(DEFAULT_REFRESH_ROWS),
+            refresh_memory: None,
             commit_requests: true,
             conditional_writes_trusted: Arc::default(),
             upload_buffer: UPLOAD_BUFFER,
@@ -692,6 +724,16 @@ impl Storage {
         self.commit_requests
     }
 
+    /// About how many rows of the raw table one step of a refresh reads (see [`REFRESH_ROWS_OPTION`]). `None` for all.
+    pub(crate) fn refresh_rows(&self) -> Option<u64> {
+        self.refresh_rows
+    }
+
+    /// How many bytes of memory the queries of a refresh may take (see [`REFRESH_MEMORY_BYTES_OPTION`]).
+    pub(crate) fn refresh_memory(&self) -> Option<u64> {
+        self.refresh_memory
+    }
+
     /// The requests sent to the store since it was opened, by any query, append or maintenance: retries included, and
     /// reads the block cache answered left out. All zero for local files.
     pub fn request_stats(&self) -> RequestStats {
@@ -722,6 +764,20 @@ impl Storage {
     #[cfg(test)]
     pub(crate) fn queue_commits(mut self, queue: CommitQueue) -> Self {
         self.commit_queue = queue;
+        self
+    }
+
+    /// This store as `timelake_refresh_rows=<rows>` would open it.
+    #[cfg(test)]
+    pub(crate) fn refresh_in(mut self, rows: u64) -> Self {
+        self.refresh_rows = Some(rows).filter(|rows| *rows > 0);
+        self
+    }
+
+    /// This store as `timelake_refresh_memory_bytes=<bytes>` would open it.
+    #[cfg(test)]
+    pub(crate) fn refresh_within(mut self, bytes: u64) -> Self {
+        self.refresh_memory = Some(bytes);
         self
     }
 

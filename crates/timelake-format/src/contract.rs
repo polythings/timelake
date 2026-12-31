@@ -235,6 +235,9 @@ pub struct Contract {
     /// Inline auto-maintenance rewrites a partition whole once the table holds data newer than the
     /// partition's end by this much (`None`: never).
     pub compact_cold_after: Option<Duration>,
+    /// The maintenance after an append refreshes rollups with at most this many values (rows × columns) of the table, and
+    /// later appends go on (`None`: it does all that is due).
+    pub inline_maintenance_values: Option<u64>,
     /// The Timelake reader removes copies of a `(series…, time)` when reading.
     pub read_dedup: bool,
     /// How the Timelake reader removes copies.
@@ -307,6 +310,7 @@ impl Contract {
     const DEFAULT_MAX_BATCH_IDS: usize = 100_000;
     const DEFAULT_COMPACT_MIN_FILES: usize = 8;
     const DEFAULT_COMPACT_COLD_AFTER: Duration = Duration::from_secs(3600);
+    const DEFAULT_INLINE_MAINTENANCE_VALUES: u64 = 15_000_000;
     const DEFAULT_HEAD_FORMAT: &str = "arrow";
     const DEFAULT_HEAD_INLINE_BYTES: u64 = 1 << 20;
     const DEFAULT_HEAD_READ_BYTES: u64 = 4 << 20;
@@ -345,6 +349,8 @@ impl Contract {
                 .duration_or_off(property::EXPIRED_FILE_RETENTION, Self::DEFAULT_EXPIRED_FILE_RETENTION)?,
             compact_min_files: p.number(property::COMPACT_MIN_FILES, Self::DEFAULT_COMPACT_MIN_FILES)?,
             compact_cold_after: p.duration_or_off(property::COMPACT_COLD_AFTER, Self::DEFAULT_COMPACT_COLD_AFTER)?,
+            inline_maintenance_values: p
+                .number_or_off(property::INLINE_MAINTENANCE_VALUES, Self::DEFAULT_INLINE_MAINTENANCE_VALUES)?,
             read_dedup: p.flag(property::READ_DEDUP, p.flag(property::DEDUP, false)?)?,
             read_dedup_strategy: p.choice(property::READ_DEDUP_STRATEGY, ReadDedupStrategy::Merge)?,
             filter_pushdown: p.choice(property::FILTER_PUSHDOWN, AutoBool::Auto)?,
@@ -572,6 +578,12 @@ impl Properties<'_> {
         })
     }
 
+    /// A number, or `None` for `off`.
+    fn number_or_off<T: FromStr>(&self, key: &str, default: T) -> Result<Option<T>> {
+        self.get(key)
+            .map_or(Ok(Some(default)), |s| parse_number_or_off(s).map_err(|e| FormatError::new(format!("{key} {e}"))))
+    }
+
     /// A number that means something only when it is set.
     fn optional_number(&self, key: &str) -> Result<Option<i64>> {
         self.get(key).map(|_| self.number(key, 0)).transpose()
@@ -637,6 +649,14 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
 /// Parses a duration as [`parse_duration`] does, or `off` (in any case) as `None`.
 pub fn parse_duration_or_off(s: &str) -> Result<Option<Duration>> {
     if s.trim().eq_ignore_ascii_case("off") { Ok(None) } else { parse_duration(s).map(Some) }
+}
+
+/// Parses a non-negative integer, or `off` (in any case) as `None`.
+pub(crate) fn parse_number_or_off<T: FromStr>(s: &str) -> Result<Option<T>> {
+    if s.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    s.parse().map(Some).map_err(|_| FormatError::new(format!("must be a non-negative integer or off, got {s:?}")))
 }
 
 /// Whole microseconds of `d`, at most `i64::MAX` (settings can name durations of centuries).

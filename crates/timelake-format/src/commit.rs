@@ -243,7 +243,13 @@ impl FileTotals {
 /// Whether a summary property is state of the table, not of the commit that set it: every later
 /// commit has it too, compaction included, until one sets a new value.
 pub fn is_carried(key: &str) -> bool {
-    [summary::ROLLUP_SOURCE_SNAPSHOT, summary::ROLLUP_SOURCE_SEQUENCE, summary::ROLLUP_FIELD_IDS].contains(&key)
+    [
+        summary::ROLLUP_SOURCE_SNAPSHOT,
+        summary::ROLLUP_SOURCE_SEQUENCE,
+        summary::ROLLUP_FIELD_IDS,
+        summary::ROLLUP_PROGRESS,
+    ]
+    .contains(&key)
         || key.starts_with(summary::INGEST_STATE)
 }
 

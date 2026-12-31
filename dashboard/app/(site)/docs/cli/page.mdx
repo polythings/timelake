@@ -161,6 +161,8 @@ timelake maintain iot.readings --no-expire
 | `--no-expire` | Skip snapshot expiry and file cleanup. |
 | `--no-rollups` | Skip refreshing the tables' [rollups](/docs/rollups). |
 | `--no-index` | Leave a table without a [last-value index](/docs/architecture#last-value-index) as it is. |
+| `--max-refresh-time TIME` | Stop refreshing rollups after about this time, such as `5m`, once the [step](/docs/rollups#steps) on its way is done. The next run goes on. |
+| `--max-refresh-values N` | The same after reading about this many values (rows × columns). |
 
 A table with a time column and a series key has no last-value index after another engine has committed to it, or has deleted the index with orphan files. `timelake maintain` builds one from the data. For that, it reads the series key and the time of every row, and then the newest rows. Appends don’t do it in their own maintenance. Where another engine commits often and `timelake maintain` runs on a schedule, each run reads those columns of the whole table again: use `--no-index` there, and build the index now and then.
 

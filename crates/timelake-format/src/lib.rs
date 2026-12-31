@@ -61,6 +61,7 @@ pub mod name;
 pub mod nested;
 #[cfg(feature = "write")]
 pub mod order;
+pub mod progress;
 pub mod rollup;
 #[cfg(feature = "write")]
 pub mod rows;
@@ -120,6 +121,9 @@ pub mod property {
     /// Inline maintenance rewrites a partition whole (sorted, duplicates removed) once the table
     /// holds data newer than the partition's end by this much, or `off`.
     pub const COMPACT_COLD_AFTER: &str = "timelake.compact-cold-after";
+    /// The maintenance after one append stops refreshing rollups after this many values (rows × columns) of the table,
+    /// and later appends go on, or `off`.
+    pub const INLINE_MAINTENANCE_VALUES: &str = "timelake.inline-maintenance-values";
     /// The column holding each row's insertion time (`_ingest_ts`), set by the writer; absent for
     /// tables without one. Among rows with the same `(series…, time)` the latest insertion wins.
     pub const INGEST_TIME_COLUMN: &str = "timelake.ingest-time-column";
@@ -197,6 +201,10 @@ pub mod property {
     pub const ROLLUP_AGGREGATES: &str = "timelake.rollup-aggregates";
     /// On a rollup: the sequence number of the raw table's snapshot when the rollup was created, 0 if there was none.
     pub const ROLLUP_CREATED_AFTER: &str = "timelake.rollup-created-after";
+    /// On a rollup: `true` once an append has refreshed only a part of it. If its snapshot lacks
+    /// [`crate::summary::ROLLUP_PROGRESS`] then, a program without it has committed, and the rollup can have rows of any
+    /// version of the raw table after the one that it reflects.
+    pub const ROLLUP_IN_PARTS: &str = "timelake.rollup-in-parts";
     /// On a rollup: the UUID of its raw table, which another table with the same name hasn't.
     pub const ROLLUP_SOURCE_UUID: &str = "timelake.rollup-source-uuid";
     /// On a rollup: inline maintenance of the raw table refreshes the rollup once its last refresh
@@ -251,6 +259,9 @@ pub mod summary {
     /// as JSON ([`crate::rollup::RollupFieldIds`]). A commit of Timelake 0.7.0 or older, which goes by the names, loses
     /// them: it carries over the two above and nothing else.
     pub const ROLLUP_FIELD_IDS: &str = "timelake.rollup-field-ids";
+    /// On a rollup: how far the refreshes after appends have come with the next version of the raw table, as JSON
+    /// ([`crate::progress::Progress`]). Queries don't go by it, only the next refresh.
+    pub const ROLLUP_PROGRESS: &str = "timelake.rollup-progress";
     /// All commits after this sequence number, up to the snapshot, were made by a Timelake that finds columns by their
     /// field ids, or only added files. Each commit of such a Timelake carries it over; one of 0.7.0 or older, or of
     /// another program, leaves it out.

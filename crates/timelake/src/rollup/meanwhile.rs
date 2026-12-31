@@ -182,7 +182,7 @@ pub(super) async fn without_field_ids(table: &Table) {
 }
 
 /// Changes the summary of the newest snapshot of `table`.
-async fn change_newest(table: &Table, change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) {
+pub(super) async fn change_newest(table: &Table, change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) {
     change_metadata(table, |metadata| {
         let current = metadata["current-snapshot-id"].clone();
         let snapshots = metadata["snapshots"].as_array_mut().unwrap();

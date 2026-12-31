@@ -9,6 +9,7 @@ use arrow::array::{AsArray, RecordBatch};
 use arrow::compute::max;
 use arrow::datatypes::{DataType, Int64Type, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::ScalarValue;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::functions_aggregate::expr_fn as agg;
 use datafusion::logical_expr::expr::{AggregateFunction, Sort};
@@ -153,18 +154,49 @@ fn aggregate_expr(a: &Aggregate, time: &str) -> Result<Expr> {
     })
 }
 
+/// A refresh under a memory limit has at most one partition per this much of it. Each keeps buckets, and buffers that
+/// can't go to the disk: with a quarter of this, a refresh of a day of 60,000 series took up to 40% longer on 32 cores, and
+/// with more, no less (decision 67).
+const PARTITION_MEMORY: usize = 64 << 20;
+
 /// A session for computing `rollup` from this version of `raw`: reads with dedup on, whatever the table says, so
 /// each reading counts once, and routes to the raw table's other rollups, so a rollup is computed
 /// from a finer one where that one is up to date (hours from minutes) instead of from every row.
 /// A rollup may have any number of buckets.
-pub(crate) async fn refresh_session(raw: &Table, rollup: &crate::TableName) -> Result<SessionContext> {
+///
+/// Its queries take at most `memory` bytes, and write to the disk what doesn't fit.
+pub(crate) async fn refresh_session(raw: &Table, rollup: &crate::TableName, memory: Option<u64>) -> Result<Session> {
     let mut config = Session::config();
     config.options_mut().set("timelake.read_dedup", "true")?;
     config.options_mut().set("timelake.max_time_buckets", "0")?;
-    let session = Session::with_config(raw.lake().clone(), config);
+    config.options_mut().set("timelake.memory_limit", &memory.unwrap_or(0).to_string())?;
+    let session = Session::with_config(raw.lake().clone(), config).with_partitions_of(PARTITION_MEMORY);
     let options = session.context().state().config().options().clone();
     super::route::prepare_refresh(raw, rollup, &options, &session.routes).await;
-    Ok(session.context().clone())
+    Ok(session)
+}
+
+/// A rollup of `raw` that a refresh of `def` in `times` reads instead of it, by the routes of its `session`, and in
+/// which times it does. In the others it reads `raw`.
+pub(crate) fn read_instead(
+    session: &Session,
+    raw: &Table,
+    def: &Definition,
+    times: &Range<i64>,
+) -> Result<Option<(Table, Ranges)>> {
+    let plan = rollup_frame(session.context(), raw, def, &Part::whole(Some(times.clone())))?.into_optimized_plan()?;
+    let mut read = None;
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node {
+            let table = TimelakeProvider::of_scan(scan).map(TimelakeProvider::table);
+            read = read.take().or_else(|| table.filter(|table| table.name() != raw.name()).cloned());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(read.and_then(|rollup| {
+        let times = super::route::right_of(&session.routes, raw.name(), rollup.name(), def.width)?;
+        Some((rollup, times))
+    }))
 }
 
 /// The buckets of rollup `def` computed from `raw`, for the rows in `ranges` (all rows for `None`):

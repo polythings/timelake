@@ -40,9 +40,10 @@ use super::signal::{Method, Output, state_type, udaf};
 use super::time;
 use crate::TableName;
 use crate::lake::Lake;
-use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge, subtract};
+use crate::ranges::{FAR, Ranges, both, ceil, complement, floor, merge, subtract};
 use crate::rollup::{
-    Definition, Reflects, RollupFunction, changed, cut_buckets, layout, partitions, problem, since_refresh,
+    Definition, Reflects, RollupFunction, changed, cut_buckets, layout, partitions, problem, rows_until, segments,
+    since_refresh,
 };
 use crate::table::{LiveEntry, Table};
 
@@ -111,6 +112,13 @@ fn keep(name: &TableName, prepared: Option<Routes>, routes: &RouteMap) {
     };
 }
 
+/// The times that rollup `name` of `raw` has right by its `routes`, in whole buckets of `width`.
+pub(super) fn right_of(routes: &RouteMap, raw: &TableName, name: &TableName, width: i64) -> Option<Ranges> {
+    let routes = routes.read().unwrap_or_else(PoisonError::into_inner).get(raw).cloned()?;
+    let clean = &routes.rollups.iter().find(|c| c.rollup.name() == name)?.clean;
+    Some(clean.iter().map(|r| ceil(r.start, width)..floor(r.end, width)).filter(|r| !r.is_empty()).collect())
+}
+
 fn has_routes(raw: &Table, options: &ConfigOptions) -> bool {
     !raw.contract().rollups.is_empty() && routable(raw, options)
 }
@@ -156,11 +164,21 @@ async fn candidate(
 ) -> Option<Result<Candidate, (TableName, String)>> {
     let rollup = lake.table_recent(name, interval, PLANNING_REUSE).await.ok()?;
     let def = Definition::of(&rollup).ok().filter(|def| def.source == *raw.name())?;
-    let reflects = Reflects::of(&rollup)?;
+    Reflects::of(&rollup)?;
     if let Some(problem) = problem(raw, (&rollup, &def)) {
         return Some(Err((name.clone(), problem)));
     }
-    let mut dirty = changed(raw, files, reflects.sequence(), def.width)?;
+    // It has rows that this version doesn't have yet.
+    if rows_until(&rollup) > Some(raw.metadata().last_sequence_number()) {
+        return None;
+    }
+    let mut dirty = vec![];
+    for segment in segments(raw, &rollup) {
+        dirty.extend(match segment.problem {
+            Some(_) => segment.times,
+            None => both(&changed(raw, files, segment.reflects.sequence(), def.width)?, &segment.times),
+        });
+    }
     let rollup_files = rollup.files().await.ok()?;
     let (gone, missing) = differences(raw, files, &rollup, &rollup_files, def.width)?;
     dirty.extend(missing);

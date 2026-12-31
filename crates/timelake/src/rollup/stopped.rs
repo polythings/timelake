@@ -18,7 +18,11 @@ use crate::{MaintainOptions, Session, TableOptions};
 
 /// Refreshes `iot.r_hour`, and writes about `rows_at_once` rows at a time. A part has a day at least.
 async fn hourly_in_parts(lake: &Lake, raw: Option<&Table>, rows_at_once: usize) -> Result<Refresh> {
-    RefreshOf { lake, name: &hourly(), mode: RollupRefresh::Always, search: None, rows_at_once }.run(raw).await
+    let limits = Limits::default();
+    let (name, mut done) = (hourly(), Refresh::default());
+    let of = RefreshOf { lake, name: &name, mode: RollupRefresh::Always, search: None, limits, rows_at_once };
+    of.run(raw, &mut done).await?;
+    Ok(done)
 }
 
 /// The same by another process, with a part for each day.
@@ -250,7 +254,7 @@ async fn a_refresh_looks_again_once_a_column_is_wider() {
     let mut widens = store.hold(Op::Put, "iot/r_hour/metadata/v");
     let first = tokio::spawn({
         let (lake, older) = (reopen(&store), older.clone());
-        async move { refresh(&lake, &hourly(), Some(&older), RollupRefresh::Always, None).await }
+        async move { refresh(&lake, &hourly(), Some(&older), RollupRefresh::Always, None, Limits::default()).await }
     });
     widens.arrived().await;
     older.append(&[days(&[7], 0, &[4])], no_maintenance()).await.unwrap();
@@ -277,7 +281,7 @@ async fn a_refresh_with_an_older_version_of_the_raw_table_takes_nothing_out() {
     refresh_only(&store).await;
     let lake = reopen(&store);
     let version = lake.table("iot.r_hour").await.unwrap().version();
-    let done = refresh(&lake, &hourly(), Some(&older), RollupRefresh::Always, None).await.unwrap();
+    let done = refresh(&lake, &hourly(), Some(&older), RollupRefresh::Always, None, Limits::default()).await.unwrap();
     assert_eq!((done.rows, done.replaced), (0, false));
     assert_eq!(reopen(&store).table("iot.r_hour").await.unwrap().version(), version);
     check_buckets(&store, "after a refresh with an older version").await;
@@ -297,7 +301,7 @@ async fn three_snapshots(reflected: usize) -> (Arc<FaultyStore>, Vec<i64>) {
         let raw = lake.table("iot.r").await.unwrap().append(&[rows], no_maintenance()).await.unwrap().0;
         snapshots.push(raw.metadata().current_snapshot_id().unwrap());
         if snapshots.len() == reflected {
-            refresh(&lake, &hourly(), Some(&raw), RollupRefresh::Always, None).await.unwrap();
+            refresh(&lake, &hourly(), Some(&raw), RollupRefresh::Always, None, Limits::default()).await.unwrap();
         }
     }
     crate::flush().await;
