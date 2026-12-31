@@ -24,5 +24,9 @@ SHA-256 of each. A rollback of the rollup brings back the start between two runs
   to one decimal, and a different order of adding changes some of those. "12 hours, each bucket compared" is the right one.
 - In "12 hours", the small refreshes of "after" wrote the same times as those of "before" just did, so they had more to
   read. The backlog has the fair comparison.
-- After the load, the slowest append took 4.72 s. It merged 11.6 million rows of the raw table, which no limit of the
-  refresh covers.
+- After the load, the slowest append took 4.72 s, and on `main` 27.12 s, one run each. Both merged the same 41 partitions
+  of the raw table (11.6 million rows) in that append, which no limit of the refresh covers. The rest of the time on
+  `main` is the refresh. There, all seven rollups had the load after 40 s, and with the limit after 53 s. `main` lacks
+  the changes under this one as well (refreshes by series, and from narrower rollups).
+- In the seven rollups with steps, `lost` is always 0 because the script read a field that doesn't exist. It says nothing
+  about lost work. The script here has the right name.
