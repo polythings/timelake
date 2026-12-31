@@ -423,7 +423,7 @@ impl Table {
     /// A builder of the next version's metadata: this version's, with this version's file as the
     /// previous one.
     pub(crate) fn next_metadata(&self) -> TableMetadataBuilder {
-        let previous = Some(timelake_format::layout::metadata_uri(self.location(), self.version()));
+        let previous = timelake_format::layout::metadata_uri(self.location(), self.version());
         times::next(self.metadata(), previous)
     }
 
