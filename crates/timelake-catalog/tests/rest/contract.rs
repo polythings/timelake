@@ -182,7 +182,7 @@ async fn files_timelake_cant_read_are_refused() {
 }
 
 /// The file of the table whose rows were committed first.
-async fn oldest_file(table: &timelake::Table) -> String {
+pub(crate) async fn oldest_file(table: &timelake::Table) -> String {
     let files = table.files().await.unwrap();
     files.iter().min_by_key(|f| f.sequence_number).unwrap().data_file.file_path().to_string()
 }
@@ -300,9 +300,9 @@ async fn what_timelake_writes_into_a_summary_is_its_own() {
     assert_eq!(latest.iter().map(timelake::arrow::array::RecordBatch::num_rows).sum::<usize>(), 2);
 }
 
-/// A rollup is Timelake's to write, and its values would outlive rows deleted from its table.
+/// A rollup is Timelake's to write: it says which version of its table it reflects.
 #[tokio::test]
-async fn rollups_stay_right() {
+async fn only_timelake_writes_to_a_rollup() {
     let (table, store, client) = setup().await;
     append(&table, &[(0, 1, 1.0)]).await.unwrap();
     let session = Session::new(store.lake());
@@ -318,10 +318,5 @@ async fn rollups_stay_right() {
     let (status, answer) = client.post("/v1/namespaces/iot/tables/r_1m", &to_rollup).await;
     assert_eq!(status, 400);
     assert!(message(&answer).contains("materialized rollup of iot.r"), "{answer}");
-
-    assert_eq!(client.post(TABLE, &commit).await.0, 200, "appends are what rollups follow");
-    let overwrite = foreign::commit(&client, &store.lake(), &[(0, 1, 9.0)], "overwrite", Writes::Data).await;
-    let (status, answer) = client.post(TABLE, &overwrite).await;
-    assert_eq!(status, 400);
-    assert!(message(&answer).contains("iot.r_1m"), "{answer}");
+    assert_eq!(client.post(TABLE, &commit).await.0, 200, "its table is another matter");
 }

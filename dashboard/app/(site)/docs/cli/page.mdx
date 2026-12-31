@@ -58,9 +58,54 @@ Create the table if it doesn’t exist (schema from the first file, or `--from`/
 timelake import iot.readings readings/*.parquet --time-column time --series-key device_id --retention 365d
 ```
 
+## load
+
+Load history from files into a table that exists, also while it is written to: the first years of new equipment, days that a gateway kept while it was offline, or corrected values.
+
+```bash
+timelake load iot.readings history/pump-7/*.parquet
+```
+
+- **At once.** Queries see nothing of the load until all files are written, and then all of it. The table’s [rollups](/docs/rollups) are brought up to date after that, by the same command.
+- **Beside live appends.** The files are written in the layout of the table, beside it. Until the end, the table has no new version, so live appends have nothing to wait for and nothing more to compact. Each day of the table gets one more file, however many files the history comes in, and in whatever order.
+- **Goes on where it stopped.** Run the same command again after an interruption: parts that are there aren’t written again. Once a load is done, the command changes nothing.
+- **Which row counts.** If the table has a row with the same series and time, that one counts, so history changes no value that arrived live or was corrected since. With `--on-conflict loaded` the loaded row counts, for corrections. What the table has when the load is published decides: if rows were deleted since the load began, and it has the same series and times, the loaded ones go in. Rows that arrive later replace loaded ones, as after any append. If a reading is in the files more than once, the later one counts. To compare, publishing reads the table’s rows where files overlap and the series isn’t new: with 2.6 million rows between those of 50 series, they were visible after 7 s instead of 2 s, and the whole load took no longer. If the table has most of the rows already, `existing` is much faster, as nothing is refreshed. Use `loaded` for corrections, or if you know that no row meets another and every second until the rows are visible counts.
+
+| Flag | Meaning |
+| --- | --- |
+| `--id <id>` | The load’s id. By default it is made from the names, sizes, and times of the files, `--on-conflict`, and `--rows-per-part`. With an id of your own, keep the files as they are until the load is done: if it has parts of files that have changed since, the command stops with an error. |
+| `--on-conflict <existing\|loaded>` | Which row counts if the table has one with the same series and time (default `existing`). It applies to tables with `dedup`: others keep both rows. |
+| `--rows-per-part <n>` | Rows that are sorted and written at once (default 10,000,000). More need more memory. |
+| `--no-publish` | Only write the rows. Several processes can load different files under one `--id` this way. `timelake load <table> --id <id>` without files then publishes all of them, with the same `--on-conflict`. |
+
+**`append` or `load`?** For some batches in the order of time, `append` is simpler, and their rows can be queried right away. Use `load` for history that comes in many files or out of order, or that goes into a table with live data: appends rewrite the days they touch and what their rollups have of them again and again, and the live appends then wait for that.
+
+**Older than the retention.** `load` doesn’t apply the table’s `retention`. The next maintenance does, and drops days that are too old, those just loaded among them.
+
+**Rules.** [Rules](/docs/ingestion#rules) look at rows that come through `timelake-ingest`, so a load raises no events for old readings.
+
+## loads
+
+List the loads into a table that aren’t published, with their parts, rows, and size.
+
+```bash
+timelake loads iot.readings
+timelake loads iot.readings --discard pump-7
+```
+
+The files of a load that nobody ends take up storage: no maintenance deletes them, since it can’t tell whether the load goes on. Run the load again to end it, or discard it.
+
+| Flag | Meaning |
+| --- | --- |
+| `--discard <id>` | Delete what the load has written; repeatable. |
+| `--discard-idle <duration>` | Discard the loads that got no rows for this long, such as `7d`: for a scheduled job. |
+| `--json` | Machine-readable output. |
+
+Once publishing has begun, a load can’t be discarded. If it was interrupted then, run it again to end it.
+
 ## Files to load
 
-`append` and `import` take `.parquet` files, folders of them, and `.csv`, `.csv.gz`, and `.tsv` files. A pattern in quotes (`'day-*.csv'`) works too. The first line of a CSV file has to be a header: columns are found by their names, in each file by its own header, so their order doesn’t matter.
+`append`, `import`, and `load` take `.parquet` files, folders of them, and `.csv`, `.csv.gz`, and `.tsv` files. A pattern in quotes (`'day-*.csv'`) works too. The first line of a CSV file has to be a header: columns are found by their names, in each file by its own header, so their order doesn’t matter.
 
 **Order.** If a reading (the same series and time) is there more than once, the later one counts. Files are read in the order in which they are given, and each from its start to its end. Those of a folder or a pattern come in the order of their names, compared character by character: `part-10.parquet` comes before `part-2.parquet`. Files in subfolders aren’t loaded, and the command says so.
 
@@ -72,7 +117,7 @@ timelake import iot.readings readings/*.parquet --time-column time --series-key 
 
 A value that would change is an error that names the file, the row, and the column, for example `1.239` for a `decimal(10,2)`, a time with nanoseconds, or a later `0012` in a column that was guessed to be a number. The rows of earlier commits stay in the table. If there are none yet, `import` doesn’t create the table. Zeros at the start of a number are an exception, as in `007.5`: in a number column that isn’t part of the series key, they are dropped, and the command says so.
 
-**Retention.** The maintenance after a commit also drops rows that are older than the table’s [`retention`](/docs/settings), those that were just loaded among them. The command says how many rows went, and with which setting. To load older rows, make the retention longer first, or turn it off (`timelake alter <table> --unset retention`).
+**Retention.** The maintenance after a commit of `append` and `import` also drops rows that are older than the table’s [`retention`](/docs/settings), those that were just loaded among them. The command says how many rows went, and with which setting. To load older rows, make the retention longer first, or turn it off (`timelake alter <table> --unset retention`).
 
 ## sql
 
@@ -116,10 +161,14 @@ timelake maintain iot.readings --no-expire
 | `--no-expire` | Skip snapshot expiry and file cleanup. |
 | `--no-rollups` | Skip refreshing the tables' [rollups](/docs/rollups). |
 | `--no-index` | Leave a table without a [last-value index](/docs/architecture#last-value-index) as it is. |
+| `--max-refresh-time TIME` | Stop refreshing rollups after about this time, such as `5m`, once the [step](/docs/rollups#steps) on its way is done. The next run goes on. |
+| `--max-refresh-values N` | The same after reading about this many values (rows × columns). |
 
 A table with a time column and a series key has no last-value index after another engine has committed to it, or has deleted the index with orphan files. `timelake maintain` builds one from the data. For that, it reads the series key and the time of every row, and then the newest rows. Appends don’t do it in their own maintenance. Where another engine commits often and `timelake maintain` runs on a schedule, each run reads those columns of the whole table again: use `--no-index` there, and build the index now and then.
 
 Each table gets a line saying what each step did: partitions and files compacted, rows, duplicates removed and megabytes read, the last-value index built and the megabytes read for it, partitions, files, and rows dropped, rollups refreshed (and up to how many rows they will never have, [counted by file](/docs/rollups#refresh)), snapshots expired, objects deleted, files that wait for `expired-file-retention` before a later run deletes them, and files that were due for deletion but kept because the newest version uses them (listed by an expiry that was cut short or gave up before it published, or by a writer with an outdated version). The first run on a table from Timelake 0.7 or older also names the partitions that it [took for dropped](/docs/upgrading#tables-with-a-retention-and-rollups) although they have rows. One merge reads at most 24 files; when a partition needed more, the line ends its compaction part with "more to compact, run again".
+
+If other engines refuse the table because [its times go back](/docs/architecture#clocks-that-disagree), `maintain` repairs it first, whatever the flags say. The line then says "put the table's times in order". `timelake info` warns of such a table, and of one whose last change is in the future.
 
 ### Files that compaction leaves alone
 
@@ -209,6 +258,8 @@ timelake settings iot.readings --json
 ## rollback
 
 Make an earlier snapshot current again: `timelake rollback <table> <snapshot id>`. The ids are in `timelake info`; `upgrade` prints the command for the one from before it.
+
+A snapshot can have the rows of [several appends](/docs/architecture#several-writers-in-one-process) that one process made at the same time. `timelake info` says how many. Going back to the snapshot before it takes out all of them. With the storage option [`timelake_commit_queue=one-by-one`](/docs/storage), each append gets a snapshot of its own.
 
 ## info
 

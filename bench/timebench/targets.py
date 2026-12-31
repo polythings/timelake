@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from timebench.s3 import BUCKET
 
@@ -16,6 +17,9 @@ if TYPE_CHECKING:
 
     from timebench.config import BenchConfig
     from timebench.s3 import S3Endpoint
+
+LOG = re.compile(r"/(metadata|_delta_log)/")
+"""Where a table format keeps its own files, some of them Parquet too."""
 
 
 class Tuning(StrEnum):
@@ -37,6 +41,8 @@ class StorageStats(TypedDict):
     data_bytes: int
     expiring_bytes: int
     """How many of ``bytes``, at least, the system deletes by itself, with the run's settings and no further command."""
+    catalog_bytes: NotRequired[int]
+    """How many of ``bytes`` are in the database of the system's catalog, on that database's own disk."""
 
 
 class TableStats(TypedDict):
@@ -46,6 +52,8 @@ class TableStats(TypedDict):
     """Live data files: not those of older versions that nothing has deleted yet."""
     rows: int
     """Rows in them; a row sent twice counts twice until maintenance drops one."""
+    bytes: int
+    """Their size, without metadata."""
 
 
 @dataclass(frozen=True)
@@ -94,7 +102,7 @@ class Place:
     @property
     def prefix(self) -> str:
         """The key prefix of the system's tables in the bucket (S3 targets)."""
-        return f"lakes/{self.dataset}/{self.folder}"
+        return f"{self.config.s3_folder}/{self.dataset}/{self.folder}"
 
     @property
     def root(self) -> str:
@@ -144,9 +152,7 @@ class Place:
         ``stats`` say otherwise.
         """
         files = self.files()
-        data = [
-            size for path, size in files.items() if path.endswith((".parquet", ".lance")) and "/metadata/" not in path
-        ]
+        data = [size for path, size in files.items() if path.endswith((".parquet", ".lance")) and not LOG.search(path)]
         return {
             "objects": len(files),
             "bytes": sum(files.values()),

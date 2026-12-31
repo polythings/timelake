@@ -1,11 +1,12 @@
 //! What a commit through the catalog does to a table, one at a time.
 
+use iceberg::spec::TableMetadata;
 use serde_json::json;
 use timelake::{MaintainOptions, Session};
 use timelake_format::head::Header;
 use timelake_format::layout::{head_uri, hint_uri};
 
-use crate::{TABLE, append, error, foreign, message, query, requirement_main, rows, setup};
+use crate::{Client, TABLE, append, error, foreign, message, query, requirement_main, rows, setup};
 
 #[tokio::test]
 async fn a_foreign_append_and_a_timelake_append_follow_each_other() {
@@ -37,6 +38,63 @@ async fn a_careless_commit_on_an_old_version_is_refused() {
         assert_eq!((status, error(&answer)), refused, "{answer}");
     }
     assert_eq!(rows(&store).await, "|0|1|1.0|");
+}
+
+/// Readers refuse a table whose times go back by more than a minute, and the rows of a client whose clock is behind are
+/// taken all the same: its snapshot gets the catalog's time.
+#[tokio::test]
+async fn a_client_whose_clock_is_behind_can_commit() {
+    for behind_ms in [30_000, 120_000, 86_400_000] {
+        let (_table, store, client) = setup().await;
+        let before = client.get(TABLE).await.1["metadata"]["last-updated-ms"].as_i64().unwrap();
+        for rebasing in [false, true] {
+            let row = i64::from(rebasing);
+            let mut commit = foreign::append(&client, &store.lake(), &[(row, 1, 1.0)]).await;
+            let snapshot = &mut commit["updates"][0]["snapshot"];
+            let (id, own) = (snapshot["snapshot-id"].clone(), before - behind_ms);
+            snapshot["timestamp-ms"] = json!(own);
+            let client = if rebasing { Client::rebasing(store.lake()) } else { Client::new(store.lake()) };
+            // Asked again, as a client does that got no answer, it is the same commit.
+            let mut answers = vec![];
+            for _ in 0..2 {
+                let (status, answer) = client.post(TABLE, &commit).await;
+                assert_eq!(status, 200, "{answer}");
+                let metadata = &answer["metadata"];
+                serde_json::from_value::<TableMetadata>(metadata.clone()).unwrap();
+                let time = |list: &str| {
+                    let entries = metadata[list].as_array().unwrap();
+                    entries.iter().find(|e| e["snapshot-id"] == id).unwrap()["timestamp-ms"].as_i64().unwrap()
+                };
+                assert!(time("snapshots") > before && time("snapshot-log") == time("snapshots"), "{answer}");
+                // The client goes on with what the table has, not with what it sent.
+                assert_eq!(client.get(TABLE).await.1["metadata"], *metadata, "{behind_ms} {rebasing}");
+                answers.push(answer);
+            }
+            assert_eq!(answers[0], answers[1], "{behind_ms} {rebasing}");
+        }
+        assert_eq!(rows(&store).await, "|0|1|1.0|\n|1|1|1.0|", "{behind_ms}");
+    }
+}
+
+/// Clients send what the table has already, such as its format version. That writes no version, also if the catalog's
+/// clock is behind the table.
+#[tokio::test]
+async fn a_commit_that_changes_nothing_writes_nothing() {
+    let (table, store, client) = setup().await;
+    let same = json!([
+        {"action": "upgrade-format-version", "format-version": 2},
+        {"action": "set-location", "location": table.location()},
+    ]);
+    for ahead_ms in [0, 120_000] {
+        let mut commit = foreign::append(&client, &store.lake(), &[(ahead_ms, 1, 1.0)]).await;
+        let time = &mut commit["updates"][0]["snapshot"]["timestamp-ms"];
+        *time = json!(time.as_i64().unwrap() + ahead_ms);
+        assert_eq!(client.post(TABLE, &commit).await.0, 200);
+        let commits = store.commits();
+        let (status, answer) = client.post(TABLE, &json!({"requirements": [], "updates": same})).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(store.commits(), commits, "{ahead_ms}");
+    }
 }
 
 /// A transaction with two inserts: one commit with two snapshots, the second on top of the first. What it saw of the
@@ -195,6 +253,73 @@ async fn replaced_rows_are_gone_everywhere() {
         assert_eq!(query(&store, &counts).await, "|3|2|1|", "maintained: {maintained}");
         let latest = Session::new(store.lake()).latest("iot.r").await.unwrap().collect().await.unwrap();
         assert_eq!(latest.iter().map(timelake::arrow::array::RecordBatch::num_rows).sum::<usize>(), 1);
+    }
+}
+
+/// A program that writes to the bucket itself replaces all rows, in one commit, or in two, with a table without a
+/// snapshot in between. Queries don't take the old ones from a rollup, neither before nor after its next refresh.
+#[tokio::test]
+async fn rows_replaced_past_the_catalog_are_gone_from_rollups() {
+    for in_two in [false, true] {
+        let (table, store, client) = setup().await;
+        append(&table, &[(0, 1, 1.0), (0, 2, 5.0)]).await.unwrap();
+        let rollup = "CREATE MATERIALIZED ROLLUP iot.r_1m AS SELECT device, time_bucket(INTERVAL '1 minute', time) AS \
+                      bucket, count(*) AS n FROM iot.r GROUP BY device, bucket";
+        query(&store, rollup).await;
+        timelake::flush().await;
+        let stored = "SELECT device, date_part('minute', bucket) AS minute, n FROM iot.r_1m ORDER BY 1, 2";
+        let counts = "SELECT device, date_part('minute', bucket) AS minute, n FROM (SELECT device, \
+                      time_bucket(INTERVAL '1 minute', time) AS bucket, count(*) AS n FROM iot.r \
+                      GROUP BY device, bucket) ORDER BY 1, 2";
+        assert_eq!(query(&store, counts).await, "|1|0|1|\n|2|0|1|", "in two: {in_two}");
+
+        let replace = foreign::replace(&client, &store.lake(), &[(120, 3, 7.0)]).await;
+        if in_two {
+            let empty = json!({"updates": [{"action": "remove-snapshot-ref", "ref-name": "main"}]});
+            foreign::commit_past_the_catalog(&store.lake(), &empty).await;
+            assert_eq!(query(&store, counts).await, "");
+        }
+        foreign::commit_past_the_catalog(&store.lake(), &replace).await;
+        assert_eq!(query(&store, counts).await, "|3|2|1|", "in two: {in_two}");
+        store.lake().table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
+        assert_eq!(query(&store, stored).await, "|3|2|1|", "in two: {in_two}");
+        assert_eq!(query(&store, counts).await, "|3|2|1|", "in two: {in_two}");
+    }
+}
+
+/// An engine deletes a file, deletes a row, or writes another value, by a commit that takes the old file out. What a query
+/// gets with the help of a rollup is what the rows say, before the rollup's next refresh and after it.
+#[tokio::test]
+async fn rollups_lose_what_an_engine_deletes_or_overwrites() {
+    for (operation, expected, left) in [
+        ("delete", "|2|0|1|5.0|", &[][..]),
+        ("overwrite", "|1|0|1|1.0|\n|2|0|1|5.0|", &[(0, 1, 1.0)]),
+        ("overwrite", "|1|0|2|21.0|\n|2|0|1|5.0|", &[(0, 1, 1.0), (1, 1, 20.0)]),
+    ] {
+        let (table, store, client) = setup().await;
+        let table = append(&table, &[(0, 1, 1.0), (1, 1, 2.0)]).await.unwrap();
+        let old = table.files().await.unwrap()[0].data_file.file_path().to_string();
+        append(&table, &[(0, 2, 5.0)]).await.unwrap();
+        let sums = "SELECT device, time_bucket(INTERVAL '1 minute', time) AS bucket, count(*) AS n, sum(value) AS total \
+                    FROM iot.r GROUP BY device, bucket";
+        query(&store, &format!("CREATE MATERIALIZED ROLLUP iot.r_1m AS {sums}")).await;
+        let read = |from: &str| {
+            format!("SELECT device, date_part('minute', bucket) AS minute, n, total FROM {from} ORDER BY 1, 2")
+        };
+        let by_rollup = read(&format!("({sums})"));
+        assert!(query(&store, &format!("EXPLAIN {by_rollup}")).await.contains("r_1m"), "it can't show anything");
+        assert_eq!(query(&store, &by_rollup).await, "|1|0|2|3.0|\n|2|0|1|5.0|");
+
+        let mut commit = foreign::rewrite(&client, &store.lake(), &old, left).await;
+        commit["updates"][0]["snapshot"]["summary"]["operation"] = operation.into();
+        let (status, answer) = client.post(TABLE, &commit).await;
+        assert_eq!(status, 200, "{answer}");
+
+        assert_eq!(query(&store, &by_rollup).await, expected, "before the refresh");
+        store.lake().table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
+        assert_eq!(query(&store, &read("iot.r_1m")).await, expected, "in the rollup");
+        assert!(query(&store, &format!("EXPLAIN {by_rollup}")).await.contains("r_1m"), "it's used again");
+        assert_eq!(query(&store, &by_rollup).await, expected, "after the refresh");
     }
 }
 

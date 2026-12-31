@@ -39,8 +39,18 @@ use crate::property;
 const PARTITION_MEMORY: usize = 16 << 20;
 
 /// The memory of a session's queries, which they share.
-#[derive(Clone, Default)]
-pub(super) struct SessionMemory(Arc<Mutex<Option<LimitedRuntime>>>);
+#[derive(Clone)]
+pub(super) struct SessionMemory {
+    runtime: Arc<Mutex<Option<LimitedRuntime>>>,
+    /// At most one partition per this much of a limit.
+    per_partition: usize,
+}
+
+impl Default for SessionMemory {
+    fn default() -> Self {
+        Self::with_partitions_of(PARTITION_MEMORY)
+    }
+}
 
 /// The runtime made for a limit.
 type LimitedRuntime = (MemoryLimit, Arc<RuntimeEnv>);
@@ -60,18 +70,23 @@ impl MemoryLimit {
     }
 
     /// `config` with partitions and sort buffers that fit the limit.
-    fn fit(self, config: &mut SessionConfig) {
+    fn fit(self, partition_memory: usize, config: &mut SessionConfig) {
         let options = &mut config.options_mut().execution;
-        options.target_partitions = options.target_partitions.min(self.bytes / PARTITION_MEMORY).max(1);
+        options.target_partitions = options.target_partitions.min(self.bytes / partition_memory).max(1);
         let per_partition = self.bytes / options.target_partitions;
         options.sort_spill_reservation_bytes = options.sort_spill_reservation_bytes.min(per_partition / 4);
     }
 }
 
 impl SessionMemory {
+    /// That of a session whose queries have at most one partition per `bytes` of a limit.
+    pub(super) fn with_partitions_of(bytes: usize) -> Self {
+        Self { runtime: Arc::default(), per_partition: bytes }
+    }
+
     /// The runtime of queries under `limit`: `base` with a pool of that size, kept until the limit changes.
     fn runtime(&self, limit: MemoryLimit, base: &RuntimeEnv) -> DfResult<Arc<RuntimeEnv>> {
-        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut current = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, runtime)) = current.as_ref().filter(|(l, _)| *l == limit) {
             return Ok(runtime.clone());
         }
@@ -95,7 +110,7 @@ impl SessionMemory {
         if let Some(limit) = memory {
             let runtime = self.runtime(limit, state.runtime_env())?;
             state = SessionStateBuilder::from(state).with_runtime_env(runtime).build();
-            limit.fit(state.config_mut());
+            limit.fit(self.per_partition, state.config_mut());
         }
         let optimizing = Optimizing::default();
         if timeout.is_some() {

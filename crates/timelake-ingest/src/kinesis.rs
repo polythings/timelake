@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::{self, BoxFuture};
+use tokio::time::Instant;
 
 use self::api::Api;
 use self::follow::{Claim, Follower, Output, Settings, Unsettled};
@@ -284,7 +285,13 @@ impl ToPipeline {
                     data,
                 };
                 let Decoding { decoder, done, .. } = &mut *decoder.lock().unwrap_or_else(PoisonError::into_inner);
-                match done.entry(source.clone()).or_insert_with(|| decoder.decode(&record)).clone() {
+                let decode = || {
+                    let began = Instant::now();
+                    let decoded = decoder.decode(&record);
+                    self.input.decoded(began.elapsed());
+                    decoded
+                };
+                match done.entry(source.clone()).or_insert_with(decode).clone() {
                     Ok(payload) => Message::new(payload),
                     Err(why) => Message { unusable: Some(why), ..Message::new(Payload::Raw(data.clone())) },
                 }
@@ -344,10 +351,9 @@ impl Output for ToPipeline {
         async move {
             // The rules see the stream as a whole. A shard has no part of its own there, since its keys move to
             // others when it is split or merged.
-            let claim: Arc<dyn commit::Claim> = Arc::new(claim);
-            let Name { id, number } = batch;
-            let batch = Batch::from_iter(messages).with_id(id);
-            let batch = Batch { claim: Some(claim), number: Some(number), arrived, ..batch };
+            let (name, held) = (batch.clone(), Arc::new(claim.clone()) as Arc<dyn commit::Claim>);
+            let batch = Batch::from_iter(messages).with_id(batch.id);
+            let batch = Batch { claim: Some(held), number: Some(name.number), arrived, ..batch };
             let done = this.input.commit(batch, in_parts).await;
             if let Some(mut decoding) = this.decoding().filter(|_| matches!(done, Ok(Err(LeftAlone::TooLarge)))) {
                 decoding.last = None;
@@ -356,6 +362,8 @@ impl Output for ToPipeline {
                 Ok(Ok(committed)) => Ok(committed.bytes),
                 Ok(Err(LeftAlone::NotOurs)) => Err(Unsettled::NotOurs),
                 Ok(Err(LeftAlone::TooLarge)) => Err(Unsettled::TooLarge),
+                // The pipeline has the new one by now, and the records are still here.
+                Ok(Err(LeftAlone::SchemaChanged)) => this.commit(name, taken, claim).await,
                 Err(_) => Err(Unsettled::Stopped),
             }
         }

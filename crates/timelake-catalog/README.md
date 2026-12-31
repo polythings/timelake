@@ -37,20 +37,40 @@ metadata version, and the store lets only one of them. The other client gets 409
 with any catalog. If nobody can tell whether a commit went through, the answer is 500 (`CommitStateUnknownException`),
 after which clients keep their files.
 
+With many writers, an engine can lose several times in a row and give up. A client that only adds rows can say so with
+the header `Timelake-Rebase-Appends: true` (`header.Timelake-Rebase-Appends` in the configuration of PyIceberg, Spark,
+and Flink, and `EXTRA_HTTP_HEADERS` in DuckDB's `ATTACH`). The catalog then puts its appends to a Timelake table on top
+of what came before them, and commits those that wait for the same table together. A Timelake writer that comes too late
+each time asks it to wait. The header isn't for a client that replaces rows: a `MERGE` or an `overwrite` that finds none
+to replace sends an append, too, and looks again after a 409. On top of what came first, both have their rows in the
+table, and neither gets an error. `--rebase-appends` changes for whom the catalog does this.
+
 What Timelake couldn't read or write afterwards is refused with 400 and the reason:
 
 - row-level deletes (merge-on-read), which DuckDB writes for `DELETE` and `UPDATE`. Set
   `write.delete.mode=copy-on-write` in engines that have a choice;
 - other partitioning, other sorting, or a changed series key or time column;
+- losing files of the table without saying that they are removed, as if the list of files was made from an older
+  version;
 - in a table with `dedup`, rewriting or removing a file while others may have versions of its rows. Run
   `timelake maintain` first;
-- deleting rows of a table with rollups.
+- writing to a rollup, which only Timelake does.
+
+Rows that another engine deletes or overwrites are gone from the answers that rollups give, too: queries read the table
+itself until the next refresh, which computes those buckets again.
 
 Tables have a column `_ingest_ts` unless they were created with `--no-ingest-time`. Other engines have to write it: the
 time of the insert, by which the latest version of a row is told.
 
 Another engine's commit has no last-value index, so queries for the newest row of each series read the data files after
 it, until `timelake maintain` builds an index again.
+
+## Planning scans
+
+An engine can ask the catalog which files it has to read for a query (`POST …/plan`), and doesn't need to read the table's
+manifests from the bucket for it. The catalog leaves out files by the lowest and highest values of their columns. The
+engine still filters the rows of the others. PyIceberg asks with `scan-planning-mode="server"` among the catalog's
+properties.
 
 ## Creating tables
 

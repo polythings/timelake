@@ -1,0 +1,74 @@
+"""Random queries with joins in Timelake, against DuckDB. duck.py NAME FIRST COUNT [option=value]"""
+import json, random, sys, tempfile, duckdb, pyarrow as pa, timelake
+R = random.Random(7); COLS = ("id", "k", "v")
+val = lambda n: R.choice([None] + list(range(n)) * 2)
+DATA = [[(i if t % 2 else val(12), val(5), val(7)) for i in range(n)] for t, n in enumerate((9, 14, 24, 6))]
+class Q:
+    def __init__(s, seed): s.r = random.Random(seed * 7919 + 13); s.n = 0; s.cte = []
+    def alias(s): s.n += 1; return f"a{s.n}"
+    def ex(s, cols):
+        a = s.r.choice(cols); return a if s.r.random() < .75 else f"({a} + {s.r.choice(cols)})"
+    def cond(s, a, b):
+        op = s.r.choice(["="] * 5 + ["IS NOT DISTINCT FROM", "<"]); l, x = s.r.choice(a), s.ex(b)
+        if s.r.random() < .5 and op != "<": l, x = x, l
+        return f"({l} {op} {x})"
+    def one(s, cols):
+        c = s.r.choice(cols); return s.r.choice([f"({c} = {s.r.randrange(6)})", f"({c} < {s.r.randrange(2, 9)})", f"({c} IS NOT NULL)", f"(coalesce({c}, 3) < 5)"])
+    def where(s, cols, p):
+        out = []
+        while s.r.random() < p:
+            x = s.r.random(); t = s.r.randrange(4); c = s.r.choice(cols); a = s.alias()
+            if x < .4: out.append(s.one(cols))
+            elif x < .6 and len(cols) > 3: out.append(s.cond(cols[:3], cols[3:]))
+            elif x < .8: out.append(f"{c} {s.r.choice(['IN', 'IN', 'NOT IN'])} (SELECT {a}.{s.r.choice(COLS)} FROM x.t{t} {a} WHERE {s.one([a + '.' + y for y in COLS])})")
+            else: out.append(f"{s.r.choice(['', 'NOT '])}EXISTS (SELECT 1 FROM x.t{t} {a} WHERE {a}.{s.r.choice(COLS)} = {c})")
+        return " WHERE " + " AND ".join(out) if out else ""
+    def leaf(s, depth):
+        a = s.alias(); x = s.r.random(); cols = [f"{a}.{c}" for c in COLS]
+        if s.cte and x < .25: return f"{s.r.choice(s.cte)[0]} {a}", cols
+        if x < .55 or depth > 1: return f"x.t{s.r.randrange(4)} {a}", cols
+        return f"({s.derived(depth + 1)}) {a}", cols
+    def derived(s, depth):
+        f, cols = s.join(depth, s.r.choice([1, 1, 2, 3])); w = s.where(cols, .3)
+        if s.r.random() < .3:
+            g = s.r.choice(cols); return f"SELECT {g} AS {s.r.choice(['id'])}, max({s.r.choice(cols)}) AS k, count(*) AS v FROM {f}{w} GROUP BY {g}"
+        names = list(COLS); s.r.shuffle(names); d = "DISTINCT " if s.r.random() < .15 else ""
+        return f"SELECT {d}" + ", ".join(f"{s.ex(cols)} AS {n}" for n in sorted(names, key=COLS.index)) + f" FROM {f}{w}"
+    def join(s, depth, n):
+        if n == 1: return s.leaf(depth)
+        i = s.r.randrange(1, n); (l, lc), (r, rc) = s.join(depth, i), s.join(depth, n - i)
+        kind = s.r.choice(["JOIN"] * 5 + ["LEFT JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "LEFT SEMI JOIN", "LEFT ANTI JOIN"])
+        if len(lc) == len(rc) == 3 and s.r.random() < .2: on = f"USING ({s.r.choice(COLS)})"
+        else: on = "ON " + " AND ".join(s.cond(lc, rc) for _ in range(s.r.choice([1, 1, 2])))
+        return f"({l} {kind} {r} {on})", lc if "SEMI" in kind or "ANTI" in kind else lc + rc
+    def sql(s):
+        for i in range(s.r.choice([0, 0, 1, 2])): b = s.derived(1); s.cte.append((f"c{i}", b))
+        f, cols = s.join(0, s.r.choice([2, 3, 3, 4, 5])); w = s.where(cols, .4)
+        if s.r.random() < .2: g = s.r.choice(cols); body = f"SELECT {g} AS g, count(*) AS n, sum({s.r.choice(cols)}) AS s FROM {f}{w} GROUP BY {g}"
+        else: body = "SELECT " + ", ".join(f"{c} AS o{i}" for i, c in enumerate(cols)) + f" FROM {f}{w}"
+        return ("WITH " + ", ".join(f"{n} AS ({b})" for n, b in s.cte) + " " if s.cte else "") + body
+key = lambda r: tuple((x is None, x or 0) for x in r)
+name, first, count = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); opts = dict(o.split("=") for o in sys.argv[4:])
+duck = duckdb.connect(); duck.sql("SET threads = 1; CREATE SCHEMA x")
+with tempfile.TemporaryDirectory() as d:
+    l = timelake.Lake(d)
+    for t, rows in enumerate(DATA):
+        tab = pa.table({c: pa.array([r[i] for r in rows], pa.int64()) for i, c in enumerate(COLS)}); duck.sql(f"CREATE TABLE x.t{t} AS SELECT * FROM tab")
+        h = l.create_table(f"x.t{t}", tab.schema)
+        for i in range(0, len(rows), 5): h.append(tab.slice(i, 5))
+    l = timelake.Lake(d, settings={"datafusion.execution.target_partitions": "4", **opts}); wrong, errors, skipped, filled, seen = [], {}, 0, 0, {}
+    for seed in range(first, first + count):
+        q = Q(seed).sql()
+        for w in ("SEMI", "ANTI", "FULL", "RIGHT", "LEFT JOIN", "USING", "WITH", "IN (", "NOT IN", "EXISTS", "DISTINCT FROM", "GROUP"): seen[w] = seen.get(w, 0) + (w in q)
+        try:
+            cur = duck.execute(q.replace("LEFT SEMI", "SEMI").replace("LEFT ANTI", "ANTI")); right = sorted(cur.fetchmany(20001), key=key)
+        except Exception as e: skipped += 1; errors.setdefault("DuckDB: " + str(e)[:90], []).append(seed); continue
+        if len(right) > 20000: skipped += 1; errors.setdefault("over 20,000 rows", []).append(seed); continue
+        try: got = sorted((tuple(r.values()) if r else () for r in pa.table(l.sql(q)).to_pylist()), key=key)
+        except Exception as e: skipped += 1; errors.setdefault("Timelake: " + str(e)[:140], []).append(seed); continue
+        filled += bool(right)
+        if got != right: wrong.append((seed, len(got), len(right), q))
+print("===", name, "seeds", first, "to", first + count - 1, "duckdb", duckdb.__version__); print("compared", count - skipped, "with rows", filled, "wrong", len(wrong), "too few", sum(a < b for _, a, b, _ in wrong)); print("shapes", seen)
+for e, s in sorted(errors.items(), key=lambda x: -len(x[1]))[:14]: print("  skipped", len(s), e.replace("\n", " "), s[:3])
+for w in sorted(wrong, key=lambda w: len(w[3]))[:12]: print("  wrong", *w)
+json.dump(wrong, open(f"/tmp/duck-{name}.json", "w"))

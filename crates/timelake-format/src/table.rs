@@ -27,7 +27,7 @@ use crate::layout::{head_uri, hint_uri, metadata_prefix, metadata_uri, metadata_
 use crate::lvi;
 use crate::metadata::{Metadata, Snapshot, TimelakeMetadata};
 use crate::store::Store;
-use crate::{Contract, summary};
+use crate::{Contract, summary, times};
 
 mod files;
 
@@ -63,6 +63,9 @@ pub struct TableState {
     /// Whether the version was read from its metadata file or written to it, and not only read from
     /// the head.
     pub confirmed: bool,
+    /// Whether other engines refuse this version, since [its times go back](crate::times). [`maintain`](crate::maintain)
+    /// then writes one that they read.
+    pub others_refuse: bool,
 }
 
 impl TableState {
@@ -106,6 +109,7 @@ impl TableState {
 
     /// Version `version` with `metadata`: an error if the shared writer can't write it.
     pub(crate) fn from_metadata(location: &str, version: u64, metadata: Metadata) -> WriteResult<Self> {
+        let (metadata, others_refuse) = in_order(metadata)?;
         if metadata.format_version() != 2 {
             return Err(WriteError::invalid("only Iceberg format version 2 tables can be written"));
         }
@@ -127,7 +131,21 @@ impl TableState {
             footers: BTreeMap::new(),
             batch_ids: IdFiles::default(),
             confirmed: true,
+            others_refuse,
         })
+    }
+
+    /// This version, with what is known of the rows of `before`: the same snapshot is current in both.
+    pub(crate) fn with_rows_of(self, before: &Self) -> Self {
+        Self {
+            files: before.files.clone(),
+            earlier: before.earlier.clone(),
+            manifest_list: before.manifest_list.clone(),
+            last_values: before.last_values.clone(),
+            footers: before.footers.clone(),
+            batch_ids: before.batch_ids.clone(),
+            ..self
+        }
     }
 
     /// The state that ingestions have in the table ([`crate::ingest_state`]).
@@ -200,6 +218,10 @@ impl TableState {
             // Turned off, or a codec the shared writer doesn't have: leave no stale head behind.
             return Ok(host.delete(&[uri]).await?);
         };
+        if self.others_refuse {
+            // The head would have the times in order, so nobody would see that the metadata file hasn't.
+            return Ok(());
+        }
         // Before the look at the stored head, so that another writer has less time to replace it after that.
         let found = self.find_files(host, self.contract.head_read_bytes).await;
         let stored = host.get_range(&uri, 0, MAX_HEADER).await.ok();
@@ -300,6 +322,17 @@ async fn newest_like<S: Store>(host: &S, location: &str, sure: u64, above: &[u64
         }
     }
     Ok(sure)
+}
+
+/// `metadata` with its times in order ([`times`]), which it nearly always has, and whether others refuse it as it was.
+fn in_order(metadata: Metadata) -> WriteResult<(Metadata, bool)> {
+    if times::is_in_order(metadata.as_json()) {
+        return Ok((metadata, false));
+    }
+    let others_refuse = times::others_refuse(metadata.as_json());
+    let mut json = metadata.as_json().clone();
+    times::put_in_order(&mut json);
+    Ok((Metadata::from_json(json)?, others_refuse))
 }
 
 fn decode_head(location: &str, bytes: &[u8]) -> WriteResult<TableState> {

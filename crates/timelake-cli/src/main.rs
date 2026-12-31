@@ -17,7 +17,7 @@ use timelake::arrow::array::RecordBatch;
 use timelake::arrow::datatypes::SchemaRef;
 use timelake::{Error, Lake, MaintainOptions, MaintainReport, MaintainSteps, Session, TableName, UpgradeOptions};
 
-use crate::load::{Destination, LoadArgs, TableDef};
+use crate::load::{Destination, HistoryArgs, LoadArgs, TableDef};
 
 #[derive(Parser)]
 #[expect(clippy::doc_markdown, reason = "doc comments are clap help text, shown verbatim")]
@@ -57,6 +57,27 @@ enum Cmd {
         #[command(flatten)]
         load: LoadArgs,
     },
+    /// Load history from Parquet or CSV files into a table, also while it is written to. Readers see all of it at once, when
+    /// everything is there. A load that was cut short goes on when it is run again, and nothing is loaded twice.
+    Load {
+        table: String,
+        files: Vec<String>,
+        #[command(flatten)]
+        history: HistoryArgs,
+    },
+    /// List the loads into a table that aren't published, or discard some. Their files stay until then.
+    Loads {
+        table: String,
+        /// Discard the load with this id.
+        #[arg(long)]
+        discard: Vec<String>,
+        /// Discard the loads that got no rows for this long, e.g. 7d.
+        #[arg(long, value_parser = timelake::parse_duration)]
+        discard_idle: Option<std::time::Duration>,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run SQL (argument or stdin). Tables are `namespace.table`.
     Sql(SqlArgs),
     /// Newest row of every series.
@@ -66,24 +87,7 @@ enum Cmd {
         format: Format,
     },
     /// Compact, apply retention, refresh rollups, expire snapshots. All tables if none given.
-    Maintain {
-        tables: Vec<String>,
-        /// Don't compact small or unsorted files.
-        #[arg(long)]
-        no_compact: bool,
-        /// Don't drop partitions older than the table's retention.
-        #[arg(long)]
-        no_retention: bool,
-        /// Don't expire old snapshots (nor delete the files only they use).
-        #[arg(long)]
-        no_expire: bool,
-        /// Don't refresh the tables' rollups.
-        #[arg(long)]
-        no_rollups: bool,
-        /// Don't build a last-value index for tables without one. That reads the series and time of every row.
-        #[arg(long)]
-        no_index: bool,
-    },
+    Maintain(MaintainArgs),
     /// Bring tables to the current format: format version, last-value index, sorted and compacted
     /// files, head object. Each step is a commit; no snapshot expires for --keep-snapshots, so
     /// `rollback` brings back the rows and files from before. All tables if none given.
@@ -144,6 +148,47 @@ enum Cmd {
     Index,
 }
 
+/// Which tables to maintain, and what to leave out.
+#[derive(clap::Args)]
+struct MaintainArgs {
+    tables: Vec<String>,
+    /// Don't compact small or unsorted files.
+    #[arg(long)]
+    no_compact: bool,
+    /// Don't drop partitions older than the table's retention.
+    #[arg(long)]
+    no_retention: bool,
+    /// Don't expire old snapshots (nor delete the files only they use).
+    #[arg(long)]
+    no_expire: bool,
+    /// Don't refresh the tables' rollups.
+    #[arg(long)]
+    no_rollups: bool,
+    /// Don't build a last-value index for tables without one. That reads the series and time of every row.
+    #[arg(long)]
+    no_index: bool,
+    /// Stop refreshing rollups after reading about this many values (rows × columns); the next run goes on.
+    #[arg(long, value_name = "N")]
+    max_refresh_values: Option<u64>,
+    /// Stop refreshing rollups after about this time, such as 5m, once the step on its way is done; the next run goes
+    /// on.
+    #[arg(long, value_name = "TIME", value_parser = timelake::parse_duration)]
+    max_refresh_time: Option<std::time::Duration>,
+}
+
+impl MaintainArgs {
+    fn options(&self) -> MaintainOptions {
+        let steps = MaintainSteps {
+            compact: !self.no_compact,
+            retention: !self.no_retention,
+            rollups: !self.no_rollups,
+            expire: !self.no_expire,
+            index: !self.no_index,
+        };
+        MaintainOptions { max_values: self.max_refresh_values, max_refresh_time: self.max_refresh_time, ..steps.into() }
+    }
+}
+
 #[derive(clap::Args)]
 #[expect(clippy::doc_markdown, reason = "doc comments are clap help text, shown verbatim")]
 struct SqlArgs {
@@ -185,7 +230,7 @@ fn parse_kv(s: &str) -> Result<(String, String), String> {
 
 #[tokio::main]
 async fn main() {
-    let result = run(Cli::parse()).await;
+    let result = Box::pin(run(Cli::parse())).await;
     // Version hints are updated in the background: let them land before exiting.
     timelake::flush().await;
     if let Err(e) = result {
@@ -225,20 +270,20 @@ async fn run(cli: Cli) -> Result<()> {
             Box::pin(load::load_files(table, &files, &load)).await
         }
         Cmd::Import { table, files, def, load } => import(&lake, &table, &files, &def, &load).await,
+        Cmd::Load { table, files, history } => {
+            Box::pin(load::load_history(lake.table(&table).await?, &files, &history)).await
+        }
+        Cmd::Loads { table, discard, discard_idle, json } => {
+            load::loads(&lake.table(&table).await?, &discard, discard_idle, json).await
+        }
         Cmd::Sql(args) => sql(lake, args, started).await,
         Cmd::Latest { table, format } => {
             let result = Session::new(lake).latest_with_stats(&table).await?;
             print_batches(result.schema, &result.batches, format)
         }
-        Cmd::Maintain { tables, no_compact, no_retention, no_expire, no_rollups, no_index } => {
-            let steps = MaintainSteps {
-                compact: !no_compact,
-                retention: !no_retention,
-                rollups: !no_rollups,
-                expire: !no_expire,
-                index: !no_index,
-            };
-            maintain(&lake, tables, steps.into()).await
+        Cmd::Maintain(args) => {
+            let options = args.options();
+            maintain(&lake, args.tables, options).await
         }
         Cmd::Upgrade { tables, dry_run, no_compact, keep_snapshots } => {
             let opts = UpgradeOptions { dry_run, compact: !no_compact, keep_snapshots };
@@ -384,8 +429,13 @@ async fn upgrade(lake: &Lake, tables: Vec<String>, opts: &UpgradeOptions) -> Res
 fn list(r: &MaintainReport) {
     for partition in &r.partitions_taken_for_dropped {
         println!(
-            "  took partition {partition} for dropped: rollups count more rows there than the table has. Their buckets \
+            "  took partition {partition} for dropped: rollups can have rows of it that the table hasn't. Their buckets \
              stay as they are"
+        );
+    }
+    if !r.partitions_taken_for_dropped.is_empty() {
+        println!(
+            "  if the table has all rows of that time again, or if they were deleted: drop the rollup, and create it again"
         );
     }
     for file in r.files_unmatched.iter().take(LISTED_FILES) {
@@ -441,6 +491,11 @@ fn maintained(r: &MaintainReport) -> String {
              them is written twice if it is sent again)"
         ),
     };
+    let repaired = if r.times_put_in_order {
+        ", put the table's times in order, which other engines had refused since they went back"
+    } else {
+        ""
+    };
     let more = if r.more_to_compact { "; more to compact, run again" } else { "" };
     let unmatched = match r.files_unmatched.len() {
         0 => String::new(),
@@ -450,6 +505,15 @@ fn maintained(r: &MaintainReport) -> String {
         0 => String::new(),
         n => format!(", up to {n} rows not in them: dropped, or the rest of their bucket was"),
     };
+    let by_series = match r.rollup_rows_by_series {
+        0 => String::new(),
+        n => format!(", {n} of them only for the series that changed"),
+    };
+    let rows_lost = match r.rows_lost {
+        0 => String::new(),
+        n => format!(", {n} rows computed for nothing: another process finished first"),
+    };
+    let refresh_more = if r.more_to_refresh { "; more to refresh, run again" } else { "" };
     let index = if r.index_built {
         format!(", built the last-value index ({:.1} MB read)", info::megabytes(r.index_bytes_read))
     } else {
@@ -457,8 +521,8 @@ fn maintained(r: &MaintainReport) -> String {
     };
     format!(
         "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), \
-         dropped {} partitions ({} files, {} rows), refreshed {} rollups ({} rows{skipped}){index}, expired {} snapshots, deleted {} \
-         objects{waiting}{kept}{outside}{lost} in {:.2}s",
+         dropped {} partitions ({} files, {} rows), refreshed {} rollups ({} rows{by_series}{skipped}{rows_lost}{refresh_more}){index}, expired {} snapshots, deleted {} \
+         objects{waiting}{kept}{outside}{lost}{repaired} in {:.2}s",
         r.partitions_compacted,
         r.files_rewritten,
         r.files_written,
@@ -574,6 +638,8 @@ mod tests {
         assert!(line.contains("still in use, left 1 no longer used in another store in "), "{line}");
         let line = maintained(&MaintainReport { files_unmatched: vec!["a".into(), "b".into()], ..Default::default() });
         assert!(line.contains("0.0 MB read; left 2 files whose columns can't be matched"), "{line}");
+        let line = maintained(&MaintainReport { times_put_in_order: true, ..Default::default() });
+        assert!(line.contains(", put the table's times in order, which other engines had refused"), "{line}");
         let line = maintained(&MaintainReport { batch_id_files_lost: 1, ..Default::default() });
         let lost =
             "empty files in place of 1 with batch ids that another program had deleted (a batch that was in them is";

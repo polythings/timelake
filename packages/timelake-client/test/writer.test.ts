@@ -5,14 +5,14 @@ import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import path from "node:path"
 
 import { Lake, TableWriter, memoryStore, r2Store, type MaintainReport, type R2BucketLike } from "../src/index"
-import { buildFixture, type Fixture } from "./fixture"
+import { buildFixture, PROGRAMS_MS, testPrograms, type Fixture } from "./fixture"
 import { dirStore } from "./store"
 
 let fx: Fixture
 
 beforeAll(() => {
   fx = buildFixture()
-})
+}, PROGRAMS_MS)
 afterAll(() => fx?.close())
 
 const count = (table: string) => Number(fx.sql(`SELECT count(*) AS n FROM ${table}`)[0]?.n)
@@ -57,7 +57,7 @@ test("rows appended from JavaScript read back in the engine and the client", asy
   expect(fx.cli("info", "iot.live")).toContain("files")
 })
 
-test("the engine and the client find a warehouse whose name has a space", async () => {
+testPrograms("the engine and the client find a warehouse whose name has a space", async () => {
   const spaced = buildFixture("my lake")
   try {
     const latest = () => new Lake(spaced.url).table("iot.readings").latest()
@@ -272,6 +272,9 @@ test("appends compact small files inline, and maintain compacts the rest", async
     partitionsTakenForDropped: true,
     rollupsRefreshed: true,
     rollupRows: true,
+    rollupRowsBySeries: true,
+    rowsLost: true,
+    moreToRefresh: true,
     rollupRowsSkipped: true,
     indexBuilt: true,
     indexBytesRead: true,
@@ -281,6 +284,7 @@ test("appends compact small files inline, and maintain compacts the rest", async
     objectsKept: true,
     objectsOutside: true,
     batchIdFilesLost: true,
+    timesPutInOrder: true,
     seconds: true,
     version: true,
   } satisfies Record<keyof MaintainReport, true>

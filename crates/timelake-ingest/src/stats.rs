@@ -5,10 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use crate::maintenance::Maintenance;
 
 /// The wait before the first retry; it doubles up to the longest.
-const FIRST_RETRY: Duration = Duration::from_millis(200);
+pub(crate) const FIRST_RETRY: Duration = Duration::from_millis(200);
 pub(crate) const LONGEST_RETRY: Duration = Duration::from_secs(30);
 
 /// Counts since the pipeline was opened, and what it holds now.
@@ -27,10 +29,19 @@ pub struct Stats {
     pub rejected: u64,
     /// Lines of line protocol left out, since `unknown_fields: ignore` leaves out all of their fields.
     pub ignored: u64,
-    /// Batches that were in the table already.
+    /// Batches that were in the table already. One that comes again while the first is still in the pipeline waits for
+    /// the same commit, and isn't counted.
     pub duplicates: u64,
+    /// Batches that weren't stored since the table's schema had changed, and that have to be read again
+    /// ([`WaitError::SchemaChanged`](crate::WaitError::SchemaChanged)). A stream's reader does that by itself.
+    pub returned: u64,
     /// Commits of rows to the output table.
     pub commits: u64,
+    /// Attempts to make them: more than there are commits if other writers committed first. Those of an append that
+    /// failed aren't counted, also if it turns out later that its commit was made.
+    pub attempts: u64,
+    /// Where the time went.
+    pub spent: Spent,
     /// Attempts to write to a table, or to read one for a processor or a rule, that failed.
     pub failures: u64,
     /// Events written: each says that an incident began or ended.
@@ -61,8 +72,9 @@ pub struct Stats {
     /// Batches whose records made the pipeline panic. They are dead letters, and each is a bug to
     /// report.
     pub panics: u64,
-    /// The rules that don't do all of their work now, each with the reason. Nothing is compared with one whose column the
-    /// table has lost, or has with a type that the rule can't use. Others go on without a commit that they failed on.
+    /// The rules that don't do all of their work now, each with the reason, and also rule sets, such as
+    /// `rule set "north"`. A rule can't be used, or a setting of it: its column isn't there, say. Or it goes on without a
+    /// commit that it failed on. Or somebody has removed the files of a rule set.
     pub failing_rules: BTreeMap<String, String>,
     /// The failure being retried now, or what stopped the pipeline, if there is one. A call to a stream counts once it
     /// has failed for a minute.
@@ -80,6 +92,30 @@ pub struct Stats {
     pub connected: BTreeMap<String, bool>,
     /// Those of them that read a stream.
     pub streams: BTreeMap<String, StreamStats>,
+}
+
+/// The time that the batches took in each step since the pipeline was opened. Steps of several batches can run at the
+/// same time, so all of it together can be more than the time since then.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Spent {
+    /// Making rows of the records, which includes a decoder of your own.
+    pub decoding: Duration,
+    /// Writing the rows to files of the output table. An append that found some of its batches in the table is here as a
+    /// whole, with its wait for a turn to commit.
+    pub writing: Duration,
+    /// Committing them, with all attempts.
+    pub committing: Duration,
+    /// Waiting before a commit for maintenance that is too far behind.
+    pub waiting: Duration,
+    /// What the rules do with a batch before it is acknowledged: reading its rows again if the table has them already,
+    /// looking at them, storing their state, and writing events. What they do by the clock isn't here.
+    pub judging: Duration,
+    /// Maintenance of all tables after their commits, beside the other steps.
+    pub maintaining: Duration,
+    /// Attempts that count as [`Stats::failures`], and the waits after them. An append that failed is here, and not in
+    /// `writing` or `committing`. A processor's reads of a table are in `decoding` as well.
+    pub failing: Duration,
 }
 
 /// How far an input is with its stream.
@@ -144,7 +180,15 @@ pub(crate) struct Counters {
     pub rejected: AtomicU64,
     pub ignored: AtomicU64,
     pub duplicates: AtomicU64,
+    pub returned: AtomicU64,
     pub commits: AtomicU64,
+    pub attempts: AtomicU64,
+    pub decoding: Timer,
+    pub writing: Timer,
+    pub committing: Timer,
+    pub waiting: Timer,
+    pub judging: Timer,
+    pub failing_for: Timer,
     pub panics: AtomicU64,
     pub events: AtomicU64,
     pub rule_skips: AtomicU64,
@@ -173,6 +217,20 @@ pub(crate) struct SkippedCommits {
     pub failing: BTreeMap<String, String>,
 }
 
+/// Time spent on something, in µs.
+#[derive(Debug, Default)]
+pub(crate) struct Timer(AtomicU64);
+
+impl Timer {
+    pub(crate) fn add(&self, time: Duration) {
+        self.0.fetch_add(u64::try_from(time.as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    pub(crate) fn total(&self) -> Duration {
+        Duration::from_micros(self.0.load(Ordering::Relaxed))
+    }
+}
+
 /// Adds `n` to a counter.
 pub(crate) fn add(counter: &AtomicU64, n: usize) {
     counter.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
@@ -187,7 +245,8 @@ impl Counters {
 
     /// Something to be tried until it works; `what` completes "can't …".
     pub(crate) fn retry<'c>(&'c self, what: &'c str) -> Retry<'c> {
-        Retry { counters: self, what, id: self.retries.fetch_add(1, Ordering::Relaxed), backoff: Backoff::default() }
+        let id = self.retries.fetch_add(1, Ordering::Relaxed);
+        Retry { counters: self, what, id, backoff: Backoff::default(), began: Instant::now() }
     }
 
     /// An attempt failed.
@@ -202,14 +261,14 @@ impl Counters {
         let _ = self.stopped.set(why.into());
     }
 
-    /// The rules that can't work with the table's columns now, and why.
+    /// The rules and rule sets that can't be used now, or not all of them, and why.
     pub(crate) fn failing_rules(&self, now: BTreeMap<String, String>) {
         let mut before = self.failing_rules.lock().unwrap_or_else(PoisonError::into_inner);
         for (rule, why) in now.iter().filter(|(rule, why)| before.get(*rule) != Some(why)) {
-            tracing::error!(pipeline = %self.pipeline, %rule, "nothing is compared with a rule: {why}");
+            tracing::error!(pipeline = %self.pipeline, %rule, "a rule doesn't do all of its work: {why}");
         }
         for rule in before.keys().filter(|rule| !now.contains_key(*rule)) {
-            tracing::info!(pipeline = %self.pipeline, %rule, "the rule works with the table's columns again");
+            tracing::info!(pipeline = %self.pipeline, %rule, "the rule does all of its work again");
         }
         *before = now;
     }
@@ -227,7 +286,18 @@ impl Counters {
             rejected: get(&self.rejected),
             ignored: get(&self.ignored),
             duplicates: get(&self.duplicates),
+            returned: get(&self.returned),
             commits: get(&self.commits),
+            attempts: get(&self.attempts),
+            spent: Spent {
+                decoding: self.decoding.total(),
+                writing: self.writing.total(),
+                committing: self.committing.total(),
+                waiting: self.waiting.total(),
+                judging: self.judging.total(),
+                maintaining: self.maintenance.spent.total(),
+                failing: self.failing_for.total(),
+            },
             failures: get(&self.failures),
             panics: get(&self.panics),
             events: get(&self.events),
@@ -376,9 +446,16 @@ pub(crate) struct Retry<'c> {
     what: &'c str,
     id: u64,
     backoff: Backoff,
+    /// When the present attempt began.
+    began: Instant,
 }
 
 impl Retry<'_> {
+    /// How long the present attempt has taken so far.
+    pub(crate) fn took(&self) -> Duration {
+        self.began.elapsed()
+    }
+
     /// Reports that an attempt failed with `error`, and waits until it is time for the next one.
     pub(crate) async fn after(&mut self, error: impl Into<Failure>) {
         let (error, wait) = (error.into(), self.backoff.next());
@@ -387,6 +464,8 @@ impl Retry<'_> {
         self.counters.failed();
         self.counters.failing().insert(self.id, failure);
         tokio::time::sleep(wait).await;
+        self.counters.failing_for.add(self.began.elapsed());
+        self.began = Instant::now();
     }
 }
 

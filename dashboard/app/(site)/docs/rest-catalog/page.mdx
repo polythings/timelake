@@ -2,7 +2,7 @@ export const metadata = { title: "REST catalog" }
 
 # REST catalog
 
-`timelake-catalog` is a program that serves the tables of a warehouse through the [Iceberg REST catalog API](https://iceberg.apache.org/rest-catalog-spec/). With it, engines that find tables through a catalog, and not by a path, can read, write, create, and drop them. It is tested with DuckDB and PyIceberg. Spark, Trino, and Snowflake speak the same API, but we haven’t tested them.
+`timelake-catalog` is a program that serves the tables of a warehouse through the [Iceberg REST catalog API](https://iceberg.apache.org/rest-catalog-spec/). With it, engines that find tables through a catalog, and not by a path, can read, write, create, and drop them. It is tested with DuckDB and PyIceberg. We also tried `INSERT`, `MERGE`, and `overwrite` with Spark 4.0 and 4.1 by hand. That works for a warehouse in a bucket, but [not yet for one in a local directory](https://github.com/polythings/timelake/issues/717). Trino and Snowflake speak the same API, but we haven’t tested them.
 
 It is optional. Timelake itself doesn’t use it, and can write to a table at the same time as engines that do. The catalog keeps no state: the newest metadata file in a table’s directory is the table’s current version, [as without it](/docs/architecture). There is nothing to back up, it can stop at any time, and several can serve one warehouse.
 
@@ -26,6 +26,7 @@ It takes the same [storage options](/docs/storage) as the command line, with `-o
 | `--token-file` | A file with the token that clients have to send. It can also be in the environment variable `TIMELAKE_CATALOG_TOKEN`. |
 | `--allow-anonymous` | Start without a token on an address that other machines reach, for example behind a proxy that checks who calls. |
 | `--max-age` | Load a table from memory for this long after a look at the bucket, for example `10s`. By default 0: every load asks the bucket for a newer version. See [below](#how-fresh-a-table-is). |
+| `--rebase-appends` | Whose appends go on top of commits that came before them, in place of being refused: `asked` (those of clients that ask for it, the default), `all`, or `none`. See [below](#many-writers). |
 | `--max-connections` | How many connections can be open at a time: 1024 by default. More wait. |
 | `--client-timeout` | How long a client may take to send a request, or to take the next part of an answer: 30 s by default. |
 | `--stop-timeout` | How long requests under way may take once the program is told to stop: 10 s by default. |
@@ -106,6 +107,75 @@ A client that loads a table gets its newest version, whoever committed it. The c
 
 `--max-age 10s` leaves out the question to the bucket if the last one was less than 10 seconds ago. That saves requests if many clients load the same tables. What others commit or drop is then seen up to 10 seconds later, and with several catalogs behind one address, also what a client itself committed through another one. Commits always go on top of the newest version, so nothing is lost by it.
 
+## Many writers
+
+An engine commits its rows on top of the version of the table that it has seen. If another commit came first, the catalog refuses it with status 409, and the engine tries again after a pause. DuckDB and PyIceberg do that 4 times, and then the statement fails. With many writers, most commits are refused.
+
+A client that only adds rows can say so. The catalog then puts its rows on top of the newer version. Appends that arrive while another one is committed wait for it, and go into one version together. Clients send the header `Timelake-Rebase-Appends: true` for that. It belongs to Timelake and isn’t part of the Iceberg REST API. It is one line in the configuration of a client. In PyIceberg:
+
+```python
+catalog = RestCatalog("lake", **{
+    "uri": "http://127.0.0.1:8181",
+    "header.Timelake-Rebase-Appends": "true",
+})
+```
+
+In DuckDB:
+
+```sql
+ATTACH '' AS lake (
+    TYPE iceberg,
+    URI 'http://127.0.0.1:8181',
+    AUTHORIZATION_TYPE 'none',
+    EXTRA_HTTP_HEADERS MAP {'Timelake-Rebase-Appends': 'true'}
+);
+```
+
+In Spark, it is `spark.sql.catalog.lake.header.Timelake-Rebase-Appends=true`. The catalog doesn’t hand it out with its own configuration, so no client has it unless you set it there.
+
+With 16 PyIceberg clients that append one row after the other, 22 appends a second got through with the header, and 2 without it ([how we measured it](/spec/decisions/0051-a-client-asks-for-its-appends-to-go-on-top)).
+
+**Don’t set it for a client that replaces rows.** These statements send an append, like an `INSERT`, if they find nothing to replace:
+
+- `overwrite` with a filter in PyIceberg;
+- `MERGE` in DuckDB;
+- `MERGE` in Spark, and other programs that use `OverwriteFiles` or `RowDelta` of Iceberg for Java.
+
+After status 409, the engine looks again whether there are such rows by now, or stops with an error. With the header, nobody looks. If two programs load the same day at once, **the day then has the rows of both, and neither gets an error.** One case is the same without the header: Spark makes a `MERGE` that only inserts again without a look, whatever the catalog does.
+
+**The flag `--rebase-appends`** changes for whom the catalog does this:
+
+- `asked`, the default: clients that send the header.
+- `all`: also clients that don’t send it, for those that can’t. The statements above can then leave double rows without any error, whoever runs them. In DuckDB, that is a `MERGE` into an empty table. Use `all` only if all clients of the warehouse do nothing but add rows. A client that sends `Timelake-Rebase-Appends: false` is left out.
+- `none`: nobody.
+
+If several catalogs serve the same warehouse, use the same value for all of them. This is only about commits that add rows to a Timelake table, and do nothing else. A delete, or anything else that an engine made for one version of the table, is refused with status 409 if another commit came first, whatever the client sends.
+
+A client with the header sees this:
+
+| What came before the append | Status | What the engine does |
+| --- | --- | --- |
+| Commits of others | 200 | The rows are in the table. |
+| A change of the table’s columns, for DuckDB | 409 | Tries again |
+| So many commits that it got no turn for [`commit-timeout`](/docs/settings), a minute by default | 500 | Stops with an error, `CommitStateUnknownException`. Iceberg for Java 1.12 looks for its rows first. |
+| The table was dropped | 404 | Stops with an error |
+
+After status 500, look for the rows, and write them again if they aren’t there. Engines keep their files then, so nothing is lost.
+
+**`timelake maintain` and other Timelake writers** go to the bucket without the catalog. If the catalog commits all the time, they ask it to wait, with a small file in the table’s directory, and it lets them go first. This can be turned off with the storage option [`timelake_commit_requests`](/docs/storage).
+
+**Deletes and overwrites through the catalog may get no turn** beside clients that append all the time with the header. They start again whenever another commit came first, and don’t ask the catalog to wait. In our measurements, PyIceberg’s `delete` didn’t get through within 45 seconds beside one such client and maintenance. Pause the appends for it ([#740](https://github.com/polythings/timelake/issues/740)).
+
+## Who finds the files to read
+
+For a query, an engine reads the table’s manifests from the bucket, and leaves out the files that can’t have rows for it. It can ask the catalog for that list instead. The catalog has the manifests in memory, so the engine needs one request, and gets the list sooner ([how much](/spec/decisions/0060-the-catalog-plans-scans-if-asked)). The files it leaves out are the same: those whose lowest and highest values say that no row fits.
+
+Engines do this only if you tell them to. In PyIceberg:
+
+```python
+catalog = RestCatalog("lake", uri="http://127.0.0.1:8181", **{"scan-planning-mode": "server"})
+```
+
 ## What other engines can change
 
 Rows that they add to a Timelake table are read and compacted as its own. A commit is an error, with the reason, and changes nothing if Timelake couldn’t read or write the table after it. That holds for:
@@ -113,14 +183,19 @@ Rows that they add to a Timelake table are read and compacted as its own. A comm
 - other partitions, another sort order, and changes to the time column or the series key. Other columns can be added, renamed, dropped, and widened;
 - settings that `timelake alter` refuses, too;
 - rows marked as deleted (merge-on-read), and data files that aren’t Parquet;
-- in a table with dedup, removing or rewriting a file while other files may have versions of its rows. Run `timelake maintain` first;
-- deleting rows of a table with [rollups](/docs/rollups), and writing to a rollup.
+- a commit after which files of the table are gone, and which doesn’t say that it removes them, for instance since the engine made its list of files from an older version;
+- in a table with dedup, removing or rewriting a file while other files may have versions of its rows, since old values would come back. So a delete can be refused there although nobody else has changed the table. Trying again doesn’t help: run `timelake maintain` first, with the appends paused if they are of the same time range;
+- writing to a [rollup](/docs/rollups).
+
+If the table has rollups, a delete or an overwrite counts at once: queries read the table’s rows until the next refresh, which [computes those buckets again](/docs/rollups#after-rows-were-deleted).
 
 After such an engine’s commit, a table has no last-value index until the next `timelake maintain`, which builds it again (`--no-index` leaves that out, since it reads the time and series key of every row). Queries for the newest row of each series are right without it, but read data files ([#481](https://github.com/polythings/timelake/issues/481)).
 
 **Expiring snapshots and rolling back** work, too. The table still knows its [batch ids](/docs/ingestion#batch-ids) afterwards, so a batch that is sent again isn’t written twice. PyIceberg leaves the files of expired snapshots in the bucket.
 
 **Replacing all rows,** as `CREATE OR REPLACE TABLE … AS SELECT` does in some engines, keeps the table’s settings and layout, but the table forgets the batches of its old rows. DuckDB 2.0 doesn’t have the statement for Iceberg tables.
+
+**A client whose clock is behind** can commit. If its snapshot isn’t later than the table’s last change, the snapshot gets the time of the catalog’s clock, or one a millisecond after the last change if that clock is behind, too. The answer to the commit has it. Otherwise, engines that use Iceberg for Java would refuse the table ([why](/docs/architecture#clocks-that-disagree)). These engines, such as Spark, look at the clock themselves: if it is more than a minute behind the table, they stop before they ask the catalog.
 
 ## If a commit fails
 
@@ -141,6 +216,5 @@ To tell a late commit from one that is sent twice, the catalog compares times th
 - Rename a table (its name is where its files are), or commit to several tables in one transaction.
 - Namespaces inside others, views, and Iceberg’s format version 3.
 - Rights by user or table, and credentials for the bucket.
-- Plan scans for an engine, or put many small commits into one. Both are [planned](/spec/0032-rest-catalog).
 
 The API is also a Rust library, the crate `timelake-catalog`: an `axum` router that you can serve from a program of your own.

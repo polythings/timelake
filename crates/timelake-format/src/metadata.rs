@@ -13,6 +13,7 @@ use lakekit_iceberg::arrow::{data_type, schema_to_arrow};
 pub use lakekit_iceberg::metadata::{Metadata, NewSnapshot, Snapshot};
 use serde_json::{Map, Value};
 
+use crate::changed_rows::OldRows;
 use crate::commit::{PastSnapshot, by_field_id_after};
 use crate::error::{WriteError, WriteResult};
 use crate::history::{Commit, RolledBack};
@@ -109,6 +110,9 @@ pub trait TimelakeMetadata {
     fn snapshot_log(&self) -> Vec<(i64, i64)>;
     /// The record `known` of what rollbacks took out of the history, with what this metadata shows.
     fn rolled_back(&self, known: &RolledBack) -> RolledBack;
+    /// The current snapshot and its ancestors, newest first, as far as they are there, and what each did to the rows
+    /// that the table had.
+    fn past_commits(&self) -> Vec<(Commit, OldRows)>;
 }
 
 impl TimelakeMetadata for Metadata {
@@ -225,6 +229,7 @@ impl TimelakeMetadata for Metadata {
             .filter_map(|s| {
                 Some(SnapshotRef {
                     id: s.snapshot_id,
+                    sequence_number: s.sequence_number,
                     timestamp_ms: s.timestamp_ms,
                     last_value_index: s.summary.get(summary::LAST_VALUE_INDEX).cloned(),
                     manifest_list: s.manifest_list?,
@@ -254,6 +259,17 @@ impl TimelakeMetadata for Metadata {
         let once_current: HashSet<i64> = self.snapshot_log().into_iter().map(|(id, _)| id).collect();
         known.updated(&commits, self.current_snapshot_id(), &once_current, self.next_sequence_number() - 1)
     }
+
+    fn past_commits(&self) -> Vec<(Commit, OldRows)> {
+        let snapshots = self.ancestors();
+        let parents = snapshots.iter().skip(1).map(|s| Some(&s.summary)).chain([None]);
+        let commit = |(s, parent): (&Snapshot, Option<&HashMap<String, String>>)| {
+            let operation = s.summary.get("operation").map_or("", String::as_str);
+            let rows = OldRows::after(operation, &s.summary, parent);
+            (Commit { id: s.snapshot_id, parent: s.parent_snapshot_id, sequence: s.sequence_number }, rows)
+        };
+        snapshots.iter().zip(parents).map(commit).collect()
+    }
 }
 
 /// A top-level column of a schema.
@@ -274,6 +290,8 @@ pub struct Column {
 pub struct SnapshotRef {
     /// Its id.
     pub id: i64,
+    /// Its sequence number (0 in format v1).
+    pub sequence_number: i64,
     /// When it was made (ms since the epoch).
     pub timestamp_ms: i64,
     /// Its manifest list.
@@ -293,6 +311,8 @@ pub enum Operation {
     Replace,
     /// Only removes files.
     Delete,
+    /// Replaces files with files holding other rows.
+    Overwrite,
 }
 
 impl Operation {
@@ -302,6 +322,7 @@ impl Operation {
             Self::Append => "append",
             Self::Replace => "replace",
             Self::Delete => "delete",
+            Self::Overwrite => "overwrite",
         }
     }
 }

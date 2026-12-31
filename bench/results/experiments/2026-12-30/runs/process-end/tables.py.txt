@@ -1,0 +1,50 @@
+"""The two tables of record 47: six files of 189 MB, and 365 of 1.1 MB."""
+
+import os, re, subprocess, sys, time, duckdb
+
+root, build = sys.argv[1], os.path.abspath(sys.argv[2])
+os.makedirs("target/ends", exist_ok=True)
+os.chdir("target/ends")
+
+
+def run(*a):
+    r = subprocess.run(a, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"{a}: {r.stdout[-500:]} {r.stderr[-1500:]}")
+    return r.stdout
+
+
+def table(name, table_name, files, key):
+    lake = f"{root}/{name}/lake"
+    if subprocess.run(["aws", "s3", "ls", f"{root}/{name}/ready"], capture_output=True).returncode:
+        out = list(files())
+        run(build, "-w", lake, "import", table_name, *out, "--time-column", "time", "--series-key", key)
+        run(build, "-w", lake, "maintain", table_name)
+        for f in out:
+            os.remove(f)
+        open("ready", "w").write("1")
+        run("aws", "s3", "cp", "--only-show-errors", "ready", f"{root}/{name}/ready")
+    print(run(build, "-w", lake, "info", table_name)[-900:], flush=True)
+
+
+def large():
+    for f in range(6):
+        duckdb.sql(f"""COPY (SELECT to_timestamp(1767225600 + {f} * 86400 + s * 4)::TIMESTAMPTZ AS time, 'd' || lpad(d::VARCHAR, 4, '0') AS device,
+          random() AS a, random() AS b, random() AS c FROM range(21600) a(s), range(400) b(d)) TO 'big{f}.parquet'""")
+        yield f"big{f}.parquet"
+
+
+def small():
+    for month in range(0, 365, 30):
+        days = min(30, 365 - month)
+        duckdb.sql(f"""COPY (SELECT to_timestamp(1767225600 + ({month} * 144 + s) * 600)::TIMESTAMPTZ AS time,
+          'c' || lpad((CASE WHEN d < 400 THEN 0 WHEN d >= 1992 THEN 99 ELSE 1 + (d - 400) * 98 // 1592 END)::VARCHAR, 3, '0') AS customer,
+          'd' || lpad((d * 7919 % 2000)::VARCHAR, 6, '0') AS device, round(20 + d % 10 + 5 * sin(s / 23) + random(), 1) AS temperature,
+          round(1000 + random() * 3, 1) AS pressure, round(random() * 2, 2) AS flow, (random() * 1.02)::BIGINT AS status,
+          round(random() * 8, 1) AS vibration
+          FROM range({days} * 144) a(s), range(2000) b(d)) TO 'm{month:03}.parquet'""")
+        yield f"m{month:03}.parquet"
+
+
+table("bigfiles", "big.r", large, "device")
+table("export636b", "tenants.readings", small, "customer,device")

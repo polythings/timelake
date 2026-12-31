@@ -33,15 +33,16 @@ use futures::future::try_join_all;
 use iceberg::spec::TableMetadata;
 use timelake_format::commit::{COMMITTED_AND_KEPT, Dropped, MAX_ATTEMPTS, Put, VersionId};
 use timelake_format::layout::{head_uri, hint_uri, is_timelakes, metadata_uri, metadata_version};
-use uuid::Uuid;
 
 use super::{Lake, Versions};
 use crate::TableName;
+use crate::commit::wanted::is_request;
 use crate::commit::{PutResult, back_off, dropped, gave_up, put_version, remove_own};
 use crate::error::{Error, Result};
 use crate::head;
 use crate::storage::{ETag, ListedObject, VersionedWrite};
 use crate::table::Table;
+use crate::times;
 
 /// Attempts to replace a hint that others keep changing; they write newer ones.
 const HINT_ATTEMPTS: usize = 5;
@@ -190,7 +191,7 @@ impl Lake {
                 return Ok(());
             }
             // Where nothing was, only a drop with the files may delete what the engine writes.
-            let nothing = || Dropped::new(None, chrono::Utc::now().timestamp_millis()).keeping_files();
+            let nothing = || Dropped::new(None, now_ms()).keeping_files();
             let below = markers.last_key_value().map_or_else(nothing, |(_, marker)| marker.clone());
             let marker = Bytes::from(below.reserving_for(table_uuid.to_string()).to_json());
             if self.put_marker_or_first(location, version_after(&markers), &marker).await?.is_none() {
@@ -208,6 +209,7 @@ impl Lake {
     /// Puts the first version of a new table with `metadata`: version 1, or the one after the newest marker. An error if
     /// there is a table, if this one was there and is dropped, or if it has files, and they may be deleted by now.
     pub(super) async fn put_first(&self, name: &TableName, location: &str, metadata: TableMetadata) -> Result<Table> {
+        let metadata = times::in_order(metadata)?;
         let bytes = Bytes::from(serde_json::to_vec(&metadata)?);
         let is_empty = metadata.current_snapshot_id().is_none();
         let (uuid, has_files) = (metadata.uuid().to_string(), metadata.snapshots().next().is_some());
@@ -343,7 +345,9 @@ impl Lake {
         // one and drops a table waits for itself.
         crate::flush().await;
         self.forget(name);
-        self.table_location(name)
+        let location = self.table_location(name);
+        crate::background::forget(&location);
+        location
     }
 
     /// Puts the marker of the table at `location`, which says what becomes of its files. If they are to be deleted, and
@@ -385,7 +389,7 @@ impl Lake {
             // Later than the one below it, whatever the clock says: that tells them apart.
             let after = marker.as_ref().map_or(i64::MIN, |marker| marker.at_ms.saturating_add(1));
             let no_table = marker.is_some_and(|marker| marker.table_uuid.is_none());
-            let marker = Dropped::new(table, chrono::Utc::now().timestamp_millis().max(after));
+            let marker = Dropped::new(table, now_ms().max(after));
             let marker = if files == Files::Kept { marker.keeping_files() } else { marker };
             if self.place_marker(name, location, version, marker, no_table).await? {
                 return Ok(Marked::Now(version));
@@ -455,7 +459,7 @@ impl Lake {
                 let Some(file) = self.storage().read_opt(&metadata_uri(&location, last)).await? else {
                     continue 'again;
                 };
-                let metadata: TableMetadata = serde_json::from_slice(&file)?;
+                let (metadata, _) = times::read(&file)?;
                 if metadata.uuid().to_string() != *uuid {
                     return Err(Error::invalid(format!("{name}: version {last} isn't of the table dropped above it")));
                 }
@@ -566,7 +570,8 @@ impl Lake {
         let mut left: Vec<String> = listed.into_iter().map(|file| file.uri).collect();
         // If no version of the next table is among them, no other file of it is.
         let of_both = left.iter().any(|uri| is_newer(uri));
-        left.retain(|uri| !shared.contains(uri) && !is_newer(uri) && !is_marker(uri));
+        // Requests for a version are deleted by who made them.
+        left.retain(|uri| !shared.contains(uri) && !is_newer(uri) && !is_marker(uri) && !is_request(uri));
         let (old, unclear): (Vec<_>, Vec<_>) =
             left.into_iter().partition(|uri| !of_both || metadata_version(uri).is_some());
         // Another drop may have deleted them since.
@@ -591,8 +596,9 @@ impl Lake {
     }
 
     /// Points the version hint at `version`, unless it names a later one. With the `table` of that version, a later one
-    /// that a dropped table left doesn't count. If the hint changes after it was read, it is read again. A hint that this
-    /// process wrote isn't read, as long as nobody else has written it since.
+    /// that a dropped table left doesn't count. If the hint changes after it was read, it is read again, and it is an error
+    /// if it still names an older version after [`HINT_ATTEMPTS`]. A hint that this process wrote isn't read, as long as
+    /// nobody else has written it since.
     async fn raise_hint_of(&self, location: &str, version: u64, table: Option<&Table>) -> Result<()> {
         let (uri, hint) = (hint_uri(location), Bytes::from(version.to_string()));
         let write = async |stored| {
@@ -610,7 +616,7 @@ impl Lake {
         {
             return Ok(());
         }
-        for _ in 0..HINT_ATTEMPTS {
+        for attempt in 0..=HINT_ATTEMPTS {
             let stored = self.storage().read_prefix_versioned(&uri, MAX_HINT_BYTES).await?;
             if let Some(named) = stored.as_ref().and_then(|(hint, _)| super::parse_hint(hint))
                 && named >= version
@@ -623,11 +629,13 @@ impl Lake {
                     return Ok(());
                 }
             }
-            if write(stored.map(|(_, version)| version)).await? {
-                break;
+            if attempt < HINT_ATTEMPTS && write(stored.map(|(_, version)| version)).await? {
+                return Ok(());
             }
         }
-        Ok(())
+        Err(Error::Conflict(format!(
+            "{uri}: something else was there each of the {HINT_ATTEMPTS} times that version {version} was to be written"
+        )))
     }
 }
 
@@ -638,6 +646,16 @@ fn beside_the_next(name: &TableName, files: &str) -> Error {
         "{name}: the table was dropped, but {files}, since another process has created a new table of this name already, \
          or is creating it. Dropping that one deletes them, too"
     ))
+}
+
+/// The time for a marker, in milliseconds since 1970. In a test where a seed decides the order of the requests, it goes
+/// by their clock.
+fn now_ms() -> i64 {
+    #[cfg(test)]
+    if let Some(now) = crate::testing::now_ms() {
+        return now;
+    }
+    chrono::Utc::now().timestamp_millis()
 }
 
 fn deleted_unread(location: &str) -> Error {
@@ -696,13 +714,7 @@ fn is_foreign(location: &str, uri: &str) -> bool {
 
 /// Whether the file at `uri` has a name that Timelake gives to a file of the table at `location`.
 fn is_own(location: &str, uri: &str) -> bool {
-    // The rows that a rule of an ingestion pipeline has to look at again, in a folder beside its numbered files.
-    let beside = uri.rsplit_once("/rows/").filter(|(_, name)| {
-        let id = name.strip_suffix(".arrows").and_then(|id| Uuid::parse_str(id).ok().zip(Some(id)));
-        id.is_some_and(|(uuid, id)| uuid.to_string() == id)
-    });
-    is_timelakes(location, uri)
-        || beside.is_some_and(|(folder, _)| is_timelakes(location, &format!("{folder}/v1.json")))
+    is_timelakes(location, uri) || is_request(uri)
 }
 
 #[cfg(test)]

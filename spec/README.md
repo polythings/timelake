@@ -54,21 +54,21 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 <!-- index:start -->
 
-48 specs: 20 done, 12 in progress, 16 planned. Milestones group them on the [roadmap](milestones/README.md).
+48 specs: 20 done, 13 in progress, 15 planned. Milestones group them on the [roadmap](milestones/README.md).
 
 ### Tables and storage
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
 | 1 | [Iceberg tables](0001-iceberg-tables.md) | Done | 0.1.0, unreleased | 2026-12-23 |
-| 2 | [Commits](0002-commits.md) | Done | 0.1.0, 0.2.0, unreleased | 2026-12-25 |
+| 2 | [Commits](0002-commits.md) | Done | 0.1.0, 0.2.0, unreleased | 2026-12-26 |
 | 3 | [Object-store catalog](0003-object-store-catalog.md) | Done | 0.1.0, unreleased | 2026-12-25 |
 | 4 | [Time-series table contract](0004-table-contract.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-25 |
 | 5 | [File layout and encodings](0005-file-layout.md) | In progress | 0.1.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
 | 6 | [Last-value index](0006-last-value-index.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-26 |
 | 7 | [One-request table state and version checks](0007-table-head.md) | Done | 0.3.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
 | 8 | [Table format versions and upgrades](0008-format-versions.md) | Done | 0.3.0, 0.4.0, 0.5.0, unreleased | 2026-12-24 |
-| 9 | [Settings](0009-settings.md) | Done | 0.5.0, unreleased | 2026-10-20 |
+| 9 | [Settings](0009-settings.md) | Done | 0.5.0, unreleased | 2026-12-30 |
 | 10 | [Supplemental timestamps](0010-supplemental-timestamps.md) | Planned | – | 2026-10-16 |
 | 47 | [Table and file formats behind boundaries](0047-format-boundaries.md) | Planned | – | 2026-10-21 |
 
@@ -79,30 +79,30 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 11 | [Appends](0011-appends.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased | 2026-12-25 |
 | 12 | [Late data and dedup on read](0012-late-data-and-dedup.md) | Done | 0.5.0, unreleased | 2026-12-24 |
 | 13 | [Writes from WebAssembly](0013-wasm-writes.md) | Done | 0.6.0, unreleased | 2026-12-26 |
-| 14 | [Hot tier and seconds-fresh reads](0014-hot-tier.md) | Planned | – | 2026-10-12 |
-| 15 | [Backfill](0015-backfill.md) | Planned | – | 2026-10-11 |
+| 14 | [Hot tier and seconds-fresh reads](0014-hot-tier.md) | Planned | – | 2026-12-26 |
+| 15 | [Backfill](0015-backfill.md) | In progress | unreleased | 2026-12-26 |
 | 16 | [Import and migration](0016-import.md) | In progress | 0.1.0, unreleased | 2026-12-25 |
-| 17 | [Deletes](0017-deletes.md) | Planned | – | 2026-10-11 |
-| 18 | [GDPR erasure](0018-gdpr-erasure.md) | Planned | – | 2026-10-11 |
+| 17 | [Deletes](0017-deletes.md) | Planned | – | 2026-12-24 |
+| 18 | [GDPR erasure](0018-gdpr-erasure.md) | Planned | – | 2026-12-26 |
 
 ### Maintenance
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
 | 19 | [Compaction](0019-compaction.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
-| 20 | [Maintenance runs, retention and expiry](0020-maintenance.md) | In progress | 0.1.0, 0.3.0, 0.5.0, unreleased | 2026-12-25 |
+| 20 | [Maintenance runs, retention and expiry](0020-maintenance.md) | In progress | 0.1.0, 0.3.0, 0.5.0, unreleased | 2026-12-26 |
 
 ### Reading
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
 | 21 | [Timelake reader](0021-reader.md) | In progress | 0.1.0, unreleased | 2026-12-25 |
-| 22 | [Block cache](0022-block-cache.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-23 |
-| 23 | [Filter pushdown](0023-filter-pushdown.md) | Done | 0.7.0, unreleased | 2026-12-24 |
+| 22 | [Block cache](0022-block-cache.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-26 |
+| 23 | [Filter pushdown](0023-filter-pushdown.md) | Done | 0.7.0, unreleased | 2026-12-30 |
 | 24 | [Pruning with long IN lists](0024-in-list-pruning.md) | Done | 0.7.0 | 2026-10-18 |
 | 25 | [Newest-first scans](0025-newest-first.md) | Done | 0.7.0, unreleased | 2026-12-24 |
 | 26 | [Scans in series order](0026-series-order.md) | Done | 0.7.0, unreleased | 2026-12-25 |
-| 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-26 |
+| 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-31 |
 
 ### SQL functions
 
@@ -118,16 +118,16 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 32 | [REST catalog](0032-rest-catalog.md) | In progress | unreleased | 2026-12-25 |
+| 32 | [REST catalog](0032-rest-catalog.md) | In progress | unreleased | 2026-12-26 |
 | 33 | [DuckDB extension](0033-duckdb-extension.md) | Planned | – | 2026-10-12 |
 | 34 | [Snowflake connection](0034-snowflake.md) | Planned | – | 2026-11-30 |
-| 35 | [Multitenancy](0035-multitenancy.md) | Planned | – | 2026-12-25 |
+| 35 | [Multitenancy](0035-multitenancy.md) | Planned | – | 2026-12-26 |
 
 ### Services
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 36 | [Ingestion and rules](0036-ingest-and-rules.md) | In progress | unreleased | 2026-12-25 |
+| 36 | [Ingestion and rules](0036-ingest-and-rules.md) | In progress | unreleased | 2026-12-26 |
 | 37 | [Data to events](0037-data-to-events.md) | In progress | unreleased | 2026-12-25 |
 | 38 | [Static read models](0038-read-models.md) | Planned | – | 2026-10-13 |
 | 39 | [Computed metrics](0039-computed-metrics.md) | Planned | – | 2026-11-30 |
@@ -172,7 +172,7 @@ measured, is in the [decision records](decisions/README.md).
 | D6 | Deletes are immutable: logical, audited and reversible; purge is separate and explicit | [17. Deletes](0017-deletes.md) |
 | D7 | Apache License 2.0 for everything in this repository | [License](license.md) |
 | D8 | GDPR erasure: an immediate logical delete, then a batched physical purge of every copy | [18. GDPR erasure](0018-gdpr-erasure.md) |
-| D9 | Backfill as one command: final layout, staged on a branch, published atomically | [15. Backfill](0015-backfill.md) |
+| D9 | Backfill as one command: final layout, staged beside the table, published atomically | [15. Backfill](0015-backfill.md) |
 | D10 | `import` = contract inference + create or adopt + backfill | [16. Import and migration](0016-import.md) |
 | D11 | Ingestion as a library-first pipeline, deployable embedded, on Lambda, as a container or at the edge | [36. Ingestion and rules](0036-ingest-and-rules.md) |
 | D13 | Timelake owns its commit layer on iceberg-rust's public types | [2. Commits](0002-commits.md) |

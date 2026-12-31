@@ -76,6 +76,7 @@ missing.
 | 8 | [Every commit looks at the list of versions before it reports success](0008-list-after-each-commit.md) | Accepted | 2026-12-23 | High | Partly |
 | 9 | [Commits of one process wait in a queue instead of racing](0009-commit-queue.md) | Accepted | 2026-12-25 | High | Partly |
 | 10 | [Processes that write to one table don't take turns, and don't commit each other's appends](0010-no-turns-between-processes.md) | Rejected | 2026-12-26 | Medium | Partly |
+| 11 | [Appends of one process that wait for each other go into one commit](0011-one-commit-for-waiting-appends.md) | Accepted | 2026-12-26 | High | Partly |
 | 12 | [A writer gives up after a time, not after a number of attempts](0012-commit-timeout.md) | Accepted | 2026-12-25 | Medium | None |
 | 13 | [Timelake has a commit layer of its own on iceberg-rust's types](0013-own-commit-layer.md) | Accepted | 2026-10-11 | High | None |
 | 14 | [Ids of batches are in files of their own, not in the table's metadata](0014-batch-ids-in-files.md) | Accepted | 2026-12-25 | Medium | None |
@@ -87,8 +88,37 @@ missing.
 | 20 | [Appends sort rows by numbered series](0020-numbered-series-sort.md) | Accepted | 2026-12-25 | High | In the repository |
 | 21 | [A rollup that another program rewrote is out of use until it is created again](0021-rollup-out-of-use.md) | Accepted | 2026-12-24 | High | None |
 | 22 | [The REST catalog is a crate of its own, not an extension of another one](0022-own-rest-catalog.md) | Accepted | 2026-12-23 | High | None |
-| 37 | [The version hint only goes up](0037-hint-only-goes-up.md) | Accepted | 2026-12-26 | High | None |
+| 23 | [Filters are applied while decoding on local disk, and not on object storage](0023-filter-pushdown-by-store.md) | Accepted | 2026-10-17 | High | Partly |
+| 24 | [The block cache is in memory, with blocks and requests of 1 MiB](0024-block-cache-one-mebibyte.md) | Accepted | 2026-10-18 | Medium | In the repository |
+| 25 | [Long lists of series skip pages, and those from joins do so only on object storage](0025-long-in-lists.md) | Accepted | 2026-10-18 | High | Partly |
+| 26 | [Connections aren't opened early](0026-no-early-connections.md) | Rejected | 2026-10-14 | Medium | None |
+| 27 | [Queries don't read ahead](0027-no-read-ahead.md) | Rejected | 2026-12-23 | Medium | None |
+| 28 | [The threshold for giving up partial aggregation stays](0028-partial-aggregation-threshold.md) | Rejected | 2026-12-23 | Medium | None |
+| 29 | [Windows over each series read in series order only within one partition](0029-windows-in-series-order.md) | Accepted | 2026-10-19 | Medium | Partly |
+| 30 | [Files are split among cores only from 10 MiB on](0030-file-splits-ten-mebibytes.md) | Accepted | 2026-10-21 | Medium | Partly |
+| 31 | [Queries for the newest rows read the newest partitions first, more of them at a time](0031-newest-first.md) | Accepted | 2026-12-24 | High | None |
+| 32 | [The reader has a table provider of its own, not iceberg-datafusion](0032-own-table-provider.md) | Accepted | 2026-10-20 | Medium | None |
+| 37 | [The version hint only goes up](0037-hint-only-goes-up.md) | Accepted | 2026-12-26 | High | In the repository |
+| 38 | [Within a process, one look at a time holds what the rules remember](0038-one-look-at-a-part.md) | Accepted | 2026-12-26 | High | None |
+| 39 | [On R2 and Google Cloud Storage, a process overwrites the hint and the head at most once a second](0039-one-overwrite-a-second.md) | Accepted | 2026-12-26 | Medium | In the repository |
+| 41 | [New rows can land in objects before they are committed, off by default](0041-landing-objects.md) | Accepted | 2026-12-26 | Medium | Partly |
+| 42 | [No cache service for several machines yet, the disk cache first](0042-no-shared-cache-service.md) | Put off | 2026-12-26 | Low | In the repository |
+| 43 | [Customers share a table, with the customer first in the series key](0043-customer-first-in-the-key.md) | Accepted | 2026-12-26 | Medium | In the repository |
 | 44 | [Distributions in bins of one width, that merge exactly](0044-distribution-bins.md) | Accepted | 2026-12-26 | High | Partly |
+| 47 | [A lake has at most 64 reads of data open at the same time](0047-open-reads.md) | Superseded by [77](0077-open-reads-again.md), was accepted | 2026-12-26 | Medium | In the repository |
+| 48 | [History is written beside the table and published at once](0048-staged-loads.md) | Accepted | 2026-12-26 | Medium | In the repository |
+| 49 | [A refresh computes only the series that changed](0049-refresh-by-series.md) | Accepted | 2026-12-26 | Medium | In the repository |
+| 50 | [A writer that comes too late asks the catalog to wait](0050-a-writer-asks-a-catalog-to-wait.md) | Accepted | 2026-12-26 | Medium | Partly |
+| 51 | [The catalog puts an append on top of others only if its client asks for it](0051-a-client-asks-for-its-appends-to-go-on-top.md) | Accepted | 2026-12-26 | High | In the repository |
+| 52 | [A batch that doesn't fit a changed table is read again](0052-batches-read-again.md) | Accepted | 2026-12-26 | Medium | None |
+| 60 | [The catalog plans a scan for a client that asks, and doesn't tell clients to ask](0060-the-catalog-plans-scans-if-asked.md) | Accepted | 2026-12-26 | Medium | In the repository |
+| 61 | [The catalog doesn't announce commits](0061-the-catalog-announces-no-commits.md) | Rejected | 2026-12-26 | High | None |
+| 63 | [The newest row of some series comes from the last-value index](0063-newest-row-from-the-index.md) | Accepted | 2026-12-26 | High | In the repository |
+| 67 | [A long refresh is saved in steps, and its memory is limited by query](0067-refreshes-in-steps.md) | Accepted | 2026-12-30 | Medium | In the repository |
+| 68 | [The first read of a footer is as long as the footer is likely to be](0068-first-read-of-a-footer.md) | Accepted | 2026-12-26 | High | In the repository |
+| 70 | [Rules of our own around DataFusion's wrong answers to joins](0070-rules-around-join-faults.md) | Accepted | 2026-12-26 | High | Partly |
+| 71 | [A version is never older than the one before it](0071-times-that-go-back.md) | Accepted | 2026-12-26 | High | In the repository |
+| 77 | [The limit of 64 open reads stays, though most of the 5 s it saved came after the answer](0077-open-reads-again.md) | Accepted | 2026-12-30 | High | In the repository |
 
 <!-- decisions:end -->
 

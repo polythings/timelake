@@ -1,0 +1,104 @@
+"""The narrowest rollup catches up with hours of a stream, of which a small share came late. Made-up pumps. Each refresh is a process of its own."""
+import argparse, hashlib, json, resource, subprocess, sys, threading, time
+import numpy as np, pyarrow as pa
+import timelake
+
+p = argparse.ArgumentParser()
+p.add_argument("root"); p.add_argument("--name", default=""); p.add_argument("--series", type=int, default=20000); p.add_argument("--hours", type=int, default=12)
+p.add_argument("--step", type=int, default=20); p.add_argument("--late", type=float, default=0.02); p.add_argument("--options", default="{}"); p.add_argument("--do", default="make"); p.add_argument("--kill", type=float, default=0); p.add_argument("--days", type=int, default=3)
+a = p.parse_args()
+S = 1_000_000; HOUR = 3600 * S; START = 20_440 * 24 * HOUR
+schema = pa.schema([("time", pa.timestamp("us", "UTC")), ("pump", pa.string()), ("flow", pa.float64()), ("heat", pa.float64())])
+names = pa.array([f"pump-{i:05}" for i in range(a.series)]).dictionary_encode().dictionary
+AGG = "count(*) AS n, sum(flow) AS total, min(flow) AS low, max(flow) AS high, avg(heat) AS heat, last_value(flow ORDER BY time) AS flow"
+
+def batch(times, pumps, rng):
+    n = len(times)
+    return pa.table([pa.array(times, pa.timestamp("us", "UTC")), pa.DictionaryArray.from_arrays(pumps.astype(np.int32), names).cast(pa.string()), pa.array(np.round(rng.normal(900, 50, n), 1)), pa.array(np.round(rng.normal(40, 5, n), 1))], schema=schema)
+
+def rss():
+    v = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return v // (1 << 20 if sys.platform == "darwin" else 1024)
+
+def snapshots(lake): return lake.table("iot.pumps_1m").info()
+
+lake = timelake.Lake(a.root, storage_options=json.loads(a.options))
+if a.do == "make":
+    rng = np.random.default_rng(1)
+    t = lake.create_table("iot.pumps", schema, time_column="time", series_key=["pump"], chunk="day")
+    lake.sql(f"CREATE MATERIALIZED ROLLUP iot.pumps_1m AS SELECT pump, time_bucket(INTERVAL '1 minute', time) AS bucket, {AGG} FROM iot.pumps GROUP BY pump, bucket WITH (refresh_interval = 'off')")
+    lake.table("iot.pumps_1m").set_properties({"snapshot-retention": "30d", "min-snapshots": "10000"})  # to go back to the start
+    per = 600 // a.step; ticks = a.hours * 3600 // a.step; everyone = np.arange(a.series)
+    # Each append has ten minutes of rows, less those that come late, by up to all hours before.
+    held = []
+    def slice_(k):
+        i = k * per + np.arange(per)
+        times, pumps = np.repeat(START + i * a.step * S, a.series), np.tile(everyone, per)
+        late = rng.random(len(times)) < a.late
+        held.append((times[late], pumps[late]))
+        return times[~late], pumps[~late]
+    half = ticks // per // 2
+    for k in range(half): t.append(batch(*slice_(k), rng), maintain=False)
+    t.maintain()                                  # the rollup has the first half
+    first = lambda i: held[i]
+    for k in range(half, ticks // per):           # nobody refreshes in the second half, and all that was late arrives
+        t.append(batch(*slice_(k), rng), maintain=False)
+        i = k - half; times, pumps = first(i); t.append(batch(times, pumps, rng), maintain=False)
+    timelake.flush(); print(json.dumps({"rows": a.series * ticks, "late": a.late, "files": t.info()["files"]}), flush=True)
+elif a.do == "backlog":
+    # A day that the rollup has, and then --days with a row a minute of every series that no refresh has seen, a small share of them hours late.
+    rng = np.random.default_rng(1); ticks = 60; everyone = np.arange(a.series); held = []
+    t = lake.create_table("iot.pumps", schema, time_column="time", series_key=["pump"], chunk="day")
+    lake.sql(f"CREATE MATERIALIZED ROLLUP iot.pumps_1m AS SELECT pump, time_bucket(INTERVAL '1 minute', time) AS bucket, {AGG} FROM iot.pumps GROUP BY pump, bucket WITH (refresh_interval = 'off')")
+    lake.table("iot.pumps_1m").set_properties({"snapshot-retention": "30d", "min-snapshots": "10000"})
+    for h in range((a.days + 1) * 24):
+        times, pumps = np.repeat(START + (h * 60 + np.arange(ticks)) * 60 * S, a.series), np.tile(everyone, ticks)
+        late = rng.random(len(times)) < a.late
+        held.append((times[late], pumps[late]))
+        t.append(batch(times[~late], pumps[~late], rng), maintain=False)
+        if h >= 6: t.append(batch(*held[h - 6], rng), maintain=False); held[h - 6] = None
+        if h == 23: t.maintain()
+    timelake.flush(); print(json.dumps({"rows": a.series * (a.days + 1) * 1440, "backlog": a.series * a.days * 1440, "late": a.late, "files": t.info()["files"]}), flush=True)
+elif a.do == "refresh":
+    t = lake.table("iot.pumps")
+    before, began, cuts = lake.request_stats(), time.perf_counter(), snapshots(lake)["snapshot_count"]
+    if a.kill: k = threading.Timer(a.kill, lambda: __import__("os")._exit(9)); k.daemon = True; k.start()
+    r = t.maintain(compact=False, retention=False, expire=False, index=False); timelake.flush()
+    s, after, i = time.perf_counter() - began, lake.request_stats(), snapshots(lake)
+    print(json.dumps({"name": a.name, "s": round(s, 2), "peak MB": rss(), "read MB": round((after["bytes_read"] - before["bytes_read"]) / 1e6), "GET": after["get"] - before["get"], "PUT": after["put"] - before["put"], "rollup rows": r["rollup_rows"], "commits": i["snapshot_count"] - cuts, "files": i["files"], "more": r.get("more_to_refresh")}), flush=True)
+elif a.do == "mark":
+    print(snapshots(lake)["snapshots"][0]["id"])
+elif a.do == "reset":
+    lake.table("iot.pumps_1m").rollback(int(a.name)); timelake.flush()
+elif a.do == "clean":
+    # What a usual maintenance leaves of the versions and files.
+    n = snapshots(lake); lake.table("iot.pumps_1m").set_properties({"snapshot-retention": "0s", "min-snapshots": "1"})
+    lake.table("iot.pumps_1m").maintain(); timelake.flush(); m = snapshots(lake)
+    print(json.dumps({"name": a.name, "versions": [n["snapshot_count"], m["snapshot_count"]], "files": [n["files"], m["files"]]}), flush=True)
+elif a.do == "small":
+    rng = np.random.default_rng(3); t = lake.table("iot.pumps"); took, puts = [], []
+    for k in range(8):
+        time_ = START + a.hours * HOUR + k * 60 * S
+        t.append(batch(np.full(a.series, time_), np.arange(a.series), rng), maintain=False)
+        b, x = lake.request_stats(), time.perf_counter(); t.maintain(compact=False, retention=False, expire=False, index=False); timelake.flush(); took.append(time.perf_counter() - x)
+        c = lake.request_stats(); puts.append((c["put"] - b["put"], c["get"] - b["get"]))
+    print(json.dumps({"name": a.name, "small s": round(sorted(took)[4], 3), "PUT, GET": puts[-1]}), flush=True)
+elif a.do == "query":
+    q = f"SELECT pump, time_bucket(INTERVAL '1 minute', time) AS b, count(*) AS n, max(flow) AS high FROM iot.pumps WHERE time >= to_timestamp_micros({START + (a.hours - 1) * HOUR}) GROUP BY pump, b"
+    x = time.perf_counter(); n = lake.sql(q).num_rows; print(json.dumps({"name": a.name, "newest hour s": round(time.perf_counter() - x, 2), "rows": n}), flush=True)
+elif a.do == "check":
+    # Three hours at a time: the raw rows of days don't fit into memory here.
+    # Each bucket of each pump: counts and values have to be the same, and sums the same but for the order of adding.
+    stored = lambda of: f"SELECT pump, bucket AS b, n, high, low, flow AS f, total, heat FROM iot.pumps_1m WHERE {of('bucket')}"
+    computed = lambda of: f"SELECT pump, time_bucket(INTERVAL '1 minute', time) AS b, count(*) AS n, max(flow) AS high, min(flow) AS low, last_value(flow ORDER BY time) AS f, sum(flow) AS total, avg(heat) AS heat FROM (SELECT * FROM iot.pumps WHERE {of('time')} LIMIT 1000000000000) GROUP BY pump, b"  # the limit keeps it from the rollup
+    buckets = off = other = 0; most = 0.0
+    for i in range(0, a.hours):
+        of = lambda column: f"{column} >= to_timestamp_micros({START + i * HOUR}) AND {column} < to_timestamp_micros({START + (i + 1) * HOUR})"
+        x, y = (lake.sql(q(of)).combine_chunks().sort_by([("pump", "ascending"), ("b", "ascending")]) for q in (stored, computed))
+        us = lambda t: t["b"].cast(pa.timestamp("us", "UTC")).cast(pa.int64()).to_numpy()
+        same = len(x) == len(y) and len(x) > 0 and np.array_equal(us(x), us(y)) and x["pump"].cast(pa.string()).equals(y["pump"].cast(pa.string()))
+        if not same: other += 1; continue
+        buckets += len(x)
+        for c in ("n", "high", "low", "f"): off += int(np.sum(x[c].to_numpy() != y[c].to_numpy()))
+        for c in ("total", "heat"): most = max(most, float(np.max(np.abs(x[c].to_numpy() - y[c].to_numpy()) / np.abs(y[c].to_numpy()))))
+    print(json.dumps({"name": a.name, "buckets": buckets, "hours with other buckets": other, "other counts or values": off, "largest relative difference of a sum": most, "equal": other == 0 and off == 0 and most < 1e-12}), flush=True)

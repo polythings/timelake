@@ -87,3 +87,10 @@ def test_this_machine_has_one_of_them() -> None:
     assert waited is not None
     print(f"\n{waited}")  # `pytest -rP` shows which one
     assert waited["before"]["free_bytes"] > 0
+
+
+def test_the_processors_work_is_added_up(tmp_path: Path) -> None:
+    """Idle time and waits for a disk aren't work."""
+    ticks = 84211 + 312 + 21904 + 1290
+    assert waits.cpu_seconds(machine(tmp_path)) == pytest.approx(ticks / os.sysconf("SC_CLK_TCK"))
+    assert waits.cpu_seconds(tmp_path / "missing") is None

@@ -26,7 +26,8 @@ use crate::gauge::{Gauge, Share};
 use crate::payload::Batch;
 use crate::prepare::{Accepted, Steps};
 use crate::receipt::{InFlight, Key, Receipt};
-use crate::rules::{Otherwise, Rules};
+use crate::rule_sets::RuleSets;
+use crate::rules::{Opening, Otherwise, Rules};
 use crate::stats::{Counters, Stats, add};
 use crate::sweeps::{sweep_all, work_without_rows};
 use crate::worker::{Command, Worker};
@@ -39,7 +40,7 @@ const MAX_PARTITION: usize = 128;
 
 impl Config {
     /// Opens the lake at [`Config::warehouse`].
-    fn lake(&self) -> Result<Lake> {
+    pub(crate) fn lake(&self) -> Result<Lake> {
         let Some(warehouse) = &self.warehouse else {
             return Err(Error::config("warehouse: the pipeline needs one"));
         };
@@ -108,11 +109,12 @@ pub async fn retry_rules(config: Config, forget: bool) -> Result<usize> {
     let lake = config.lake()?;
     let table = open_table(&lake, &config.outputs.table).await?;
     let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
-    let Some(rules) = Rules::new(&lake, &config, &counters, &table).await? else {
-        return Err(Error::config("rules: the pipeline has none"));
+    let Some(rules) = Rules::new(&lake, &config, &counters, &table, Opening::Beside).await? else {
+        return Ok(0);
     };
     let otherwise = if forget { Otherwise::Forget } else { Otherwise::Keep };
-    counters.maintenance.beside(rules.retry_all(otherwise)).await.map_err(Error::from)
+    // Boxed, or everything that calls this would have the large future in its own.
+    Box::pin(counters.maintenance.beside(rules.retry_all(otherwise))).await.map_err(Error::from)
 }
 
 /// What `worker` comes to, or `None` if that takes longer than `limit`. `after` gets the rest of the time.
@@ -180,7 +182,7 @@ impl Pipeline {
         let table = open_table(lake, &config.outputs.table).await?;
         let counters = Arc::new(Counters::new(&config.name, config.limits.max_commits_behind));
         let when_replaced = config.outputs.table.when_replaced;
-        let destination = LakeTable::new(table.clone(), when_replaced, counters.maintenance.clone());
+        let destination = LakeTable::new(table.clone(), when_replaced, counters.clone());
         Self::start(lake, config, &table, Arc::new(destination), counters).await
     }
 
@@ -261,6 +263,11 @@ impl Pipeline {
         Ok(Self { shared: Arc::new(shared) })
     }
 
+    /// The rule sets of the pipeline, to read and to change while it runs.
+    pub fn rule_sets(&self) -> RuleSets {
+        RuleSets::of(self.shared.steps.clone())
+    }
+
     /// The input named `name`.
     pub fn input(&self, name: &str) -> Option<Input> {
         let index = self.shared.inputs.iter().position(|n| n.as_ref() == name)?;
@@ -272,7 +279,8 @@ impl Pipeline {
         self.accept(0, batch.into())
     }
 
-    /// Commits everything accepted before the call, without waiting for the buffer's limits.
+    /// Commits everything accepted before the call, without waiting for the buffer's limits. It is no error if a batch
+    /// has to be sent again ([`WaitError::SchemaChanged`]): its receipt says that.
     pub async fn flush(&self) -> Result<(), WaitError> {
         let (sender, done) = oneshot::channel();
         self.send(|_| Command::Flush(sender)).map_err(|_| WaitError::Stopped)?;
@@ -438,6 +446,12 @@ impl Input {
         self.pipeline.ended().await;
     }
 
+    /// The time that a decoder of somebody's own took.
+    #[cfg(feature = "kinesis")]
+    pub(crate) fn decoded(&self, time: Duration) {
+        self.pipeline.shared.counters.decoding.add(time);
+    }
+
     /// Where the input reports how far it is with its stream.
     #[cfg(feature = "kinesis")]
     pub(crate) fn stream(&self) -> Arc<crate::stats::StreamStatus> {
@@ -477,6 +491,7 @@ impl Input {
         let _ = self.pipeline.flush().await;
         match receipt.committed().await {
             Ok(committed) => Ok(Ok(committed)),
+            Err(WaitError::SchemaChanged) => Ok(Err(LeftAlone::SchemaChanged)),
             Err(_) if too_large.is_some_and(|too_large| too_large.load(Ordering::Acquire)) => {
                 Ok(Err(LeftAlone::TooLarge))
             }
@@ -515,6 +530,8 @@ pub(crate) enum LeftAlone {
     /// Another process writes it.
     NotOurs,
     TooLarge,
+    /// Its rows don't fit the table any more. It has to be read again.
+    SchemaChanged,
 }
 
 /// Room for one batch in a pipeline, given back when dropped.
@@ -542,7 +559,7 @@ impl Reservation {
 }
 
 /// The output table, created if the configuration says how.
-async fn open_table(lake: &Lake, config: &TableConfig) -> Result<Table> {
+pub(crate) async fn open_table(lake: &Lake, config: &TableConfig) -> Result<Table> {
     let create = match (lake.table(&config.name).await, &config.create) {
         (Err(timelake::Error::NotFound(_)), Some(create)) => create,
         (Err(timelake::Error::NotFound(_)), None) => {
@@ -560,4 +577,4 @@ async fn open_table(lake: &Lake, config: &TableConfig) -> Result<Table> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

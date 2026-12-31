@@ -18,13 +18,15 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::changed_rows::ChangedRows;
+use crate::contract::parse_number_or_off;
 use crate::history::RolledBack;
 use crate::ingest_state::Stored;
 use crate::keys::KeyIds;
 use crate::name::TableName;
 use crate::value::{
-    AutoBool, AutoMaintainBy, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder,
-    SettingValue, describe,
+    AutoBool, AutoMaintainBy, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, RefreshBy,
+    SeriesOrder, SettingValue, describe,
 };
 use crate::{Chunk, FormatError, FormatVersion, Result, parse_duration, parse_duration_or_off};
 
@@ -108,6 +110,8 @@ pub enum Kind {
     Duration,
     /// A duration, or `off`.
     DurationOrOff,
+    /// A non-negative integer, or `off`.
+    CountOrOff,
     /// One of a fixed set of names ([`Choice`]): how the docs list them, and the type's parser.
     OneOf {
         /// The names, as the docs list them.
@@ -127,6 +131,10 @@ pub enum Kind {
     KeyIds,
     /// Ranges of sequence numbers ([`RolledBack`]).
     SequenceRanges,
+    /// What expired commits did to rows, as JSON ([`ChangedRows`]).
+    ChangedRows,
+    /// The UUID of a table.
+    Uuid,
     /// The state of an ingestion, as JSON ([`crate::ingest_state`]).
     IngestState,
 }
@@ -141,7 +149,7 @@ impl Kind {
     pub fn check(self, value: &str) -> Result<()> {
         let s = value.trim();
         match self {
-            Self::Column | Self::HeadFormat | Self::Location => non_empty(s),
+            Self::Column | Self::HeadFormat | Self::Location | Self::Uuid => non_empty(s),
             Self::RollupAggregates => crate::rollup::parse_aggregates(s).map(drop),
             Self::Columns => list(s, non_empty, "must name a column"),
             Self::TableName => parses::<TableName>(s),
@@ -154,10 +162,12 @@ impl Kind {
             },
             Self::Duration => parse_duration(s).map(drop),
             Self::DurationOrOff => parse_duration_or_off(s).map(drop),
+            Self::CountOrOff => parse_number_or_off::<u64>(s).map(drop),
             Self::OneOf { check, .. } => check(s),
             Self::Version => parses::<FormatVersion>(s),
             Self::KeyIds => parses::<KeyIds>(s),
             Self::SequenceRanges => parses::<RolledBack>(s),
+            Self::ChangedRows => parses::<ChangedRows>(s),
             Self::IngestState => parses::<Stored>(s),
         }
     }
@@ -176,12 +186,14 @@ impl fmt::Display for Kind {
             Self::EpochMillis => "milliseconds since the epoch",
             Self::Duration => "duration",
             Self::DurationOrOff => "duration or off",
+            Self::CountOrOff => "count or off",
             Self::OneOf { names, .. } => return f.write_str(&names()),
             Self::HeadFormat => "codec name or none",
             Self::Version => "semantic version",
             Self::Location => "file location",
-            Self::RollupAggregates | Self::KeyIds | Self::IngestState => "JSON",
+            Self::RollupAggregates | Self::KeyIds | Self::ChangedRows | Self::IngestState => "JSON",
             Self::SequenceRanges => "ranges",
+            Self::Uuid => "UUID",
         })
     }
 }
@@ -405,7 +417,20 @@ pub static SETTINGS: &[Setting] = &[
         since: "0.5.0",
         description: "Inline maintenance rewrites a partition whole (sorted, duplicates removed) once the table holds \
                       data newer than the partition's end by this much and the partition has two small files, \
-                      whether the append touched it or not. `off` leaves it to the size tiers.",
+                      whether the append touched it or not. Rows from the future count as rows of now. `off` leaves \
+                      it to the size tiers.",
+    },
+    Setting {
+        name: "inline-maintenance-values",
+        kind: Kind::CountOrOff,
+        default: DefaultValue::Value("15000000"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "The maintenance after one append stops refreshing rollups once it has read about this many \
+                      values of the table, which are rows times its columns, for all rollups together. The next \
+                      appends go on, without waiting for the refresh interval. Only a single bucket that has more is \
+                      computed at once. So an append after a load of history doesn't wait until all its buckets are \
+                      computed. Until they are, queries read the table's rows for them. `off` refreshes all at once.",
     },
     Setting {
         name: "read-dedup",
@@ -685,6 +710,27 @@ pub static SETTINGS: &[Setting] = &[
                       refresh is this old. `off` leaves it to `timelake maintain` and `REFRESH MATERIALIZED ROLLUP`.",
     },
     Setting {
+        name: "rollup-refresh-by",
+        kind: Kind::one_of::<RefreshBy>(),
+        default: DefaultValue::Value("auto"),
+        levels: &[Level::Table],
+        since: "unreleased",
+        description: "On a rollup: what a refresh computes again. `series`: the series that got, lost, or changed rows, \
+                      in the buckets in which they did. `time`: all series, in all buckets from the oldest to the \
+                      newest row of each new file. `auto`: like `series`, but all series of a bucket in which at least \
+                      a quarter of them changed. The rollup is the same either way.",
+    },
+    Setting {
+        name: "rollup-skip-equal-rows",
+        kind: Kind::Boolean,
+        default: DefaultValue::Value("false"),
+        levels: &[Level::Table],
+        since: "unreleased",
+        description: "On a rollup: a refresh reads the stored rows of what it computes, and writes only those that \
+                      differ. Worth it if many readings arrive more than once, since a refresh then often gives what \
+                      is there already.",
+    },
+    Setting {
         name: "float-encoding",
         kind: Kind::one_of::<FloatEncoding>(),
         default: DefaultValue::Value("dictionary"),
@@ -760,6 +806,17 @@ pub static SETTINGS: &[Setting] = &[
                       and is computed again by its next refresh.",
     },
     Setting {
+        name: "changed-rows",
+        kind: Kind::ChangedRows,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "Which commits deleted or overwrote rows, and the time of those rows. The first rollup or the \
+                      first maintenance begins it, and snapshot expiry adds the snapshots it removes. A rollup last \
+                      refreshed before such a commit isn't used, and its next refresh computes its buckets of that \
+                      time again.",
+    },
+    Setting {
         name: "rollup-source",
         kind: Kind::TableName,
         default: DefaultValue::Unset("none"),
@@ -792,6 +849,24 @@ pub static SETTINGS: &[Setting] = &[
         description: "On a rollup: the sequence number of the raw table's snapshot when the rollup was created. After \
                       another program wrote to the rollup, it tells whether the raw table has a record of all \
                       partitions that were dropped since.",
+    },
+    Setting {
+        name: "rollup-in-parts",
+        kind: Kind::Boolean,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "On a rollup: `true` once a refresh has taken more than one step. Its snapshots say then how far \
+                      that has come. If one doesn't, a release without that has committed.",
+    },
+    Setting {
+        name: "rollup-source-uuid",
+        kind: Kind::Uuid,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "On a rollup: the UUID of the raw table it was made from. If that is dropped, a new table with \
+                      its name isn't taken for it.",
     },
     Setting {
         name: "key-field-ids",
@@ -891,6 +966,7 @@ mod tests {
             property::EXPIRED_FILE_RETENTION,
             property::COMPACT_MIN_FILES,
             property::COMPACT_COLD_AFTER,
+            property::INLINE_MAINTENANCE_VALUES,
             property::INGEST_TIME_COLUMN,
             property::READ_DEDUP,
             property::READ_DEDUP_STRATEGY,
@@ -913,12 +989,17 @@ mod tests {
             property::ROLLUPS,
             property::DROPPED_BEFORE,
             property::ROLLED_BACK,
+            property::CHANGED_ROWS,
             property::ROLLUP_ROUTING,
             property::ROLLUP_SOURCE,
             property::ROLLUP_BUCKET,
             property::ROLLUP_AGGREGATES,
             property::ROLLUP_CREATED_AFTER,
+            property::ROLLUP_IN_PARTS,
+            property::ROLLUP_SOURCE_UUID,
             property::ROLLUP_REFRESH_INTERVAL,
+            property::ROLLUP_REFRESH_BY,
+            property::ROLLUP_SKIP_EQUAL_ROWS,
             property::VERSION_CHECK_INTERVAL,
             property::COMMIT_TIMEOUT,
             property::DATA_PAGE_ROWS,
@@ -931,7 +1012,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 52, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 58, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

@@ -246,12 +246,17 @@ def decisions(specs_: list[Spec]) -> list[Decision]:
             }
         )
     found.sort(key=lambda d: d["number"])
-    taken = [d["number"] for d in found]
-    if len(set(taken)) != len(taken):
-        fail("spec/decisions: two records have the same number; the one that isn't on main yet takes the next free one")
+    slugs: dict[int, str] = {}
+    for d in found:
+        if d["number"] in slugs:
+            fail(
+                f"spec/decisions: {slugs[d['number']]}.md and {d['slug']}.md have the same number; "
+                "the one that isn't on main yet takes the next free one"
+            )
+        slugs[d["number"]] = d["slug"]
     for d in found:
         by = d["supersededBy"]
-        if by is not None and (by not in taken or by <= d["number"]):
+        if by is not None and (by not in slugs or by <= d["number"]):
             fail(f"{d['slug']}.md: superseded-by must be the number of a later record, not {by}")
     return found
 
@@ -421,8 +426,13 @@ def pages_ts(
 ) -> str:
     """The website's imports of each page's Markdown, rendered at build time."""
 
+    def line(slug: str, path: str) -> str:
+        """A page's import as oxfmt writes it: on two lines if it is too long for one."""
+        key, page = f"  {ts_key(slug)}: () =>", f'import("@spec/{path}"),'
+        return f"{key} {page}" if len(key) + 1 + len(page) <= 120 else f"{key}\n    {page}"
+
     def record(name: str, paths: list[tuple[str, str]]) -> str:
-        imports = "\n".join(f'  {ts_key(slug)}: () => import("@spec/{path}"),' for slug, path in paths)
+        imports = "\n".join(line(slug, path) for slug, path in paths)
         return f"export const {name}: Record<string, () => Promise<{{ default: MDXContent }}>> = {{\n{imports}\n}}\n"
 
     pages = [(s["slug"], f"{s['slug']}.md") for s in specs_] + [(b["slug"], f"{b['slug']}.md") for b in background_]

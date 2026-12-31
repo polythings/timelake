@@ -1,0 +1,20 @@
+c099 4 same, open 128                   reads2       1.95 s (from 1.92 to 1.98)  cpu  1.77  peak   598 MiB
+     wall p50 1.95 p95 1.98 max 1.98, 10 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 4 same, open 64                    reads2       1.82 s (from 1.78 to 1.84)  cpu  1.72  peak   591 MiB
+     wall p50 1.83 p95 1.84 max 1.84, 10 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 4 same, open 32                    reads2       1.86 s (from 1.84 to 1.91)  cpu  1.71  peak   576 MiB
+     wall p50 1.86 p95 1.91 max 1.91, 10 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 4 same, footers 32                 reads2       1.82 s (from 1.78 to 1.89)  cpu  1.71  peak   579 MiB
+     wall p50 1.82 p95 1.89 max 1.89, 10 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 4 same, as on main                 reads2       2.15 s (from 2.09 to 2.21)  cpu  1.90  peak   621 MiB
+     wall p50 2.16 p95 2.21 max 2.21, 10 runs; lost SYNs 0, segments sent again 1, errors 0
+c099 one, open 128                      reads2       1.12 s (from 1.05 to 1.15)  cpu  0.90  peak   484 MiB
+     wall p50 1.12 p95 1.15 max 1.15, 10 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 one, open 64                       reads2       0.99 s (from 0.95 to 1.03)  cpu  0.85  peak   479 MiB
+     wall p50 0.99 p95 1.03 max 1.03, 10 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 one, open 32                       reads2       1.04 s (from 1.03 to 1.07)  cpu  0.85  peak   459 MiB
+     wall p50 1.04 p95 1.07 max 1.07, 10 runs; lost SYNs 0, segments sent again 0, errors 0
+c099 one, footers 32                    reads2       0.97 s (from 0.91 to 1.15)  cpu  0.86  peak   478 MiB
+     wall p50 0.98 p95 1.15 max 1.15, 10 runs; lost SYNs 0, segments sent again 1, errors 0
+c099 one, as on main                    reads2       1.30 s (from 1.22 to 1.33)  cpu  1.04  peak   514 MiB
+     wall p50 1.30 p95 1.33 max 1.33, 10 runs; lost SYNs 0, segments sent again 0, errors 0

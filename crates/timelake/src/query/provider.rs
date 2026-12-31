@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::{Session as DfSession, TableProvider};
-use datafusion::common::config::TableParquetOptions;
+use datafusion::common::config::{ParquetOptions, TableParquetOptions};
 use datafusion::common::stats::Precision;
 use datafusion::common::{DFSchema, ScalarValue, Statistics};
 use datafusion::common::{JoinType, NullEquality};
@@ -25,7 +25,6 @@ use datafusion::logical_expr::{Expr, LogicalPlan, TableProviderFilterPushDown, T
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_expr_adapter::PhysicalExprAdapterFactory;
-use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
@@ -49,7 +48,7 @@ use super::query_stats::PlanCounters;
 use super::scan_files::ScanFiles;
 use super::series_order::Order;
 use super::settings::{FILTER_PUSHDOWN, IN_LIST_PRUNING, READ_DEDUP, READ_DEDUP_STRATEGY};
-use super::stats::{FileStats, file_statistics};
+use super::stats::{can_match, file_statistics};
 use crate::error::Error;
 use crate::storage::Storage;
 use crate::summary;
@@ -321,7 +320,9 @@ impl<'a> Scan<'a> {
 
     /// Gets the footers of `files` for the scan.
     async fn read_footers(&self, files: impl Iterator<Item = &LiveEntry>) -> DfResult<()> {
-        let prefetch = self.state.table_options().parquet.global.metadata_size_hint;
+        // Only if it was set: DataFusion's default of 512 KiB is more than most files need.
+        let hint = self.state.config_options().execution.parquet.metadata_size_hint;
+        let prefetch = hint.filter(|_| hint != ParquetOptions::default().metadata_size_hint);
         Ok(self.opened.read_footers(self.table, files, prefetch).await?)
     }
 
@@ -650,10 +651,7 @@ impl<'a> Scan<'a> {
         let Some(predicate) = conjunction(filters.iter().cloned()) else { return Ok(vec![true; files.len()]) };
         let schema = table.schema();
         let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
-        let predicate = PruningPredicateBuilder::new()
-            .with_file_schema(schema.clone())
-            .try_build(state.create_physical_expr(predicate, &df_schema)?)?;
-        predicate.prune(&FileStats::new(&schema, files))
+        can_match(&schema, files, state.create_physical_expr(predicate, &df_schema)?)
     }
 
     /// `file` with the row groups and pages `lists` leave to read as its access plan, from its footer.

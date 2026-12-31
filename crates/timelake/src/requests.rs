@@ -1,13 +1,18 @@
-//! Counting the requests an object store gets (spec 21), and limiting their rate (spec 22). Both happen where
-//! `object_store` sends HTTP requests, so they cover listings, retries, and each part of a multipart upload.
+//! Counting the requests an object store gets (spec 21), and limiting their rate and how many reads are open (spec 22). It
+//! happens where `object_store` sends HTTP requests, so it covers listings, retries, and each part of a multipart upload.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use object_store::ClientOptions;
-use object_store::client::{HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService};
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
+};
 use serde::Serialize;
+use timelake_format::layout::{head_uri, hint_uri, metadata_version};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::rate_limit::{Lane, RateLimit, RequestRate};
 
@@ -94,16 +99,20 @@ impl RequestCounters {
     }
 }
 
-/// What the clients of a store share: the counts of their requests, and the limit on their rate.
+/// What the clients of a store share: the counts of their requests, and the limits on them.
 #[derive(Debug, Default)]
 pub(crate) struct Requests {
     counters: RequestCounters,
     limit: RateLimit,
+    /// One permit for each read of data that may be open. `None`: no limit.
+    open: Option<Arc<Semaphore>>,
 }
 
 impl Requests {
-    pub(crate) fn new(rate: RequestRate) -> Self {
-        Self { counters: RequestCounters::default(), limit: RateLimit::new(rate) }
+    /// With at most `open` reads of data at the same time; 0 for no limit.
+    pub(crate) fn new(rate: RequestRate, open: usize) -> Self {
+        let open = (open > 0).then(|| Arc::new(Semaphore::new(open.min(Semaphore::MAX_PERMITS))));
+        Self { counters: RequestCounters::default(), limit: RateLimit::new(rate), open }
     }
 
     pub(crate) fn stats(&self) -> RequestStats {
@@ -147,6 +156,25 @@ fn lane(request: &HttpRequest) -> Lane {
     // GCS has the slashes of a path encoded, and every store those of a listing's prefix.
     let path = prefix.unwrap_or(uri.path()).replace("%2F", "/");
     if path.rsplit('/').nth(1) == Some("metadata") { Lane::Metadata } else { Lane::Data }
+}
+
+/// Whether the request writes one of the objects of a table that several writes a second can be for: the version hint
+/// and the head, which every commit overwrites, and the next version, which several writers try to create at once. Some
+/// stores take about one write a second to the same object and answer more with 429, however few requests they get in
+/// all.
+fn is_contended(request: &HttpRequest) -> bool {
+    let path = request.uri().path().replace("%2F", "/");
+    let pointer = || [hint_uri(""), head_uri("")].iter().any(|name| path.ends_with(name));
+    request.method().as_str() == "PUT" && (pointer() || metadata_version(&path).is_some())
+}
+
+/// Whether the request reads a range of a data file whose end it names. Those are what a query sends hundreds of at once. An
+/// open end can be a stream that the reader takes its time with, so it isn't one of them. Nor is a table's metadata: a
+/// commit must not wait behind a scan.
+fn reads_data(request: &HttpRequest) -> bool {
+    let range = request.headers().get("range").and_then(|range| range.to_str().ok()?.strip_prefix("bytes="));
+    let has_end = range.is_some_and(|range| !range.ends_with('-'));
+    has_end && RequestKind::of(request) == RequestKind::Get && lane(request) == Lane::Data
 }
 
 /// Writes the query of a listing as S3 signs it: only the names in it, a prefix above all, can have such characters.
@@ -234,25 +262,56 @@ struct Counted {
 
 #[async_trait]
 impl HttpService for Counted {
-    async fn call(&self, mut request: HttpRequest) -> Result<HttpResponse, HttpError> {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         if self.number != self.clients.load(Ordering::Relaxed) {
             return self.inner.execute(request).await;
         }
+        let Some(open) = self.requests.open.clone().filter(|_| reads_data(&request)) else {
+            return self.requests.send(&self.inner, request).await;
+        };
+        // A task of its own: a query can leave a read alone for as long as it waits for others, which would wait for the
+        // permit that this one has. Dropping the set ends the task.
+        let (inner, requests) = (self.inner.clone(), self.requests.clone());
+        let mut task = JoinSet::new();
+        task.spawn(async move {
+            let _permit = open.acquire_owned().await;
+            // To the end of the body, which takes the connection for as long as the answer's beginning does and longer.
+            let (parts, body) = requests.send(&inner, request).await?.into_parts();
+            // `object_store` sends a read again that was interrupted, as it does for a body that it reads itself.
+            let body = body.bytes().await.map_err(|e| HttpError::new(HttpErrorKind::Interrupted, e))?;
+            Ok(HttpResponse::from_parts(parts, body.into()))
+        });
+        match task.join_next().await {
+            Some(Ok(answer)) => answer,
+            Some(Err(e)) => Err(HttpError::new(HttpErrorKind::Unknown, e)),
+            None => unreachable!("the set has one task"),
+        }
+    }
+}
+
+impl Requests {
+    /// Sends `request` when its turn comes, and counts it.
+    async fn send(&self, inner: &HttpClient, mut request: HttpRequest) -> Result<HttpResponse, HttpError> {
         let kind = RequestKind::of(&request);
         if kind == RequestKind::List {
             write_as_signed(&mut request);
         }
-        let Requests { counters, limit } = self.requests.as_ref();
+        let Self { counters, limit, .. } = self;
         let add = |counter: &AtomicU64, n: u64| counter.fetch_add(n, Ordering::Relaxed);
         add(counters.of(kind), 1);
         if kind == RequestKind::Put {
             add(&counters.bytes_written, request.body().content_length() as u64);
         }
+        let contended = is_contended(&request);
         let sent = limit.acquire(lane(&request)).await;
-        let response = self.inner.execute(request).await?;
-        if matches!(response.status().as_u16(), 429 | 503) {
+        let response = inner.execute(request).await?;
+        let status = response.status().as_u16();
+        if matches!(status, 429 | 503) {
             add(&counters.throttled, 1);
-            limit.throttled(sent);
+            // A 429 to one of these is about the object, and lowering the rate of all requests wouldn't help.
+            if !(contended && status == 429) {
+                limit.throttled(sent);
+            }
         }
         if kind == RequestKind::Get && response.status().is_success() {
             let length = response.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
@@ -382,6 +441,95 @@ pub(crate) mod tests {
         assert_eq!(expected.total(), 6);
         assert!(requests.limit.is_lowered(), "the throttled request lowers the rate");
         assert_eq!(requests.stats().since(&expected), RequestStats::default());
+    }
+
+    /// #469: a store that refuses a second write of the version hint, the head, or a new version within a second doesn't
+    /// ask for fewer requests. One that refuses another object does.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_of_a_contended_object_refused_with_429_leaves_the_rate_alone() {
+        for (name, status, lowers) in [
+            ("version-hint.text", 429, false),
+            ("timelake-head", 429, false),
+            ("timelake-head", 503, true),
+            ("v2.metadata.json", 429, false),
+            ("v2.metadata.json", 503, true),
+            ("snap-2.avro", 429, true),
+        ] {
+            let refuse = std::sync::atomic::AtomicBool::new(true);
+            let server =
+                FakeServer::new(move |_| respond(if refuse.swap(false, Ordering::Relaxed) { status } else { 200 }, ""));
+            let requests = Arc::new(Requests::default());
+            let s3 = AmazonS3Builder::new()
+                .with_bucket_name("bench")
+                .with_region("us-east-2")
+                .with_access_key_id("k")
+                .with_secret_access_key("s")
+                .with_http_connector(RequestConnector::new(server, requests.clone()))
+                .build()
+                .unwrap();
+            let path = Path::from(format!("iot/r/metadata/{name}"));
+            s3.put(&path, PutPayload::from_static(b"2")).await.unwrap();
+            let stats = requests.stats();
+            assert_eq!((stats.put, stats.throttled), (2, 1), "{name}: counted, and sent again");
+            assert_eq!(requests.limit.is_lowered(), lowers, "{name}, {status}");
+        }
+    }
+
+    fn s3(server: FakeServer, requests: &Arc<Requests>) -> object_store::aws::AmazonS3 {
+        AmazonS3Builder::new()
+            .with_bucket_name("bench")
+            .with_region("us-east-2")
+            .with_access_key_id("k")
+            .with_secret_access_key("s")
+            .with_http_connector(RequestConnector::new(server, requests.clone()))
+            .build()
+            .unwrap()
+    }
+
+    /// The part that `request` asks for of an object of five bytes, "12345".
+    fn part(request: &HttpRequest) -> HttpResponse {
+        let Some(range) = request.headers().get("range") else { return respond(200, "") };
+        let (from, to) = range.to_str().unwrap().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+        let (from, to): (usize, usize) = (from.parse().unwrap(), to.parse().unwrap());
+        let mut response = respond(206, &"12345"[from..=to]);
+        response.headers_mut().insert("content-range", format!("bytes {from}-{to}/5").parse().unwrap());
+        response
+    }
+
+    /// Each request takes a second, and two reads of data may be open.
+    #[tokio::test(start_paused = true)]
+    async fn no_more_reads_of_data_are_open_than_allowed() {
+        let server = FakeServer::failing(Duration::from_secs(1), |r| Ok(part(r)));
+        let s3 = s3(server, &Arc::new(Requests::new(RequestRate::default(), 2)));
+        let began = tokio::time::Instant::now();
+        let data = Path::from("iot/r/data/a.parquet");
+        let reads = futures::future::try_join_all((0..6).map(|_| s3.get_range(&data, 1..3)));
+        // What a commit reads and writes meanwhile.
+        let commit = async {
+            s3.get_range(&Path::from("iot/r/metadata/a.avro"), 0..2).await.unwrap();
+            assert_eq!(began.elapsed().as_secs(), 1);
+            s3.put(&data, PutPayload::from_static(b"1")).await.unwrap();
+            assert_eq!(began.elapsed().as_secs(), 2);
+        };
+        let (reads, ()) = tokio::join!(reads, commit);
+        assert!(reads.unwrap().iter().all(|bytes| bytes == "23"));
+        assert_eq!(began.elapsed().as_secs(), 3, "two at a time");
+    }
+
+    /// A query polls some of its reads only when it needs their rows. Those mustn't keep the others waiting.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_nobody_polls_gives_its_permit_back() {
+        let server = FakeServer::failing(Duration::from_secs(1), |r| Ok(part(r)));
+        let s3 = s3(server, &Arc::new(Requests::new(RequestRate::default(), 1)));
+        let path = Path::from("iot/r/data/a.parquet");
+        let mut waiting = Box::pin(s3.get_range(&path, 0..1));
+        assert!(futures::poll!(&mut waiting).is_pending(), "it has begun");
+        let mut dropped = Box::pin(s3.get_range(&path, 0..1));
+        assert!(futures::poll!(&mut dropped).is_pending());
+        drop(dropped);
+        let next = tokio::time::timeout(Duration::from_secs(5), s3.get_range(&path, 1..2)).await;
+        assert_eq!(next.expect("it gets a permit").unwrap(), "2");
+        assert_eq!(waiting.await.unwrap(), "1");
     }
 
     /// Whether the signature of `request` is right for what was sent: its path and query as they are, without decoding.

@@ -22,19 +22,23 @@ use iceberg::spec::{
     UnboundPartitionSpec,
 };
 
+use timelake_format::name::is_reserved;
+
 use crate::TableName;
 use crate::alter::property_key;
 use crate::cache::{Caches, MetadataCacheStats, MetadataFile, Seen};
 use crate::commit::queue::Queues;
-use crate::commit::{BaseFile, dropped, look};
+use crate::commit::{BaseFile, dropped, look, wanted};
 use crate::contract::{Chunk, Contract, TableOptions, format_duration};
 use crate::error::{Error, Result};
 use crate::head::{self, Codecs, HeadCodec};
+use crate::pointers::{self, Pointers};
 use crate::property;
 use crate::schema::{UTC, normalize_schema};
 use crate::settings::{self, Level};
 use crate::storage::{ETag, Listed, Storage};
 use crate::table::{FreshnessCheck, LiveEntry, Table, column_history};
+use crate::times;
 use crate::warehouse::Warehouse;
 use timelake_format::commit::{Dropped, Newest as NewestVersion, newest_version, same_table};
 use timelake_format::iceberg::{Status, inherit_sequence};
@@ -104,8 +108,10 @@ struct LakeInner {
     root: String,
     warning: Option<String>,
     caches: Caches,
+    pointers: Pointers,
     head_codecs: Codecs,
     commit_queues: Queues,
+    requests: wanted::Requests,
 }
 
 impl Lake {
@@ -129,9 +135,11 @@ impl Lake {
                 caches: Caches::new(storage.metadata_cache_bytes()),
                 storage,
                 root: root.to_string(),
+                pointers: Pointers::default(),
                 warning,
                 head_codecs: Codecs::default(),
                 commit_queues: Queues::default(),
+                requests: wanted::Requests::default(),
             }),
         }
     }
@@ -161,6 +169,10 @@ impl Lake {
         &self.inner.caches
     }
 
+    pub(crate) fn pointers(&self) -> &Pointers {
+        &self.inner.pointers
+    }
+
     /// Adds a codec for head objects (see [`crate::head`]), or replaces the one with the same name.
     /// Tables select it with the `timelake.head-format` property; heads it wrote can then be read.
     pub fn register_head_codec(&self, codec: Arc<dyn HeadCodec>) {
@@ -176,13 +188,14 @@ impl Lake {
         table_location(&self.inner.root, name)
     }
 
-    /// Namespaces in the warehouse, sorted.
+    /// Namespaces in the warehouse, sorted, without those that Timelake keeps for itself.
     pub async fn namespaces(&self) -> Result<Vec<String>> {
         let mut v = if self.storage().can_list() {
             self.storage().list_dirs(&self.inner.root).await?
         } else {
             self.indexed_tables().await?.into_iter().map(|t| t.namespace().to_string()).collect()
         };
+        v.retain(|namespace| !is_reserved(namespace));
         v.sort();
         v.dedup();
         Ok(v)
@@ -286,7 +299,7 @@ impl Lake {
             Error::CommitUnknown(format!("{name}: the table was created, but its version hint can't be written ({e})"))
         })?;
         self.remember(&table, asked);
-        head::update(&table);
+        crate::commit::written(&table, [pointers::update_head(&table)]).await;
         if storage.can_list() {
             // The index only serves readers that can't list; a stale one is repaired by the next
             // create, drop or `write_tables_index`, so it must not fail the create.
@@ -465,7 +478,9 @@ impl Lake {
 
     /// Every version whose metadata file is there. An error on stores that can't list.
     pub(crate) async fn listed_versions(&self, location: &str) -> Result<Versions> {
-        Ok(versions(self.storage().list_prefix_all(&metadata_prefix(location)).await?))
+        let listed = self.storage().list_prefix_all(&metadata_prefix(location)).await?;
+        self.requests().note(location, listed.iter().map(|file| file.uri.as_str()));
+        Ok(versions(listed))
     }
 
     /// The newest version of the table at `location` by a listing. An error on stores that can't list.
@@ -522,9 +537,10 @@ impl Lake {
 
     /// Version `version` from the content of its metadata file.
     fn read_table(&self, name: &TableName, location: &str, version: u64, file: &[u8], e_tag: ETag) -> Result<Table> {
-        let metadata: TableMetadata = serde_json::from_slice(file)
-            .map_err(|e| Error::invalid(format!("{}: {e}", metadata_uri(location, version))))?;
-        Ok(Table::new(self.clone(), name.clone(), location.to_string(), version, metadata)?.read_from(e_tag))
+        let (metadata, others_refuse) =
+            times::read(file).map_err(|e| Error::invalid(format!("{}: {e}", metadata_uri(location, version))))?;
+        let table = Table::new(self.clone(), name.clone(), location.to_string(), version, metadata)?;
+        Ok(table.read_from(e_tag).refused_by_others(others_refuse))
     }
 
     /// Loads exactly `version`, which isn't recorded as seen: it needn't be the newest.
@@ -674,6 +690,11 @@ impl Lake {
     /// The queues of this lake's commits.
     pub(crate) fn commit_queues(&self) -> &Queues {
         &self.inner.commit_queues
+    }
+
+    /// The requests for a table's next version that were listed.
+    pub(crate) fn requests(&self) -> &wanted::Requests {
+        &self.inner.requests
     }
 
     /// The newest version of `table` that this lake has seen, if it's a newer one.
@@ -844,7 +865,7 @@ pub(crate) fn with_key_ids(metadata: TableMetadata) -> Result<TableMetadata> {
     let contract = Contract::of_table(metadata.properties(), &column_history(&metadata))?;
     let Some(ids) = &contract.key_ids else { return Ok(metadata) };
     let ids = HashMap::from([(property::KEY_FIELD_IDS.to_string(), ids.to_string())]);
-    Ok(TableMetadataBuilder::new_from_metadata(metadata, None).set_properties(ids)?.build()?.metadata)
+    Ok(times::unwritten(&metadata).set_properties(ids)?.build()?.metadata)
 }
 
 /// `schema` with the insertion-time column (`_ingest_ts`, a timestamp, never null) at the end, or

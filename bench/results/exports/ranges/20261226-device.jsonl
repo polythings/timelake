@@ -1,0 +1,14 @@
+{"engine": "0.7.0", "dataset": "tenants-small-device", "days": 365, "table_settings": {}, "reader_settings": {}}
+{"files": 365, "file_bytes": 447782429, "footer_bytes": [6921, 6921]}
+{"cache": "default", "customer": "small", "rows": 210240, "requests": 779, "read_bytes": 477416974, "data_requests": 778, "data_bytes": 477224667, "ranges": ["0-1048575", "1048576-2097151"]}
+{"cache": "default", "customer": "middle", "rows": 420480, "requests": 799, "read_bytes": 489677035, "data_requests": 798, "data_bytes": 489484728, "ranges": ["1048576-2097151", "0-1048575"]}
+{"cache": "256 KiB blocks", "customer": "small", "rows": 210240, "requests": 769, "read_bytes": 474663747, "data_requests": 768, "data_bytes": 474471440, "ranges": ["524288-1310719", "0-524287"]}
+{"cache": "256 KiB blocks", "customer": "middle", "rows": 420480, "requests": 767, "read_bytes": 473520266, "data_requests": 766, "data_bytes": 473327959, "ranges": ["524288-1310719", "0-524287"]}
+{"cache": "64 KiB blocks", "customer": "small", "rows": 210240, "requests": 764, "read_bytes": 466826542, "data_requests": 763, "data_bytes": 466634235, "ranges": ["655360-1245183", "0-655359"]}
+{"cache": "64 KiB blocks", "customer": "middle", "rows": 420480, "requests": 757, "read_bytes": 463157383, "data_requests": 756, "data_bytes": 462965076, "ranges": ["655360-1245183", "0-655359"]}
+{"cache": "16 KiB blocks", "customer": "small", "rows": 210240, "requests": 758, "read_bytes": 462516882, "data_requests": 757, "data_bytes": 462324575, "ranges": ["688128-1228799", "0-688127"]}
+{"cache": "16 KiB blocks", "customer": "middle", "rows": 420480, "requests": 757, "read_bytes": 461979877, "data_requests": 756, "data_bytes": 461787570, "ranges": ["688128-1228799", "0-688127"]}
+{"cache": "4 KiB blocks", "customer": "small", "rows": 210240, "requests": 759, "read_bytes": 461676791, "data_requests": 758, "data_bytes": 461484484, "ranges": ["700416-1228799", "0-700415"]}
+{"cache": "4 KiB blocks", "customer": "middle", "rows": 420480, "requests": 765, "read_bytes": 464806135, "data_requests": 764, "data_bytes": 464613828, "ranges": ["700416-1228799", "0-700415"]}
+{"cache": "off", "customer": "small", "rows": 210240, "requests": 578, "read_bytes": 556585217, "data_requests": 577, "data_bytes": 556392910, "ranges": ["701147-1225434", "4-1218483"]}
+{"cache": "off", "customer": "middle", "rows": 420480, "requests": 578, "read_bytes": 556596167, "data_requests": 577, "data_bytes": 556403860, "ranges": ["701147-1225434", "4-1218513"]}

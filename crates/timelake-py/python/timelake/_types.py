@@ -41,19 +41,27 @@ class MaintainReport(TypedDict):
 
     ``more_to_compact`` says compaction left files a later run merges: a group of more files than one merge reads
     was merged in parts. ``files_unmatched`` has the files compaction left alone because it can't match their columns
-    with the table's for certain. ``partitions_taken_for_dropped`` names partitions that count as dropped although they
-    are there: Timelake 0.7.0 or older dropped them, by what the rollups count, and rows arrived for them later.
+    with the table's for certain. ``partitions_taken_for_dropped`` names partitions that count as dropped although
+    nothing says so. Either Timelake 0.7.0 or older dropped them, by what the rollups count, and rows arrived for them
+    later. Or the snapshots that show who removed rows have expired: then these are the last one that can have been
+    dropped, and the earlier ones that are there or that rows are known to have been deleted from.
     ``rows_dropped`` counts the rows of the files that retention dropped, also those that a later row for the same
-    series and time had replaced. ``rollup_rows_skipped`` counts rows that rollups will never have, since retention
+    series and time had replaced. ``rollup_rows_by_series`` counts those of ``rollup_rows`` that were computed only for
+    the series that changed. ``rollup_rows_skipped`` counts rows that rollups will never have, since retention
     dropped them or the rest of their bucket before a refresh saw them. It goes by the files, so rows that they do have
-    count too once compaction has merged both. ``objects_waiting`` counts files of expired snapshots that stay for
+    count too once compaction has merged both. ``rows_lost`` counts rows computed for nothing, because another
+    process finished the same refresh first. ``more_to_refresh`` says that the run reached a limit before all rollups
+    had all rows (``inline-maintenance-values``, for maintenance after an append).
+    ``objects_waiting`` counts files of expired snapshots that stay for
     running queries until ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files
     that were due for deletion but stay because the newest version uses them: listed by an expiry that was cut short or
     gave up before it published, or by a writer with an outdated version.
     ``objects_outside`` counts files no snapshot uses any more that are in another store than the table: they are left
     alone. ``batch_id_files_lost`` counts files with batch ids that another program had deleted, now replaced by empty
-    ones: the batches that were in them count as new. ``index_built`` says that the table had no last-value index, so
-    the run built one, and read ``index_bytes_read`` of data files for it. ``seconds`` is the time the run took.
+    ones: the batches that were in them count as new. ``times_put_in_order`` says that other engines refused the table,
+    since a machine whose clock was behind had changed it, and that the run wrote a version that they read.
+    ``index_built`` says that the table had no last-value index, so the run built one, and read ``index_bytes_read`` of
+    data files for it. ``seconds`` is the time the run took.
     """
 
     partitions_compacted: int
@@ -70,7 +78,10 @@ class MaintainReport(TypedDict):
     partitions_taken_for_dropped: list[str]
     rollups_refreshed: int
     rollup_rows: int
+    rollup_rows_by_series: int
     rollup_rows_skipped: int
+    rows_lost: int
+    more_to_refresh: bool
     index_built: bool
     index_bytes_read: int
     snapshots_expired: int
@@ -79,6 +90,7 @@ class MaintainReport(TypedDict):
     objects_kept: int
     objects_outside: int
     batch_id_files_lost: int
+    times_put_in_order: bool
     seconds: float
 
 
@@ -89,6 +101,20 @@ class CacheStats(TypedDict):
     disk_hits: int
     misses: int
     bytes_fetched: int
+
+
+class FlushReport(TypedDict):
+    """What became of the version hints and heads that commits write in the background.
+
+    ``complete``: all of them are written. ``unfinished`` has the URIs of those that were still being written when the
+    time was up. ``failed`` has the error of each object whose last write failed, by its URI. The table's rows are
+    safe, and its next commit writes the object again. Until then, engines that go by the version hint may read an older
+    version.
+    """
+
+    complete: bool
+    unfinished: list[str]
+    failed: dict[str, str]
 
 
 class RequestStats(TypedDict):
@@ -172,6 +198,50 @@ class AppendResult(_AppendResult, total=False):
     maintenance_error: str
 
 
+class AddResult(TypedDict):
+    """What ``Load.add`` wrote. All 0 if the load had the part (``duplicate``)."""
+
+    rows: int
+    files: int
+    bytes: int
+    duplicate: bool
+
+
+class OpenLoad(TypedDict):
+    """A load that isn't published, from ``Table.loads``. Times are in milliseconds since the epoch.
+
+    ``publishing`` says that publishing it has begun: only ``Load.publish`` can end it.
+    """
+
+    id: str
+    parts: int
+    rows: int
+    bytes: int
+    begun_at_ms: int
+    added_at_ms: int
+    publishing: bool
+
+
+class PublishResult(TypedDict):
+    """What ``Load.publish`` committed. 0 rows, files and bytes if an earlier run published it (``duplicate``).
+
+    ``files_merged`` counts the parts' files that were merged first, with others or against the table's rows.
+    ``rows_left_out`` counts the parts' rows that aren't in the table, since a later part, or with
+    ``on_conflict="existing"`` the table, has one with the same series and time. ``maintenance`` is the refresh of the
+    rollups after the commit.
+    """
+
+    rows: int
+    files: int
+    bytes: int
+    version: int
+    files_merged: int
+    rows_left_out: int
+    commit_ms: float
+    duplicate: bool
+    maintenance: MaintainReport
+
+
 class ColumnInfo(TypedDict):
     """A top-level column: its Arrow ``type`` as Arrow prints it."""
 
@@ -192,12 +262,14 @@ class PartitionInfo(TypedDict):
 class SnapshotInfo(TypedDict):
     """One snapshot, with the counts from its summary.
 
-    ``id`` is a string, as in the CLI's JSON; ``Table.rollback(int(id))`` returns to it.
+    ``id`` is a string, as in the CLI's JSON; ``Table.rollback(int(id))`` returns to it. ``appends`` is more than 1 if
+    several appends shared the commit; a rollback to the snapshot before it takes out all of them.
     """
 
     id: str
     timestamp_ms: int
     operation: str
+    appends: int
     added_records: int
     deleted_records: int
     added_files: int
@@ -208,13 +280,16 @@ class SnapshotInfo(TypedDict):
 class RollupInfo(TypedDict):
     """What a table is a rollup of: the raw table, and the bucket width such as ``"1h"``.
 
-    ``problem`` says why no query uses the rollup and no refresh extends it. Another program renamed or replaced a
-    column it is made from, or one of its own, or wrote to the rollup so that nothing tells which buckets it has to
-    keep. Or the raw table can't be read.
+    Buckets that begin before ``kept_before_ms`` stay as they were computed, since the raw table has dropped rows of
+    them, or can have. ``problem`` says why no query uses the rollup. The next refresh mends it if another program
+    deleted or overwrote rows of the raw table, or that was rolled back. It can't if another program renamed or replaced
+    a column that the rollup is made from, or one of its own, or wrote to the rollup so that nothing tells which buckets
+    it has to keep, or if the raw table can't be read.
     """
 
     source: str
     bucket: str
+    kept_before_ms: int | None
     problem: str | None
 
 

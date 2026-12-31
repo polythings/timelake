@@ -1,25 +1,29 @@
 """Type stub for the native module (Rust, built with PyO3)."""
 
 from collections.abc import Mapping, Sequence
-from typing import final
+from typing import Literal, final
 
 import pyarrow as pa
 
 from timelake._types import (
+    AddResult,
     AppendResult,
     ArrowArrayExportable,
     ArrowSchemaExportable,
     ArrowStreamExportable,
     CacheStats,
+    FlushReport,
     HasArrowSchema,
     MaintainReport,
+    OpenLoad,
+    PublishResult,
     QueryStats,
     RequestStats,
     TableInfo,
     UpgradeReport,
 )
 
-__all__ = ["BatchesKnownError", "ConflictError", "Lake", "RollupError", "Table", "flush_background_writes"]
+__all__ = ["BatchesKnownError", "ConflictError", "Lake", "Load", "RollupError", "Table", "flush"]
 
 class BatchesKnownError(RuntimeError):
     """The table has some of an append's batches already, and others not. Nothing was written: append the others."""
@@ -211,7 +215,10 @@ class Table:
         batch_ids: Sequence[str] | None = None,
         batch_number: tuple[str, int] | None = None,
     ) -> AppendResult:
-        """Appends Arrow data as one commit.
+        """Appends Arrow data in one commit, all of it or nothing.
+
+        Appends that other threads make to the table through the same ``Lake`` while they wait can go into the same
+        commit (the storage option ``timelake_commit_queue``).
 
         Columns are matched by name and cast to the table's types; missing nullable columns become nulls.
 
@@ -225,7 +232,9 @@ class Table:
                 them all, the append is a duplicate.
             batch_number: The name of an input and the number of the batch ``batch_id`` there, for an input that numbers
                 its batches and appends them in that order. The table knows the last number of each input without a
-                time limit. A batch with that number or a lower one is a duplicate, also if the table never had it.
+                time limit. A batch with that number or a lower one is a duplicate, also if the table never had it. So
+                send the next number only after the append of the one before has succeeded: if that one fails while the
+                next one is committed, its rows are left out when it is sent again.
 
         Raises:
             ValueError: The data doesn't fit the table schema, or there is a ``batch_number`` without a ``batch_id``.
@@ -242,6 +251,41 @@ class Table:
         A rollback lowers it, as it takes the rows out of the table. Call ``refresh()`` before for the newest version.
         """
 
+    def load(self, load_id: str, on_conflict: Literal["existing", "loaded"] = "existing") -> Load:
+        """Begins a load of history in parts, which readers see all at once, or goes on with the load ``load_id``.
+
+        Unlike appends, the parts are in no version of the table until ``Load.publish``. So live appends don't slow
+        down, and each file of the table is written once, however many parts there are and in whatever order they come.
+
+        >>> load = table.load("pump-7")
+        >>> for month in months:
+        ...     load.add(month.name, month.rows)
+        >>> load.publish()
+
+        A run that stopped can be started again with the same id: parts that are there are skipped. Once the load is
+        published, a run with its id adds nothing, as long as the table keeps batch ids (``batch-id-retention``).
+
+        ``on_conflict`` says which row counts if the table has one with the same series and time when the load is
+        published: the ``"existing"`` one, so that history changes no value that arrived live or was corrected since, or
+        the ``"loaded"`` one, for corrections. Rows that arrive after that replace loaded ones, as after any append. It
+        applies to tables with ``dedup``: others keep both rows.
+
+        Raises:
+            ValueError: The id is empty, ``on_conflict`` is another word, or the store can't list objects.
+        """
+
+    def loads(self) -> list[OpenLoad]:
+        """The loads that aren't published, the one that got a part last at the end.
+
+        Their files take up storage until someone publishes them, or discards them.
+        """
+
+    def discard_loads(self, idle: str) -> list[OpenLoad]:
+        """Discards the loads that got no part for ``idle``, such as ``"7d"``, and returns them.
+
+        Those whose publishing has begun stay: publish them again to end it.
+        """
+
     def maintain(
         self,
         compact: bool = True,
@@ -249,6 +293,9 @@ class Table:
         expire: bool = True,
         rollups: bool = True,
         index: bool = True,
+        *,
+        max_refresh_values: int | None = None,
+        max_refresh_time: str | None = None,
     ) -> MaintainReport:
         """Compacts (sort and dedup), applies retention, refreshes the table's rollups and expires old snapshots.
 
@@ -257,6 +304,18 @@ class Table:
 
         Works on the newest version of the table, whichever one this handle has. Files that another process replaces
         meanwhile are left to it, and the run goes on with the rest.
+
+        With a limit, the refresh of rollups stops between two steps, and ``more_to_refresh`` is true if more is left to
+        do. The next run goes on there.
+
+        Args:
+            compact: Merge small or unsorted files.
+            retention: Drop partitions older than the retention.
+            expire: Expire old snapshots.
+            rollups: Refresh the rollups.
+            index: Build a last-value index if there is none.
+            max_refresh_values: Refresh rollups until about this many values (rows times columns) are read.
+            max_refresh_time: Refresh rollups for about this time, such as ``"5m"``. One step is taken in any case.
 
         Raises:
             ConflictError: Other processes replaced the files it was working on several times in a row, or kept
@@ -314,8 +373,55 @@ class Table:
     def info(self) -> TableInfo:
         """Contract, size and layout of the current version: the fields of ``timelake info --json``."""
 
-def flush_background_writes() -> None:
-    """Waits for the version hints and heads that this process's commits still write in the background.
+@final
+class Load:
+    """A load of history in parts, from ``Table.load``. Several processes can add parts to it at once."""
 
-    Not part of the package's API: it runs at exit by itself. The benchmarks call it to count every request.
+    @property
+    def id(self) -> str:
+        """The id it was begun with."""
+
+    @property
+    def published(self) -> bool:
+        """Whether it was published already when it was opened: there is nothing left to do then."""
+
+    def parts(self) -> list[str]:
+        """The names of the parts that it has."""
+
+    def add(self, name: str, data: ArrowArrayExportable | ArrowStreamExportable) -> AddResult:
+        """Writes rows as the part ``name``, sorted and split by time. They are in the table after ``publish``.
+
+        If there is a part of that name, nothing is written and ``duplicate`` is set. So a run that goes on after an
+        earlier one has to give the same rows the same name. Of rows with the same series and time, those added last
+        count, as with appends.
+
+        Raises:
+            ConflictError: The load is being published.
+        """
+
+    def publish(self) -> PublishResult:
+        """Commits all parts at once and refreshes the table's rollups. Can be called again after a failure."""
+
+    def discard(self) -> None:
+        """Deletes the parts.
+
+        Raises:
+            ConflictError: Publishing has begun.
+        """
+
+def flush(timeout: float | None = None) -> FlushReport:
+    """Waits until the version hints and heads of this process's commits so far are written.
+
+    A commit returns before they are, since readers find its rows without them, with more requests. Call it before
+    something stops the process, such as at the end of an AWS Lambda handler. At a normal exit it runs by itself. To
+    have each commit wait instead, open the lake with the storage option ``timelake_background_writes`` set to ``off``.
+
+    It covers all lakes of the process. A write that failed raises nothing, since the commit is safe: the report says
+    so.
+
+    Args:
+        timeout: The longest wait in seconds. Writes that aren't finished by then go on. ``None``: no limit.
+
+    Raises:
+        ValueError: ``timeout`` is negative or not a finite number.
     """

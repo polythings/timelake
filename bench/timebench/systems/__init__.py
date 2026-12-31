@@ -18,7 +18,18 @@ import importlib
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, LiteralString, Protocol, TypeAlias, TypedDict, cast, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    LiteralString,
+    NotRequired,
+    Protocol,
+    TypeAlias,
+    TypedDict,
+    cast,
+    runtime_checkable,
+)
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -62,6 +73,9 @@ Answer: TypeAlias = "pa.Table | psycopg.Cursor[tuple[Any, ...]]"
 
 Runner = Callable[[str], Answer]
 """Sends one query and takes its whole answer. This is what is timed, so it does nothing else."""
+
+Exporter = Callable[[str, str, str], None]
+"""Writes the rows of a ``SELECT`` to a file: its path or ``s3://`` URL, and its format (``parquet`` or ``csv``)."""
 
 LIBRARIES = ("pandas", "pyarrow.parquet")
 """What PyArrow imports by itself at some answers (a time with a time zone, a Parquet file)."""
@@ -156,6 +170,7 @@ class SpecState(TypedDict):
 
     time_column: str | None
     series_key: list[str]
+    dedup: NotRequired[bool]
 
 
 class System(ABC):
@@ -170,10 +185,16 @@ class System(ABC):
     """Readers that are their own binary (``reader_command``) instead of Python in the worker (``open_reader``)."""
     libraries: ClassVar[tuple[str, ...]] = ()
     """The packages that its writer and its Python readers import."""
+    exporters: ClassVar[tuple[str, ...]] = ()
+    """Readers that can write a query's rows to a file on the target (``open_exporter``)."""
     tunings: ClassVar[tuple[Tuning, ...]] = (Tuning.TUNED,)
     """The tunings it has built (D23); a run of another tuning leaves it out."""
     server: ClassVar[bool] = False
     """A database server (``infra/servers.sh`` runs it) that keeps its data on its own disk."""
+    catalog_server: ClassVar[str] = ""
+    """The server (``infra/servers.sh``) that keeps the catalog of a system whose data files are on the target."""
+    on_request: ClassVar[bool] = False
+    """A form of another system that a run takes only by its name."""
     local: ClassVar[bool] = False
     """Keeps its files on the local disk whatever the run's target."""
     aws_only: ClassVar[bool] = False
@@ -203,8 +224,8 @@ class System(ABC):
         return target.s3 and not (cls.server or cls.local)
 
     def server_name(self) -> str:
-        """The server ``infra/servers.sh`` starts for this system and tuning (database servers)."""
-        return self.name
+        """The server ``infra/servers.sh`` starts for this system and tuning (database servers, and catalogs)."""
+        return self.catalog_server or self.name
 
     def versions(self) -> dict[str, str]:
         """The versions of the software this system and tuning runs."""
@@ -255,7 +276,10 @@ class System(ABC):
     def saved_specs(self) -> dict[str, SpecState]:
         """The tables' specs for ``state``: this process's, or as an earlier process saved them."""
         if self.specs:
-            return {n: {"time_column": s.time_column, "series_key": list(s.series_key)} for n, s in self.specs.items()}
+            return {
+                n: {"time_column": s.time_column, "series_key": list(s.series_key), "dedup": s.dedup}
+                for n, s in self.specs.items()
+            }
         return self.place.load_state().get("specs", {})
 
     def stats(self) -> StorageStats:
@@ -265,6 +289,15 @@ class System(ABC):
     def table_stats(self) -> dict[str, TableStats] | None:
         """Files and rows of each table's current version, for systems that can tell."""
         return None
+
+    def drop(self, table: str) -> None:
+        """Drops a table with its precomputed ones, its files included."""
+        msg = f"dropping a table of {self.name} isn't measured yet"
+        raise NotImplementedError(msg)
+
+    def live_bytes(self) -> int:
+        """The size of the data that the tables' current versions have."""
+        return self.stats()["data_bytes"]
 
     @classmethod
     @abstractmethod
@@ -313,6 +346,12 @@ class System(ABC):
     def open_reader(cls, reader: str, place: Place, state: dict[str, Any]) -> Runner:
         """Opens a reader in the worker process (readers that run in Python)."""
         msg = f"{cls.name} has no Python reader {reader}"
+        raise NotImplementedError(msg)
+
+    @classmethod
+    def open_exporter(cls, reader: str, place: Place, state: dict[str, Any]) -> Exporter:
+        """Opens a reader of ``exporters`` in the worker process, for writing files."""
+        msg = f"{cls.name} can't export with {reader}"
         raise NotImplementedError(msg)
 
     @classmethod
@@ -372,13 +411,33 @@ def duckdb_runner(con: Any) -> Runner:  # noqa: ANN401
     return lambda sql: con.sql(sql).to_arrow_table()
 
 
-def duckdb_iceberg_runner(place: Place, tables: Mapping[str, str]) -> Runner:
-    """Plain DuckDB over Iceberg tables: a view per table over its metadata file."""
+def duckdb_iceberg(place: Place, tables: Mapping[str, str]) -> Any:  # noqa: ANN401
+    """A DuckDB connection with a view per Iceberg table over its metadata file."""
     con = duckdb_connection(place.s3)
     con.execute("INSTALL iceberg; LOAD iceberg")
     for t, location in tables.items():
         con.execute(f"CREATE VIEW {t} AS SELECT * FROM iceberg_scan('{location}')")
-    return duckdb_runner(con)
+    return con
+
+
+def duckdb_iceberg_runner(place: Place, tables: Mapping[str, str]) -> Runner:
+    """Plain DuckDB over Iceberg tables."""
+    return duckdb_runner(duckdb_iceberg(place, tables))
+
+
+def duckdb_iceberg_exporter(place: Place, tables: Mapping[str, str]) -> Exporter:
+    """Plain DuckDB writing files out of Iceberg tables."""
+    return duckdb_exporter(duckdb_iceberg(place, tables))
+
+
+def duckdb_exporter(con: Any) -> Exporter:  # noqa: ANN401 (DuckDB's connection has no public type)
+    """DuckDB's ``COPY``, with zstd in Parquet as Timelake's."""
+    options = {"parquet": "FORMAT parquet, COMPRESSION zstd", "csv": "FORMAT csv, HEADER"}
+
+    def write(select: str, destination: str, file_format: str) -> None:
+        con.execute(f"COPY ({select}) TO '{destination}' ({options[file_format]})")
+
+    return write
 
 
 def datafusion_runner(ctx: SessionContext) -> Runner:
@@ -403,9 +462,20 @@ def pg_runner(conn: psycopg.Connection) -> Runner:
 def systems() -> dict[str, type[System]]:
     """All systems by name."""
     from timebench.systems.clickhouse import ClickHouse
+    from timebench.systems.delta import Delta
+    from timebench.systems.ducklake import (
+        DuckLake,
+        DuckLakeFiles,
+        DuckLakePostgres,
+        DuckLakePostgresFiles,
+        DuckLakeSqlite,
+        DuckLakeSqliteFiles,
+    )
+    from timebench.systems.hudi import Hudi
     from timebench.systems.iceberg import Iceberg, S3Tables
     from timebench.systems.influxdb3 import InfluxDB3
     from timebench.systems.lance import Lance
+    from timebench.systems.paimon import Paimon
     from timebench.systems.parquet import ParquetFiles
     from timebench.systems.questdb import QuestDB
     from timebench.systems.reference import Reference
@@ -419,6 +489,15 @@ def systems() -> dict[str, type[System]]:
             Timelake,
             Iceberg,
             S3Tables,
+            Delta,
+            DuckLake,
+            DuckLakeFiles,
+            DuckLakeSqlite,
+            DuckLakeSqliteFiles,
+            DuckLakePostgres,
+            Hudi,
+            Paimon,
+            DuckLakePostgresFiles,
             Lance,
             ParquetFiles,
             TimescaleDB,
