@@ -27,7 +27,7 @@ def grid(names, days, step, last):
         times = last - d * DAY + np.arange(n * per_day) * step * 1_000_000
         yield rows(np.repeat(times, len(names)), np.tile(names, len(times)))
 
-t = lake.create_table("iot.fans", schema, time_column="time", series_key=["fan"], chunk="day", properties={"inline-maintenance-values": a.limit})
+t = lake.create_table("iot.fans", schema, time_column="time", series_key=["fan"], chunk="day", properties={} if a.limit == "none" else {"inline-maintenance-values": a.limit})
 live = np.array([f"live-{i:05}" for i in range(a.series)])
 for part in grid(live, a.history, a.step, NOW):
     t.append(part, maintain=False)
@@ -80,7 +80,7 @@ def run(what, most, until):
         r = t.append(rows(times, live))
         seconds.append(time.perf_counter() - first)
         m = r.get("maintenance") or {}
-        computed += m.get("rollup_rows", 0); lost += m.get("rollup_rows_lost", 0); more += bool(m.get("more_to_refresh"))
+        computed += m.get("rollup_rows", 0); lost += m.get("rows_lost", 0); more += bool(m.get("more_to_refresh"))
         slow.append((round(seconds[-1], 2), i, {k: v for k, v in m.items() if v}))
         if until and until(): break
     ages = [s[2] for s in samples if s[0] >= began_at]
