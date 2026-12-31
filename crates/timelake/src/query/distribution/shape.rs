@@ -21,7 +21,7 @@ const LEAST_SHARE: f64 = 0.02;
 const LEAST_ROWS: f64 = 5.0;
 /// A few fixed levels have at least so many rows each. Values that vary don't repeat.
 const LEVEL_ROWS: f64 = 3.0;
-/// More groups than that are no groups.
+/// More groups than that are no groups, and no answer.
 const MOST_GROUPS: usize = 8;
 /// The span of the values divided by the width of the windows.
 const WINDOWS: [u32; 12] = [3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128, 256];
@@ -106,13 +106,16 @@ impl Shape {
 
     /// The values above `low` and up to `high`, if there are any.
     pub(super) fn range(&self, low: f64, high: f64) -> Option<Group> {
+        // Of large values, neither the sum nor a square may become infinite. A power of two changes no digit.
+        let largest = self.parts.iter().fold(0.0_f64, |largest, part| largest.max(part.low.abs()).max(part.high.abs()));
+        let scale = if largest > 1e140 { 2.0_f64.powi(-600) } else { 1.0 };
         let (mut weight, mut sum, mut from, mut to) = (0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY);
         let mut kept = vec![];
         for part in &self.parts {
             let part = part.cut(low, high);
             if part.weight > 0.0 {
                 weight += part.weight;
-                sum += part.weight * part.middle();
+                sum += part.weight * (part.middle() * scale);
                 (from, to) = (from.min(part.low), to.max(part.high));
                 kept.push(part);
             }
@@ -122,13 +125,15 @@ impl Shape {
         }
         let mean = sum / weight;
         // The values of a bin are spread over it.
-        let spread = |part: &Part| (part.middle() - mean).powi(2) + (part.high - part.low).powi(2) / 12.0;
+        let spread =
+            |part: &Part| (part.middle() * scale - mean).powi(2) + ((part.high - part.low) * scale).powi(2) / 12.0;
         let variance = kept.iter().map(|part| part.weight * spread(part)).sum::<f64>() / weight;
-        Some(Group { low: from, high: to, mean, stddev: variance.sqrt(), share: weight / self.total().weight })
+        let (mean, stddev) = (mean / scale, variance.sqrt() / scale);
+        Some(Group { low: from, high: to, mean, stddev, share: weight / self.total().weight })
     }
 
     /// The groups of values, in order. `None` without values, and if only one group is found but there can be more: with
-    /// fewer than `enough` rows, or if a few rows with much weight are far from the others.
+    /// fewer than `enough` rows, or if a few rows with much weight are far from the others. Nor if there are too many.
     pub(super) fn groups(&self, enough: f64) -> Option<Vec<Group>> {
         let few = self.parts.len() <= MOST_GROUPS && self.parts.iter().all(|part| part.low >= part.high);
         let step = if few { 0.0 } else { self.usual_step() };
@@ -143,7 +148,10 @@ impl Shape {
         cuts.sort_unstable_by(f64::total_cmp);
         // A valley and a gap can be the same, or leave next to nothing between them.
         let cuts = self.with_enough(&cuts);
-        if self.parts.is_empty() || cuts.is_empty() && (self.total().rows < enough || self.few_apart(step)) {
+        if cuts.len() >= MOST_GROUPS
+            || self.parts.is_empty()
+            || cuts.is_empty() && (self.total().rows < enough || self.few_apart(step))
+        {
             return None;
         }
         let ends = cuts.iter().copied().chain([f64::INFINITY]);

@@ -72,7 +72,7 @@ process's, of its resident memory.
 | These and `time_weighted_distribution` | 2.52 | 1,432 | 7.48 | 1,923 | 0.05 | 0.71 |
 
 A bucket of 10 minutes has 60 readings, so its distribution is nearly as large as they are: such a rollup costs seven
-times as long as one without, and queries don't use it.
+times as long as one without, and queries for a percentile don't use it.
 
 **Rows at once.** How many rows of the rollup a refresh collects before it sorts and writes them, for 10-minute buckets
 (a million). On an m8gd.8xlarge (32 cores), medians of 3. Tests and Clippy ran beside the first of the runs with 131,072

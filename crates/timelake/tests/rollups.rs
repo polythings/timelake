@@ -925,3 +925,62 @@ async fn the_session_overrides_the_tables_rollup_routing() {
     let unrouted = session(lake.clone());
     assert_eq!(answer(&s, sql).await, answer(&unrouted, sql).await);
 }
+
+/// A distribution weighted by time isn't one by rows, though both have one type.
+#[tokio::test]
+async fn distributions_of_another_weight_are_refused() {
+    let (_dir, lake) = temp_lake();
+    let s = session(lake);
+    let states = |by: &str| {
+        format!(
+            "(SELECT {by} AS d FROM (VALUES (TIMESTAMP '2026-01-01', 1.0), (TIMESTAMP '2026-01-02', 2.0)) AS t(a, b))"
+        )
+    };
+    for (by, other) in
+        [("distribution(b)", "time_weighted_distribution"), ("time_weighted_distribution(a, b)", "distribution")]
+    {
+        let sql = |f: &str| format!("SELECT distribution_quantile({f}(d), 1) FROM {}", states(by));
+        let refused = s.sql(&sql(other)).await.unwrap().collect().await.unwrap_err().to_string();
+        let right = by.split('(').next().unwrap();
+        assert!(refused.contains(&format!("use {right}")), "{refused}");
+        rows(&s, &sql(right)).await;
+    }
+}
+
+/// The functions that take doubles make them of other numbers, and a rollup of such a column is one all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributions_of_whole_numbers_and_floats() {
+    for of in [DataType::Int64, DataType::Float32] {
+        let (_dir, lake) = temp_lake();
+        let readings = batch(T0, 2 * 24 * 360, MINUTE / 6, 2, |d, i| f64::from(d) + f64::from((i * 7 % 500) as i32));
+        let value = arrow::compute::cast(readings.column_by_name("value").unwrap(), &of).unwrap();
+        let schema = readings.schema();
+        let fields = schema.fields().iter().map(|f| match f.name().as_str() {
+            "value" => Field::new("value", of.clone(), true),
+            _ => f.as_ref().clone(),
+        });
+        let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+        let columns = schema.fields().iter().map(|f| match f.name().as_str() {
+            "value" => Arc::clone(&value),
+            name => Arc::clone(readings.column_by_name(name).unwrap()),
+        });
+        let readings = RecordBatch::try_new(Arc::clone(&schema), columns.collect()).unwrap();
+        let t = lake.create_table("iot.r", &schema, opts()).await.unwrap();
+        t.append(&[readings], AppendOptions::default()).await.unwrap();
+        let (s, raw) = (session(lake.clone()), session(lake.clone()));
+        raw.sql("SET timelake.rollup_routing = false").await.unwrap();
+        let of = |width: &str| {
+            format!(
+                "SELECT device, time_bucket(INTERVAL '{width}', time) AS bucket, distribution(value) AS a,
+                 time_weighted_distribution(time, value) AS b, time_weighted_mean(time, value) AS c, m4(time, value) AS d
+                 FROM iot.r GROUP BY device, bucket"
+            )
+        };
+        rows(&s, &format!("CREATE MATERIALIZED ROLLUP iot.r_1h AS {}", of("1 hour"))).await;
+        for width in ["1 hour", "1 day"] {
+            let sql = of(width);
+            assert!(reads_rollup(&s, &sql).await, "{sql}");
+            assert_eq!(answer(&s, &sql).await, answer(&raw, &sql).await, "{sql}");
+        }
+    }
+}

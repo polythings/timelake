@@ -3,14 +3,14 @@ number: 6
 title: Time-series SQL
 status: in-progress
 versions: 0.5.0–
-updated: 2026-10-19
+updated: 2026-12-31
 description: Rollups that answer queries exactly, time-weighted averages, counters, downsampling, gap filling, and the rest of the function library.
 specs: [27, 28, 29, 30, 31, 49, 26]
 ---
 
 # Time-series SQL
 
-**In progress** · versions since 0.5.0 · updated 2026-10-19
+**In progress** · versions since 0.5.0 · updated 2026-12-31
 
 ## Summary
 

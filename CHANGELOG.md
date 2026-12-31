@@ -265,6 +265,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A rollup can have `m4(time, x)` and the signal aggregates, such as `time_weighted_mean(time, x)`, of a column that isn't
+  `DOUBLE` but another number, and answers queries with them. `CREATE MATERIALIZED ROLLUP` refused it.
 - Some joins gave a wrong answer, without an error. 0.7.0 is affected; older versions weren't tested. All four come from
   DataFusion:
   - On local disk, joins of three tables or more could lose rows if two of the tables have a column of the same name,

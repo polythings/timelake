@@ -1,7 +1,10 @@
 use std::f64::consts::TAU;
 
+use timelake_format::rollup::Weight;
+
 use super::bins::Bins;
 use super::shape::Shape;
+use super::{Distribution, of_states, to_states};
 
 /// Made-up values, the same in each run.
 struct Random(u64);
@@ -213,4 +216,72 @@ fn quantiles_shares_and_means() {
     assert!((off.range(f64::NEG_INFINITY, f64::INFINITY).unwrap().mean - 1.0).abs() < 1e-9);
     let none = Shape::of(&bins([f64::NAN]));
     assert_eq!((none.quantile(0.5), none.share(0.0, 1.0)), (None, None));
+}
+
+/// Several readings at one time, in runs that begin and end there: the largest counts, however the readings are divided.
+#[test]
+fn readings_at_the_same_time_in_several_runs() {
+    let of = |readings: &[(i64, f64)]| {
+        let mut held = Distribution::default();
+        for &(time, value) in readings {
+            held.hold(time, value);
+        }
+        held
+    };
+    let state = |parts: &[Distribution]| {
+        let mut all = Distribution::default();
+        for part in parts {
+            all.merge(part);
+        }
+        to_states(Weight::Time, [all.joined().unwrap()].iter())
+    };
+    let readings = [(0, 5.0), (1, 100.0), (1, 1.0), (2, 2.0)];
+    let whole = state(&[of(&readings)]);
+    assert_eq!(&state(&[of(&readings[2..]), of(&readings[..2])]), &whole);
+    let held = of_states(&whole).unwrap().next().unwrap().unwrap().shape();
+    assert_eq!((held.share(4.0, 6.0), held.share(99.0, 101.0)), (Some(0.5), Some(0.5)));
+
+    let mut r = Random(779);
+    for case in 0..500 {
+        let mut time = 0;
+        let readings: Vec<(i64, f64)> = (0..=r.below(600))
+            .map(|_| {
+                time += i64::try_from(r.below(3)).unwrap();
+                let value = [r.normal(0.0, 9.0), 0.0, -0.0, f64::NAN, f64::INFINITY][r.below(20).saturating_sub(15)];
+                (time, value)
+            })
+            .collect();
+        let whole = state(&[of(&readings)]);
+        let (mut parts, mut rest) = (vec![], readings.as_slice());
+        while !rest.is_empty() {
+            let (part, others) = rest.split_at(1 + r.below(rest.len().min(90)));
+            // As it is, or as a rollup stores it.
+            let part = of(part);
+            let stored = || of_states(&state(std::slice::from_ref(&part))).unwrap().next().unwrap().unwrap();
+            parts.insert(r.below(parts.len() + 1), if r.even() < 0.5 { stored() } else { part.clone() });
+            rest = others;
+        }
+        assert_eq!(&state(&parts), &whole, "case {case}");
+    }
+}
+
+#[test]
+fn the_largest_numbers() {
+    let wide = |sign: f64| Shape::of(&bins((0..=128).map(|i| sign * f64::MAX * (0.5 + f64::from(i) / 256.0))));
+    for (sign, end) in [(1.0, 1.0), (-1.0, 0.0)] {
+        let shape = wide(sign);
+        assert_eq!(shape.quantile(end), Some(sign * f64::MAX));
+        assert!(shape.bins().iter().flatten().all(|x| x.is_finite()));
+        assert!((shape.range(f64::NEG_INFINITY, f64::INFINITY).unwrap().mean / f64::MAX - sign * 0.75).abs() < 0.01);
+    }
+    let two = Shape::of(&bins([1e308, 1e308])).range(f64::NEG_INFINITY, f64::INFINITY).unwrap();
+    assert_eq!((two.mean, two.stddev), (1e308, 0.0));
+}
+
+/// Each gap that is found is searched on both sides again, which can give more groups than there may be.
+#[test]
+fn too_many_groups_are_no_answer() {
+    let powers = |n: i32| groups((0..n).flat_map(|i| [3.0_f64.powi(i); 5]));
+    assert_eq!(powers(32), None);
+    assert_eq!(powers(8).unwrap().len(), 8);
 }

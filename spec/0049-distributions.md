@@ -35,11 +35,11 @@ group's first to last reading. Called with states, both merge them. **Five funct
 
 - The bins have one width, a power of two, and start at its multiples. It is the narrowest that is allowed: at most 128
   bins have values, and none is narrower than a billionth of the largest value.
-- Zeros are apart. Up to 128 other distinct values are kept as they are.
+- Zeros are apart, and values closer to 0 than 1e-290 are zeros. Up to 128 other distinct values are kept as they are.
 - Each bin has its number of rows, and their weight. Both are whole numbers (µs for the time), so their sums don't
   depend on an order.
-- For the weights by time, the first and last time and the last value of each run of readings are there too, since the
-  last value holds until the next bucket's first reading.
+- For the weights by time, the first and last time of each run of readings and its first and last value are there too,
+  since the last value holds until the next bucket's first reading.
 
 **The same values give the same bins, in whatever parts and order they are added.** The width follows from the set of
 bins that aren't empty, and that set, at any wider width, doesn't depend on the order. So a rollup gives the same answer
@@ -51,12 +51,13 @@ can read:
 | `exponent` | int | Bins are 2 to this power wide. Null: each has one value, its start |
 | `zero_rows`, `zero_weight` | bigint | The zeros |
 | `starts`, `rows`, `weights` | list of double, bigint, bigint | The bins |
-| `runs` | list of `{first_time, last_time, last_value}` | Runs of readings |
+| `runs` | list of `{first_time, first_value, first_held, last_time, last_value}` | Runs of readings. How long the first value of a run held isn't in the bins |
 
 Weights and runs are null for `distribution`.
 
 **The time a value held** goes to the bucket of its reading only as far as the bucket's last reading. The state has that
-reading, so the rest is added when buckets are merged, as for `time_weighted_mean`. A late row changes the bucket that
+reading, so the rest is added when buckets are merged, as for `time_weighted_mean`. Of several readings at one time, the largest counts. The bucket before can have
+it, so the first value of a run is kept apart from the bins, with how long it held, and what reads a state adds it. A late row changes the bucket that
 it is in, which a refresh computes anew, and the time before and after that bucket follows from the runs. A silence has
 no limit ([#673](https://github.com/polythings/timelake/issues/673)).
 
@@ -73,7 +74,7 @@ rows or more each, are a group each. If only one group is found, the answer is n
 values with 2% of the weight are beyond a wide gap but have fewer than 5 rows.
 
 **Which error is guaranteed:** none in percent, beforehand. The state knows the width of its bins, so an answer has a
-bound afterwards: a quantile is off by less than a bin's width, and a share by at most what the bins hold in which its
+bound afterwards: a quantile is off by at most a bin's width, and a share by at most what the bins hold in which its
 ends lie.
 
 ### Measurements
@@ -115,7 +116,7 @@ A refresh of everything, and of one late row in each of 20 series, medians of 3:
 | These and `time_weighted_distribution` | 2.52 | 1,432 | 7.48 | 1,923 | 0.05 | 0.71 |
 
 So a rollup with distributions pays for many series, for data that is dropped, and for buckets with some hundred readings
-or more. For a few series the raw rows are as fast. A rollup is used where a bucket has 64 rows or more, since merging a
+or more. For a few series the raw rows are as fast. A rollup is used if the table has 64 rows or more for each of its rows, on average, since merging a
 state costs as much as adding about 60.
 
 **Which function is answered from it:** only the `distribution` ones. `quantile` is exact, and `approx_quantile` is closer

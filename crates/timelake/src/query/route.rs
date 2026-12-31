@@ -33,7 +33,7 @@ use super::PLANNING_REUSE;
 use super::among::changes_of;
 use super::outside::outside;
 use super::provider::{Kind, TimelakeProvider, scan_under};
-use super::rollup::{aggregate_of, bucket_width, is_time, unalias};
+use super::rollup::{aggregate_of, bucket_width, casts_in_place, is_time, unalias};
 use super::settings::{READ_DEDUP, ROLLUP_ROUTING, VERSION_CHECK_INTERVAL};
 use super::signal::{Method, Output, state_type, udaf};
 use super::time;
@@ -243,7 +243,8 @@ impl OptimizerRule for RollupRewrite {
         let options = config.options();
         plan.transform_down(|node| {
             let LogicalPlan::Aggregate(a) = &node else { return Ok(Transformed::no(node)) };
-            match self.route(a, &options)? {
+            let in_place = casts_in_place(a)?;
+            match self.route(in_place.as_ref().unwrap_or(a), &options)? {
                 Some(routed) => Ok(Transformed::yes(routed)),
                 None => Ok(Transformed::no(node)),
             }

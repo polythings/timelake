@@ -62,32 +62,67 @@ pub(super) fn readers() -> impl Iterator<Item = ScalarUDF> {
 /// A group's values.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Distribution {
+    /// Without the first value of each run.
     bins: Bins,
     /// Runs of readings in time order. The last value of each holds until the next run.
     runs: Vec<HeldRun>,
 }
 
-/// A run of readings that follow each other.
+/// A run of readings that follow each other. Of several at one time, the largest value counts. The run before this one can
+/// have a larger one at the time of the first, so how long that held isn't in the bins yet.
 #[derive(Clone, Copy, Debug)]
 struct HeldRun {
     first_time: i64,
+    first_value: f64,
+    /// 0 if all readings are at one time.
+    first_held: i64,
     last_time: i64,
     last_value: f64,
+}
+
+impl HeldRun {
+    fn of(time: i64, value: f64) -> Self {
+        Self { first_time: time, first_value: value, first_held: 0, last_time: time, last_value: value }
+    }
+
+    /// Adds `next`, which begins at the end of this run or later.
+    fn join(&mut self, next: &Self, bins: &mut Bins) {
+        let held = next.first_time - self.last_time;
+        let value = if held > 0 {
+            self.hold_last(held, bins);
+            next.first_value
+        } else {
+            // 0 and -0 are the same value.
+            let larger = self.last_value.max(next.first_value) + 0.0;
+            if self.first_held == 0 {
+                self.first_value = larger;
+            }
+            larger
+        };
+        (self.last_time, self.last_value) = (next.first_time, value);
+        if next.first_held > 0 {
+            self.hold_last(next.first_held, bins);
+            (self.last_time, self.last_value) = (next.last_time, next.last_value);
+        }
+    }
+
+    /// The last value held for so long.
+    fn hold_last(&mut self, held: i64, bins: &mut Bins) {
+        if self.first_held == 0 {
+            self.first_held = held;
+        } else {
+            bins.add(self.last_value, held);
+        }
+    }
 }
 
 impl Distribution {
     /// Adds a reading, whose value holds until the next one.
     fn hold(&mut self, time: i64, value: f64) {
+        let reading = HeldRun::of(time, value);
         match self.runs.last_mut() {
-            Some(run) if time >= run.last_time => {
-                let last = std::mem::replace(run, HeldRun { last_time: time, last_value: value, ..*run });
-                if time > last.last_time {
-                    self.bins.add(last.last_value, time - last.last_time);
-                } else {
-                    run.last_value = value.max(last.last_value);
-                }
-            }
-            _ => self.runs.push(HeldRun { first_time: time, last_time: time, last_value: value }),
+            Some(run) if time >= run.last_time => run.join(&reading, &mut self.bins),
+            _ => self.runs.push(reading),
         }
     }
 
@@ -96,20 +131,31 @@ impl Distribution {
         self.runs.extend(&other.runs);
     }
 
-    /// With the time between runs, whose readings mustn't have come between each other.
+    /// As one run, whose parts mustn't have come between each other.
     fn joined(&self) -> DfResult<Self> {
         let mut runs = self.runs.clone();
         runs.sort_unstable_by_key(|run| (run.first_time, run.last_time));
         let mut bins = self.bins.clone();
-        for pair in runs.windows(2) {
-            match pair[1].first_time - pair[0].last_time {
-                ..0 => return exec_err!("{OVERLAP}"),
-                0 => {}
-                held => bins.add(pair[0].last_value, held),
+        let mut runs = runs.into_iter();
+        let mut whole = runs.next();
+        if let Some(whole) = &mut whole {
+            for run in runs {
+                if run.first_time < whole.last_time {
+                    return exec_err!("{OVERLAP}");
+                }
+                whole.join(&run, &mut bins);
             }
         }
-        let run = runs.first().zip(runs.last()).map(|(first, last)| HeldRun { first_time: first.first_time, ..*last });
-        Ok(Self { bins, runs: run.into_iter().collect() })
+        Ok(Self { bins, runs: whole.into_iter().collect() })
+    }
+
+    /// All values, also the first of each run.
+    fn shape(&self) -> Shape {
+        let mut bins = self.bins.clone();
+        for run in self.runs.iter().filter(|run| run.first_held > 0) {
+            bins.add(run.first_value, run.first_held);
+        }
+        Shape::of(&bins)
     }
 
     fn is_empty(&self) -> bool {
@@ -126,6 +172,8 @@ impl GroupState for Distribution {
 fn run_fields() -> Fields {
     Fields::from(vec![
         Field::new("first_time", DataType::Int64, false),
+        Field::new("first_value", DataType::Float64, false),
+        Field::new("first_held", DataType::Int64, false),
         Field::new("last_time", DataType::Int64, false),
         Field::new("last_value", DataType::Float64, false),
     ])
@@ -202,6 +250,8 @@ fn to_states<'a>(by: Weight, groups: impl Iterator<Item = &'a Distribution>) -> 
         Weight::Time => {
             let columns: Vec<ArrayRef> = vec![
                 Arc::new(Int64Array::from_iter_values(each_run().map(|run| run.first_time))),
+                Arc::new(Float64Array::from_iter_values(each_run().map(|run| run.first_value))),
+                Arc::new(Int64Array::from_iter_values(each_run().map(|run| run.first_held))),
                 Arc::new(Int64Array::from_iter_values(each_run().map(|run| run.last_time))),
                 Arc::new(Float64Array::from_iter_values(each_run().map(|run| run.last_value))),
             ];
@@ -221,6 +271,20 @@ fn to_states<'a>(by: Weight, groups: impl Iterator<Item = &'a Distribution>) -> 
     Arc::new(StructArray::new(state_fields(), columns, nulls))
 }
 
+/// Checks that a column of states has the weights `by`: its type is the same for both.
+fn check_weights(states: &ArrayRef, by: Weight) -> DfResult<()> {
+    let states = as_struct_array(states)?;
+    let Some(weights) = states.column_by_name("weights") else { return exec_err!("expected a distribution") };
+    let (other, of) = match by {
+        Weight::Rows => (Weight::Time, "time"),
+        Weight::Time => (Weight::Rows, "rows"),
+    };
+    if (0..states.len()).any(|row| states.is_valid(row) && weights.is_valid(row) != (by == Weight::Time)) {
+        return exec_err!("{} can't merge distributions weighted by {of}: use {}", by.function(), other.function());
+    }
+    Ok(())
+}
+
 /// The distributions in a column of states, with `None` for null.
 fn of_states(states: &ArrayRef) -> DfResult<impl Iterator<Item = Option<Distribution>> + '_> {
     let states = as_struct_array(states)?;
@@ -234,9 +298,10 @@ fn of_states(states: &ArrayRef) -> DfResult<impl Iterator<Item = Option<Distribu
     let bin_weights = weights.values().as_primitive::<Int64Type>();
     let runs = runs.as_list::<i32>();
     let run_columns = as_struct_array(runs.values())?;
-    let (first, last) =
-        (run_columns.column(0).as_primitive::<Int64Type>(), run_columns.column(1).as_primitive::<Int64Type>());
-    let last_value = as_float64_array(run_columns.column(2))?;
+    let whole = |i: usize| run_columns.column(i).as_primitive::<Int64Type>();
+    let (first_time, first_held, last_time) = (whole(0), whole(2), whole(3));
+    let first_value = as_float64_array(run_columns.column(1))?;
+    let last_value = as_float64_array(run_columns.column(4))?;
     let range = |lists: &ListArray, row: usize| {
         let offsets = lists.value_offsets();
         if lists.is_null(row) { 0..0 } else { offsets[row].as_usize()..offsets[row + 1].as_usize() }
@@ -253,8 +318,10 @@ fn of_states(states: &ArrayRef) -> DfResult<impl Iterator<Item = Option<Distribu
             Bin { start: bin_starts.value(start), rows, weight }
         });
         let runs = range(runs, row).map(|i| HeldRun {
-            first_time: first.value(i),
-            last_time: last.value(i),
+            first_time: first_time.value(i),
+            first_value: first_value.value(i),
+            first_held: first_held.value(i),
+            last_time: last_time.value(i),
             last_value: last_value.value(i),
         });
         let zeros = zero_rows.value(row);
@@ -282,6 +349,7 @@ impl Fold for Distributions {
     fn items(&self, columns: &[ArrayRef], mut add: impl FnMut(usize, Item)) -> DfResult<()> {
         match columns {
             [states] if matches!(states.data_type(), DataType::Struct(_)) => {
+                check_weights(states, self.0)?;
                 for (row, state) in of_states(states)?.enumerate() {
                     if let Some(state) = state {
                         add(row, Item::State(state));
@@ -483,7 +551,7 @@ impl ScalarUDFImpl for OfState {
         let Some((states, numbers)) = columns.split_first() else { return exec_err!("expected a state") };
         let numbers: Vec<&Float64Array> = numbers.iter().map(|n| as_float64_array(n)).collect::<DfResult<_>>()?;
         let number = |i: usize, row: usize| numbers.get(i).filter(|n| n.is_valid(row)).map(|n| n.value(row));
-        let mut shapes = of_states(states)?.map(|state| state.map(|state| Shape::of(&state.bins))).enumerate();
+        let mut shapes = of_states(states)?.map(|state| state.map(|state| state.shape())).enumerate();
         // An open end is null.
         let range = |row: usize| (number(0, row).unwrap_or(f64::NEG_INFINITY), number(1, row).unwrap_or(f64::INFINITY));
         let doubles = |of: &dyn Fn(usize, &Shape) -> Option<f64>,

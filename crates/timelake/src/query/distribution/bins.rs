@@ -127,7 +127,7 @@ impl Bins {
         }
         self.exponent = Some(exponent);
         #[expect(clippy::cast_precision_loss, reason = "a whole number below 2^31")]
-        let start = |number: i64| number as f64 * width(exponent);
+        let start = |number: i64| (number as f64 * width(exponent)).max(f64::MIN);
         self.rest = bins.into_iter().map(|(number, rows, weight)| Bin { start: start(number), rows, weight }).collect();
     }
 
@@ -137,7 +137,8 @@ impl Bins {
         let width = self.exponent.map_or(0.0, width);
         let part = |bin: &Bin, width: f64| Part {
             low: bin.start,
-            high: bin.start + width,
+            // The largest doubles are in a bin that ends above all of them.
+            high: (bin.start + width).min(f64::MAX),
             rows: as_f64(bin.rows),
             weight: as_f64(bin.weight),
         };

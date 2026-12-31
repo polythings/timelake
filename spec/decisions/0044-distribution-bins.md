@@ -159,7 +159,8 @@ medians of 3:
 by the number of rows. None in the repository for the prototypes.
 
 **To repeat it:** `uv run python bench/scripts/distributions.py` with `groups`, `errors`, `rollup`, `row-groups`, `hours`,
-`density`, or `refresh`, with a release build of the engine. The other kinds of bins would have to be built again.
+`density`, or `refresh`, with a release build of the engine. That `groups` makes the table of 2026-12-26 with 28 shapes. The wrong numbers of
+groups above, down to 12 rows, are from a harness that isn't in the repository. The other kinds of bins would have to be built again.
 
 ## Decision
 
@@ -179,7 +180,8 @@ the values in each bucket, which aren't known when a query is planned. So neithe
 exists. `distribution_quantile(distribution(x), q)` says what it is, and gives the same number from the rollup and from
 the raw rows. `timelake.rollup-routing` turns that off, like every use of rollups.
 
-**A rollup is used where a bucket has 64 readings or more.** Around that number, both take about the same time for 1,000
+**A distribution in a rollup is used if the table has 64 readings or more for each of its rows,** on average, not in each
+bucket: planning knows the rows of the files. Around that number, both take about the same time for 1,000
 series, and over a week the rollup starts to win. For 100 series and up to 120 readings, it costs up to 11 ms.
 
 **131,072 rows at once.** That takes two fifths off the peak of the memory for a million buckets, and 15 to 23% more time.

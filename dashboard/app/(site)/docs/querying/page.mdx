@@ -161,7 +161,8 @@ never ran. The limit can be a column, so it can differ between fans, and it can 
 
 **Groups** are found without knowing how many there are. Values that are spread evenly, a slow ramp, and a long tail are
 one group. A group has at least 5 rows, and 2% of the rows or of the time. If there are at most 8 different values, with
-3 rows or more each, each is a group. The answer is `NULL` if there could be more groups than were found:
+3 rows or more each, each is a group. The answer is `NULL` for more than 8 groups, and if there could be more than were
+found:
 
 - **With fewer than 120 rows,** two or more groups are an answer, but one isn’t: another could have too few rows to
   show. The second argument sets that number: `distribution_groups(d, 30)` takes one group for an answer from 30 rows
@@ -182,14 +183,15 @@ runs counts as running until it reports again. [`gap_seconds`](#gaps-in-the-read
 so for most counts and coarse readings, and for fewer rows than that. More are kept in at most 128 bins of one width, as
 narrow as that allows. Bins without values don’t count. Within a bin, values count as evenly spread:
 
-- A quantile is in the right bin, so it is off by less than a bin’s width. `distribution_bins` shows the width.
+- A quantile is in the right bin, so it is off by at most a bin’s width. `distribution_bins` shows the width.
 - A share is off by at most what the bins hold in which `low` and `high` lie.
 - **There is no bound in percent.** If values cover several orders of magnitude, such as response times or particle
   counts, the smaller ones share a bin. Take the distribution of their logarithm: `distribution(ln(value))`.
 - **An outlier** has a bin of its own and leaves the others narrow, unless it is more than some million times as large
   as they are. An error code such as 3.4e38 puts all other values in one bin: leave it out with `CASE WHEN value < 1e9
   THEN value END`.
-- NaN and the infinities don’t count, and neither does the time that they held. -0.0 is 0.
+- NaN and the infinities don’t count, and neither does the time that they held. -0.0 is 0, and so is
+  any value closer to 0 than 1e-290.
 
 The result doesn’t depend on the order of the rows, or on how they are divided. For a limit that is fixed,
 `time_weighted_mean(time, value > 50)` is exact and costs less.
@@ -200,7 +202,7 @@ The result doesn’t depend on the order of the rows, or on how they are divided
 |---|---|---|
 | `quantile` | Exact, interpolated between two values | The raw rows |
 | `approx_quantile` | An estimate by a t-digest, without a stated bound | The raw rows |
-| `distribution_quantile` | A value of the data if there are up to 128 different ones, and otherwise off by less than a bin’s width | A rollup with `distribution(x)` where it is up to date, and otherwise the raw rows |
+| `distribution_quantile` | A value of the data if there are up to 128 different ones, and otherwise off by at most a bin’s width | A rollup with `distribution(x)` where it is up to date, and otherwise the raw rows |
 
 The third one, as `distribution_quantile(distribution(x), 0.95)`, gives the same number from the rollup and from the
 raw rows. The other two are never answered from a distribution, since the result could be further off than theirs:
